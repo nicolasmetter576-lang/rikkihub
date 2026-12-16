@@ -38,6 +38,13 @@ data class WorkspaceTextSnapshot(val content: String, val revision: String)
 @kotlinx.serialization.Serializable
 data class WorkspaceTextWriteResult(val entry: WorkspaceFileEntry, val revision: String)
 
+/** Synchronous editor checks inside the root lock. Callbacks must not re-enter the filesystem. */
+class WorkspaceTextWriteGuard(
+    val validate: () -> Unit,
+    val beforeWrite: (file: File?, original: ByteArray, replacement: ByteArray) -> Unit,
+    val written: () -> Unit,
+)
+
 class WorkspaceFileRevisionConflictException : WorkspaceFileOperationException(
     WorkspaceFileOperationException.FILE_REVISION_CONFLICT,
     "File revision conflict",

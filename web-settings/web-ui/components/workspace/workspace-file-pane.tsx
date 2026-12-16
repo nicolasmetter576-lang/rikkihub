@@ -159,6 +159,8 @@ export function WorkspaceFilePaneBody({
   }
   return (
     <WorkspaceTextEditor
+      workspaceSession={session}
+      readingScene={pane.canEdit ? "edit" : "preview"}
       key={`${workspaceId}:${openFile.path}`}
       value={session.source}
       onChange={value => session.change(value)}

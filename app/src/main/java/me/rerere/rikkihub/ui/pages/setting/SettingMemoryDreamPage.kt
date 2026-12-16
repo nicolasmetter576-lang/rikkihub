@@ -71,7 +71,7 @@ fun SettingMemoryDreamPage(
         containerColor = LocalFinishes.current.linen,
     ) { contentPadding ->
         LazyColumn(
-            state = rememberSettingSearchListState(),
+            state = rememberSettingSearchListState(Screen.SettingMemoryDream),
             modifier = Modifier.fillMaxSize(),
             contentPadding = contentPadding + PaddingValues(8.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),

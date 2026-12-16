@@ -21,7 +21,7 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.nestedscroll.nestedScroll
@@ -38,6 +38,7 @@ import me.rerere.rikkihub.R
 import me.rerere.rikkihub.ui.components.nav.BackButton
 import me.rerere.rikkihub.ui.components.ui.CardGroup
 import me.rerere.rikkihub.ui.components.ui.Switch
+import me.rerere.rikkihub.ui.context.ConfirmDetailExit
 import me.rerere.rikkihub.ui.context.LocalToaster
 import me.rerere.rikkihub.ui.theme.CustomColors
 import me.rerere.rikkihub.utils.plus
@@ -50,12 +51,17 @@ fun SettingCacheKeepAlivePage(vm: SettingVM = koinViewModel()) {
     val context = LocalContext.current
     val settings by vm.settings.collectAsStateWithLifecycle()
 
-    var intervalText by remember(settings.cacheKeepAliveConfig.intervalSeconds) {
-        mutableStateOf(settings.cacheKeepAliveConfig.intervalSeconds.toString())
-    }
-    var maxDurationText by remember(settings.cacheKeepAliveConfig.maxDurationMinutes) {
-        mutableStateOf(settings.cacheKeepAliveConfig.maxDurationMinutes.toString())
-    }
+    val savedInterval = settings.cacheKeepAliveConfig.intervalSeconds.toString()
+    val savedDuration = settings.cacheKeepAliveConfig.maxDurationMinutes.toString()
+    var intervalText by rememberSaveable(savedInterval) { mutableStateOf(savedInterval) }
+    var maxDurationText by rememberSaveable(savedDuration) { mutableStateOf(savedDuration) }
+    ConfirmDetailExit(
+        dirty = { intervalText != savedInterval || maxDurationText != savedDuration },
+        discard = {
+            intervalText = savedInterval
+            maxDurationText = savedDuration
+        },
+    )
 
     fun save() {
         val interval = parseCacheKeepAlivePositiveInt(intervalText)
@@ -92,6 +98,8 @@ fun SettingCacheKeepAlivePage(vm: SettingVM = koinViewModel()) {
                 type = ToastType.Error,
             )
             null -> {
+                intervalText = interval.toString()
+                maxDurationText = maxDuration.toString()
                 // 只改这页编辑的两项，开关等其余字段取最新值
                 vm.updateSettings { latest ->
                     latest.copy(

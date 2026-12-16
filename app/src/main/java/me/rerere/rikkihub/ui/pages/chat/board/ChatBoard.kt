@@ -16,6 +16,8 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -103,6 +105,7 @@ import me.rerere.rikkihub.data.model.resolveCollaboration
 import me.rerere.rikkihub.ui.context.LocalSettings
 import me.rerere.rikkihub.data.repository.BoardRepository
 import me.rerere.rikkihub.data.repository.BoardView
+import me.rerere.rikkihub.data.repository.decodeSettings
 import me.rerere.rikkihub.data.repository.toSnapshot
 import me.rerere.rikkihub.ui.hooks.rememberAmoledDarkMode
 import me.rerere.rikkihub.ui.theme.LocalAmoledStrong
@@ -137,12 +140,12 @@ data class BoardMapSaveAck(
     val message: String = "",
     val createdIds: Map<String, String> = emptyMap(),
     val targetMode: BoardMode = BoardMode.FOCUS,
+    val editorSessionId: String = "",
 )
 
-data class PendingBoardExport(
-    val fileName: String,
-    val json: String,
-)
+internal data class PendingBoardExport(val fileName: String, val json: String, val source: Source) {
+    data class Source(val editorSessionId: String, val mode: BoardMode, val revealed: Boolean)
+}
 
 internal fun safeExportFileName(rawName: String): String {
     val clean = rawName.trim().replace(Regex("[^a-zA-Z0-9._\\-\\u4E00-\\u9FFF]+"), "_").trim('_').take(48).ifEmpty { "board" }
@@ -238,9 +241,18 @@ class ChatBoard(
     var pendingMapTarget by mutableStateOf<BoardMapTarget?>(null)
     var pendingEditMap by mutableStateOf<BoardMapEditTarget?>(null)
     val pendingMapSaveAcks = mutableStateListOf<BoardMapSaveAck>()
-    var pendingExportMap by mutableStateOf<PendingBoardExport?>(null)
-    var focusMapEditingActive by mutableStateOf(false)
-    var floatMapEditingActive by mutableStateOf(false)
+    internal var pendingExportMap by mutableStateOf<PendingBoardExport?>(null)
+    private data class Editor(
+        val boardId: String,
+        val path: List<String>,
+        val dirty: Boolean,
+        val requestId: String?,
+        val invalidated: Boolean = false,
+    )
+
+    private val editors = mutableStateMapOf<Pair<BoardMode, String>, Editor>()
+    val focusMapEditingActive get() = editors.keys.any { it.first == BoardMode.FOCUS }
+    val floatMapEditingActive get() = editors.keys.any { it.first == BoardMode.FLOAT }
     val mapEditingActive: Boolean get() = focusMapEditingActive || floatMapEditingActive
     var mapEditorBackTrigger by mutableIntStateOf(0)
     var floatMapEditorBackTrigger by mutableIntStateOf(0)
@@ -257,8 +269,80 @@ class ChatBoard(
         mediaGenCoordinator?.clearNotice(id)
     }
 
-    private val inFlightSaveRequestIds = HashSet<String>()
-    private val handledSaveRequestIds = LinkedHashSet<String>()
+    private val inFlightSaveRequestIds = HashSet<Triple<BoardMode, String, String>>()
+    private val handledSaveRequestIds = LinkedHashSet<Triple<BoardMode, String, String>>()
+
+    internal var tabletHost by mutableStateOf<TabletBoardHost?>(null)
+    internal val inPane get() = tabletHost?.displayed == true
+    internal var recipient by mutableStateOf("")
+    internal var inputGate by mutableStateOf<Any?>(null)
+    internal var sourceChangedMessage = ""
+    internal var editorLostMessage = ""
+
+    internal fun acceptsPath(path: List<String>): Boolean {
+        val current = conversation()
+        return current.deletedAt == null && current.messageNodes.size >= path.size &&
+            path.indices.all { i -> current.messageNodes[i].currentMessage.id.toString() == path[i] }
+    }
+
+    private var lastPath: List<String> = emptyList()
+    private var lastReveal = false
+
+    internal fun observePresentation(current: BoardView) {
+        if (lastReveal && !current.settings.revealHidden || !acceptsPath(lastPath)) {
+            clearPanelRequests()
+        }
+        lastReveal = current.settings.revealHidden
+        lastPath = current.resolvedPath
+        if (editors.isEmpty()) return
+        for ((key, state) in editors.toMap()) {
+            if (state.invalidated) continue
+            val path = current.resolvedPath
+            if (state.boardId != current.board.id || path.size < state.path.size ||
+                path.subList(0, state.path.size) != state.path
+            ) {
+                editors[key] = state.copy(invalidated = true)
+                error = sourceChangedMessage
+            } else if (path.size > state.path.size) {
+                editors[key] = state.copy(path = path)
+            }
+        }
+    }
+
+    private suspend fun requireSource(current: BoardView, path: List<String>) {
+        val id = current.board.id
+        if (repository.effectiveBoardId(conversationId.toString(), assistantId.toString()) != id ||
+            repository.getBoard(id)?.decodeSettings()?.revealHidden != current.settings.revealHidden ||
+            !acceptsPath(current.resolvedPath) || !acceptsPath(path)
+        ) throw BoardOpException(sourceChangedMessage)
+    }
+
+    internal fun canLeaveEditor(): Boolean {
+        if (editors.isEmpty()) return true
+        if (inPane && tabletHost?.visible == false) {
+            tabletHost?.onOpen?.invoke()
+        } else if (floatMapEditingActive) {
+            floatMapEditorBackTrigger++
+        } else {
+            mapEditorBackTrigger++
+        }
+        return false
+    }
+
+    internal fun awaits(ack: BoardMapSaveAck): Boolean =
+        editors[ack.targetMode to ack.editorSessionId]?.requestId == ack.requestId
+
+    internal fun consumed(ack: BoardMapSaveAck) {
+        if (ack.status == "ok") editors.remove(ack.targetMode to ack.editorSessionId)
+        pendingMapSaveAcks.remove(ack)
+    }
+
+    internal fun editorClosed(mode: BoardMode) {
+        val lost = editors.any { (key, state) -> key.first == mode && (state.dirty || state.requestId != null) }
+        editors.keys.filter { it.first == mode }.forEach(editors::remove)
+        pendingMapSaveAcks.removeAll { it.targetMode == mode }
+        if (lost) error = editorLostMessage
+    }
 
     var dockHeightDp by mutableIntStateOf(0)
     var dockRequestedHeightDp by mutableStateOf<Int?>(null)
@@ -266,7 +350,12 @@ class ChatBoard(
     var dockPendingFrames by mutableIntStateOf(0)
     var dockBoundsOnScreen by mutableStateOf<Rect?>(null)
 
-    var sheet by mutableStateOf<BoardSheet?>(null)
+    private var currentSheet by mutableStateOf<BoardSheet?>(null)
+    var sheet: BoardSheet?
+        get() = currentSheet
+        set(value) {
+            if (value == null || canLeaveEditor()) currentSheet = value
+        }
 
     // The board sheet: one height that runs from the handle through the status bar and the mini canvas to full
     // screen, resting only at detents (BoardDockLayout.sheetDetents). It is measured up from the dock's bottom edge.
@@ -329,7 +418,7 @@ class ChatBoard(
     private var dragRawHeightPx = 0f
     private var sheetJob: Job? = null
 
-    val focusOpen: Boolean get() = detent == BoardDetent.FULL
+    val focusOpen: Boolean get() = if (inPane) tabletHost?.mode == BoardMode.FOCUS else detent == BoardDetent.FULL
 
     /** The status bar's top while resting: the floor of the tray and full layers. */
     val sheetFloorPx: Float get() = dockRestHeightPx ?: handleHeightPx
@@ -356,7 +445,7 @@ class ChatBoard(
         tray = trayHeightPx,
         full = fullHeightPx,
         minGap = 96f * density,
-        capAtDock = imeVisible && detent.isRest,
+        capAtDock = imeVisible && detent.isRest && tabletHost?.onOpen == null,
     )
 
     private fun heightOf(target: BoardDetent, detents: List<Pair<BoardDetent, Float>>): Float? =
@@ -377,23 +466,46 @@ class ChatBoard(
 
     /** Full board, from wherever the sheet is. */
     fun open() {
+        if (tabletHost?.show(BoardMode.FOCUS) == true) return
         if (detent == BoardDetent.FULL) return
         settle(BoardDetent.FULL, skipTray = detent.isRest)
     }
 
     fun openTray() {
-        if (view == null || detent == BoardDetent.FULL) return
+        if (view == null || tabletHost?.show(BoardMode.TRAY) == true || detent == BoardDetent.FULL) return
         if (heightOf(BoardDetent.TRAY, detents) != null) settle(BoardDetent.TRAY)
     }
 
     /** Leaves the mini canvas or full board for the resting detent. */
     fun closeSheet() {
+        if (!canLeaveEditor()) return
+        if (inPane) {
+            tabletHost?.onClose?.invoke()
+            return
+        }
         if (detent.isRest) return
         settle(restDetent, skipTray = detent == BoardDetent.FULL)
     }
 
     /** Back to rest at once, without animating: the board or conversation changed under the sheet. */
     internal fun resetSheet() {
+        parkSheet()
+        clearPanelRequests()
+        floatPanelId = null
+    }
+
+    private fun clearPanelRequests() {
+        pendingLink = null
+        activeEntityId = null
+        activeEntityFromPanelId = null
+        activeLightbox = null
+        pendingLocateEntityId = null
+        pendingMapTarget = null
+        pendingEditMap = null
+        pendingExportMap = null
+    }
+
+    internal fun parkSheet() {
         sheetJob?.cancel()
         sheetJob = null
         sheetDragging = false
@@ -401,17 +513,12 @@ class ChatBoard(
         sheetProjected = null
         sheetSkipsTray = false
         frozenDetents = null
-        activeEntityId = null
-        activeEntityFromPanelId = null
-        activeLightbox = null
-        pendingLocateEntityId = null
-        pendingMapTarget = null
-        pendingEditMap = null
-        pendingMapSaveAcks.clear()
-        pendingExportMap = null
-        focusMapEditingActive = false
-        floatMapEditingActive = false
         val target = restDetent
+        detent = target
+        sheetHeightPx.floatValue = heightOf(target, liveDetents()) ?: 0f
+    }
+
+    internal fun restoreSheet(target: BoardDetent) {
         detent = target
         sheetHeightPx.floatValue = heightOf(target, liveDetents()) ?: 0f
     }
@@ -450,6 +557,7 @@ class ChatBoard(
     }
 
     internal fun beginSheetDrag() {
+        if (inPane || mapEditingActive) return
         sheetJob?.cancel()
         sheetJob = null
         sheetAnimating = false
@@ -498,7 +606,14 @@ class ChatBoard(
             }
             else -> Unit
         }
-        settle(target, initialVelocity = -velocityYPxPerSec)
+        if (!cancelled && !target.isRest &&
+            tabletHost?.show(if (target == BoardDetent.FULL) BoardMode.FOCUS else BoardMode.TRAY) == true
+        ) {
+            // The work pane may still be waiting for the previous document to save.
+            settle(sheetDragStart)
+        } else {
+            settle(target, initialVelocity = -velocityYPxPerSec)
+        }
     }
 
     /** [skipTray]: a straight trip between rest and full that does not show the mini canvas on the way. */
@@ -545,15 +660,18 @@ class ChatBoard(
         onSend: (String) -> Unit,
         onCopy: (String) -> Unit,
     ) {
+        if (message !is BoardMessage.MapEditorState && message !is BoardMessage.MapEditSave &&
+            view?.let { !acceptsPath(it.resolvedPath) } == true
+        ) return
         when (message) {
             is BoardMessage.Fill -> {
                 onFill(message.text)
                 // The mini canvas sits above the input, so it stays open for more taps; the full board covers it.
-                if (mode == BoardMode.FOCUS) closeSheet()
+                if (!inPane && mode == BoardMode.FOCUS) closeSheet()
             }
             is BoardMessage.Send -> {
                 if (view?.settings?.allowSend == true) onSend(message.text) else onFill(message.text)
-                if (mode == BoardMode.FOCUS || mode == BoardMode.TRAY) closeSheet()
+                if (!inPane && (mode == BoardMode.FOCUS || mode == BoardMode.TRAY)) closeSheet()
             }
             is BoardMessage.SetState -> setState(message.patch)
             is BoardMessage.Copy -> onCopy(message.text)
@@ -561,7 +679,7 @@ class ChatBoard(
             is BoardMessage.Local -> setLocal(message.panelId, message.key, message.value)
             is BoardMessage.Pin -> updateLayout { it.copy(pinned = it.pinned + (message.panelId to message.pinned)) }
             is BoardMessage.Collapse -> updateLayout { it.copy(collapsed = it.collapsed + (message.panelId to message.collapsed)) }
-            is BoardMessage.Expand -> floatPanelId = message.panelId
+            is BoardMessage.Expand -> if (canLeaveEditor()) floatPanelId = message.panelId
             is BoardMessage.Height -> if (mode == BoardMode.DOCK) dockHeightDp = message.px
             is BoardMessage.DockMetrics -> if (mode == BoardMode.DOCK) {
                 dockHeightDp = message.heightDp
@@ -618,16 +736,35 @@ class ChatBoard(
             is BoardMessage.CommitOps -> commit(message.ops)
             is BoardMessage.PatchItem -> patchItem(message)
             is BoardMessage.AdvanceTurn -> advanceTurn(message)
-            is BoardMessage.MapEditSave -> saveMapEdit(message.request, mode)
-            is BoardMessage.ExportMap -> exportMapDraft(message)
+            is BoardMessage.MapEditSave -> saveMapEdit(message.request, mode, message.editorSessionId)
+            is BoardMessage.ExportMap -> exportMapDraft(message, mode)
             is BoardMessage.MapEditorState -> {
-                when (mode) {
-                    BoardMode.FOCUS -> focusMapEditingActive = message.editing
-                    BoardMode.FLOAT -> floatMapEditingActive = message.editing
-                    else -> Unit
+                val current = view
+                val key = mode to message.editorSessionId
+                if (message.editorSessionId.isEmpty()) {
+                    if (!message.editing) editorClosed(mode)
+                } else if (!message.editing) {
+                    editors.remove(key)
+                    // A fog revocation can close a session before its receipt arrives. A different
+                    // session on this WebView must not be stuck behind that retired request.
+                    if (message.requestId != null) pendingMapSaveAcks.removeAll {
+                        it.targetMode == mode && it.editorSessionId == message.editorSessionId &&
+                            it.requestId == message.requestId
+                    }
+                } else if (message.opening && key !in editors) {
+                    if (message.invalidated || current == null || !acceptsPath(current.resolvedPath)) {
+                        editors[key] = Editor("", emptyList(), message.dirty, null, invalidated = true)
+                        error = sourceChangedMessage
+                    } else {
+                        editors[key] = Editor(current.board.id, current.resolvedPath, message.dirty, null)
+                    }
+                } else {
+                    val original = editors[key] ?: return
+                    editors[key] = original.copy(dirty = message.dirty, requestId = message.requestId)
                 }
             }
             is BoardMessage.OpenFocusEdit -> {
+                if (!canLeaveEditor()) return
                 pendingEditMap = BoardMapEditTarget(
                     panelId = message.panelId,
                     nodePath = message.nodePath,
@@ -679,6 +816,7 @@ class ChatBoard(
                 pathMessageIds = pathIds,
                 anchorMessageId = anchor,
                 source = BoardRevisionSource.USER,
+                beforeCommit = { requireSource(current, pathIds) },
             ) { _, latestSnapshot, latestBlobs ->
                 expandUserOpsWithOrphanCleanup(latestSnapshot, latestBlobs, ops)
             }
@@ -699,6 +837,7 @@ class ChatBoard(
                 pathMessageIds = pathIds,
                 anchorMessageId = anchor,
                 source = BoardRevisionSource.USER,
+                beforeCommit = { requireSource(current, pathIds) },
             ) { _, latestSnapshot, _ ->
                 compilePatchItemOp(
                     state = latestSnapshot.state,
@@ -725,6 +864,7 @@ class ChatBoard(
                 pathMessageIds = pathIds,
                 anchorMessageId = anchor,
                 source = BoardRevisionSource.USER,
+                beforeCommit = { requireSource(current, pathIds) },
             ) { _, latestSnapshot, _ ->
                 compileAdvanceTurnOp(
                     state = latestSnapshot.state,
@@ -738,19 +878,24 @@ class ChatBoard(
         }
     }
 
-    private fun saveMapEdit(req: MapEditSaveRequest, mode: BoardMode) {
-        if (req.requestId in inFlightSaveRequestIds || req.requestId in handledSaveRequestIds) return
+    private fun saveMapEdit(req: MapEditSaveRequest, mode: BoardMode, sessionId: String) {
+        val key = Triple(mode, sessionId, req.requestId)
+        if (key in inFlightSaveRequestIds || key in handledSaveRequestIds) return
         val current = view
-        if (current == null || req.boardId != current.board.id) {
+        val editor = editors[mode to sessionId]
+        if (current == null || req.boardId != current.board.id || editor == null || editor.invalidated || editor.boardId != req.boardId ||
+            editor.requestId != req.requestId || !acceptsPath(editor.path) || !acceptsPath(current.resolvedPath)
+        ) {
             pendingMapSaveAcks += BoardMapSaveAck(
                 requestId = req.requestId,
                 status = "rejected",
-                message = "当前看板已切换，无法保存。",
+                message = sourceChangedMessage,
                 targetMode = mode,
+                editorSessionId = sessionId,
             )
             return
         }
-        inFlightSaveRequestIds.add(req.requestId)
+        inFlightSaveRequestIds.add(key)
         val conv = conversation()
         val pathIds = conv.currentMessages.map { it.id.toString() }
         val anchorId = conv.currentMessages.lastOrNull()?.id?.toString()
@@ -784,6 +929,13 @@ class ChatBoard(
                         availableIcons = availableIcons,
                         request = req,
                         targetMode = mode,
+                        beforeCommit = {
+                            requireSource(current, pathIds)
+                            val active = editors[mode to sessionId]
+                            if (active == null || active.invalidated || active.requestId != req.requestId ||
+                                active.boardId != req.boardId || !acceptsPath(editor.path) || !acceptsPath(active.path)
+                            ) throw BoardOpException(sourceChangedMessage)
+                        },
                     )
                 }
             } catch (e: BoardOpException) {
@@ -792,19 +944,39 @@ class ChatBoard(
                 BoardMapSaveAck(req.requestId, "rejected", e.message ?: "保存失败", targetMode = mode)
             }
             withContext(Dispatchers.Main.immediate) {
-                inFlightSaveRequestIds.remove(req.requestId)
-                handledSaveRequestIds.add(req.requestId)
+                inFlightSaveRequestIds.remove(key)
+                handledSaveRequestIds.add(key)
                 while (handledSaveRequestIds.size > 32) {
                     val it = handledSaveRequestIds.iterator()
                     it.next()
                     it.remove()
                 }
-                pendingMapSaveAcks += ack
+                if (editors[mode to sessionId]?.requestId == req.requestId) {
+                    pendingMapSaveAcks += ack.copy(editorSessionId = sessionId)
+                }
             }
         }
     }
 
-    private fun exportMapDraft(message: BoardMessage.ExportMap) {
+    internal suspend fun canExportMap(request: PendingBoardExport.Source): Boolean {
+        val target = view ?: return false
+        val key = request.mode to request.editorSessionId
+        val editor = editors[key] ?: return false
+        if (editor.invalidated || editor.boardId != target.board.id ||
+            request.revealed && !target.settings.revealHidden || inPane && tabletHost?.visible != true
+        ) return false
+        return try {
+            requireSource(target, editor.path)
+            editors[key] == editor
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun exportMapDraft(message: BoardMessage.ExportMap, mode: BoardMode) {
+        val revealed = view?.settings?.revealHidden ?: return
         scope.launch {
             val result = runCatching {
                 val raw = message.content
@@ -835,11 +1007,14 @@ class ChatBoard(
                     val catalog = reg.ensureLoaded()
                     BoardPackCodec(reg).inspectAgainst(json, catalog)
                 }
-                PendingBoardExport(safeExportFileName(title), json)
+                PendingBoardExport(
+                    safeExportFileName(title), json,
+                    PendingBoardExport.Source(message.editorSessionId, mode, revealed),
+                )
             }
             withContext(Dispatchers.Main.immediate) {
                 result.onSuccess { exportReq ->
-                    pendingExportMap = exportReq
+                    if (canExportMap(exportReq.source)) pendingExportMap = exportReq else error = sourceChangedMessage
                 }.onFailure { err ->
                     error = err.message ?: "导出失败"
                 }
@@ -1149,12 +1324,14 @@ fun rememberChatBoard(
         value = !steward.isReplyUpToDate(stewardRow, view.board.id, replyPath)
     }
     val uiScope = rememberCoroutineScope()
-    return remember(repository) {
+    val current = conversation.value
+    val ownConversation = key(current.id, current.assistantId, current.generation) { rememberUpdatedState(current) }
+    return remember(repository, ownConversation) {
         ChatBoard(
             repository = repository,
             scope = appScope,
             uiScope = uiScope,
-            conversation = { conversation.value },
+            conversation = { ownConversation.value },
             ensureSaved = ensureSaved,
             steward = steward,
             templates = templates,
@@ -1257,6 +1434,7 @@ internal suspend fun compileAndCommitMapEditSave(
     availableIcons: Map<String, Set<String>>,
     request: MapEditSaveRequest,
     targetMode: BoardMode = BoardMode.FOCUS,
+    beforeCommit: suspend () -> Unit = {},
 ): BoardMapSaveAck {
     var outcome: MapEditSaveOutcome? = null
     repository.tryCommitOnBranch(
@@ -1265,6 +1443,7 @@ internal suspend fun compileAndCommitMapEditSave(
         pathMessageIds = pathMessageIds,
         anchorMessageId = anchorMessageId,
         source = BoardRevisionSource.USER,
+        beforeCommit = beforeCommit,
     ) { _, latestSnapshot, latestBlobs ->
         val compiled = BoardMap.compileEditorSave(
             baseSnapshot = baseSnapshot,

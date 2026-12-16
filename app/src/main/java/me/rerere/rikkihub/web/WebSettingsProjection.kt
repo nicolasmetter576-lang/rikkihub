@@ -19,6 +19,7 @@ import me.rerere.rikkihub.data.ai.mcp.McpServerConfig
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.data.model.Lorebook
+import me.rerere.rikkihub.ui.theme.Appearance
 import me.rerere.rikkihub.utils.JsonInstant
 import java.lang.ref.WeakReference
 import java.net.URI
@@ -129,12 +130,13 @@ private fun cachedLorebookSummary(book: Lorebook): JsonObject {
 fun projectSettingsForWeb(settings: Settings): JsonObject {
     // 自定义提示词模板的正文可能很大，快照里不带；设置页走 /api/prompt-templates
     val stripped = if (settings.lorebooks.isEmpty() && settings.qubagu.packs.isEmpty() &&
-        settings.promptTemplates.isEmpty() && settings.appearance.replacements.isEmpty()
+        settings.promptTemplates.isEmpty() && settings.appearance.replacements.isEmpty() &&
+        settings.appearance.reading.presets.isEmpty()
     ) {
         settings
     } else {
         settings.copy(
-            appearance = settings.appearance.copy(replacements = emptyMap()),
+            appearance = Appearance(),
             promptTemplates = emptyList(),
             lorebooks = emptyList(),
             qubagu = if (settings.qubagu.packs.isEmpty()) {

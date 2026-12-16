@@ -21,7 +21,18 @@ import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.ui.platform.testTag
+import me.rerere.rikkihub.ui.context.MaterialPage
+import me.rerere.rikkihub.ui.context.TabletState
+import me.rerere.rikkihub.ui.context.LocalTablet
+import me.rerere.rikkihub.ui.context.Unavailable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.consumeWindowInsets
@@ -60,9 +71,11 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
@@ -87,6 +100,8 @@ import me.rerere.rikkihub.data.repository.noteTextExceedsLimit
 import me.rerere.rikkihub.ui.context.LocalNavController
 import me.rerere.rikkihub.ui.context.LocalSettings
 import me.rerere.rikkihub.ui.pages.extensions.workspace.WorkspaceEditorFlushController
+import me.rerere.rikkihub.ui.pages.extensions.workspace.WorkspaceEditorPosition
+import me.rerere.rikkihub.ui.pages.extensions.workspace.workspaceEditorDraftFingerprint
 import me.rerere.rikkihub.ui.pages.extensions.workspace.WorkspaceFormatKind
 import me.rerere.rikkihub.ui.pages.extensions.workspace.WorkspaceMarkdownEditor
 import me.rerere.rikkihub.ui.pages.extensions.workspace.book.lockAwareMessage
@@ -99,20 +114,47 @@ import me.rerere.workspace.WorkspaceFileOperationException
 import me.rerere.workspace.WorkspaceFileRevisionConflictException
 import org.koin.compose.koinInject
 import kotlin.uuid.Uuid
+import me.rerere.rikkihub.ui.theme.ReadingPanel
+import me.rerere.rikkihub.ui.theme.ReadingScene
+import me.rerere.rikkihub.ui.pages.extensions.workspace.readingSample
+import androidx.compose.ui.unit.IntSize
 
-internal class NoteEditorState(private val repository: NoteRepository, note: NoteEntity? = null) {
-    val id = note?.id ?: Uuid.random().toString()
-    val textState = TextFieldState(note?.content.orEmpty())
+internal class NoteEditorState(
+    private val repository: NoteRepository,
+    note: NoteEntity? = null,
+    val id: String = note?.id ?: Uuid.random().toString(),
+    val position: WorkspaceEditorPosition = WorkspaceEditorPosition(),
+) {
+    private val createdAt = note?.createdAt ?: System.currentTimeMillis()
+    private val token = Uuid.random()
+    val textState = note?.content.orEmpty().let { text ->
+        if (position.revision != null && position.revision != workspaceEditorDraftFingerprint(text)) position.reset()
+        TextFieldState(text, if (position.placed) position.selection else TextRange(text.length))
+    }
     val flushController = WorkspaceEditorFlushController()
-    private var savedText = note?.content
+    private var savedText by mutableStateOf(note?.content)
+    var conflict by mutableStateOf(false)
+    private var mounted = true
+    private val onConflict: () -> Unit = {
+        conflict = true
+        if (!mounted && !detached) repository.setConflict(token, textState.text.toString())
+    }
+    var detached = false
+    var interactive = false
+    var busy by mutableStateOf(false)
+        private set
+    private var finishing = false
     val storedId get() = id.takeIf { savedText != null }
 
     fun save(text: String) {
-        if (text == savedText || savedText == null && text.isBlank()) return
+        if (detached || conflict || text == savedText || savedText == null && text.isBlank()) return
         val first = savedText == null
-        repository.save(id, text, insert = first)
+        repository.save(
+            id, text, insert = first, expected = savedText, createdAt = createdAt,
+            canApply = { !conflict && !detached }, conflict = onConflict,
+        )
         savedText = text
-        if (first) repository.editorOpened(this, id)
+        if (first && interactive) repository.editorOpened(this, id)
     }
 
     val content: String
@@ -131,7 +173,73 @@ internal class NoteEditorState(private val repository: NoteRepository, note: Not
         save(textState.text.toString())
     }
 
+    fun attach() {
+        mounted = true
+        repository.setConflict(token, null)
+    }
+
+    fun release() {
+        flush()
+        mounted = false
+        if (!detached && conflict) repository.setConflict(token, textState.text.toString())
+    }
+
+    suspend fun finish(): Boolean {
+        if (detached) return true
+        if (finishing || busy || conflict) return false
+        finishing = true
+        return try {
+            do {
+                flush()
+                val submitted = textState.text.toString()
+                repository.flush(id)
+                if (conflict) return false
+            } while (flushController.hasPendingEdits || !textState.text.contentEquals(submitted))
+            position.revision = workspaceEditorDraftFingerprint(textState.text)
+            true
+        } finally {
+            finishing = false
+        }
+    }
+
+    suspend fun delete(): Boolean {
+        val intended = textState.text.toString()
+        if (!finish() || !textState.text.contentEquals(intended)) return false
+        val submitted = savedText
+        busy = true
+        return try {
+            if (submitted == null || repository.delete(id, submitted, createdAt)) {
+                detached = true
+                true
+            } else {
+                onConflict()
+                false
+            }
+        } finally {
+            busy = false
+        }
+    }
+
+    suspend fun saveCopy(): Boolean {
+        if (busy || detached) return false
+        busy = true
+        return try {
+            repository.create(textState.text.toString())
+            discard()
+            true
+        } finally {
+            busy = false
+        }
+    }
+
+    fun discard() {
+        detached = true
+        conflict = false
+        repository.setConflict(token, null)
+    }
+
     fun dismissAction(): Boolean {
+        if (busy || conflict) return true
         flush()
         when {
             appendOpen -> appendOpen = false
@@ -153,10 +261,19 @@ internal fun NotePage(repository: NoteRepository = koinInject()) {
     val nav = LocalNavController.current
     val list = remember { NoteListState() }
     var editor by remember { mutableStateOf<NoteEditorState?>(null) }
+    val wide = LocalTablet.current?.wide == true
+    val scope = rememberCoroutineScope()
+    fun open(next: NoteEditorState?) {
+        val prior = editor
+        if (prior?.id == next?.id) return
+        scope.launch {
+            if (prior?.finish() != false && editor === prior) editor = next
+        }
+    }
     val back = {
         val current = editor
         if (current != null) {
-            if (!current.dismissAction()) editor = null
+            if (!current.dismissAction()) open(null)
         } else if (!list.dismissAction()) {
             nav.popBackStack()
         }
@@ -166,8 +283,8 @@ internal fun NotePage(repository: NoteRepository = koinInject()) {
         topBar = {
             AppTopBar(
                 navigationIcon = { IconButton(onClick = back) { TitleGlyph(Glyphs.Back) } },
-                title = { NoteTitleField(editor, list) },
-                actions = { NoteActions(editor, list) { editor = NoteEditorState(repository) } },
+                title = { NoteTitleField(editor.takeUnless { wide }, list) },
+                actions = { NoteActions(editor.takeUnless { wide }, list) { open(NoteEditorState(repository)) } },
             )
         },
         containerColor = LocalFinishes.current.paper,
@@ -176,14 +293,107 @@ internal fun NotePage(repository: NoteRepository = koinInject()) {
             Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding)
                 .imePadding().padding(horizontal = 12.dp, vertical = 4.dp)
         ) {
-            NoteContents(
-                repository = repository,
-                editor = editor,
-                list = list,
-                onEdit = { editor = it },
-                onSendToAi = { navigateToChatPage(nav, Uuid.random(), initText = it.base64Encode()) },
-                onPaste = null,
+            Row(Modifier.fillMaxSize()) {
+                val send = { text: String -> navigateToChatPage(nav, Uuid.random(), initText = text.base64Encode()) }
+                if (wide || editor == null) {
+                    Box(if (wide) Modifier.width(312.dp).padding(end = 12.dp) else Modifier.fillMaxWidth()) {
+                        NoteContents(repository, null, list, ::open, send, null, openedId = editor?.id)
+                    }
+                }
+                if (wide) androidx.compose.material3.VerticalDivider()
+                Box(Modifier.weight(1f), contentAlignment = Alignment.TopCenter) {
+                    val selected = editor
+                    if (selected != null) Column(Modifier.widthIn(max = 800.dp).fillMaxSize().padding(horizontal = if (wide) 16.dp else 0.dp)) {
+                        if (wide) Row(verticalAlignment = Alignment.CenterVertically) {
+                            NoteTitleField(selected, list, Modifier.weight(1f))
+                            NoteActions(selected, list)
+                        }
+                        NoteEditor(repository, selected, { open(null) }, send)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun TabletNotes(
+    tablet: TabletState,
+    item: MaterialPage,
+    onSource: (String?) -> Unit,
+    retry: () -> Unit,
+    header: @Composable (@Composable () -> Unit, @Composable () -> Unit) -> Unit,
+) {
+    val repository = koinInject<NoteRepository>()
+    val list = remember(tablet.activeChatId) {
+        tablet.activeChatId?.let { tablet.session.noteLists.getOrPut(it) { NoteListState() } } ?: NoteListState()
+    }
+    val notes by remember(repository) { repository.observeAll() }.collectAsStateWithLifecycle(null)
+    val nav = LocalNavController.current
+    val id = (item as? MaterialPage.Note)?.id
+    var editor by remember(id) { mutableStateOf<NoteEditorState?>(null) }
+    var missing by remember(id) { mutableStateOf(false) }
+    val selected = notes?.firstOrNull { it.id == id }
+    val pin = tablet.pin?.takeIf { it.page == item }
+    LaunchedEffect(id, selected?.id, selected?.createdAt, notes == null) {
+        if (id == null || notes == null) return@LaunchedEffect
+        val original = repository.getById(id)
+        val current = editor
+        if (id == list.newId && original == null && pin == null && current == null) {
+            list.newId = null
+            editor = NoteEditorState(repository, id = id)
+        } else if (original == null || pin != null && pin.source != original.createdAt.toString()) {
+            if (current != null && !current.detached && !current.busy) current.conflict = true else missing = true
+            onSource(null)
+        } else {
+            if (editor == null) editor = NoteEditorState(
+                repository, original, position = list.positions.getOrPut(id) { WorkspaceEditorPosition() },
             )
+            onSource(original.createdAt.toString())
+        }
+    }
+    val current = editor
+    DisposableEffect(tablet, current) {
+        tablet.validateLeave = { current?.finish() != false }
+        onDispose { tablet.validateLeave = null }
+    }
+    BackHandler(tablet.rightBack && (current?.let { it.actionsOpen || it.appendOpen || it.confirmDelete } == true ||
+        item == MaterialPage.Notes && (list.searching || list.confirmFile))) {
+        if (current != null) current.dismissAction() else list.dismissAction()
+    }
+    header(
+        { NoteTitleField(current, list, Modifier.fillMaxWidth()) },
+        {
+            if (!missing && (id == null || current != null)) {
+                NoteActions(current, list) {
+                    val draftId = Uuid.random().toString()
+                    list.newId = draftId
+                    tablet.open(MaterialPage.Note(draftId))
+                }
+            }
+        },
+    )
+    Column(Modifier.fillMaxSize().navigationBarsPadding().imePadding().padding(horizontal = 12.dp)) {
+        if (missing) Unavailable(retry)
+        else if (id == null || current != null) {
+            if (current != null) {
+                NoteEditor(repository, current, {
+                    tablet.session.expanded = false
+                    tablet.close()
+                }, { navigateToChatPage(nav, initText = it.base64Encode()) }, tablet)
+            } else {
+                val receiver = tablet.pasteNote
+                NoteRows(repository, list, notes.orEmpty(), { noteId ->
+                    list.focusSearch = false
+                    tablet.open(MaterialPage.Note(noteId))
+                }, receiver?.let { paste ->
+                    { payload ->
+                        val accepted = tablet.rightVisible && paste(payload)
+                        if (accepted) tablet.showChat()
+                        accepted
+                    }
+                })
+            }
         }
     }
 }
@@ -253,10 +463,11 @@ private fun NoteContents(
     onEdit: (NoteEditorState?) -> Unit,
     onSendToAi: (String) -> Unit,
     onPaste: (suspend (NotePaste) -> Boolean)?,
+    openedId: String? = null,
 ) {
     val notes by remember(repository) { repository.observeAll() }.collectAsStateWithLifecycle(initialValue = null)
     if (editor != null) {
-        NoteEditor(repository, editor, onClose = { onEdit(null) }, onSendToAi = onSendToAi)
+        NoteEditor(repository, editor, onClose = { onEdit(null) }, onSendToAi = onSendToAi, floating = true)
     } else notes?.let { available ->
         key(list) {
             val scope = rememberCoroutineScope()
@@ -268,17 +479,20 @@ private fun NoteContents(
                     scope.launch {
                         repository.getById(id)?.let {
                             list.focusSearch = false
-                            onEdit(NoteEditorState(repository, it))
+                            onEdit(NoteEditorState(repository, it, position = list.positions.getOrPut(id) { WorkspaceEditorPosition() }))
                         }
                     }
                 },
                 onPaste = onPaste,
+                openedId = openedId,
             )
         }
     }
 }
 
 internal class NoteListState {
+    val positions = mutableMapOf<String, WorkspaceEditorPosition>()
+    var newId: String? = null
     var searching by mutableStateOf(false)
     var focusSearch = false
     var search by mutableStateOf("")
@@ -351,6 +565,7 @@ private fun NoteRows(
     notes: List<NoteEntity>,
     onOpen: ((String) -> Unit)?,
     onPaste: (suspend (NotePaste) -> Boolean)?,
+    openedId: String? = null,
 ) {
     val settings = LocalSettings.current
     val files = koinInject<FilesManager>()
@@ -360,6 +575,7 @@ private fun NoteRows(
     val scope = rememberCoroutineScope()
     val search = list.search
     val selected = list.selected
+    val conflicts by repository.conflicts.collectAsStateWithLifecycle()
     LaunchedEffect(notes) {
         if (selected.isNotEmpty()) {
             val ids = notes.mapTo(hashSetOf()) { it.id }
@@ -368,16 +584,18 @@ private fun NoteRows(
         }
     }
     var preparing by remember { mutableStateOf(false) }
+    var confirmedReceiver by remember(list) { mutableStateOf<(suspend (NotePaste) -> Boolean)?>(null) }
+    DisposableEffect(list) { onDispose { list.confirmFile = false } }
     val visibleNotes = remember(notes, search) {
         val query = search.trim()
         if (query.isEmpty()) notes else notes.filter { it.content.contains(query, ignoreCase = true) }
     }
 
     fun prepare(mode: AssistiveNotePasteMode) {
-        val paste = onPaste ?: return
         if (preparing || selected.isEmpty()) return
         val ids = selected.toList()
         val converting = list.confirmFile
+        val paste = if (converting) confirmedReceiver ?: return else onPaste ?: return
         focus.clearFocus()
         keyboard?.hide()
         preparing = true
@@ -386,10 +604,11 @@ private fun NoteRows(
             var accepted = false
             try {
                 val current = ids.mapNotNull { repository.getById(it) }
-                if (current.isEmpty()) return@launch
+                if (current.size != ids.size) return@launch
                 val payload = if (mode == AssistiveNotePasteMode.AS_TEXT) {
                     val text = joinedNoteText(current)
                     if (noteTextExceedsLimit(text, settings.displaySetting.pasteLongTextThreshold)) {
+                        confirmedReceiver = paste
                         list.confirmFile = true
                         return@launch
                     }
@@ -402,7 +621,11 @@ private fun NoteRows(
                 currentCoroutineContext().ensureActive()
                 if ((converting && !list.confirmFile) || selected.toList() != ids) return@launch
                 accepted = paste(payload)
-                if (!accepted) return@launch
+                if (!accepted) {
+                    list.confirmFile = false
+                    Toast.makeText(context, R.string.note_paste_failed, Toast.LENGTH_SHORT).show()
+                    return@launch
+                }
                 list.confirmFile = false
                 selected.clear()
             } catch (cancelled: CancellationException) {
@@ -424,7 +647,26 @@ private fun NoteRows(
     Box(Modifier.fillMaxSize()) {
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
             LazyColumn(Modifier.fillMaxWidth().weight(1f), state = list.scroll) {
-                if (visibleNotes.isEmpty()) {
+                if (onOpen != null) items(conflicts.entries.toList(), key = { "draft-${it.key}" }) { (token, text) ->
+                    Column(Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
+                        Text(stringResource(R.string.tablet_note_changed), color = MaterialTheme.colorScheme.error)
+                        Text(text, maxLines = 4, overflow = TextOverflow.Ellipsis)
+                        TextButton(onClick = { context.writeClipboardText(text) }) { Text(stringResource(R.string.copy)) }
+                        TextButton(onClick = { repository.setConflict(token, null) }) { Text(stringResource(R.string.tablet_discard)) }
+                        Button(onClick = {
+                            scope.launch {
+                                try {
+                                    repository.saveConflict(token)
+                                } catch (cancelled: CancellationException) {
+                                    throw cancelled
+                                } catch (_: Exception) {
+                                    Toast.makeText(context, R.string.workspace_editor_save_failed, Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                        }) { Text(stringResource(R.string.tablet_save_as_note)) }
+                    }
+                }
+                if (visibleNotes.isEmpty() && (onOpen == null || conflicts.isEmpty())) {
                     item {
                         Text(stringResource(R.string.note_empty), Modifier.fillMaxWidth().padding(8.dp),
                             style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -435,16 +677,22 @@ private fun NoteRows(
                     fun toggle() {
                         if (!selected.remove(note.id)) selected.add(note.id)
                     }
+                    val open = note.id == openedId
+                    val row = Modifier.fillMaxWidth().heightIn(min = 44.dp)
                     Row(
-                        Modifier.fillMaxWidth().heightIn(min = 44.dp).clickable(enabled = !preparing) {
-                            if (onOpen != null) onOpen(note.id) else toggle()
-                        },
+                        if (onOpen == null) row.clickable(enabled = !preparing) { toggle() }
+                        else row.then(
+                            if (open) Modifier.background(MaterialTheme.colorScheme.secondaryContainer, MaterialTheme.shapes.small)
+                            else Modifier
+                        ).selectable(open, enabled = !preparing) { onOpen(note.id) },
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         if (onPaste != null) Checkbox(checked, onCheckedChange = { toggle() }, enabled = !preparing)
                         Text(
                             noteTitle(note.content), Modifier.weight(1f).padding(vertical = 8.dp),
                             maxLines = 1, overflow = TextOverflow.Ellipsis,
+                            style = if (open) MaterialTheme.typography.titleSmall else MaterialTheme.typography.bodyMedium,
+                            color = if (open) MaterialTheme.colorScheme.onSecondaryContainer else LocalContentColor.current,
                         )
                         if (onOpen != null) {
                             TextButton(onClick = { scope.launch { repository.setPinned(note.id, !note.pinned) } }) {
@@ -485,17 +733,33 @@ private fun NoteEditor(
     state: NoteEditorState,
     onClose: () -> Unit,
     onSendToAi: (String) -> Unit,
+    tablet: TabletState? = null,
+    floating: Boolean = false,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    DisposableEffect(repository, state) {
-        repository.editorOpened(state, state.storedId)
-        onDispose {
-            state.flush()
-            repository.editorClosed(state)
+    var readingOpen by remember(state) { mutableStateOf(false) }
+    var readingViewport by remember(state) { mutableStateOf(IntSize.Zero) }
+    if (readingOpen) ReadingPanel(
+        ReadingScene.NOTE, state.textState.readingSample(state.position.lineStart),
+        viewport = if (tablet?.rightVisible == false || state.conflict) IntSize.Zero else readingViewport,
+    ) { readingOpen = false }
+    DisposableEffect(state) {
+        state.attach()
+        onDispose { state.release() }
+    }
+    if ((tablet == null || tablet.rightVisible) && !state.conflict) {
+        LifecycleResumeEffect(state) {
+            state.interactive = true
+            repository.editorOpened(state, state.storedId)
+            onPauseOrDispose {
+                state.flush()
+                state.interactive = false
+                repository.editorClosed(state)
+            }
         }
     }
-    if (state.appendOpen) {
+    if (state.appendOpen && !state.conflict) {
         NoteAppendPicker(state.content, onClose = { state.appendOpen = false })
         return
     }
@@ -503,11 +767,17 @@ private fun NoteEditor(
         Column(Modifier.fillMaxSize()) {
             WorkspaceMarkdownEditor(
                 state = state.textState,
+                scene = ReadingScene.NOTE,
+                onViewport = if (floating) null else { size -> readingViewport = size },
                 markdown = true,
                 showToolbar = false,
                 formatKind = WorkspaceFormatKind.MARKDOWN,
                 placeholder = { Text(stringResource(R.string.note_markdown)) },
                 onSourceChange = state::save,
+                active = tablet == null || tablet.rightBack,
+                readOnly = state.busy || state.conflict,
+                position = state.position,
+                onQuote = tablet?.boundQuote(),
                 flushController = state.flushController,
                 modifier = Modifier.fillMaxWidth().weight(1f).then(
                     if (LocalFinishes.current.control == null) Modifier.clip(MaterialTheme.shapes.medium)
@@ -515,7 +785,7 @@ private fun NoteEditor(
                 ),
             )
         }
-        if (state.actionsOpen) {
+        if (state.actionsOpen && !state.conflict) {
             NotePrompt(stringResource(R.string.note_actions), onDismiss = { state.actionsOpen = false }) {
                 Column(Modifier.fillMaxWidth()) {
                     TextButton(onClick = {
@@ -525,18 +795,21 @@ private fun NoteEditor(
                         Toast.makeText(context, R.string.copied, Toast.LENGTH_SHORT).show()
                     }) { Text(stringResource(R.string.copy)) }
                     TextButton(onClick = {
-                        val text = state.content
                         state.actionsOpen = false
                         scope.launch {
-                            repository.flush(state.id)
-                            onSendToAi(text)
+                            if (state.finish()) onSendToAi(state.textState.text.toString())
                         }
                     }) { Text(stringResource(R.string.note_send_ai)) }
                     TextButton(onClick = {
-                        state.flush()
                         state.actionsOpen = false
-                        state.appendOpen = true
+                        scope.launch {
+                            if (state.finish()) state.appendOpen = true
+                        }
                     }) { Text(stringResource(R.string.note_append)) }
+                    if (!floating) TextButton(onClick = {
+                        state.actionsOpen = false
+                        readingOpen = true
+                    }) { Text(stringResource(R.string.reading_appearance)) }
                     TextButton(onClick = {
                         state.flush()
                         state.actionsOpen = false
@@ -545,16 +818,40 @@ private fun NoteEditor(
                 }
             }
         }
-        if (state.confirmDelete) {
+        if (state.conflict) {
+            NotePrompt(stringResource(R.string.tablet_note_changed)) {
+                TextButton(onClick = { context.writeClipboardText(state.textState.text.toString()) }) { Text(stringResource(R.string.copy)) }
+                TextButton(enabled = !state.busy, onClick = {
+                    state.discard()
+                    onClose()
+                }) { Text(stringResource(R.string.tablet_discard)) }
+                Button(enabled = !state.busy, onClick = {
+                    scope.launch {
+                        try {
+                            if (state.saveCopy()) onClose()
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: Exception) {
+                            Toast.makeText(context, R.string.workspace_editor_save_failed, Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                }) { Text(stringResource(R.string.tablet_save_as_note)) }
+            }
+        }
+        if (state.confirmDelete && !state.conflict) {
             NotePrompt(stringResource(R.string.note_delete_confirm), onDismiss = { state.confirmDelete = false }) {
                 TextButton(onClick = { state.confirmDelete = false }) { Text(stringResource(R.string.common_cancel)) }
                 Button(onClick = {
                     state.flush()
                     state.confirmDelete = false
                     scope.launch {
-                        repository.flush(state.id)
-                        repository.delete(state.id)
-                        onClose()
+                        try {
+                            if (state.delete()) onClose()
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: Exception) {
+                            Toast.makeText(context, R.string.workspace_editor_save_failed, Toast.LENGTH_SHORT).show()
+                        }
                     }
                 }) { Text(stringResource(R.string.delete)) }
             }

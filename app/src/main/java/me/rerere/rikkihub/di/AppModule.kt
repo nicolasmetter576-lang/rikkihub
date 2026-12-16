@@ -303,9 +303,13 @@ val appModule = module {
         )
     }
 
+    single { me.rerere.rikkihub.data.projects.ProjectStore(get(), get(), get(), get<AppScope>()) }
+    single(createdAtStart = true) { me.rerere.rikkihub.data.vault.WorkVault(get(), get()) }
     single { get<ChatToolFactory>().approvals }
     single {
         ChatToolFactory(
+            projects = get(),
+            workVault = get(),
             memoryRepository = get(),
             conversationRepository = get(),
             localTools = get(),
@@ -528,6 +532,7 @@ val appModule = module {
 
     single {
         ChatService(
+            projects = get(),
             context = get(),
             appScope = get(),
             appEventBus = get(),

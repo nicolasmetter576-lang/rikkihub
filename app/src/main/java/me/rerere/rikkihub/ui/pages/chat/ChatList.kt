@@ -74,6 +74,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.foundation.layout.widthIn
+import me.rerere.rikkihub.ui.context.LocalTablet
+import me.rerere.rikkihub.ui.context.MaterialPage
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.ui.graphics.Color
@@ -103,7 +106,7 @@ import me.rerere.ai.ui.UIMessage
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.cli.displayModelOrNull
 import me.rerere.rikkihub.data.datastore.Settings
-import me.rerere.rikkihub.data.datastore.getAssistantById
+import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.data.model.Conversation
 import me.rerere.rikkihub.data.model.MessageNode
 import me.rerere.rikkihub.service.ChatError
@@ -115,7 +118,6 @@ import me.rerere.rikkihub.ui.components.ui.ErrorCardsDisplay
 import me.rerere.rikkihub.ui.components.ui.AlertDialog
 import me.rerere.rikkihub.ui.components.ui.ListSelectableItem
 import me.rerere.rikkihub.ui.components.ui.RabbitLoadingIndicator
-import me.rerere.rikkihub.ui.hooks.ImeLazyListAutoScroller
 import me.rerere.rikkihub.ui.theme.ChatFontProvider
 import me.rerere.rikkihub.utils.plus
 import kotlin.math.roundToInt
@@ -123,6 +125,8 @@ import kotlin.uuid.Uuid
 import androidx.compose.runtime.CompositionLocalProvider
 import me.rerere.rikkihub.data.workspace.workspaceImageContext
 import me.rerere.rikkihub.ui.context.LocalWorkspaceImages
+import me.rerere.rikkihub.ui.theme.LocalReadingColors
+import me.rerere.rikkihub.ui.theme.ReadingTheme
 
 private const val TAG = "ChatList"
 private const val LoadingIndicatorKey = "LoadingIndicator"
@@ -132,6 +136,7 @@ private const val ScrollBottomKey = "ScrollBottomKey"
 fun ChatList(
     innerPadding: PaddingValues,
     conversation: Conversation,
+    assistant: Assistant?,
     state: LazyListState,
     loading: Boolean,
     replyMessageId: Uuid? = null,
@@ -162,7 +167,7 @@ fun ChatList(
     acceptsCompanionReport: ((String) -> Boolean)? = null,
 ) {
     // 消息里写成工作区路径的图片（/workspace/out.png）要到这个会话的工作区里去读
-    val workspaceId = settings.getAssistantById(conversation.assistantId)?.workspaceId?.toString()
+    val workspaceId = assistant?.workspaceId?.toString()
     val workspaceImages = remember(workspaceId, conversation.workspaceCwd, conversation.workspaceCwdScoped) {
         workspaceImageContext(workspaceId, conversation.workspaceCwd, conversation.workspaceCwdScoped)
     }
@@ -215,6 +220,7 @@ fun ChatList(
                 )
             } else {
                 ChatListNormal(
+                    assistant = assistant,
                     innerPadding = innerPadding,
                     conversation = conversation,
                     state = state,
@@ -276,6 +282,7 @@ internal fun conversationFindHits(nodes: List<MessageNode>, query: String): List
 private fun ChatListNormal(
     innerPadding: PaddingValues,
     conversation: Conversation,
+    assistant: Assistant?,
     state: LazyListState,
     loading: Boolean,
     replyMessageId: Uuid? = null,
@@ -332,11 +339,13 @@ private fun ChatListNormal(
     val density = LocalDensity.current
     val activity = LocalContext.current as? me.rerere.rikkihub.RouteActivity
 
+    val window = LocalTablet.current
     DisposableEffect(Unit) {
         val listener: (Boolean) -> Boolean = { isVolumeUp ->
             val latestSettings = settingsState
             val latestInnerPadding = innerPaddingState
-            if (latestSettings.displaySetting.enableVolumeKeyScroll) {
+            if (latestSettings.displaySetting.enableVolumeKeyScroll && (window == null ||
+                    window.chatVisible && !window.rightBack && window.activeChatId == conversationUpdated.id)) {
                 val bottomPaddingPx = with(density) {
                     (32.dp + latestInnerPadding.calculateBottomPadding()).toPx()
                 }
@@ -375,9 +384,6 @@ private fun ChatListNormal(
     }
     BackHandler(enabled = selecting && exportMessages.isEmpty(), onBack = ::exitSelection)
 
-    // 自动跟随键盘滚动
-    ImeLazyListAutoScroller(lazyListState = state)
-
     // 对话大小警告对话框
     val sizeInfo = rememberConversationSizeInfo(conversation)
     var showSizeWarningDialog by rememberSaveable(conversation.id) { mutableStateOf(true) }
@@ -391,7 +397,7 @@ private fun ChatListNormal(
     // 定稿锁：这个对话的回复动了锁定内容时，在那条回复下面显示一张卡片
     val bookHistory = org.koin.compose.koinInject<me.rerere.rikkihub.data.book.history.BookHistory>()
     val navController = me.rerere.rikkihub.ui.context.LocalNavController.current
-    val lockWorkspace = settings.assistants.firstOrNull { it.id == conversation.assistantId }?.workspaceId?.toString()
+    val lockWorkspace = assistant?.workspaceId?.toString()
     val lockNotices by remember(lockWorkspace, conversation.id) {
         lockWorkspace?.let { bookHistory.conversationNotices(it, conversation.id.toString()) } ?: kotlinx.coroutines.flow.flowOf(emptyMap())
     }.collectAsStateWithLifecycle(emptyMap())
@@ -420,9 +426,6 @@ private fun ChatListNormal(
     }.collectAsStateWithLifecycle(emptyList())
     val byReply = remember(reviews) { reviews.groupBy { it.anchor } }
     val turnScope = androidx.compose.runtime.rememberCoroutineScope()
-    val assistant = remember(settings.assistants, conversation.assistantId) {
-        settings.getAssistantById(conversation.assistantId)
-    }
     val modelsById = remember(settings.providers) {
         buildMap<Uuid, Model> {
             settings.providers.forEach { provider ->
@@ -546,7 +549,15 @@ private fun ChatListNormal(
                         Unit
                     }
                 }
-                Column {
+                val tablet = LocalTablet.current
+                val parts = node.currentMessage.parts
+                val roomy = remember(parts) {
+                    parts.any { part ->
+                        part !is me.rerere.ai.ui.UIMessagePart.Text || part.text.contains("```") ||
+                            part.text.contains("|") || part.text.contains("![")
+                    }
+                }
+                Column(if (tablet?.permanentList == true && !roomy) Modifier.widthIn(max = 680.dp) else Modifier) {
                     ListSelectableItem(
                         key = nodeId,
                         onSelectChange = handleSelectChange,
@@ -604,7 +615,12 @@ private fun ChatListNormal(
                                 onClearTranslation = onClearTranslation,
                                 onToolApproval = onToolApproval,
                                 onToolAnswer = onToolAnswer,
-                                onPreviewWorkspaceFile = onPreviewWorkspaceFile,
+                                onPreviewWorkspaceFile = if (tablet?.enabled == true && assistant?.workspaceId != null) {
+                                    { path -> tablet.open(MaterialPage.Preview(
+                                        conversation.id.toString(), assistant.id.toString(), assistant.workspaceId.toString(),
+                                        path, workspaceCwd, workspaceCwdScoped, node.currentMessage.id.toString(),
+                                    )) }
+                                } else onPreviewWorkspaceFile,
                                 onOpenContextBreakdown = onOpenContextBreakdown?.let { open -> { open(node.currentMessage.id) } },
                                 workspaceCwd = workspaceCwd,
                                 workspaceCwdScoped = workspaceCwdScoped,
@@ -670,7 +686,7 @@ private fun ChatListNormal(
                             Text(
                                 text = stringResource(R.string.cli_system_prompt_restarts_hint),
                                 style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                color = LocalReadingColors.current?.ink ?: MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp),
                             )
                         }
@@ -694,7 +710,7 @@ private fun ChatListNormal(
                             Text(
                                 text = processingStatus ?: "",
                                 style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                color = LocalReadingColors.current?.ink ?: MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
                     }
@@ -857,7 +873,8 @@ private fun extractMatchingSnippet(
 private fun buildHighlightedText(
     text: String,
     query: String,
-    highlightColor: Color
+    highlightColor: Color,
+    highlightInk: Color,
 ): AnnotatedString {
     if (query.isBlank()) {
         return AnnotatedString(text)
@@ -875,7 +892,7 @@ private fun buildHighlightedText(
             withStyle(
                 style = SpanStyle(
                     background = highlightColor,
-                    color = Color.Black
+                    color = highlightInk,
                 )
             ) {
                 append(text.substring(index, index + query.length))
@@ -973,7 +990,7 @@ private fun ChatListPreview(
             Text(
                 text = stringResource(R.string.chat_find_match_count, total),
                 style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                color = LocalReadingColors.current?.ink ?: MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(horizontal = 24.dp),
             )
         }
@@ -1001,44 +1018,54 @@ private fun ChatListPreview(
                         ),
                     horizontalAlignment = if (isUser) Alignment.End else Alignment.Start,
                 ) {
-                    Surface(
-                        shape = MaterialTheme.shapes.medium,
-                        color = if (isUser) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.secondaryContainer,
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .clickable {
-                                    onJumpToMessage(originalIndex, debouncedQuery.trim())
-                                }
-                                .padding(horizontal = 8.dp, vertical = 6.dp),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.CenterVertically
+                    val paper = LocalReadingColors.current
+                    ReadingTheme(paper) {
+                        val colors = MaterialTheme.colorScheme
+                        Surface(
+                            shape = MaterialTheme.shapes.medium,
+                            color = when {
+                                paper != null -> if (isUser) colors.secondaryContainer else colors.surfaceContainer
+                                isUser -> colors.primaryContainer
+                                else -> colors.secondaryContainer
+                            },
                         ) {
-                            val highlightColor = MaterialTheme.colorScheme.tertiaryContainer
-                            val highlightedText = remember(debouncedQuery, message) {
-                                val fullText = message.toText().trim().ifBlank { "[...]" }
-                                val title = message.title
-                                // 有每轮标题就显示标题；只有正文命中时才显示正文里命中的那段
-                                val messageText = if (title != null && (debouncedQuery.isBlank() ||
-                                        title.contains(debouncedQuery, ignoreCase = true) ||
-                                        !fullText.contains(debouncedQuery, ignoreCase = true))
-                                ) {
-                                    title
-                                } else {
-                                    extractMatchingSnippet(text = fullText, query = debouncedQuery)
+                            Row(
+                                modifier = Modifier
+                                    .clickable {
+                                        onJumpToMessage(originalIndex, debouncedQuery.trim())
+                                    }
+                                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                val highlightColor = colors.tertiaryContainer
+                                val highlightInk = paper?.selectedInk ?: Color.Black
+                                val highlightedText = remember(debouncedQuery, message, highlightColor, highlightInk) {
+                                    val fullText = message.toText().trim().ifBlank { "[...]" }
+                                    val title = message.title
+                                    // 有每轮标题就显示标题；只有正文命中时才显示正文里命中的那段
+                                    val messageText = if (title != null && (debouncedQuery.isBlank() ||
+                                            title.contains(debouncedQuery, ignoreCase = true) ||
+                                            !fullText.contains(debouncedQuery, ignoreCase = true))
+                                    ) {
+                                        title
+                                    } else {
+                                        extractMatchingSnippet(text = fullText, query = debouncedQuery)
+                                    }
+                                    buildHighlightedText(
+                                        text = messageText,
+                                        query = debouncedQuery,
+                                        highlightColor = highlightColor,
+                                        highlightInk = highlightInk,
+                                    )
                                 }
-                                buildHighlightedText(
-                                    text = messageText,
-                                    query = debouncedQuery,
-                                    highlightColor = highlightColor
+                                Text(
+                                    text = highlightedText,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
                             }
-                            Text(
-                                text = highlightedText,
-                                style = MaterialTheme.typography.bodyMedium,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
                         }
                     }
                 }

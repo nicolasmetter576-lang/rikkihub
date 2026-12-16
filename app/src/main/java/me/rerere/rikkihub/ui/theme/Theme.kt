@@ -4,6 +4,7 @@ import android.os.Build
 import androidx.compose.foundation.LocalOverscrollFactory
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.LocalTonalElevationEnabled
 import androidx.compose.material3.MaterialExpressiveTheme
@@ -25,6 +26,7 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
 import kotlinx.serialization.Serializable
+import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.ui.hooks.rememberAmoledDarkMode
 import me.rerere.rikkihub.ui.hooks.rememberAmoledStrongMode
 import me.rerere.rikkihub.ui.hooks.rememberCurrentColorMode
@@ -57,6 +59,40 @@ enum class ColorMode {
 }
 
 @Composable
+internal fun rememberInterfaceColors(
+    settings: Settings,
+    design: InterfaceDesign,
+    darkTheme: Boolean,
+    amoledDarkMode: Boolean,
+    amoledStrong: Boolean,
+): ColorScheme {
+    val colorScheme = when {
+        settings.dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
+            val context = LocalContext.current
+            remember(context, LocalConfiguration.current, darkTheme) {
+                if (darkTheme) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
+            }
+        }
+        else -> remember(settings.themeId, settings.customThemes, darkTheme) {
+            val theme = findThemeById(settings.themeId, settings.customThemes)
+                ?: findPresetTheme(settings.themeId)
+            theme.getColorScheme(dark = darkTheme)
+        }
+    }
+    return remember(design, darkTheme, amoledDarkMode, amoledStrong, colorScheme) {
+        val palette = design.palette(colorScheme, darkTheme)
+        when {
+            amoledStrong -> palette.toAmoledStrong()
+            darkTheme && amoledDarkMode -> palette.copy(
+                background = AmoledBlack,
+                surface = AmoledBlack,
+            )
+            else -> palette
+        }
+    }
+}
+
+@Composable
 fun RikkihubTheme(
     colorMode: ColorMode = rememberCurrentColorMode(),
     content: @Composable () -> Unit
@@ -72,32 +108,9 @@ fun RikkihubTheme(
     val amoledStrongMode by rememberAmoledStrongMode()
     val amoledStrong = darkTheme && amoledDarkMode && amoledStrongMode
 
-    val colorScheme = when {
-        settings.dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
-            val context = LocalContext.current
-            remember(context, LocalConfiguration.current, darkTheme) {
-                if (darkTheme) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
-            }
-        }
-        else -> remember(settings.themeId, settings.customThemes, darkTheme) {
-            val theme = findThemeById(settings.themeId, settings.customThemes)
-                ?: findPresetTheme(settings.themeId)
-            theme.getColorScheme(dark = darkTheme)
-        }
-    }
     val appearance = settings.appearance
     val design = interfaceDesigns.firstOrNull { it.id == appearance.design } ?: interfaceDesigns.first()
-    val colorSchemeConverted = remember(design, darkTheme, amoledDarkMode, amoledStrong, colorScheme) {
-        val palette = design.palette(colorScheme, darkTheme)
-        when {
-            amoledStrong -> palette.toAmoledStrong()
-            darkTheme && amoledDarkMode -> palette.copy(
-                background = AmoledBlack,
-                surface = AmoledBlack,
-            )
-            else -> palette
-        }
-    }
+    val colorSchemeConverted = rememberInterfaceColors(settings, design, darkTheme, amoledDarkMode, amoledStrong)
     val iconPack = iconPacks.firstOrNull { it.id == appearance.icons }
         ?: iconPacks.first { it.id == design.defaultIcons }
     val finishes = remember(design, colorSchemeConverted, darkTheme, amoledStrong) {
@@ -111,7 +124,7 @@ fun RikkihubTheme(
     val activity = view.context.getActivity()
     // 浮窗用 Application Context 承载，没有可更新系统栏的 Activity。
     if (!view.isInEditMode && activity != null) {
-        DisposableEffect(view, activity, darkTheme) {
+        DisposableEffect(view, activity, darkTheme, LocalConfiguration.current.orientation) {
             val window = activity.window
             val controller = WindowCompat.getInsetsController(window, view)
             val previousLightStatusBars = controller.isAppearanceLightStatusBars

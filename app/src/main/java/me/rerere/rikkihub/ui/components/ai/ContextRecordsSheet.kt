@@ -86,6 +86,7 @@ fun ContextRecordsSheet(
     initialRole: String = "main",
     onInspectRole: ((String) -> Unit)? = null,
     agy: Boolean = false,
+    onOpenWork: (() -> Unit)? = null,
 ) {
     var pendingCascadeRecord by remember { mutableStateOf<ContextCheckpointRecord?>(null) }
     var showClearConfirm by remember { mutableStateOf(false) }
@@ -128,6 +129,14 @@ fun ContextRecordsSheet(
                     ),
                     modifier = Modifier.weight(1f),
                 )
+                if (onOpenWork != null) {
+                    androidx.compose.material3.IconButton(
+                        onClick = onOpenWork,
+                        modifier = Modifier.size(38.dp).testTag("context_open_work"),
+                    ) {
+                        me.rerere.rikkihub.ui.theme.GlyphIcon(me.rerere.rikkihub.ui.theme.Glyphs.Work)
+                    }
+                }
                 TextButton(
                     onClick = { showClearConfirm = true },
                     enabled = canClear && !isBusy,

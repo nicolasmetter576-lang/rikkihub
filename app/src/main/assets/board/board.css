@@ -49,6 +49,7 @@ body.mode-tray { padding: 10px 10px 24px; min-height: 100%; }
 body.mode-float { padding: 8px; }
 body.mode-dock { padding: 7px 26px 5px 10px; overflow: hidden; }
 body.mode-dock.dock-bare { padding: 4px 6px; }
+body.mode-dock.dock-pane { overflow-y: auto; padding: 12px; }
 body.mode-background { overflow: hidden; pointer-events: none; box-sizing: border-box; min-height: 100vh; padding: 12px; display: flex; flex-direction: column; justify-content: center; }
 body.paused *, body.paused *::before, body.paused *::after { animation-play-state: paused !important; transition: none !important; }
 

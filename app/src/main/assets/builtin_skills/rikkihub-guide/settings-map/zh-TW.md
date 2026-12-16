@@ -7,6 +7,7 @@ A path reads: 設定 › <page> › <item>. `##` headings are the groups on the 
 
 - 主題
   - 介面設計
+  - 讀寫外觀
   - 圖示套件
   - 自訂圖示
   - 顏色模式
@@ -133,6 +134,7 @@ A path reads: 設定 › <page> › <item>. `##` headings are the groups on the 
 - CC偽裝配置
 - 快取保活
 - 工作區 CLI
+  - 核對 CLI 規則
   - 預設審批方式
   - 共享 CLI 執行環境（未綁工作區純聊用）
   - 新工作階段附帶先前的聊天

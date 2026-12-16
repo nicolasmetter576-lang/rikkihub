@@ -67,7 +67,7 @@ fun SettingRootPrivilegePage() {
         containerColor = LocalFinishes.current.linen,
     ) { padding ->
         LazyColumn(
-            state = rememberSettingSearchListState(),
+            state = rememberSettingSearchListState(Screen.SettingRootPrivilege),
             modifier = Modifier.fillMaxSize(),
             contentPadding = padding + PaddingValues(AppSpacing.sm),
             verticalArrangement = Arrangement.spacedBy(AppSpacing.sm),

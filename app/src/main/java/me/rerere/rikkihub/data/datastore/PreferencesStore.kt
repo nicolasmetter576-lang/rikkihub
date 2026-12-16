@@ -1,6 +1,7 @@
 package me.rerere.rikkihub.data.datastore
 
 import me.rerere.rikkihub.ui.theme.Appearance
+import me.rerere.rikkihub.ui.theme.fromStorage
 import me.rerere.rikkihub.data.ai.ProviderSpendLimit
 import android.content.Context
 import android.util.Log
@@ -620,7 +621,7 @@ class SettingsStore private constructor(
         runCatching { JsonInstant.decodeFromString(PromptTemplateListSerializer, it) }.getOrDefault(emptyList())
     }
     private val appearanceMemo = RawJsonMemo<Appearance> { raw ->
-        runCatching { JsonInstant.decodeFromString<Appearance>(raw) }.getOrDefault(Appearance())
+        runCatching { JsonInstant.decodeFromString<Appearance>(raw).fromStorage() }.getOrDefault(Appearance())
     }
     private val ledgerMemo = RawJsonMemo<SettingsLedger> { JsonInstant.decodeFromString(it) }
 
@@ -1001,7 +1002,7 @@ class SettingsStore private constructor(
             expected = ExpectedVersions.EMPTY,
             requestFingerprint = "",
             replaceAll = true,
-        ) { settings }
+        ) { settings.copy(appearance = settings.appearance.fromStorage()) }
     }
 
     /**
@@ -1522,7 +1523,7 @@ class SettingsStore private constructor(
         assistantId: Uuid,
         libraryEntryIds: Set<Uuid>,
         lorebookIds: Set<Uuid>,
-        quickMessageIds: Set<Uuid> = emptySet(),
+        quickMessageIds: Set<Uuid>? = emptySet(),
         /** null = 不改（旧网页端不发这个字段）。 */
         diceIds: Set<Uuid>? = null,
     ) {
@@ -1533,7 +1534,7 @@ class SettingsStore private constructor(
                         assistant.copy(
                             libraryEntryIds = libraryEntryIds,
                             lorebookIds = lorebookIds,
-                            quickMessageIds = quickMessageIds,
+                            quickMessageIds = quickMessageIds ?: assistant.quickMessageIds,
                             diceIds = diceIds ?: assistant.diceIds,
                         )
                     } else {
@@ -1741,7 +1742,7 @@ data class DisplaySetting(
     // buttons (the name is from when that meant two rows), and the button order by stable id
     // (WorkspaceEditorToolbarItem.id; empty = default order, missing ids appended).
     val workspaceEditorToolbarDoubleRow: Boolean = false,
-    // Buttons per row in multi-row mode; read through WorkspaceEditorToolbar's clamp (3..16).
+    // Buttons per row in multi-row mode; clamped by WorkspaceEditorToolbar.
     val workspaceEditorToolbarPerRow: Int = 8,
     // The toolbar (with the find bar) below the text, next to the keyboard, instead of above it.
     val workspaceEditorToolbarAtBottom: Boolean = false,
@@ -1886,6 +1887,24 @@ fun Settings.getAssistantById(id: Uuid): Assistant? {
 
 fun Settings.getQuickMessagesOfAssistant(assistant: Assistant) =
     quickMessages.filter { it.id in assistant.quickMessageIds }
+
+internal fun Settings.withQuickMessageEnabled(assistantId: Uuid, messageId: Uuid, enabled: Boolean): Settings =
+    copy(assistants = assistants.map { assistant ->
+        if (assistant.id != assistantId || (messageId in assistant.quickMessageIds) == enabled) assistant
+        else assistant.copy(quickMessageIds = if (enabled) assistant.quickMessageIds + messageId else assistant.quickMessageIds - messageId)
+    })
+
+internal fun Settings.replaceQuickMessage(
+    original: QuickMessage,
+    owners: Set<Uuid>,
+    replacement: QuickMessage?,
+): Settings? {
+    if (original !in quickMessages ||
+        assistants.filter { original.id in it.quickMessageIds }.mapTo(mutableSetOf()) { it.id } != owners
+    ) return null
+    // SettingsStore also drops references to deleted messages during normalization.
+    return copy(quickMessages = quickMessages.mapNotNull { if (it.id == original.id) replacement else it })
+}
 
 fun Settings.getSelectedTTSProvider(): TTSProviderSetting? {
     return selectedTTSProviderId?.let { id ->

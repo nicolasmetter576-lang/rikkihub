@@ -34,7 +34,7 @@ class WorkspaceWriteEntriesTest {
         "workspace/src/main/java/me/rerere/workspace/WorkspaceArchiveExtractor.kt" to 5, // 只新建
         "workspace/src/main/java/me/rerere/workspace/WorkspaceBatchDelete.kt" to 3, // 已通知
         "workspace/src/main/java/me/rerere/workspace/WorkspaceDeviceFileAccess.kt" to 1, // 设备目录
-        "workspace/src/main/java/me/rerere/workspace/WorkspaceFileSystem.kt" to 15, // 已通知；新建与导入不覆盖
+        "workspace/src/main/java/me/rerere/workspace/WorkspaceFileSystem.kt" to 20, // 成果投射先写临时文件，覆盖前通知并复核旧哈希，新建不覆盖，删除走原有通知。
         "workspace/src/main/java/me/rerere/workspace/WorkspaceManager.kt" to 3, // 删整个工作区、临时目录（其余委托 WorkspaceSafeDelete）
         "workspace/src/main/java/me/rerere/workspace/WorkspaceRuntimeTxn.kt" to 4, // 共享/独立 linux/ 原子目录切换与事务恢复
         "workspace/src/main/java/me/rerere/workspace/WorkspaceSafeDelete.kt" to 5, // 符号链接安全递归删工具（FILES 调用方已通知）
@@ -44,7 +44,7 @@ class WorkspaceWriteEntriesTest {
         "workspace/src/main/java/me/rerere/workspace/WorkspaceUrlHandoff.kt" to 3, // cacheDir 内 URL 移交令牌文件
         "workspace/src/main/java/me/rerere/workspace/ssh/RoutingWorkspaceBackend.kt" to 1, // 跨后端传输的暂存目录清理，落盘走目标 backend 的 importFromHost
         "workspace/src/main/java/me/rerere/workspace/ssh/SshFolderTransfer.kt" to 12, // 转为本地的暂存区与基线文件、外部临时文件；同步回电脑改手机 files/ 的冲突改名、拉回覆盖、删除均先 WorkspaceChanges.notify
-        "workspace/src/main/java/me/rerere/workspace/ssh/SshWorkspaceBackend.kt" to 11, // 非作品直连 SFTP 临时文件与压缩/解压/复制 staging；下载到外部临时文件（作品镜像与转为本地共用）
+        "workspace/src/main/java/me/rerere/workspace/ssh/SshWorkspaceBackend.kt" to 12, // 非作品直连 SFTP 临时文件及导入导出。成果投射先校验临时文件与目标摘要，作品走镜像路径。
         "workspace/src/main/java/me/rerere/workspace/ssh/SyncedBookSshBackend.kt" to 21, // 拉取/单文件轮询流式落外部临时文件再替换镜像：删除/覆盖前经 beforePullReplaces 让历史补存当前版，事后 onRemotePulled 扫描；外部临时文件、未推送拒写回滚备份与空目录恢复、同步状态文件失效与冲突符号链接清理
     )
 

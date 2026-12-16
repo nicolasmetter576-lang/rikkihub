@@ -56,6 +56,7 @@ import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Cancel01
 import me.rerere.hugeicons.stroke.DragDropVertical
 import me.rerere.rikkihub.R
+import me.rerere.rikkihub.Screen
 import me.rerere.rikkihub.data.ai.tuiqiao.TuiqiaoConfig
 import me.rerere.rikkihub.data.ai.tuiqiao.TuiqiaoExplanation
 import me.rerere.rikkihub.data.ai.tuiqiao.TuiqiaoMode
@@ -90,7 +91,7 @@ fun SettingTuiqiaoPage(vm: SettingVM = koinViewModel()) {
         containerColor = LocalFinishes.current.linen,
     ) { contentPadding ->
         LazyColumn(
-            state = rememberSettingSearchListState(),
+            state = rememberSettingSearchListState(Screen.SettingTuiqiao),
             modifier = Modifier.fillMaxSize(),
             contentPadding = contentPadding + PaddingValues(8.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),

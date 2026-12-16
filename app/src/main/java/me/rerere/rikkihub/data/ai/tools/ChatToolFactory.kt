@@ -1,5 +1,8 @@
 package me.rerere.rikkihub.data.ai.tools
 
+import me.rerere.rikkihub.data.projects.ProjectStore
+import me.rerere.rikkihub.data.projects.projectAccess
+import me.rerere.rikkihub.data.vault.WorkVault
 import android.app.ActivityManager
 import android.content.Context
 import kotlinx.coroutines.currentCoroutineContext
@@ -112,6 +115,8 @@ class ChatToolFactory(
     private val usageRecorder: UsageRecorder? = null,
     private val boards: BoardRepository? = null,
     private val boardWorker: BoardWorker? = null,
+    private val projects: ProjectStore? = null,
+    private val workVault: WorkVault? = null,
 ) {
     private val workspaceReminderTransformer = WorkspaceReminderTransformer(workspaceRepository)
     internal val approvals = SpecialistApprovals()
@@ -500,6 +505,14 @@ class ChatToolFactory(
             ?.applyBuiltinOverrides(overrides, nonWorkspacePlaceholders + CreatorToolSurface.placeholders(), texts = toolTexts)
             .orEmpty()
 
+        val project = projects?.projectAccess(conversation)
+        val projectTools = if (project == null || conversation == null) emptyList() else {
+            val occupied = (headTools + workspaceTools + skillTools + mcpToolList + creatorTools).mapTo(hashSetOf()) { it.name }
+            (listOf(project.tool()) + vaultTools(conversation)).filterNot { it.name in occupied }.map(project::scoped)
+        }
+        val projectIdentity = if (project == null) emptyMap() else projectTools.associate { tool ->
+            tool.name to { _: JsonElement -> "${project.identity}:${tool.name}" }
+        }
         val wsEntity = workspaceSlice?.workspaceEntity
         val codemodeMode = wsEntity?.resolvedCodemodeMode ?: CodemodeMode.OFF
         if (wsEntity == null || !wsEntity.filesReady || codemodeMode == CodemodeMode.OFF) {
@@ -511,14 +524,14 @@ class ChatToolFactory(
             ordinaryTools.forEach { tool ->
                 CreatorToolNamespace.requireOrdinaryWireName(tool.name)
             }
-            val tools = ordinaryTools + creatorTools
+            val tools = ordinaryTools + creatorTools + projectTools
             checkForbiddenNameConflicts(tools, workspaceSlice?.forbidden)
             val toolCategories = buildMap {
                 headTools.forEach { put(it.name, ToolCategory.LOCAL) }
                 workspaceTools.forEach { put(it.name, ToolCategory.WORKSPACE) }
                 skillTools.forEach { put(it.name, ToolCategory.SKILLS) }
                 mcpToolList.forEach { put(it.name, ToolCategory.MCP) }
-                creatorTools.forEach { put(it.name, ToolCategory.LOCAL) }
+                (creatorTools + projectTools).forEach { put(it.name, ToolCategory.LOCAL) }
             }
             return ChatToolSnapshot(
                 tools = tools,
@@ -533,11 +546,12 @@ class ChatToolFactory(
                     availableToolNames = finalWorkspaceToolNames,
                 ),
                 isCurrent = {
-                    dispatchCurrent() && (workspaceSlice?.isCurrent?.invoke() ?: true) &&
+                    dispatchCurrent() && project?.current() != false && (workspaceSlice?.isCurrent?.invoke() ?: true) &&
                         settingsStore.settingsFlow.value.toolOverrides == overrides &&
                         mcpManager.getLiveTools(assistant) == mcpRawEntries
                 },
-                collaborationIdentities = dispatchIdentities() + mcpIdentities + skillIdentities,
+                collaborationIdentities = projectIdentity + dispatchIdentities() + mcpIdentities + skillIdentities,
+                projectAccess = project,
                 workerRoles = workerRoles,
                 texts = toolTexts,
                 globalTexts = globalTexts,
@@ -715,7 +729,7 @@ class ChatToolFactory(
         ordinaryTools.forEach { tool ->
             CreatorToolNamespace.requireOrdinaryWireName(tool.name)
         }
-        val tools = ordinaryTools + creatorTools
+        val tools = ordinaryTools + creatorTools + projectTools
         checkForbiddenNameConflicts(tools, workspaceSlice.forbidden)
 
         val finalWorkspaceToolNames = ordinaryTools.mapNotNull { tool ->
@@ -775,7 +789,7 @@ class ChatToolFactory(
             topSkillTools.forEach { put(it.name, ToolCategory.SKILLS) }
             topMcpTools.forEach { put(it.name, ToolCategory.MCP) }
             if (codemodeTool != null) put(codemodeTool.name, ToolCategory.WORKSPACE)
-            creatorTools.forEach { put(it.name, ToolCategory.LOCAL) }
+            (creatorTools + projectTools).forEach { put(it.name, ToolCategory.LOCAL) }
         }
         return ChatToolSnapshot(
             tools = tools,
@@ -789,11 +803,12 @@ class ChatToolFactory(
             ),
             workspaceCapabilities = updatedCaps,
             isCurrent = {
-                dispatchCurrent() && workspaceSlice.isCurrent() &&
+                dispatchCurrent() && project?.current() != false && workspaceSlice.isCurrent() &&
                     settingsStore.settingsFlow.value.toolOverrides == overrides &&
                     mcpManager.getLiveTools(assistant) == mcpRawEntries
             },
-            collaborationIdentities = dispatchIdentities() + skillIdentities,
+            collaborationIdentities = projectIdentity + dispatchIdentities() + skillIdentities,
+            projectAccess = project,
             workerRoles = workerRoles,
             texts = toolTexts,
             globalTexts = globalTexts,
@@ -864,6 +879,8 @@ class ChatToolFactory(
             BuiltinToolIds.CONVERSATION_SEARCH,
         )
     }
+
+    internal suspend fun vaultTools(conversation: Conversation) = workVault?.tools(conversation.id.toString()).orEmpty()
 
     /**
      * Collects RikkiHub-native tools bridged into `AcpLocalBridge` (`/mcp`) for CLI sessions:

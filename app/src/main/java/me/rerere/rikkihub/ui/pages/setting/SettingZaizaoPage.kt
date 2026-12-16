@@ -73,7 +73,7 @@ fun SettingZaizaoPage(vm: SettingVM = koinViewModel()) {
         containerColor = LocalFinishes.current.linen,
     ) { contentPadding ->
         LazyColumn(
-            state = rememberSettingSearchListState(),
+            state = rememberSettingSearchListState(Screen.SettingZaizao),
             modifier = Modifier.fillMaxSize(),
             contentPadding = contentPadding + PaddingValues(8.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),

@@ -7,6 +7,17 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.wrapContentWidth
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.material3.VerticalDivider
+import androidx.compose.runtime.key
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -96,6 +107,7 @@ fun BookHistoryPage(workspaceId: String, path: String, noticeId: String? = null)
     }
     BookHistoryNotices(vm.notices, onLocked = { lockedRestore = true })
     val selected = state.selected
+    val versions = rememberLazyListState()
     BackHandler(enabled = selected != null) { vm.select(null) }
     Scaffold(
         topBar = {
@@ -175,11 +187,30 @@ fun BookHistoryPage(workspaceId: String, path: String, noticeId: String? = null)
     ) { padding ->
         Column(Modifier.fillMaxSize().padding(padding)) {
             if (state.branchesBroken) BranchBrokenBanner(onRetry = vm::retryBranches)
-            Box(Modifier.weight(1f).fillMaxWidth()) {
-                when {
-                    state.loading -> CircularProgressIndicator(Modifier.align(Alignment.Center))
-                    selected == null -> BookHistoryList(state, vm.currentWriter, onToggle = vm::setOnlyBeforeAi, onSelect = vm::select)
-                    else -> BookHistoryCompare(state, selected, onTakeBack = vm::takeBack, onPutBack = vm::putBackNotice, onRelock = vm::relockNotice)
+            BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
+                if (state.loading) {
+                    CircularProgressIndicator(Modifier.align(Alignment.Center))
+                    return@BoxWithConstraints
+                }
+                val split = selected != null && maxWidth >= 840.dp
+                val listWidth = (maxWidth * .32f).coerceIn(304.dp, 384.dp)
+                Row(Modifier.fillMaxSize()) {
+                    if (split || selected == null) {
+                        val width = if (split) Modifier.width(listWidth)
+                            else Modifier.fillMaxWidth().wrapContentWidth().widthIn(max = 760.dp)
+                        Box(width) {
+                            BookHistoryList(state, versions, vm.currentWriter, onToggle = vm::setOnlyBeforeAi, onSelect = vm::select)
+                        }
+                    }
+                    if (split) VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    if (selected != null) key(selected) {
+                        Box(Modifier.weight(1f).wrapContentWidth().widthIn(max = 880.dp)) {
+                            BookHistoryCompare(
+                                state, selected, onTakeBack = vm::takeBack,
+                                onPutBack = vm::putBackNotice, onRelock = vm::relockNotice,
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -238,12 +269,13 @@ fun BookHistoryPage(workspaceId: String, path: String, noticeId: String? = null)
 @Composable
 private fun BookHistoryList(
     state: BookHistoryUiState,
+    listState: LazyListState,
     currentWriter: HistorySource?,
     onToggle: (Boolean) -> Unit,
     onSelect: (HistoryEntry.Version) -> Unit,
 ) {
     val shown = state.shown(currentWriter)
-    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(horizontal = AppSpacing.sm, vertical = AppSpacing.xs)) {
+    LazyColumn(Modifier.fillMaxSize(), state = listState, contentPadding = PaddingValues(horizontal = AppSpacing.sm, vertical = AppSpacing.xs)) {
         if (state.paused) item { PausedNotice() }
         item {
             FilterChip(
@@ -264,10 +296,19 @@ private fun BookHistoryList(
             val time = formatHistoryTime(entry.at)
             when (entry) {
                 is HistoryEntry.Version -> Column(
-                    Modifier.fillMaxWidth().clickable { onSelect(entry) }.heightIn(min = 48.dp).padding(horizontal = 12.dp, vertical = 6.dp),
+                    Modifier.fillMaxWidth()
+                        .semantics { selected = state.selected == entry }
+                        .background(if (state.selected == entry) MaterialTheme.colorScheme.primary.copy(alpha = .10f) else Color.Transparent)
+                        .clickable(enabled = !state.busy && state.selected != entry) { onSelect(entry) }
+                        .heightIn(min = 48.dp).padding(horizontal = 12.dp, vertical = 6.dp),
                     verticalArrangement = Arrangement.Center,
                 ) {
-                    Text(historySourceLabel(entry.source, state.conversations), style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(
+                        historySourceLabel(entry.source, state.conversations),
+                        style = MaterialTheme.typography.bodyLarge,
+                        fontWeight = if (state.selected == entry) FontWeight.SemiBold else null,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    )
                     val labels = listOfNotNull(
                         stringResource(R.string.book_lock_pinned_version).takeIf { entry.sha in state.pinned },
                         stringResource(R.string.book_branch_pinned_version).takeIf { entry.sha in state.branchPinned },

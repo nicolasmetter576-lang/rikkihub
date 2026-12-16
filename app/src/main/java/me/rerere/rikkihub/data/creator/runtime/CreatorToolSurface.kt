@@ -21,7 +21,7 @@ import me.rerere.rikkihub.utils.JsonInstant
 import kotlin.uuid.Uuid
 
 /**
- * 创造助手的七个 `creator_*` 工具。
+ * 创造助手的 `creator_*` 工具。
  *
  * 会话助手为创造助手时由 `ChatToolFactory` 装配；描述与系统提示词来自
  * `BuiltinToolCatalog`（CREATOR 分类，可在「设置-工具」覆盖）。执行直接进入
@@ -65,6 +65,19 @@ class CreatorToolSurface(
             ToolIds.LIST_OBJECTS -> listObjects(args)
             ToolIds.READ_OBJECT -> readObject(args)
             ToolIds.DESCRIBE -> describe(args)
+            ToolIds.CLI_CONTEXT -> {
+                val action = ((args as? JsonObject)?.get("action") as? JsonPrimitive)?.content
+                val maintenance = me.rerere.rikkihub.service.ContextMaintenance
+                when (action) {
+                    "guide" -> text(maintenance.guide())
+                    "status" -> text(maintenance.status())
+                    "refresh" -> {
+                        maintenance.refresh()
+                        text(maintenance.status())
+                    }
+                    else -> error("BAD_INPUT", "expected guide, status, or refresh")
+                }
+            }
             ToolIds.PREVIEW_CHANGE -> bridge.preview(source, args as? JsonObject ?: JsonObject(emptyMap()))
             ToolIds.GET_CHANGE_STATUS -> bridge.status(source.sessionId, args)
             ToolIds.PROPOSE_UNDO -> bridge.proposeUndo(source, args)
@@ -123,6 +136,12 @@ class CreatorToolSurface(
                     "SKILL: the skill name (reads SKILL.md) or \"<skill name>/<path>\" for another file"))
             },
             required = listOf("kind", "id"),
+        )
+        ToolIds.CLI_CONTEXT -> InputSchema.Obj(
+            properties = buildJsonObject {
+                put("action", enumParam("Maintenance operation", listOf("guide", "status", "refresh")))
+            },
+            required = listOf("action"),
         )
         ToolIds.DESCRIBE -> InputSchema.Obj(
             properties = buildJsonObject {

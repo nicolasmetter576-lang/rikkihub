@@ -93,7 +93,7 @@
     var baseUnits = opts.units || { markers: [], paths: [], current: null };
     return {
       active: true,
-      sessionId: "ed_" + Date.now().toString(36) + "_" + (++seq),
+      sessionId: "ed_" + pageId + "_" + Date.now().toString(36) + "_" + (++seq),
       boardId: opts.api && typeof opts.api.getBoardId === "function" ? opts.api.getBoardId() : (opts.boardId || ""),
       baseRevisionId: opts.api && typeof opts.api.getRevisionId === "function" ? opts.api.getRevisionId() : (opts.baseRevisionId || null),
       panelId: opts.panelId,
@@ -718,9 +718,10 @@
   }
 
   // ---------- Session lifecycle & external API ----------
-  function notifyEditorState(sess) {
+  function notifyEditorState(sess, opening) {
     if (sess && sess.api && typeof sess.api.mapEditorState === "function") {
-      sess.api.mapEditorState(!!sess.draft.active, !!(sess.draft.dirty || sess.draft.scaleInput));
+      var d = sess.draft;
+      return sess.api.mapEditorState(!!d.active, !!(d.dirty || d.scaleInput), d.sessionId, d.pendingSaveRequestId || "", !!opening);
     }
   }
 
@@ -731,14 +732,14 @@
     delete sessions[key];
     if (sess.api) {
       sess.api.uiSet("editor", null, false);
-      if (typeof sess.api.mapEditorState === "function") sess.api.mapEditorState(false, false);
+      notifyEditorState(sess);
       if (rerender !== false) sess.api.uiSet("view", sess.api.uiGet("view", {}), true);
     }
   }
 
   function beginSession(opts) {
     var k = sessionKey(opts.panelId, opts.nodePath);
-    if (sessions[k] && sessions[k].draft.saving) return sessions[k].draft;
+    if (sessions[k] && sessions[k].draft.active) return sessions[k].draft;
     var draft = createDraft(opts);
     var sess = {
       key: k,
@@ -754,7 +755,7 @@
     sessions[k] = sess;
     if (opts.api) {
       opts.api.uiSet("editor", draft, false);
-      if (typeof opts.api.mapEditorState === "function") opts.api.mapEditorState(true, false);
+      if (notifyEditorState(sess, true) === false) closeSession(k, false);
     }
     return draft;
   }
@@ -824,7 +825,7 @@
     return !!target._startEdit(layerId || "");
   }
 
-  function handleBack() {
+  function handleBack(explicitDiscard) {
     var sess = firstActiveSession();
     if (!sess) return false;
     var d = sess.draft;
@@ -851,7 +852,7 @@
       if (sess.refreshChrome) sess.refreshChrome();
       return true;
     }
-    if ((d.dirty || d.scaleInput) && !d.confirmCancel) {
+    if ((d.dirty || d.scaleInput) && (explicitDiscard || !d.confirmCancel)) {
       d.confirmCancel = true;
       if (sess.refreshChrome) sess.refreshChrome();
       return true;
@@ -860,14 +861,22 @@
     return true;
   }
 
+  // An evaluateJavascript callback can be lost after applying the result. Re-delivery must
+  // acknowledge the original editor without dismissing a newer draft or repeating a write.
+  var receivedResults = [];
   function onSaveResult(res) {
-    if (!res || !res.requestId) return;
+    if (!res || !res.requestId || !res.editorSessionId) return false;
+    var receipt = JSON.stringify([res.editorSessionId, res.requestId]);
+    if (receivedResults.indexOf(receipt) >= 0) return true;
     var keys = Object.keys(sessions), sess = null;
     for (var i = 0; i < keys.length; i++) {
       var s = sessions[keys[i]];
-      if (s.draft.active && s.draft.saving && s.draft.pendingSaveRequestId === res.requestId) { sess = s; break; }
+      if (s.draft.active && s.draft.saving && s.draft.pendingSaveRequestId === res.requestId &&
+          s.draft.sessionId === res.editorSessionId) { sess = s; break; }
     }
-    if (!sess) return;
+    if (!sess) return false;
+    receivedResults.push(receipt);
+    if (receivedResults.length > 32) receivedResults.shift();
     var d = sess.draft;
     d.saving = false;
     d.pendingSaveRequestId = null;
@@ -886,18 +895,28 @@
       d.conflict = null;
       if (sess.refreshChrome) sess.refreshChrome();
     }
+    if (d.active) notifyEditorState(sess);
+    return true;
   }
 
   function invalidateFogDrafts() {
-    var keys = Object.keys(sessions).slice();
-    for (var i = 0; i < keys.length; i++) {
-      var sess = sessions[keys[i]];
-      if (!sess || !sess.draft) continue;
-      var d = sess.draft;
-      var hasFog = (d.draftLayer && d.draftLayer.fog && d.draftLayer.fog.enabled === true) ||
-        (d.baseLayer && d.baseLayer.fog && d.baseLayer.fog.enabled === true);
-      if (hasFog) closeSession(keys[i], true);
-    }
+    // Editors retain a snapshot of every layer, and the panel DOM is reused while any of its
+    // maps is being edited. Retire affected panels together before rebuilding their contents.
+    var panels = Object.create(null);
+    function fogged(layer) { return !!(layer && layer.fog && layer.fog.enabled === true); }
+    Object.keys(sessions).forEach(function (key) {
+      var sess = sessions[key], d = sess.draft;
+      var panel = panels[d.panelId] || (panels[d.panelId] = { keys: [], api: sess.api, fog: false });
+      panel.keys.push(key);
+      if (fogged(d.draftLayer) || fogged(d.baseLayer) ||
+          (Array.isArray(sess.node.layers) && sess.node.layers.some(fogged))) panel.fog = true;
+    });
+    Object.keys(panels).forEach(function (id) {
+      var panel = panels[id];
+      if (panel.fog) panel.keys.forEach(function (key) { closeSession(key, false); });
+      // Rebuild unedited siblings from the newly filtered payload, retaining unrelated drafts.
+      if (panel.api) panel.api.uiSet("view", panel.api.uiGet("view", {}), true);
+    });
   }
 
   function resetAll() {
@@ -1027,18 +1046,19 @@
       }
       draft.saving = true;
       draft.pendingSaveRequestId = req.requestId;
+      notifyEditorState(sess);
       draft.confirmCancel = false;
       draft.conflict = null;
       draft.errorMsg = "";
       renderChrome();
       if (typeof api.mapEditSave !== "function" || api.mapEditSave(req) === false) {
-        onSaveResult({ requestId: req.requestId, status: "rejected",
+        onSaveResult({ requestId: req.requestId, editorSessionId: req.editorSessionId, status: "rejected",
           message: tr(api, "保存请求未送达，请检查地图大小后重试。", "Save request failed. Check map size and try again.") });
       }
     }
 
     function triggerExport() {
-      if (!commitScale(true)) return;
+      if (!draft.active || !commitScale(true)) return;
       // Export terrain-only map preset JSON (zero state/units, Ruling 10-17).
       var exportNode = clone(sess.node);
       exportNode.terrainLocked = draft.terrainLocked;

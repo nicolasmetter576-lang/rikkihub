@@ -18,6 +18,7 @@ import "./navigation.css";
 import "./i18n";
 import { useTranslation } from "react-i18next";
 import { Toaster } from "./components/ui/sonner";
+import { ReadingProvider } from "./components/reading-controller";
 import { ThemeProvider } from "./components/theme-provider";
 import { WebAuthGate } from "./components/web-auth-gate";
 
@@ -64,7 +65,7 @@ function AppContent() {
   return (
     <ThemeProvider defaultTheme="system">
       <DraftLeases />
-      <Outlet />
+      <ReadingProvider><Outlet /></ReadingProvider>
       <WebAuthGate />
       <Toaster position="top-center"/>
     </ThemeProvider>

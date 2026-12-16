@@ -135,7 +135,7 @@ internal fun MessageSearchContent(
     val navController = LocalNavController.current
     val focusRequester = remember { FocusRequester() }
     LaunchedEffect(Unit) {
-        focusRequester.requestFocus()
+        if (vm.searchQuery.isBlank()) focusRequester.requestFocus()
     }
 
     Column(modifier.fillMaxSize()) {
@@ -255,12 +255,15 @@ internal fun MessageSearchContent(
                             SearchResultItem(
                                 result = result,
                                 onClick = {
-                                    onClose?.invoke()
-                                    navigateToChatPage(
-                                        navController,
-                                        chatId = Uuid.parse(result.conversationId),
-                                        nodeId = Uuid.parse(result.nodeId),
-                                    )
+                                    if (navController.tablet?.enabled == true) {
+                                        navController.result(Uuid.parse(result.conversationId), Uuid.parse(result.nodeId), result.messageId)
+                                    } else {
+                                        onClose?.invoke()
+                                        navigateToChatPage(
+                                            navController, chatId = Uuid.parse(result.conversationId),
+                                            nodeId = Uuid.parse(result.nodeId),
+                                        )
+                                    }
                                 }
                             )
                         }

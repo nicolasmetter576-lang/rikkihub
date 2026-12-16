@@ -21,6 +21,8 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -105,6 +107,12 @@ import me.rerere.rikkihub.ui.theme.LocalAmoledStrong
 import me.rerere.rikkihub.ui.theme.amoledOutlineBorder
 import me.rerere.workspace.WorkspaceStorageArea
 import org.koin.compose.koinInject
+import me.rerere.rikkihub.ui.theme.LocalReadingColors
+import me.rerere.rikkihub.ui.theme.ReadingScene
+import me.rerere.rikkihub.ui.theme.ReadingSurface
+import androidx.compose.ui.unit.IntSize
+
+private val ReadingColumnWidth = 780.dp
 
 /** The chapter file being read and whether to open it at its end (paging backwards from the next chapter). */
 private data class ReaderChapter(val path: String, val fromEnd: Boolean = false)
@@ -116,7 +124,16 @@ internal class ReaderDocument(
     val lineStarts: IntArray = IntArray(lineRanges.size) { lineRanges[it].first },
     val lineEnds: IntArray = IntArray(lineRanges.size) { lineRanges[it].last + 1 },
 ) {
-    fun line(index: Int): AnnotatedString = text.subSequence(lineStarts[index], lineEnds[index])
+    fun line(index: Int, quote: Color? = null): AnnotatedString = slice(lineStarts[index], lineEnds[index], quote)
+
+    // Only repaint the visible page or line. The measured chapter stays immutable.
+    fun slice(start: Int, end: Int, quote: Color?): AnnotatedString {
+        val part = text.subSequence(start, end)
+        if (quote == null || part.spanStyles.none { it.tag == "quote" && it.item.color != quote }) return part
+        return AnnotatedString(part.text, spanStyles = part.spanStyles.map {
+            if (it.tag == "quote") it.copy(item = it.item.copy(color = quote)) else it
+        })
+    }
 }
 
 private class ChapterLinesCache {
@@ -160,7 +177,13 @@ internal data class VisibleReaderItem(
  * multi-chapter buttons annotated with chapter filenames).
  */
 @Composable
-fun WorkspaceReaderPage(id: String, area: WorkspaceStorageArea, path: String) {
+fun WorkspaceReaderPage(
+    id: String,
+    area: WorkspaceStorageArea,
+    path: String,
+    expectedSource: String? = null,
+    header: (@Composable (String, @Composable () -> Unit) -> Unit)? = null,
+) {
     val repository = koinInject<WorkspaceRepository>()
     val nav = LocalNavController.current
     val folder = path.substringBeforeLast('/', missingDelimiterValue = "")
@@ -170,18 +193,6 @@ fun WorkspaceReaderPage(id: String, area: WorkspaceStorageArea, path: String) {
     )) { mutableStateOf(ReaderChapter(path)) }
     var progressVisible by rememberSaveable { mutableStateOf(false) }
     var typographyOpen by remember { mutableStateOf(false) }
-    if (typographyOpen) {
-        WorkspaceEditorTypographySheet(
-            onDismiss = { typographyOpen = false },
-            topRows = {
-                Text(stringResource(R.string.setting_workspace_reader), style = MaterialTheme.typography.titleMedium)
-                WorkspaceReaderModeRow()
-                HorizontalDivider()
-                WorkspaceReaderVolumeKeysRow()
-            },
-        )
-    }
-
     // A book reads in its own order, across folders; any other folder reads by file name.
     val book = rememberWorkspaceBook(id, area)
     val bookChapters = book?.entries?.filterNot { it.missing }?.map { it.path }?.takeIf { path in it }
@@ -207,8 +218,17 @@ fun WorkspaceReaderPage(id: String, area: WorkspaceStorageArea, path: String) {
     val style = rememberWorkspaceEditorTextStyle(MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface))
     val measurer = rememberTextMeasurer(cacheSize = 0)
     val quotedColor = workspaceQuotedTextColor()
+    val layoutStyle = remember(style) { style.copy(color = Color.Unspecified) }
 
-    BackHandler(enabled = progressVisible) { progressVisible = false }
+    val tablet = me.rerere.rikkihub.ui.context.LocalTablet.current
+    BackHandler(enabled = progressVisible && (header == null || tablet?.rightBack == true)) { progressVisible = false }
+    if (header != null) {
+        header(titleOf(chapter.path)) {
+            IconButton(onClick = { typographyOpen = true }, modifier = Modifier.testTag("workspace_reader_typography")) {
+                Icon(HugeIcons.TextFont, contentDescription = stringResource(R.string.editor_typography_title))
+            }
+        }
+    }
 
     Column(
         Modifier
@@ -216,7 +236,7 @@ fun WorkspaceReaderPage(id: String, area: WorkspaceStorageArea, path: String) {
             .background(MaterialTheme.colorScheme.surface)
             .systemBarsPadding(),
     ) {
-        ReaderTopBar(
+        if (header == null) ReaderTopBar(
             fileName = titleOf(chapter.path),
             chapterIndex = position,
             chapterCount = chapters.size,
@@ -232,10 +252,14 @@ fun WorkspaceReaderPage(id: String, area: WorkspaceStorageArea, path: String) {
             val linesCache = remember { ChapterLinesCache() }
             val pageCache = remember { ReaderChapterPageCache() }
             val markdown = isWorkspaceMarkdownFile(chapter.path)
-            val docResult by produceState<Result<ReaderDocument>?>(null, id, area, chapter.path, markdown, style, quotedColor) {
+            val docResult by produceState<Result<ReaderDocument>?>(
+                null, id, area, chapter.path, markdown, style.fontSize, quotedColor.isSpecified,
+            ) {
                 try {
                     val parsedLines = linesCache.lines ?: run {
-                        val rawContent = repository.readTextSnapshotForPreview(id, area, chapter.path).content
+                        val rawContent = if (expectedSource != null) {
+                            repository.EditorFile(id, area, chapter.path).read(expectedSource.takeIf { chapter.path == path }).first.content
+                        } else repository.readTextSnapshotForPreview(id, area, chapter.path).content
                         withContext(Dispatchers.Default) {
                             currentCoroutineContext().ensureActive()
                             readingLines(rawContent, markdown)
@@ -253,7 +277,28 @@ fun WorkspaceReaderPage(id: String, area: WorkspaceStorageArea, path: String) {
                 }
             }
             val loaded = docResult
-            Box(Modifier.weight(1f).fillMaxWidth()) {
+            var readingViewport by remember { mutableStateOf(IntSize.Zero) }
+            if (typographyOpen) {
+                WorkspaceEditorTypographySheet(
+                    scene = ReadingScene.READ,
+                    viewport = if (header != null && tablet?.rightVisible == false) IntSize.Zero else readingViewport,
+                    sample = loaded?.getOrNull()?.text?.text?.let { text ->
+                        val start = anchorCharOffset.coerceIn(0, (text.length - 600).coerceAtLeast(0))
+                        text.substring(start, (start + 600).coerceAtMost(text.length))
+                    }.orEmpty(),
+                    onDismiss = { typographyOpen = false },
+                    topRows = {
+                        Text(stringResource(R.string.setting_workspace_reader), style = MaterialTheme.typography.titleMedium)
+                        WorkspaceReaderModeRow()
+                        HorizontalDivider()
+                        WorkspaceReaderVolumeKeysRow()
+                    },
+                )
+            }
+            ReadingSurface(
+                ReadingScene.READ, Modifier.weight(1f).fillMaxWidth(),
+                provideTheme = false, onViewport = { readingViewport = it },
+            ) {
                 when {
                     loaded == null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                         CircularProgressIndicator()
@@ -263,11 +308,15 @@ fun WorkspaceReaderPage(id: String, area: WorkspaceStorageArea, path: String) {
                     }
                     else -> {
                         val document = loaded.getOrThrow()
+                        val ink = LocalReadingColors.current?.ink ?: style.color
+                        val quote = workspaceQuotedTextColor()
                         if (verticalScroll) {
                             ReaderScrollContent(
                                 chapter = chapter,
                                 document = document,
-                                style = style,
+                                style = layoutStyle,
+                                ink = ink,
+                                quote = quote,
                                 initialCharOffset = anchorCharOffset,
                                 onAnchorChange = { anchorCharOffset = it },
                                 fileName = titleOf(chapter.path),
@@ -286,7 +335,9 @@ fun WorkspaceReaderPage(id: String, area: WorkspaceStorageArea, path: String) {
                                 chapter = chapter,
                                 document = document,
                                 pageCache = pageCache,
-                                style = style,
+                                style = layoutStyle,
+                                ink = ink,
+                                quote = quote,
                                 measurer = measurer,
                                 initialCharOffset = anchorCharOffset,
                                 onAnchorChange = { anchorCharOffset = it },
@@ -366,12 +417,16 @@ private fun ReaderVolumeKeyEffect(onTurn: (Int) -> Unit) {
     val volumeKeys by rememberUpdatedState(LocalSettings.current.displaySetting.workspaceReaderVolumeKeys)
     val latestTurn by rememberUpdatedState(onTurn)
     val activity = LocalActivity.current as? RouteActivity
-    DisposableEffect(activity) {
-        val listener: (Boolean) -> Boolean = { isVolumeUp ->
+    val tablet = me.rerere.rikkihub.ui.context.LocalTablet.current
+    val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
+    val ownsKeys = tablet?.let { it.activeChatId == null || it.rightBack } != false
+    DisposableEffect(activity, ownsKeys) {
+        val listener: (Boolean) -> Boolean = listener@{ isVolumeUp ->
+            if (!lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) return@listener false
             if (volumeKeys) latestTurn(if (isVolumeUp) -1 else 1)
             volumeKeys
         }
-        activity?.volumeKeyListeners?.add(listener)
+        if (ownsKeys) activity?.volumeKeyListeners?.add(listener)
         onDispose { activity?.volumeKeyListeners?.remove(listener) }
     }
 }
@@ -402,7 +457,7 @@ private fun ColumnScope.ReaderFooterText(text: String, style: TextStyle, hidden:
     Text(
         text = text,
         style = style,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        color = LocalReadingColors.current?.ink ?: MaterialTheme.colorScheme.onSurfaceVariant,
         modifier = Modifier
             .align(Alignment.End)
             .padding(vertical = 6.dp)
@@ -421,6 +476,8 @@ private fun ReaderPagedContent(
     document: ReaderDocument,
     pageCache: ReaderChapterPageCache,
     style: TextStyle,
+    ink: Color,
+    quote: Color,
     measurer: TextMeasurer,
     initialCharOffset: Int,
     onAnchorChange: (Int) -> Unit,
@@ -443,7 +500,7 @@ private fun ReaderPagedContent(
         val horizontalPaddingPx = with(density) { 40.dp.toPx() }
         val topPaddingPx = with(density) { 6.dp.toPx() }
         val footerHeight = with(density) { (footerStyle.lineHeight.takeIf { it.isSpecified } ?: 16.sp).toPx() } + with(density) { 12.dp.toPx() }
-        val width = (constraints.maxWidth - horizontalPaddingPx).toInt().coerceAtLeast(1)
+        val width = (constraints.maxWidth - horizontalPaddingPx).toInt().coerceIn(1, with(density) { ReadingColumnWidth.roundToPx() })
         val height = (constraints.maxHeight - topPaddingPx - footerHeight).toInt().coerceAtLeast(1)
         val exactCached = pageCache.get(text, style, width, height)
         val pages by produceState<Pair<String, List<IntRange>>?>(
@@ -511,7 +568,14 @@ private fun ReaderPagedContent(
                         when {
                             page < 0 -> ChapterTurn(previousTitle.orEmpty())
                             page > ranges.lastIndex -> ChapterTurn(nextTitle.orEmpty())
-                            else -> Text(text.subSequence(ranges[page].first, ranges[page].last + 1), style = style)
+                            else -> Text(
+                                remember(document, ranges[page], quote) {
+                                    document.slice(ranges[page].first, ranges[page].last + 1, quote)
+                                },
+                                style = style,
+                                color = ink,
+                                modifier = Modifier.align(Alignment.TopCenter).widthIn(max = ReadingColumnWidth).fillMaxWidth(),
+                            )
                         }
                     }
                 }
@@ -571,6 +635,8 @@ private fun ReaderScrollContent(
     chapter: ReaderChapter,
     document: ReaderDocument,
     style: TextStyle,
+    ink: Color,
+    quote: Color,
     initialCharOffset: Int,
     onAnchorChange: (Int) -> Unit,
     fileName: String,
@@ -631,7 +697,7 @@ private fun ReaderScrollContent(
         val density = LocalDensity.current
         val horizontalPaddingPx = with(density) { 40.dp.toPx() }
         val footerHeight = with(density) { (footerStyle.lineHeight.takeIf { it.isSpecified } ?: 16.sp).toPx() } + with(density) { 12.dp.toPx() }
-        val contentWidthPx = (constraints.maxWidth - horizontalPaddingPx).coerceAtLeast(1f)
+        val contentWidthPx = (constraints.maxWidth - horizontalPaddingPx).coerceIn(1f, with(density) { ReadingColumnWidth.toPx() })
         val viewportHeightPx = (constraints.maxHeight - footerHeight).coerceAtLeast(1f)
         val fontSizePx = with(density) { (style.fontSize.takeIf { it.isSpecified } ?: 16.sp).toPx() }
         val lineHeightPx = with(density) { (style.lineHeight.takeIf { it.isSpecified } ?: 24.sp).toPx() }.coerceAtLeast(fontSizePx)
@@ -674,9 +740,11 @@ private fun ReaderScrollContent(
                         val topPad = if (index == 0) 6.dp else 0.dp
                         val bottomPad = if (index == lineRanges.lastIndex) 12.dp else 0.dp
                         Text(
-                            text = document.line(index),
+                            text = remember(document, index, quote) { document.line(index, quote) },
                             style = style,
-                            modifier = Modifier.fillMaxWidth().padding(top = topPad, bottom = bottomPad),
+                            color = ink,
+                            modifier = Modifier.fillMaxWidth().wrapContentWidth().widthIn(max = ReadingColumnWidth)
+                                .fillMaxWidth().padding(top = topPad, bottom = bottomPad),
                         )
                     }
                     if (chapterCount > 1) {
@@ -951,7 +1019,8 @@ private fun ReaderChapterButton(
 @Composable
 private fun ChapterTurn(title: String) {
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-        Text(title, style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(title, style = MaterialTheme.typography.titleMedium,
+            color = LocalReadingColors.current?.ink ?: MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
 
@@ -1008,7 +1077,7 @@ internal fun buildReaderDocument(
         val quotedSpans = workspaceQuotedSpans(fullText, code)
         spanStyles.ensureCapacity(spanStyles.size + quotedSpans.size)
         for (q in quotedSpans) {
-            spanStyles.add(AnnotatedString.Range(quotedStyle, q.start, q.end))
+            spanStyles.add(AnnotatedString.Range(quotedStyle, q.start, q.end, tag = "quote"))
         }
     }
     return ReaderDocument(

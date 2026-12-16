@@ -2,6 +2,8 @@ import * as React from "react";
 
 import { useTranslation } from "react-i18next";
 
+import { ReadingSurface } from "~/components/reading-surface";
+import { formatKindOf } from "@overlay/lib/writing-format";
 import Markdown from "~/components/markdown/markdown";
 import { markdownStylesDegraded } from "@overlay/lib/workspace-markdown-styles";
 import { cn } from "~/lib/utils";
@@ -17,6 +19,7 @@ import {
   workspaceMarkdownUrlResolver,
 } from "@overlay/lib/workspace";
 import type { WorkspaceStorageArea } from "@overlay/types/workspace";
+import type { WorkspaceEditorSession } from "@overlay/lib/workspace-editor-session";
 
 export function isMarkdownFileName(fileName?: string): boolean {
   return isWorkspaceMarkdownFile(fileName);
@@ -25,6 +28,8 @@ export function isMarkdownFileName(fileName?: string): boolean {
 
 
 export interface WorkspaceTextEditorProps {
+  workspaceSession?: WorkspaceEditorSession;
+  readingScene?: "edit" | "preview";
   value: string;
   onChange: (value: string) => void;
   readOnly?: boolean;
@@ -60,9 +65,11 @@ export interface WorkspaceTextEditorProps {
  * 映射为带鉴权的工作区下载 URL。不使用 iframe/srcdoc。
  */
 export function WorkspaceTextEditor({
+  workspaceSession,
   value,
   onChange,
   readOnly = false,
+  readingScene,
   fileName,
   className,
   previewContext = null,
@@ -78,7 +85,9 @@ export function WorkspaceTextEditor({
   // 字体/字号/间距（Web 那一套），编辑与预览共用
   const { typography } = useEditorTypographyWithFont();
   const markdown = isMarkdownFileName(fileName);
+  const prose = markdown || formatKindOf(fileName) === "plain" || !fileName?.split("/").pop()?.includes(".");
   const workspaceFile = workspaceFileOf(tuiqiaoKey);
+  const translation = !readOnly && !!workspaceSession;
   const branchBar = workspaceFile && isBranchPath(workspaceFile.path) ? (
     <WorkspaceBranchEditorBar {...workspaceFile} onOpenFile={onOpenFile} beforeBranchAction={beforeBranchAction} />
   ) : null;
@@ -103,12 +112,14 @@ export function WorkspaceTextEditor({
 
   if (!markdown) {
     return (
-      <div className={cn("relative flex min-h-0 flex-col", className)}>
+      <div data-reading-editor className={cn("relative flex min-h-0 flex-col", className)}>
         {branchBar}
         <div className={cn("absolute right-3 top-1 z-10", branchBar && "top-8")}>
-          <WorkspaceTypographyButton className="rounded border bg-background/90 px-1.5 py-1 text-xs text-muted-foreground shadow-sm hover:bg-muted hover:text-foreground" />
+          <WorkspaceTypographyButton translation={translation} readingScene={prose ? readingScene : undefined} className="rounded border bg-background/90 px-1.5 py-1 text-xs text-muted-foreground shadow-sm hover:bg-muted hover:text-foreground" />
         </div>
         <WorkspaceSourceEditor
+          workspaceSession={workspaceSession}
+          readingScene={prose ? readingScene : undefined}
           value={value}
           onChange={onChange}
           readOnly={readOnly}
@@ -127,7 +138,7 @@ export function WorkspaceTextEditor({
   }
 
   return (
-    <div className={cn("flex min-h-0 flex-col", className)}>
+    <div data-reading-editor className={cn("flex min-h-0 flex-col", className)}>
       <div
         role="tablist"
         aria-label={t("markdown_preview.title")}
@@ -163,7 +174,7 @@ export function WorkspaceTextEditor({
           </span>
         ) : null}
         <span className={cn(!(readOnly && readOnlyNotice !== null) && "ml-auto")}>
-          <WorkspaceTypographyButton />
+          <WorkspaceTypographyButton translation={translation} readingScene={readingScene && tab === "preview" ? "preview" : readingScene} />
         </span>
       </div>
       {branchBar}
@@ -171,6 +182,8 @@ export function WorkspaceTextEditor({
       <div className="min-h-0 flex-1">
         <div className={cn("h-full", tab === "preview" && "hidden")} aria-hidden={tab === "preview"}>
           <WorkspaceSourceEditor
+            workspaceSession={workspaceSession}
+            readingScene={tab === "preview" ? undefined : readingScene}
             value={value}
             onChange={onChange}
             readOnly={readOnly}
@@ -186,9 +199,10 @@ export function WorkspaceTextEditor({
           />
         </div>
         {tab === "preview" ? (
+          <ReadingSurface scene={readingScene && "preview"} className="h-full min-h-0">
           <div className="h-full overflow-auto px-4 py-3" data-testid="workspace-md-preview">
             <div
-              className="workspace-md-preview-body"
+              className="workspace-md-preview-body rw-body"
               style={{ ...editorTypographyStyle(typography), ...(centered ? { maxWidth: editorFocusMaxWidth(typography), margin: "0 auto" } : {}) }}
             >
             {value.trim() ? (
@@ -206,6 +220,7 @@ export function WorkspaceTextEditor({
             )}
             </div>
           </div>
+          </ReadingSurface>
         ) : null}
       </div>
       <WorkspaceStatusBar text={value} selection={tab === "preview" ? null : selection} />

@@ -11,7 +11,6 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CardDefaults
 import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.IconButton
@@ -53,6 +52,7 @@ import me.rerere.rikkihub.data.ai.tuiqiao.TuiqiaoConfig
 import me.rerere.rikkihub.data.ai.tuiqiao.TuiqiaoException
 import me.rerere.rikkihub.data.ai.tuiqiao.TuiqiaoExplanation
 import me.rerere.rikkihub.data.ai.tuiqiao.TuiqiaoMode
+import androidx.compose.foundation.layout.PaddingValues
 
 internal val TuiqiaoMode.labelRes: Int
     get() = when (this) {
@@ -105,9 +105,9 @@ internal fun WorkspaceTuiqiaoSheet(
     var showSettings by rememberSaveable { mutableStateOf(false) }
     var originalExpanded by remember(session) { mutableStateOf(false) }
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
-        Column(
-            Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp).padding(bottom = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+        WorkspaceDraftColumn(
+            Modifier.fillMaxWidth(), rememberScrollState(),
+            padding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 16.dp),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(stringResource(R.string.tuiqiao_title), style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
@@ -137,8 +137,7 @@ internal fun WorkspaceTuiqiaoSheet(
                 Column(Modifier.padding(12.dp)) {
                     Text(stringResource(R.string.tuiqiao_original), style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Text(session.original, style = MaterialTheme.typography.bodyMedium,
-                        maxLines = if (originalExpanded) Int.MAX_VALUE else 4, overflow = TextOverflow.Ellipsis)
+                    WorkspaceDraftText(session.original, maxLines = if (originalExpanded) Int.MAX_VALUE else 4)
                 }
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -242,7 +241,7 @@ private fun TuiqiaoCandidateCard(
         ),
     ) {
         Column(Modifier.padding(start = 12.dp, top = 10.dp, end = 4.dp, bottom = 6.dp)) {
-            Text(candidate.text, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(end = 8.dp))
+            WorkspaceDraftText(candidate.text, modifier = Modifier.padding(end = 8.dp))
             Row(Modifier.fillMaxWidth().heightIn(min = 32.dp), horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically) {
                 if (roleName != null) {

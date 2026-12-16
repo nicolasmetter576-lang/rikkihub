@@ -18,6 +18,8 @@ import androidx.compose.foundation.text.input.InputTransformation
 import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.draw.clipToBounds
@@ -49,6 +51,8 @@ import me.rerere.rikkihub.ui.context.LocalToaster
 import kotlin.concurrent.Volatile
 import kotlin.math.roundToInt
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import me.rerere.rikkihub.ui.theme.composerSurface
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.text.contextmenu.builder.item
 import androidx.compose.foundation.text.contextmenu.modifier.appendTextContextMenuComponents
@@ -68,6 +72,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.Key
@@ -108,12 +113,41 @@ import kotlin.math.abs
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.ui.context.LocalSettings
 import me.rerere.rikkihub.ui.theme.JetbrainsMono
+import me.rerere.rikkihub.ui.theme.LocalReadingColors
+import me.rerere.rikkihub.ui.theme.ReadingScene
+import me.rerere.rikkihub.ui.theme.ReadingSurface
+import me.rerere.rikkihub.ui.theme.readableOn
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.unit.IntSize
 
 /** Key of the 推敲 entry in a text selection menu. */
 internal object TuiqiaoMenuKey
 
+private object QuoteMenuKey
+
+@Composable
+internal fun Modifier.workspaceQuote(state: TextFieldState, onQuote: ((String) -> Unit)?): Modifier {
+    if (onQuote == null) return this
+    val label = stringResource(R.string.workspace_editor_quote_chat)
+    val recipient by rememberUpdatedState(onQuote)
+    return appendTextContextMenuComponents {
+        val range = state.selection
+        if (!range.collapsed) {
+            val selected = state.text.substring(range.min, range.max)
+            item(key = QuoteMenuKey, label = label) {
+                if (recipient === onQuote && state.selection == range && state.text.substring(range.min, range.max) == selected) {
+                    onQuote(selected)
+                }
+                close()
+            }
+        }
+    }
+}
+
 /** Key of the 再造 entry in a text selection menu. */
 internal object ZaizaoMenuKey
+
+private object TranslateMenuKey
 
 internal fun isWorkspaceMarkdownFile(fileName: String): Boolean =
     fileName.substringAfterLast('.', "").lowercase() in setOf("md", "markdown")
@@ -126,6 +160,7 @@ internal data class WorkspaceMarkdownPalette(
     val code: Color,
     val tableHeader: Color = Color.Unspecified,
     val quoted: Color = Color.Unspecified,
+    val selection: SpanStyle? = null,
 )
 internal fun workspaceMarkdownSpanStyle(span: WorkspaceMarkdownSpan, palette: WorkspaceMarkdownPalette, headingSizes: Boolean, baseSize: TextUnit): SpanStyle = when (span.style) {
     WorkspaceMarkdownStyle.HEADING -> SpanStyle(fontWeight = FontWeight.Bold,
@@ -592,6 +627,8 @@ internal fun WorkspaceMarkdownEditor(
     state: TextFieldState,
     markdown: Boolean,
     modifier: Modifier = Modifier,
+    scene: ReadingScene = ReadingScene.EDIT,
+    onViewport: ((IntSize) -> Unit)? = null,
     readOnly: Boolean = false,
     /** Non-null offers 排版 in the toolbar (Markdown and plain text files). */
     formatKind: WorkspaceFormatKind? = null,
@@ -599,6 +636,7 @@ internal fun WorkspaceMarkdownEditor(
     /** Source offsets of a selection to refine; null hides 推敲 from the selection menu and toolbar. */
     onTuiqiao: ((start: Int, end: Int) -> Unit)? = null,
     onZaizao: ((start: Int, end: Int) -> Unit)? = null,
+    onTranslate: (() -> Unit)? = null,
     /** False while the editor is the off-screen side of the editor page: its find bar leaves the back key alone. */
     active: Boolean = true,
     /** Non-null offers 八股 in the toolbar; while its marks are shown the text is read-only and a tap on a mark opens it. */
@@ -624,6 +662,10 @@ internal fun WorkspaceMarkdownEditor(
     showToolbar: Boolean = true,
     placeholder: (@Composable () -> Unit)? = null,
     flushController: WorkspaceEditorFlushController? = null,
+    position: WorkspaceEditorPosition? = null,
+    onQuote: ((String) -> Unit)? = null,
+    onHistoryStep: ((redo: Boolean) -> Unit)? = null,
+    fileActions: (@Composable () -> Unit)? = null,
 ) {
     val qubaguActive = qubagu?.active == true
     val locked = readOnly || qubaguActive
@@ -633,21 +675,47 @@ internal fun WorkspaceMarkdownEditor(
     var outerFocused by remember { mutableStateOf(false) }
     var wasQubaguActive by remember { mutableStateOf(false) }
     LaunchedEffect(qubaguActive) {
-        if (wasQubaguActive && !qubaguActive) focusManager.clearFocus()
+        if (wasQubaguActive && !qubaguActive && outerFocused) focusManager.clearFocus()
         wasQubaguActive = qubaguActive
     }
     val headingSizes = LocalSettings.current.displaySetting.workspaceMarkdownHeadingSizes
     val autoPair = LocalSettings.current.displaySetting.workspaceEditorAutoPair
-    val colors = MaterialTheme.colorScheme
-    val quotedColor = workspaceQuotedTextColor()
-    val palette = WorkspaceMarkdownPalette(colors.tertiary, colors.primary, colors.onSurfaceVariant, colors.surfaceContainerHighest,
-        colors.secondaryContainer, quotedColor)
     val sourceChanged by rememberUpdatedState(onSourceChange)
     val highlight = remember(state) { WorkspaceMarkdownHighlightState() }
     val find = remember(state) { WorkspaceFindState() }
     val pairs = remember(state) { WorkspacePairBoxState() }
     val layout = remember(state) { WorkspaceEditorLayout() }
     val scroll = remember(state) { ScrollState(0) }
+    if (position != null) {
+        LaunchedEffect(state, position) {
+            snapshotFlow { if (outerFocused) state.selection else null }.collect { selection ->
+                if (selection != null) {
+                    position.selection = selection
+                    position.placed = true
+                    position.generation++
+                }
+            }
+        }
+        LaunchedEffect(state, position) {
+            var width: Int? = null
+            snapshotFlow { Triple(layout.result, layout.viewportHeight, scroll.value) }.collect { (result, height, y) ->
+                if (result == null || height <= 0f || result.size.width <= 0) return@collect
+                val resize = width != result.size.width
+                width = result.size.width
+                if (resize && !outerFocused && position.lineStart in 1..result.layoutInput.text.length) {
+                    val line = result.getLineForOffset(position.lineStart)
+                    val top = result.getLineTop(line)
+                    val height = result.getLineBottom(line) - top
+                    scroll.scrollTo((top + height * position.fraction).roundToInt())
+                } else {
+                    val line = result.getLineForVerticalPosition(y.toFloat())
+                    position.lineStart = result.getLineStart(line)
+                    val top = result.getLineTop(line)
+                    position.fraction = ((y - top) / (result.getLineBottom(line) - top).coerceAtLeast(1f)).coerceIn(0f, 1f)
+                }
+            }
+        }
+    }
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     val toaster = if (showToolbar) LocalToaster.current else null
@@ -756,7 +824,7 @@ internal fun WorkspaceMarkdownEditor(
 
     // Quoted text of prose files (Markdown, plain text): found off the main thread once input pauses and
     // re-anchored meanwhile, like the Markdown spans; code spans of the latest analysis are skipped.
-    val quotesOn = formatKind != null && quotedColor.isSpecified
+    val quotesOn = formatKind != null && workspaceQuotedTextColor().isSpecified
     LaunchedEffect(state, quotesOn) {
         highlight.quotes = null
         if (!quotesOn) return@LaunchedEffect
@@ -786,7 +854,7 @@ internal fun WorkspaceMarkdownEditor(
         if (reveal == null || reveal.max > state.text.length) return@LaunchedEffect
         // The field's first layout comes a frame or two after the text is loaded.
         withTimeoutOrNull(2_000) {
-            while (layout.viewportHeight <= 0f || layout.get()?.layoutInput?.text?.length != state.text.length) withFrameNanos { }
+            while (layout.viewportHeight <= 0f || layout.result?.layoutInput?.text?.length != state.text.length) withFrameNanos { }
         }
         state.edit { selection = reveal }
         layout.scrollIntoView(scroll, reveal.min)
@@ -914,21 +982,6 @@ internal fun WorkspaceMarkdownEditor(
     }
     LaunchedEffect(autoPair) { if (!autoPair) pairs.clear() }
 
-    val textStyle = rememberWorkspaceEditorTextStyle(MaterialTheme.typography.bodySmall)
-    highlight.markdown = markdown
-    highlight.qubaguActive = qubaguActive
-    highlight.outerFocused = outerFocused
-    highlight.density = density
-    highlight.palette = palette
-    highlight.headingSizes = headingSizes
-    highlight.match = SpanStyle(background = colors.tertiaryContainer)
-    highlight.currentMatch = SpanStyle(background = colors.tertiary, color = colors.onTertiary)
-    highlight.qubagu = qubagu?.marks.orEmpty()
-    highlight.qubaguPending = SpanStyle(background = colors.errorContainer)
-    highlight.qubaguPendingAlt = SpanStyle(background = colors.errorContainer.copy(alpha = 0.45f))
-    highlight.qubaguApplied = SpanStyle(textDecoration = TextDecoration.Underline, color = colors.primary)
-    highlight.baseSize = textStyle.fontSize
-
     val oversized by remember(state) { derivedStateOf { state.text.length > WorkspaceMarkdownAnalyzer.MAX_SOURCE_CHARS } }
     LaunchedEffect(state) {
         snapshotFlow { state.selection to liveTables.toList() }.collect { (sel, slots) ->
@@ -1053,10 +1106,17 @@ internal fun WorkspaceMarkdownEditor(
                 }
                 addStyle(style, mark.start, mark.end)
             }
+            styles.palette.selection?.let { style ->
+                // Compose also transforms the previous buffer when reporting undo/redo to the IME.
+                val selected = selection
+                if (!selected.collapsed && !(find.open && find.currentStart == selected.min && find.matchLength == selected.length)) {
+                    addStyleSkippingHidden(style, selected.min, selected.max)
+                }
+            }
             if (highlight.markdown && length <= WorkspaceMarkdownAnalyzer.MAX_SOURCE_CHARS &&
                 result != null && !result.plainFallback && result.rules.isNotEmpty()
             ) {
-                val sel = state.selection
+                val sel = selection
                 val isOuterFocused = highlight.outerFocused
                 for (rule in highlight.rebasedRules(result, seq)) {
                     if (isOuterFocused && sel.min <= rule.last + 1 && sel.max >= rule.first) continue
@@ -1094,21 +1154,20 @@ internal fun WorkspaceMarkdownEditor(
 
     val tuiqiaoLabel = stringResource(R.string.tuiqiao_title)
     val zaizaoLabel = stringResource(R.string.zaizao_title)
+    val translateLabel = stringResource(R.string.translate)
     val currentOnTuiqiao by rememberUpdatedState(onTuiqiao)
     val currentOnZaizao by rememberUpdatedState(onZaizao)
+    val currentOnTranslate by rememberUpdatedState(if (locked) null else onTranslate)
     val currentQubagu by rememberUpdatedState(qubagu)
     val currentLockMenu by rememberUpdatedState(lockMenu)
     val currentReadOnlyTap by rememberUpdatedState(onReadOnlyTap)
     val lockedBars by rememberUpdatedState(lockedRanges)
-    val lockBarColor = colors.primary.copy(alpha = 0.55f)
-    val ruleLineColor = colors.outlineVariant
     val lockLabel = stringResource(R.string.book_lock_passage)
     val unlockLabel = stringResource(R.string.book_unlock_passage)
     // Half the default top/bottom padding: the toolbar and the status bar already frame the text.
     val contentPadding = TextFieldDefaults.contentPaddingWithoutLabel(top = 8.dp, bottom = 8.dp)
     val layoutDirection = LocalLayoutDirection.current
     val verticalPaddingPx = with(density) { (contentPadding.calculateTopPadding() + contentPadding.calculateBottomPadding()).toPx() }
-    val boxColors = workspacePairBoxColors()
     val openLink: (String) -> Unit = { url ->
         safeWorkspaceMarkdownUrl(url)?.let { safe ->
             runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(safe))) }
@@ -1116,7 +1175,7 @@ internal fun WorkspaceMarkdownEditor(
     }
     // The toolbar and find bar go above the text, or below it next to the keyboard (closest to the thumb).
     val controlsAtBottom = LocalSettings.current.displaySetting.workspaceEditorToolbarAtBottom
-    val toolbar: @Composable () -> Unit = {
+    val formatting: @Composable () -> Unit = {
         if (showToolbar) {
             if (!readOnly) WorkspaceEditorToolbar(
                 state,
@@ -1125,11 +1184,20 @@ internal fun WorkspaceMarkdownEditor(
                     formatKind = formatKind,
                     onTuiqiao = onTuiqiao,
                     onZaizao = onZaizao,
+                    onTranslate = onTranslate?.let { translate ->
+                        {
+                            // The source field retains its old selection while a table cell has focus.
+                            if (liveTables.any { it.focusedCell != null || it.requestingCellFocus }) {
+                                toaster?.show(resources.getString(R.string.workspace_translate_select), type = ToastType.Info)
+                            } else translate()
+                        }
+                    },
                     onFind = ::openFind,
                     qubagu = qubagu,
                     onBeats = onBeats,
                     onHistory = onHistory,
                     onBeforeAction = ::flushPendingTableEdits,
+                    onHistoryStep = onHistoryStep,
                     hasPendingEdits = effectiveFlushController.hasPendingEdits,
                 ),
                 onEdited = ::syncAfterCommand,
@@ -1144,6 +1212,13 @@ internal fun WorkspaceMarkdownEditor(
                     onBeforeAction = ::flushPendingTableEdits,
                 ),
             )
+        }
+    }
+    val toolbar: @Composable () -> Unit = {
+        if (fileActions == null) formatting()
+        else Row(Modifier.fillMaxWidth().composerSurface(), verticalAlignment = Alignment.CenterVertically) {
+            Box(Modifier.weight(1f)) { formatting() }
+            fileActions()
         }
     }
     val findBar: @Composable () -> Unit = {
@@ -1165,7 +1240,47 @@ internal fun WorkspaceMarkdownEditor(
         if (markdown && (oversized || highlight.analysis?.plainFallback == true)) {
             Text(stringResource(R.string.workspace_editor_plain_fallback), style = MaterialTheme.typography.labelSmall)
         }
-        Box(Modifier.fillMaxWidth().weight(1f)) {
+        ReadingSurface(scene, Modifier.fillMaxWidth().weight(1f), onViewport = onViewport) {
+            val paper = LocalReadingColors.current
+            val colors = MaterialTheme.colorScheme
+            val textStyle = rememberWorkspaceEditorTextStyle(MaterialTheme.typography.bodySmall)
+            val palette = WorkspaceMarkdownPalette(
+                marker = colors.tertiary,
+                link = colors.primary,
+                quote = paper?.quote ?: colors.onSurfaceVariant,
+                code = colors.surfaceContainerHighest,
+                tableHeader = colors.secondaryContainer,
+                quoted = workspaceQuotedTextColor(),
+                selection = paper?.let { SpanStyle(background = it.select, color = it.selectedInk) },
+            )
+            highlight.markdown = markdown
+            highlight.qubaguActive = qubaguActive
+            highlight.outerFocused = outerFocused
+            highlight.density = density
+            highlight.palette = palette
+            highlight.headingSizes = headingSizes
+            highlight.match = SpanStyle(
+                background = colors.tertiaryContainer,
+                color = paper?.selectedInk ?: Color.Unspecified,
+            )
+            highlight.currentMatch = SpanStyle(background = colors.tertiary, color = colors.onTertiary)
+            highlight.qubagu = qubagu?.marks.orEmpty()
+            highlight.qubaguPending = SpanStyle(
+                background = colors.errorContainer,
+                color = if (paper == null) Color.Unspecified else colors.onErrorContainer,
+            )
+            highlight.qubaguPendingAlt = if (paper == null) {
+                SpanStyle(background = colors.errorContainer.copy(alpha = 0.45f))
+            } else {
+                val tint = lerp(paper.bg, colors.errorContainer, .5f)
+                SpanStyle(background = tint, color = paper.ink.readableOn(tint))
+            }
+            highlight.qubaguApplied = SpanStyle(textDecoration = TextDecoration.Underline, color = colors.primary)
+            highlight.baseSize = textStyle.fontSize
+            val lockBarColor = paper?.link ?: colors.primary.copy(alpha = 0.55f)
+            val ruleLineColor = paper?.caret ?: colors.outlineVariant
+            val boxColors = workspacePairBoxColors()
+            val pageColor = if (paper != null || fileActions != null || onQuote != null) Color.Transparent else Color.Unspecified
             TextField(
                 state = state,
                 placeholder = placeholder,
@@ -1192,7 +1307,7 @@ internal fun WorkspaceMarkdownEditor(
                                 waitForUpOrCancellation(PointerEventPass.Initial)
                             } ?: return@awaitEachGesture
                             if ((up.position - down.position).getDistance() > viewConfiguration.touchSlop) return@awaitEachGesture
-                            val result = layout.get() ?: return@awaitEachGesture
+                            val result = layout.result ?: return@awaitEachGesture
                             val marks = currentQubagu ?: return@awaitEachGesture
                             val position = Offset(
                                 up.position.x - contentPadding.calculateLeftPadding(layoutDirection).toPx(),
@@ -1214,7 +1329,7 @@ internal fun WorkspaceMarkdownEditor(
                     .drawWithContent {
                         drawContent()
                         val currentAnalysis = highlight.analysis
-                        val textLayout = layout.get()
+                        val textLayout = layout.result
                         val top = contentPadding.calculateTopPadding().toPx()
                         val bottom = size.height - contentPadding.calculateBottomPadding().toPx()
                         val left = contentPadding.calculateLeftPadding(layoutDirection).toPx()
@@ -1261,6 +1376,7 @@ internal fun WorkspaceMarkdownEditor(
                             }
                         }
                     }
+                    .workspaceQuote(state, onQuote)
                     .appendTextContextMenuComponents {
                         val tuiqiao = currentOnTuiqiao
                         val zaizao = currentOnZaizao
@@ -1280,7 +1396,9 @@ internal fun WorkspaceMarkdownEditor(
                                 close()
                             }
                         }
-                        if ((tuiqiao == null && zaizao == null) || sel.collapsed || currentQubagu?.active == true) return@appendTextContextMenuComponents
+                        if (sel.collapsed || currentQubagu?.active == true ||
+                            (tuiqiao == null && zaizao == null && currentOnTranslate == null)
+                        ) return@appendTextContextMenuComponents
                         separator()
                         if (tuiqiao != null) item(key = TuiqiaoMenuKey, label = tuiqiaoLabel) {
                             latestFlush()
@@ -1294,6 +1412,11 @@ internal fun WorkspaceMarkdownEditor(
                             zaizao(nowSel.min, nowSel.max)
                             close()
                         }
+                        if (currentOnTranslate != null) item(key = TranslateMenuKey, label = translateLabel) {
+                            latestFlush()
+                            if (state.selection == sel) currentOnTranslate?.invoke()
+                            close()
+                        }
                     }
                     .onPreviewKeyEvent { event ->
                         if (readOnly || event.type != KeyEventType.KeyDown || !event.isCtrlPressed) return@onPreviewKeyEvent false
@@ -1301,7 +1424,9 @@ internal fun WorkspaceMarkdownEditor(
                         when (event.key) {
                             Key.Z, Key.Y -> {
                                 flushPendingTableEdits()
-                                if (event.key == Key.Y || event.isShiftPressed) {
+                                val redo = event.key == Key.Y || event.isShiftPressed
+                                if (onHistoryStep != null) onHistoryStep(redo)
+                                else if (redo) {
                                     if (state.undoState.canRedo) state.undoState.redo()
                                 } else {
                                     if (state.undoState.canUndo) state.undoState.undo()
@@ -1322,13 +1447,19 @@ internal fun WorkspaceMarkdownEditor(
                 outputTransformation = transformation,
                 textStyle = textStyle,
                 onTextLayout = { getResult ->
-                    layout.get = getResult
-                    layout.layoutTick++
+                    // This callback runs during measurement. Never subscribe measurement to its own result.
+                    Snapshot.withoutReadObservation { layout.result = getResult() }
                 },
                 scrollState = scroll,
                 contentPadding = contentPadding,
                 // No focus/underline indicator: it drew a glowing line between the text and the status row.
                 colors = TextFieldDefaults.colors(
+                    cursorColor = paper?.caret ?: Color.Unspecified,
+                    selectionColors = readingFieldSelectionColors(),
+                    focusedPlaceholderColor = paper?.ink ?: Color.Unspecified,
+                    unfocusedPlaceholderColor = paper?.ink ?: Color.Unspecified,
+                    focusedContainerColor = pageColor,
+                    unfocusedContainerColor = pageColor,
                     focusedIndicatorColor = Color.Transparent,
                     unfocusedIndicatorColor = Color.Transparent,
                     disabledIndicatorColor = Color.Transparent,
@@ -1366,8 +1497,7 @@ internal fun WorkspaceMarkdownEditor(
                                 Modifier
                                     .fillMaxWidth()
                                     .offset {
-                                        layout.layoutTick
-                                        val currentLayout = layout.get()
+                                        val currentLayout = layout.result
                                         val layoutText = currentLayout?.layoutInput?.text
                                         val resolved = if (layoutText != null) tableCoord.effectiveRange(slot, layoutText) else null
                                         if (currentLayout == null || layoutText == null || resolved == null || resolved.first !in 0 until layoutText.length) {
@@ -1389,13 +1519,14 @@ internal fun WorkspaceMarkdownEditor(
                                 WorkspaceEditableTable(
                                     table = slot.table,
                                     externalRevision = slot.externalRevision,
-                                    palette = palette,
+                                    palette = if (paper == null) palette.copy(quoted = Color.Unspecified) else palette,
                                     textStyle = textStyle,
                                     readOnly = slotLocked,
                                     focusedCell = slot.focusedCell,
                                     onFocusCell = { target ->
                                         flushPendingTableEdits()
                                         if (target != null) {
+                                            position?.placed = false
                                             for (other in liveTables) if (other !== slot) {
                                                 other.focusedCell = null
                                                 other.requestingCellFocus = false
@@ -1453,6 +1584,7 @@ internal fun WorkspaceMarkdownEditor(
                                     },
                                     onLink = openLink,
                                     onFlush = ::flushPendingTableEdits,
+                                    onQuote = onQuote,
                                 )
                             }
                         }
@@ -1480,12 +1612,11 @@ internal class WorkspacePairBoxState {
 
 /** The text field's latest layout and visible height, for scrolling to a match and drawing the fill box. */
 private class WorkspaceEditorLayout {
-    var get: () -> TextLayoutResult? = { null }
-    var layoutTick by mutableIntStateOf(0)
-    var viewportHeight = 0f
+    var result by mutableStateOf<TextLayoutResult?>(null)
+    var viewportHeight by mutableFloatStateOf(0f)
 
     suspend fun scrollIntoView(scroll: ScrollState, offset: Int) {
-        val result = get() ?: return
+        val result = this.result ?: return
         if (offset > result.layoutInput.text.length) return
         val line = result.getLineForOffset(offset)
         val top = result.getLineTop(line)
@@ -1499,9 +1630,16 @@ internal data class WorkspacePairBoxColors(val stroke: Color, val fill: Color)
 
 /** Dark blue outline over a light blue tint (user decision); a brighter outline on dark themes so it stays visible. */
 @Composable
-private fun workspacePairBoxColors(): WorkspacePairBoxColors =
-    if (MaterialTheme.colorScheme.background.luminance() < 0.5f) WorkspacePairBoxColors(Color(0xFF60A5FA), Color(0x661E3A8A))
-    else WorkspacePairBoxColors(Color(0xFF1E3A8A), Color(0x241E40AF))
+private fun workspacePairBoxColors(): WorkspacePairBoxColors {
+    val paper = LocalReadingColors.current
+    val dark = paper?.dark ?: (MaterialTheme.colorScheme.background.luminance() < 0.5f)
+    val colors = if (dark) WorkspacePairBoxColors(Color(0xFF60A5FA), Color(0x661E3A8A))
+        else WorkspacePairBoxColors(Color(0xFF1E3A8A), Color(0x241E40AF))
+    return if (paper == null) colors else WorkspacePairBoxColors(
+        colors.stroke.readableOn(paper.bg, 3.0),
+        colors.fill.copy(alpha = .09f),
+    )
+}
 
 /** The innermost box: one rounded rectangle per line it spans; an empty box is a narrow slot between the symbols. */
 private fun DrawScope.drawPairBox(layout: TextLayoutResult, box: WorkspacePairBox, colors: WorkspacePairBoxColors, fontSize: Float) {

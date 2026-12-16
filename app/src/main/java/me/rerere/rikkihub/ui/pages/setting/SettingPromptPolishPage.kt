@@ -30,6 +30,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import me.rerere.ai.provider.ModelType
 import me.rerere.rikkihub.R
+import me.rerere.rikkihub.Screen
 import me.rerere.rikkihub.data.ai.polish.PromptPolish
 import me.rerere.rikkihub.data.ai.polish.PromptPolishConfig
 import me.rerere.rikkihub.data.datastore.findModelById
@@ -55,7 +56,7 @@ fun SettingPromptPolishPage(vm: SettingVM = koinViewModel()) {
         containerColor = LocalFinishes.current.linen,
     ) { contentPadding ->
         LazyColumn(
-            state = rememberSettingSearchListState(),
+            state = rememberSettingSearchListState(Screen.SettingPromptPolish),
             modifier = Modifier.fillMaxSize(),
             contentPadding = contentPadding + PaddingValues(8.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),

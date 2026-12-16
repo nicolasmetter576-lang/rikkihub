@@ -13,7 +13,7 @@ import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonObject
 import okio.utf8Size
 
-/** Read-only reconstruction for agy 1.5.29. Each model step sees the history before its own output. */
+/** Each model step sees only the retained history preceding its own output. */
 internal object AgyContents {
     private const val MAX_BYTES = 8L * 1024 * 1024
     // Measured with the bundled automatic compaction instruction and a text-only follow-up.
@@ -40,8 +40,9 @@ internal object AgyContents {
         afterStep: Int,
         blocks: JsonArray,
         toolUpdates: List<JsonObject> = emptyList(),
+        version: String = AgyPromptTemplate.VERSION,
     ): Sequence<Step> = sequence {
-        val history = History(sessionId)
+        val history = History(sessionId, version)
         var expected = 0
         for ((position, step) in steps.withIndex()) {
             val index = ((step["step_index"] ?: step["stepIndex"]) as? JsonPrimitive)?.intOrNull
@@ -91,7 +92,7 @@ internal object AgyContents {
         put("role", role)
     }
 
-    private class History(private val sessionId: String) {
+    private class History(private val sessionId: String, private val version: String) {
         val gaps = linkedSetOf<String>()
         val results = mutableListOf<JsonObject>()
         private val messages = ArrayDeque<Pair<JsonObject, Long>>()
@@ -130,7 +131,7 @@ internal object AgyContents {
             val alternate = saved?.str("alternateSummary")
             val originalModel = saved?.str("model")
             val knownBudget = model != null && originalModel != null
-            if (alternate != null && knownBudget && "HISTORY_GAP" !in gaps &&
+            if (version == AgyPromptTemplate.VERSION && alternate != null && knownBudget && "HISTORY_GAP" !in gaps &&
                 AgyStepEvidence.usesLongBudget(model) != AgyStepEvidence.usesLongBudget(originalModel)
             ) {
                 contents[0] = message("user", listOf(text(alternate)))
@@ -138,7 +139,9 @@ internal object AgyContents {
             }
             val requestGaps = gaps.toMutableList()
             if (summaryModelChanged && (saved == null || !knownBudget)) requestGaps += "SUMMARY_MODEL_CHANGED"
-            if (type == "CHECKPOINT") {
+            if (type == "CHECKPOINT" && version != AgyPromptTemplate.VERSION) {
+                requestGaps += "SUMMARY_FORMAT"
+            } else if (type == "CHECKPOINT") {
                 val manual = lastUser?.takeWhile { !it.isWhitespace() } == "/compact"
                 val instruction = compaction?.let { if (manual) it else it.substringBefore("\n\nON-DEMAND COMPACTION:") }
                 if (instruction == null || lastUser == null) requestGaps += "SUMMARY_FORMAT"
@@ -155,7 +158,7 @@ internal object AgyContents {
             }
             // The fixture fallback is a separate comparison aid. Never put it in contents.
             val inferred = buildJsonArray {
-                if (unsignedCalls.isNotEmpty()) contents.forEachIndexed { messageIndex, entry ->
+                if (version == AgyPromptTemplate.VERSION && unsignedCalls.isNotEmpty()) contents.forEachIndexed { messageIndex, entry ->
                     entry.arr("parts").forEachIndexed nextPart@{ partIndex, element ->
                         val part = element as? JsonObject ?: return@nextPart
                         val id = part.obj("functionCall")?.str("id") ?: return@nextPart
@@ -337,9 +340,10 @@ internal object AgyContents {
             bytes = 0L
             gaps.clear()
             clippedRequests = content?.contains("\n<truncated ") == true || saved?.str("alternateSummary") != null
-            val summary = saved?.str("summary") ?: content?.let { checkpointSummary(it, lastUser) }
+            val summary = saved?.str("summary") ?: content?.takeIf { version == AgyPromptTemplate.VERSION }
+                ?.let { checkpointSummary(it, lastUser) }
             if (summary == null) gaps += "SUMMARY_FORMAT"
-            (summary ?: content)?.let { append("user", listOf(text(it))) }
+            (summary ?: content?.takeIf { version == AgyPromptTemplate.VERSION })?.let { append("user", listOf(text(it))) }
         }
     }
 

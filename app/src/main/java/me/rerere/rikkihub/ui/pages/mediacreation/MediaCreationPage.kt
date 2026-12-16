@@ -12,6 +12,15 @@ import androidx.compose.animation.core.animateDp
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.material3.VerticalDivider
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.platform.testTag
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -62,6 +71,7 @@ import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation3.ui.LocalNavAnimatedContentScope
@@ -184,7 +194,9 @@ fun MediaCreationPage(id: String) {
     ) { innerPadding ->
         // 底部的安全区和键盘留给输入区自己处理
         val layoutDirection = LocalLayoutDirection.current
-        Column(
+        var previewId by rememberSaveable(id) { mutableStateOf<String?>(null) }
+        BoxWithConstraints(
+            contentAlignment = Alignment.Center,
             modifier = Modifier
                 .padding(
                     top = innerPadding.calculateTopPadding(),
@@ -193,41 +205,77 @@ fun MediaCreationPage(id: String) {
                 )
                 .fillMaxSize()
         ) {
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-            ) {
-                MediaCreationTimeline(
-                    vm = vm,
-                    nodes = nodes,
-                    editingNodeId = draft?.editingNodeId,
-                    selectedNodes = selectedNodes,
-                    hasModels = settings.mediaGenerationProviders.any { it.models.isNotEmpty() },
-                    onOpenMediaSettings = { navController.navigate(Screen.SettingMedia) },
-                )
-            }
-            val selected = selectedNodes
-            val currentDraft = draft
-            if (selected != null) {
-                MediaCreationSelectionBar(
-                    vm = vm,
-                    selectedCount = selected.size,
-                    allSelected = nodes.itemCount > 0 && selected.size >= nodes.itemCount,
-                    onDelete = { confirmDeleteSelected = true },
-                )
-            } else if (currentDraft == null) {
-                LinearProgressIndicator(Modifier.fillMaxWidth())
-            } else {
-                MediaCreationComposer(
-                    vm = vm,
-                    draft = currentDraft,
-                    selection = selection,
-                    providers = settings.mediaGenerationProviders,
-                    recentOutputs = recentOutputs,
-                    uploadConfigured = uploadConfigured,
-                    onOpenMediaSettings = { navController.navigate(Screen.SettingMedia) },
-                )
+            val wide = maxWidth >= 840.dp && maxHeight >= 360.dp
+            val preview = if (wide) {
+                val loaded = nodes.itemSnapshotList.items
+                val target = previewId ?: draft?.editingNodeId?.toString()
+                loaded.firstOrNull { it.id.toString() == target } ?: loaded.firstOrNull()
+            } else null
+            val controls = if (preview == null) Modifier.fillMaxWidth()
+                else Modifier.width((maxWidth * .37f).coerceIn(376.dp, 540.dp))
+            Row(Modifier.widthIn(max = if (preview == null) 720.dp else Dp.Infinity).fillMaxSize()) {
+                Column(controls.fillMaxHeight().testTag("media_timeline")) {
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                    ) {
+                        MediaCreationTimeline(
+                            vm = vm,
+                            nodes = nodes,
+                            previewId = preview?.id,
+                            onPreview = { previewId = it.toString() },
+                            editingNodeId = draft?.editingNodeId,
+                            selectedNodes = selectedNodes,
+                            hasModels = settings.mediaGenerationProviders.any { it.models.isNotEmpty() },
+                            onOpenMediaSettings = { navController.navigate(Screen.SettingMedia) },
+                        )
+                    }
+                    val selected = selectedNodes
+                    val currentDraft = draft
+                    if (selected != null) {
+                        MediaCreationSelectionBar(
+                            vm = vm,
+                            selectedCount = selected.size,
+                            allSelected = nodes.itemCount > 0 && selected.size >= nodes.itemCount,
+                            onDelete = { confirmDeleteSelected = true },
+                        )
+                    } else if (currentDraft == null) {
+                        LinearProgressIndicator(Modifier.fillMaxWidth())
+                    } else {
+                        MediaCreationComposer(
+                            vm = vm,
+                            draft = currentDraft,
+                            selection = selection,
+                            providers = settings.mediaGenerationProviders,
+                            recentOutputs = recentOutputs,
+                            uploadConfigured = uploadConfigured,
+                            onOpenMediaSettings = { navController.navigate(Screen.SettingMedia) },
+                        )
+                    }
+                }
+                if (preview != null) {
+                    VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    BoxWithConstraints(
+                        Modifier.weight(1f).fillMaxHeight().navigationBarsPadding().imePadding()
+                            .testTag("media_preview"),
+                    ) {
+                        val previewHeight = (maxHeight - 184.dp).coerceAtLeast(192.dp)
+                        key(preview.record.id) {
+                            Column(
+                                Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(12.dp),
+                            ) {
+                                MediaCreationRecord(
+                                    node = preview,
+                                    vm = vm,
+                                    editingNodeId = draft?.editingNodeId,
+                                    selectedNodes = selectedNodes,
+                                    previewHeight = previewHeight,
+                                )
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -276,6 +324,8 @@ fun MediaCreationPage(id: String) {
 private fun MediaCreationTimeline(
     vm: MediaCreationVM,
     nodes: LazyPagingItems<MediaCreationNode>,
+    previewId: Uuid?,
+    onPreview: (Uuid) -> Unit,
     editingNodeId: Uuid?,
     selectedNodes: Set<Uuid>?,
     hasModels: Boolean,
@@ -292,6 +342,7 @@ private fun MediaCreationTimeline(
     // 自己提交的记录无论当前翻到哪里都滚过去；新版本出现在原来那一项上，它还在屏幕里时不动
     LaunchedEffect(vm) {
         vm.submitted.collect { submitted ->
+            onPreview(submitted.nodeId)
             val key = submitted.nodeId.toString()
             if (listState.layoutInfo.visibleItemsInfo.none { it.key == key }) {
                 listState.scrollToItem(submitted.position)
@@ -317,18 +368,17 @@ private fun MediaCreationTimeline(
             key = nodes.itemKey { it.id.toString() },
         ) { index ->
             val node = nodes[index]
-            if (node != null) {
-                // 快速完成的任务可能在两次分页加载之间落库。只为仍显示进行中的版本观察这一行。
-                val record = if (node.record.status.isActive) key(node.record.id) {
-                    remember(vm) { vm.observeRecord(node.record.id) }
-                        .collectAsStateWithLifecycle(initialValue = node.record).value
-                } else node.record
-                if (record != null) MediaCreationRecordItem(
-                    node = if (record === node.record) node else node.copy(record = record),
-                    editing = node.id == editingNodeId,
+            if (node != null && previewId != null) {
+                MediaRecordSummary(
+                    node = node,
+                    focused = node.id == previewId,
                     selected = selectedNodes?.let { node.id in it },
+                    editing = node.id == editingNodeId,
                     vm = vm,
+                    onPreview = { onPreview(node.id) },
                 )
+            } else if (node != null) {
+                MediaCreationRecord(node, vm, editingNodeId, selectedNodes)
             } else {
                 // 还没加载到的记录先占位，保证列表总长度和滚动位置稳定
                 Surface(
@@ -341,6 +391,28 @@ private fun MediaCreationTimeline(
             }
         }
     }
+}
+
+@Composable
+private fun MediaCreationRecord(
+    node: MediaCreationNode,
+    vm: MediaCreationVM,
+    editingNodeId: Uuid?,
+    selectedNodes: Set<Uuid>?,
+    previewHeight: Dp? = null,
+) {
+    // 快速完成的任务可能在两次分页加载之间落库。只为仍显示进行中的版本观察这一行。
+    val record = if (node.record.status.isActive) key(node.record.id) {
+        remember(vm) { vm.observeRecord(node.record.id) }
+            .collectAsStateWithLifecycle(initialValue = node.record).value
+    } else node.record
+    if (record != null) MediaCreationRecordItem(
+        node = if (record === node.record) node else node.copy(record = record),
+        editing = node.id == editingNodeId,
+        selected = selectedNodes?.let { node.id in it },
+        vm = vm,
+        previewHeight = previewHeight,
+    )
 }
 
 /** 会话列表项和创作页共用的容器变换 key。 */
@@ -416,10 +488,10 @@ private fun MediaCreationSelectionBar(
         shape = MaterialTheme.shapes.largeIncreased,
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)),
     ) {
-        Row(
+        FlowRow(
             modifier = Modifier.padding(8.dp),
             horizontalArrangement = Arrangement.spacedBy(4.dp),
-            verticalAlignment = Alignment.CenterVertically,
+            itemVerticalAlignment = Alignment.CenterVertically,
         ) {
             val exitLabel = stringResource(R.string.media_creation_page_exit_selection)
             Tooltip(tooltip = { Text(exitLabel) }) {

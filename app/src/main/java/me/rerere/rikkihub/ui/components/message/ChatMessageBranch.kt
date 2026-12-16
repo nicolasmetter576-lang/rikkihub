@@ -20,6 +20,7 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.unit.dp
 import me.rerere.rikkihub.data.model.MessageNode
+import me.rerere.rikkihub.ui.theme.LocalReadingColors
 
 @Composable
 fun ChatMessageBranchSelector(
@@ -33,7 +34,7 @@ fun ChatMessageBranchSelector(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         if (node.messages.size > 1) {
-            val actionColor = MaterialTheme.colorScheme.onSurfaceVariant
+            val actionColor = LocalReadingColors.current?.ink ?: MaterialTheme.colorScheme.onSurfaceVariant
 
             GlyphIcon(
                 icon = Glyphs.Previous,

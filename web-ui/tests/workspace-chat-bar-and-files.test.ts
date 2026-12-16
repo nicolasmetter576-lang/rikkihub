@@ -261,11 +261,10 @@ test("extension picker is always there with the App's four tabs and manage links
   const html = renderToStaticMarkup(
     createElement(QueryClientProvider, { client }, createElement(MemoryRouter, {}, createElement(ExtensionPickerButton, {}))),
   );
-  // Previously the button vanished when quick messages / injections / lorebooks / skills were all empty.
   assert.match(html, /aria-label="Extensions"/);
   assert.doesNotMatch(html, /disabled=""/);
-  assert.deepEqual([...EXTENSION_TABS], ["quickmessages", "mode", "lorebook", "dice", "skills"]);
-  assert.equal(EXTENSION_MANAGE_LINKS.quickmessages, "/settings/extensions?tab=quick");
+  assert.deepEqual([...EXTENSION_TABS], ["skills", "mode", "lorebook", "dice"]);
+  assert.equal(extensionTabFromSearch("?tab=quick"), "quick");
   assert.equal(EXTENSION_MANAGE_LINKS.skills, "/settings/skills");
   assert.equal(extensionTabFromSearch("?tab=lorebook"), "lorebook");
   // the prompt library used to be called "mode injection"; old links keep working

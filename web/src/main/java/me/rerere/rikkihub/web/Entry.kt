@@ -4,7 +4,9 @@ import io.ktor.http.CacheControl
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.content.CachingOptions
+import io.ktor.http.withCharset
 import io.ktor.server.application.Application
+import io.ktor.server.application.ApplicationCall
 import io.ktor.server.application.install
 import io.ktor.server.netty.Netty
 import io.ktor.server.netty.NettyApplicationEngine
@@ -20,6 +22,10 @@ import io.ktor.server.plugins.conditionalheaders.ConditionalHeaders
 import io.ktor.server.plugins.cors.routing.CORS
 import io.ktor.server.plugins.defaultheaders.DefaultHeaders
 import io.ktor.server.request.path
+import io.ktor.server.response.header
+import io.ktor.server.response.respondBytes
+import io.ktor.server.routing.get
+import io.ktor.server.routing.head
 import io.ktor.server.routing.routing
 import io.ktor.server.sse.SSE
 import io.ktor.server.websocket.WebSockets
@@ -100,9 +106,22 @@ fun Application.installWebSameOriginCors() {
  * production static routes.
  */
 fun Application.installWebStaticRoutes() {
+    // The APK's ZIP entries have identical timestamps across releases. Serving index.html
+    // as a jar entry would let ConditionalHeaders return 304 for a previous bundle.
+    val index by lazy {
+        checkNotNull(environment.classLoader.getResourceAsStream("static/index.html")).use { it.readBytes() }
+    }
+    suspend fun ApplicationCall.serveIndex() {
+        response.header(HttpHeaders.CacheControl, "no-store")
+        respondBytes(index, ContentType.Text.Html.withCharset(Charsets.UTF_8))
+    }
     routing {
-        staticResources("/", "static") {
-            default("index.html")
+        for (path in listOf("/", "/index.html")) {
+            get(path) { call.serveIndex() }
+            head(path) { call.serveIndex() }
+        }
+        staticResources("/", "static", null) {
+            fallback { _, call -> call.serveIndex() }
             enableAutoHeadResponse()
         }
     }

@@ -10,6 +10,7 @@ import { Button } from "~/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "~/components/ui/dialog";
 import { Input } from "~/components/ui/input";
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "~/components/ui/sheet";
+import { ReadingSurface } from "~/components/reading-surface";
 import { Textarea } from "~/components/ui/textarea";
 import { failedStage, readWorkVersion, retryLabel, taskRows, useStopPress, type WorkController, type WorkDetail, type WorkTab, type WorkTask, type WorkVersion } from "~/hooks/use-work";
 import { copyTextToClipboard } from "~/lib/clipboard";
@@ -457,14 +458,18 @@ function VersionDialog({ id, work, view }: { work: WorkController; id: string; v
       {draft ? <>
         <Input aria-label={t("name")} placeholder={t("name")} value={draft.label}
           onChange={e => setDraft({ ...draft, label: e.target.value })} disabled={work.pending} />
-        <Textarea className="min-h-0 flex-1 resize-none field-sizing-fixed" aria-label={t("body")} value={draft.text}
-          onChange={e => setDraft({ ...draft, text: e.target.value })} disabled={work.pending} />
+        <ReadingSurface scene="edit" className="flex min-h-0 flex-1 rounded-md">
+          <Textarea className="rw-body min-h-0 flex-1 resize-none field-sizing-fixed" aria-label={t("body")} value={draft.text}
+            onChange={e => setDraft({ ...draft, text: e.target.value })} disabled={work.pending} />
+        </ReadingSurface>
         <DialogFooter>
           <Button variant="outline" onClick={() => id ? setDraft(null) : view()} disabled={work.pending}>{t("cancel")}</Button>
           <Button disabled={work.pending || !draft.label.trim()} onClick={save}>{t(draft.previousId ? "saveVersion" : "saveAs")}</Button>
         </DialogFooter>
       </> : data && version ? <>
-        <pre className="min-h-0 flex-1 overflow-y-auto overscroll-contain break-words whitespace-pre-wrap font-sans text-sm leading-relaxed">{data.text}</pre>
+        <ReadingSurface scene="preview" className="flex min-h-0 flex-1 rounded-md">
+          <pre className="rw-body min-h-0 flex-1 overflow-y-auto overscroll-contain break-words whitespace-pre-wrap font-sans text-sm leading-relaxed">{data.text}</pre>
+        </ReadingSurface>
         <div className="flex flex-wrap gap-1.5">
           <Button size="sm" variant="outline" onClick={() => void copyTextToClipboard(data.text)
             .then(() => toast.success(t("copied")), () => toast.error(t("failed")))}><Clipboard />{t("copy")}</Button>

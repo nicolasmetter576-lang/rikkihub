@@ -8,13 +8,28 @@ import me.rerere.hugeicons.stroke.Copy01
 import me.rerere.hugeicons.stroke.Delete01
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.layout.Arrangement
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.wrapContentWidth
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.material3.VerticalDivider
+import androidx.compose.runtime.key
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import me.rerere.hugeicons.stroke.Cancel01
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.items
 import me.rerere.rikkihub.ui.components.ui.Card
 import androidx.compose.material3.HorizontalDivider
@@ -101,44 +116,55 @@ private fun UnifiedLogList(
     onRequestLoggingChange: (Boolean) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    var selectedLog by remember { mutableStateOf<LogEntry.RequestLog?>(null) }
-    val sheetState = rememberBottomSheetState(initialValue = SheetValue.Hidden, enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded))
-    val scope = rememberCoroutineScope()
+    var selectedLog by remember(logs) { mutableStateOf<LogEntry.RequestLog?>(null) }
     val sortedLogs = remember(logs) { logs.sortedByDescending { it.timestamp } }
+    val detailState = key(selectedLog?.id) { rememberLazyListState() }
+    BoxWithConstraints(modifier) {
+        val selected = selectedLog
+        val split = selected != null && maxWidth >= 840.dp
+        val listModifier = if (split) Modifier.width((maxWidth * .36f).coerceAtMost(480.dp))
+            else Modifier.fillMaxWidth().wrapContentWidth().widthIn(max = 760.dp)
+        BackHandler(enabled = split) { selectedLog = null }
+        Row(Modifier.fillMaxSize()) {
+            LazyColumn(
+                modifier = listModifier,
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                contentPadding = PaddingValues(AppSpacing.sm)
+            ) {
+                item {
+                    RequestLoggingSwitchCard(
+                        enabled = requestLoggingEnabled,
+                        onEnabledChange = onRequestLoggingChange
+                    )
+                }
 
-    LazyColumn(
-        modifier = modifier,
-        verticalArrangement = Arrangement.spacedBy(8.dp),
-        contentPadding = PaddingValues(AppSpacing.sm)
-    ) {
-        item {
-            RequestLoggingSwitchCard(
-                enabled = requestLoggingEnabled,
-                onEnabledChange = onRequestLoggingChange
-            )
-        }
+                items(sortedLogs, key = { it.id }, contentType = { it.javaClass.simpleName }) { log ->
+                    when (log) {
+                        is LogEntry.RequestLog -> RequestLogCard(
+                            log = log,
+                            active = split && log.id == selectedLog?.id,
+                            onClick = { selectedLog = log },
+                        )
 
-        items(sortedLogs, key = { it.id }, contentType = { it.javaClass.simpleName }) { log ->
-            when (log) {
-                is LogEntry.RequestLog -> RequestLogCard(
-                    log = log,
-                    onClick = {
-                        selectedLog = log
-                        scope.launch { sheetState.show() }
+                        is LogEntry.TextLog -> TextLogCard(log = log)
                     }
-                )
-
-                is LogEntry.TextLog -> TextLogCard(log = log)
+                }
+            }
+            if (split) {
+                VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                Box(Modifier.weight(1f).wrapContentWidth().widthIn(max = 880.dp)) {
+                    key(selected.id) { RequestLogDetail(selected, detailState, onClose = { selectedLog = null }) }
+                }
             }
         }
-    }
-
-    selectedLog?.let { log ->
-        ModalBottomSheet(
-            onDismissRequest = { selectedLog = null },
-            sheetState = sheetState
-        ) {
-            RequestLogDetail(log)
+        if (!split && selected != null) {
+            ModalBottomSheet(
+                onDismissRequest = { selectedLog = null },
+                sheetState = rememberBottomSheetState(
+                    initialValue = SheetValue.Hidden,
+                    enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
+                ),
+            ) { RequestLogDetail(selected, detailState) }
         }
     }
 }
@@ -179,12 +205,13 @@ private fun RequestLoggingSwitchCard(
 }
 
 @Composable
-private fun RequestLogCard(log: LogEntry.RequestLog, onClick: () -> Unit) {
+private fun RequestLogCard(log: LogEntry.RequestLog, active: Boolean, onClick: () -> Unit) {
     val dateFormat = remember { SimpleDateFormat("HH:mm:ss", Locale.getDefault()) }
 
     Card(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier.fillMaxWidth().semantics { selected = active },
         onClick = onClick,
+        border = if (active) BorderStroke(1.dp, MaterialTheme.colorScheme.primary) else null,
         colors = CustomColors.cardColorsOnSurfaceContainer,
     ) {
         Column(
@@ -258,7 +285,7 @@ private fun RequestLogCard(log: LogEntry.RequestLog, onClick: () -> Unit) {
 }
 
 @Composable
-private fun RequestLogDetail(log: LogEntry.RequestLog) {
+private fun RequestLogDetail(log: LogEntry.RequestLog, state: LazyListState, onClose: (() -> Unit)? = null) {
     val dateFormat = remember { SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.getDefault()) }
     val clipboard = LocalClipboard.current
     val toaster = LocalToaster.current
@@ -267,16 +294,23 @@ private fun RequestLogDetail(log: LogEntry.RequestLog) {
 
     SelectionContainer {
         LazyColumn(
+            state = state,
             modifier = Modifier.fillMaxWidth(),
             contentPadding = PaddingValues(AppSpacing.sm),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             item {
-                Text(
-                    text = "Request Details",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold
-                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = "Request Details",
+                        modifier = Modifier.weight(1f),
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    if (onClose != null) IconButton(onClick = onClose) {
+                        Icon(HugeIcons.Cancel01, stringResource(R.string.material_close))
+                    }
+                }
             }
 
             item {

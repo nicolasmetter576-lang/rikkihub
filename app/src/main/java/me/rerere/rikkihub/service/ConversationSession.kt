@@ -81,7 +81,7 @@ class ConversationSession(
             require(loaded.id == id)
             synchronized(this) {
                 if (!initialized && state.value === before && getJob() == null) {
-                    modelOverrideId = loaded.messageNodes.asReversed().firstNotNullOfOrNull { node ->
+                    mutableModelOverride.value = loaded.messageNodes.asReversed().firstNotNullOfOrNull { node ->
                         node.currentMessage.chatModelOverrideId
                     }
                     state.value = loaded
@@ -210,9 +210,9 @@ class ConversationSession(
     var submittingMessage: QueuedMessage? = null
         internal set
 
-    @Volatile
-    internal var modelOverrideId: Uuid? = null
-        private set
+    private val mutableModelOverride = MutableStateFlow<Uuid?>(null)
+    internal val modelOverride = mutableModelOverride.asStateFlow()
+    internal val modelOverrideId: Uuid? get() = modelOverride.value
 
     internal data class MessageRun(
         val runId: Uuid,
@@ -236,7 +236,7 @@ class ConversationSession(
 
     @Synchronized
     internal fun bindModel(modelId: Uuid?) {
-        modelOverrideId = modelId
+        mutableModelOverride.value = modelId
     }
 
     @Synchronized

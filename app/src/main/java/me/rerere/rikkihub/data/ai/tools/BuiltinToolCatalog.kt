@@ -78,6 +78,7 @@ object BuiltinToolIds {
     const val CREATOR_PREVIEW_CHANGE = CreatorAssistantDefinition.ToolIds.PREVIEW_CHANGE
     const val CREATOR_GET_CHANGE_STATUS = CreatorAssistantDefinition.ToolIds.GET_CHANGE_STATUS
     const val CREATOR_PROPOSE_UNDO = CreatorAssistantDefinition.ToolIds.PROPOSE_UNDO
+    const val CREATOR_CLI_CONTEXT = CreatorAssistantDefinition.ToolIds.CLI_CONTEXT
     const val CREATOR_TEST_PROVIDER = CreatorAssistantDefinition.ToolIds.TEST_PROVIDER
     const val BOARD_REQUEST = "board_request"
     const val BOARD_MESSAGE_MAIN = "board_message_main"
@@ -617,6 +618,14 @@ object BuiltinToolCatalog {
             defaultName = BuiltinToolIds.CREATOR_PROPOSE_UNDO,
             defaultDescription = "Propose reverting an APPLIED proposal of this conversation (a new proposal the user approves). " +
                 "Undo at most one proposal per reply, newest first, and wait until it is applied before undoing an older one.",
+            renamable = false,
+        ),
+        BuiltinToolSpec(
+            id = BuiltinToolIds.CREATOR_CLI_CONTEXT,
+            category = BuiltinToolCategory.CREATOR,
+            defaultName = BuiltinToolIds.CREATOR_CLI_CONTEXT,
+            defaultDescription = "Read the private CLI context maintenance guide or status. Use refresh only when the user " +
+                "requests recalibration. It checks local synthetic evidence and rebuilds eligible records without sending messages.",
             renamable = false,
         ),
         BuiltinToolSpec(

@@ -75,6 +75,7 @@ class SearchVM(
                 .map { it.getCurrentAssistant().id }
                 .distinctUntilChanged()
                 .collect { assistantId ->
+                    if (searchQuery.isNotEmpty() && currentAssistantId != null) return@collect
                     currentAssistantId = assistantId
                     if (searchScope == MessageSearchScope.CURRENT_ASSISTANT) {
                         search()

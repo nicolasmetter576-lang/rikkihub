@@ -62,7 +62,6 @@ import me.rerere.rikkihub.ui.components.nav.BackButton
 import me.rerere.rikkihub.ui.context.LocalNavController
 import me.rerere.rikkihub.ui.context.LocalToaster
 import me.rerere.rikkihub.ui.theme.CustomColors
-import me.rerere.rikkihub.utils.navigateToChatPage
 import me.rerere.rikkihub.utils.plus
 import me.rerere.rikkihub.utils.toLocalDateTime
 import org.koin.androidx.compose.koinViewModel
@@ -184,7 +183,7 @@ fun FavoritePage(vm: FavoriteVM = koinViewModel()) {
             items(favorites, key = { it.id }) { item ->
                 SwipeableFavoriteCard(
                     item = item,
-                    onClick = { navigateToChatPage(navController, item.conversationId, nodeId = item.nodeId) },
+                    onClick = { navController.result(item.conversationId, item.nodeId) },
                     onDelete = {
                         // Keep the operation alive when the deleted row leaves composition.
                         scope.launch {

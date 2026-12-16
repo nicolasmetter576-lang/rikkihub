@@ -20,11 +20,14 @@ interface NoteDAO {
     @Query("UPDATE notes SET content = :content, updated_at = :updatedAt WHERE id = :id")
     suspend fun updateContentIfExists(id: String, content: String, updatedAt: Long): Int
 
+    @Query("UPDATE notes SET content = :content, updated_at = :updatedAt WHERE id = :id AND content = :expected AND (:createdAt IS NULL OR created_at = :createdAt)")
+    suspend fun updateUnchanged(id: String, expected: String, content: String, updatedAt: Long, createdAt: Long?): Int
+
     @Query("UPDATE notes SET pinned = :pinned WHERE id = :id")
     suspend fun updatePinned(id: String, pinned: Boolean)
 
-    @Query("DELETE FROM notes WHERE id = :id")
-    suspend fun deleteById(id: String)
+    @Query("DELETE FROM notes WHERE id = :id AND (:expected IS NULL OR content = :expected) AND (:createdAt IS NULL OR created_at = :createdAt)")
+    suspend fun deleteById(id: String, expected: String? = null, createdAt: Long? = null): Int
 
     @Query("SELECT COUNT(*) FROM notes")
     suspend fun countAll(): Int

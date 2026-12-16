@@ -52,7 +52,12 @@ import me.rerere.hugeicons.stroke.Delete01
 import me.rerere.hugeicons.stroke.FloppyDisk
 import me.rerere.hugeicons.stroke.Package01
 import me.rerere.hugeicons.stroke.Tools
+import me.rerere.mediagen.provider.MediaGenerationProviderSetting
+import me.rerere.rikkihub.data.datastore.mergeObjectEdits
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.launch
 import me.rerere.rikkihub.R
+import me.rerere.rikkihub.ui.context.ConfirmDetailExit
 import me.rerere.rikkihub.ui.components.nav.BackButton
 import me.rerere.rikkihub.ui.components.ui.AutoAIIcon
 import me.rerere.rikkihub.ui.components.ui.PagerTab
@@ -89,27 +94,38 @@ fun SettingMediaProviderDetailPage(id: Uuid, vm: SettingVM = koinViewModel()) {
     val context = LocalContext.current
     val pager = rememberPagerState { MediaProviderDetailTab.entries.size }
     // 草稿放在页面这一层，各分页共用，切换分页不会丢掉没保存的修改；点保存才写回设置
-    var draft by remember { mutableStateOf(provider) }
+    val pending = vm.mediaDraft?.takeIf { it.base.id == id }
+    val draft = pending?.edited ?: provider
+    val base = pending?.base ?: provider
+    val scope = rememberCoroutineScope()
+    val updateDraft: (MediaGenerationProviderSetting) -> Unit = { edited ->
+        vm.mediaDraft = if (edited == base) null else ProviderDraft(base, edited)
+    }
+    ConfirmDetailExit(
+        dirty = { vm.mediaDraft?.let { it.base.id == id && it.base != it.edited } == true },
+        discard = { vm.mediaDraft = null },
+    )
     var expanded by rememberSaveable { mutableStateOf(true) }
     var showDeleteDialog by remember { mutableStateOf(false) }
 
-    val onSave = {
+    val onSave: () -> Unit = {
         // 没填模型 ID 的行不保存
         val saved = draft.copyProvider(models = draft.models.filter { it.modelId.isNotBlank() })
-        vm.updateSettings { latest ->
-            latest.copy(
-                mediaGenerationProviders = latest.mediaGenerationProviders.map {
-                    if (it.id == id) saved else it
-                }
-            )
+        val result = vm.saveProvider { latest ->
+            val current = requireNotNull(latest.mediaGenerationProviders.find { it.id == id })
+            require(current::class == base::class)
+            val merged = mergeObjectEdits(MediaGenerationProviderSetting.serializer(), base, saved, current)
+            latest.copy(mediaGenerationProviders = latest.mediaGenerationProviders.map { if (it.id == id) merged else it })
         }
-        draft = saved
-        toaster.show(
-            context.getString(R.string.setting_provider_page_save_success),
-            type = ToastType.Success
-        )
+        scope.launch {
+            if (result.await()) {
+                if (vm.mediaDraft === pending) vm.mediaDraft = null
+                toaster.show(context.getString(R.string.setting_provider_page_save_success), type = ToastType.Success)
+            }
+        }
     }
     val onDelete = {
+        vm.mediaDraft = null
         vm.updateSettings { latest ->
             latest.copy(mediaGenerationProviders = latest.mediaGenerationProviders.filter { it.id != id })
         }
@@ -166,13 +182,13 @@ fun SettingMediaProviderDetailPage(id: Uuid, vm: SettingVM = koinViewModel()) {
                     when (MediaProviderDetailTab.entries[page]) {
                         MediaProviderDetailTab.BASIC -> MediaGenerationProviderBasicConfigure(
                             setting = draft,
-                            onValueChange = { draft = it },
+                            onValueChange = updateDraft,
                             modifier = pageModifier,
                         )
 
                         MediaProviderDetailTab.MODELS -> MediaGenerationProviderModelsConfigure(
                             setting = draft,
-                            onValueChange = { draft = it },
+                            onValueChange = updateDraft,
                             modifier = pageModifier,
                         )
                     }

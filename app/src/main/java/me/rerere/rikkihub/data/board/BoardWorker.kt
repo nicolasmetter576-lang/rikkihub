@@ -307,6 +307,7 @@ class BoardWorker(
             check(current(job)) { collaborationStatus.boardStale }
             messages = withCollaborationContext(conversationId, role, job.pathMessageIds, target != null, inboxItems) { record ->
                 record?.add("prompt", "看板维护", system, job.runId)
+                record?.addSource("prompt", "看板维护", system, "role/prompt", system, "role/$role")
                 record?.add("history", "任务", prompt, job.runId)
                 suspend fun execute() =
                     if (target != null) runOnAgy(target, job, system, prompt, tools, prepared.policy)

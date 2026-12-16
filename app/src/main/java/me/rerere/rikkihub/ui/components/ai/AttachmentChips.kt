@@ -24,7 +24,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -40,7 +39,6 @@ import androidx.core.net.toUri
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil3.compose.AsyncImage
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.hugeicons.HugeIcons
@@ -61,20 +59,6 @@ import androidx.compose.material3.IconButton
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.mutableStateOf
 
-private const val DRAFT_LEASE_HEARTBEAT_MILLIS = 3 * 60 * 1000L // 3min，远小于 24h 租约 TTL
-
-/** A collapsed draft also needs leases until its files have been handed off or discarded. */
-@Composable
-internal fun DraftAttachmentLeases(state: ChatInputState, filesManager: FilesManager) {
-    LaunchedEffect(state, filesManager) {
-        while (true) {
-            val urls = state.draftAttachmentFileUrls()
-            if (urls.isNotEmpty()) runCatching { filesManager.renewUploadLeases(urls) }
-            delay(DRAFT_LEASE_HEARTBEAT_MILLIS)
-        }
-    }
-}
-
 @Composable
 internal fun MediaFileInputRow(
     state: ChatInputState,
@@ -85,8 +69,6 @@ internal fun MediaFileInputRow(
 ) {
     val filesManager: FilesManager = koinInject()
     val scope = rememberCoroutineScope()
-
-    DraftAttachmentLeases(state, filesManager)
 
     var choosingTarget by remember(state, materialTarget, busy) { mutableStateOf<UIMessagePart?>(null) }
     choosingTarget?.takeIf { it in state.messageContent && state.materialTarget(it) != null }?.let { part ->

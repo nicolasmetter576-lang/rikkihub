@@ -114,6 +114,7 @@ import me.rerere.rikkihub.ui.context.Navigator
 import me.rerere.rikkihub.ui.components.ui.toast.ToastAction
 import me.rerere.rikkihub.ui.components.ui.toast.ToastType
 import me.rerere.rikkihub.utils.navigateToChatPage
+import me.rerere.rikkihub.utils.chatScreen
 import org.koin.androidx.compose.koinViewModel
 import org.koin.compose.koinInject
 import kotlin.time.Duration.Companion.seconds
@@ -265,11 +266,6 @@ private fun ChatDrawerBody(
     val context = LocalContext.current
     val toaster = LocalToaster.current
     val repo = koinInject<ConversationRepository>()
-    val work = koinInject<me.rerere.rikkihub.service.ChatService>().work
-    val hasWork by remember(work) { work?.ledger?.hasWork() ?: kotlinx.coroutines.flow.flowOf(false) }
-        .collectAsStateWithLifecycle(initialValue = false)
-    var showWork by remember { mutableStateOf(false) }
-    if (work != null && showWork) WorkPanel(work, currentId.toString(), global = true, onInspect = null) { showWork = false }
     var removing by remember(selection) { mutableStateOf<Conversation?>(null) }
 
     val folders by drawerVm.folders.collectAsStateWithLifecycle()
@@ -366,7 +362,10 @@ private fun ChatDrawerBody(
 
             DrawerCharacterEntry(
                 favourites = favouriteCharacters,
-                onSearch = { searching = true },
+                onSearch = {
+                    if (navController.tablet?.enabled == true) navController.navigate(Screen.MessageSearch)
+                    else searching = true
+                },
                 onOpenPicker = { showCharacterSheet = true },
                 onStartChat = { navigateToChatPage(navController, characterId = it.id) },
             )
@@ -416,6 +415,9 @@ private fun ChatDrawerBody(
             }
         }
 
+        if (!selecting && !busy) UnsentChatRows(vm, settings.assistantId) { id ->
+            navigateToChatPage(navController, chatId = id)
+        }
         ConversationList(
             currentId = currentId,
             conversations = conversations,
@@ -453,7 +455,14 @@ private fun ChatDrawerBody(
         )
 
         if (selecting && !busy) {
-            BatchActions(enabled = !selection.selectingAll && selection.items.isNotEmpty()) { dialog = it }
+            val canSubmit = !selection.selectingAll && selection.items.isNotEmpty()
+            Row(Modifier.fillMaxWidth()) {
+                BatchButton(HugeIcons.CheckList, R.string.hub_join, canSubmit) {
+                    val ids = selection.items.keys.joinToString(",")
+                    navController.navigate(Screen.Work("projects", target = "join", extra = ids))
+                }
+            }
+            BatchActions(enabled = canSubmit) { dialog = it }
         } else if (!busy) {
             if (memoryDreaming) {
                 MemoryDreamingEntry(
@@ -461,7 +470,6 @@ private fun ChatDrawerBody(
                 )
             }
 
-            // 助手选择器 + 全局设置
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -469,11 +477,26 @@ private fun ChatDrawerBody(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
+                DrawerAction(
+                    modifier = Modifier.testTag("drawer_work"),
+                    icon = { me.rerere.rikkihub.ui.pages.work.WorkShortcut() },
+                    onClick = { navController.navigate(Screen.Work(conversationId = currentId.toString())) },
+                )
                 AssistantPicker(
                     settings = settings,
                     onSelectAssistant = { assistant ->
-                        vm.switchAssistant(assistant.id) { id ->
-                            navigateToChatPage(navigator = navController, chatId = id)
+                        scope.launch {
+                            val tablet = navController.tablet
+                            if (tablet?.enabled == true) {
+                                val target = vm.targetForAssistant(assistant.id)
+                                if (tablet.activeChatId != currentId) return@launch
+                                tablet.leave(changingChat = true) {
+                                    if (vm.settings.value.assistants.any { it.id == assistant.id && it.enabled }) {
+                                        vm.drafts.requestedAssistant = target to assistant.id
+                                        navController.replace(chatScreen(target))
+                                    }
+                                }
+                            } else vm.switchAssistant(assistant.id)?.let { navController.replace(chatScreen(it)) }
                         }
                     },
                     onReorderAssistants = { movedId, targetId ->
@@ -493,15 +516,6 @@ private fun ChatDrawerBody(
                     },
                 )
 
-                if (hasWork) {
-                    val label = stringResource(R.string.work_access)
-                    Surface(
-                        onClick = { showWork = true }, shape = MaterialTheme.shapes.medium, color = Color.Transparent,
-                        modifier = Modifier.size(44.dp).testTag("drawer_work"),
-                    ) {
-                        Box(contentAlignment = Alignment.Center) { GlyphIcon(Glyphs.File, label, size = 25.dp) }
-                    }
-                }
                 DrawerAction(
                     modifier = Modifier.testTag("drawer_settings_button"),
                     icon = {
@@ -1073,7 +1087,7 @@ private fun MemoryDreamingEntry(onClick: () -> Unit) {
 private fun DrawerAction(
     modifier: Modifier = Modifier,
     icon: @Composable () -> Unit,
-    label: @Composable () -> Unit,
+    label: (@Composable () -> Unit)? = null,
     onClick: () -> Unit,
 ) {
     val face = LocalFinishes.current
@@ -1084,11 +1098,7 @@ private fun DrawerAction(
         shape = MaterialTheme.shapes.medium,
         contentColor = MaterialTheme.colorScheme.onSurface,
     ) {
-        Tooltip(
-            tooltip = {
-                label()
-            }
-        ) {
+        val content: @Composable () -> Unit = {
             Box(
                 modifier = Modifier.fillMaxSize(),
                 contentAlignment = Alignment.Center,
@@ -1098,6 +1108,7 @@ private fun DrawerAction(
                 }
             }
         }
+        if (label == null) content() else Tooltip(tooltip = label, content = content)
     }
 }
 

@@ -1,6 +1,12 @@
 package me.rerere.rikkihub.ui.pages.setting
 
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.lifecycle.ViewModel
+import me.rerere.ai.provider.ProviderSetting
+import kotlin.uuid.Uuid
+import me.rerere.mediagen.provider.MediaGenerationProviderSetting
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.async
@@ -23,6 +29,8 @@ import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.datastore.applyDisplaySettingsPatch
 
+internal data class ProviderDraft<T>(val base: T, val edited: T)
+
 class SettingVM(
     private val settingsStore: SettingsStore,
     private val mcpManager: McpManager,
@@ -31,6 +39,21 @@ class SettingVM(
     ViewModel() {
     val settings: StateFlow<Settings> = settingsStore.settingsFlow
         .stateIn(viewModelScope, SharingStarted.Lazily, Settings(init = true, providers = emptyList()))
+
+    // These drafts can contain credentials. Keep them on their navigation entry, out of saved state.
+    internal var providerDraft by mutableStateOf<ProviderDraft<ProviderSetting>?>(null)
+    internal var mediaDraft by mutableStateOf<ProviderDraft<MediaGenerationProviderSetting>?>(null)
+
+    internal class ProviderLogin {
+        var version by mutableStateOf<String?>(null)
+        var manualInput by mutableStateOf("")
+    }
+    private val logins = mutableMapOf<Uuid, ProviderLogin>()
+    internal fun loginDraft(id: Uuid) = logins.getOrPut(id) { ProviderLogin() }
+
+    internal fun saveProvider(transform: (Settings) -> Settings) = appScope.async {
+        settingsStore.tryUpdate(transform)
+    }
 
     internal fun updateIcon(id: String, encoded: String?): Deferred<Boolean> = appScope.async {
         settingsStore.tryUpdate { latest ->

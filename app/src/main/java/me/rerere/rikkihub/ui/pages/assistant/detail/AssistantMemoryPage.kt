@@ -160,6 +160,7 @@ fun AssistantMemoryPage(id: String) {
             ) { page ->
                 when (MemoryTab.entries[page]) {
                     MemoryTab.FILES -> MemoryFileListContent(
+                        memoryId = vm.memoryId,
                         memories = memories,
                         consolidation = consolidation.takeIf { assistant.enableMemory },
                         autoDream = assistant.autoConsolidateMemory && settings.memoryDream.autoDream,

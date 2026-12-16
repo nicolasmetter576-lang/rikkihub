@@ -5,6 +5,7 @@ import { useTranslation } from "react-i18next";
 import { Link } from "react-router";
 import { toast } from "sonner";
 
+import { ReadingSurface } from "~/components/reading-surface";
 import { Button } from "~/components/ui/button";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "~/components/ui/sheet";
 import { Switch } from "~/components/ui/switch";
@@ -185,6 +186,7 @@ export function WorkspaceZaizaoPanel({
 
           {state ? (
             <>
+              <ReadingSurface scene="edit" className="rw-writing flex min-h-0 flex-1 flex-col rounded-md">
               <div
                 ref={scrollRef}
                 className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto pb-2"
@@ -193,9 +195,9 @@ export function WorkspaceZaizaoPanel({
                   stickToBottom.current = element.scrollHeight - element.scrollTop - element.clientHeight < 64;
                 }}
               >
-                <button type="button" className="rounded-md bg-muted px-3 py-2 text-left" onClick={() => setOriginalExpanded(v => !v)}>
+                <button type="button" className="rw-original rounded-md bg-muted px-3 py-2 text-left" onClick={() => setOriginalExpanded(v => !v)}>
                   <div className="text-xs text-muted-foreground">{t("tuiqiao.original")}</div>
-                  <div className={cn("whitespace-pre-wrap text-sm", !originalExpanded && "line-clamp-3")} data-testid="zaizao-original">
+                  <div className={cn("rw-body whitespace-pre-wrap text-sm", !originalExpanded && "line-clamp-3")} data-testid="zaizao-original">
                     {state.original}
                   </div>
                 </button>
@@ -235,6 +237,7 @@ export function WorkspaceZaizaoPanel({
                 ))}
               </div>
 
+              </ReadingSurface>
               <div className="flex flex-col gap-2 border-t pt-2">
                 {started ? (
                   <p className="text-xs text-muted-foreground" data-testid="zaizao-base">
@@ -410,7 +413,7 @@ function DraftCard({ draft, isBase, busy, errorText, onRetry, onContinue, onCopy
         <button
           type="button"
           disabled={!usable}
-          className="w-full select-none px-3 pt-1 text-left text-sm whitespace-pre-wrap [-webkit-touch-callout:none] disabled:cursor-default"
+          className="rw-body w-full select-none px-3 pt-1 text-left text-sm whitespace-pre-wrap [-webkit-touch-callout:none] disabled:cursor-default"
           data-testid="zaizao-draft-text"
           onPointerDown={event => { if (usable) press.down(event); }}
           onPointerMove={event => press.move(event)}

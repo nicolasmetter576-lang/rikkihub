@@ -38,6 +38,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import me.rerere.ai.provider.ModelType
 import me.rerere.rikkihub.R
+import me.rerere.rikkihub.Screen
 import me.rerere.rikkihub.data.ai.AutoCompressMode
 import me.rerere.rikkihub.data.ai.CarryOriginalsMode
 import me.rerere.rikkihub.data.ai.CompressionConfig
@@ -82,7 +83,7 @@ fun SettingCompressionPage(vm: SettingVM = koinViewModel()) {
         containerColor = LocalFinishes.current.linen,
     ) { contentPadding ->
         LazyColumn(
-            state = rememberSettingSearchListState(),
+            state = rememberSettingSearchListState(Screen.SettingCompression),
             modifier = Modifier.fillMaxSize(),
             contentPadding = contentPadding + PaddingValues(8.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),

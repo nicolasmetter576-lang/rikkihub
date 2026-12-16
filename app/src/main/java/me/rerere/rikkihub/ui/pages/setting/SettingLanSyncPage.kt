@@ -44,6 +44,7 @@ import me.rerere.hugeicons.stroke.QrCode
 import me.rerere.hugeicons.stroke.QrCodeScan
 import me.rerere.lansync.DeviceId
 import me.rerere.rikkihub.R
+import me.rerere.rikkihub.Screen
 import me.rerere.rikkihub.data.db.dao.WorkspaceDAO
 import me.rerere.rikkihub.data.db.entity.LanSyncDeviceEntity
 import me.rerere.rikkihub.data.db.entity.WorkspaceEntity
@@ -104,7 +105,7 @@ fun SettingLanSyncPage() {
         val settings = state.settings
         val groupModifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp)
         LazyColumn(
-            state = rememberSettingSearchListState(),
+            state = rememberSettingSearchListState(Screen.SettingLanSync),
             modifier = Modifier.fillMaxSize(),
             contentPadding = innerPadding + PaddingValues(8.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),

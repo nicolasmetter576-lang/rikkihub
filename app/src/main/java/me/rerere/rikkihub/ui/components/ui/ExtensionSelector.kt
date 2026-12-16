@@ -33,17 +33,15 @@ import me.rerere.rikkihub.ui.components.ai.ExtensionEmptyState
 import me.rerere.rikkihub.ui.components.ai.LorebooksContent
 import me.rerere.rikkihub.ui.components.ai.PromptLibraryContent
 import me.rerere.rikkihub.ui.components.ai.DiceContent
-import me.rerere.rikkihub.ui.components.ai.QuickMessagesContent
 import me.rerere.rikkihub.ui.components.ai.SkillsContent
 import org.koin.compose.koinInject
 
 
 private enum class ExtensionTab(@param:StringRes val labelRes: Int) {
-    QUICK_MESSAGES(R.string.extension_selector_tab_quick_messages),
+    SKILLS(R.string.extension_selector_tab_skills),
     MODE_INJECTIONS(R.string.extension_selector_tab_mode_injections),
     LOREBOOKS(R.string.extension_selector_tab_lorebooks),
     DICE(R.string.extension_selector_tab_dice),
-    SKILLS(R.string.extension_selector_tab_skills),
 }
 
 @Composable
@@ -54,7 +52,6 @@ fun ExtensionSelector(
     onUpdate: (Assistant) -> Unit,
     conversation: Conversation? = null,
     onUpdateConversation: ((Conversation) -> Unit)? = null,
-    onNavigateToQuickMessages: () -> Unit = {},
     onNavigateToPrompts: (tab: Int) -> Unit = {},
     onNavigateToSkills: () -> Unit = {},
 ) {
@@ -108,30 +105,6 @@ fun ExtensionSelector(
                 .weight(1f)
         ) { page ->
             when (tabs[page]) {
-                ExtensionTab.QUICK_MESSAGES -> {
-                    if (settings.quickMessages.isNotEmpty()) {
-                        QuickMessagesContent(
-                            quickMessages = settings.quickMessages,
-                            selectedIds = assistant.quickMessageIds,
-                            onToggle = { id, checked ->
-                                val newIds = if (checked) {
-                                    assistant.quickMessageIds + id
-                                } else {
-                                    assistant.quickMessageIds - id
-                                }
-                                onUpdate(assistant.copy(quickMessageIds = newIds))
-                            },
-                            onManage = onNavigateToQuickMessages,
-                        )
-                    } else {
-                        ExtensionEmptyState(
-                            message = stringResource(R.string.extension_selector_quick_messages_empty),
-                            buttonText = stringResource(R.string.extension_selector_go_to_extensions),
-                            onAction = onNavigateToQuickMessages,
-                        )
-                    }
-                }
-
                 ExtensionTab.MODE_INJECTIONS -> {
                     Column(modifier = Modifier.fillMaxSize()) {
                         if (isCliSession) {

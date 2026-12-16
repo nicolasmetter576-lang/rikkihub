@@ -4,6 +4,14 @@ import android.content.ClipboardManager
 import android.content.Intent
 import android.graphics.Rect
 import android.os.Bundle
+import android.os.Debug
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
+import android.view.FrameMetrics
+import android.view.Window
+import org.junit.Rule
+import org.junit.rules.TestName
 import android.os.SystemClock
 import android.view.InputDevice
 import android.view.MotionEvent
@@ -18,6 +26,13 @@ import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkihub.RouteActivity
+import me.rerere.rikkihub.R
+import me.rerere.rikkihub.ui.hooks.readBooleanPreference
+import me.rerere.rikkihub.ui.hooks.readStringPreference
+import me.rerere.rikkihub.ui.hooks.writeBooleanPreference
+import me.rerere.rikkihub.ui.hooks.writeStringPreference
+import me.rerere.rikkihub.ui.theme.Appearance
+import me.rerere.rikkihub.ui.theme.CustomTheme
 import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.model.Conversation
 import me.rerere.rikkihub.data.model.MessageNode
@@ -36,6 +51,9 @@ import kotlin.uuid.Uuid
 
 @RunWith(AndroidJUnit4::class)
 class WorkspaceFilePreviewInstrumentedTest {
+    @get:Rule val testName = TestName()
+    private var launchStart = 0L
+    private var readyMillis = 0L
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
     private val context get() = instrumentation.targetContext
     private val automation get() = instrumentation.uiAutomation
@@ -43,6 +61,7 @@ class WorkspaceFilePreviewInstrumentedTest {
     private val workspaces get() = GlobalContext.get().get<WorkspaceRepository>()
     private val conversations get() = GlobalContext.get().get<ConversationRepository>()
     private lateinit var scenario: ActivityScenario<RouteActivity>
+    private lateinit var activity: RouteActivity
     private lateinit var workspaceId: String
     private lateinit var file: File
     private lateinit var conversation: Conversation
@@ -77,22 +96,35 @@ class WorkspaceFilePreviewInstrumentedTest {
                     output = listOf(UIMessagePart.Text("""{"ok":true}""")),
                 )
             } + UIMessagePart.Text("Preview fixture ready")
+            val history = if (testName.methodName == "readingAndResizingALongConversationHasOneVisiblePreview") {
+                List(100) { i ->
+                    MessageNode.of(UIMessage(role = if (i % 2 == 0) MessageRole.USER else MessageRole.ASSISTANT,
+                        parts = listOf(UIMessagePart.Text("第${i + 1}段\n\n" + "渡口的灯亮了，末班船正离岸。".repeat(20)))))
+                }
+            } else emptyList()
+            val response = UIMessage(role = MessageRole.ASSISTANT, parts = parts)
+            val node = if (testName.methodName == "tabletPreviewTracksBranchChangesWithoutAConversationTimestampChange") {
+                MessageNode(messages = listOf(response, UIMessage.assistant("No edited file")))
+            } else MessageNode.of(response)
             conversation = Conversation(
                 assistantId = assistantId, title = "1107 file preview",
                 workspaceCwd = "/workspace/notes", workspaceCwdScoped = true,
-                messageNodes = listOf(MessageNode.of(UIMessage(role = MessageRole.ASSISTANT, parts = parts))),
+                messageNodes = history + node,
             )
             conversations.insertConversation(conversation)
         }
+        launchStart = SystemClock.uptimeMillis()
         scenario = ActivityScenario.launch(
             Intent(context, RouteActivity::class.java).putExtra("conversationId", conversation.id.toString()),
         )
+        scenario.onActivity { activity = it }
         waitFor { find { it.text?.toString() == "preview.txt" } != null }
+        readyMillis = SystemClock.uptimeMillis() - launchStart
     }
 
     @After
     fun cleanUp() {
-        if (::scenario.isInitialized) scenario.close()
+        if (::activity.isInitialized) instrumentation.runOnMainSync { activity.finish() }
         runBlocking {
             settings.update {
                 it.copy(assistantId = previousAssistantId, assistants = it.assistants.filterNot { a -> a.id == assistantId })
@@ -163,7 +195,7 @@ class WorkspaceFilePreviewInstrumentedTest {
         openPreview()
         val before = bounds(preview()!!).height()
         val input = node { it.isEditable && it.viewIdResourceName != "workspace-file-preview-text" }
-        assertTrue(bounds(preview()!!).bottom <= bounds(input).top)
+        assertSeparateFromInput(input)
         click(input)
         waitFor { bounds(preview()!!).height() < before - 100 }
         val args = Bundle().apply {
@@ -172,7 +204,7 @@ class WorkspaceFilePreviewInstrumentedTest {
         assertTrue(input.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args))
         SystemClock.sleep(500)
         val currentInput = node { it.isEditable && it.viewIdResourceName != "workspace-file-preview-text" }
-        assertTrue(bounds(preview()!!).bottom <= bounds(currentInput).top)
+        assertSeparateFromInput(currentInput)
         screenshot("keyboard-multiline")
         assertEquals(text, file.readText())
     }
@@ -215,6 +247,18 @@ class WorkspaceFilePreviewInstrumentedTest {
     }
 
     @Test
+    fun tabletPreviewTracksBranchChangesWithoutAConversationTimestampChange() {
+        org.junit.Assume.assumeTrue(context.resources.configuration.screenWidthDp >= 840)
+        openPreview()
+        val messageNode = conversation.messageNodes.single()
+        runBlocking { conversations.updateNodeSelectIndex(conversation.id, messageNode.id, 1) }
+        node { it.text?.toString() == activity.getString(R.string.tablet_missing) }
+        assertTrue(preview() == null)
+        runBlocking { conversations.updateNodeSelectIndex(conversation.id, messageNode.id, 0) }
+        assertEquals(text, field().text.toString())
+    }
+
+    @Test
     fun fileOutsideTheConversationScopeIsNotDisplayed() {
         click(node { it.text?.toString() == "private.txt" })
         node { it.text?.toString() in setOf("Retry", "重试") }
@@ -248,10 +292,12 @@ class WorkspaceFilePreviewInstrumentedTest {
             }
             waitFor { context.resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE }
             val input = node { it.isEditable && it.viewIdResourceName != "workspace-file-preview-text" }
-            assertTrue(bounds(preview()!!).bottom <= bounds(input).top)
+            assertSeparateFromInput(input)
             assertEquals(text, field().text.toString())
             screenshot("landscape")
-            click(node { it.contentDescription?.toString() in setOf("More options", "更多选项") })
+            val previewBounds = bounds(preview()!!)
+            click(node { it.contentDescription?.toString() in setOf("More options", "更多选项") &&
+                previewBounds.contains(bounds(it).centerX(), bounds(it).centerY()) })
             node { it.text?.toString() in setOf("Export", "导出") }
             node { it.text?.toString() in setOf("Share", "分享") }
         } finally {
@@ -259,6 +305,380 @@ class WorkspaceFilePreviewInstrumentedTest {
                 it.requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
             }
         }
+    }
+
+    private fun assertSeparateFromInput(input: AccessibilityNodeInfo) {
+        val preview = bounds(preview()!!)
+        val composer = bounds(input)
+        if (find { it.viewIdResourceName == "tablet_divider" } != null) {
+            assertTrue("preview to the right of the composer", preview.left >= composer.right)
+        } else {
+            assertTrue("phone preview above the composer", preview.bottom <= composer.top)
+        }
+    }
+
+    @Test
+    fun tabletPinKeepsTheOriginalWriterAcrossAssistantsAndSameNamedFiles() {
+        org.junit.Assume.assumeTrue(context.resources.configuration.screenWidthDp >= 840)
+        val original = File(file.parentFile!!.parentFile, "chapter.txt").apply { writeText("Draft A") }
+        val second = runBlocking { workspaces.create("other-itest-$assistantId") }
+        val other = File(context.filesDir, "workspaces/${second.root}/files/chapter.txt").apply { writeText("Draft B") }
+        val secondAssistant = Uuid.random()
+        val next = Conversation(assistantId = secondAssistant, title = "Other conversation", messageNodes = listOf(
+            MessageNode.of(UIMessage(role = MessageRole.ASSISTANT, parts = listOf(UIMessagePart.Text("Other response"))))
+        ))
+        fun tag(id: String) = node { it.viewIdResourceName == id }
+        fun setText(field: AccessibilityNodeInfo, value: String) {
+            assertTrue(field.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, Bundle().apply {
+                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, value)
+            }))
+        }
+        try {
+            runBlocking {
+                settings.update { current ->
+                    val originalAssistant = current.assistants.first { it.id == assistantId }
+                    current.copy(assistants = current.assistants + originalAssistant.copy(
+                        id = secondAssistant, name = "Second test assistant", workspaceId = Uuid.parse(second.id),
+                    ))
+                }
+                conversations.insertConversation(next)
+            }
+            setText(tag("chat_input"), "Unsent A")
+            click(tag("tablet_open"))
+            click(node { it.text?.toString() == "chapter.txt" })
+            val editor = node { it.isEditable && it.text?.toString() == "Draft A" }
+            assertEquals("Unsent A", tag("chat_input").text.toString())
+            setText(editor, "Draft A changed")
+            waitFor { original.readText() == "Draft A changed" }
+            val handle = bounds(tag("tablet_divider"))
+            val direction = if (handle.centerX() > context.resources.displayMetrics.widthPixels / 2) -1 else 1
+            gesture(handle.exactCenterX(), handle.exactCenterY(), handle.exactCenterX() + 150 * direction, handle.exactCenterY())
+            waitFor { (bounds(tag("tablet_divider")).centerX() - handle.centerX()) * direction > 40 }
+            screenshot("tablet-edited")
+            click(tag("tablet_pin"))
+            waitFor { File(context.noBackupFilesDir, "tablet.json").takeIf { it.exists() }?.readText()?.contains("chapter.txt") == true }
+            val pin = File(context.noBackupFilesDir, "tablet.json").readText()
+            assertFalse(pin.contains("Draft A"))
+            assertFalse(pin.contains("Unsent A"))
+            click(tag("tablet_expand"))
+            waitFor { find { it.viewIdResourceName == "tablet_divider" } == null }
+            click(tag("tablet_expand"))
+            tag("tablet_divider")
+            context.startActivity(Intent(context, RouteActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                putExtra("conversationId", next.id.toString())
+            })
+            node { it.text?.contains("Other response") == true }
+            assertFalse(tag("chat_input").text.toString().contains("Unsent A"))
+            setText(node { it.isEditable && it.text?.toString() == "Draft A changed" }, "Checked from B")
+            waitFor { original.readText() == "Checked from B" }
+            assertEquals("Draft B", other.readText())
+            assertEquals(1, runBlocking { conversations.getConversationById(next.id) }!!.messageNodes.size)
+            screenshot("tablet-cross-chat")
+            click(node { it.contentDescription?.toString() == context.getString(R.string.notes) && it.isVisibleToUser })
+            click(tag("tablet_return_pin"))
+            node { it.isEditable && it.text?.toString() == "Checked from B" }
+            val preferences = File(context.noBackupFilesDir, "tablet.json")
+            assertTrue(preferences.readText().contains(workspaceId))
+            click(tag("tablet_open"))
+            click(node { it.text?.toString() == "chapter.txt" && it.isVisibleToUser })
+            node { it.isEditable && it.text?.toString() == "Draft B" }
+            click(tag("tablet_pin"))
+            waitFor { preferences.readText().contains(second.id) }
+            assertFalse(preferences.readText().contains(workspaceId))
+            assertEquals("Checked from B", original.readText())
+            assertEquals("Draft B", other.readText())
+            click(tag("tablet_pin"))
+            waitFor { !File(context.noBackupFilesDir, "tablet.json").readText().contains("chapter.txt") }
+            click(tag("tablet_close"))
+            waitFor { find { it.viewIdResourceName == "tablet_divider" } == null }
+        } finally {
+            runBlocking {
+                settings.update { it.copy(assistants = it.assistants.filterNot { a -> a.id == secondAssistant }) }
+                conversations.deleteConversation(next)
+                workspaces.delete(second.id)
+            }
+        }
+    }
+
+    @Test
+    fun selectedAssistantTextReplacesOnlyTheSecondOccurrenceAfterReview() {
+        org.junit.Assume.assumeTrue(context.resources.configuration.screenWidthDp >= 840)
+        val source = "First target  \nSecond target  \n"
+        val original = File(file.parentFile!!.parentFile, "replace.txt").apply { writeText(source) }
+        fun tag(id: String) = node { it.viewIdResourceName == id }
+        fun select(field: AccessibilityNodeInfo, start: Int, end: Int) {
+            field.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            assertTrue(field.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, Bundle().apply {
+                putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, start)
+                putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, end)
+            }))
+        }
+        click(tag("tablet_open"))
+        click(node { it.text?.toString() == "replace.txt" })
+        val index = source.lastIndexOf("target")
+        select(node { it.isEditable && it.text?.toString() == source }, index, index + 6)
+        waitFor { find { it.isEditable && it.textSelectionStart == index } != null }
+        SystemClock.sleep(450)
+        if (automation.windows.any { it.type == android.view.accessibility.AccessibilityWindowInfo.TYPE_INPUT_METHOD }) {
+            instrumentation.sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK)
+            waitFor { automation.windows.none { it.type == android.view.accessibility.AccessibilityWindowInfo.TYPE_INPUT_METHOD } }
+        }
+        val edge = bounds(tag("tablet_divider")).centerX()
+        click(node { it.contentDescription?.toString() == context.getString(R.string.more_options) &&
+            bounds(it).bottom < bounds(tag("chat_input")).top && bounds(it).right < edge && it.isVisibleToUser })
+        val action = node { it.text?.toString() == context.getString(R.string.tablet_write) }
+        val write = generateSequence(action) { it.parent }.first { it.isClickable }
+        assertTrue(write.performAction(AccessibilityNodeInfo.ACTION_CLICK))
+        val reply = tag("tablet_reply_text")
+        assertEquals("Preview fixture ready", reply.text.toString())
+        select(reply, 8, 15)
+        click(tag("tablet_replace"))
+        tag("tablet_confirm_replace")
+        screenshot("tablet-review")
+        assertEquals(source, original.readText())
+        click(node { it.text?.toString() == context.getString(R.string.cancel) && it.isVisibleToUser })
+        waitFor { find { it.viewIdResourceName == "tablet_replace" && it.isEnabled } != null }
+        assertEquals(source, original.readText())
+        click(tag("tablet_replace"))
+        click(tag("tablet_confirm_replace"))
+        waitFor { original.readText() == source.replaceRange(index, index + 6, "fixture") }
+        screenshot("tablet-review-written")
+    }
+
+    @Test
+    fun tabletThemesKeepTheWriterAndDraftAcrossRotationAndRestore() {
+        org.junit.Assume.assumeTrue(context.resources.configuration.screenWidthDp >= 840)
+        val content = "渡口 · 第七章\n\n" + "河心起了雾，渡船在岸边等着。\n\n".repeat(45)
+        val chapter = File(file.parentFile!!.parentFile, "chapter-seven.md").apply { writeText(content) }
+        val previous = runBlocking { settings.settingsSnapshot() }
+        val mode = context.readStringPreference("colorMode", null)
+        val dark = context.readBooleanPreference("amoledDark")
+        val strong = context.readBooleanPreference("amoledDarkStrong")
+        val theme = CustomTheme(name = "Test Sea", primaryColorArgb = 0xFF156860, secondaryColorArgb = 0xFF586A89)
+        fun tag(id: String) = node { it.viewIdResourceName == id }
+        fun verify(name: String) {
+            SystemClock.sleep(750)
+            val field = node { it.isEditable && it.text?.startsWith("渡口") == true }
+            val editor = bounds(field)
+            val draft = bounds(tag("chat_input"))
+            assertTrue(name, draft.right <= editor.left && editor.width() > 100)
+            assertTrue(tag("chat_input").text.toString().contains("Harbour"))
+            assertEquals(content, chapter.readText())
+            screenshot("tablet-$name")
+        }
+        try {
+            assertTrue(tag("chat_input").performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, Bundle().apply {
+                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, "Harbour")
+            }))
+            click(tag("tablet_open"))
+            click(node { it.text?.toString() == "chapter-seven.md" })
+            verify("square")
+            runBlocking { settings.update { it.copy(appearance = Appearance(design = "classic")) } }
+            verify("classic")
+            context.writeStringPreference("colorMode", "DARK")
+            context.writeBooleanPreference("amoledDark", true)
+            context.writeBooleanPreference("amoledDarkStrong", true)
+            runBlocking { settings.update { it.copy(appearance = Appearance()) } }
+            verify("amoled")
+            context.writeStringPreference("colorMode", "LIGHT")
+            runBlocking {
+                settings.update { it.copy(themeId = theme.id, dynamicColor = false, customThemes = it.customThemes + theme,
+                    appearance = Appearance(icons = "physical")) }
+            }
+            verify("custom")
+            if (android.os.Build.VERSION.SDK_INT >= 36) {
+                assertTrue(automation.setRotation(android.app.UiAutomation.ROTATION_FREEZE_90))
+            } else instrumentation.runOnMainSync {
+                activity.requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+            }
+            waitFor { context.resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_PORTRAIT }
+            tag("tablet_to_chat")
+            SystemClock.sleep(700)
+            screenshot("tablet-portrait")
+            click(tag("tablet_to_chat"))
+            assertTrue(tag("chat_input").text.toString().contains("Harbour"))
+            click(tag("tablet_open"))
+            node { it.isEditable && it.text?.startsWith("渡口") == true }
+            if (android.os.Build.VERSION.SDK_INT >= 36) {
+                assertTrue(automation.setRotation(android.app.UiAutomation.ROTATION_FREEZE_0))
+            } else instrumentation.runOnMainSync {
+                activity.requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+            }
+            tag("tablet_divider")
+            verify("restored")
+        } finally {
+            context.writeStringPreference("colorMode", mode)
+            context.writeBooleanPreference("amoledDark", dark)
+            context.writeBooleanPreference("amoledDarkStrong", strong)
+            runBlocking {
+                settings.update { it.copy(appearance = previous.appearance, themeId = previous.themeId,
+                    dynamicColor = previous.dynamicColor, customThemes = previous.customThemes) }
+            }
+            if (android.os.Build.VERSION.SDK_INT >= 36) {
+                automation.setRotation(android.app.UiAutomation.ROTATION_UNFREEZE)
+            } else instrumentation.runOnMainSync {
+                activity.requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            }
+        }
+    }
+
+    @Test
+    fun readingAndResizingALongConversationHasOneVisiblePreview() {
+        org.junit.Assume.assumeTrue(context.resources.configuration.screenWidthDp >= 840)
+        val durations = java.util.concurrent.CopyOnWriteArrayList<Long>()
+        val listener = Window.OnFrameMetricsAvailableListener { _, frame, _ ->
+            durations += frame.getMetric(FrameMetrics.TOTAL_DURATION)
+        }
+        var refresh = 0f
+        instrumentation.runOnMainSync {
+            refresh = activity.windowManager.defaultDisplay.refreshRate
+            activity.window.addOnFrameMetricsAvailableListener(listener, Handler(Looper.getMainLooper()))
+        }
+        fun record(name: String) {
+            SystemClock.sleep(220)
+            val frames = durations.toList().sorted()
+            assertTrue("Expected frame metrics for $name", frames.isNotEmpty())
+            val late = frames.count { it > 1_000_000_000 / refresh }
+            fun pct(p: Double) = frames[((frames.size - 1) * p).toInt()] / 1_000_000.0
+            Log.i("TabletMeasurement", "$name hz=$refresh n=${frames.size} p50=${pct(.50)} p95=${pct(.95)} late=$late")
+            durations.clear()
+        }
+        try {
+            openPreview()
+            val split = find { it.viewIdResourceName == "tablet_divider" } != null
+            val start = Debug.getPss()
+            SystemClock.sleep(450)
+            durations.clear()
+            repeat(4) { index ->
+                val area = bounds(field())
+                val from = if (index % 2 == 0) .78f else .25f
+                gesture(area.exactCenterX(), area.top + from * area.height(),
+                    area.exactCenterX(), area.bottom - from * area.height(), duration = 420)
+            }
+            record("scroll")
+            if (split) {
+                repeat(4) { index ->
+                    val handle = bounds(node { it.viewIdResourceName == "tablet_divider" })
+                    val x = handle.exactCenterX()
+                    gesture(x, handle.exactCenterY(), x + if (index % 2 == 0) -100 else 100,
+                        handle.exactCenterY(), duration = 550)
+                }
+                record("resize")
+            }
+            val latencies = mutableListOf<Long>()
+            repeat(5) { i ->
+                val input = node { it.viewIdResourceName == "chat_input" }
+                val next = "draft-$i"
+                val before = SystemClock.uptimeMillis()
+                assertTrue(input.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, Bundle().apply {
+                    putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, next)
+                }))
+                waitFor { find { it.isEditable && it.text?.toString() == next } != null }
+                latencies += SystemClock.uptimeMillis() - before
+            }
+            val reads = mutableListOf<Long>()
+            repeat(10) { i ->
+                click(node { it.viewIdResourceName == "workspace-file-preview-close" })
+                waitFor { preview() == null }
+                openPreview()
+                assertEquals(text, field().text.toString())
+                if (i in listOf(0, 4, 9)) reads += Debug.getPss()
+            }
+            Log.i("TabletMeasurement", "split=$split readyMs=$readyMillis accessibilityMs=$latencies pssKiB=$start -> $reads")
+            assertEquals(text, file.readText())
+            assertEquals(101, runBlocking { conversations.getConversationById(conversation.id) }!!.messageNodes.size)
+        } finally {
+            instrumentation.runOnMainSync { activity.window.removeOnFrameMetricsAvailableListener(listener) }
+        }
+    }
+
+    @Test
+    fun phoneFileDrawerGoesUpOneDirectoryAndReturnsToTheSamePathAfterEditing() {
+        org.junit.Assume.assumeTrue(context.resources.configuration.screenWidthDp < 600)
+        val dm = context.resources.displayMetrics
+        val y = dm.heightPixels - 180f * dm.density
+        val end = dm.widthPixels - 16f * dm.density
+        fun files() {
+            gesture(end, y, 32f * dm.density, y)
+            node { it.viewIdResourceName == "workspace_files_drawer" && it.isVisibleToUser }
+            node { it.text?.toString() == "notes" && it.isVisibleToUser }
+            SystemClock.sleep(400)
+        }
+        fun systemBack() = instrumentation.sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK)
+        fun fileRow() = node { item ->
+            item.text?.toString() == "preview.txt" && item.isVisibleToUser &&
+                generateSequence(item) { it.parent }.any { it.viewIdResourceName == "workspace_files_drawer" }
+        }
+        fun enter() {
+            click(node { it.text?.toString() == "notes" && it.isVisibleToUser })
+            fileRow()
+        }
+        files()
+        enter()
+        systemBack()
+        node { it.text?.toString() == "other" && it.isVisibleToUser }
+        enter()
+        click(fileRow())
+        node { it.isEditable && it.text?.startsWith("alpha beta") == true }
+        systemBack()
+        fileRow()
+        click(node { it.contentDescription?.toString() == context.getString(R.string.back) && it.isVisibleToUser })
+        waitFor { find { it.text?.toString() == "notes" && it.isVisibleToUser } == null }
+        node { it.viewIdResourceName == "chat_input" }
+        assertEquals(text, file.readText())
+        files()
+        systemBack()
+        systemBack()
+        waitFor { find { it.text?.toString() == "other" && it.isVisibleToUser } == null }
+        node { it.viewIdResourceName == "chat_input" }
+    }
+
+    @Test
+    fun reopeningAPinRejectsAnIdenticalReplacementAndKeepsDraftOutOfTheLocator() {
+        org.junit.Assume.assumeTrue(context.resources.configuration.screenWidthDp >= 840)
+        val folder = file.parentFile!!.parentFile!!
+        val original = File(folder, "pinned.md").apply { writeText("Original chapter") }
+        val preferences = File(context.noBackupFilesDir, "tablet.json")
+        fun tag(id: String) = node { it.viewIdResourceName == id }
+        click(tag("tablet_open"))
+        click(node { it.text?.toString() == original.name })
+        node { it.text?.toString() == original.readText() && it.isEditable }
+        click(tag("tablet_pin"))
+        waitFor { preferences.exists() && preferences.readText().contains(original.name) }
+        assertFalse(preferences.readText().contains(original.readText()))
+        click(tag("tablet_close"))
+        waitFor { find { it.viewIdResourceName == "tablet_material" && it.isVisibleToUser } == null }
+        val replacement = File(folder, "new-identity").apply { writeText(original.readText()) }
+        assertTrue(replacement.renameTo(original))
+        click(tag("tablet_open"))
+        node { it.text?.toString() == context.getString(R.string.workspace_editor_source_changed) }
+        assertTrue(find { it.isEditable && it.text?.toString() == original.readText() } == null)
+        click(tag("tablet_pin"))
+        waitFor { !preferences.readText().contains(original.name) }
+        assertEquals("Original chapter", original.readText())
+    }
+
+    @Test
+    fun quoteFromTheRightGoesAfterTheSelectedDraftWithoutCreatingAMessage() {
+        org.junit.Assume.assumeTrue(context.resources.configuration.screenWidthDp >= 840)
+        val input = node { it.viewIdResourceName == "chat_input" }
+        assertTrue(input.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, Bundle().apply {
+            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, "Before Keep After")
+        }))
+        assertTrue(input.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, Bundle().apply {
+            putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, 7)
+            putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, 11)
+        }))
+        openPreview()
+        val nav = RouteActivity::class.java.getDeclaredField("rootNavigator").apply { isAccessible = true }
+            .get(activity) as me.rerere.rikkihub.ui.context.Navigator
+        instrumentation.runOnMainSync { assertTrue(nav.tablet!!.quote!!.invoke("! no command")) }
+        val updated = node { it.viewIdResourceName == "chat_input" && it.text?.contains("! no command") == true }
+        val result = updated.text.toString()
+        assertTrue(result, result.startsWith("Before Keep") && result.endsWith(" After"))
+        assertEquals(1, runBlocking { conversations.getConversationById(conversation.id) }!!.messageNodes.size)
+        assertEquals(text, file.readText())
     }
 
     private fun openPreview() {
@@ -294,7 +714,7 @@ class WorkspaceFilePreviewInstrumentedTest {
     private fun click(node: AccessibilityNodeInfo) {
         val bounds = bounds(node)
         tap(bounds.centerX().toFloat(), bounds.centerY().toFloat())
-        instrumentation.waitForIdleSync()
+        SystemClock.sleep(125)
     }
 
     private fun tap(x: Float, y: Float) = gesture(x, y, x, y, duration = 30)

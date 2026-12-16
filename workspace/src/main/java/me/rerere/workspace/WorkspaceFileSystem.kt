@@ -86,7 +86,13 @@ class WorkspaceFileSystem(
     }
 
     /** CAS saves only existing files. Legacy writeText intentionally remains non-CAS. */
-    fun writeTextWithRevision(root: File, path: String, text: String, expectedRevision: String): WorkspaceTextWriteResult {
+    fun writeTextWithRevision(
+        root: File,
+        path: String,
+        text: String,
+        expectedRevision: String,
+        guard: WorkspaceTextWriteGuard? = null,
+    ): WorkspaceTextWriteResult {
         validateWorkspaceRevision(expectedRevision)
         return textOperation {
             WorkspaceFileMutations.withLock(root) {
@@ -123,6 +129,12 @@ class WorkspaceFileSystem(
                 } else {
                     val bytes = original.encode(text, config.maxWriteBytes)
                     val newRevision = workspaceRevision(bytes)
+                    guard?.let {
+                        WorkspaceChanges.guarding {
+                            it.validate()
+                            it.beforeWrite(file, oldBytes, bytes)
+                        }
+                    }
                     WorkspaceChanges.notify(
                         WorkspaceChange.Overwrite(
                             file = file,
@@ -132,7 +144,10 @@ class WorkspaceFileSystem(
                             contentSha256 = newRevision,
                         )
                     )
-                    atomicWorkspaceTextSave(file.toPath(), bytes, textSaveIo) { currentBytes() }
+                    atomicWorkspaceTextSave(file.toPath(), bytes, textSaveIo) {
+                        currentBytes()
+                        if (guard != null) WorkspaceChanges.guarding(guard.validate)
+                    }
                     WorkspaceChanges.notifyDone(
                         WorkspaceChange.Written(
                             file = file,
@@ -140,6 +155,7 @@ class WorkspaceFileSystem(
                             contentSha256 = newRevision,
                         )
                     )
+                    if (guard != null) WorkspaceChanges.guarding(guard.written)
                     WorkspaceTextWriteResult(file.toEntry(rootCanonical), newRevision)
                 }
             }
@@ -402,6 +418,46 @@ class WorkspaceFileSystem(
         target.toEntry(rootCanonical)
     }
 
+    /** A null expected hash means create only. The staged file never replaces a stale revision. */
+    fun publishFile(root: File, path: String, input: InputStream, expectedHash: String?, hash: String) =
+        WorkspaceFileMutations.withLock(root) {
+            val directory = root.canonicalFile
+            val normalized = normalizeToolCreatePath(path)
+            require(path == normalized && path == path.trim())
+            val parent = normalized.substringBeforeLast('/', "")
+            if (parent.isNotEmpty()) ensureParentDirectoriesNoFollow(directory, parent)
+            val target = File(directory, normalized)
+            val dest = target.toPath()
+            require(target.canonicalFile == target && !Files.isSymbolicLink(dest))
+            val staged = File.createTempFile(".publish-", ".part", target.parentFile)
+            try {
+                staged.outputStream().use { output -> input.copyTo(output); output.fd.sync() }
+                require(RootfsInstaller.sha256File(staged) == hash)
+                if (expectedHash == null) {
+                    Files.move(staged.toPath(), dest)
+                    WorkspaceChanges.notifyDone(WorkspaceChange.Created(target) { target.readBytes() })
+                } else {
+                    fun validate() {
+                        if (!Files.isRegularFile(dest, LinkOption.NOFOLLOW_LINKS) ||
+                            RootfsInstaller.sha256File(target) != expectedHash
+                        ) throw WorkspaceFileRevisionConflictException()
+                    }
+                    validate()
+                    preserveWorkspaceTextMetadata(dest, staged.toPath())
+                    WorkspaceChanges.notify(
+                        WorkspaceChange.Overwrite(target, previousSha256 = expectedHash, contentSha256 = hash) {
+                            staged.readBytes()
+                        },
+                    )
+                    validate()
+                    Files.move(staged.toPath(), dest, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+                    WorkspaceChanges.notifyDone(WorkspaceChange.Written(target, hash) { target.readBytes() })
+                }
+            } finally {
+                staged.delete()
+            }
+        }
+
     fun importBytes(root: File, path: String, inputStream: InputStream): WorkspaceFileEntry = WorkspaceFileMutations.withLock(root) {
         importBytesUnlocked(root, path, inputStream)
     }
@@ -428,6 +484,13 @@ class WorkspaceFileSystem(
         var candidate: File
         do { candidate = File(file.parentFile, "$stem ($n)$ext"); n++ } while (candidate.exists())
         return candidate
+    }
+
+    fun deleteMatchingFile(root: File, path: String, expectedHash: String) = WorkspaceFileMutations.withLock(root) {
+        val file = File(root.canonicalFile, path)
+        require(normalizeToolCreatePath(path) == path && file.canonicalFile == file)
+        if (!file.isFile || RootfsInstaller.sha256File(file) != expectedHash) throw WorkspaceFileRevisionConflictException()
+        check(deleteUnlocked(root, path, recursive = false))
     }
 
     fun delete(root: File, path: String, recursive: Boolean = false): Boolean = WorkspaceFileMutations.withLock(root) {

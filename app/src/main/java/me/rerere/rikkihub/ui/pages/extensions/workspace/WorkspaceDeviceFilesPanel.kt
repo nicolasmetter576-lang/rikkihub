@@ -76,6 +76,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
@@ -115,6 +117,9 @@ import me.rerere.workspace.WorkspaceDeviceFileAccess
 import me.rerere.workspace.WorkspaceDeviceMount
 import me.rerere.workspace.WorkspaceFileEntry
 import org.koin.compose.koinInject
+import me.rerere.rikkihub.ui.theme.ReadingScene
+import me.rerere.hugeicons.stroke.TextFont
+import androidx.compose.ui.unit.IntSize
 
 /** 文本预览/编辑大小上限（1 MiB）；超出只能导出，不读入内存。 */
 private const val DEVICE_TEXT_MAX_BYTES = 1L * 1024 * 1024
@@ -487,6 +492,19 @@ class WorkspaceDeviceFilesVM(
         _state.update { s -> s.copy(editing = s.editing?.copy(text = text)) }
     }
 
+    internal suspend fun verifyTranslationTarget(path: String): Boolean {
+        val editing = state.first { it.editing?.saving != true }.editing ?: return false
+        if (editing.path != path || !editing.canAutoSave || editing.confirmLeave || closeAfterSaveJob?.isActive == true) return false
+        return try {
+            mountOp { mount ->
+                mount.source.canWrite() && access.readTextSnapshot(mount, path).revision == editing.revision
+            }
+        } catch (_: Exception) {
+            currentCoroutineContext().ensureActive()
+            false
+        }
+    }
+
     fun closeEditor() {
         if (state.value.editing?.saving == true) return
         editorDraftStore.delete(editorDraftToken)
@@ -760,7 +778,15 @@ fun WorkspaceDeviceFilesPanel(
 
     // ---- 返回栈：编辑器(未保存确认) > 选择模式 > 目录上钻 > onBack ----
     val editing = state.editing
+    var typographyOpen by remember(mountId, editing?.path) { mutableStateOf(false) }
+    var readingViewport by remember(mountId, editing?.path) { mutableStateOf(IntSize.Zero) }
     if (editing != null) {
+        if (typographyOpen) WorkspaceEditorTypographySheet(
+            scene = ReadingScene.EDIT,
+            sample = vm.editorTextState.readingSample(),
+            viewport = readingViewport,
+            onDismiss = { typographyOpen = false },
+        )
         BackHandler {
             if (vm.requestCloseEditor()) discardConfirm = true
         }
@@ -810,6 +836,9 @@ fun WorkspaceDeviceFilesPanel(
                             opened != null && (vm.editorFlushController.hasPendingEdits || workspaceEditorCanRevert(opened, vm.editorTextState.text))
                         }
                     }
+                    IconButton(onClick = { typographyOpen = true }) {
+                        Icon(HugeIcons.TextFont, contentDescription = stringResource(R.string.editor_typography_title))
+                    }
                     if (editing.validBaseline && canRevert) {
                         AppBarAction(onClick = {
                             vm.revertEditor()
@@ -857,13 +886,55 @@ fun WorkspaceDeviceFilesPanel(
                         TextButton(onClick = { discardConfirm = true }) { Text(stringResource(R.string.workspace_editor_reload_discard)) }
                     }
                 }
+                val field = vm.editorTextState
+                val markdown = isWorkspaceMarkdownFile(editing.path)
+                var translation by remember(workspaceId, mountId, viewToken, editing.path) {
+                    mutableStateOf<WorkspaceTranslation?>(null)
+                }
+                fun canTranslate(): Boolean {
+                    val current = vm.state.value.editing ?: return false
+                    return current.path == editing.path && current.canAutoSave && !current.confirmLeave &&
+                        !discardConfirm && service.viewToken(workspaceId) == viewToken
+                }
+                val onTranslate: (() -> Unit)? = if (!canTranslate()) null else ({
+                    val range = field.selection
+                    when {
+                        !canTranslate() -> toaster.show(context.getString(R.string.workspace_editor_unavailable), type = ToastType.Error)
+                        range.collapsed || field.text.subSequence(range.min, range.max).isBlank() ->
+                            toaster.show(context.getString(R.string.workspace_translate_select), type = ToastType.Info)
+                        else -> translation = WorkspaceTranslation(field.text.toString(), range)
+                    }
+                })
+                translation?.let { session ->
+                    val range = session.range
+                    fun current() = translation === session && canTranslate() && !vm.editorFlushController.hasPendingEdits &&
+                        field.selection == range && field.text.sameTextAs(session.before)
+                    WorkspaceTranslationSheet(
+                        session = session,
+                        markdown = markdown,
+                        blocked = if (current()) null else stringResource(R.string.tuiqiao_source_changed),
+                        onApply = { replacement ->
+                            if (!current() || !vm.verifyTranslationTarget(editing.path) || !current()) false else {
+                                field.edit {
+                                    replace(range.min, range.max, replacement)
+                                    selection = TextRange(range.min + replacement.length)
+                                }
+                                true
+                            }
+                        },
+                        onDismiss = { translation = null },
+                    )
+                }
                 WorkspaceMarkdownEditor(
                     state = vm.editorTextState,
-                    markdown = isWorkspaceMarkdownFile(editing.path),
+                    scene = ReadingScene.EDIT,
+                    onViewport = { readingViewport = it },
+                    markdown = markdown,
                     readOnly = !editing.validBaseline,
                     modifier = Modifier.weight(1f),
                     formatKind = workspaceFormatKind(editing.path),
                     onSourceChange = vm::updateEditorText,
+                    onTranslate = onTranslate,
                     flushController = vm.editorFlushController,
                 )
                 val editingPath = editing.path.trim('/')

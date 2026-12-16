@@ -6,6 +6,7 @@ import enUSInput from "./locales/en-US/input.json";
 import enUSMarkdown from "./locales/en-US/markdown.json";
 import enUSMessage from "./locales/en-US/message.json";
 import enUSPage from "./locales/en-US/page.json";
+import enUSReading from "./locales/en-US/reading.json";
 import enUSBookBranches from "./locales/en-US/workspace-book-branches.json";
 import enUSFileManager from "./overlay/locales/en-US/fileManager.json";
 import enUSSettings from "./overlay/locales/en-US/settings.json";
@@ -18,6 +19,7 @@ import zhCNInput from "./locales/zh-CN/input.json";
 import zhCNMarkdown from "./locales/zh-CN/markdown.json";
 import zhCNMessage from "./locales/zh-CN/message.json";
 import zhCNPage from "./locales/zh-CN/page.json";
+import zhCNReading from "./locales/zh-CN/reading.json";
 import zhCNBookBranches from "./locales/zh-CN/workspace-book-branches.json";
 import zhCNFileManager from "./overlay/locales/zh-CN/fileManager.json";
 import zhCNSettings from "./overlay/locales/zh-CN/settings.json";
@@ -33,9 +35,13 @@ function getInitialLanguage(): (typeof SUPPORTED_LANGUAGES)[number] {
     return "zh-CN";
   }
 
-  const fromStorage = window.localStorage.getItem("lang");
-  if (fromStorage === "zh-CN" || fromStorage === "en-US") {
-    return fromStorage;
+  try {
+    const fromStorage = window.localStorage.getItem("lang");
+    if (fromStorage === "zh-CN" || fromStorage === "en-US") {
+      return fromStorage;
+    }
+  } catch {
+    // A site that cannot use storage can still preview and export a local reading style.
   }
 
   const browserLanguage = window.navigator.language;
@@ -50,6 +56,7 @@ void i18n.use(initReactI18next).init({
       markdown: zhCNMarkdown,
       message: zhCNMessage,
       page: zhCNPage,
+      reading: zhCNReading,
       fileManager: zhCNFileManager,
       settings: zhCNSettings,
       storage: zhCNStorage,
@@ -63,6 +70,7 @@ void i18n.use(initReactI18next).init({
       markdown: enUSMarkdown,
       message: enUSMessage,
       page: enUSPage,
+      reading: enUSReading,
       fileManager: enUSFileManager,
       settings: enUSSettings,
       storage: enUSStorage,
@@ -75,7 +83,7 @@ void i18n.use(initReactI18next).init({
   fallbackLng: "zh-CN",
   supportedLngs: [...SUPPORTED_LANGUAGES],
   defaultNS: "common",
-  ns: ["common", "fileManager", "input", "markdown", "message", "page", "settings", "storage", "tavern", "translator", "workspace"],
+  ns: ["common", "fileManager", "input", "markdown", "message", "page", "reading", "settings", "storage", "tavern", "translator", "workspace"],
   interpolation: {
     escapeValue: false,
   },
@@ -83,7 +91,11 @@ void i18n.use(initReactI18next).init({
 
 void i18n.on("languageChanged", (language) => {
   if (typeof window !== "undefined") {
-    window.localStorage.setItem("lang", language);
+    try {
+      window.localStorage.setItem("lang", language);
+    } catch {
+      // The selected language still applies to this page.
+    }
   }
 });
 

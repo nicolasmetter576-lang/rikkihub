@@ -14,7 +14,14 @@ import me.rerere.rikkihub.data.db.entity.NoteEntity
 import kotlin.uuid.Uuid
 
 class NoteRepository(private val dao: NoteDAO, private val scope: CoroutineScope) {
-    private class Pending(val content: String, val insert: Boolean) {
+    private class Pending(
+        val content: String,
+        val insert: Boolean,
+        val expected: String?,
+        val createdAt: Long?,
+        val canApply: () -> Boolean,
+        val conflict: (() -> Unit)?,
+    ) {
         var timer: Job? = null
     }
 
@@ -24,6 +31,28 @@ class NoteRepository(private val dao: NoteDAO, private val scope: CoroutineScope
     private val openEditors = linkedMapOf<Any, String?>()
     private val _currentNoteId = MutableStateFlow<String?>(null)
     val currentNoteId = _currentNoteId.asStateFlow()
+
+    // A window may be forcibly removed while its conditional write is still waiting for Room.
+    private val _conflicts = MutableStateFlow<Map<Uuid, String>>(emptyMap())
+    internal val conflicts = _conflicts.asStateFlow()
+
+    internal fun setConflict(token: Uuid, text: String?) = synchronized(lock) {
+        _conflicts.value = if (text == null) _conflicts.value - token else _conflicts.value + (token to text)
+    }
+
+    internal suspend fun saveConflict(token: Uuid) {
+        val text = synchronized(lock) {
+            val current = _conflicts.value[token] ?: return
+            _conflicts.value = _conflicts.value - token
+            current
+        }
+        try {
+            create(text)
+        } catch (failure: Exception) {
+            setConflict(token, text)
+            throw failure
+        }
+    }
 
     fun observeAll() = dao.observeAll()
 
@@ -41,9 +70,22 @@ class NoteRepository(private val dao: NoteDAO, private val scope: CoroutineScope
 
     suspend fun setPinned(id: String, pinned: Boolean) = dao.updatePinned(id, pinned)
 
-    suspend fun delete(id: String) {
-        synchronized(lock) { pending.remove(id)?.timer?.cancel() }
-        dao.deleteById(id)
+    suspend fun delete(id: String, expected: String? = null, createdAt: Long? = null): Boolean {
+        var removed = false
+        val deletion = synchronized(lock) {
+            val previous = startWrite(id)
+            val task = scope.async {
+                previous?.join()
+                removed = dao.deleteById(id, expected, createdAt) == 1
+            }
+            writes[id] = task
+            task.invokeOnCompletion {
+                synchronized(lock) { if (writes[id] === task) writes.remove(id) }
+            }
+            task
+        }
+        deletion.await()
+        return removed
     }
 
     fun editorOpened(owner: Any, id: String?) = synchronized(lock) {
@@ -59,9 +101,15 @@ class NoteRepository(private val dao: NoteDAO, private val scope: CoroutineScope
         }
     }
 
-    fun save(id: String, content: String, insert: Boolean = false) = synchronized(lock) {
-        pending.remove(id)?.timer?.cancel()
-        val edit = Pending(content, insert)
+    fun save(
+        id: String, content: String, insert: Boolean = false, expected: String? = null,
+        createdAt: Long? = null, canApply: () -> Boolean = { true }, conflict: (() -> Unit)? = null,
+    ) = synchronized(lock) {
+        val prior = pending[id]
+        if (prior != null && (prior.conflict !== conflict || prior.createdAt != createdAt)) startWrite(id)
+        val combined = pending.remove(id)
+        combined?.timer?.cancel()
+        val edit = Pending(content, insert, combined?.expected ?: expected, createdAt, canApply, conflict)
         pending[id] = edit
         if (insert) {
             startWrite(id)
@@ -93,11 +141,19 @@ class NoteRepository(private val dao: NoteDAO, private val scope: CoroutineScope
         edit.timer?.cancel()
         val write = scope.async<Unit> {
             previous?.join()
+            if (!edit.canApply()) return@async
             val now = System.currentTimeMillis()
-            if (edit.insert) {
-                dao.insert(NoteEntity(id, edit.content, createdAt = now, updatedAt = now))
-            } else {
-                dao.updateContentIfExists(id, edit.content, now)
+            try {
+                when {
+                    edit.insert -> dao.insert(NoteEntity(id, edit.content, createdAt = edit.createdAt ?: now, updatedAt = now))
+                    edit.expected == null -> dao.updateContentIfExists(id, edit.content, now)
+                    dao.updateUnchanged(id, edit.expected, edit.content, now, edit.createdAt) == 0 -> edit.conflict?.invoke()
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (edit.conflict == null) throw e
+                edit.conflict.invoke()
             }
         }
         writes[id] = write

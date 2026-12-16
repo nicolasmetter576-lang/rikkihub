@@ -13,7 +13,7 @@ import java.io.File
 
 /** The MCP HTTP handler runs outside the prompt coroutine. Keep its observer on the same turn as the tools. */
 internal class AgyTurnRecord(private val run: ContextRun?) {
-    val onMcpResponse: ((String, JsonObject, JsonObject) -> Unit)? = run?.let { record ->
+    val onMcpResponse: ((String, JsonObject, JsonObject) -> Unit)? = run?.takeIf { it.source == "agy" }?.let { record ->
         { method, params, response ->
             if (method == "tools/call") {
                 val input = buildJsonObject {
@@ -35,12 +35,14 @@ internal class AgyTurnRecord(private val run: ContextRun?) {
         profile: (() -> AgyReconstruction.Profile)? = null,
         block: suspend () -> T,
     ): T {
+        if (run?.source == "cli") return withContext(run) { block() }
         // Bare /compact on a live channel uses the last profile, without preparing a new agent.
         if (profile != null) channel.recordedProfile = if (run == null) null else profile()
         val record = run ?: return block()
         val sessionId = channel.sessionId
         val reconstruction = AgyReconstruction(channel)
-        val archive = record.archiveEpoch != null && reconstruction.version == AgyPromptTemplate.VERSION
+        me.rerere.rikkihub.service.ContextMaintenance.observed(reconstruction.version)
+        val archive = record.archiveEpoch != null && AgyPromptTemplate.supports(reconstruction.version)
         val cursor = withContext(Dispatchers.IO) {
             runCatching { dataDir?.let { AgyProfileStore.transcriptCursor(it, sessionId) } }.getOrNull()
         }

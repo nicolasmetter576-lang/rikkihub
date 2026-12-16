@@ -260,12 +260,13 @@ internal fun MediaThumbnail(
     modifier: Modifier = Modifier,
     poster: File? = null,
     playIconSize: Dp = 20.dp,
+    contentScale: ContentScale = ContentScale.Crop,
     placeholder: Painter? = null,
     onLoaded: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
     Box(
-        modifier = modifier.background(MaterialTheme.colorScheme.surfaceContainerHighest),
+        modifier = if (contentScale == ContentScale.Fit) modifier else modifier.background(MaterialTheme.colorScheme.surfaceContainerHighest),
         contentAlignment = Alignment.Center,
     ) {
         val modelFile = if (!isVideo || poster != null) {
@@ -288,7 +289,7 @@ internal fun MediaThumbnail(
                 placeholder = placeholder,
                 onSuccess = { onLoaded?.invoke() },
                 contentDescription = null,
-                contentScale = ContentScale.Crop,
+                contentScale = contentScale,
                 modifier = Modifier.fillMaxSize(),
             )
         }

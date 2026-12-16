@@ -17,6 +17,35 @@ import java.util.concurrent.TimeoutException
 class WorkspaceTextMutationConcurrencyTest {
     @get:Rule val tmp = TemporaryFolder()
 
+    @Test fun editorRechecksIdentityBeforeRenameAndNeverAcknowledgesAnInvalidatedWrite() {
+        val root = tmp.newFolder()
+        val file = File(root, "chapter.md").apply { writeText("a\r\nb") }
+        val fs = WorkspaceFileSystem()
+        val revision = fs.readTextSnapshot(root, file.name).revision
+        var active = true
+        var validated = 0
+        val guard = WorkspaceTextWriteGuard(
+            validate = {
+                validated++
+                if (!active) throw WorkspaceFileRevisionConflictException()
+            },
+            beforeWrite = { _, old, proposed ->
+                assertEquals("a\r\nb", old.decodeToString())
+                assertEquals("a\r\nc", proposed.decodeToString())
+            },
+            written = { error("an invalidated write cannot be acknowledged") },
+        )
+        fs.textSaveIo = object : WorkspaceTextSaveIo() {
+            override fun beforeRename() { active = false }
+        }
+        assertThrows(WorkspaceFileRevisionConflictException::class.java) {
+            fs.writeTextWithRevision(root, file.name, "a\nc", revision, guard)
+        }
+        assertEquals(2, validated)
+        assertEquals("a\r\nb", file.readText())
+        assertEquals(listOf(file.name), root.list()!!.toList())
+    }
+
     @Test fun twoFilesystemInstancesSavingSameBaselineHaveExactlyOneWinner() {
         val root = tmp.newFolder()
         val file = File(root, "note.md").apply { writeText("old") }

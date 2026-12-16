@@ -27,7 +27,15 @@ internal data class ContextPolicy(
     val corrections: Map<String, String> = emptyMap(),
     val compressionHint: Int? = null,
     val invalidated: Set<String> = emptySet(),
+    val temporary: Map<String, TemporaryContext> = emptyMap(),
 ) {
+    fun applyTemporary(key: String, text: String): String {
+        if (text.isBlank()) return text
+        val rule = temporary[key] ?: return text
+        ContextJournal.observedSource(this, key, rule, text)
+        return rule.replacement.orEmpty()
+    }
+
     fun disabledNativeTools(mode: AgyProfileMode?, replaceBody: Boolean): Set<String> {
         if (mode == AgyProfileMode.RAW_AGY) return emptySet()
         return disabledTools.mapNotNullTo(hashSetOf()) { if (it.startsWith("agy:")) it.removePrefix("agy:") else null }
@@ -36,13 +44,13 @@ internal data class ContextPolicy(
     fun assistant(original: Assistant): Assistant =
         prompt?.let { original.withMainPromptText(it).copy(allowConversationSystemPrompt = false) } ?: original
 
-    fun instructions(default: String): String = buildString {
+    fun instructions(default: String): String = applyTemporary("role/prompt", buildString {
         append(prompt ?: default)
         if (variables.isNotEmpty()) append("\n\n").append(variables)
-    }
+    })
 
     fun project(conversation: Conversation): Conversation {
-        if (excluded.isEmpty() && corrections.isEmpty() && invalidated.isEmpty()) return conversation
+        if (excluded.isEmpty() && corrections.isEmpty() && invalidated.isEmpty() && temporary.keys.none { it.startsWith("message/") }) return conversation
         val history = conversation.messageNodes
         fun local(index: Int): Boolean = history.getOrNull(index)?.currentMessage?.parts?.let { parts ->
             parts.isNotEmpty() && parts.all(AcpParts::isLocalCommand)
@@ -60,7 +68,7 @@ internal data class ContextPolicy(
                 paired != null && history.getOrNull(paired)?.currentMessage?.id?.toString() in excluded
             ) return@mapIndexedNotNull null
             if (paired != null) return@mapIndexedNotNull node
-            val projected = message.projectTools(this) ?: return@mapIndexedNotNull null
+            val projected = message.projectTemporary(this)?.projectTools(this) ?: return@mapIndexedNotNull null
             val note = corrections[id]?.takeIf(String::isNotBlank)
             if (projected === message && note == null) return@mapIndexedNotNull node
             val messages = node.messages.toMutableList()
@@ -107,6 +115,7 @@ internal data class ContextSection(
     val omitted: String? = null,
     val delivery: String? = null,
     val origin: String? = null,
+    val temporaryKey: String? = null,
 )
 
 @Serializable
@@ -169,6 +178,7 @@ internal data class ContextEdit(
     val policy: ContextPolicy,
     val previous: ContextPolicy,
     val alsoApplyTo: Set<String> = emptySet(),
+    val selectedTemporaryKey: String? = null,
 )
 
 internal fun contextMeter(

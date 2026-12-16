@@ -118,6 +118,9 @@ import org.intellij.markdown.parser.MarkdownParser
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import kotlin.time.Clock
+import me.rerere.rikkihub.ui.theme.LocalReadingColors
+import me.rerere.rikkihub.ui.theme.ReadingTheme
+import me.rerere.rikkihub.ui.theme.ReadingColors
 
 private val flavour by lazy {
     GFMFlavourDescriptor(
@@ -283,6 +286,31 @@ internal fun resolveMarkdownSnapshot(
 
 internal val LocalParagraphSpacingRatio = compositionLocalOf { 1f }
 
+internal val LocalMessageShell = compositionLocalOf<ColorScheme?> { null }
+
+@Composable
+internal fun MessageTextTheme(paper: ReadingColors?, content: @Composable () -> Unit) {
+    CompositionLocalProvider(LocalMessageShell provides if (paper == null) null else MaterialTheme.colorScheme) {
+        ReadingTheme(paper, content)
+    }
+}
+
+@Composable
+internal fun OriginalBlockTheme(content: @Composable () -> Unit) {
+    val shell = LocalMessageShell.current
+    val ink = shell?.onSurface ?: LocalContentColor.current
+    val text = LocalTextStyle.current
+    MaterialTheme(colorScheme = shell ?: MaterialTheme.colorScheme) {
+        CompositionLocalProvider(
+            LocalContentColor provides ink,
+            LocalTextStyle provides if (shell == null) text else text.copy(color = ink),
+            LocalReadingColors provides null,
+            LocalMessageShell provides null,
+            content = content,
+        )
+    }
+}
+
 @Composable
 internal fun ChatMessageBody(
     content: String,
@@ -293,6 +321,7 @@ internal fun ChatMessageBody(
 ) {
     val display = LocalSettings.current.displaySetting
     val bodyStyle = style.copy(
+        color = if (LocalMessageShell.current == null) style.color else MaterialTheme.colorScheme.onSurface,
         fontWeight = FontWeight(display.chatFontWeight),
         lineHeight = style.lineHeight * display.chatLineHeightRatio,
         letterSpacing = if (display.chatLetterSpacingSp == 0f) {
@@ -770,14 +799,16 @@ private fun MarkdownNode(
                 node.findChildOfTypeRecursive(MarkdownTokenTypes.FENCE_LANG)?.getTextInNode(content) ?: "plaintext"
             val hasEnd = node.findChildOfTypeRecursive(MarkdownTokenTypes.CODE_FENCE_END) != null
 
-            HighlightCodeBlock(
-                code = code,
-                language = language,
-                modifier = Modifier
-                    .padding(bottom = 4.dp)
-                    .fillMaxWidth(),
-                completeCodeBlock = hasEnd
-            )
+            OriginalBlockTheme {
+                HighlightCodeBlock(
+                    code = code,
+                    language = language,
+                    modifier = Modifier
+                        .padding(bottom = 4.dp)
+                        .fillMaxWidth(),
+                    completeCodeBlock = hasEnd
+                )
+            }
         }
 
         MarkdownTokenTypes.TEXT -> {
@@ -790,9 +821,11 @@ private fun MarkdownNode(
 
         MarkdownElementTypes.HTML_BLOCK -> {
             val text = node.getTextInNode(content)
-            SimpleHtmlBlock(
-                html = text, modifier = modifier
-            )
+            OriginalBlockTheme {
+                SimpleHtmlBlock(
+                    html = text, modifier = modifier
+                )
+            }
         }
 
         // 其他类型的节点，递归处理子节点
@@ -1106,7 +1139,7 @@ private fun TableNode(node: ASTNode, content: String, modifier: Modifier = Modif
             .padding(vertical = 8.dp)
             .clip(MaterialTheme.shapes.large)
             .border(BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant), MaterialTheme.shapes.large)
-            .background(MaterialTheme.colorScheme.surfaceContainer)
+            .background(if (LocalMessageShell.current == null) MaterialTheme.colorScheme.surfaceContainer else MaterialTheme.colorScheme.surface)
     ) {
         Row(
             modifier = Modifier
@@ -1170,6 +1203,7 @@ private fun TableNode(node: ASTNode, content: String, modifier: Modifier = Modif
         DataTable(
             headers = headers,
             rows = rowComposables,
+            zebraStriping = LocalMessageShell.current != null,
             columnMinWidths = List(columnCount) { 80.dp },
             columnMaxWidths = List(columnCount) { 200.dp },
             outerBorder = null,

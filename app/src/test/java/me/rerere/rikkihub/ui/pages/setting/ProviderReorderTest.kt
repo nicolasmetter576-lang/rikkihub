@@ -1,6 +1,8 @@
 package me.rerere.rikkihub.ui.pages.setting
 
 import me.rerere.ai.provider.ProviderSetting
+import me.rerere.ai.provider.Model
+import org.junit.Assert.assertTrue
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
@@ -13,6 +15,16 @@ class ProviderReorderTest {
     private val c = ProviderSetting.OpenAI(name = "Alpha proxy")
     private val d = ProviderSetting.OpenAI(name = "Delta")
     private val providers = listOf(a, b, c, d)
+
+    @Test fun pendingProviderDraftPreservesIndependentDirectoryAndModelChanges() {
+        val base = a.copy(builtIn = true, apiKey = "local-test", name = "A")
+        val pending = ProviderDraft<ProviderSetting>(base, base.copy(name = "Renamed"))
+        val changed = base.copy(enabled = false, models = listOf(Model(modelId = "added")))
+        val merged = pending.mergeConfiguration(changed)
+        assertEquals(changed.copy(name = "Renamed"), merged)
+        assertTrue(runCatching { pending.mergeConfiguration(b) }.isFailure)
+        assertTrue(runCatching { pending.mergeConfiguration(ProviderSetting.Claude(id = base.id)) }.isFailure)
+    }
 
     @Test fun `filtered search never applies subset indices to full list`() {
         assertNull(reorderProvidersByKey(providers, "Alpha", a.id, c.id))

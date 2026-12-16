@@ -18,6 +18,7 @@ private fun display(get: (DisplaySetting) -> Boolean, set: (DisplaySetting, Bool
     SettingToggle({ get(it.displaySetting) }) { s, v -> s.copy(displaySetting = set(s.displaySetting, v)) }
 
 internal val settingSearchAliases = mapOf(
+    R.string.reading_appearance to "读写外观 讀寫外觀 纸纹 紙紋 背景图 背景圖 纸张 字色 配色 调色盘 暖炭 青墨 米纸 paper texture wallpaper reading background",
     R.string.setting_page_providers to "API Key APIKey 密钥 金鑰 密鑰 接口 服务商 服務商 provider token base URL",
     R.string.setting_page_default_model to "换模型 換模型 切换模型 切換模型 聊天模型 switch model",
     R.string.setting_provider_page_catalog to "参考模型目录 參考模型目錄 模型价格 模型價格 pricing catalog",
@@ -35,6 +36,7 @@ internal val settingSearchAliases = mapOf(
 internal val settingSearchItems = listOf(
     // SettingPreferencesThemePage
     SettingSearchItem(R.string.appearance_design, Screen.SettingPreferencesTheme),
+    SettingSearchItem(R.string.reading_appearance, Screen.SettingPreferencesTheme),
     SettingSearchItem(R.string.appearance_icons, Screen.SettingPreferencesTheme),
     SettingSearchItem(R.string.appearance_custom, Screen.SettingPreferencesTheme),
     SettingSearchItem(R.string.setting_page_color_mode, Screen.SettingPreferencesTheme),
@@ -157,6 +159,7 @@ internal val settingSearchItems = listOf(
     SettingSearchItem(R.string.screenshot_translate_capture_status_title, Screen.SettingTranslate),
     SettingSearchItem(R.string.assistive_auto_screen_translate, Screen.SettingTranslate),
     // SettingCliPage
+    SettingSearchItem(R.string.wc_calibrate, Screen.SettingCli),
     SettingSearchItem(R.string.cli_default_permission_title, Screen.SettingCli),
     SettingSearchItem(R.string.cli_shared_env_title, Screen.SettingCli),
     SettingSearchItem(R.string.cli_history_title, Screen.SettingCli),

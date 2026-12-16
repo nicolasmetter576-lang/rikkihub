@@ -56,6 +56,10 @@ interface ConversationDAO {
     @Query("SELECT $LIGHT_CONVERSATION_COLUMNS FROM conversationentity WHERE assistant_id = :assistantId AND title LIKE '%' || :searchText || '%' AND deleted_at IS NULL ORDER BY is_pinned DESC, update_at DESC")
     fun searchConversationsOfAssistantPaging(assistantId: String, searchText: String): PagingSource<Int, LightConversationEntity>
 
+    @Query("SELECT $LIGHT_CONVERSATION_COLUMNS FROM conversationentity WHERE deleted_at IS NULL " +
+        "AND instr(lower(title),lower(:text)) > 0 ORDER BY update_at DESC LIMIT :limit")
+    suspend fun workTitles(text: String, limit: Int): List<LightConversationEntity>
+
     // 含软删除的会话：撤销删除后标题也不会和新 fork 重名
     @Query("SELECT title FROM conversationentity WHERE assistant_id = :assistantId")
     suspend fun getTitlesOfAssistant(assistantId: String): List<String>

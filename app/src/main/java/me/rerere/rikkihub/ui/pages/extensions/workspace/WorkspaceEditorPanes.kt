@@ -4,12 +4,19 @@ import me.rerere.rikkihub.ui.theme.LocalFinishes
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.width
+import androidx.compose.material3.VerticalDivider
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.focus.onFocusChanged
 import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Scaffold
@@ -65,27 +72,40 @@ private val PaneEdgeExclusion = 24.dp
 @Composable
 internal fun WorkspaceEditorPanes(
     showSecond: Boolean,
-    onShowSecondChange: (Boolean) -> Unit,
-    first: @Composable (active: Boolean) -> Unit,
-    second: @Composable (active: Boolean) -> Unit,
+    onShowSecondChange: (Boolean, Boolean) -> Unit,
+    compare: Boolean,
+    first: @Composable (visible: Boolean, active: Boolean, alongside: Boolean) -> Unit,
+    second: @Composable (visible: Boolean, active: Boolean) -> Unit,
 ) {
     BoxWithConstraints(Modifier.fillMaxSize().clipToBounds()) {
         val width = constraints.maxWidth.toFloat().coerceAtLeast(1f)
+        val alongside = compare && maxWidth >= 840.dp
+        val pane = if (alongside) Modifier.fillMaxHeight().width(maxWidth / 2) else Modifier.fillMaxSize()
         val scope = rememberCoroutineScope()
         // 0 = the first side on screen, width = the second.
-        val offset = remember(width) { Animatable(if (showSecond) width else 0f) }
-        var dragging by remember { mutableStateOf(false) }
+        val offset = remember(width, alongside) { Animatable(if (showSecond && !alongside) width else 0f) }
+        var dragging by remember(width, alongside) { mutableStateOf(false) }
         var secondComposed by rememberSaveable { mutableStateOf(showSecond) }
+        var hasEditorFocus by remember { mutableStateOf(false) }
         val focusManager = LocalFocusManager.current
         val keyboard = LocalSoftwareKeyboardController.current
         val latestShowSecond by rememberUpdatedState(showSecond)
         val latestChange by rememberUpdatedState(onShowSecondChange)
 
-        LaunchedEffect(showSecond, width) {
+        fun yieldEditorFocus() {
+            if (hasEditorFocus) {
+                focusManager.clearFocus()
+                keyboard?.hide()
+            }
+        }
+        var previous by remember { mutableStateOf(showSecond) }
+        LaunchedEffect(showSecond, alongside) {
             if (showSecond) secondComposed = true
-            focusManager.clearFocus()
-            keyboard?.hide()
-            if (!dragging) offset.animateTo(if (showSecond) width else 0f, tween(PANE_ANIMATION_MS))
+            if (!alongside && previous != showSecond) {
+                yieldEditorFocus()
+                if (!dragging) offset.animateTo(if (showSecond) width else 0f, tween(PANE_ANIMATION_MS))
+            }
+            previous = showSecond
         }
 
         fun settle(velocityX: Float) {
@@ -94,7 +114,7 @@ internal fun WorkspaceEditorPanes(
                 velocityX > PANE_VELOCITY_THRESHOLD -> false
                 else -> offset.value > width / 2
             }
-            latestChange(toSecond)
+            latestChange(toSecond, false)
             scope.launch {
                 offset.animateTo(if (toSecond) width else 0f, tween(PANE_ANIMATION_MS))
                 dragging = false
@@ -102,7 +122,8 @@ internal fun WorkspaceEditorPanes(
         }
 
         Box(
-            Modifier.fillMaxSize().pointerInput(width) {
+            Modifier.fillMaxSize().onFocusChanged { hasEditorFocus = it.hasFocus }.focusGroup().pointerInput(width, alongside) {
+                if (alongside) return@pointerInput
                 val slop = viewConfiguration.touchSlop
                 val longPress = viewConfiguration.longPressTimeoutMillis
                 val edge = PaneEdgeExclusion.toPx()
@@ -135,8 +156,7 @@ internal fun WorkspaceEditorPanes(
                             started = true
                             dragging = true
                             secondComposed = true
-                            focusManager.clearFocus()
-                            keyboard?.hide()
+                            yieldEditorFocus()
                         }
                         change.consume()
                         val delta = change.position.x - lastX
@@ -146,18 +166,27 @@ internal fun WorkspaceEditorPanes(
                 }
             },
         ) {
-            val firstActive = !showSecond
+            fun Modifier.observeSide(second: Boolean): Modifier = when {
+                alongside -> pointerInput(second) {
+                    awaitEachGesture {
+                        awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                        if (latestShowSecond != second) latestChange(second, true)
+                    }
+                }
+                showSecond == second -> this
+                else -> clearAndSetSemantics {}.focusProperties { canFocus = false }
+            }
             Box(
-                Modifier.fillMaxSize()
-                    .offset { IntOffset(-offset.value.roundToInt(), 0) }
-                    .then(if (firstActive) Modifier else Modifier.clearAndSetSemantics {}),
-            ) { first(firstActive) }
-            if (secondComposed) Box(
-                Modifier.fillMaxSize()
-                    .offset { IntOffset((width - offset.value).roundToInt(), 0) }
-                    .then(if (firstActive) Modifier.clearAndSetSemantics {} else Modifier)
+                pane.align(Alignment.CenterStart)
+                    .offset { IntOffset(-offset.value.roundToInt(), 0) }.observeSide(false),
+            ) { first(alongside || !showSecond, !showSecond, alongside) }
+            if (secondComposed || alongside) Box(
+                pane.align(if (alongside) Alignment.CenterEnd else Alignment.CenterStart)
+                    .offset { IntOffset(if (alongside) 0 else (width - offset.value).roundToInt(), 0) }
+                    .observeSide(true)
                     .testTag("workspace_reference_side"),
-            ) { second(!firstActive) }
+            ) { second(alongside || showSecond, showSecond) }
+            if (alongside) VerticalDivider(Modifier.align(Alignment.Center))
         }
     }
 }

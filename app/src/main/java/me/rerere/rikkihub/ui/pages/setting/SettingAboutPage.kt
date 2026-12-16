@@ -38,6 +38,7 @@ import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Link01
 import me.rerere.rikkihub.BuildConfig
 import me.rerere.rikkihub.R
+import me.rerere.rikkihub.Screen
 import me.rerere.rikkihub.data.datastore.DisplaySetting
 import me.rerere.rikkihub.data.update.AppUpdateChecker
 import me.rerere.rikkihub.data.update.UpdateCheckStatus
@@ -70,7 +71,7 @@ private enum class Notice(
 fun SettingAboutPage(vm: SettingVM = koinViewModel()) {
     val context = LocalContext.current
     val upstream = stringResource(R.string.about_upstream_name)
-    val list = rememberSettingSearchListState()
+    val list = rememberSettingSearchListState(Screen.SettingAbout)
     val settings by vm.settings.collectAsStateWithLifecycle()
     var displaySetting by remember(settings) { mutableStateOf(settings.displaySetting) }
     fun updateDisplaySetting(next: DisplaySetting) {
@@ -82,6 +83,10 @@ fun SettingAboutPage(vm: SettingVM = koinViewModel()) {
     val updateStatus by updateChecker.status.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
     var selected by rememberSaveable { mutableStateOf<Notice?>(null) }
+    val search = me.rerere.rikkihub.ui.context.LocalNavController.current.settingSearch
+    androidx.compose.runtime.LaunchedEffect(search) {
+        if (search?.screen == Screen.SettingAbout) selected = null
+    }
     val notice = selected
     val close = { selected = null }
     BackHandler(enabled = notice != null, onBack = close)

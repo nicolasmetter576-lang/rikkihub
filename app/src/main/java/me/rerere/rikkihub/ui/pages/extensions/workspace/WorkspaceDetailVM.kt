@@ -302,6 +302,8 @@ class WorkspaceDetailVM(
 
     @Volatile
     private var currentTopology: WorkspaceBrowserTopology? = null
+    internal var importSource = kotlin.uuid.Uuid.random().toString()
+        private set
     private var refreshJob: Job? = null
     private val refreshSeq = java.util.concurrent.atomic.AtomicLong(0L)
     private var envCheckJob: Job? = null
@@ -356,6 +358,11 @@ class WorkspaceDetailVM(
                         shellReady = ws.shellReady,
                     )
                 }
+                val prior = _state.value.workspace
+                if (prevTopology != null && (nextTopology == null || !prevTopology.sameLocationTarget(nextTopology) ||
+                        prevTopology.linuxRuntimeId != nextTopology.linuxRuntimeId || prior?.root != workspace.root ||
+                        prior.createdAt != workspace.createdAt)
+                ) importSource = kotlin.uuid.Uuid.random().toString()
                 currentTopology = nextTopology
                 var action = WorkspaceBrowserRefreshAction.NONE
                 _state.update { current ->

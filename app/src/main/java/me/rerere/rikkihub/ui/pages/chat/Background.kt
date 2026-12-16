@@ -10,12 +10,35 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.layout.ContentScale
 import coil3.compose.AsyncImage
-import me.rerere.rikkihub.data.datastore.Settings
-import me.rerere.rikkihub.data.datastore.getCurrentAssistant
+import me.rerere.rikkihub.data.model.Assistant
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toArgb
+import me.rerere.rikkihub.ui.theme.ReadingColors
+import me.rerere.rikkihub.ui.theme.readingContrast
+import me.rerere.rikkihub.ui.theme.readingLuminance
+
+// Bound each encoded sRGB channel before the next overlay, including 8-bit rounding.
+internal fun Color.compositeBound(background: Color, upper: Boolean): Color {
+    val src = toArgb()
+    val dst = background.toArgb()
+    val alpha = src ushr 24
+    fun channel(shift: Int): Int {
+        val a = (src ushr shift) and 255
+        val b = (dst ushr shift) and 255
+        return (a * alpha + b * (255 - alpha) + if (upper) 254 else 0) / 255
+    }
+    return Color(channel(16), channel(8), channel(0))
+}
+
+internal fun ReadingColors.canReadOn(background: Color): Boolean {
+    val y = background.readingLuminance()
+    val weakest = if (dark) minOf(ink.readingLuminance(), quote.readingLuminance(), link.readingLuminance())
+        else maxOf(ink.readingLuminance(), quote.readingLuminance(), link.readingLuminance())
+    return (weakest > y) == dark && readingContrast(weakest, y) >= 4.5
+}
 
 @Composable
-fun AssistantBackground(setting: Settings, modifier: Modifier) {
-    val assistant = setting.getCurrentAssistant()
+fun AssistantBackground(assistant: Assistant, modifier: Modifier) {
     if (assistant.useGradientBackground) {
         MeshGradientBackground(modifier = modifier)
         return

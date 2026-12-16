@@ -34,6 +34,18 @@ internal sealed interface CliInput {
             return local?.let(::LocalCommand) ?: Prompt
         }
 
+        fun hasCommandHead(text: String): Boolean = text.trimStart().startsWith('!') || slashName(text) != null
+
+        fun promotedCommand(original: List<UIMessagePart>, processed: List<UIMessagePart>): Boolean {
+            val transformed = firstText(processed)?.text ?: return false
+            if (!hasCommandHead(transformed)) return false
+            val typed = firstText(original)?.text ?: return true
+            return when {
+                transformed.trimStart().startsWith('!') -> !typed.trimStart().startsWith('!')
+                else -> slashName(transformed) != slashName(typed)
+            }
+        }
+
         fun slashName(text: String): String? {
             val start = text.indexOfFirst { !it.isWhitespace() }
             if (start < 0 || text[start] != '/') return null

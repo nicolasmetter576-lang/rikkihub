@@ -38,6 +38,7 @@ class WorkspaceTableCellInputInstrumentedTest {
     private val automation get() = instrumentation.uiAutomation
     private lateinit var scenario: ActivityScenario<RouteActivity>
     private var activity: RouteActivity? = null
+    private val flush = WorkspaceEditorFlushController()
     private val state = TextFieldState("前言\n\n| 列一 | 列二 |\n| --- | --- |\n| cellzq | 2 |\n\n尾声")
 
     @Before
@@ -61,6 +62,7 @@ class WorkspaceTableCellInputInstrumentedTest {
                             WorkspaceMarkdownEditor(
                                 state = state,
                                 markdown = true,
+                                flushController = flush,
                                 // Keep the toolbar clear of the status bar: a swipe there opens the shade.
                                 modifier = Modifier.fillMaxSize().safeDrawingPadding(),
                             )
@@ -102,6 +104,14 @@ class WorkspaceTableCellInputInstrumentedTest {
         SystemClock.sleep(400)
         assertTrue(state.text.toString(), state.text.contains("r${ROUNDS - 1}ab"))
         assertEquals(1, Regex("r${ROUNDS - 1}ab").findAll(state.text).count())
+    }
+
+    @Test
+    fun leavingImmediatelyCommitsTheFocusedCellWithoutChangingItsFocus() {
+        setText(checkNotNull(focusedInput()), "last cell before leaving")
+        instrumentation.runOnMainSync { flush.flushNow() }
+        assertTrue(state.text.toString(), "last cell before leaving" in state.text)
+        assertEquals("last cell before leaving", focusedInput()?.text?.toString())
     }
 
     @Test

@@ -1,7 +1,9 @@
 package me.rerere.rikkihub.ui.pages.share.handler
 
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.wrapContentWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
@@ -17,6 +19,9 @@ import androidx.compose.material3.Text
 import me.rerere.rikkihub.ui.components.ui.AppTopBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
@@ -28,8 +33,10 @@ import coil3.compose.AsyncImage
 import kotlinx.coroutines.launch
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.ui.context.LocalNavController
+import me.rerere.rikkihub.ui.context.LocalTablet
 import me.rerere.rikkihub.utils.base64Encode
-import me.rerere.rikkihub.utils.navigateToChatPage
+import me.rerere.rikkihub.utils.chatScreen
+import kotlin.uuid.Uuid
 import me.rerere.rikkihub.utils.plus
 import org.koin.androidx.compose.koinViewModel
 import org.koin.core.parameter.parametersOf
@@ -42,6 +49,8 @@ fun ShareHandlerPage(text: String, image: String?) {
     val settings by vm.settings.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
     val navController = LocalNavController.current
+    val tablet = LocalTablet.current
+    var opening by remember { mutableStateOf(false) }
     Scaffold(
         topBar = {
             AppTopBar(
@@ -52,7 +61,7 @@ fun ShareHandlerPage(text: String, image: String?) {
         }
     ) {
         LazyColumn(
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier.fillMaxSize().wrapContentWidth().widthIn(max = 680.dp),
             contentPadding = it + PaddingValues(AppSpacing.sm),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
@@ -74,7 +83,7 @@ fun ShareHandlerPage(text: String, image: String?) {
                             AsyncImage(
                                 model = it,
                                 contentDescription = null,
-                                modifier = Modifier.fillMaxWidth()
+                                modifier = Modifier.fillMaxWidth().heightIn(max = 320.dp)
                             )
                         }
                     }
@@ -83,15 +92,26 @@ fun ShareHandlerPage(text: String, image: String?) {
 
             items(settings.assistants.filter { it.enabled || it.id == settings.assistantId }) { assistant ->
                 Surface(
+                    enabled = !opening,
                     onClick = {
-                        scope.launch {
-                            vm.updateAssistant(assistant.id)
-                            navigateToChatPage(
-                                navigator = navController,
-                                initText = vm.shareText.base64Encode(),
-                                initFiles = image?.let { listOf(it.toUri()) } ?: emptyList()
-                            )
+                        val open: suspend () -> Unit = dispatch@{
+                            if (opening) return@dispatch
+                            opening = true
+                            try {
+                                vm.updateAssistant(assistant.id)
+                                navController.replace(
+                                    chatScreen(
+                                        chatId = Uuid.random(),
+                                        initText = vm.shareText.base64Encode(),
+                                        initFiles = image?.let { listOf(it.toUri()) }.orEmpty(),
+                                    )
+                                )
+                            } finally {
+                                opening = false
+                            }
                         }
+                        if (tablet?.enabled == true) tablet.leave(changingChat = true, action = open)
+                        else scope.launch { open() }
                     },
                     tonalElevation = 4.dp,
                     shape = MaterialTheme.shapes.medium

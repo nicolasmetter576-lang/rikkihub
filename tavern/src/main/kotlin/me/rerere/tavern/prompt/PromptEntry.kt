@@ -62,6 +62,8 @@ data class PromptEntry(
     val extra: JsonObject = EMPTY_OBJECT,
     val keyOrder: List<String> = emptyList(),
 ) {
+    fun appliesTo(type: String): Boolean = enabled && (injectionTrigger.isNullOrEmpty() || type in injectionTrigger)
+
     fun toJson(): JsonObject {
         val typed = LinkedHashMap<String, JsonElement?>()
         typed["identifier"] = JsonPrimitive(identifier)

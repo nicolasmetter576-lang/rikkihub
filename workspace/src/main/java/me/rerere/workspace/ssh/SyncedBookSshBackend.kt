@@ -36,6 +36,7 @@ import me.rerere.workspace.WorkspaceSubprocess
 import me.rerere.workspace.WorkspaceSubprocessRequest
 import me.rerere.workspace.WorkspaceSourceText
 import me.rerere.workspace.WorkspaceTextSnapshot
+import me.rerere.workspace.WorkspaceTextWriteGuard
 import me.rerere.workspace.WorkspaceTextWriteResult
 import me.rerere.workspace.WorkspaceTransferMode
 import me.rerere.workspace.WorkspaceTransferItemResult
@@ -514,10 +515,11 @@ class SyncedBookSshBackend(
         path: String,
         text: String,
         expectedRevision: String,
+        guard: WorkspaceTextWriteGuard?,
     ): WorkspaceTextWriteResult {
         ensureTextWithinSyncLimit(text, path)
         return writeThroughBlocking(root) {
-            localBackend.writeTextWithRevision(mirror(root), path, text, expectedRevision)
+            localBackend.writeTextWithRevision(mirror(root), path, text, expectedRevision, guard)
         }
     }
 

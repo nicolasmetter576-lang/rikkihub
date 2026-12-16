@@ -6,6 +6,7 @@ import me.rerere.rikkihub.ui.hooks.assistantSwitchTarget
 import me.rerere.rikkihub.ui.hooks.readBooleanPreference
 import android.app.Application
 import android.content.Context
+import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -17,6 +18,8 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.google.firebase.analytics.FirebaseAnalytics
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
@@ -38,8 +41,9 @@ import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.datastore.withAssistantModel
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.datastore.SettingsStore
+import me.rerere.rikkihub.data.datastore.getAssistantById
 import me.rerere.rikkihub.data.datastore.getCurrentAssistant
-import me.rerere.rikkihub.data.datastore.getCurrentChatModel
+import me.rerere.rikkihub.data.datastore.findModelById
 import me.rerere.rikkihub.data.files.FilesManager
 import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.data.model.Avatar
@@ -72,8 +76,9 @@ import kotlin.uuid.Uuid
 
 private const val TAG = "ChatVM"
 
-class ChatVM(
+class ChatVM internal constructor(
     id: String,
+    internal val drafts: ChatDraftStore,
     /** 新会话要聊的角色；会话已经存在时不起作用。 */
     private val characterId: Uuid? = null,
     private val context: Application,
@@ -90,16 +95,22 @@ class ChatVM(
     val conversation: StateFlow<Conversation> = chatService.getConversationFlow(_conversationId)
     var chatListInitialized by mutableStateOf(false) // 聊天列表是否已经滚动到底部
 
-    // 聊天输入状态 - 保存在 ViewModel 中避免 TransactionTooLargeException
-    val inputState = ChatInputState()
-    internal val stewardInputState = ChatInputState()
-    internal val materialDraft = CompanionMaterialDraft(viewModelScope)
+    private var currentDraft by mutableStateOf<ChatDraft?>(null)
+    internal val ready get() = currentDraft != null
+    internal val draft get() = currentDraft!!
+    internal var showingCompanion = false
+    internal var argumentsConsumed = false
+    val inputState get() = draft.main
+    internal val materialDraft get() = draft.material
 
     private val _promptPolishErrors = MutableSharedFlow<Throwable>(extraBufferCapacity = 4)
     val promptPolishErrors: SharedFlow<Throwable> = _promptPolishErrors.asSharedFlow()
 
     /** 输入框润色：用设置里的润色模型改写输入框文字（只是文字部分），可撤销。 */
-    val promptPolisher = ChatInputPolisher(
+    lateinit var promptPolisher: ChatInputPolisher
+        private set
+
+    private fun polisherFor(inputState: ChatInputState) = ChatInputPolisher(
         scope = viewModelScope,
         polish = { text ->
             promptPolishHandler.polish(
@@ -110,7 +121,7 @@ class ChatVM(
             )
         },
         read = { inputState.textContent.text.toString() },
-        write = { inputState.setMessageText(it) },
+        write = { inputState.textContent.setTextAndPlaceCursorAtEnd(it) },
         onError = { _promptPolishErrors.tryEmit(it) },
     )
 
@@ -164,18 +175,44 @@ class ChatVM(
         // 添加对话引用
         chatService.addConversationReference(_conversationId)
 
-        // 初始化对话
         viewModelScope.launch {
-            chatService.initializeConversation(_conversationId, characterId)
+            val requested = drafts.requestedAssistant?.takeIf { it.first == _conversationId }
+            if (requested != null) drafts.requestedAssistant = null
+            chatService.prepareChat(_conversationId, characterId, requested?.second, drafts.unsent(_conversationId))
+            conversation.map { it.draftOwner }.distinctUntilChanged().collect {
+                val chat = conversation.value
+                currentDraft?.let { prior ->
+                    promptPolisher.cancel()
+                    voiceSession.stop()
+                    drafts.release(chat, prior, showingCompanion)
+                }
+                val next = drafts.acquire(chat)
+                showingCompanion = drafts.showingCompanion(chat)
+                promptPolisher = polisherFor(next.main)
+                currentDraft = next
+            }
         }
+    }
 
-        // 记住对话ID, 方便下次启动恢复
+    internal suspend fun activate() {
+        val target = conversation.value.assistantId
+        val activation = currentCoroutineContext()
         context.writeStringPreference("lastConversationId", _conversationId.toString())
+        if (settingsStore.settingsFlow.value.assistantId != target) {
+            settingsStore.tryUpdate { current ->
+                if (activation.isActive && conversation.value.assistantId == target && current.getAssistantById(target) != null) {
+                    current.copy(assistantId = target)
+                } else current
+            }
+        }
     }
 
     override fun onCleared() {
         voiceSession.stop()
-        promptPolisher.cancel()
+        currentDraft?.let {
+            promptPolisher.cancel()
+            drafts.release(conversation.value, it, showingCompanion)
+        }
         super.onCleared()
         // 移除对话引用
         chatService.removeConversationReference(_conversationId)
@@ -195,15 +232,16 @@ class ChatVM(
         .mapLatest { (id, s) -> ActiveCharacter.resolve(characterRepository, s, id) }
         .stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
-    // 网络搜索(每个助手独立)
-    val enableWebSearch = settings.map {
-        it.getCurrentAssistant().enableWebSearch
+    private val owner = conversation.map { it.assistantId to (it.cliSession != null) }.distinctUntilChanged()
+    val enableWebSearch = combine(settings, owner) { current, (assistantId, _) ->
+        (current.getAssistantById(assistantId) ?: current.getCurrentAssistant()).enableWebSearch
     }.stateIn(viewModelScope, SharingStarted.Eagerly, false)
 
-    // 当前模型
-    val currentChatModel = settings.map { settings ->
-        settings.getCurrentChatModel()
-    }.stateIn(viewModelScope, SharingStarted.Lazily, null)
+    val currentChatModel = combine(settings, owner, chatService.observeModelOverride(_conversationId)) {
+        current, (assistantId, cli), override ->
+        val assistant = current.getAssistantById(assistantId) ?: current.getCurrentAssistant()
+        current.findModelById(override.takeUnless { cli } ?: assistant.chatModelId ?: current.chatModelId)
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
     // 错误状态
     val errors: StateFlow<List<ChatError>> = chatService.errors
@@ -229,18 +267,18 @@ class ChatVM(
     // MCP管理器
     val mcpManager = chatService.mcpManager
 
-    fun switchAssistant(assistantId: Uuid, onSelected: (Uuid) -> Unit) {
-        viewModelScope.launch {
-            val written = settingsStore.tryUpdate { latest ->
-                if (latest.assistants.any { it.id == assistantId }) latest.copy(assistantId = assistantId)
-                else latest
-            }
-            if (!written) return@launch
-            val target = assistantSwitchTarget(context::readBooleanPreference) {
-                conversationRepo.getFirstConversationIdOfAssistant(assistantId)
-            }
-            if (settingsStore.settingsFlow.value.assistantId == assistantId) onSelected(target)
+    internal suspend fun targetForAssistant(assistantId: Uuid): Uuid =
+        assistantSwitchTarget(context::readBooleanPreference) {
+            conversationRepo.getFirstConversationIdOfAssistant(assistantId)
         }
+
+    suspend fun switchAssistant(assistantId: Uuid): Uuid? {
+        val target = targetForAssistant(assistantId)
+        val written = settingsStore.tryUpdate { latest ->
+            if (latest.assistants.any { it.id == assistantId }) latest.copy(assistantId = assistantId)
+            else latest
+        }
+        return target.takeIf { written && settingsStore.settingsFlow.value.assistantId == assistantId }
     }
 
     // 更新设置：在最新的设置上修改，不整份写回界面手里的快照
@@ -270,7 +308,9 @@ class ChatVM(
 
     // 设置聊天模型
     fun setChatModel(assistant: Assistant, model: Model) {
-        viewModelScope.launch {
+        if (chatService.assistiveModelOverrideId(_conversationId) != null && conversation.value.cliSession == null) {
+            chatService.rebindAssistiveModel(_conversationId, model.id)
+        } else viewModelScope.launch {
             settingsStore.tryUpdate { it.withAssistantModel(assistant.id, model.id) }
         }
     }
@@ -286,7 +326,7 @@ class ChatVM(
         analytics.logEvent("ai_send_message", null)
 
         val permit = if (fromBoard) null else chatService.phoneChatPermit(currentChatModel.value)
-        chatService.sendMessage(_conversationId, content, answer, permit)
+        chatService.sendMessage(_conversationId, content, answer, permit, containsQuote = !fromBoard && inputState.containsQuote)
     }
 
     fun handleMessageEdit(
@@ -412,7 +452,10 @@ class ChatVM(
         chatService.editContext(_conversationId, edit)
 
     internal suspend fun sendPreview(parts: List<UIMessagePart>, token: String) =
-        chatService.sendPreview(_conversationId, parts, token, chatService.phoneChatPermit(currentChatModel.value))
+        chatService.sendPreview(
+            _conversationId, parts, token, chatService.phoneChatPermit(currentChatModel.value),
+            containsQuote = inputState.containsQuote,
+        )
 
     suspend fun loadContextUsageBreakdown(draftParts: List<UIMessagePart>) =
         chatService.contextUsageBreakdown(_conversationId, draftParts)

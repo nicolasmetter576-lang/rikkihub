@@ -105,7 +105,7 @@ fun SettingTranslatePage(vm: SettingVM = koinViewModel()) {
         containerColor = LocalFinishes.current.linen,
     ) { padding ->
         LazyColumn(
-            state = rememberSettingSearchListState(),
+            state = rememberSettingSearchListState(Screen.SettingTranslate),
             modifier = Modifier.fillMaxSize(),
             contentPadding = padding + PaddingValues(AppSpacing.sm),
             verticalArrangement = Arrangement.spacedBy(AppSpacing.sm),

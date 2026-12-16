@@ -14,6 +14,8 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -28,6 +30,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import me.rerere.rikkihub.ui.theme.Glyphs
 import me.rerere.rikkihub.ui.theme.GlyphIcon
+import me.rerere.rikkihub.ui.theme.LocalAppearance
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
@@ -89,6 +92,8 @@ fun BackupPage(vm: BackupVM = koinViewModel()) {
             modifier = Modifier
                 .fillMaxSize()
                 .padding(contentPadding)
+                .wrapContentWidth()
+                .widthIn(max = 720.dp)
         ) {
             val labels = listOf(
                 stringResource(R.string.backup_page_import_export),
@@ -206,6 +211,9 @@ internal fun <T> BackupItemChoices(
                     )
                 }
             }
+    }
+    if (attachments in selected && LocalAppearance.current.reading.presets.values.any { it.composition?.asset != null }) {
+        Text(stringResource(R.string.reading_backup), style = MaterialTheme.typography.bodySmall)
     }
 }
 

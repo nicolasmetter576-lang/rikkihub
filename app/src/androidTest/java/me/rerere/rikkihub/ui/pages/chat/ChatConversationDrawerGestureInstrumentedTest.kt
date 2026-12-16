@@ -5,10 +5,17 @@ import android.os.SystemClock
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.ViewGroup
+import android.webkit.WebView
+import androidx.core.view.descendants
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -39,6 +46,9 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
@@ -88,6 +98,9 @@ import me.rerere.rikkihub.ui.pages.chat.board.BoardMessage
 import me.rerere.rikkihub.ui.pages.chat.board.BoardSheetLayer
 import me.rerere.rikkihub.ui.pages.chat.board.BoardWebView
 import me.rerere.rikkihub.ui.pages.chat.board.ChatBoard
+import me.rerere.rikkihub.ui.pages.chat.board.BoardMode
+import me.rerere.rikkihub.ui.pages.chat.board.LocalTabletBoardHost
+import me.rerere.rikkihub.ui.pages.chat.board.TabletBoardHost
 import me.rerere.rikkihub.ui.pages.chat.board.DockGestureCallbacks
 import me.rerere.rikkihub.ui.pages.chat.board.boardDoubleTap
 import me.rerere.rikkihub.ui.theme.RikkihubTheme
@@ -645,6 +658,151 @@ class ChatConversationDrawerGestureInstrumentedTest {
     }
 
     @Test
+    fun workspaceRebindingAndListCollapseKeepChatFocusAndReleaseOutgoingTouches() {
+        val coordinator = ChatDrawerCoordinator()
+        val focus = FocusRequester()
+        val editor = FocusRequester()
+        var editorFocused by mutableStateOf(false)
+        var focused by mutableStateOf(false)
+        var disposals = 0
+        var backEvents = 0
+        var stage = "launch"
+        val trace = mutableListOf<String>()
+        var workspace by mutableStateOf<String?>(null)
+        var permanent by mutableStateOf(true)
+        var open by mutableStateOf(false)
+        var drawerClicks by mutableIntStateOf(0)
+        var chatClicks by mutableIntStateOf(0)
+        var workspaceRequests by mutableIntStateOf(0)
+        val collapsed = CountDownLatch(1)
+        val opened = CountDownLatch(1)
+        val unbound = CountDownLatch(1)
+        fun record(event: String) {
+            trace += "$stage $event, disposals=$disposals, back=$backEvents, finishing=${activity?.isFinishing}"
+        }
+        fun intact(next: String) {
+            record("before $next")
+            assertEquals(trace.joinToString("\n"), 0, disposals)
+            stage = next
+        }
+        mountContent {
+            // An unbound right edge returns to Android. Keep the host alive and record system Back separately.
+            BackHandler {
+                backEvents++
+                record("system Back")
+            }
+            DisposableEffect(Unit) { onDispose { record("fixture disposed") } }
+            DisposableEffect(workspace) {
+                val wasBound = workspace != null
+                onDispose { if (wasBound) unbound.countDown() }
+            }
+            ChatWorkspaceFilesHost(
+                workspaceId = workspace,
+                isOpen = false,
+                onOpenChange = { if (it) workspaceRequests++ },
+                gesturesEnabled = true,
+                asPane = true,
+                coordinator = coordinator,
+            ) {
+                DisposableEffect(Unit) {
+                    record("file host mounted")
+                    onDispose { record("file host disposed") }
+                }
+                ChatConversationDrawerHost(
+                    isOpen = open,
+                    onOpenChange = { open = it },
+                    permanent = permanent,
+                    keepKeyboard = !permanent,
+                    canOpenByGesture = !permanent,
+                    coordinator = coordinator,
+                    drawerContent = { visible ->
+                        if (visible) {
+                            DisposableEffect(Unit) {
+                                if (!permanent) opened.countDown()
+                                onDispose { collapsed.countDown() }
+                            }
+                            Box(Modifier.fillMaxSize().clickable { drawerClicks++ })
+                        }
+                    },
+                ) {
+                    DisposableEffect(Unit) {
+                        record("chat mounted")
+                        onDispose {
+                            disposals++
+                            record("chat disposed")
+                        }
+                    }
+                    Box(Modifier.fillMaxSize().focusRequester(focus)
+                        .onFocusChanged { focused = it.isFocused }.focusable().clickable { chatClicks++ })
+                }
+            }
+            Box(Modifier.size(1.dp).focusRequester(editor).onFocusChanged { editorFocused = it.isFocused }.focusable())
+        }
+        instrumentation.runOnMainSync {
+            assertTrue(focus.requestFocus())
+            intact("bind and collapse")
+            workspace = "new-workspace"
+            permanent = false
+        }
+        assertTrue("Outgoing list detached", collapsed.await(4, TimeUnit.SECONDS))
+        instrumentation.runOnMainSync {
+            intact("tap during exit")
+            assertTrue("Layout changes keep composer focus", focused)
+        }
+        sendTap(rootOrigin.x + dpPx(100f), screenY(.5f))
+        instrumentation.runOnMainSync {
+            assertEquals("Tap reaches the chat during list exit", 1, chatClicks)
+            assertEquals(0, drawerClicks)
+            intact("open above composer")
+            assertTrue(focus.requestFocus())
+            open = true
+        }
+        assertTrue("Drawer opened over the chat", opened.await(4, TimeUnit.SECONDS))
+        SystemClock.sleep(350)
+        instrumentation.runOnMainSync {
+            intact("close list and focus editor")
+            assertFalse("Covered chat cannot receive text", focused)
+            open = false
+            assertTrue(editor.requestFocus())
+        }
+        SystemClock.sleep(350)
+        instrumentation.runOnMainSync {
+            intact("open with editor focus")
+            open = true
+        }
+        SystemClock.sleep(350)
+        instrumentation.runOnMainSync {
+            intact("close with editor focus")
+            assertTrue("Left overlay did not steal focus from the right editor", editorFocused)
+            open = false
+        }
+        val deadline = SystemClock.uptimeMillis() + 3_000L
+        while (coordinator.activeOwner != ChatWorkspaceSwipe.DrawerOwner.None && SystemClock.uptimeMillis() < deadline) {
+            SystemClock.sleep(25)
+        }
+        instrumentation.runOnMainSync { intact("swipe bound edge") }
+        val x = rootOrigin.x + rootSize.width - dpPx(10f)
+        sendDrag(x, edgeBandY(), -rootSize.width * .04f, 0f, steps = 10)
+        instrumentation.runOnMainSync {
+            intact("unbind")
+            assertEquals("The bound gesture belongs to the workspace", 0, backEvents)
+            assertEquals(1, workspaceRequests)
+            assertEquals(ChatWorkspaceSwipe.DrawerOwner.None, coordinator.activeOwner)
+            workspace = null
+        }
+        assertTrue("Workspace unbound", unbound.await(4, TimeUnit.SECONDS))
+        instrumentation.runOnMainSync {
+            intact("swipe unbound edge")
+            assertTrue("Unbinding preserves the editor focus", editorFocused)
+        }
+        sendDrag(x, edgeBandY(), -rootSize.width * .04f, 0f, steps = 10)
+        instrumentation.runOnMainSync {
+            intact("cleanup")
+            assertEquals("An unbound chat has no right-edge gesture", 1, workspaceRequests)
+        }
+    }
+
+    @Test
     fun rtlKeepsConversationOnPhysicalLeftEdgeAndFilesOnPhysicalRight() {
         var drawerOpen by mutableStateOf(false)
         var filesOpen by mutableStateOf(false)
@@ -1127,6 +1285,152 @@ class ChatConversationDrawerGestureInstrumentedTest {
         sendDrag(leftEdgeX, rect.top + dpPx(48f), dxPerStep = dpPx(14f), dyPerStep = 0f, steps = 16)
         SystemClock.sleep(300)
         assertFalse("Left-edge swipe inside boardDockBounds must NOT open conversation drawer", drawerOpen)
+    }
+
+    @Test
+    fun tabletBoardKeepsOneMapAcrossResizeAndRecipientChanges() {
+        val conversation = Conversation(assistantId = Uuid.random(), messageNodes = emptyList())
+        val host = TabletBoardHost().apply {
+            activeConversationId = conversation.id
+            onOpen = { displayed = true; visible = true; backEnabled = true }
+            onClose = { displayed = false; visible = false; backEnabled = false }
+        }
+        val view = BoardView(
+            board = BoardEntity(id = "tablet", name = "Map", kind = "PERSISTENT", createdAt = 0L, updatedAt = 0L),
+            settings = BoardSettings(allowSend = false),
+            layout = BoardLayout(),
+            revision = null,
+            snapshot = BoardSnapshot(
+                panels = listOf(
+                    BoardPanel("map", "Map", BoardPanelType.COMPONENT, "m"),
+                    BoardPanel("hud", "Bar", BoardPanelType.COMPONENT, "d", dockOnly = true),
+                    BoardPanel("mini", "Mini", BoardPanelType.COMPONENT, "t", tray = true),
+                ),
+            ),
+            blobs = mapOf(
+                "m" to """{"type":"map","version":2,"layers":[{"id":"main","cols":6,"rows":5}]}""",
+                "d" to """{"type":"button","label":"Bar","send":"bar-only"}""",
+                "t" to """{"type":"button","label":"Mini","fill":"tray-only"}""",
+            ),
+            updatedElsewhere = false,
+        )
+        val rendered = mutableStateOf(view)
+        lateinit var board: ChatBoard
+        var width by mutableStateOf(.6f)
+        var role by mutableStateOf("main")
+        val deliveries = mutableListOf<String>()
+        mountContent {
+            val repository: BoardRepository = koinInject()
+            val appScope: AppScope = koinInject()
+            val steward: CompanionEngine = koinInject()
+            val templates: BoardTemplates = koinInject()
+            val uiScope = rememberCoroutineScope()
+            board = remember {
+                ChatBoard(
+                    repository, appScope, uiScope, { conversation }, {}, steward, templates,
+                    rendered, mutableStateOf(false), mutableStateOf(false),
+                )
+            }
+            CompositionLocalProvider(LocalTabletBoardHost provides host) {
+                Row(Modifier.fillMaxSize()) {
+                    Box(Modifier.weight(1f - width).fillMaxHeight()) {
+                        BoardDock(board, {}, {}, {})
+                        BoardSheetLayer(
+                            board, { deliveries += "$role:$it" }, { deliveries += "send:$it" }, {},
+                            recipient = role,
+                        )
+                    }
+                    host.Content(Modifier.weight(width))
+                }
+            }
+        }
+        fun js(expression: String): String? {
+            val latch = CountDownLatch(1)
+            var result: String? = null
+            instrumentation.runOnMainSync {
+                val views = (activity!!.window.decorView as ViewGroup).descendants.filterIsInstance<WebView>().toList()
+                val web = views.singleOrNull()
+                if (web == null) latch.countDown() else web.evaluateJavascript(expression) {
+                    result = it
+                    latch.countDown()
+                }
+            }
+            assertTrue("Timed out evaluating $expression", latch.await(4, TimeUnit.SECONDS))
+            return result
+        }
+        fun awaitScript(expression: String) {
+            val end = SystemClock.uptimeMillis() + 6_000
+            do {
+                if (js(expression) == "true") return
+                SystemClock.sleep(80)
+            } while (SystemClock.uptimeMillis() < end)
+            throw AssertionError("Expected a single live board matching $expression")
+        }
+        instrumentation.runOnMainSync { board.open() }
+        awaitScript("!!document.querySelector('.rk-map2')")
+        instrumentation.runOnMainSync {
+            assertTrue(host.visible)
+            assertEquals(null, board.dockBoundsOnScreen)
+            host.show(BoardMode.DOCK)
+        }
+        awaitScript("document.body.classList.contains('mode-dock') && !!document.querySelector('.rk-btn')")
+        js("document.querySelector('.rk-btn').click()")
+        instrumentation.runOnMainSync { host.show(BoardMode.TRAY) }
+        awaitScript("document.body.classList.contains('mode-tray') && !!document.querySelector('.rk-btn')")
+        js("document.querySelector('.rk-btn').click()")
+        instrumentation.runOnMainSync { board.open() }
+        awaitScript("!!document.querySelector('.rk-map2')")
+        val lock = instrumentation.targetContext.getString(me.rerere.rikkihub.R.string.board_label_map_terrain_lock)
+        assertEquals("true", js("window.originalMap = document; rkBoard.startMapEdit('map', 'r', 'main')"))
+        js("document.querySelector('.rk-map2-ed-btn[aria-label=\"$lock\"]').click()")
+        awaitScript("!!document.querySelector('.rk-map2-ed-btn.on')")
+        instrumentation.runOnMainSync {
+            assertEquals(listOf("main:bar-only", "main:tray-only"), deliveries)
+            width = .94f
+            role = "companion"
+        }
+        awaitScript("window.originalMap === document && rkBoardMapEditor.isEditing('map', 'r')")
+        instrumentation.runOnMainSync {
+            assertTrue(board.focusMapEditingActive)
+            assertFalse(host.canLeave())
+        }
+        awaitScript("!!document.querySelector('.rk-map2-ed-confirm')")
+        js("document.querySelector('.rk-map2-ed-confirm .danger').click()")
+        awaitScript("!rkBoardMapEditor.isAnyEditing()")
+        instrumentation.runOnMainSync {
+            assertTrue(host.canLeave())
+            board.closeSheet()
+            assertFalse(host.displayed)
+            deliveries.clear()
+            rendered.value = view.copy(
+                settings = BoardSettings(allowSend = true),
+                snapshot = BoardSnapshot(panels = listOf(BoardPanel("boot", "Session", BoardPanelType.FREE, "startup"))),
+                blobs = mapOf("startup" to "<script>board.fill('first'); board.send('second')</script>"),
+            )
+            board.open()
+        }
+        val frame = "document.querySelector('iframe.rk-frame')"
+        awaitScript("!!$frame")
+        val end = SystemClock.uptimeMillis() + 6_000
+        var ready = false
+        do {
+            instrumentation.runOnMainSync { ready = deliveries.size >= 2 }
+            if (!ready) SystemClock.sleep(80)
+        } while (!ready && SystemClock.uptimeMillis() < end)
+        assertTrue("The active frame can fill and send", ready)
+        js("window.bootFrame = $frame")
+        fun changeGate(change: () -> Unit) {
+            js("window.before = window.bootFrame._interaction")
+            instrumentation.runOnMainSync { change() }
+            awaitScript("window.bootFrame === $frame && window.bootFrame._interaction !== window.before")
+        }
+        changeGate { board.inputGate = Any() }
+        changeGate { host.visible = false }
+        changeGate { host.visible = true }
+        changeGate { board.inputGate = null }
+        instrumentation.runOnMainSync {
+            assertEquals(listOf("companion:first", "send:second"), deliveries)
+        }
     }
 
     /**

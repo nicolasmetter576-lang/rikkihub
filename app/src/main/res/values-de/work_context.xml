@@ -1,0 +1,26 @@
+<resources>
+  <string name="wc_active">Temporäre Änderungen</string>
+  <string name="wc_exclude">Abschnitt ausschließen</string>
+  <string name="wc_undo">Änderung aufheben</string>
+  <string name="wc_cancel_all">Angezeigte Änderungen aufheben</string>
+  <string name="wc_until">Gilt bis zur Aufhebung. Quelle und Verlauf bleiben unverändert.</string>
+  <string name="wc_unused">Nicht enthalten</string>
+  <string name="wc_empty">Keine passenden Anfragen</string>
+  <string name="wc_open">Zur Quelle</string>
+  <string name="wc_compare">Vergleichen</string>
+  <string name="wc_base">Weitere Anfrage zum Vergleich wählen</string>
+  <string name="wc_identical">Keine erkennbaren Änderungen</string>
+  <string name="wc_unknown">Unzureichende Daten</string>
+  <string name="wc_raw">Rohdaten</string>
+  <string name="wc_read">Lesen</string>
+  <string name="wc_export">Geschwärzt exportieren</string>
+  <string name="wc_more">Mehr laden</string>
+  <string name="wc_settings">Aufzeichnung</string>
+  <string name="wc_latest">Quelle aktualisiert</string>
+  <string name="wc_agy">AGY %1$s liefert eventuell nur Teile der Anfrage. Passende Versionsregeln und gespeicherte Daten dienen der Rekonstruktion.</string>
+  <string name="wc_rebuilt">%1$d Anfragen rekonstruiert</string>
+  <string name="wc_selection">Andere Rollen in diesem Chat</string>
+  <string name="wc_no_rules">Keine temporären Änderungen</string>
+  <string name="wc_origin">Quelltext</string>
+  <string name="wc_filter">Chat, Rolle oder Quelle</string>
+</resources>

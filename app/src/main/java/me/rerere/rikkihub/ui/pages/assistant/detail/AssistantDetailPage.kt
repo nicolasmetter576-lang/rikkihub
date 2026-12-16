@@ -22,6 +22,9 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.unit.Constraints
+import me.rerere.rikkihub.ui.context.LocalTablet
 import androidx.compose.ui.unit.sp
 import kotlin.uuid.Uuid
 import androidx.compose.foundation.layout.Column
@@ -196,14 +199,17 @@ fun AssistantDetailPage(id: String) {
         },
         containerColor = LocalFinishes.current.linen
     ) { innerPadding ->
-        val rowCount = if (creator) 8 else 9
+        val itemCount = if (creator) 8 else 9
         BoxWithConstraints(
             Modifier.padding(innerPadding).padding(horizontal = AppSpacing.sm, vertical = AppSpacing.xs).fillMaxSize(),
         ) {
             val density = LocalDensity.current
             val face = LocalFinishes.current
-            val dividers = CardGroupDividerThickness * (rowCount - 1)
-            val sideBySide = maxWidth > maxHeight && maxHeight < 54.dp * rowCount + 120.dp
+            val tablet = LocalTablet.current?.enabled == true
+            val paired = tablet && maxWidth >= 492.dp * density.fontScale.coerceIn(1f, 1.3f) && maxHeight >= 400.dp
+            val rowCount = if (paired) (itemCount + 1) / 2 else itemCount
+            val dividers = if (paired) 0.dp else CardGroupDividerThickness * (rowCount - 1)
+            val sideBySide = !paired && maxWidth > maxHeight && maxHeight < 54.dp * rowCount + 120.dp
             val profileWidth = if (sideBySide) minOf(maxWidth / 3, 260.dp) else maxWidth
             // Reserve the option rows first, including the dividers between them.
             val profileLimit = if (sideBySide) maxHeight else maxOf(maxHeight * .22f, maxHeight - 44.dp * rowCount - dividers)
@@ -231,7 +237,7 @@ fun AssistantDetailPage(id: String) {
                     name = name,
                     size = avatarSize,
                     onUpdate = { vm.update(assistant.copy(avatar = it)) },
-                    modifier = Modifier.heroAnimation("assistant_${assistant.id}"),
+                    modifier = if (tablet) Modifier else Modifier.heroAnimation("assistant_${assistant.id}"),
                 )
                 Column(
                     modifier = Modifier.fillMaxWidth().clickable { nameState.open(assistant.name) },
@@ -249,140 +255,161 @@ fun AssistantDetailPage(id: String) {
                     }
                 }
             }
-            val optionsTop = if (sideBySide) 0.dp else profileHeight
-            val optionsHeight = minOf(maxHeight - optionsTop, 54.dp * rowCount)
-            val inline = (optionsHeight - dividers) / rowCount < 44.dp * density.fontScale
-            val minimumHeight = maxOf(26.dp, with(density) { MaterialTheme.typography.bodyMedium.lineHeight.toDp() }) * rowCount + dividers
+            val optionsTop = when {
+                sideBySide -> 0.dp
+                paired -> profileHeight + (maxHeight - profileHeight - 54.dp * rowCount).coerceIn(0.dp, 24.dp)
+                else -> profileHeight
+            }
+            val maxRowHeight = if (paired) 62.dp else 54.dp
+            val optionsHeight = minOf(maxHeight - optionsTop, maxRowHeight * rowCount)
+            val inline = !paired && (optionsHeight - dividers) / rowCount < 44.dp * density.fontScale
+            val line = with(density) { MaterialTheme.typography.bodyMedium.lineHeight.toDp() }
+            val minimumRow = if (paired) line + with(density) { 16.sp.toDp() } + 8.dp else maxOf(26.dp, line)
+            val minimumHeight = minimumRow * rowCount + dividers
             val options = if (optionsHeight < minimumHeight) {
                 Modifier.verticalScroll(rememberScrollState()).height(minimumHeight)
             } else Modifier.fillMaxSize()
             Surface(
                 modifier = Modifier.padding(start = if (sideBySide) profileWidth + AppSpacing.sm else 0.dp, top = optionsTop)
-                    .heightIn(max = 54.dp * rowCount),
+                    .heightIn(max = maxRowHeight * rowCount),
                 shape = MaterialTheme.shapes.medium,
                 color = Color.Transparent,
                 contentColor = MaterialTheme.colorScheme.onSurface,
                 border = amoledOutlineBorder(),
             ) {
                 Column(options.finish(face.group, MaterialTheme.shapes.medium, rim = face.rim, light = face.light)) {
-                    @Composable
-                    fun Link(icon: Glyph, screen: Screen, summary: String) {
-                        Row(
-                            Modifier.fillMaxWidth().weight(1f).clickable { navController.navigate(screen) }
-                                .padding(horizontal = AppSpacing.sm),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                            GlyphIcon(icon, null, size = 26.dp)
+                    val links: @Composable () -> Unit = {
+                        @Composable
+                        fun Link(icon: Glyph, screen: Screen, summary: String) {
+                            Row(
+                                Modifier.fillMaxWidth().weight(1f).clickable { navController.navigate(screen) }
+                                    .padding(horizontal = AppSpacing.sm),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                GlyphIcon(icon, null, size = 26.dp)
 
-                            val content: @Composable () -> Unit = {
-                                Text(
-                                    stringResource(icon.label),
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                Text(
-                                    summary,
-                                    style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp, lineHeight = 16.sp),
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
+                                val content: @Composable () -> Unit = {
+                                    Text(
+                                        stringResource(icon.label),
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        summary,
+                                        style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp, lineHeight = 16.sp),
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                if (inline) {
+                                    Row(
+                                        Modifier.weight(1f),
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) { content() }
+                                } else {
+                                    Column(Modifier.weight(1f)) { content() }
+                                }
+                                Icon(HugeIcons.ArrowRight01, null, modifier = Modifier.size(18.dp))
                             }
-                            if (inline) {
-                                Row(
-                                    Modifier.weight(1f),
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) { content() }
-                            } else {
-                                Column(Modifier.weight(1f)) { content() }
-                            }
-                            Icon(HugeIcons.ArrowRight01, null, modifier = Modifier.size(18.dp))
+                        }
+
+                        val cli = assistant.defaultCliAgentId?.takeIf { workspace?.remoteEnabled == false || sharedCliReady }
+                        val model = modelName(assistant.chatModelId ?: settings.chatModelId)
+                        val binding = stringResource(
+                            R.string.assistant_detail_workspace,
+                            workspace?.name ?: stringResource(R.string.assistant_page_workspace_unbound),
+                        )
+                        val basic = when {
+                            creator -> model
+                            cli != null -> "CLI ${CliAgent.find(settings, cli)?.name ?: cli} · $binding · $model"
+                            else -> "$model · $binding"
+                        }
+                        Link(
+                            Glyphs.AssistantBasic, Screen.AssistantBasic(id),
+                            if (assistant.enabled) basic else stringResource(R.string.assistant_page_disabled_tag) + " · " + basic,
+                        )
+                        if (!paired) CardGroupDivider()
+                        val promptSummary = stringResource(R.string.assistant_detail_prompts, prompts, regexes)
+                        Link(
+                            Glyphs.AssistantPrompt, Screen.AssistantPrompt(id),
+                            if (assistant.tavernMode) stringResource(R.string.assistant_page_tavern_mode) + " · " + promptSummary
+                            else promptSummary,
+                        )
+                        if (!paired) CardGroupDivider()
+                        val extensionSummary = stringResource(R.string.assistant_detail_active_count, extensions)
+                        Link(
+                            Glyphs.AssistantExtensions, Screen.AssistantInjections(id),
+                            if (assistant.allowConversationPromptInjection) {
+                                extensionSummary + " · " + stringResource(R.string.assistant_detail_per_chat)
+                            } else extensionSummary,
+                        )
+                        if (!paired) CardGroupDivider()
+                        Link(
+                            Glyphs.AssistantMemory, Screen.AssistantMemory(id),
+                            when {
+                                !assistant.enableMemory -> stringResource(R.string.assistant_detail_memory_off)
+                                assistant.useGlobalMemory -> stringResource(R.string.assistant_detail_memory_global, globalMemoryCount)
+                                else -> stringResource(R.string.assistant_detail_memory_assistant, privateMemoryCount)
+                            },
+                        )
+                        if (!paired) CardGroupDivider()
+                        Link(
+                            Glyphs.AssistantBoard,
+                            Screen.BoardLibrary(assistantId = id), assistantDefaultBoardName(id),
+                        )
+                        if (!paired) CardGroupDivider()
+                        Link(
+                            Glyphs.AssistantRequest, Screen.AssistantRequest(id),
+                            stringResource(
+                                R.string.assistant_detail_request,
+                                assistant.customHeaders.count { it.name.isNotBlank() },
+                                assistant.customBodies.count { it.key.isNotBlank() },
+                            ),
+                        )
+                        if (!paired) CardGroupDivider()
+                        Link(
+                            Glyphs.AssistantMcp, Screen.AssistantMcp(id),
+                            stringResource(
+                                R.string.assistant_detail_mcp, servers.size,
+                                servers.sumOf { server -> server.commonOptions.tools.count { it.enable } },
+                            ),
+                        )
+                        if (!paired) CardGroupDivider()
+                        Link(
+                            Glyphs.AssistantTools, Screen.AssistantLocalTool(id),
+                            stringResource(R.string.assistant_detail_active_count, assistant.localTools.distinct().size),
+                        )
+                        if (!creator) {
+                            if (!paired) CardGroupDivider()
+                            val subagentModel = assistant.subagents.genericDefaultsFor(workspace).modelId
+                            Link(
+                                Glyphs.AssistantSpecialists, Screen.AssistantGenericSubagent(id),
+                                if (defaultChat.allowsGenericSubagent(assistant)) {
+                                    stringResource(
+                                        R.string.assistant_detail_active_model,
+                                        if (subagentModel == null) stringResource(R.string.collab_follow_model)
+                                        else modelName(Uuid.parseOrNull(subagentModel)),
+                                    )
+                                } else stringResource(R.string.assistant_detail_memory_off),
+                            )
                         }
                     }
-
-                    val cli = assistant.defaultCliAgentId?.takeIf { workspace?.remoteEnabled == false || sharedCliReady }
-                    val model = modelName(assistant.chatModelId ?: settings.chatModelId)
-                    val binding = stringResource(
-                        R.string.assistant_detail_workspace,
-                        workspace?.name ?: stringResource(R.string.assistant_page_workspace_unbound),
-                    )
-                    val basic = when {
-                        creator -> model
-                        cli != null -> "CLI ${CliAgent.find(settings, cli)?.name ?: cli} · $binding · $model"
-                        else -> "$model · $binding"
-                    }
-                    Link(
-                        Glyphs.AssistantBasic, Screen.AssistantBasic(id),
-                        if (assistant.enabled) basic else stringResource(R.string.assistant_page_disabled_tag) + " · " + basic,
-                    )
-                    CardGroupDivider()
-                    val promptSummary = stringResource(R.string.assistant_detail_prompts, prompts, regexes)
-                    Link(
-                        Glyphs.AssistantPrompt, Screen.AssistantPrompt(id),
-                        if (assistant.tavernMode) stringResource(R.string.assistant_page_tavern_mode) + " · " + promptSummary
-                        else promptSummary,
-                    )
-                    CardGroupDivider()
-                    val extensionSummary = stringResource(R.string.assistant_detail_active_count, extensions)
-                    Link(
-                        Glyphs.AssistantExtensions, Screen.AssistantInjections(id),
-                        if (assistant.allowConversationPromptInjection) {
-                            extensionSummary + " · " + stringResource(R.string.assistant_detail_per_chat)
-                        } else extensionSummary,
-                    )
-                    CardGroupDivider()
-                    Link(
-                        Glyphs.AssistantMemory, Screen.AssistantMemory(id),
-                        when {
-                            !assistant.enableMemory -> stringResource(R.string.assistant_detail_memory_off)
-                            assistant.useGlobalMemory -> stringResource(R.string.assistant_detail_memory_global, globalMemoryCount)
-                            else -> stringResource(R.string.assistant_detail_memory_assistant, privateMemoryCount)
-                        },
-                    )
-                    CardGroupDivider()
-                    Link(
-                        Glyphs.AssistantBoard,
-                        Screen.BoardLibrary(assistantId = id), assistantDefaultBoardName(id),
-                    )
-                    CardGroupDivider()
-                    Link(
-                        Glyphs.AssistantRequest, Screen.AssistantRequest(id),
-                        stringResource(
-                            R.string.assistant_detail_request,
-                            assistant.customHeaders.count { it.name.isNotBlank() },
-                            assistant.customBodies.count { it.key.isNotBlank() },
-                        ),
-                    )
-                    CardGroupDivider()
-                    Link(
-                        Glyphs.AssistantMcp, Screen.AssistantMcp(id),
-                        stringResource(
-                            R.string.assistant_detail_mcp, servers.size,
-                            servers.sumOf { server -> server.commonOptions.tools.count { it.enable } },
-                        ),
-                    )
-                    CardGroupDivider()
-                    Link(
-                        Glyphs.AssistantTools, Screen.AssistantLocalTool(id),
-                        stringResource(R.string.assistant_detail_active_count, assistant.localTools.distinct().size),
-                    )
-                    if (!creator) {
-                        CardGroupDivider()
-                        val subagentModel = assistant.subagents.genericDefaultsFor(workspace).modelId
-                        Link(
-                            Glyphs.AssistantSpecialists, Screen.AssistantGenericSubagent(id),
-                            if (defaultChat.allowsGenericSubagent(assistant)) {
-                                stringResource(
-                                    R.string.assistant_detail_active_model,
-                                    if (subagentModel == null) stringResource(R.string.collab_follow_model)
-                                    else modelName(Uuid.parseOrNull(subagentModel)),
-                                )
-                            } else stringResource(R.string.assistant_detail_memory_off),
-                        )
-                    }
+                    if (paired) {
+                        Layout(content = links, modifier = Modifier.fillMaxSize()) { items, limits ->
+                            val width = limits.maxWidth / 2
+                            val height = limits.maxHeight / rowCount
+                            val cells = items.map { it.measure(Constraints.fixed(width, height)) }
+                            layout(limits.maxWidth, limits.maxHeight) {
+                                cells.forEachIndexed { index, cell ->
+                                    cell.placeRelative(index % 2 * width, index / 2 * height)
+                                }
+                            }
+                        }
+                    } else links()
                 }
             }
         }

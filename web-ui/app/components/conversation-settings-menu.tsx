@@ -3,6 +3,7 @@ import * as React from "react";
 import {
   ArrowUp,
   BarChart3,
+  BookOpen,
   Check,
   Eraser,
   Folder,
@@ -18,6 +19,7 @@ import {
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 
+import { useReading } from "~/components/reading-controller";
 import { Button } from "~/components/ui/button";
 import { CollaborationSettingsDialog } from "~/components/collaboration-settings";
 import { isCreatorAssistant } from "@overlay/lib/settings";
@@ -333,6 +335,7 @@ export function ConversationSettingsMenu({
   onMaterials,
 }: ConversationSettingsMenuProps) {
   const { t } = useTranslation("page");
+  const reading = useReading();
   const [menuOpen, setMenuOpen] = React.useState(false);
   const [promptDialogOpen, setPromptDialogOpen] = React.useState(false);
   const [cwdDialogOpen, setCwdDialogOpen] = React.useState(false);
@@ -365,7 +368,7 @@ export function ConversationSettingsMenu({
     (conversation.cliSession == null || conversation.cliSession.agentId === "builtin:agy") &&
     Boolean(onOpenCompress || onOpenContextRecords || onOpenContextUsage || onClearContext);
 
-  if (!allowSystemPrompt && !hasWorkspace && !hasContextMenu && !allowCollaboration) {
+  if (!allowSystemPrompt && !hasWorkspace && !hasContextMenu && !allowCollaboration && !reading.library) {
     return null;
   }
 
@@ -384,6 +387,13 @@ export function ConversationSettingsMenu({
           </Button>
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end" className="w-64">
+          {reading.library && <DropdownMenuItem onSelect={() => {
+            const source = Array.from(document.querySelectorAll<HTMLElement>('[data-reading-scene="chat"]'))
+              .find(node => node.clientWidth > 0);
+            reading.open({ scene: "chat", source });
+          }}>
+            <BookOpen className="size-4" />{t("reading:title")}
+          </DropdownMenuItem>}
           {allowCollaboration ? (
             <DropdownMenuItem onSelect={() => setCollaborationOpen(true)}>
               <UsersRound className="size-4" />

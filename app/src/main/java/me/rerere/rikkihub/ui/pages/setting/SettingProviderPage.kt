@@ -90,6 +90,9 @@ import me.rerere.rikkihub.ui.components.ui.AutoAIIcon
 import me.rerere.rikkihub.ui.components.ui.QRCodeScannerDialog
 import me.rerere.rikkihub.ui.components.ui.decodeProviderSetting
 import me.rerere.rikkihub.ui.context.LocalNavController
+import me.rerere.rikkihub.ui.context.LocalDetail
+import me.rerere.rikkihub.ui.context.LocalDirectory
+import me.rerere.rikkihub.ui.components.ui.directorySelection
 import me.rerere.rikkihub.ui.context.LocalToaster
 import me.rerere.rikkihub.ui.hooks.useEditState
 import me.rerere.rikkihub.ui.pages.setting.components.ProviderConfigure
@@ -115,8 +118,9 @@ import me.rerere.rikkihub.ui.components.ui.CardGroupCorner
 fun SettingProviderPage(vm: SettingVM = koinViewModel()) {
     val settings by vm.settings.collectAsStateWithLifecycle()
     val navController = LocalNavController.current
-    var searchQuery by remember { mutableStateOf("") }
+    var searchQuery by rememberSaveable { mutableStateOf("") }
     val lazyListState = rememberLazyListState()
+    val selected = if (LocalDirectory.current) (LocalDetail.current as? Screen.SettingProviderDetail)?.providerId else null
     val currentSearchQuery by rememberUpdatedState(searchQuery)
     val reorderableState = rememberReorderableLazyListState(lazyListState) { from, to ->
         // Search indices belong to the visible subset, not the stored provider list.
@@ -236,6 +240,7 @@ fun SettingProviderPage(vm: SettingVM = koinViewModel()) {
                         ProviderItem(
                             modifier = Modifier
                                 .scale(if (isDragging) 0.95f else 1f)
+                                .directorySelection(selected == provider.id.toString())
                                 .fillMaxWidth(),
                             provider = provider,
                             shape = cardGroupItemShape(index, filteredProviders.size),

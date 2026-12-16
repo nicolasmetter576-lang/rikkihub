@@ -55,6 +55,8 @@ import me.rerere.rikkihub.ui.components.ui.OutlinedNumberInput
 import me.rerere.rikkihub.ui.components.ui.Tag
 import me.rerere.rikkihub.ui.components.ui.TagType
 import me.rerere.rikkihub.ui.context.LocalNavController
+import me.rerere.rikkihub.ui.context.LocalDetail
+import me.rerere.rikkihub.ui.components.ui.directorySelection
 import me.rerere.rikkihub.ui.theme.CustomColors
 import me.rerere.rikkihub.utils.moveByKey
 import me.rerere.rikkihub.utils.plus
@@ -146,6 +148,7 @@ fun SettingSearchPage(vm: SettingVM = koinViewModel()) {
                         canDelete = settings.searchServices.size > 1,
                         modifier = Modifier
                             .scale(if (isDragging) 0.95f else 1f)
+                            .directorySelection((LocalDetail.current as? Screen.SettingSearchDetail)?.serviceId == service.id.toString())
                             .animateItem()
                             .longPressDraggableHandle(
                                 onDragStarted = {

@@ -66,6 +66,12 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import me.rerere.rikkihub.R
 import kotlin.math.max
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.isSpecified
+import me.rerere.rikkihub.ui.theme.LocalReadingColors
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.foundation.text.selection.LocalTextSelectionColors
+import androidx.compose.runtime.CompositionLocalProvider
 
 internal enum class WorkspaceTableAlign { NONE, LEFT, CENTER, RIGHT }
 
@@ -446,6 +452,11 @@ private const val TABLE_LINK_TAG = "workspace-safe-link"
 private fun buildCellAnnotatedString(cell: WorkspaceCellText, palette: WorkspaceMarkdownPalette): AnnotatedString {
     val builder = AnnotatedString.Builder(cell.text)
     cell.spans.forEach { builder.addStyle(workspaceMarkdownSpanStyle(it, palette, false, TextUnit.Unspecified), it.start, it.end) }
+    if (palette.quoted.isSpecified) {
+        workspaceQuotedSpans(cell.text, cell.spans).forEach {
+            builder.addStyle(SpanStyle(color = palette.quoted), it.start, it.end)
+        }
+    }
     cell.links.forEach { builder.addStringAnnotation(TABLE_LINK_TAG, it.url, it.start, it.end) }
     return builder.toAnnotatedString()
 }
@@ -506,6 +517,7 @@ internal fun WorkspaceEditableTable(
     onLink: (String) -> Unit,
     onFlush: () -> Unit = {},
     modifier: Modifier = Modifier,
+    onQuote: ((String) -> Unit)? = null,
 ) {
     fun boxAlign(column: Int) = when (table.aligns.getOrNull(column)) {
         WorkspaceTableAlign.CENTER -> Alignment.Center
@@ -524,11 +536,12 @@ internal fun WorkspaceEditableTable(
     val outlineColor = MaterialTheme.colorScheme.outlineVariant
     val headerBg = MaterialTheme.colorScheme.secondaryContainer
     val zebraBg = MaterialTheme.colorScheme.surfaceContainer
-    val focusStrokeColor = MaterialTheme.colorScheme.primary
+    val focusStrokeColor = LocalReadingColors.current?.caret ?: MaterialTheme.colorScheme.primary
     val hScroll = rememberScrollState()
     val metrics = remember { EditableGridMetrics() }
     val textMeasurer = rememberTextMeasurer()
-    val headerMeasureStyle = remember(textStyle) { textStyle.copy(fontWeight = FontWeight.Bold) }
+    val measureStyle = remember(textStyle) { textStyle.copy(color = Color.Unspecified) }
+    val headerMeasureStyle = remember(measureStyle) { measureStyle.copy(fontWeight = FontWeight.Bold) }
 
     Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
         if (focusedCell != null && !readOnly) {
@@ -578,6 +591,7 @@ internal fun WorkspaceEditableTable(
                                     onEnter = {
                                         if (table.rows.isNotEmpty()) onFocusCell(0 to col) else onAddRow(-1)
                                     },
+                                    onQuote = onQuote,
                                     onFlush = onFlush,
                                     onLink = onLink,
                                 )
@@ -601,6 +615,7 @@ internal fun WorkspaceEditableTable(
                                         onEnter = {
                                             if (row + 1 < table.rows.size) onFocusCell((row + 1) to col) else onAddRow(row)
                                         },
+                                        onQuote = onQuote,
                                         onFlush = onFlush,
                                         onLink = onLink,
                                     )
@@ -677,20 +692,20 @@ internal fun WorkspaceEditableTable(
                             val isFocusedHere = !readOnly && focusedCell == (modelRow to c)
                             val natural = if (isFocusedHere) {
                                 val liveText = WorkspaceMarkdownTables.unescapeCell(rawCell)
-                                val cachedUnfocused = metrics.peekIntrinsicWidth(textStyle, maxColPx, rawCell, isHeader)
+                                val cachedUnfocused = metrics.peekIntrinsicWidth(measureStyle, maxColPx, rawCell, isHeader)
                                 if (cachedUnfocused != null && liveText == WorkspaceMarkdownTables.renderCell(rawCell).text) {
                                     cachedUnfocused
                                 } else {
                                     val measuredLive = textMeasurer.measure(
                                         text = AnnotatedString(liveText),
-                                        style = if (isHeader) headerMeasureStyle else textStyle,
+                                        style = if (isHeader) headerMeasureStyle else measureStyle,
                                         softWrap = false,
                                         maxLines = 1,
                                     ).size.width + cellHorizPadPx
                                     max(cachedUnfocused ?: 0, measuredLive)
                                 }
                             } else {
-                                metrics.intrinsicWidth(textStyle, maxColPx, rawCell, isHeader) {
+                                metrics.intrinsicWidth(measureStyle, maxColPx, rawCell, isHeader) {
                                     m.maxIntrinsicWidth(maxColPx)
                                 }
                             }
@@ -787,6 +802,7 @@ private fun TableCellSlot(
     onEdit: (String) -> Unit,
     onEnter: () -> Unit,
     onFlush: () -> Unit,
+    onQuote: ((String) -> Unit)?,
     onLink: (String) -> Unit,
 ) {
     if (focused) {
@@ -829,6 +845,7 @@ private fun TableCellSlot(
         val cellOutputTransform = remember {
             var lastText: String? = null
             var lastSpans: List<WorkspaceMarkdownSpan> = emptyList()
+            var lastQuotes: List<WorkspaceMarkdownSpan> = emptyList()
             OutputTransformation {
                 val seq = asCharSequence()
                 if (seq.length <= 2_000) {
@@ -839,6 +856,7 @@ private fun TableCellSlot(
                         WorkspaceMarkdownAnalyzer.analyze(current).spans.also {
                             lastText = current
                             lastSpans = it
+                            lastQuotes = workspaceQuotedSpans(current, it)
                         }
                     }
                     val currentPalette = latestPalette
@@ -847,6 +865,13 @@ private fun TableCellSlot(
                             addStyle(workspaceMarkdownSpanStyle(span, currentPalette, false, TextUnit.Unspecified), span.start, span.end)
                         }
                     }
+                    if (currentPalette.quoted.isSpecified) {
+                        for (span in lastQuotes) addStyle(SpanStyle(color = currentPalette.quoted), span.start, span.end)
+                    }
+                }
+                latestPalette.selection?.let { style ->
+                    val range = selection
+                    if (!range.collapsed) addStyle(style, range.min, range.max)
                 }
             }
         }
@@ -856,38 +881,41 @@ private fun TableCellSlot(
                 .padding(horizontal = 8.dp, vertical = 6.dp),
             contentAlignment = alignment,
         ) {
-            BasicTextField(
-                state = cellState,
-                textStyle = style.copy(color = MaterialTheme.colorScheme.onSurface),
-                lineLimits = TextFieldLineLimits.MultiLine(minHeightInLines = 1, maxHeightInLines = 6),
-                inputTransformation = noNewlineTransform,
-                outputTransformation = cellOutputTransform,
-                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
-                onKeyboardAction = {
-                    latestFlush()
-                    onEnter()
-                },
-                cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .focusRequester(focusRequester)
-                    .onFocusChanged { focusState ->
-                        if (focusState.isFocused) {
-                            hadFocus = true
-                            onFocusAcquired()
-                        } else if (hadFocus) {
-                            latestFlush()
-                            onLostFocus()
-                        }
-                    }
-                    .onPreviewKeyEvent { event ->
-                        if (event.type == KeyEventType.KeyDown && (event.key == Key.Enter || event.key == Key.NumPadEnter)) {
-                            latestFlush()
-                            onEnter()
-                            true
-                        } else false
+            CompositionLocalProvider(LocalTextSelectionColors provides readingFieldSelectionColors()) {
+                BasicTextField(
+                    state = cellState,
+                    textStyle = style.copy(color = MaterialTheme.colorScheme.onSurface),
+                    lineLimits = TextFieldLineLimits.MultiLine(minHeightInLines = 1, maxHeightInLines = 6),
+                    inputTransformation = noNewlineTransform,
+                    outputTransformation = cellOutputTransform,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+                    onKeyboardAction = {
+                        latestFlush()
+                        onEnter()
                     },
-            )
+                    cursorBrush = SolidColor(LocalReadingColors.current?.caret ?: MaterialTheme.colorScheme.primary),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .workspaceQuote(cellState, onQuote)
+                        .focusRequester(focusRequester)
+                        .onFocusChanged { focusState ->
+                            if (focusState.isFocused) {
+                                hadFocus = true
+                                onFocusAcquired()
+                            } else if (hadFocus) {
+                                latestFlush()
+                                onLostFocus()
+                            }
+                        }
+                        .onPreviewKeyEvent { event ->
+                            if (event.type == KeyEventType.KeyDown && (event.key == Key.Enter || event.key == Key.NumPadEnter)) {
+                                latestFlush()
+                                onEnter()
+                                true
+                            } else false
+                        },
+                )
+            }
         }
     } else {
         val rendered = remember(raw, palette) {

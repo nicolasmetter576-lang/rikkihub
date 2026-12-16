@@ -62,6 +62,7 @@ import me.rerere.hugeicons.stroke.FileImport
 import me.rerere.hugeicons.stroke.PlusSign
 import me.rerere.hugeicons.stroke.Tick01
 import me.rerere.rikkihub.R
+import me.rerere.rikkihub.Screen
 import me.rerere.rikkihub.ui.components.nav.BackButton
 import me.rerere.rikkihub.ui.components.ui.AlertDialog
 import me.rerere.rikkihub.ui.components.ui.AppTopBar
@@ -95,6 +96,7 @@ import me.rerere.rikkihub.ui.theme.LocalDarkMode
 import me.rerere.rikkihub.ui.theme.LocalDesign
 import me.rerere.rikkihub.ui.theme.LocalFinishes
 import me.rerere.rikkihub.ui.theme.LocalIconPack
+import me.rerere.rikkihub.ui.theme.ReadingOverview
 import me.rerere.rikkihub.ui.theme.compactSheetTitle
 import me.rerere.rikkihub.ui.theme.iconPacks
 import me.rerere.rikkihub.ui.theme.interfaceDesigns
@@ -121,6 +123,8 @@ fun SettingPreferencesThemePage(vm: SettingVM = koinViewModel()) {
 
     var showIcons by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
     if (showIcons) IconPicker(vm) { showIcons = false }
+    var showReading by remember { mutableStateOf(false) }
+    if (showReading) ReadingOverview { showReading = false }
     var showEditSheet by remember { mutableStateOf(false) }
     var editingTheme by remember { mutableStateOf<CustomTheme?>(null) }
     var showImportDialog by remember { mutableStateOf(false) }
@@ -136,7 +140,7 @@ fun SettingPreferencesThemePage(vm: SettingVM = koinViewModel()) {
         containerColor = LocalFinishes.current.linen
     ) { innerPadding ->
         LazyColumn(
-            state = rememberSettingSearchListState(),
+            state = rememberSettingSearchListState(Screen.SettingPreferencesTheme),
             modifier = Modifier.fillMaxSize(),
             contentPadding = innerPadding + PaddingValues(AppSpacing.sm),
             verticalArrangement = Arrangement.spacedBy(AppSpacing.md),
@@ -158,6 +162,12 @@ fun SettingPreferencesThemePage(vm: SettingVM = koinViewModel()) {
                             )
                         },
                         searchKey = R.string.appearance_design,
+                    )
+                    item(
+                        headlineContent = { Text(stringResource(R.string.reading_appearance)) },
+                        trailingContent = { SettingNavArrow() },
+                        onClick = { showReading = true },
+                        searchKey = R.string.reading_appearance,
                     )
                     item(
                         headlineContent = { Text(stringResource(R.string.appearance_icons)) },
@@ -775,7 +785,7 @@ private fun parseHslPercentOrFraction(value: Float): Float? {
     }
 }
 
-private fun formatHslCode(hue: Float, saturation: Float, lightness: Float): String {
+internal fun formatHslCode(hue: Float, saturation: Float, lightness: Float): String {
     return "hsl(${hue.roundToInt()} ${(saturation * 100).roundToInt()}% ${(lightness * 100).roundToInt()}%)"
 }
 

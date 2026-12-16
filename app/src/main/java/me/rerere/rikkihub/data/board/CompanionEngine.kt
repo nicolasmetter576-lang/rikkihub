@@ -170,6 +170,7 @@ import me.rerere.rikkihub.service.planCarriedOriginals
 import me.rerere.rikkihub.service.prepareChunkingInputs
 import me.rerere.rikkihub.service.projectTools
 import me.rerere.rikkihub.service.revokeCheckpointNodes
+import me.rerere.rikkihub.data.projects.withoutProjectHistory
 import me.rerere.rikkihub.service.serializeForChunkedCompression
 import me.rerere.rikkihub.service.toolSections
 import me.rerere.rikkihub.service.usagePercent
@@ -1451,6 +1452,7 @@ class CompanionEngine(
                 val items = if (segment != null) emptyList() else inbox.filter { it.source == Source.MAIN_TOOL.name }.map { it.id }
                 withCollaborationContext(conversationId, "companion", ids, target != null, items) { record ->
                     record?.add("prompt", route.specialist?.name ?: route.mode.name, system, "companion")
+                    record?.addSource("prompt", route.specialist?.name ?: route.mode.name, system, "role/prompt", system, "role/companion")
                     if (target != null) {
                         agyTurn(conversationId, assistantId, target, system, tools, prompts, turnSeq, now, synchronous = question != null)
                     } else {
@@ -2637,7 +2639,8 @@ class CompanionEngine(
         val budget = compressionInputBudget(apiModel, assistant.maxTokens) ?: return
         val key = conversationId.toString()
         val rowsBeforeReply = projectRows(dao.getMessages(key).filter { it.seq != replySeq }, ContextJournal.policy(conversationId, "companion"))
-        val (virtualBefore, nodeToSeq) = toVirtualConversation(conversationId, assistant.id, rowsBeforeReply)
+        val (originalBefore, nodeToSeq) = toVirtualConversation(conversationId, assistant.id, rowsBeforeReply)
+        val virtualBefore = originalBefore.withoutProjectHistory()
         val assembledTokens = assemble(rowsBeforeReply).sumOf { it.estimatedTokens() }
         val systemTokens = TokenCounter.count(system) + 4
         val toolTokens = stewardTools.sumOf { estimateToolTokens(it, apiModel, emptyList()) }
@@ -2792,7 +2795,8 @@ class CompanionEngine(
                     return@coroutineScope
                 }
                 val policy = ContextJournal.policy(conversationId, "companion")
-                val (virtual, nodeToSeq) = toVirtualConversation(conversationId, assistant.id, projectRows(rows, policy))
+                val (source, nodeToSeq) = toVirtualConversation(conversationId, assistant.id, projectRows(rows, policy))
+                val virtual = source.withoutProjectHistory()
                 val agy = backend is StewardBackend.Agy
                 val cpIdx = virtual.messageNodes.indexOfLast { it.currentMessage.isContextCheckpoint }
                 val previous = virtual.messageNodes.getOrNull(cpIdx)

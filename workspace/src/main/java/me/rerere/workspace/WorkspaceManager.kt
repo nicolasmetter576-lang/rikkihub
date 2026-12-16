@@ -129,8 +129,14 @@ class WorkspaceManager(
     ): WorkspaceTextSnapshot = fileSystem.readTextSnapshot(areaDir(root, area), path)
 
     /** Revision-aware atomic save is FILES-only. */
-    fun writeTextWithRevision(root: String, path: String, text: String, expectedRevision: String): WorkspaceTextWriteResult =
-        fileSystem.writeTextWithRevision(filesDir(root), path, text, expectedRevision)
+    fun writeTextWithRevision(
+        root: String,
+        path: String,
+        text: String,
+        expectedRevision: String,
+        guard: WorkspaceTextWriteGuard? = null,
+    ): WorkspaceTextWriteResult =
+        fileSystem.writeTextWithRevision(filesDir(root), path, text, expectedRevision, guard)
 
     fun mkdir(
         root: String,

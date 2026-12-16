@@ -173,6 +173,10 @@ fun BoardSheets(board: ChatBoard, onOpenSteward: () -> Unit = {}, onOpenCollabor
     var pendingExportExt by rememberSaveable { mutableStateOf<String?>(null) }
     var pendingExportMime by rememberSaveable { mutableStateOf<String?>(null) }
     var pendingExportFileName by rememberSaveable { mutableStateOf<String?>(null) }
+    // A picker result must not inherit a different editor's authority after recreation.
+    var mapHandle by rememberSaveable { mutableStateOf<String?>(null) }
+    var mapExport by remember(board) { mutableStateOf<PendingBoardExport.Source?>(null) }
+    var stagingExport by remember(board) { mutableStateOf(false) }
 
     var retryExportHandle by rememberSaveable { mutableStateOf<String?>(null) }
     var retryExportExt by rememberSaveable { mutableStateOf<String?>(null) }
@@ -197,12 +201,27 @@ fun BoardSheets(board: ChatBoard, onOpenSteward: () -> Unit = {}, onOpenCollabor
         pendingExportFileName = null
         if (handle != null && ext != null) {
             val cacheFile = boardExportCacheFile(context, handle, ext)
+            val fromEditor = handle == mapHandle
+            val request = mapExport
             if (uri == null) {
+                if (fromEditor) {
+                    mapHandle = null
+                    mapExport = null
+                }
                 if (handle != pendingPngHandle) {
                     appScope.launch(Dispatchers.IO) { runCatching { cacheFile.delete() } }
                 }
             } else {
                 appScope.launch(Dispatchers.IO) {
+                    if (fromEditor && (request == null || !board.canExportMap(request))) {
+                        cacheFile.delete()
+                        withContext(Dispatchers.Main) {
+                            mapHandle = null
+                            mapExport = null
+                            toaster.show(context.getString(R.string.board_source_changed), type = ToastType.Error)
+                        }
+                        return@launch
+                    }
                     val result = runCatching {
                         if (!cacheFile.isFile) error("export cache missing")
                         context.contentResolver.openOutputStream(uri)?.use { out ->
@@ -217,6 +236,10 @@ fun BoardSheets(board: ChatBoard, onOpenSteward: () -> Unit = {}, onOpenCollabor
                     }
                     withContext(Dispatchers.Main) {
                         result.onSuccess {
+                            if (fromEditor) {
+                                mapHandle = null
+                                mapExport = null
+                            }
                             val msg = when (ext) {
                                 "json" -> exportSuccess
                                 "html" -> context.getString(R.string.chat_page_export_success, "HTML")
@@ -272,28 +295,38 @@ fun BoardSheets(board: ChatBoard, onOpenSteward: () -> Unit = {}, onOpenCollabor
             }
         }
 
-    val launchTextExport: (fileName: String, content: String, ext: String, mime: String) -> Unit =
-        { fileName, content, ext, mime ->
-            val previousHandle = pendingExportHandle
-            val previousExt = pendingExportExt
-            val handle = Uuid.random().toString()
-            uiScope.launch {
-                val writeResult = withContext(Dispatchers.IO) {
-                    if (previousHandle != null && previousExt != null && previousHandle != pendingPngHandle) {
-                        runCatching { boardExportCacheFile(context, previousHandle, previousExt).delete() }
+    fun launchTextExport(
+        fileName: String, content: String, ext: String, mime: String, editedMap: PendingBoardExport.Source? = null,
+    ) {
+        if (stagingExport || pendingExportHandle != null || retryExportHandle != null) return
+        stagingExport = true
+        val handle = Uuid.random().toString()
+        uiScope.launch {
+            val writeResult = withContext(Dispatchers.IO) {
+                runCatching { boardExportCacheFile(context, handle, ext).writeText(content, Charsets.UTF_8) }
+            }
+            writeResult.onSuccess {
+                if (editedMap != null) {
+                    if (!board.canExportMap(editedMap)) {
+                        withContext(Dispatchers.IO) { boardExportCacheFile(context, handle, ext).delete() }
+                        stagingExport = false
+                        toaster.show(context.getString(R.string.board_source_changed), type = ToastType.Error)
+                        return@launch
                     }
-                    runCatching { boardExportCacheFile(context, handle, ext).writeText(content, Charsets.UTF_8) }
+                    mapHandle = handle
+                    mapExport = editedMap
                 }
-                writeResult.onSuccess {
-                    launchSafForCachedFile(handle, fileName, ext, mime)
-                }.onFailure { err ->
-                    toaster.show(
-                        context.getString(R.string.board_export_failed, err.message ?: "error"),
-                        type = ToastType.Error,
-                    )
-                }
+                stagingExport = false
+                launchSafForCachedFile(handle, fileName, ext, mime)
+            }.onFailure { err ->
+                stagingExport = false
+                toaster.show(
+                    context.getString(R.string.board_export_failed, err.message ?: "error"),
+                    type = ToastType.Error,
+                )
             }
         }
+    }
 
     val launchExport: (fileName: String, json: String) -> Unit = { fileName, json ->
         launchTextExport(fileName, json, "json", "application/json")
@@ -422,7 +455,7 @@ fun BoardSheets(board: ChatBoard, onOpenSteward: () -> Unit = {}, onOpenCollabor
     LaunchedEffect(board.pendingExportMap) {
         val req = board.pendingExportMap ?: return@LaunchedEffect
         board.pendingExportMap = null
-        launchExport(req.fileName, req.json)
+        launchTextExport(req.fileName, req.json, "json", "application/json", editedMap = req.source)
     }
 
     val pngHandle = pendingPngHandle

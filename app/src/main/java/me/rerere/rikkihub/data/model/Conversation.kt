@@ -15,6 +15,7 @@ import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.util.InstantSerializer
 import me.rerere.rikkihub.data.datastore.DEFAULT_ASSISTANT_ID
 import me.rerere.rikkihub.data.datastore.Settings
+import me.rerere.rikkihub.data.projects.summaryMessage
 import java.time.Instant
 import java.util.regex.Pattern
 import kotlin.uuid.Uuid
@@ -347,7 +348,7 @@ internal fun Conversation.insertContextCheckpoint(
             checkpointMeta = meta,
         )
     } else {
-        UIMessage.user(summary).copy(isContextCheckpoint = true, checkpointMeta = meta)
+        summaryMessage(summary, index).copy(isContextCheckpoint = true, checkpointMeta = meta)
     }
     val checkpoint = checkpointMessage.toMessageNode()
     return copy(

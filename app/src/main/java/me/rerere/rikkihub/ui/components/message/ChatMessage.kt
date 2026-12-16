@@ -132,10 +132,55 @@ import me.rerere.rikkihub.utils.openUrl
 import me.rerere.rikkihub.utils.urlDecode
 import java.util.Locale
 import kotlin.time.Duration.Companion.milliseconds
+import me.rerere.rikkihub.ui.theme.LocalReadingColors
+import me.rerere.rikkihub.ui.components.richtext.MessageTextTheme
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.material3.LocalContentColor
+import me.rerere.rikkihub.ui.theme.ReadingColors
+import me.rerere.rikkihub.ui.pages.chat.canReadOn
+import me.rerere.rikkihub.ui.pages.chat.compositeBound
 
 private val BASE64_IMAGE_PLACEHOLDER_REGEX = Regex("^data:image/[^;]*;base64,\\s*$")
 
 internal val LocalIsCliSession = compositionLocalOf { false }
+
+private fun ReadingColors.bubbleGradient(top: Color, bottom: Color): Pair<Color, Color> {
+    if (!guard || bottom.alpha == 0f) return top to bottom
+    val underneath = if (dark) maxRgb else minRgb
+    fun extreme(a: Float, b: Float) = if (dark) maxOf(a, b) else minOf(a, b)
+    fun passes(a: Color, b: Color): Boolean {
+        val edge = Color(extreme(a.red, b.red), extreme(a.green, b.green), extreme(a.blue, b.blue), bottom.alpha)
+        return canReadOn(edge.compositeBound(underneath, upper = dark))
+    }
+    if (passes(top, bottom)) return top to bottom
+
+    // Keep opacity, text and markers intact. Even pure white ink may have no headroom left.
+    val base = bg.copy(alpha = bottom.alpha)
+    if (!passes(base, base)) {
+        // Different pixels can supply the channel extrema. A monotone tint still improves every pixel.
+        val safe = (if (dark) Color.Black else Color.White).copy(alpha = bottom.alpha)
+        return safe to safe
+    }
+    var low = 0f
+    var high = 1f
+    var best = base to base
+    repeat(10) {
+        val weight = (low + high) / 2
+        val a = lerp(base, top, weight)
+        val b = lerp(base, bottom, weight)
+        if (passes(a, b)) {
+            best = a to b
+            low = weight
+        } else high = weight
+    }
+    if (best.second == base) {
+        val shade = if (dark) Color.Black else Color.White
+        val a = lerp(bg, shade, .07f).copy(alpha = bottom.alpha)
+        val b = lerp(bg, shade, .12f).copy(alpha = bottom.alpha)
+        if (passes(a, b)) return a to b
+    }
+    return best
+}
 
 @Composable
 fun ChatMessage(
@@ -203,25 +248,27 @@ fun ChatMessage(
         verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
         if (!message.parts.isEmptyUIMessage() || message.stopReason != null) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
-            ) {
-                ChatMessageAssistantAvatar(
-                    message = message,
-                    model = model,
-                    assistant = assistant,
-                    loading = loading,
-                    modifier = Modifier.weight(1f)
-                )
-                ChatMessageUserAvatar(
-                    message = message,
-                    avatar = settings.userAvatar,
-                    nickname = settings.userNickname,
-                    modifier = Modifier.weight(1f)
-                )
+            CompositionLocalProvider(LocalContentColor provides (LocalReadingColors.current?.ink ?: LocalContentColor.current)) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                ) {
+                    ChatMessageAssistantAvatar(
+                        message = message,
+                        model = model,
+                        assistant = assistant,
+                        loading = loading,
+                        modifier = Modifier.weight(1f)
+                    )
+                    ChatMessageUserAvatar(
+                        message = message,
+                        avatar = settings.userAvatar,
+                        nickname = settings.userNickname,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
             }
         }
         ProvideTextStyle(textStyle) {
@@ -237,6 +284,7 @@ fun ChatMessage(
                 onUserMessageClick = if (message.role == MessageRole.USER) onEdit else null,
                 isCliSession = isCliSession,
                 conversationId = conversationId,
+                messageId = message.id,
             )
 
             message.translation?.let { translation ->
@@ -302,6 +350,7 @@ fun ChatMessage(
         ProvideTextStyle(textStyle) {
             ChatMessageNerdLine(
                 message = message,
+                color = LocalReadingColors.current?.ink ?: colorScheme.onSurfaceVariant.copy(alpha = .88f),
                 onOpenContextBreakdown = onOpenContextBreakdown,
             )
         }
@@ -313,8 +362,14 @@ fun ChatMessage(
             remember(message) { message.parts.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text } },
         ) { savingDocument = false }
     }
+    val tablet = me.rerere.rikkihub.ui.context.LocalTablet.current
+    val writable = tablet?.editor != null && tablet.activeChatId == conversationId &&
+        message.role == MessageRole.ASSISTANT && !loading
+    var selectingReply by remember(message.id, writable) { mutableStateOf(false) }
+    if (selectingReply && tablet != null) ReplySelection(tablet, message, assistant) { selectingReply = false }
     if (showActionsSheet) {
         ChatMessageActionsSheet(
+            onWriteSelection = if (writable) ({ selectingReply = true }) else null,
             onSaveDocument = if (!loading && conversationId != null) ({ savingDocument = true }) else null,
             message = message,
             onOpenContextRecords = onOpenContextBreakdown,
@@ -557,6 +612,7 @@ internal fun MessagePartsBlock(
     onUserMessageClick: (() -> Unit)? = null,
     isCliSession: Boolean = LocalIsCliSession.current,
     conversationId: kotlin.uuid.Uuid? = null,
+    messageId: kotlin.uuid.Uuid? = null,
 ) {
     val context = LocalContext.current
     val contentColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f)
@@ -687,8 +743,24 @@ internal fun MessagePartsBlock(
                             settings,
                             assistant,
                         )
+                        val face = LocalFinishes.current
+                        val paper = LocalReadingColors.current
+                        val opacity = settings.displaySetting.bubbleOpacity
+                        val user = role == MessageRole.USER
+                        val accent = when {
+                            !user && !settings.displaySetting.showAssistantBubble -> Color.Transparent
+                            !user -> if (paper == null) MaterialTheme.colorScheme.surfaceContainerHigh else lerp(paper.bg, paper.ink, .09f)
+                            paper != null -> lerp(paper.bg, paper.link, .17f)
+                            else -> lerp(face.paper, MaterialTheme.colorScheme.secondary, if (LocalDarkMode.current) .27f else .17f)
+                        }
+                        val top = if (!user || face.light.alpha == 0f) accent else lerp(accent, paper?.bg ?: face.paper, .48f)
+                        val (bubbleTop, bubbleBottom) = remember(paper, top, accent, opacity) {
+                            val start = top.copy(alpha = top.alpha * opacity)
+                            val end = accent.copy(alpha = accent.alpha * opacity)
+                            paper?.bubbleGradient(start, end) ?: (start to end)
+                        }
                         val textContent = @Composable {
-                            if (role == MessageRole.USER) {
+                            if (user) {
                                 Surface(
                                     modifier = if (!loading) Modifier.animateContentSize() else Modifier,
                                     shape = MaterialTheme.shapes.medium,
@@ -696,13 +768,9 @@ internal fun MessagePartsBlock(
                                     contentColor = MaterialTheme.colorScheme.onSurface,
                                     onClick = { onUserMessageClick?.invoke() },
                                 ) {
-                                    val face = LocalFinishes.current
-                                    val opacity = settings.displaySetting.bubbleOpacity
-                                    val accent = lerp(face.paper, MaterialTheme.colorScheme.secondary, if (LocalDarkMode.current) .27f else .17f)
-                                    val top = if (face.light.alpha == 0f) accent else lerp(accent, face.paper, .48f)
                                     Column(
                                         Modifier.finish(
-                                            Brush.verticalGradient(listOf(top.copy(alpha = opacity), accent.copy(alpha = opacity))),
+                                            Brush.verticalGradient(listOf(bubbleTop, bubbleBottom)),
                                             MaterialTheme.shapes.medium, rim = face.rim, light = face.light,
                                         ).padding(horizontal = 12.dp, vertical = 8.dp)
                                     ) {
@@ -727,7 +795,7 @@ internal fun MessagePartsBlock(
                                     Surface(
                                         modifier = if (!loading) Modifier.animateContentSize() else Modifier,
                                         shape = MaterialTheme.shapes.medium,
-                                        color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = settings.displaySetting.bubbleOpacity),
+                                        color = bubbleBottom,
                                     ) {
                                         Column(modifier = Modifier.padding(8.dp)) {
                                             ChatMessageBody(
@@ -752,11 +820,13 @@ internal fun MessagePartsBlock(
                         // 内部可选择的 Text 会频繁注册/注销，与 Compose 选择工具栏在绘制阶段
                         // 对 selectable 列表的排序产生并发修改，导致 ConcurrentModificationException。
                         // 生成结束后内容稳定，再启用文本选择。
-                        if (loading) {
-                            textContent()
-                        } else {
-                            SelectionContainer {
+                        MessageTextTheme(paper) {
+                            if (loading) {
                                 textContent()
+                            } else {
+                                SelectionContainer {
+                                    textContent()
+                                }
                             }
                         }
                     }
@@ -832,6 +902,7 @@ internal fun MessagePartsBlock(
                         } else {
                             ZoomableAsyncImage(
                                 model = part.url,
+                                onClick = tabletAttachmentAction(conversationId, assistant?.id, messageId, block.index, part),
                                 contentDescription = null,
                                 modifier = Modifier
                                     .clip(MaterialTheme.shapes.medium)
@@ -843,17 +914,8 @@ internal fun MessagePartsBlock(
                     is UIMessagePart.Document -> {
                         Surface(
                             tonalElevation = 2.dp,
-                            onClick = {
-                                val intent = Intent(Intent.ACTION_VIEW)
-                                intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                intent.data = FileProvider.getUriForFile(
-                                    context,
-                                    "${context.packageName}.fileprovider",
-                                    part.url.toUri().toFile()
-                                )
-                                val chooserIndent = Intent.createChooser(intent, null)
-                                context.startActivity(chooserIndent)
-                            },
+                            onClick = tabletAttachmentAction(conversationId, assistant?.id, messageId, block.index, part)
+                                ?: { openMessageDocument(context, part.url) },
                             modifier = Modifier,
                             shape = MaterialTheme.shapes.small,
                             color = MaterialTheme.colorScheme.secondaryContainer
@@ -918,7 +980,7 @@ internal fun MessagePartsBlock(
             if (expand) {
                 ProvideTextStyle(
                     MaterialTheme.typography.labelMedium.copy(
-                        color = MaterialTheme.extendColors.gray8.copy(alpha = 0.65f)
+                        color = LocalReadingColors.current?.link ?: MaterialTheme.extendColors.gray8.copy(alpha = 0.65f)
                     )
                 ) {
                     Column(
@@ -961,7 +1023,8 @@ internal fun MessagePartsBlock(
                     expand = !expand
                 }
             ) {
-                Text(stringResource(R.string.citations_count, annotations.size))
+                Text(stringResource(R.string.citations_count, annotations.size),
+                    color = LocalReadingColors.current?.link ?: Color.Unspecified)
             }
         }
     }

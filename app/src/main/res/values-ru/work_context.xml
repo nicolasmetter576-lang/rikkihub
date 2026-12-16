@@ -1,0 +1,26 @@
+<resources>
+  <string name="wc_active">Временные изменения</string>
+  <string name="wc_exclude">Исключить фрагмент</string>
+  <string name="wc_undo">Отменить изменение</string>
+  <string name="wc_cancel_all">Отменить показанные</string>
+  <string name="wc_until">Действует до отмены. Источник и прошлые запросы сохраняются.</string>
+  <string name="wc_unused">Не включено</string>
+  <string name="wc_empty">Нет подходящих запросов</string>
+  <string name="wc_open">Перейти к источнику</string>
+  <string name="wc_compare">Сравнить</string>
+  <string name="wc_base">Выберите второй запрос</string>
+  <string name="wc_identical">Нет видимых изменений</string>
+  <string name="wc_unknown">Недостаточно данных</string>
+  <string name="wc_raw">Исходные данные</string>
+  <string name="wc_read">Чтение</string>
+  <string name="wc_export">Обезличить и выгрузить</string>
+  <string name="wc_more">Ещё</string>
+  <string name="wc_settings">Запись</string>
+  <string name="wc_latest">Источник обновлён</string>
+  <string name="wc_agy">AGY %1$s может не передать весь запрос. Для восстановления используются правила этой версии и сохранённые данные.</string>
+  <string name="wc_rebuilt">Восстановлено запросов %1$d</string>
+  <string name="wc_selection">Другие роли в чате</string>
+  <string name="wc_no_rules">Нет временных изменений</string>
+  <string name="wc_origin">Исходный текст</string>
+  <string name="wc_filter">Чат, роль или источник</string>
+</resources>

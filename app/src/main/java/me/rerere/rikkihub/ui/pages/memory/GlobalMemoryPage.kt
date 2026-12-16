@@ -122,6 +122,7 @@ fun GlobalMemoryPage(vm: GlobalMemoryVM = koinViewModel()) {
                 .padding(innerPadding)
         ) {
             MemoryFileListContent(
+                memoryId = MemoryRepository.GLOBAL_MEMORY_ID,
                 memories = memories,
                 consolidation = consolidation.takeIf { showConsolidation },
                 autoDream = autoDream,

@@ -16,6 +16,7 @@ import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkihub.data.db.fts.MessageSearchResult
 import me.rerere.rikkihub.data.db.fts.MessageSearchSort
 import me.rerere.rikkihub.data.model.Conversation
+import me.rerere.rikkihub.data.projects.withoutProjectHistory
 import me.rerere.rikkihub.data.repository.ConversationRepository
 import me.rerere.rikkihub.utils.JsonInstantPretty
 import me.rerere.rikkihub.utils.toLocalDate
@@ -64,7 +65,7 @@ fun createConversationTools(
         }
     ),
     conversationSearchTool { query, limit ->
-        conversationRepo.searchMessages(query, MessageSearchSort.RELEVANCE).take(limit)
+        conversationRepo.modelSearchHits(conversationRepo.searchMessages(query, MessageSearchSort.RELEVANCE).take(limit))
     },
 )
 
@@ -124,7 +125,7 @@ fun createMemoryConversationTools(
     conversationRepo: ConversationRepository,
     assistantIds: Set<Uuid>,
 ): List<Tool> = createMemoryConversationTools(
-    searchMessages = conversationRepo::searchMessagesOfAssistants,
+    searchMessages = { query, ids -> conversationRepo.modelSearchHits(conversationRepo.searchMessagesOfAssistants(query, ids).take(50)) },
     getConversationById = { conversationRepo.getConversationById(it, seedBaseline = false) },
     conversationOwners = { ids ->
         conversationRepo.getActiveConversationSummaries(ids.map { it.toString() }).values
@@ -188,7 +189,7 @@ internal fun createMemoryConversationTools(
                 ?: error("conversation not found")
             val offset = (args["offset"]?.jsonPrimitive?.intOrNull ?: 0).coerceAtLeast(0)
             val limit = (args["limit"]?.jsonPrimitive?.intOrNull ?: READ_DEFAULT_LIMIT).coerceIn(1, READ_MAX_LIMIT)
-            val messages = conversation.dialogueMessages()
+            val messages = conversation.withoutProjectHistory().dialogueMessages()
             val payload = buildJsonObject {
                 put("title", conversation.title.ifBlank { "Untitled" })
                 put("total", messages.size)

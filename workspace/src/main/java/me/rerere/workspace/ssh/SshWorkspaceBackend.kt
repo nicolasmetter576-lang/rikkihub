@@ -44,6 +44,7 @@ import me.rerere.workspace.WorkspaceStorageArea
 import me.rerere.workspace.WorkspaceSubprocess
 import me.rerere.workspace.WorkspaceSubprocessRequest
 import me.rerere.workspace.WorkspaceTextSnapshot
+import me.rerere.workspace.WorkspaceTextWriteGuard
 import me.rerere.workspace.WorkspaceTextWriteResult
 import me.rerere.workspace.WorkspaceTreeImporter
 import me.rerere.workspace.WorkspaceTransferItemResult
@@ -178,6 +179,7 @@ class SshWorkspaceBackend(
         path: String,
         text: String,
         expectedRevision: String,
+        guard: WorkspaceTextWriteGuard?,
     ): WorkspaceTextWriteResult {
         validateWorkspaceRevision(expectedRevision)
         return withRootLock(root) {
@@ -218,7 +220,17 @@ class SshWorkspaceBackend(
                 } else {
                     val encoded = original.encode(text, config.maxWriteBytes)
                     val newRevision = workspaceRevision(encoded)
-                    val entry = atomicPutFile(sftp, sftpTarget, rel, encoded)
+                    guard?.validate()
+                    guard?.beforeWrite(null, oldBytes, encoded)
+                    val entry = atomicPutFile(sftp, sftpTarget, rel, encoded) {
+                        if (guard != null) {
+                            if (workspaceRevision(readBoundedSftpBytes(sftp, sftpTarget, maxBytes)) != expectedRevision) {
+                                throw WorkspaceFileRevisionConflictException()
+                            }
+                            guard.validate()
+                        }
+                    }
+                    guard?.written()
                     WorkspaceTextWriteResult(entry, newRevision)
                 }
             }
@@ -327,6 +339,116 @@ class SshWorkspaceBackend(
                 }
                 atomicPutFile(sftp, sftpTarget, rel, bytes)
             }
+        }
+    }
+
+    // Continuous links can outlive a directory. Recheck every component on each connection.
+    private fun transferPath(sftp: ChannelSftp, target: SshTarget, path: String, createParents: Boolean = false): String {
+        require(SshRemotePaths.normalizeRelative(path) == path)
+        val base = sftpPath(target, "")
+        val anchor = sftp.realpath(base)
+        var current = ""
+        for (component in path.split('/').filter { it.isNotEmpty() }) {
+            current = if (current.isEmpty()) component else "$current/$component"
+            val remote = sftpPath(target, current)
+            val attrs = lstatOrNull(sftp, remote)
+            if (attrs == null) {
+                if (createParents && current != path) sftp.mkdir(remote) else break
+            } else {
+                require(!attrs.isLink && if (current == path) attrs.isDir || attrs.isReg else attrs.isDir)
+            }
+            require(isWithinCanonicalDir(sftp.realpath(remote), anchor))
+        }
+        return sftpPath(target, path)
+    }
+
+    fun listLinkedFolder(root: String, path: String) = pool.withSftp(root) { sftp, target ->
+        listRemoteDir(sftp, transferPath(sftp, target, path), path, skipSymlinks = true)
+    }
+
+    fun linkedEntry(root: String, path: String): WorkspaceFileEntry? = pool.withSftp(root) { sftp, target ->
+        val item = lstatOrNull(sftp, transferPath(sftp, target, path)) ?: return@withSftp null
+        WorkspaceFileEntry(path, path.substringAfterLast('/'), item.isDir, item.size, item.mTime * 1000L)
+    }
+
+    fun readLinkedFile(root: String, path: String, out: OutputStream) = pool.withSftp(root) { sftp, target ->
+        val file = transferPath(sftp, target, path)
+        require(lstatOrNull(sftp, file)?.isReg == true)
+        sftp.get(SshRemotePaths.sftpLiteral(file), out)
+    }
+
+    private fun linkedRevision(sftp: ChannelSftp, remote: String): String? {
+        val attrs = lstatOrNull(sftp, remote) ?: return null
+        require(attrs.isReg && !attrs.isLink)
+        val hash = java.security.MessageDigest.getInstance("SHA-256")
+        sftp.get(SshRemotePaths.sftpLiteral(remote)).use { input ->
+            val bytes = ByteArray(64 * 1024)
+            while (true) {
+                val count = input.read(bytes)
+                if (count < 0) break
+                hash.update(bytes, 0, count)
+            }
+        }
+        return hash.digest().toHexString()
+    }
+
+    fun publishFile(
+        root: String, path: String, input: InputStream, expectedHash: String?, hash: String,
+        size: Long, resumeId: String?,
+    ) = withRootLock(root) {
+        pool.withSftp(root) { sftp, target ->
+            val dest = transferPath(sftp, target, path, createParents = expectedHash == null)
+            if (linkedRevision(sftp, dest) != expectedHash) throw WorkspaceFileRevisionConflictException()
+            val resumable = size >= 1024 * 1024 && resumeId != null
+            val temp = if (resumable) {
+                val token = workspaceRevision("$resumeId/$hash/$path".toByteArray())
+                dest.substringBeforeLast('/', "") + "/" + TMP_PREFIX + token
+            } else siblingTemp(dest)
+            val partial = lstatOrNull(sftp, temp)
+            if (partial != null) {
+                // Neither the remote length nor a previous job's progress proves a resumable prefix.
+                require(resumable && partial.isReg && !partial.isLink && partial.size in 0..size)
+                val digest = java.security.MessageDigest.getInstance("SHA-256")
+                val buffer = ByteArray(64 * 1024)
+                var left = partial.size
+                while (left > 0) {
+                    val n = input.read(buffer, 0, minOf(left, buffer.size.toLong()).toInt())
+                    require(n > 0)
+                    digest.update(buffer, 0, n)
+                    left -= n
+                }
+                check(linkedRevision(sftp, temp) == digest.digest().toHexString())
+            }
+            var retain = false
+            try {
+                val mode = if (partial != null) ChannelSftp.APPEND else ChannelSftp.OVERWRITE
+                sftp.put(SshRemotePaths.sftpLiteral(temp), mode).use { input.copyTo(it) }
+                check(linkedRevision(sftp, temp) == hash)
+                val original = lstatOrNull(sftp, dest)
+                if (original != null && expectedHash != null) {
+                    sftp.chmod(original.permissions and 0x1ff, SshRemotePaths.sftpLiteral(temp))
+                }
+                if (linkedRevision(sftp, transferPath(sftp, target, path)) != expectedHash) {
+                    throw WorkspaceFileRevisionConflictException()
+                }
+                if (expectedHash == null) {
+                    sftp.rename(SshRemotePaths.sftpLiteral(temp), SshRemotePaths.sftpLiteral(dest))
+                } else replaceFromTemp(sftp, temp, dest)
+                check(linkedRevision(sftp, dest) == hash)
+            } catch (failure: Throwable) {
+                retain = resumable && (failure is IOException || failure is SftpException)
+                throw failure
+            } finally {
+                if (!retain) runCatching { sftp.rm(SshRemotePaths.sftpLiteral(temp)) }
+            }
+        }
+    }
+
+    fun deleteMatchingFile(root: String, path: String, expectedHash: String) = withRootLock(root) {
+        pool.withSftp(root) { sftp, target ->
+            val file = transferPath(sftp, target, path)
+            if (linkedRevision(sftp, file) != expectedHash) throw WorkspaceFileRevisionConflictException()
+            sftp.rm(SshRemotePaths.sftpLiteral(file))
         }
     }
 
@@ -1547,7 +1669,10 @@ class SshWorkspaceBackend(
         }
     }
 
-    internal fun atomicPutFile(sftp: ChannelSftp, sftpTarget: String, rel: String, bytes: ByteArray): WorkspaceFileEntry {
+    internal fun atomicPutFile(
+        sftp: ChannelSftp, sftpTarget: String, rel: String, bytes: ByteArray,
+        beforeReplace: () -> Unit = {},
+    ): WorkspaceFileEntry {
         val parentDir = sftpTarget.substringBeforeLast('/', "/")
         val tmpName = newTempName()
         val tmpPath = "${parentDir.trimEnd('/')}/$tmpName"
@@ -1560,6 +1685,7 @@ class SshWorkspaceBackend(
             if (writtenAttrs.size != bytes.size.toLong()) {
                 throw IOException("Incomplete remote write (${writtenAttrs.size}/${bytes.size} bytes): $rel")
             }
+            beforeReplace()
             replaceFromTemp(sftp, tmpPath, sftpTarget)
             cleanupOldTemps(sftp, parentDir)
             val finalAttrs = statOrNull(sftp, sftpTarget) ?: writtenAttrs

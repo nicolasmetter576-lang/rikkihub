@@ -2,10 +2,13 @@ package me.rerere.rikkihub.ui.pages.chat
 
 import me.rerere.rikkihub.ui.theme.LocalFinishes
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.background
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -13,11 +16,13 @@ import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.absoluteOffset
+import androidx.compose.foundation.layout.absolutePadding
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.systemGestureExclusion
 import androidx.compose.material3.DrawerDefaults
+import androidx.compose.material3.MaterialTheme
 import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Scaffold
@@ -40,11 +45,16 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.AbsoluteAlignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.layer.drawLayer
+import androidx.compose.ui.graphics.rememberGraphicsLayer
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
@@ -58,6 +68,7 @@ import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionOnScreen
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.dismiss
@@ -133,6 +144,16 @@ class ChatDrawerCoordinator {
     }
 }
 
+// Draw the last frame while sliding out. The closing controls relinquish taps, Back and focus immediately.
+@Composable
+internal fun Modifier.drawerLayer(active: Boolean): Modifier {
+    val layer = rememberGraphicsLayer()
+    return drawWithContent {
+        if (active) layer.record { this@drawWithContent.drawContent() }
+        drawLayer(layer)
+    }
+}
+
 /**
  * Physical-left modal conversation drawer host.
  *
@@ -150,6 +171,8 @@ fun ChatConversationDrawerHost(
     isOpen: Boolean,
     onOpenChange: (Boolean) -> Unit,
     canOpenByGesture: Boolean,
+    permanent: Boolean = false,
+    keepKeyboard: Boolean = false,
     coordinator: ChatDrawerCoordinator = remember { ChatDrawerCoordinator() },
     onDraggingChange: (Boolean) -> Unit = {},
     drawerContent: @Composable (contentVisible: Boolean) -> Unit,
@@ -167,7 +190,9 @@ fun ChatConversationDrawerHost(
         val velocityThresholdPx = with(density) { ChatWorkspaceSwipe.CONVERSATION_VELOCITY_THRESHOLD_DP.dp.toPx() }
 
         val scope = rememberCoroutineScope()
-        val displayedOffset = remember(drawerWidthPx) { mutableFloatStateOf(if (isOpen) 0f else closedOffsetPx) }
+        val displayedOffset = remember(drawerWidthPx, permanent) {
+            mutableFloatStateOf(if (isOpen && !permanent) 0f else closedOffsetPx)
+        }
         var isDragging by remember { mutableStateOf(false) }
         var animJob by remember { mutableStateOf<Job?>(null) }
         var animTargetOpen by remember { mutableStateOf<Boolean?>(null) }
@@ -178,10 +203,16 @@ fun ChatConversationDrawerHost(
         val latestIsDragging = rememberUpdatedState(isDragging)
         val latestOnDraggingChange = rememberUpdatedState(onDraggingChange)
 
-        val drawerVisible by remember(isOpen, isDragging, drawerWidthPx) {
+        val drawerVisible by remember(isOpen, isDragging, displayedOffset) {
             derivedStateOf { isOpen || isDragging || displayedOffset.floatValue > closedOffsetPx + 0.5f }
         }
-        val isModalActive = isOpen || isDragging
+        val isModalActive = !permanent && (isOpen || isDragging)
+        val listProgress = animateFloatAsState(
+            if (permanent) 1f else 0f, tween(190, easing = FastOutSlowInEasing), label = "conversationList",
+        )
+        val listOnScreen by remember { derivedStateOf { listProgress.value > 0f } }
+        val showList = permanent || listOnScreen && !drawerVisible
+        val fromOpenDrawer = remember(permanent) { permanent && (isOpen || isDragging) }
 
         fun animateToTarget(targetOpen: Boolean, initialVelocity: Float = 0f) {
             animJob?.cancel()
@@ -216,8 +247,8 @@ fun ChatConversationDrawerHost(
             }
         }
 
-        LaunchedEffect(isOpen, drawerWidthPx) {
-            if (isDragging) return@LaunchedEffect
+        LaunchedEffect(isOpen, drawerWidthPx, permanent) {
+            if (permanent || isDragging) return@LaunchedEffect
             if (isOpen) {
                 coordinator.tryClaim(DrawerOwner.Conversation)
             }
@@ -233,7 +264,7 @@ fun ChatConversationDrawerHost(
             }
         }
 
-        DisposableEffect(drawerWidthPx) {
+        DisposableEffect(drawerWidthPx, permanent) {
             onDispose {
                 animJob?.cancel()
                 animJob = null
@@ -264,8 +295,8 @@ fun ChatConversationDrawerHost(
         val drawerFocusRequester = remember { FocusRequester() }
         var hostScreenOrigin by remember { mutableStateOf(Offset.Zero) }
 
-        LaunchedEffect(isOpen) {
-            if (isOpen) {
+        LaunchedEffect(isOpen, keepKeyboard, permanent) {
+            if (isOpen && !keepKeyboard && !permanent) {
                 // Wait one frame so ChatPage's IME clearFocus finishes and the sheet is placed.
                 withFrameNanos { }
                 runCatching { drawerFocusRequester.requestFocus() }
@@ -276,6 +307,12 @@ fun ChatConversationDrawerHost(
             modifier = Modifier
                 .fillMaxSize()
                 .onGloballyPositioned { hostScreenOrigin = it.positionOnScreen() }
+                .onPreviewKeyEvent { event ->
+                    if (isOpen && !permanent && event.key == Key.Escape && event.type == KeyEventType.KeyUp) {
+                        latestOnOpenChange.value(false)
+                        true
+                    } else false
+                }
                 .then(
                     if (excludeLeftEdge) {
                         Modifier.systemGestureExclusion { coords ->
@@ -292,7 +329,8 @@ fun ChatConversationDrawerHost(
                         Modifier
                     }
                 )
-                .pointerInput(drawerWidthPx, edgePx, topInsetPx, bottomInsetPx) {
+                .pointerInput(drawerWidthPx, edgePx, topInsetPx, bottomInsetPx, permanent) {
+                    if (permanent) return@pointerInput
                     val touchSlop = viewConfiguration.touchSlop
                     awaitEachGesture {
                         val down = awaitFirstDown(
@@ -453,8 +491,9 @@ fun ChatConversationDrawerHost(
             Box(
                 modifier = Modifier
                     .fillMaxSize()
+                    .absolutePadding(left = if (permanent) drawerWidthDp else 0.dp)
                     .then(
-                        if (isModalActive) {
+                        if (isModalActive && (isOpen || !keepKeyboard)) {
                             Modifier
                                 .focusProperties { canFocus = false }
                                 .semantics { hideFromAccessibility() }
@@ -468,11 +507,11 @@ fun ChatConversationDrawerHost(
 
             // Registered after content so Back closes the drawer before underlying overlays (e.g. file preview),
             // while active board overlays (Float > Focus > Tray) keep higher precedence via boardOverlayActive.
-            BackHandler(enabled = isOpen && !coordinator.boardOverlayActive) {
+            BackHandler(enabled = isOpen && !permanent && !coordinator.boardOverlayActive) {
                 latestOnOpenChange.value(false)
             }
 
-            if (drawerVisible) {
+            if (drawerVisible && !permanent) {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
@@ -513,37 +552,41 @@ fun ChatConversationDrawerHost(
                 )
             }
 
-            Box(
-                modifier = if (drawerVisible) {
-                    Modifier
-                        .align(AbsoluteAlignment.TopLeft)
-                        .fillMaxHeight()
-                        .width(drawerWidthDp)
-                        .absoluteOffset { IntOffset(displayedOffset.floatValue.roundToInt(), 0) }
-                        .focusRequester(drawerFocusRequester)
-                        .focusable()
-                        .onPreviewKeyEvent { keyEvent ->
-                            if (isOpen && keyEvent.key == Key.Escape && keyEvent.type == KeyEventType.KeyUp) {
+            val placement = when {
+                showList -> Modifier
+                    .then(if (permanent) Modifier.background(LocalFinishes.current.linen) else Modifier)
+                    .graphicsLayer {
+                        val fraction = if (fromOpenDrawer) 1f else listProgress.value
+                        val rail = if (!permanent && keepKeyboard) 58.dp.toPx() else 0f
+                        translationX = -rail - 18.dp.toPx() * (1f - fraction)
+                        alpha = fraction
+                    }
+                drawerVisible -> Modifier.absoluteOffset { IntOffset(displayedOffset.floatValue.roundToInt(), 0) }
+                else -> Modifier
+            }
+            val input = if (isModalActive) {
+                Modifier.focusRequester(drawerFocusRequester)
+                    .focusable()
+                    .semantics {
+                        paneTitle = drawerPaneTitle
+                        if (isOpen) {
+                            dismiss {
                                 latestOnOpenChange.value(false)
                                 true
-                            } else {
-                                false
                             }
                         }
-                        .semantics {
-                            paneTitle = drawerPaneTitle
-                            if (isOpen) {
-                                dismiss {
-                                    latestOnOpenChange.value(false)
-                                    true
-                                }
-                            }
-                        }
-                } else {
-                    Modifier.align(AbsoluteAlignment.TopLeft)
-                }
+                    }
+            } else Modifier
+            val active = permanent || isModalActive
+            Box(
+                modifier = Modifier.align(AbsoluteAlignment.TopLeft).then(
+                    if (showList || drawerVisible) {
+                        Modifier.width(drawerWidthDp).fillMaxHeight()
+                            .then(placement).then(input).drawerLayer(active)
+                    } else Modifier
+                ),
             ) {
-                drawerContent(drawerVisible)
+                drawerContent(active)
             }
         }
     }
@@ -562,28 +605,25 @@ fun ChatWorkspaceFilesHost(
     isOpen: Boolean,
     onOpenChange: (Boolean) -> Unit,
     gesturesEnabled: Boolean,
+    asPane: Boolean = false,
     coordinator: ChatDrawerCoordinator = remember { ChatDrawerCoordinator() },
     content: @Composable () -> Unit,
 ) {
-    if (workspaceId == null) {
-        LaunchedEffect(Unit) {
-            coordinator.release(DrawerOwner.Files)
-        }
-        content()
-        return
-    }
-
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val panelOpen = workspaceId != null && isOpen && !asPane
+        val edgeOrigin = remember { mutableFloatStateOf(0f) }
         val panelWidthPx = constraints.maxWidth.toFloat().coerceAtLeast(1f)
         val scope = rememberCoroutineScope()
-        val displayedOffset = remember(panelWidthPx) { mutableFloatStateOf(if (isOpen) 0f else panelWidthPx) }
+        val displayedOffset = remember(workspaceId, panelWidthPx, asPane) {
+            mutableFloatStateOf(if (panelOpen) 0f else panelWidthPx)
+        }
         var dragging by remember { mutableStateOf(false) }
         var animJob by remember { mutableStateOf<Job?>(null) }
         var animTargetOpen by remember { mutableStateOf<Boolean?>(null) }
         var hostScreenOrigin by remember { mutableStateOf(Offset.Zero) }
 
         val latestOpenChange = rememberUpdatedState(onOpenChange)
-        val latestIsOpen = rememberUpdatedState(isOpen)
+        val latestIsOpen = rememberUpdatedState(panelOpen)
         val latestDragging = rememberUpdatedState(dragging)
         val latestGesturesEnabled = rememberUpdatedState(gesturesEnabled)
         val density = LocalDensity.current
@@ -604,7 +644,7 @@ fun ChatWorkspaceFilesHost(
                     animate(
                         initialValue = displayedOffset.floatValue,
                         targetValue = target,
-                        animationSpec = tween(durationMillis = AnimationMs),
+                        animationSpec = tween(durationMillis = if (asPane) 150 else AnimationMs),
                     ) { value, _ ->
                         displayedOffset.floatValue = value.coerceIn(0f, panelWidthPx)
                     }
@@ -620,24 +660,24 @@ fun ChatWorkspaceFilesHost(
             }
         }
 
-        LaunchedEffect(isOpen, panelWidthPx) {
+        LaunchedEffect(panelOpen, displayedOffset) {
             if (dragging) return@LaunchedEffect
-            if (isOpen) {
+            if (panelOpen) {
                 coordinator.tryClaim(DrawerOwner.Files)
             }
-            val target = if (isOpen) 0f else panelWidthPx
-            if (animJob?.isActive == true && animTargetOpen == isOpen) return@LaunchedEffect
+            val target = if (panelOpen) 0f else panelWidthPx
+            if (animJob?.isActive == true && animTargetOpen == panelOpen) return@LaunchedEffect
             if (abs(displayedOffset.floatValue - target) > 0.5f) {
-                animateToTarget(isOpen)
+                animateToTarget(panelOpen)
             } else {
                 displayedOffset.floatValue = target
-                if (!isOpen) {
+                if (!panelOpen) {
                     coordinator.release(DrawerOwner.Files)
                 }
             }
         }
 
-        DisposableEffect(workspaceId, panelWidthPx) {
+        DisposableEffect(displayedOffset) {
             onDispose {
                 animJob?.cancel()
                 animJob = null
@@ -656,7 +696,7 @@ fun ChatWorkspaceFilesHost(
             }
         }
 
-        val excludeRightEdge = !isOpen && !dragging && gesturesEnabled &&
+        val excludeRightEdge = workspaceId != null && !panelOpen && !dragging && gesturesEnabled &&
             coordinator.activeOwner == DrawerOwner.None && !coordinator.boardOverlayActive
 
         Box(
@@ -680,7 +720,8 @@ fun ChatWorkspaceFilesHost(
                         Modifier
                     }
                 )
-                .pointerInput(workspaceId, panelWidthPx) {
+                .pointerInput(workspaceId, panelWidthPx, asPane) {
+                    if (workspaceId == null) return@pointerInput
                     val touchSlop = viewConfiguration.touchSlop
                     awaitEachGesture {
                         val down = awaitFirstDown(
@@ -731,6 +772,7 @@ fun ChatWorkspaceFilesHost(
                                     animTargetOpen = null
                                     draggingThisGesture = true
                                     dragging = true
+                                    edgeOrigin.floatValue = down.position.y
                                     dragOffset = displayedOffset.floatValue
                                 },
                                 onDelta = { delta ->
@@ -752,7 +794,10 @@ fun ChatWorkspaceFilesHost(
                                         velocity = releaseVelocity,
                                     )
                                     latestOpenChange.value(shouldOpen)
-                                    animateToTarget(shouldOpen)
+                                    if (asPane && shouldOpen) {
+                                        displayedOffset.floatValue = panelWidthPx
+                                        coordinator.release(DrawerOwner.Files)
+                                    } else animateToTarget(shouldOpen)
                                 } else {
                                     animateToTarget(latestIsOpen.value)
                                 }
@@ -761,16 +806,50 @@ fun ChatWorkspaceFilesHost(
                     }
                 },
         ) {
-            content()
-            ChatWorkspaceFilesPane(
-                workspaceId = workspaceId,
-                isOpen = isOpen,
-                dragging = dragging,
-                boardOverlayActive = coordinator.boardOverlayActive,
-                offsetProvider = { displayedOffset.floatValue },
-                panelWidthPx = panelWidthPx,
-                onOpenChange = onOpenChange,
-            )
+            Box(
+                Modifier.fillMaxSize().then(
+                    if (panelOpen) {
+                        Modifier.focusProperties { canFocus = false }.semantics { hideFromAccessibility() }
+                    } else Modifier
+                )
+            ) {
+                content()
+            }
+            if (workspaceId == null) return@Box
+            if (asPane) {
+                val colors = MaterialTheme.colorScheme
+                Box(Modifier.matchParentSize().drawBehind {
+                    val travel = panelWidthPx - displayedOffset.floatValue
+                    if (travel <= 0f) return@drawBehind
+                    val progress = (travel / (panelWidthPx * ChatWorkspaceSwipe.SETTLE_FRACTION)).coerceAtMost(1f)
+                    val opacity = (travel / 30.dp.toPx()).coerceAtMost(1f)
+                    val radius = 19.dp.toPx()
+                    val center = Offset(size.width - (6.dp.toPx() + radius * progress), edgeOrigin.floatValue)
+                    drawCircle(colors.primary, radius, center, alpha = opacity)
+                    val tip = center - Offset(3.dp.toPx(), 0f)
+                    val stroke = 2.dp.toPx()
+                    val arm = 6.dp.toPx()
+                    drawLine(colors.onPrimary, tip, tip + Offset(arm, -arm), stroke, StrokeCap.Round, alpha = opacity)
+                    drawLine(colors.onPrimary, tip, tip + Offset(arm, arm), stroke, StrokeCap.Round, alpha = opacity)
+                })
+            } else {
+                val active = panelOpen || dragging
+                val visible by remember(displayedOffset) {
+                    derivedStateOf { displayedOffset.floatValue < panelWidthPx - 1f }
+                }
+                if (active || visible) {
+                    Box(Modifier.fillMaxSize().zIndex(1f)
+                        .absoluteOffset { IntOffset(displayedOffset.floatValue.roundToInt(), 0) }
+                        .drawerLayer(active)) {
+                        if (active) ChatWorkspaceFilesPane(
+                            workspaceId = workspaceId,
+                            isOpen = panelOpen,
+                            boardOverlayActive = coordinator.boardOverlayActive,
+                            onOpenChange = onOpenChange,
+                        )
+                    }
+                }
+            }
         }
     }
 }
@@ -779,30 +858,21 @@ fun ChatWorkspaceFilesHost(
 private fun ChatWorkspaceFilesPane(
     workspaceId: String,
     isOpen: Boolean,
-    dragging: Boolean,
     boardOverlayActive: Boolean,
-    offsetProvider: () -> Float,
-    panelWidthPx: Float,
     onOpenChange: (Boolean) -> Unit,
 ) {
-    // 组合期不读 offsetProvider()：拖动/动画每帧都变，用 derivedStateOf 只在可见性翻转时重组
-    val panelVisible by remember(isOpen, dragging, panelWidthPx) {
-        derivedStateOf { isOpen || dragging || offsetProvider() < panelWidthPx - 1f }
-    }
-    if (!panelVisible) return
-
     val vm: WorkspaceDetailVM = koinViewModel(
         key = "workspace-files-$workspaceId",
         parameters = { parametersOf(workspaceId) },
     )
     val state by vm.state.collectAsStateWithLifecycle()
     val nav = LocalNavController.current
-    val canGoUp = state.path.isNotBlank()
 
     BackHandler(enabled = isOpen && !boardOverlayActive) {
         when (ChatWorkspaceSwipe.backAction(
             filesDrawerOpen = true,
-            canNavigateUpInFiles = canGoUp,
+            // A second Back may arrive before the first path change has recomposed.
+            canNavigateUpInFiles = vm.state.value.path.isNotBlank(),
             conversationDrawerOpen = false,
         )) {
             ChatWorkspaceSwipe.BackAction.NavigateUpInFiles -> vm.goUp()
@@ -811,10 +881,7 @@ private fun ChatWorkspaceFilesPane(
     }
 
     Surface(
-        modifier = Modifier
-            .fillMaxSize()
-            .zIndex(1f)
-            .absoluteOffset { IntOffset(offsetProvider().roundToInt(), 0) },
+        modifier = Modifier.fillMaxSize().testTag("workspace_files_drawer"),
         color = CustomColors.topBarColors.containerColor,
         shadowElevation = 4.dp,
     ) {

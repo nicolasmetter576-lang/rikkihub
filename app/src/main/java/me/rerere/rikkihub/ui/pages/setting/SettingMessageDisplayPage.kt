@@ -55,6 +55,7 @@ import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Delete02
 import me.rerere.hugeicons.stroke.FileImport
 import me.rerere.rikkihub.R
+import me.rerere.rikkihub.Screen
 import me.rerere.rikkihub.data.datastore.ChatFontFamily
 import me.rerere.rikkihub.data.datastore.DisplaySetting
 import me.rerere.rikkihub.data.files.FileFolders
@@ -136,7 +137,7 @@ fun SettingMessageDisplayPage(vm: SettingVM = koinViewModel()) {
         containerColor = LocalFinishes.current.linen
     ) { contentPadding ->
         LazyColumn(
-            state = rememberSettingSearchListState(),
+            state = rememberSettingSearchListState(Screen.SettingMessageDisplay),
             modifier = Modifier.fillMaxSize(),
             contentPadding = contentPadding + PaddingValues(8.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)

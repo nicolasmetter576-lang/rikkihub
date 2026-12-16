@@ -283,7 +283,7 @@ class WorkspaceSubagentRunner(
                 reasoningLevel = ReasoningLevel.AUTO,
                 streamOutput = true,
             )
-        val worker = if (policy.prompt == null && policy.variables.isEmpty()) baseWorker else
+        val worker = if (policy.prompt == null && policy.variables.isEmpty() && "role/prompt" !in policy.temporary) baseWorker else
             baseWorker.withMainPromptText(policy.instructions(baseWorker.mainPromptText))
         val runMaxSteps = preset?.maxSteps ?: maxSteps
         // Safe startup snapshot only: no model custom bodies, credentials or raw headers.
@@ -402,6 +402,7 @@ class WorkspaceSubagentRunner(
             flushProgress(force = true)
             withCollaborationContext(ownerId, role, listOfNotNull(toolContext?.messageId), false) { record ->
                 record?.add("prompt", preset?.name ?: "General", worker.mainPromptText, logId)
+                record?.addSource("prompt", preset?.name ?: "General", worker.mainPromptText, "role/prompt", baseWorker.mainPromptText, "role/$role")
                 record?.add("history", "任务", userMessage.toText(), logId)
                 generationHandler.generateTextObserved(
                     promptTexts = texts,

@@ -465,6 +465,7 @@ export interface CacheKeepAliveConfig {
 export interface Settings {
   dynamicColor: boolean;
   themeId: string;
+  translateTargetLanguage?: string;
   developerMode: boolean;
   displaySetting: DisplaySetting;
   favoriteModels: string[];

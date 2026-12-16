@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next";
 
 import { Loader2, X } from "lucide-react";
 
+import { ReadingSurface } from "~/components/reading-surface";
 import Markdown from "~/components/markdown/markdown";
 import { buildCodePreviewSrcDoc, PREVIEW_IFRAME_SANDBOX } from "~/lib/preview-sandbox";
 import {
@@ -149,9 +150,11 @@ function CodePreviewPanel({ panel }: { panel: WorkbenchPanel }) {
       <div className="flex-1 min-h-0">
         {mode === "preview" && canRenderPreview ? (
           normalizedLanguage === "markdown" ? (
-            <div className="h-full overflow-auto p-4">
-              <Markdown content={code} allowCodePreview={false} />
-            </div>
+            <ReadingSurface scene="preview" className="h-full min-h-0">
+              <div className="rw-body h-full overflow-auto p-4">
+                <Markdown content={code} allowCodePreview={false} />
+              </div>
+            </ReadingSurface>
           ) : normalizedLanguage === "mermaid" ? (
             <MermaidPreview code={code} title={panel.title} />
           ) : preview ? (

@@ -2,12 +2,19 @@ package me.rerere.rikkihub.data.sync
 
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import me.rerere.rikkihub.data.files.FileFolders
+import me.rerere.rikkihub.data.files.ReadingFiles
 import java.io.File
 import java.io.FileOutputStream
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 import java.util.UUID
+
+internal fun restoreGeneration(noBackupFilesDir: File): String {
+    val file = File(noBackupFilesDir, "backup-restore/generation")
+    return if (!file.exists()) "" else UUID.fromString(file.readText()).toString()
+}
 
 /**
  * Staged restores live outside cache and are installed before any database/settings consumers start.
@@ -90,6 +97,10 @@ internal class PendingRestore(
         val restoredFilesCount = entries.count { it.install && it.path.startsWith("files/") }
 
         try {
+            // A file-only restore may also replace a pinned source. Never reuse an old generation on rollback.
+            if (restoredDatabase || restoredFilesCount > 0) {
+                writeDurably(File(root, "generation"), UUID.randomUUID().toString())
+            }
             if (restoredDatabase) {
                 stashClearedDirectories()
                 beforeDatabaseInstall()
@@ -98,6 +109,9 @@ internal class PendingRestore(
                 val target = targetFile(entry.path)
                 val original = File(pending, "originals/${entry.path}")
                 val source = File(pending, "payload/${entry.path}")
+                if (entry.install && entry.path.startsWith("files/${FileFolders.READING_BACKGROUNDS}/")) {
+                    require(ReadingFiles.matches(if (source.exists()) source else target)) { "Invalid reading background" }
+                }
                 if (entry.install && !source.exists()) {
                     // A previous process already moved this source into place.
                     check(target.isFile) { "Interrupted restore is missing ${entry.path}" }
@@ -265,7 +279,13 @@ internal class PendingRestore(
                 }
                 File(databaseFile.parentFile, name)
             }
-            path.startsWith("files/") -> resolveInside(filesDir, path.removePrefix("files/"))
+            path.startsWith("files/") -> {
+                val relative = path.removePrefix("files/")
+                if (relative.startsWith("${FileFolders.READING_BACKGROUNDS}/")) {
+                    require(BackupManager.isManagedAttachmentPath(relative)) { "Invalid reading background path" }
+                }
+                resolveInside(filesDir, relative)
+            }
             else -> error("Invalid restore path: $path")
         }
     }

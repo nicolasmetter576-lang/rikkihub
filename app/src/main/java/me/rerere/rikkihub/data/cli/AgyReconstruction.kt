@@ -99,8 +99,8 @@ internal class AgyReconstruction(channel: AcpSession.Channel) {
             }
         }
 
-        fun reconstruct(sessionId: String, history: List<JsonObject>, after: Int) =
-            AgyContents.reconstruct(sessionId, history + steps, after, blocks!!, updates)
+        fun reconstruct(sessionId: String, history: List<JsonObject>, after: Int, version: String) =
+            AgyContents.reconstruct(sessionId, history + steps, after, blocks!!, updates, version)
     }
 
     private val template by lazy {
@@ -120,7 +120,7 @@ internal class AgyReconstruction(channel: AcpSession.Channel) {
         val model = if (step == null) null else event?.str("model") ?: saved?.str("model")
             ?: current?.steps?.firstOrNull { it.str("type") == "PLANNER_RESPONSE" && (it.index ?: -1) > step.stepIndex }
                 ?.str("model") ?: modelChoice
-        val predicted = model?.let { generationConfig(it, step?.type == "CHECKPOINT") }
+        val predicted = model?.takeIf { version == AgyPromptTemplate.VERSION }?.let { generationConfig(it, step?.type == "CHECKPOINT") }
         val limit = generation?.get("maxOutputTokens")
         val config = if (limit == null) predicted else JsonObject(predicted.orEmpty() + ("maxOutputTokens" to limit))
         val modelSession = generation?.str("sessionId") ?: saved?.str("modelSessionId")
@@ -148,6 +148,9 @@ internal class AgyReconstruction(channel: AcpSession.Channel) {
             current?.archiveGap?.let(::add)
             if (recordedInputs != null && archivedInputs == null) add("ARCHIVE_CONFLICT")
         }
+        if ("ARCHIVE_CONFLICT" in gaps) {
+            me.rerere.rikkihub.service.ContextMaintenance.observed(version, mismatch = true)
+        }
         // Stable prefixes let the journal share chunks between adjacent steps.
         return buildJsonObject {
             put("basis", "offline")
@@ -156,6 +159,7 @@ internal class AgyReconstruction(channel: AcpSession.Channel) {
             put("contents", if (metadataOnly) JsonArray(emptyList()) else archivedInputs ?: step?.contents ?: JsonArray(emptyList()))
             put("generationConfig", config ?: JsonNull)
             put("version", version)
+            if (template.systemInstruction != null || template.tools != null) put("templateVersion", version)
             put("stepIndex", JsonPrimitive(step?.stepIndex))
             put("type", step?.type ?: "UNKNOWN")
             put("model", JsonPrimitive(model))

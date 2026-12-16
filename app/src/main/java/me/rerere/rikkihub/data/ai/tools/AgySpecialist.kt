@@ -71,6 +71,7 @@ internal suspend fun runAgySpecialist(
     val prompt = run.prompt(request)
     currentCoroutineContext()[ContextRun]?.let { record ->
         record.add("prompt", preset.name, system, run.runId)
+        record.addSource("prompt", preset.name, policy.instructions(identity), "role/prompt", identity, "role/${record.role}")
         record.add("history", "任务", prompt, run.runId)
     }
     val user = UIMessage.user(prompt)

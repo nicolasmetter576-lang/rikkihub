@@ -66,6 +66,10 @@ import me.rerere.rikkihub.ui.components.nav.BackButton
 import me.rerere.rikkihub.ui.components.ui.FormItem
 import me.rerere.rikkihub.ui.components.ui.UIAvatar
 import me.rerere.rikkihub.ui.context.LocalNavController
+import me.rerere.rikkihub.ui.context.LocalDetail
+import me.rerere.rikkihub.ui.context.LocalDirectory
+import androidx.compose.runtime.saveable.listSaver
+import androidx.compose.runtime.saveable.rememberSaveable
 import me.rerere.rikkihub.ui.hooks.EditState
 import me.rerere.rikkihub.ui.hooks.EditStateContent
 import me.rerere.rikkihub.ui.hooks.heroAnimation
@@ -89,10 +93,28 @@ fun AssistantPage(vm: AssistantVM = koinViewModel()) {
     }
     val navController = LocalNavController.current
 
-    // 搜索关键词状态
-    var searchQuery by remember { mutableStateOf("") }
-    // 标签过滤状态
-    var selectedTagIds by remember { mutableStateOf(emptySet<Uuid>()) }
+    val directory = LocalDirectory.current
+    val detail = LocalDetail.current
+    val selected = if (directory) when (detail) {
+        is Screen.AssistantDetail -> detail.id
+        is Screen.AssistantBasic -> detail.id
+        is Screen.AssistantPrompt -> detail.id
+        is Screen.AssistantMemory -> detail.id
+        is Screen.AssistantRequest -> detail.id
+        is Screen.AssistantMcp -> detail.id
+        is Screen.AssistantLocalTool -> detail.id
+        is Screen.AssistantGenericSubagent -> detail.id
+        is Screen.AssistantInjections -> detail.id
+        is Screen.BoardLibrary -> detail.assistantId
+        else -> null
+    } else null
+    var searchQuery by rememberSaveable { mutableStateOf("") }
+    var selectedTagIds by rememberSaveable(
+        stateSaver = listSaver<Set<Uuid>, String>(
+            save = { tags -> tags.map { it.toString() } },
+            restore = { saved -> saved.mapTo(mutableSetOf(), Uuid::parse) },
+        )
+    ) { mutableStateOf(emptySet()) }
     // 操作菜单与卡片展示设置弹窗状态（存 id + 是否自动补位，避免快照过期）
     var actionSlot by remember { mutableStateOf<Pair<Uuid, Boolean>?>(null) }
     var configSlot by remember { mutableStateOf<Pair<Uuid, Boolean>?>(null) }
@@ -174,6 +196,8 @@ fun AssistantPage(vm: AssistantVM = koinViewModel()) {
 
             AssistantCardGrid(
                 assistants = filteredAssistants,
+                directory = directory,
+                selectedAssistantId = selected?.let(Uuid::parseOrNull),
                 dragEnabled = !isFiltering,
                 showDisabledBadge = true,
                 onClickAssistant = { assistant ->
@@ -193,7 +217,7 @@ fun AssistantPage(vm: AssistantVM = koinViewModel()) {
                     .weight(1f)
                     .imePadding(),
                 avatarModifier = { assistant ->
-                    Modifier.heroAnimation("assistant_${assistant.id}")
+                    if (directory) Modifier else Modifier.heroAnimation("assistant_${assistant.id}")
                 },
                 cardContainerColor = { _, _ -> CustomColors.listItemColors.containerColor },
                 cardContentColor = { _, _ -> MaterialTheme.colorScheme.onSurface },

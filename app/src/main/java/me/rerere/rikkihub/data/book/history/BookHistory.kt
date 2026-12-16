@@ -260,6 +260,9 @@ class BookHistory(
 
     fun isBook(workspaceId: String): Boolean = workspaceId in books
 
+    internal fun editorStore(workspaceId: String, filesDir: File): BookHistoryStore =
+        checkNotNull(activeStoreFor(workspaceId, filesDir)) { "No matching history for this workspace" }
+
     fun flush(workspaceId: String) {
         val store = synchronized(this) {
             cancelIndexFlush(workspaceId)

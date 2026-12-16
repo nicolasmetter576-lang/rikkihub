@@ -82,6 +82,35 @@ import me.rerere.rikkihub.ui.pages.setting.ColorPickerRow
 import me.rerere.rikkihub.ui.theme.LocalDarkMode
 import me.rerere.rikkihub.ui.theme.rememberEditorFontFamily
 import org.koin.compose.koinInject
+import androidx.compose.foundation.text.input.TextFieldState
+import me.rerere.rikkihub.ui.theme.LocalAmoledStrong
+import me.rerere.rikkihub.ui.theme.LocalReadingColors
+import me.rerere.rikkihub.ui.theme.ReadingPanel
+import me.rerere.rikkihub.ui.theme.ReadingScene
+import me.rerere.rikkihub.ui.theme.readableOn
+import androidx.compose.foundation.text.input.OutputTransformation
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.foundation.ScrollState
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInWindow
+import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.round
+import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.graphics.isSpecified
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.isImeVisible
+import me.rerere.rikkihub.ui.theme.ReadingColors
+import me.rerere.rikkihub.ui.theme.readingPreset
+import me.rerere.rikkihub.ui.theme.rememberReadingPaper
+import androidx.compose.foundation.text.selection.LocalTextSelectionColors
+import androidx.compose.foundation.text.selection.TextSelectionColors
 
 /** Base text style of the workspace editor and preview, from the App typography. */
 @Composable
@@ -89,7 +118,7 @@ internal fun rememberWorkspaceEditorTextStyle(base: TextStyle): TextStyle {
     val display = LocalSettings.current.displaySetting
     val typography = display.appEditorTypography
     val family = rememberEditorFontFamily(typography.font, display)
-    val color = editorTextColor(base.color, typography)
+    val color = LocalReadingColors.current?.ink ?: editorTextColor(base.color, typography)
     return remember(base, typography, family, color) {
         base.copy(
             fontFamily = family,
@@ -110,7 +139,8 @@ internal fun rememberWorkspaceEditorTextStyle(base: TextStyle): TextStyle {
 internal fun editorTextColor(base: Color, typography: EditorTypography): Color {
     val text = typography.textColor.current() ?: base.takeOrElse { LocalContentColor.current }
     val brightness = typography.textBrightness
-    return if (brightness >= 1f) text else lerp(MaterialTheme.colorScheme.surface, text, brightness)
+    val adjusted = if (brightness >= 1f) text else lerp(MaterialTheme.colorScheme.surface, text, brightness)
+    return if (LocalAmoledStrong.current) adjusted.readableOn(Color.Black) else adjusted
 }
 
 /** The color of this pair for the current theme (light or dark); null follows the theme. */
@@ -122,7 +152,9 @@ internal fun EditorColorPair.current(): Color? = of(LocalDarkMode.current)?.let 
 internal fun workspaceQuotedTextColor(): Color {
     val typography = LocalSettings.current.displaySetting.appEditorTypography
     if (!typography.quoteHighlight) return Color.Unspecified
-    return typography.quoteColor.current() ?: MaterialTheme.colorScheme.tertiary
+    LocalReadingColors.current?.let { return it.quote }
+    val quote = typography.quoteColor.current() ?: MaterialTheme.colorScheme.tertiary
+    return if (LocalAmoledStrong.current) quote.readableOn(Color.Black) else quote
 }
 
 /**
@@ -517,14 +549,118 @@ internal fun rememberAppEditorTypographyWriter(): (EditorTypography) -> Unit {
     }
 }
 
+private data class DraftPaper(val colors: ReadingColors, val origin: IntOffset, val size: IntSize)
+private val LocalDraftPaper = compositionLocalOf<DraftPaper?> { null }
+
+// A sheet has many independently clickable draft cards. Share one viewport-sized paper and
+// show it only through each text area, leaving the surrounding card controls in their own theme.
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun WorkspaceDraftColumn(
+    modifier: Modifier,
+    scroll: ScrollState,
+    padding: PaddingValues = PaddingValues(0.dp),
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    val preset = readingPreset(ReadingScene.EDIT)
+    val ime = preset != null && WindowInsets.isImeVisible
+    var size by remember { mutableStateOf(IntSize.Zero) }
+    var origin by remember { mutableStateOf(IntOffset.Zero) }
+    val paper = rememberReadingPaper(preset, size, LocalAmoledStrong.current)
+    val measured = if (paper == null) modifier else modifier.onGloballyPositioned { coords ->
+        origin = coords.positionInWindow().round()
+        if (!ime || size.width != coords.size.width || size.height < coords.size.height) size = coords.size
+    }
+    CompositionLocalProvider(LocalDraftPaper provides paper?.let { DraftPaper(it, origin, size) }) {
+        Column(
+            measured.verticalScroll(scroll).padding(padding),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+            content = content,
+        )
+    }
+}
+
+@Composable
+internal fun WorkspaceDraftText(text: String, modifier: Modifier = Modifier, maxLines: Int = Int.MAX_VALUE) {
+    val paper = LocalDraftPaper.current
+    val style = MaterialTheme.typography.bodyMedium
+    if (paper == null) {
+        Text(text, modifier = modifier, style = style, maxLines = maxLines, overflow = TextOverflow.Ellipsis)
+        return
+    }
+    val colors = paper.colors
+    val quote = if (LocalSettings.current.displaySetting.appEditorTypography.quoteHighlight) colors.quote else Color.Unspecified
+    val shown = remember(text, quote) {
+        AnnotatedString.Builder(text).apply {
+            if (quote.isSpecified) workspaceQuotedSpans(text).forEach {
+                addStyle(SpanStyle(color = quote), it.start, it.end)
+            }
+        }.toAnnotatedString()
+    }
+    var position by remember { mutableStateOf(IntOffset.Zero) }
+    val area = modifier.fillMaxWidth().clip(MaterialTheme.shapes.small)
+    val anchored = if (colors.bitmap == null) area else area.onGloballyPositioned { position = it.positionInWindow().round() }
+    Text(
+        shown, style = style, color = colors.ink, maxLines = maxLines, overflow = TextOverflow.Ellipsis,
+        modifier = anchored.drawBehind {
+            drawRect(colors.bg)
+            colors.bitmap?.let { image ->
+                clipRect {
+                    drawImage(image, dstOffset = paper.origin - position, dstSize = paper.size, filterQuality = FilterQuality.None)
+                }
+            }
+        }.padding(8.dp),
+    )
+}
+
+// These fields supply their own selected foreground. Match the native highlight to the span
+// through spaces and line breaks, where a glyph background alone cannot cover the selection.
+@Composable
+internal fun readingFieldSelectionColors(): TextSelectionColors {
+    val paper = LocalReadingColors.current ?: return LocalTextSelectionColors.current
+    return remember(paper.caret, paper.select) { TextSelectionColors(paper.caret, paper.select) }
+}
+
+@Composable
+internal fun rememberReadingSelection(): OutputTransformation {
+    val paper = LocalReadingColors.current
+    val selectionStyle by rememberUpdatedState(paper?.let { SpanStyle(background = it.select, color = it.selectedInk) })
+    return remember {
+        OutputTransformation {
+            selectionStyle?.let { style ->
+                val range = selection
+                if (!range.collapsed) addStyle(style, range.min, range.max)
+            }
+        }
+    }
+}
+
+internal fun TextFieldState.readingSample(firstVisible: Int = selection.min - 100): String {
+    val source = text
+    val start = firstVisible.coerceIn(0, (source.length - 600).coerceAtLeast(0))
+    val end = (start + 600).coerceAtMost(source.length)
+    return source.subSequence(
+        if (start > 0 && source[start].isLowSurrogate()) start - 1 else start,
+        if (end < source.length && source[end].isLowSurrogate()) end - 1 else end,
+    ).toString()
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun WorkspaceEditorTypographySheet(
+    scene: ReadingScene,
+    sample: String,
+    viewport: IntSize,
     onDismiss: () -> Unit,
     topRows: (@Composable () -> Unit)? = null,
     extraRows: @Composable () -> Unit = {},
 ) {
     val display = LocalSettings.current.displaySetting
+    var readingOpen by remember { mutableStateOf(false) }
+    if (readingOpen) {
+        ReadingPanel(scene, sample, viewport = viewport, onDismiss = onDismiss)
+        return
+    }
     val write = rememberAppEditorTypographyWriter()
     var typography by remember { mutableStateOf(display.appEditorTypography) }
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
@@ -542,14 +678,18 @@ internal fun WorkspaceEditorTypographySheet(
                     rows()
                     HorizontalDivider()
                 }
-                Text(
-                    stringResource(R.string.editor_typography_title),
-                    style = MaterialTheme.typography.titleMedium.copy(
-                        fontSize = 15.5.sp,
-                        lineHeight = 20.sp,
-                        fontWeight = FontWeight.SemiBold,
-                    ),
-                )
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        stringResource(R.string.editor_typography_title),
+                        modifier = Modifier.weight(1f),
+                        style = MaterialTheme.typography.titleMedium.copy(
+                            fontSize = 15.5.sp,
+                            lineHeight = 20.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        ),
+                    )
+                    TextButton(onClick = { readingOpen = true }) { Text(stringResource(R.string.reading_appearance)) }
+                }
                 EditorTypographyControls(
                     typography = typography,
                     display = display,

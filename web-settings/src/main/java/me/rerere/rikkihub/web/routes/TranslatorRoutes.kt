@@ -20,6 +20,9 @@ import kotlinx.serialization.Serializable
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ModelType
 import me.rerere.rikkihub.data.ai.TranslationHandler
+import me.rerere.rikkihub.data.ai.translationModel
+import me.rerere.rikkihub.data.ai.tuiqiao.Tuiqiao
+import me.rerere.rikkihub.data.ai.tuiqiao.TuiqiaoFormat
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.datastore.findModelById
@@ -38,14 +41,14 @@ import kotlin.uuid.Uuid
  * 独立 Web 翻译页（会话外）API。
  *
  * 契约见 /tmp/rikkihub-web-six/TRANSLATOR-CONTRACT.md：
- *   POST /api/translator/translate  body {text, language, modelId?} -> SSE
+ *   POST /api/translator/translate  body {text, language, modelId?, editorFormat?} -> SSE
  *
  * 设计约束：
  * - 真实复用 TranslationHandler.translateText（保留 translatePrompt /
  *   translateThinkingBudget / Qwen-MT 特殊路径）；per-request 模型覆盖通过
  *   `settings.copy(translateModeId = ...)` 传参，绝不写 settingsStore。
  * - 不创建会话 / 不写消息历史（不碰 conversationRepo / ChatService）；
- *   翻译成功（done）后写一条翻译历史，与 App 翻译页共用（最近 100 条）。
+ *   独立页翻译成功后写入与 App 共用的翻译历史。工作区选区不写历史，Markdown 还会校验标记。
  * - POST + SSE：Ktor `sse{}` 只注册 GET，所以这里用 SSEServerContent 手动响应；
  *   所有校验都在 respond() 之前完成，400 走 StatusPages 返回 JSON。
  * - 断连探知：15s 心跳（写失败会取消 call job -> 取消上游生成），120s 总超时。
@@ -65,6 +68,7 @@ data class TranslatorTranslateRequest(
     val language: String? = null,
     /** ProviderModel.id（UUID 字符串）。缺省时使用全局 translateModeId。 */
     val modelId: String? = null,
+    val editorFormat: TuiqiaoFormat? = null,
 )
 
 @Serializable
@@ -72,6 +76,9 @@ data class TranslatorTextEvent(val text: String)
 
 @Serializable
 data class TranslatorDoneEvent(val text: String)
+
+@Serializable
+private data class TranslatorMarkdownDoneEvent(val text: String, val keepsMarkup: Boolean)
 
 @Serializable
 data class TranslatorErrorEvent(val message: String)
@@ -259,6 +266,7 @@ fun Route.translatorRoutes(
 
             // ---- 响应开始前的全部校验（400 在此阶段返回 JSON） ----
             val sourceText = validateTranslatorText(request.text)
+            val history = historyRepository.takeIf { request.editorFormat == null }
             val targetLocale = parseTranslatorTargetLocale(request.language)
             val settings = settingsStore.settingsFlow.value
             val model = resolveTranslatorRequestModel(settings, request.modelId)
@@ -266,6 +274,9 @@ fun Route.translatorRoutes(
 
             // per-request 覆盖只作用于传给 handler 的副本，不持久化
             val effectiveSettings = settings.copy(translateModeId = model.id)
+            if (request.editorFormat != null && effectiveSettings.translationModel() == null) {
+                throw BadRequestException("The selected model does not support text translation")
+            }
 
             // POST 不能用 Ktor 的 sse{}（只注册 GET），用 SSEServerContent 手动开流。
             // Kotlin metadata 确认 handle 是 `suspend ServerSSESession.() -> Unit`（receiver），
@@ -279,8 +290,9 @@ fun Route.translatorRoutes(
                             sourceText = sourceText,
                             targetLocale = targetLocale,
                             translationHandler = translationHandler,
+                            editorFormat = request.editorFormat,
                             onDone = { translated ->
-                                historyRepository?.add(
+                                history?.add(
                                     sourceText = sourceText,
                                     translatedText = translated,
                                     targetLanguage = targetLocale.toLanguageTag(),
@@ -300,6 +312,7 @@ private suspend fun ServerSSESession.serveTranslatorStream(
     sourceText: String,
     targetLocale: Locale,
     translationHandler: TranslationHandler,
+    editorFormat: TuiqiaoFormat?,
     onDone: suspend (String) -> Unit,
 ) {
     // 心跳注释帧：客户端断连后下一次心跳/数据写出失败，取消 call job ->
@@ -314,8 +327,11 @@ private suspend fun ServerSSESession.serveTranslatorStream(
             settings = settings,
             sourceText = sourceText,
             targetLanguage = targetLocale,
+            sensitiveContent = editorFormat != null,
+            requireComplete = editorFormat != null,
         ),
         sendEvent = { eventName, jsonData -> send(data = jsonData, event = eventName) },
+        markdownSource = sourceText.takeIf { editorFormat == TuiqiaoFormat.MARKDOWN },
         onDone = onDone,
     )
 }
@@ -331,6 +347,7 @@ internal suspend fun runTranslatorStreamCollect(
     textFlow: Flow<String>,
     sendEvent: suspend (eventName: String, jsonData: String) -> Unit,
     streamTimeout: Duration = TRANSLATOR_STREAM_TIMEOUT,
+    markdownSource: String? = null,
     onDone: suspend (String) -> Unit = {},
 ) {
     var lastText = ""
@@ -360,7 +377,12 @@ internal suspend fun runTranslatorStreamCollect(
             throw e
         } catch (_: Exception) {
         }
-        guardedSend("done", JsonInstant.encodeToString(TranslatorDoneEvent(lastText)))
+        val done = if (markdownSource != null) {
+            JsonInstant.encodeToString(TranslatorMarkdownDoneEvent(lastText, Tuiqiao.keepsMarkup(markdownSource, lastText)))
+        } else {
+            JsonInstant.encodeToString(TranslatorDoneEvent(lastText))
+        }
+        guardedSend("done", done)
     } catch (e: TimeoutCancellationException) {
         sendEventSafely(sendEvent, "error", JsonInstant.encodeToString(TranslatorErrorEvent("Translation timed out")))
     } catch (e: CancellationException) {

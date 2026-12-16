@@ -17,7 +17,6 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CardDefaults
 import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.IconButton
@@ -153,10 +152,7 @@ internal fun WorkspaceZaizaoSheet(
                     Icon(HugeIcons.Settings03, contentDescription = stringResource(R.string.zaizao_settings), modifier = Modifier.size(20.dp))
                 }
             }
-            Column(
-                Modifier.weight(1f, fill = false).verticalScroll(scroll),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
+            WorkspaceDraftColumn(Modifier.weight(1f, fill = false), scroll) {
                 Surface(
                     color = MaterialTheme.colorScheme.surfaceContainerHigh,
                     shape = MaterialTheme.shapes.medium,
@@ -165,9 +161,10 @@ internal fun WorkspaceZaizaoSheet(
                     Column(Modifier.padding(12.dp)) {
                         Text(stringResource(R.string.tuiqiao_original), style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        Text(entry.original, style = MaterialTheme.typography.bodyMedium,
-                            maxLines = if (originalExpanded) Int.MAX_VALUE else 3, overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.testTag("zaizao-original"))
+                        WorkspaceDraftText(
+                            entry.original, modifier = Modifier.testTag("zaizao-original"),
+                            maxLines = if (originalExpanded) Int.MAX_VALUE else 3,
+                        )
                     }
                 }
                 if (!entry.started) {
@@ -289,8 +286,7 @@ private fun ZaizaoDraftCard(
                 }
             }
             if (draft.result.isNotEmpty()) {
-                Text(draft.result, style = MaterialTheme.typography.bodyMedium,
-                    modifier = Modifier.padding(top = 4.dp, end = 8.dp).testTag("zaizao-draft-text"))
+                WorkspaceDraftText(draft.result, modifier = Modifier.padding(top = 4.dp, end = 8.dp).testTag("zaizao-draft-text"))
             } else if (status == WorkspaceZaizaoStatus.Loading) {
                 LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 8.dp, end = 8.dp))
             }

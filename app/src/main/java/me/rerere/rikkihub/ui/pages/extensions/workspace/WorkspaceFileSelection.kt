@@ -13,6 +13,8 @@ import me.rerere.workspace.WorkspaceStorageArea
  * [Serializable] so they survive `rememberSaveable`.
  */
 internal data class PendingImport(
+    val request: String,
+    val source: String,
     val area: WorkspaceStorageArea,
     val destinationPath: String,
 ) : Serializable

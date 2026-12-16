@@ -535,14 +535,16 @@ private fun HtmlCodeBlock(element: Element) {
         ?: "plaintext"
     val code = codeElement?.wholeText()?.trimEnd('\n') ?: element.wholeText().trimEnd('\n')
 
-    HighlightCodeBlock(
-        code = code,
-        language = language,
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(bottom = 4.dp),
-        completeCodeBlock = true,
-    )
+    OriginalBlockTheme {
+        HighlightCodeBlock(
+            code = code,
+            language = language,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(bottom = 4.dp),
+            completeCodeBlock = true,
+        )
+    }
 }
 
 @Composable
@@ -625,6 +627,7 @@ private fun HtmlTable(element: Element, onClickCitation: (String) -> Unit) {
     DataTable(
         headers = headers,
         rows = rows,
+        zebraStriping = LocalMessageShell.current != null,
         modifier = Modifier.padding(vertical = 8.dp),
         columnMinWidths = List(columnCount) { 80.dp },
         columnMaxWidths = List(columnCount) { 200.dp },

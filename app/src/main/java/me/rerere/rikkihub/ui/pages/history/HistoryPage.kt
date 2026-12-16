@@ -64,7 +64,6 @@ import me.rerere.rikkihub.Screen
 import me.rerere.rikkihub.data.model.Conversation
 import me.rerere.rikkihub.ui.components.nav.BackButton
 import me.rerere.rikkihub.ui.context.LocalNavController
-import me.rerere.rikkihub.utils.navigateToChatPage
 import me.rerere.rikkihub.utils.plus
 import me.rerere.rikkihub.utils.toLocalDateTime
 import org.koin.androidx.compose.koinViewModel
@@ -204,7 +203,7 @@ fun HistoryPage(vm: HistoryVM = koinViewModel()) {
                         if (selected != null) {
                             selectedIds = if (conversation.id in selected) selected - conversation.id else selected + conversation.id
                         } else {
-                            navigateToChatPage(navController, conversation.id)
+                            navController.result(conversation.id)
                         }
                     },
                     onLongClick = {

@@ -233,7 +233,7 @@ object CliPrompts {
                 for (file in memoryFiles) {
                     if (file.path == MemoryFile.PROFILE_PATH || file.path == MemoryFile.PREFERENCES_PATH) {
                         appendLine("<memory path=\"${file.path}\" version=\"${file.version}\">")
-                        appendLine(file.content)
+                        appendLine(file.promptContent)
                         appendLine("</memory>")
                     } else if (readable) {
                         appendLine("${file.path} — ${file.description}")

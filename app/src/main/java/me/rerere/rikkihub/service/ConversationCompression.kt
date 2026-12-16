@@ -1,5 +1,8 @@
 package me.rerere.rikkihub.service
 
+import me.rerere.rikkihub.data.projects.isProjectPart
+import me.rerere.rikkihub.data.projects.withoutProjectHistory
+
 import kotlinx.serialization.json.Json
 import me.rerere.ai.core.InputSchema
 import me.rerere.ai.core.MessageRole
@@ -892,6 +895,7 @@ internal fun serializeMessageForChunking(index: Int, message: UIMessage, include
     }
     val body = buildString {
         message.parts.forEach { part ->
+            if (part.isProjectPart()) return@forEach
             when (part) {
                 is UIMessagePart.Text -> {
                     val text = message.displayTextOf(part).trim()
@@ -1237,13 +1241,14 @@ internal fun Conversation.estimateCompression(
     focus: String = "",
     locale: String = "en",
 ): CompressionEstimate? {
-    val range = compressionRange(messageNodes, keepRecent, fromOriginal) ?: return null
+    val projected = withoutProjectHistory()
+    val range = compressionRange(projected.messageNodes, keepRecent, fromOriginal) ?: return null
     val checkpointIndex = messageNodes.indexOfLast { it.currentMessage.isContextCheckpoint }
     val hasPrevCheckpoint = checkpointIndex >= 0
     val previousSummaryNode = if (fromOriginal) {
         null
     } else {
-        messageNodes.getOrNull(checkpointIndex)?.currentMessage?.takeUnless { it.isClearContextCheckpoint }
+        projected.messageNodes.getOrNull(checkpointIndex)?.currentMessage?.takeUnless { it.isClearContextCheckpoint }
     }
     val summarized = listOfNotNull(previousSummaryNode) + range.map { it.currentMessage }
     val keptLimit = if (fromOriginal) keepRecent else keepRecent.coerceAtMost(messageNodes.size - checkpointIndex - 1)

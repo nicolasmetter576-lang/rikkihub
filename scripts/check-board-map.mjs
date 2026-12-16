@@ -463,7 +463,7 @@ function makeApi({ mode = "focus", reveal = false, entities = {}, boardId = "b1"
     openEntityCard: (id) => calls.entity.push(id),
     mapEditSave: (req) => calls.saveReqs.push(req),
     exportMap: (req) => calls.exportReqs.push(req),
-    mapEditorState: (ed, dirty) => calls.editorStates.push({ editing: ed, dirty }),
+    mapEditorState: (ed, dirty, sessionId, requestId, opening) => calls.editorStates.push({ editing: ed, dirty, sessionId, requestId, opening }),
     requestEditInFocus: (t) => calls.focusEdits.push(t),
     requestEnableGm: () => { calls.enableGm++; },
     openMapTarget: (pid, lid, crumb) => { calls.openTargets.push({ pid, lid, crumb }); return true; },
@@ -822,6 +822,51 @@ const edTest = editor._test;
   editor.invalidateFogDrafts();
   expect(editor.isEditing("fp_gm", "r") === false, "invalidateFogDrafts closes active fogged draft on GM downgrade");
 
+  // A draft contains the entire map, including layers that are not currently selected.
+  function editMap(node, panelId, path) {
+    const env = makeApi({ reveal: true });
+    const context = { panelId, state: {} };
+    const browse = render(node, context, path, env.api);
+    browse.all(n => n.classList.contains("rk-map2-tool") && n.getAttribute("aria-label") === "编辑")[0].click();
+    const root = render(node, context, path, env.api);
+    env.exportButton = root.all(n => n.classList.contains("rk-map2-ed-btn") && n.getAttribute("aria-label") === "导出")[0];
+    return env;
+  }
+  const ground = { id: "ground", label: "Ground", cols: 4, rows: 4 };
+  const clearMap = { type: "map", version: 2, layers: [ground] };
+  const hiddenLayer = { ...fogOnlyMap.layers[0], bgImage: "asset:private-floor.png" };
+  const layered = editMap({ ...clearMap, layers: [ground, hiddenLayer] }, "shared", "r.0");
+  const sibling = editMap(clearMap, "shared", "r.1");
+  const other = editMap(clearMap, "other", "r");
+  expect(layered.ui.editor.layerId === "ground", "the editor is on a clear layer, not the hidden floor");
+  layered.exportButton.click();
+  expect(layered.calls.exportReqs[0].content.includes("private-floor.png"), "the original GM export includes the other floor");
+  const kept = other.ui.editor;
+  edTest.pushUndo(kept);
+  kept.draftLayer.label = "Pending edit";
+  kept.dirty = true;
+  const before = other.calls.rerender;
+  for (const env of [layered, sibling, other]) env.api.setRevealHidden(false);
+  editor.invalidateFogDrafts();
+  expect(!editor.isEditing("shared", "r.0") && !layered.ui.editor,
+    "revoking GM access retires the entire map, including its non-fog editor");
+  expect(!editor.isEditing("shared", "r.1") && !sibling.ui.editor,
+    "another map editor sharing a fogged panel must not retain the previous view");
+  layered.exportButton.click();
+  expect(layered.calls.exportReqs.length === 1, "a detached export button cannot publish a prior GM snapshot");
+  expect(other.ui.editor === kept && kept.active && kept.dirty && kept.undo.length === 1,
+    "an independent clear map keeps the draft and undo history");
+  expect(other.calls.rerender === before + 1,
+    "even a clear editor refreshes its panel to replace any unedited GM-only sibling DOM");
+  editor.resetAll();
+
+  const expired = makeApi({ mode: "focus", reveal: true });
+  expired.api.mapEditorState = (_ed, _dirty, _sessionId, _requestId, opening) => !opening;
+  const oldButton = render(hall, ctx, "r", expired.api)
+    .all((n) => n.classList.contains("rk-map2-tool") && n.getAttribute("aria-label") === "编辑")[0];
+  oldButton.click();
+  expect(!editor.isAnyEditing() && !expired.ui.editor, "a retired bridge cannot open an orphaned editor");
+
   // Full focus edit session: mount, 2-finger pinch cancels stroke, handleBack priority, conflict -> forceOverwrite -> ok
   const edEnv = makeApi({ mode: "focus", reveal: true });
   const browseRoot = render(hall, ctx, "r", edEnv.api);
@@ -853,6 +898,8 @@ const edTest = editor._test;
   expect(editor.handleBack() === true && edEnv.ui.editor.pendingPoly.length === 0 && edEnv.ui.editor.conflict !== null, "handleBack step 2 cancels pendingPoly");
   expect(editor.handleBack() === true && edEnv.ui.editor.conflict === null && edEnv.ui.editor.confirmCancel === false, "handleBack step 3 clears conflict banner");
   expect(editor.handleBack() === true && edEnv.ui.editor.confirmCancel === true && editor.isEditing("map", "r") === true, "handleBack step 4 shows dirty confirm bar");
+  expect(editor.handleBack(true) && editor.isEditing("map", "r") && edEnv.ui.editor.confirmCancel,
+    "another attempt to leave a tablet pane cannot silently discard the draft");
   edEnv.ui.editor.confirmCancel = false;
 
   // Fogged unit is NOT snapped by ruler in player view (10-10)
@@ -903,18 +950,36 @@ const edTest = editor._test;
   doneBtn.click();
   expect(edEnv.calls.saveReqs.length === 1 && edEnv.calls.saveReqs[0].forceOverwrite === false, "Done sends MapEditSaveRequest");
   const req1 = edEnv.calls.saveReqs[0];
-  editor.onSaveResult({ requestId: req1.requestId, status: "rejected", message: "超限" });
+  const state = edEnv.calls.editorStates.at(-1);
+  expect(edEnv.calls.editorStates.filter((s) => s.opening).length === 1 && !state.opening,
+    "only the first registration can establish the write target");
+  expect(state.dirty && state.requestId === req1.requestId && state.sessionId === req1.editorSessionId,
+    "the host knows the saving session and request before receiving a map write");
+  expect(editor.handleBack() && edEnv.ui.editor.saving, "back while saving preserves the editor");
+  expect(!editor.onSaveResult({ requestId: req1.requestId, editorSessionId: "another-page", status: "ok" }) &&
+    edEnv.ui.editor.saving, "a receipt from another editor cannot dismiss the active draft");
+  expect(!editor.onSaveResult({ requestId: req1.requestId, status: "ok" }) && edEnv.ui.editor.saving,
+    "a receipt without the editor identity cannot acknowledge a write");
+  const rejected = { requestId: req1.requestId, editorSessionId: req1.editorSessionId, status: "rejected", message: "超限" };
+  expect(editor.onSaveResult(rejected) && editor.onSaveResult(rejected), "duplicate rejection receipts are idempotent");
+  expect(!edEnv.calls.editorStates.at(-1).requestId && edEnv.calls.editorStates.at(-1).dirty,
+    "a rejected write returns from saving to dirty");
   expect(editor.isEditing("map", "r") === true && edEnv.ui.editor.errorMsg === "超限", "rejected save keeps draft open and shows error");
 
   editRoot.all((n) => n.className === "rk-map2-ed-done")[0].click();
   const req2 = edEnv.calls.saveReqs[1];
-  editor.onSaveResult({ requestId: req2.requestId, status: "conflict", message: "并发修改" });
+  editor.onSaveResult({ requestId: req2.requestId, editorSessionId: req2.editorSessionId, status: "conflict", message: "并发修改" });
   expect(editor.isEditing("map", "r") === true && edEnv.ui.editor.conflict?.message === "并发修改", "conflict keeps draft open and displays conflict bar");
   const owBtn = editRoot.all((n) => n.rawTag === "button" && n.textContent.includes("强制覆盖"))[0];
   expect(!!owBtn, "conflict bar renders 强制覆盖 button");
   owBtn.click();
   expect(edEnv.calls.saveReqs.length === 3 && edEnv.calls.saveReqs[2].forceOverwrite === true, "强制覆盖 resends with forceOverwrite=true");
-  editor.onSaveResult({ requestId: edEnv.calls.saveReqs[2].requestId, status: "ok", createdIds: {} });
+  const req3 = edEnv.calls.saveReqs[2];
+  const accepted = { requestId: req3.requestId, editorSessionId: req3.editorSessionId, status: "ok", createdIds: {} };
+  expect(editor.onSaveResult(rejected) && edEnv.ui.editor.saving && edEnv.ui.editor.pendingSaveRequestId === req3.requestId,
+    "delayed earlier receipts do not cancel a later save");
+  expect(editor.onSaveResult(accepted) && editor.onSaveResult(accepted) && edEnv.calls.saveReqs.length === 3,
+    "a lost callback can be acknowledged after the editor closes without a second write");
   expect(editor.isEditing("map", "r") === false && editor.isAnyEditing() === false, "ok save result exits editor and clears draft");
 
   // Locale-aware editor chrome (English vs Chinese dock tabs & zero mixed CJK in English chrome) + first-mount auto-scroll

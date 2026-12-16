@@ -924,6 +924,7 @@ object FileFolders {
     /** 看板的图片：每块看板一个子目录，面板里用 `asset:名字` 引用；随备份走。 */
     const val BOARDS = "boards"
     const val COMPANION_MATERIALS = "companion_materials"
+    const val READING_BACKGROUNDS = "reading_backgrounds"
 
     /** 子代理运行日志专用持久目录: 不在启动时清空, 重启后仍可读历史运行过程 */
     const val SUBAGENT_RUNS = "subagent_runs"

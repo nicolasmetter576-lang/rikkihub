@@ -1,5 +1,6 @@
 package me.rerere.rikkihub.data.db.dao
 
+import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.room.testing.MigrationTestHelper
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -9,6 +10,8 @@ import me.rerere.rikkihub.data.db.AppDatabase
 import me.rerere.rikkihub.data.db.AppDatabaseFactory
 import me.rerere.rikkihub.data.db.SQLiteConfiguration
 import me.rerere.rikkihub.data.db.entity.NoteEntity
+import me.rerere.rikkihub.data.repository.NoteRepository
+import me.rerere.rikkihub.ui.pages.notes.NoteEditorState
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -33,6 +36,31 @@ class NoteMigrationInstrumentedTest {
     @After
     fun deleteDatabase() {
         context.deleteDatabase(name)
+    }
+
+    @Test
+    fun overlayAndTabletCannotSilentlyOverwriteOrDeleteEachOthersChanges() = runBlocking {
+        val db = AppDatabaseFactory.create(context, name)
+        try {
+            val repository = NoteRepository(db.noteDao(), this)
+            val source = repository.create("A")
+            val tablet = NoteEditorState(repository, source)
+            val overlay = NoteEditorState(repository, source)
+            tablet.textState.setTextAndPlaceCursorAtEnd("B")
+            assertTrue(tablet.finish())
+            overlay.textState.setTextAndPlaceCursorAtEnd("C")
+            assertFalse(overlay.finish())
+            assertFalse(overlay.delete())
+            assertTrue(overlay.saveCopy())
+            val contents = db.noteDao().observeAll().first().map { it.content }
+            assertEquals(setOf("B", "C"), contents.toSet())
+            assertEquals(2, contents.size)
+            assertTrue(tablet.delete())
+            assertNull(repository.getById(source.id))
+            assertEquals("C", db.noteDao().observeAll().first().single().content)
+        } finally {
+            db.close()
+        }
     }
 
     @Test

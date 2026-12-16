@@ -184,6 +184,7 @@ default prompts, sub-agent presets, user skills, and ordinary conversations.
         const val PREVIEW_CHANGE = "creator_preview_change"
         const val GET_CHANGE_STATUS = "creator_get_change_status"
         const val PROPOSE_UNDO = "creator_propose_undo"
+        const val CLI_CONTEXT = "creator_cli_context"
         const val TEST_PROVIDER = "creator_test_provider"
 
         val ALL: List<String> = listOf(
@@ -194,6 +195,7 @@ default prompts, sub-agent presets, user skills, and ordinary conversations.
             GET_CHANGE_STATUS,
             PROPOSE_UNDO,
             TEST_PROVIDER,
+            CLI_CONTEXT,
         )
     }
 }

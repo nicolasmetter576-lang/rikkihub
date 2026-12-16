@@ -1,5 +1,8 @@
 package me.rerere.rikkihub.data.board
 
+import me.rerere.rikkihub.data.projects.isProjectPart
+import me.rerere.rikkihub.data.projects.withoutOldProjectCalls
+
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -165,8 +168,9 @@ object StewardFeed {
      */
     fun fedPathOf(path: List<UIMessage>): List<FedMessage> {
         val digest = MessageDigest.getInstance("SHA-256")
+        val rendered = renderPath(path)
         return path.mapIndexed { index, message ->
-            FedMessage(message.id.toString(), digest.fingerprint(message, render(message, path.getOrNull(index + 1))))
+            FedMessage(message.id.toString(), digest.fingerprint(message, rendered[index]))
         }
     }
 
@@ -177,10 +181,11 @@ object StewardFeed {
     fun isPathFed(fedPath: List<FedMessage>?, path: List<UIMessage>): Boolean {
         if (fedPath == null || path.isEmpty() || fedPath.size < path.size) return false
         val digest = MessageDigest.getInstance("SHA-256")
+        val rendered = renderPath(path)
         return path.indices.all { index ->
             val message = path[index]
             val fed = fedPath[index]
-            fed.id == message.id.toString() && fed.hash == digest.fingerprint(message, render(message, path.getOrNull(index + 1)))
+            fed.id == message.id.toString() && fed.hash == digest.fingerprint(message, rendered[index])
         }
     }
 
@@ -192,7 +197,7 @@ object StewardFeed {
      * in [me.rerere.rikkihub.data.cli.CliPrompts.transcript]: they never reached the main model.
      */
     internal fun renderPath(path: List<UIMessage>): List<String> =
-        path.mapIndexed { index, message -> render(message, path.getOrNull(index + 1)) }
+        path.withoutOldProjectCalls().mapIndexed { index, message -> render(message, path.getOrNull(index + 1)) }
 
     @Suppress("DEPRECATION")
     private fun render(message: UIMessage, next: UIMessage?): String {
@@ -200,6 +205,7 @@ object StewardFeed {
             item != null && item.parts.isNotEmpty() && item.parts.all(AcpParts::isLocalCommand)
         if (message.isSynthetic || isLocalCommand(message) || isLocalCommand(next)) return ""
         val lines = message.parts.mapNotNullTo(ArrayList(message.parts.size)) { part ->
+            if (part.isProjectPart()) return@mapNotNullTo null
             when (part) {
                 is UIMessagePart.Text -> message.displayTextOf(part).takeIf { it.isNotBlank() }
                 is UIMessagePart.Tool -> renderTool(part)

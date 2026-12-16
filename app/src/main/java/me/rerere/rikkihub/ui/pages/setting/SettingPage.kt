@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.TextAutoSize
@@ -44,6 +45,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.platform.LocalFocusManager
+import me.rerere.rikkihub.ui.components.ui.directorySelection
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
@@ -66,6 +70,8 @@ import me.rerere.rikkihub.ui.components.ui.CardGroup
 import me.rerere.rikkihub.ui.components.ui.SettingSearchTarget
 import me.rerere.rikkihub.ui.components.ui.switchItem
 import me.rerere.rikkihub.ui.context.LocalNavController
+import me.rerere.rikkihub.ui.context.LocalDetail
+import me.rerere.rikkihub.ui.context.LocalDirectory
 import me.rerere.rikkihub.ui.context.LocalSettings
 import me.rerere.rikkihub.ui.theme.AccentMark
 import me.rerere.rikkihub.ui.theme.AppIcon as Icon
@@ -95,8 +101,14 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
 
     var searching by rememberSaveable { mutableStateOf(false) }
     val face = LocalFinishes.current
+    val directory = LocalDirectory.current
+    var searchFocused by remember { mutableStateOf(false) }
+    var requestSearchFocus by remember { mutableStateOf(false) }
+    val focus = LocalFocusManager.current
+    val groupsState = rememberLazyListState()
+    val resultsState = rememberLazyListState()
     val cancelSearch = { query = ""; searching = false }
-    BackHandler(enabled = searching, onBack = cancelSearch)
+    BackHandler(enabled = searching && (!directory || searchFocused), onBack = cancelSearch)
     Scaffold(
         topBar = {
             CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides AppCompactTopBarHeight) {
@@ -104,14 +116,28 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
                     modifier = Modifier.titleSurface(),
                     title = {
                         if (searching) {
-                            SettingSearchField(query, { query = it }, stringResource(R.string.setting_page_search_placeholder))
+                            SettingSearchField(
+                                query, {
+                                    query = it
+                                    resultsState.requestScrollToItem(0)
+                                },
+                                stringResource(R.string.setting_page_search_placeholder),
+                                autoFocus = requestSearchFocus,
+                                onFocus = {
+                                    searchFocused = it
+                                    if (it) requestSearchFocus = false
+                                },
+                            )
                         } else Text(stringResource(R.string.settings), style = MaterialTheme.typography.titleMediumEmphasized)
                     },
                     navigationIcon = { BackButton(onClick = if (searching) cancelSearch else null) },
                     actions = {
                         IconButton(onClick = {
                             when {
-                                !searching -> searching = true
+                                !searching -> {
+                                    requestSearchFocus = true
+                                    searching = true
+                                }
                                 query.isNotEmpty() -> query = ""
                                 else -> cancelSearch()
                             }
@@ -128,6 +154,7 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
         containerColor = face.linen,
     ) { innerPadding ->
         LazyColumn(
+            state = if (query.isBlank()) groupsState else resultsState,
             modifier = Modifier.fillMaxSize().padding(innerPadding).consumeWindowInsets(innerPadding)
                 .finish(SolidColor(face.linen), grain = face.grain * 2),
             contentPadding = PaddingValues(8.dp),
@@ -148,8 +175,11 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
                             settings = settings,
                             onToggle = { toggle, value -> vm.updateSettings { toggle.set(it, value) } },
                             onOpen = { result ->
-                                SettingSearchTarget.key = result.searchKey
-                                navController.navigate(result.screen)
+                                if (searchFocused) focus.clearFocus()
+                                navController.navigate(result.screen) {
+                                    launchSingleTop = true
+                                    settingSearch = result.searchKey?.let { SettingSearchTarget(result.screen, it) }
+                                }
                             },
                         )
                     }
@@ -179,13 +209,14 @@ internal fun SettingSearchField(
     onChange: (String) -> Unit,
     hint: String,
     autoFocus: Boolean = true,
+    onFocus: (Boolean) -> Unit = {},
 ) {
     val focus = remember { FocusRequester() }
     val ink = LocalContentColor.current
     BasicTextField(
         value = query,
         onValueChange = onChange,
-        modifier = Modifier.fillMaxWidth().focusRequester(focus),
+        modifier = Modifier.fillMaxWidth().focusRequester(focus).onFocusChanged { onFocus(it.isFocused) },
         textStyle = MaterialTheme.typography.bodyLarge.copy(color = ink),
         cursorBrush = SolidColor(ink),
         singleLine = true,
@@ -199,7 +230,7 @@ internal fun SettingSearchField(
     if (autoFocus) LaunchedEffect(Unit) { focus.requestFocus() }
 }
 
-// 设置首页入口：每块两列网格，点一下直达
+// 设置首页入口
 internal class SettingEntry(
     val icon: Glyph,
     val screen: Screen,
@@ -380,6 +411,7 @@ private fun SettingSearchResults(
 @Composable
 private fun SettingGrid(block: SettingBlock, onOpen: (Screen) -> Unit, modifier: Modifier = Modifier) {
     val face = LocalFinishes.current
+    val columns = if (LocalDirectory.current) 1 else 2
     Column(modifier = modifier) {
         Row(
             Modifier.heightIn(min = 27.dp).padding(start = 5.dp),
@@ -394,7 +426,7 @@ private fun SettingGrid(block: SettingBlock, onOpen: (Screen) -> Unit, modifier:
             )
         }
         Column(Modifier.finish(face.group, MaterialTheme.shapes.medium, rim = face.rim, light = face.light)) {
-            block.entries.chunked(2).forEachIndexed { index, row ->
+            block.entries.chunked(columns).forEachIndexed { index, row ->
                 Row(Modifier.height(IntrinsicSize.Min)) {
                     row.forEach { entry ->
                         SettingGridCell(entry, onOpen, Modifier.weight(1f).fillMaxHeight().drawBehind {
@@ -404,7 +436,7 @@ private fun SettingGrid(block: SettingBlock, onOpen: (Screen) -> Unit, modifier:
                             }
                         })
                     }
-                    if (row.size == 1) Spacer(Modifier.weight(1f))
+                    if (row.size < columns) Spacer(Modifier.weight(1f))
                 }
             }
         }
@@ -413,8 +445,17 @@ private fun SettingGrid(block: SettingBlock, onOpen: (Screen) -> Unit, modifier:
 
 @Composable
 private fun SettingGridCell(entry: SettingEntry, onOpen: (Screen) -> Unit, modifier: Modifier = Modifier) {
+    val detail = when (val screen = LocalDetail.current) {
+        Screen.SettingTheme -> Screen.SettingPreferencesTheme
+        Screen.SettingPreferencesUI -> Screen.SettingMessageDisplay
+        Screen.SettingPreferencesNotification -> Screen.SettingPreferencesGeneral
+        else -> screen
+    }
+    val active = LocalDirectory.current && detail == entry.screen
+    val accent = MaterialTheme.colorScheme.primary
     Row(
         modifier = modifier
+            .directorySelection(active)
             .combinedClickable(
                 onClick = { onOpen(entry.screen) },
                 onLongClick = entry.longPressScreen?.let { screen -> { onOpen(screen) } },
@@ -424,10 +465,11 @@ private fun SettingGridCell(entry: SettingEntry, onOpen: (Screen) -> Unit, modif
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(9.dp),
     ) {
-        GlyphIcon(entry.icon, null, size = 27.dp, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+        GlyphIcon(entry.icon, null, size = 27.dp, tint = if (active) accent else MaterialTheme.colorScheme.onSurfaceVariant)
         val label = stringResource(entry.title)
         Text(
             text = label,
+            color = if (active) accent else Color.Unspecified,
             style = MaterialTheme.typography.bodyMedium.copy(fontSize = 14.sp, lineHeight = 19.sp),
             autoSize = TextAutoSize.StepBased(12.5.sp, 14.sp, .5.sp),
             maxLines = if (label.length <= 7) 1 else Int.MAX_VALUE,

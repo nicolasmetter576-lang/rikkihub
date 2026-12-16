@@ -5,6 +5,7 @@ import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.gestures.stopScroll
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -39,6 +40,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -55,12 +57,24 @@ import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.util.fastForEachIndexed
+import androidx.compose.ui.res.stringResource
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.delay
+import me.rerere.rikkihub.R
+import me.rerere.rikkihub.Screen
+import me.rerere.rikkihub.ui.context.LocalNavController
+import me.rerere.rikkihub.ui.context.LocalToaster
+import me.rerere.rikkihub.ui.components.ui.toast.ToastType
 import me.rerere.rikkihub.ui.theme.AccentMark
 import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import me.rerere.rikkihub.ui.theme.AppSpacing
@@ -464,45 +478,84 @@ fun CompactListItem(
     }
 }
 
-/** 设置搜索要跳到的项（标题的字符串资源）：目标页里 searchKey 相同的项滚到可见处、闪一下，随即清空 */
-object SettingSearchTarget {
-    var key by mutableStateOf<Int?>(null)
+@Composable
+internal fun Modifier.directorySelection(active: Boolean): Modifier {
+    if (!active) return this
+    val accent = MaterialTheme.colorScheme.primary
+    return semantics { selected = true }.drawWithContent {
+        drawContent()
+        drawRect(accent.copy(alpha = .11f))
+        val x = if (layoutDirection == LayoutDirection.Ltr) 2.dp.toPx() else size.width - 2.dp.toPx()
+        drawLine(accent, Offset(x, 10.dp.toPx()), Offset(x, size.height - 10.dp.toPx()), 3.dp.toPx())
+    }
+}
+
+internal class SettingSearchTarget(val screen: Screen, val key: Int) {
+    var owner by mutableStateOf<LifecycleOwner?>(null)
+    var row: BringIntoViewRequester? = null
+    val flash = Animatable(0f)
+    var found = false
 }
 
 @Composable
 private fun Modifier.settingSearchReveal(searchKey: Int?): Modifier {
     if (searchKey == null) return this
+    val owner = LocalLifecycleOwner.current
+    val request = LocalNavController.current.settingSearch?.takeIf { it.key == searchKey && it.owner === owner }
+        ?: return this
     val requester = remember { BringIntoViewRequester() }
-    val flash = remember { Animatable(0f) }
     val color = MaterialTheme.colorScheme.primary
-    LaunchedEffect(SettingSearchTarget.key) {
-        if (SettingSearchTarget.key != searchKey) return@LaunchedEffect
-        SettingSearchTarget.key = null
-        requester.bringIntoView()
-        flash.snapTo(0.16f)
-        delay(1000)
-        flash.animateTo(0f, tween(900))
+    DisposableEffect(request, requester) {
+        request.row = requester
+        onDispose { if (request.row === requester) request.row = null }
     }
     return bringIntoViewRequester(requester).drawWithContent {
         drawContent()
-        if (flash.value > 0f) drawRect(color.copy(alpha = flash.value))
+        if (request.flash.value > 0f) drawRect(color.copy(alpha = request.flash.value))
     }
 }
 
-/**
- * 设置页列表用的状态：从设置搜索跳过来、目标项还没排进屏幕时，一项一项往下翻直到它出现
- * （它出现后自己滚到可见处并清空目标）；翻到底还没有就放弃。
- */
+// Lazy rows outside the viewport have no requester. One coroutine owns probing,
+// scrolling and highlighting so a newer search cancels the complete old action.
 @Composable
-fun rememberSettingSearchListState(): LazyListState {
+internal fun rememberSettingSearchListState(screen: Screen): LazyListState {
     val state = rememberLazyListState()
-    LaunchedEffect(Unit) {
-        withFrameNanos { }
-        while (SettingSearchTarget.key != null && state.canScrollForward) {
-            state.scrollToItem(state.firstVisibleItemIndex + 1)
+    val navigator = LocalNavController.current
+    val request = navigator.settingSearch?.takeIf { it.screen == screen }
+    val owner = LocalLifecycleOwner.current
+    val toaster = LocalToaster.current
+    val hidden = stringResource(R.string.tablet_setting_hidden)
+    LaunchedEffect(request, owner) {
+        if (request == null) return@LaunchedEffect
+        request.owner = owner
+        try {
+            if (state.isScrollInProgress) state.stopScroll()
+            val original = state.firstVisibleItemIndex
+            val offset = state.firstVisibleItemScrollOffset
             withFrameNanos { }
+            withFrameNanos { }
+            var next = 0
+            while (request.row == null && navigator.settingSearch === request && next < state.layoutInfo.totalItemsCount) {
+                state.scrollToItem(next)
+                withFrameNanos { }
+                next = maxOf(next + 1, (state.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: next) + 1)
+            }
+            withFrameNanos { }
+            if (navigator.settingSearch !== request) return@LaunchedEffect
+            val row = request.row
+            if (row == null) {
+                if (state.layoutInfo.totalItemsCount > 0) state.scrollToItem(original, offset)
+                toaster.show(hidden, type = ToastType.Info)
+            } else {
+                row.bringIntoView()
+                request.found = true
+                request.flash.snapTo(.16f)
+                delay(1000)
+                request.flash.animateTo(0f, tween(900))
+            }
+        } finally {
+            if (navigator.settingSearch === request && request.owner === owner) navigator.settingSearch = null
         }
-        SettingSearchTarget.key = null
     }
     return state
 }

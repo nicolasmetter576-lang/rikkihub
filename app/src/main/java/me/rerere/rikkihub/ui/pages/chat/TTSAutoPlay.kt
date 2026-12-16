@@ -8,6 +8,7 @@ import me.rerere.ai.core.MessageRole
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.model.Conversation
 import me.rerere.rikkihub.ui.context.LocalTTSState
+import me.rerere.rikkihub.ui.context.LocalTablet
 import me.rerere.rikkihub.utils.extractQuotedContentAsText
 import me.rerere.rikkihub.utils.removeBracketedContent
 
@@ -15,10 +16,14 @@ import me.rerere.rikkihub.utils.removeBracketedContent
 fun TTSAutoPlay(vm: ChatVM, setting: Settings, conversation: Conversation) {
     // Auto-play TTS after generation completes
     val tts = LocalTTSState.current
+    val tablet = LocalTablet.current
     val currentConversation by rememberUpdatedState(conversation)
     val updatedSetting by rememberUpdatedState(setting)
     LaunchedEffect(Unit) {
         vm.generationDoneFlow.collect { conversationId ->
+            if (tablet?.enabled == true &&
+                (tablet.activeChatId != conversationId || !tablet.chatVisible || vm.showingCompanion)
+            ) return@collect
             if (conversationId == currentConversation.id &&
                 !vm.voiceSession.state.value.isActive &&
                 updatedSetting.displaySetting.autoPlayTTSAfterGeneration

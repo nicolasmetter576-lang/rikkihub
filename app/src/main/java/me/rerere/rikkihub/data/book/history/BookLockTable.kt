@@ -91,6 +91,14 @@ internal class BookLockTable(private val dir: File) {
 
     fun read(): LockTableData = cached ?: load().also { cached = it }
 
+    /** A possibly older backup cannot authorize writing a reply into the current chapter. */
+    fun readForReply(): LockTableData {
+        val disk = if (!file.exists() && !backup.exists()) LockTableData() else decode(file)
+        if (disk == null || broken || cached != null && cached != disk) throw LockTableBrokenException()
+        cached = disk
+        return disk
+    }
+
     fun write(data: LockTableData) {
         if (broken) throw LockTableBrokenException()
         if (data == cached) return

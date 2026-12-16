@@ -76,6 +76,7 @@ import me.rerere.rikkihub.utils.extractQuotedContentAsText
 import me.rerere.rikkihub.utils.removeBracketedContent
 import me.rerere.rikkihub.utils.toLocalString
 import me.rerere.rikkihub.utils.toMessageTimeString
+import me.rerere.rikkihub.ui.theme.LocalReadingColors
 
 @Composable
 fun ColumnScope.ChatMessageActionButtons(
@@ -96,7 +97,7 @@ fun ColumnScope.ChatMessageActionButtons(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         itemVerticalAlignment = Alignment.CenterVertically,
     ) {
-        val actionIconColor = MaterialTheme.colorScheme.onSurfaceVariant
+        val actionIconColor = LocalReadingColors.current?.ink ?: MaterialTheme.colorScheme.onSurfaceVariant
 
         GlyphIcon(
             icon = Glyphs.Copy,
@@ -206,7 +207,7 @@ fun ColumnScope.ChatMessageActionButtons(
             Text(
                 text = message.createdAt.toJavaLocalDateTime().toMessageTimeString(),
                 style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
+                color = LocalReadingColors.current?.ink ?: MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
                 maxLines = 1,
             )
         }
@@ -262,6 +263,7 @@ fun ChatMessageActionsSheet(
     onOpenContextRecords: (() -> Unit)? = null,
     onEditTitle: (() -> Unit)? = null,
     onSaveDocument: (() -> Unit)? = null,
+    onWriteSelection: (() -> Unit)? = null,
     onDismissRequest: () -> Unit
 ) {
     ModalBottomSheet(
@@ -292,6 +294,9 @@ fun ChatMessageActionsSheet(
             if (onEditTitle != null) {
                 add(MessageSheetAction(HugeIcons.TextFont, stringResource(R.string.chat_message_edit_title), onEditTitle))
             }
+            if (hasTextContent && onWriteSelection != null) add(MessageSheetAction(
+                HugeIcons.TextSelection, stringResource(R.string.tablet_write), onWriteSelection, testTag = "tablet_write",
+            ))
             if (hasTextContent && onSaveDocument != null) add(MessageSheetAction(
                 HugeIcons.FolderOpen, stringResource(R.string.work_save), onSaveDocument, testTag = "message-action-save-work",
             ))

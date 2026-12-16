@@ -953,6 +953,46 @@ internal class BookHistoryStore(
         save(files + (path to tracked.copy(head = current.copy(since = 0, kept = true))))
     }
 
+    /** Runs under the caller's file lock. A reply cannot use the best-effort checkpoint or manual lock-following. */
+    @Synchronized
+    fun checkpointReply(file: File, original: ByteArray, replacement: ByteArray, range: IntRange) {
+        val path = checkNotNull(relative(file))
+        if (!tracks(path)) return
+        if (isBranchPath(path)) {
+            val branch = branchByPath(path)
+            check(!branchesBroken && branch != null && branch.fileKey == keyOf(path))
+        }
+        check(original.size <= MAX_BYTES && replacement.size <= MAX_BYTES)
+        val locks = lockTable.readForReply().locks
+        val key = keyOf(path)
+        val fileLocks = locks[key]?.takeIf { it.trashed == null }
+        check(locks.none { (id, item) -> id != key && item.path == path && item.trashed == null && !item.isEmpty })
+        if (fileLocks?.chapter != null) throw BookLockedException(path, BookLockedException.Reason.CHAPTER)
+        val passages = fileLocks?.passages.orEmpty().filter { it.dormantSince == null }
+        if (passages.isNotEmpty()) {
+            val old = BookLocks.Doc(original.decodeToString())
+            val next = BookLocks.Doc(replacement.decodeToString())
+            val issues = BookLocks.issues(old, next, passages)
+            // The normal lock comparison ignores edge spaces. An explicit reply edit must also respect
+            // those characters and both adjoining line breaks, including at repeated paragraphs.
+            if (issues.isNotEmpty() || passages.any { passage ->
+                    val rows = BookLocks.locate(passage, old) ?: return@any true
+                    val offsets = BookLocks.offsetsOf(old, rows)
+                    range.first <= offsets.last + 1 && range.last + 1 >= offsets.first
+                }) {
+                throw BookLockedException(path, BookLockedException.Reason.PASSAGES, issues)
+            }
+        }
+        val sha = sha256(original)
+        val files = index()
+        val tracked = files[path] ?: Tracked(newKey())
+        val head = currentHead(path, tracked, sha, file)
+        check(store(sha, original) && read(sha)?.contentEquals(original) == true)
+        keep(tracked.key, path, head, null)
+        check(readList(tracked.key).filterIsInstance<HistoryEntry.Version>().lastOrNull()?.sha == sha)
+        save(files + (path to tracked.copy(head = head.copy(since = 0, kept = true))))
+    }
+
     /**
      * 命令行、CLI、终端、外部 App 可能改过文件：变了的把上一版留下、记成 [source] 改的；不见了的按内容认改名，
      * 认不出就把最后一版放进回收站。结束时每个文件现在的内容都已存成对象，下一次外部改动也丢不了。

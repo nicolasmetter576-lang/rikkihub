@@ -771,8 +771,9 @@ export const bookApi = {
   locks(id: string) {
     return api.get<BookLocks>(`workspaces/${id}/book/locks`);
   },
-  fileLocks(id: string, path: string) {
-    return api.get<BookFileLocks>(`workspaces/${id}/book/locks?path=${encodeURIComponent(path)}`);
+  fileLocks(id: string, path: string, signal?: AbortSignal) {
+    return api.get<BookFileLocks>(`workspaces/${id}/book/locks?path=${encodeURIComponent(path)}`,
+      signal && { signal, cache: "no-store", retry: 0 });
   },
   lockChapter(id: string, path: string, revision: string) {
     return api.post<BookFileLocks>(`workspaces/${id}/book/locks/chapter`, { path, revision }, { retry: 0 });

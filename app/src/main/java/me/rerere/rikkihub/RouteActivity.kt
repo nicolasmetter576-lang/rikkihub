@@ -7,9 +7,8 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.mutableStateMapOf
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.MutableStateFlow
-import me.rerere.rikkihub.ui.hooks.ChatInputState
+import me.rerere.rikkihub.ui.pages.chat.ChatNoteReceiver
 import me.rerere.rikkihub.ui.pages.notes.NotePage
-import me.rerere.rikkihub.ui.pages.notes.NotePaste
 import me.rerere.rikkihub.utils.base64Encode
 import me.rerere.rikkihub.ui.floating.assistive.AssistiveActivityBridge
 import me.rerere.rikkihub.ui.floating.assistive.AssistiveBallWindowController
@@ -59,6 +58,12 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.lifecycle.viewmodel.compose.viewModel
+import me.rerere.rikkihub.ui.context.TabletLayout
+import me.rerere.rikkihub.ui.context.TabletSession
+import me.rerere.rikkihub.ui.context.TabletState
+import me.rerere.rikkihub.ui.context.DirectoryStrategy
+import me.rerere.rikkihub.ui.context.withDestinations
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -252,6 +257,7 @@ class RouteActivity : ComponentActivity() {
     private val okHttpClient by inject<OkHttpClient>()
     private val settingsStore by inject<SettingsStore>()
     private val mediaCreationRepository by inject<MediaCreationRepository>()
+    private lateinit var rootNavigator: Navigator
     private var navStack: MutableList<NavKey>? = null
     private val pendingIntents = ArrayDeque<Intent>()
 
@@ -261,7 +267,7 @@ class RouteActivity : ComponentActivity() {
     private var readyForAssistiveRequests = false
     private val assistiveTokens = ArrayDeque<String>()
     internal val assistiveCommands = MutableStateFlow<PendingAssistiveChatCommand?>(null)
-    private val noteInputs = mutableStateMapOf<Uuid, ChatInputState>()
+    internal val noteInputs = mutableStateMapOf<Uuid, ChatNoteReceiver>()
 
     private var assistiveToaster: ToasterState? = null
     internal var assistiveScreen: Screen? = null
@@ -316,13 +322,23 @@ class RouteActivity : ComponentActivity() {
     internal fun acceptAssistiveRequest(request: AssistiveRouteRequest): Boolean {
         if (!readyForAssistiveRequests) return false
         val stack = navStack ?: return false
-        val navigator = Navigator(stack)
+        val navigator = rootNavigator
         when (request) {
             is AssistiveRouteRequest.Open -> navigator.navigate(request.screen) { launchSingleTop = true }
             is AssistiveRouteRequest.Chat -> {
-                assistiveCommands.value = request.command?.let { PendingAssistiveChatCommand(request.conversationId, it) }
-                if ((stack.lastOrNull() as? Screen.Chat)?.id != request.conversationId.toString()) {
-                    navigateToChatPage(navigator, request.conversationId, initText = request.initialText?.base64Encode())
+                val tablet = navigator.tablet
+                if (tablet?.rightBack == true || tablet?.leaving == true) return false
+                val command = request.command?.let { PendingAssistiveChatCommand(request.conversationId, it) }
+                if ((stack.lastOrNull() as? Screen.Chat)?.id == request.conversationId.toString()) {
+                    assistiveCommands.value = command
+                } else {
+                    val open = {
+                        navigator.replace(me.rerere.rikkihub.utils.chatScreen(
+                            request.conversationId, initText = request.initialText?.base64Encode(),
+                        ))
+                        assistiveCommands.value = command
+                    }
+                    if (tablet?.enabled == true) tablet.leave(changingChat = true) { open() } else open()
                 }
             }
             AssistiveRouteRequest.NewMedia -> openNewMediaCreation(stack)
@@ -330,31 +346,9 @@ class RouteActivity : ComponentActivity() {
         return true
     }
 
-    internal fun bindNoteInput(id: Uuid, input: ChatInputState) {
-        noteInputs[id] = input
-    }
-
-    internal fun unbindNoteInput(id: Uuid, input: ChatInputState) {
-        noteInputs.remove(id, input)
-    }
-
-    internal suspend fun pasteNotes(id: Uuid, paste: NotePaste, isCurrent: () -> Boolean): Boolean {
-        // A floating picker can open before the chat finishes restoring its input.
-        val (active, input) = snapshotFlow {
-            val target = (navStack?.lastOrNull() as? Screen.Chat)?.id
-            (target == id.toString() && isCurrent()) to noteInputs[id]
-        }.first { (matches, bound) -> !matches || bound != null }
-        if (!active || input == null) return false
-        when (paste) {
-            is NotePaste.Text -> input.insertTextAtSelection(paste.text)
-            is NotePaste.Files -> input.addFiles(paste.documents)
-        }
-        return true
-    }
-
     internal fun takeAssistiveCommand(request: PendingAssistiveChatCommand): Boolean {
         if ((navStack?.lastOrNull() as? Screen.Chat)?.id != request.conversationId.toString() ||
-            !readyForAssistiveRequests
+            !readyForAssistiveRequests || rootNavigator.tablet?.rightBack == true
         ) return false
         return assistiveCommands.compareAndSet(request, null) && android.os.SystemClock.elapsedRealtime() < request.expiresAt
     }
@@ -370,9 +364,11 @@ class RouteActivity : ComponentActivity() {
             action = ToastAction(getString(R.string.assistive_capture_attach)) {
                 val stack = navStack ?: return@ToastAction
                 if ((stack.lastOrNull() as? Screen.Chat)?.id == target.toString()) {
-                    assistiveCaptureAttachment.value = target to uri
+                    if (rootNavigator.tablet?.rightBack == true) {
+                        showAssistiveMessage(R.string.tablet_switch_chat)
+                    } else assistiveCaptureAttachment.value = target to uri
                 } else {
-                    navigateToChatPage(Navigator(stack), target, initFiles = listOf(uri))
+                    navigateToChatPage(rootNavigator, target, initFiles = listOf(uri))
                 }
             },
         )
@@ -412,6 +408,12 @@ class RouteActivity : ComponentActivity() {
                 KeyEvent.KEYCODE_VOLUME_UP -> true
                 KeyEvent.KEYCODE_VOLUME_DOWN -> false
                 else -> return super.dispatchKeyEvent(event)
+            }
+            if (::rootNavigator.isInitialized) {
+                val tablet = rootNavigator.tablet
+                if (tablet?.rightBack == true && tablet.page !is me.rerere.rikkihub.ui.context.MaterialPage.Reader) {
+                    return super.dispatchKeyEvent(event)
+                }
             }
             if (volumeKeyListeners.lastOrNull()?.invoke(isVolumeUp) == true) return true
         }
@@ -467,7 +469,7 @@ class RouteActivity : ComponentActivity() {
             intent.removeExtra(EXTRA_OPEN_CODEX_SETTINGS)
             val codexDestination = Screen.SettingProviderDetail(DEFAULT_CODEX_PROVIDER_ID.toString())
             if (backStack.lastOrNull() != codexDestination) {
-                backStack.add(codexDestination)
+                rootNavigator.navigate(codexDestination)
             }
             return
         }
@@ -475,7 +477,7 @@ class RouteActivity : ComponentActivity() {
             intent.removeExtra(EXTRA_OPEN_DEVIN_SETTINGS)
             val devinDestination = Screen.SettingProviderDetail(DEFAULT_DEVIN_PROVIDER_ID.toString())
             if (backStack.lastOrNull() != devinDestination) {
-                backStack.add(devinDestination)
+                rootNavigator.navigate(devinDestination)
             }
             return
         }
@@ -484,7 +486,7 @@ class RouteActivity : ComponentActivity() {
             val antigravityDestination =
                 Screen.SettingProviderDetail(DEFAULT_ANTIGRAVITY_PROVIDER_ID.toString())
             if (backStack.lastOrNull() != antigravityDestination) {
-                backStack.add(antigravityDestination)
+                rootNavigator.navigate(antigravityDestination)
             }
             return
         }
@@ -506,7 +508,7 @@ class RouteActivity : ComponentActivity() {
                 ?: parseConversationDestination(intent.getStringExtra(EXTRA_CONVERSATION_ID))
         }
         if (destination != null && backStack.lastOrNull() != destination) {
-            backStack.add(destination)
+            rootNavigator.navigate(destination)
         }
     }
 
@@ -517,10 +519,12 @@ class RouteActivity : ComponentActivity() {
 
     // 快捷方式没有指定会话，打开一个空会话
     private fun openNewMediaCreation(backStack: MutableList<NavKey>) {
-        lifecycleScope.launch {
+        val create: suspend () -> Unit = {
             val destination = Screen.MediaCreation(mediaCreationRepository.newSession().id.toString())
             if (backStack.lastOrNull() != destination) backStack.add(destination)
         }
+        val tablet = rootNavigator.tablet
+        if (tablet?.enabled == true) tablet.leave(action = create) else lifecycleScope.launch { create() }
     }
 
     // 媒体创作的通知带着会话 ID，点击后直接打开那个会话
@@ -636,17 +640,27 @@ class RouteActivity : ComponentActivity() {
 
         val backStack = rememberNavBackStack(startScreen)
         sanitizeRestoredNavBackStack(backStack) { startScreen }
+        val tabletSession: TabletSession = viewModel()
+        val layoutScope = rememberCoroutineScope()
+        val tablet = remember(backStack) { TabletState(tabletSession, backStack, layoutScope) }
+        val navigator = remember(backStack) { Navigator(backStack).also { it.tablet = tablet } }
         SideEffect {
+            navigator.assistantId = settings.assistantId.toString()
+            rootNavigator = navigator
             navStack = backStack
             assistiveToaster = toastState
             consumeAssistiveTokens()
-            while (pendingIntents.isNotEmpty()) {
+            while (!tablet.leaving && pendingIntents.isNotEmpty()) {
                 handleIntent(pendingIntents.removeFirst())
             }
         }
 
         LaunchedEffect(backStack) {
-            snapshotFlow { backStack.lastOrNull() as? Screen }.collect { screen ->
+            snapshotFlow {
+                (backStack.lastOrNull() as? Screen)?.takeUnless {
+                    it is Screen.Chat && (!tablet.chatVisible || tablet.rightBack)
+                }
+            }.collect { screen ->
                 if (screen != assistiveScreen) chatInputTop = null
                 assistiveScreen = screen
                 if (screen !is Screen.WorkspaceDeviceDirectory) assistiveDeviceEditing = false
@@ -656,7 +670,7 @@ class RouteActivity : ComponentActivity() {
 
         SharedTransitionLayout {
             CompositionLocalProvider(
-                LocalNavController provides Navigator(backStack),
+                LocalNavController provides navigator,
                 LocalSharedTransitionScope provides this,
                 LocalSettings provides settings,
                 LocalToaster provides toastState,
@@ -670,437 +684,455 @@ class RouteActivity : ComponentActivity() {
                         .semantics { testTagsAsResourceId = true }
                         .background(MaterialTheme.colorScheme.background)
                 ) {
-                    NavDisplay(
-                        backStack = backStack,
-                        entryDecorators = listOf(
-                            rememberSaveableStateHolderNavEntryDecorator(),
-                            rememberViewModelStoreNavEntryDecorator(),
-                        ),
-                        modifier = Modifier.fillMaxSize(),
-                        onBack = { backStack.popKeepingLast() },
-                        transitionSpec = {
-                            if (backStack.size == 1) fadeIn() togetherWith fadeOut()
-                            else {
-                                slideInHorizontally { it } togetherWith
-                                    slideOutHorizontally { -it / 2 } + scaleOut(targetScale = 0.7f) + fadeOut()
-                            }
-                        },
-                        popTransitionSpec = {
-                            slideInHorizontally { -it / 2 } + scaleIn(initialScale = 0.7f) + fadeIn() togetherWith
-                                slideOutHorizontally { it }
-                        },
-                        predictivePopTransitionSpec = {
-                            slideInHorizontally { -it / 2 } + scaleIn(initialScale = 0.7f) + fadeIn() togetherWith
-                                slideOutHorizontally { it }
-                        },
-                        entryProvider = entryProvider {
-                            entry<Screen.Chat>(
-                                metadata = NavDisplay.transitionSpec { fadeIn() togetherWith fadeOut() }
-                                    + NavDisplay.popTransitionSpec { fadeIn() togetherWith fadeOut() }
-                            ) { key ->
-                                ChatPage(
-                                    id = Uuid.parse(key.id),
-                                    text = key.text,
-                                    files = key.files.map { it.toUri() },
-                                    nodeId = key.nodeId?.let { Uuid.parse(it) },
-                                    characterId = key.characterId?.let { runCatching { Uuid.parse(it) }.getOrNull() },
-                                )
-                            }
-
-                            entry<Screen.Notes> { NotePage() }
-
-                            entry<Screen.ShareHandler> { key ->
-                                ShareHandlerPage(
-                                    text = key.text,
-                                    image = key.streamUri
-                                )
-                            }
-
-                            entry<Screen.History> {
-                                HistoryPage()
-                            }
-
-                            entry<Screen.Favorite> {
-                                FavoritePage()
-                            }
-
-                            entry<Screen.Assistant> {
-                                AssistantPage()
-                            }
-
-                            entry<Screen.AssistantDetail> { key ->
-                                AssistantDetailPage(key.id)
-                            }
-
-                            entry<Screen.AssistantBasic> { key ->
-                                AssistantBasicPage(key.id)
-                            }
-
-                            entry<Screen.AssistantPrompt> { key ->
-                                AssistantPromptPage(key.id)
-                            }
-
-                            entry<Screen.AssistantMemory> { key ->
-                                AssistantMemoryPage(key.id)
-                            }
-
-                            entry<Screen.MemoryFile> { key ->
-                                MemoryFilePage(memoryId = key.memoryId, path = key.path)
-                            }
-
-                            entry<Screen.GlobalMemory> {
-                                GlobalMemoryPage()
-                            }
-
-                            entry<Screen.AssistantRequest> { key ->
-                                AssistantRequestPage(key.id)
-                            }
-
-                            entry<Screen.AssistantMcp> { key ->
-                                AssistantMcpPage(key.id)
-                            }
-
-                            entry<Screen.AssistantLocalTool> { key ->
-                                AssistantLocalToolPage(key.id)
-                            }
-
-                            entry<Screen.AssistantGenericSubagent> { key ->
-                                AssistantGenericSubagentPage(key.id)
-                            }
-
-                            entry<Screen.AssistantInjections> { key ->
-                                AssistantExtensionsPage(key.id)
-                            }
-
-                            entry<Screen.Translator> {
-                                TranslatorPage()
-                            }
-
-                            entry<Screen.Setting> {
-                                SettingPage()
-                            }
-
-                            entry<Screen.Backup> {
-                                BackupPage()
-                            }
-
-                            entry<Screen.ImageGen> {
-                                ImageGenPage()
-                            }
-
-                            entry<Screen.MediaCreationSessions> {
-                                MediaCreationSessionsPage()
-                            }
-
-                            // 从会话列表展开（容器变换），页面本身只做淡入淡出，避免和平移打架
-                            entry<Screen.MediaCreation>(
-                                metadata = NavDisplay.transitionSpec { fadeIn() togetherWith fadeOut() }
-                                    + NavDisplay.popTransitionSpec { fadeIn() togetherWith fadeOut() }
-                                    + NavDisplay.predictivePopTransitionSpec { fadeIn() togetherWith fadeOut() }
-                            ) { key ->
-                                MediaCreationPage(key.id)
-                            }
-
-                            entry<Screen.WebView> { key ->
-                                WebViewPage(key.url, key.contentId)
-                            }
-
-                            entry<Screen.SettingTheme> {
-                                SettingPreferencesThemePage()
-                            }
-
-                            entry<Screen.SettingPreferencesTheme> {
-                                SettingPreferencesThemePage()
-                            }
-
-                            entry<Screen.SettingAssistiveBall> {
-                                SettingAssistiveBallPage()
-                            }
-
-                            entry<Screen.SettingRootPrivilege> {
-                                SettingRootPrivilegePage()
-                            }
-
-                            entry<Screen.SettingPreferencesNotification> {
-                                SettingPreferencesGeneralPage()
-                            }
-
-                            entry<Screen.SettingPreferencesGeneral> {
-                                SettingPreferencesGeneralPage()
-                            }
-
-                            entry<Screen.SettingPreferencesUI> {
-                                SettingMessageDisplayPage()
-                            }
-
-                            entry<Screen.SettingMessageDisplay> {
-                                SettingMessageDisplayPage()
-                            }
-
-                            entry<Screen.SettingPreferencesNetwork> {
-                                SettingPreferencesNetworkPage()
-                            }
-
-                            entry<Screen.SettingLanSync> {
-                                SettingLanSyncPage()
-                            }
-
-                            entry<Screen.SettingPreferencesWorkspace> {
-                                SettingPreferencesWorkspacePage()
-                            }
-
-                            entry<Screen.SettingCCDisguise> {
-                                SettingCCDisguisePage()
-                            }
-
-                            entry<Screen.SettingCacheKeepAlive> {
-                                SettingCacheKeepAlivePage()
-                            }
-
-                            entry<Screen.SettingTools> {
-                                SettingToolsPage()
-                            }
-
-                            entry<Screen.SettingSubagentPresets> { key ->
-                                SubagentLibraryPage(presetId = key.presetId)
-                            }
-
-                            entry<Screen.SettingToolDetail> { key ->
-                                SettingToolDetailPage(id = key.id)
-                            }
-
-                            entry<Screen.SettingProvider> {
-                                SettingProviderPage()
-                            }
-
-                            entry<Screen.SettingProviderDetail> { key ->
-                                val id = Uuid.parse(key.providerId)
-                                SettingProviderDetailPage(id = id, openModels = key.openModels)
-                            }
-
-                            entry<Screen.SettingModels> {
-                                SettingModelPage()
-                            }
-
-                            entry<Screen.SettingTranslate> {
-                                SettingTranslatePage()
-                            }
-
-                            entry<Screen.SettingAbout> {
-                                SettingAboutPage()
-                            }
-
-                            entry<Screen.SettingTuiqiao> {
-                                SettingTuiqiaoPage()
-                            }
-
-                            entry<Screen.SettingBook> {
-                                SettingBookPage()
-                            }
-
-                            entry<Screen.SettingZaizao> {
-                                SettingZaizaoPage()
-                            }
-
-                            entry<Screen.SettingQubagu> {
-                                SettingQubaguPage()
-                            }
-
-                            entry<Screen.SettingPromptTemplates> {
-                                SettingPromptTemplatesPage()
-                            }
-
-                            entry<Screen.SettingPromptTemplateEdit> { key ->
-                                SettingPromptTemplateEditPage(id = key.id)
-                            }
-
-                            entry<Screen.SettingPromptPolish> {
-                                SettingPromptPolishPage()
-                            }
-
-                            entry<Screen.SettingMemoryDream> {
-                                SettingMemoryDreamPage()
-                            }
-
-                            entry<Screen.SettingCompression> {
-                                SettingCompressionPage()
-                            }
-
-                            entry<Screen.SettingSearch> {
-                                SettingSearchPage()
-                            }
-
-                            entry<Screen.SettingSearchDetail> { key ->
-                                val id = Uuid.parse(key.serviceId)
-                                SettingSearchDetailPage(id)
-                            }
-
-                            entry<Screen.SettingSpeech> {
-                                SettingSpeechPage()
-                            }
-
-                            entry<Screen.SettingMedia> {
-                                SettingMediaPage()
-                            }
-
-                            entry<Screen.SettingMediaProviderDetail> { key ->
-                                SettingMediaProviderDetailPage(id = Uuid.parse(key.providerId))
-                            }
-
-                            entry<Screen.SettingMcp> {
-                                SettingMcpPage()
-                            }
-
-                            entry<Screen.SettingCli> {
-                                SettingCliPage()
-                            }
-
-                            entry<Screen.SettingFiles> {
-                                SettingFilesPage()
-                            }
-
-                            entry<Screen.FileManager> { key ->
-                                FileManagerPage(pickRequest = key.pickRequest, importToWorkspace = key.importToWorkspace)
-                            }
-
-                            entry<Screen.FileManagerEditor> { key ->
-                                FileManagerEditorPage(root = key.root, path = key.path)
-                            }
-
-                            entry<Screen.SettingWeb> {
-                                SettingWebPage()
-                            }
-
-                            entry<Screen.Debug> {
-                                DebugPage()
-                            }
-
-                            entry<Screen.Log> {
-                                LogPage()
-                            }
-
-                            entry<Screen.QuickMessages> {
-                                QuickMessagesPage()
-                            }
-
-                            entry<Screen.Prompts> { key ->
-                                PromptPage(initialTab = key.tab)
-                            }
-
-                            entry<Screen.Lorebook> { key ->
-                                LorebookDetailPage(id = key.id)
-                            }
-
-                            entry<Screen.Dice> { key ->
-                                DiceDetailPage(id = key.id)
-                            }
-
-                            entry<Screen.Characters> {
-                                CharacterListPage()
-                            }
-
-                            entry<Screen.Persona> {
-                                PersonaPage()
-                            }
-
-                            entry<Screen.CharacterDetail> { key ->
-                                CharacterDetailPage(id = key.id)
-                            }
-
-                            entry<Screen.SettingWorldInfo> {
-                                SettingWorldInfoPage()
-                            }
-
-                            entry<Screen.SettingRegex> {
-                                SettingRegexPage()
-                            }
-
-                            entry<Screen.BoardLibrary> { key ->
-                                BoardLibraryPage(assistantId = key.assistantId)
-                            }
-
-                            entry<Screen.Skills> {
-                                SkillsPage()
-                            }
-
-                            entry<Screen.Workspaces> {
-                                WorkspacePage()
-                            }
-
-                            entry<Screen.BookImport> { key ->
-                                BookImportPage(key.workspaceId)
-                            }
-
-                            entry<Screen.BookOutline> { key ->
-                                BookOutlinePage(key.workspaceId)
-                            }
-
-                            entry<Screen.ChapterOutline> { key ->
-                                ChapterOutlinePage(key.workspaceId, key.chapterId)
-                            }
-
-                            entry<Screen.BookHistory> { key ->
-                                BookHistoryPage(key.workspaceId, key.path, key.noticeId)
-                            }
-                            entry<Screen.BookBranchMerge> { key ->
-                                BookBranchMergePage(key.workspaceId, key.branchId)
-                            }
-                            entry<Screen.BookTurnReview> { key ->
-                                me.rerere.rikkihub.ui.pages.extensions.workspace.book.BookTurnReviewPage(key.workspaceId, key.conversationId, key.messageId)
-                            }
-                            entry<Screen.BookTrash> { key ->
-                                BookTrashPage(key.workspaceId)
-                            }
-                            entry<Screen.BookReplace> { key ->
-                                BookReplacePage(key.workspaceId)
-                            }
-
-                            entry<Screen.WorkspaceDetail> { key ->
-                                WorkspaceDetailPage(key.id)
-                            }
-
-                            entry<Screen.WorkspaceTerminal> { key ->
-                                WorkspaceTerminalPage(key.id, key.command)
-                            }
-
-                            entry<Screen.WorkspaceFileEditor> { key ->
-                                WorkspaceFileEditorPage(
-                                    id = key.id,
-                                    area = WorkspaceStorageArea.valueOf(key.area),
-                                    path = key.path,
-                                    reveal = key.reveal,
-                                )
-                            }
-
-                            entry<Screen.WorkspaceReader> { key ->
-                                WorkspaceReaderPage(
-                                    id = key.id,
-                                    area = WorkspaceStorageArea.valueOf(key.area),
-                                    path = key.path,
-                                )
-                            }
-
-                            entry<Screen.WorkspaceDeviceDirectory> { key ->
-                                WorkspaceDeviceDirectoryPage(key.id, onEditingChanged = ::reportAssistiveDeviceEditing)
-                            }
-
-                            entry<Screen.WorkspaceLanSync> { key ->
-                                WorkspaceLanSyncPage(key.id)
-                            }
-
-                            entry<Screen.SkillDetail> { key ->
-                                SkillDetailPage(skillName = key.skillName)
-                            }
-
-                            entry<Screen.MessageSearch> {
-                                SearchPage()
-                            }
-
-                            entry<Screen.Stats> {
-                                StatsPage()
-                            }
+                    val destinations = entryProvider<NavKey> {
+                        entry<Screen.Chat>(
+                            metadata = NavDisplay.transitionSpec { fadeIn() togetherWith fadeOut() }
+                                + NavDisplay.popTransitionSpec { fadeIn() togetherWith fadeOut() }
+                        ) { key ->
+                            ChatPage(
+                                id = Uuid.parse(key.id),
+                                text = key.text,
+                                files = key.files.map { it.toUri() },
+                                nodeId = key.nodeId?.let { Uuid.parse(it) },
+                                characterId = key.characterId?.let { runCatching { Uuid.parse(it) }.getOrNull() },
+                            )
                         }
-                    )
+
+                        entry<Screen.Notes> { NotePage() }
+
+                        entry<Screen.ShareHandler> { key ->
+                            ShareHandlerPage(
+                                text = key.text,
+                                image = key.streamUri
+                            )
+                        }
+
+                        entry<Screen.Work> { key ->
+                            me.rerere.rikkihub.ui.pages.work.WorkPage(key)
+                        }
+
+                        entry<Screen.History> {
+                            HistoryPage()
+                        }
+
+                        entry<Screen.Favorite> {
+                            FavoritePage()
+                        }
+
+                        entry<Screen.Assistant> {
+                            AssistantPage()
+                        }
+
+                        entry<Screen.AssistantDetail> { key ->
+                            AssistantDetailPage(key.id)
+                        }
+
+                        entry<Screen.AssistantBasic> { key ->
+                            AssistantBasicPage(key.id)
+                        }
+
+                        entry<Screen.AssistantPrompt> { key ->
+                            AssistantPromptPage(key.id)
+                        }
+
+                        entry<Screen.AssistantMemory> { key ->
+                            AssistantMemoryPage(key.id)
+                        }
+
+                        entry<Screen.MemoryFile> { key ->
+                            MemoryFilePage(memoryId = key.memoryId, path = key.path)
+                        }
+
+                        entry<Screen.GlobalMemory> {
+                            GlobalMemoryPage()
+                        }
+
+                        entry<Screen.AssistantRequest> { key ->
+                            AssistantRequestPage(key.id)
+                        }
+
+                        entry<Screen.AssistantMcp> { key ->
+                            AssistantMcpPage(key.id)
+                        }
+
+                        entry<Screen.AssistantLocalTool> { key ->
+                            AssistantLocalToolPage(key.id)
+                        }
+
+                        entry<Screen.AssistantGenericSubagent> { key ->
+                            AssistantGenericSubagentPage(key.id)
+                        }
+
+                        entry<Screen.AssistantInjections> { key ->
+                            AssistantExtensionsPage(key.id)
+                        }
+
+                        entry<Screen.Translator> {
+                            TranslatorPage()
+                        }
+
+                        entry<Screen.Setting> {
+                            SettingPage()
+                        }
+
+                        entry<Screen.Backup> {
+                            BackupPage()
+                        }
+
+                        entry<Screen.ImageGen> {
+                            ImageGenPage()
+                        }
+
+                        entry<Screen.MediaCreationSessions> {
+                            MediaCreationSessionsPage()
+                        }
+
+                        // 从会话列表展开（容器变换），页面本身只做淡入淡出，避免和平移打架
+                        entry<Screen.MediaCreation>(
+                            metadata = NavDisplay.transitionSpec { fadeIn() togetherWith fadeOut() }
+                                + NavDisplay.popTransitionSpec { fadeIn() togetherWith fadeOut() }
+                                + NavDisplay.predictivePopTransitionSpec { fadeIn() togetherWith fadeOut() }
+                        ) { key ->
+                            MediaCreationPage(key.id)
+                        }
+
+                        entry<Screen.WebView> { key ->
+                            WebViewPage(key.url, key.contentId)
+                        }
+
+                        entry<Screen.SettingTheme> {
+                            SettingPreferencesThemePage()
+                        }
+
+                        entry<Screen.SettingPreferencesTheme> {
+                            SettingPreferencesThemePage()
+                        }
+
+                        entry<Screen.SettingAssistiveBall> {
+                            SettingAssistiveBallPage()
+                        }
+
+                        entry<Screen.SettingRootPrivilege> {
+                            SettingRootPrivilegePage()
+                        }
+
+                        entry<Screen.SettingPreferencesNotification> {
+                            SettingPreferencesGeneralPage()
+                        }
+
+                        entry<Screen.SettingPreferencesGeneral> {
+                            SettingPreferencesGeneralPage()
+                        }
+
+                        entry<Screen.SettingPreferencesUI> {
+                            SettingMessageDisplayPage()
+                        }
+
+                        entry<Screen.SettingMessageDisplay> {
+                            SettingMessageDisplayPage()
+                        }
+
+                        entry<Screen.SettingPreferencesNetwork> {
+                            SettingPreferencesNetworkPage()
+                        }
+
+                        entry<Screen.SettingLanSync> {
+                            SettingLanSyncPage()
+                        }
+
+                        entry<Screen.SettingPreferencesWorkspace> {
+                            SettingPreferencesWorkspacePage()
+                        }
+
+                        entry<Screen.SettingCCDisguise> {
+                            SettingCCDisguisePage()
+                        }
+
+                        entry<Screen.SettingCacheKeepAlive> {
+                            SettingCacheKeepAlivePage()
+                        }
+
+                        entry<Screen.SettingTools> {
+                            SettingToolsPage()
+                        }
+
+                        entry<Screen.SettingSubagentPresets> { key ->
+                            SubagentLibraryPage(presetId = key.presetId)
+                        }
+
+                        entry<Screen.SettingToolDetail> { key ->
+                            SettingToolDetailPage(id = key.id)
+                        }
+
+                        entry<Screen.SettingProvider> {
+                            SettingProviderPage()
+                        }
+
+                        entry<Screen.SettingProviderDetail> { key ->
+                            val id = Uuid.parse(key.providerId)
+                            SettingProviderDetailPage(id = id, openModels = key.openModels)
+                        }
+
+                        entry<Screen.SettingModels> {
+                            SettingModelPage()
+                        }
+
+                        entry<Screen.SettingTranslate> {
+                            SettingTranslatePage()
+                        }
+
+                        entry<Screen.SettingAbout> {
+                            SettingAboutPage()
+                        }
+
+                        entry<Screen.SettingTuiqiao> {
+                            SettingTuiqiaoPage()
+                        }
+
+                        entry<Screen.SettingBook> {
+                            SettingBookPage()
+                        }
+
+                        entry<Screen.SettingZaizao> {
+                            SettingZaizaoPage()
+                        }
+
+                        entry<Screen.SettingQubagu> {
+                            SettingQubaguPage()
+                        }
+
+                        entry<Screen.SettingPromptTemplates> {
+                            SettingPromptTemplatesPage()
+                        }
+
+                        entry<Screen.SettingPromptTemplateEdit> { key ->
+                            SettingPromptTemplateEditPage(id = key.id)
+                        }
+
+                        entry<Screen.SettingPromptPolish> {
+                            SettingPromptPolishPage()
+                        }
+
+                        entry<Screen.SettingMemoryDream> {
+                            SettingMemoryDreamPage()
+                        }
+
+                        entry<Screen.SettingCompression> {
+                            SettingCompressionPage()
+                        }
+
+                        entry<Screen.SettingSearch> {
+                            SettingSearchPage()
+                        }
+
+                        entry<Screen.SettingSearchDetail> { key ->
+                            val id = Uuid.parse(key.serviceId)
+                            SettingSearchDetailPage(id)
+                        }
+
+                        entry<Screen.SettingSpeech> {
+                            SettingSpeechPage()
+                        }
+
+                        entry<Screen.SettingMedia> {
+                            SettingMediaPage()
+                        }
+
+                        entry<Screen.SettingMediaProviderDetail> { key ->
+                            SettingMediaProviderDetailPage(id = Uuid.parse(key.providerId))
+                        }
+
+                        entry<Screen.SettingMcp> {
+                            SettingMcpPage()
+                        }
+
+                        entry<Screen.SettingCli> {
+                            SettingCliPage()
+                        }
+
+                        entry<Screen.SettingFiles> {
+                            SettingFilesPage()
+                        }
+
+                        entry<Screen.FileManager> { key ->
+                            FileManagerPage(pickRequest = key.pickRequest, importToWorkspace = key.importToWorkspace)
+                        }
+
+                        entry<Screen.FileManagerEditor> { key ->
+                            FileManagerEditorPage(root = key.root, path = key.path)
+                        }
+
+                        entry<Screen.SettingWeb> {
+                            SettingWebPage()
+                        }
+
+                        entry<Screen.Debug> {
+                            DebugPage()
+                        }
+
+                        entry<Screen.Log> {
+                            LogPage()
+                        }
+
+                        entry<Screen.QuickMessages> {
+                            QuickMessagesPage()
+                        }
+
+                        entry<Screen.Prompts> { key ->
+                            PromptPage(initialTab = key.tab)
+                        }
+
+                        entry<Screen.Lorebook> { key ->
+                            LorebookDetailPage(id = key.id)
+                        }
+
+                        entry<Screen.Dice> { key ->
+                            DiceDetailPage(id = key.id)
+                        }
+
+                        entry<Screen.Characters> {
+                            CharacterListPage()
+                        }
+
+                        entry<Screen.Persona> {
+                            PersonaPage()
+                        }
+
+                        entry<Screen.CharacterDetail> { key ->
+                            CharacterDetailPage(id = key.id)
+                        }
+
+                        entry<Screen.SettingWorldInfo> {
+                            SettingWorldInfoPage()
+                        }
+
+                        entry<Screen.SettingRegex> {
+                            SettingRegexPage()
+                        }
+
+                        entry<Screen.BoardLibrary> { key ->
+                            BoardLibraryPage(assistantId = key.assistantId)
+                        }
+
+                        entry<Screen.Skills> {
+                            SkillsPage()
+                        }
+
+                        entry<Screen.Workspaces> {
+                            WorkspacePage()
+                        }
+
+                        entry<Screen.BookImport> { key ->
+                            BookImportPage(key.workspaceId)
+                        }
+
+                        entry<Screen.BookOutline> { key ->
+                            BookOutlinePage(key.workspaceId)
+                        }
+
+                        entry<Screen.ChapterOutline> { key ->
+                            ChapterOutlinePage(key.workspaceId, key.chapterId)
+                        }
+
+                        entry<Screen.BookHistory> { key ->
+                            BookHistoryPage(key.workspaceId, key.path, key.noticeId)
+                        }
+                        entry<Screen.BookBranchMerge> { key ->
+                            BookBranchMergePage(key.workspaceId, key.branchId)
+                        }
+                        entry<Screen.BookTurnReview> { key ->
+                            me.rerere.rikkihub.ui.pages.extensions.workspace.book.BookTurnReviewPage(key.workspaceId, key.conversationId, key.messageId)
+                        }
+                        entry<Screen.BookTrash> { key ->
+                            BookTrashPage(key.workspaceId)
+                        }
+                        entry<Screen.BookReplace> { key ->
+                            BookReplacePage(key.workspaceId)
+                        }
+
+                        entry<Screen.WorkspaceDetail> { key ->
+                            WorkspaceDetailPage(key.id)
+                        }
+
+                        entry<Screen.WorkspaceTerminal> { key ->
+                            WorkspaceTerminalPage(key.id, key.command)
+                        }
+
+                        entry<Screen.WorkspaceFileEditor> { key ->
+                            WorkspaceFileEditorPage(
+                                id = key.id,
+                                area = WorkspaceStorageArea.valueOf(key.area),
+                                path = key.path,
+                                reveal = key.reveal,
+                            )
+                        }
+
+                        entry<Screen.WorkspaceReader> { key ->
+                            WorkspaceReaderPage(
+                                id = key.id,
+                                area = WorkspaceStorageArea.valueOf(key.area),
+                                path = key.path,
+                            )
+                        }
+
+                        entry<Screen.WorkspaceDeviceDirectory> { key ->
+                            WorkspaceDeviceDirectoryPage(key.id, onEditingChanged = ::reportAssistiveDeviceEditing)
+                        }
+
+                        entry<Screen.WorkspaceLanSync> { key ->
+                            WorkspaceLanSyncPage(key.id)
+                        }
+
+                        entry<Screen.SkillDetail> { key ->
+                            SkillDetailPage(skillName = key.skillName)
+                        }
+
+                        entry<Screen.MessageSearch> {
+                            SearchPage()
+                        }
+
+                        entry<Screen.Stats> {
+                            StatsPage()
+                        }
+                    }.withDestinations()
+                    TabletLayout(tablet) {
+                        NavDisplay(
+                            backStack = backStack,
+                            sceneStrategies = if (tablet.wide && !tablet.shown) {
+                                listOf(DirectoryStrategy)
+                            } else emptyList(),
+                            entryDecorators = listOf(
+                                rememberSaveableStateHolderNavEntryDecorator(),
+                                rememberViewModelStoreNavEntryDecorator(),
+                            ),
+                            modifier = Modifier.fillMaxSize(),
+                            onBack = navigator::popBackStack,
+                            transitionSpec = {
+                                if (tablet.enabled) {
+                                    slideInHorizontally(androidx.compose.animation.core.tween(200)) { it / 30 } +
+                                        fadeIn(androidx.compose.animation.core.tween(160)) togetherWith
+                                        fadeOut(androidx.compose.animation.core.tween(180))
+                                } else if (backStack.size == 1) fadeIn() togetherWith fadeOut()
+                                else {
+                                    slideInHorizontally { it } togetherWith
+                                        slideOutHorizontally { -it / 2 } + scaleOut(targetScale = 0.7f) + fadeOut()
+                                }
+                            },
+                            popTransitionSpec = {
+                                if (tablet.enabled) {
+                                    fadeIn(androidx.compose.animation.core.tween(190)) togetherWith
+                                        slideOutHorizontally(androidx.compose.animation.core.tween(190)) { it / 28 } +
+                                        fadeOut(androidx.compose.animation.core.tween(180))
+                                } else slideInHorizontally { -it / 2 } + scaleIn(initialScale = 0.7f) + fadeIn() togetherWith
+                                    slideOutHorizontally { it }
+                            },
+                            predictivePopTransitionSpec = {
+                                slideInHorizontally { -it / 2 } + scaleIn(initialScale = 0.7f) + fadeIn() togetherWith
+                                    slideOutHorizontally { it }
+                            },
+                            entryProvider = destinations,
+                        )
+                    }
                     if (pendingReceipt == null && !showUndoRestartDialog && migrationState !is MigrationState.Migrating) {
                         org.koin.compose.koinInject<me.rerere.rikkihub.service.ChatService>().work?.let {
                             me.rerere.rikkihub.ui.pages.chat.WorkRecoveryDialog(it)
@@ -1206,6 +1238,16 @@ sealed interface Screen : NavKey {
 
     @Serializable
     data class ShareHandler(val text: String, val streamUri: String? = null) : Screen
+
+    @Serializable
+    data class Work(
+        val tab: String = "home",
+        val conversationId: String? = null,
+        val target: String? = null,
+        val id: String? = null,
+        val extra: String? = null,
+        val query: String = "",
+    ) : Screen
 
     @Serializable
     data object History : Screen

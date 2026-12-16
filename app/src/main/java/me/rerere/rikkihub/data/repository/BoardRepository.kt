@@ -58,6 +58,8 @@ data class BoardView(
     val blobs: Map<String, String>,
     /** The head moved elsewhere (another conversation or a manual edit) since the user last looked. */
     val updatedElsewhere: Boolean,
+    /** The path used to resolve this revision. The live conversation can already be on another branch. */
+    val resolvedPath: List<String> = emptyList(),
 )
 
 sealed interface CommitOnHeadResult {
@@ -161,6 +163,7 @@ class BoardRepository(private val dao: BoardDAO, private val assetRoot: File) {
                 revision = revision,
                 snapshot = snapshot,
                 blobs = loadBlobs(boardId, snapshot.panels),
+                resolvedPath = path,
                 updatedElsewhere = head != null && head != revisionId && head != session?.seenHeadRevisionId &&
                     refs.none { it.id == head },
             )
@@ -244,12 +247,14 @@ class BoardRepository(private val dao: BoardDAO, private val assetRoot: File) {
         pathMessageIds: List<String>,
         anchorMessageId: String?,
         source: BoardRevisionSource,
+        beforeCommit: suspend () -> Unit = {},
         buildOps: (latestBase: BoardRevisionEntity?, latestSnapshot: BoardSnapshot, latestBlobs: Map<String, String>) -> List<BoardOp>,
     ): BoardRevisionEntity = writeLock.withLock {
         val latestBase = resolveLocked(boardId, conversationId, pathMessageIds)
         val latestSnapshot = latestBase?.toSnapshot() ?: BoardSnapshot()
         val latestBlobs = loadBlobs(boardId, latestSnapshot.panels)
         val ops = buildOps(latestBase, latestSnapshot, latestBlobs)
+        beforeCommit()
         commitLocked(boardId, latestBase, latestSnapshot, latestBlobs, conversationId, anchorMessageId, source, ops)
     }
 
@@ -338,12 +343,14 @@ class BoardRepository(private val dao: BoardDAO, private val assetRoot: File) {
         pathMessageIds: List<String>,
         anchorMessageId: String?,
         source: BoardRevisionSource,
+        beforeCommit: suspend () -> Unit = {},
         buildOps: (latestBase: BoardRevisionEntity?, latestSnapshot: BoardSnapshot, latestBlobs: Map<String, String>) -> List<BoardOp>?,
     ): BoardRevisionEntity? = writeLock.withLock {
         val latestBase = resolveLocked(boardId, conversationId, pathMessageIds)
         val latestSnapshot = latestBase?.toSnapshot() ?: BoardSnapshot()
         val latestBlobs = loadBlobs(boardId, latestSnapshot.panels)
         val ops = buildOps(latestBase, latestSnapshot, latestBlobs)?.takeIf { it.isNotEmpty() } ?: return@withLock null
+        beforeCommit()
         commitLocked(boardId, latestBase, latestSnapshot, latestBlobs, conversationId, anchorMessageId, source, ops)
     }
 

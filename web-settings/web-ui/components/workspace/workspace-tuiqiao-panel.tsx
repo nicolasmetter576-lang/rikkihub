@@ -5,6 +5,7 @@ import { useTranslation } from "react-i18next";
 import { Link } from "react-router";
 import { toast } from "sonner";
 
+import { ReadingSurface } from "~/components/reading-surface";
 import { Button } from "~/components/ui/button";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "~/components/ui/sheet";
 import { copyTextToClipboard } from "~/lib/clipboard";
@@ -124,7 +125,7 @@ export function WorkspaceTuiqiaoPanel({
   return (
     <Sheet open={request !== null} onOpenChange={open => { if (!open) onClose(); }}>
       <SheetContent side="bottom" className="max-h-[85vh] overflow-y-auto" data-testid="tuiqiao-panel">
-        <div className="mx-auto flex w-full max-w-2xl flex-col gap-3 px-4 pb-4">
+        <div className="mx-auto flex min-h-0 w-full max-w-2xl flex-col gap-3 px-4 pb-4">
           <SheetHeader className="flex-row items-center gap-2 px-0 pr-10 pb-0">
             <SheetTitle className="flex-1">{t("tuiqiao.title")}</SheetTitle>
             <div role="radiogroup" aria-label={t("tuiqiao.mode")} className="flex overflow-hidden rounded-md border">
@@ -175,13 +176,15 @@ export function WorkspaceTuiqiaoPanel({
             </div>
           ) : null}
 
+          <ReadingSurface scene="edit" className="rw-writing flex min-h-0 flex-col rounded-md">
+          <div className="flex min-h-0 flex-col gap-3 overflow-y-auto">
           <button
             type="button"
-            className="rounded-md bg-muted px-3 py-2 text-left"
+            className="rw-original rounded-md bg-muted px-3 py-2 text-left"
             onClick={() => setOriginalExpanded(v => !v)}
           >
             <div className="text-xs text-muted-foreground">{t("tuiqiao.original")}</div>
-            <div className={cn("whitespace-pre-wrap text-sm", !originalExpanded && "line-clamp-4")} data-testid="tuiqiao-original">
+            <div className={cn("rw-body whitespace-pre-wrap text-sm", !originalExpanded && "line-clamp-4")} data-testid="tuiqiao-original">
               {prepared?.original ?? ""}
             </div>
           </button>
@@ -241,6 +244,8 @@ export function WorkspaceTuiqiaoPanel({
             );
           })}
 
+          </div>
+          </ReadingSurface>
           {overall.kind === "error" ? (
             <p role="alert" className="text-sm text-destructive" data-testid="tuiqiao-error">{errorText(overall.code, overall.message)}</p>
           ) : null}
@@ -311,7 +316,7 @@ function CandidateCard({ candidate, roleName, index, whyLabel, pressingLabel, on
       {/* 点按复制、长按替换：屏蔽系统长按菜单与文字选择；键盘 Enter 复制、Shift+Enter 替换。 */}
       <button
         type="button"
-        className="w-full select-none px-3 pt-2 text-left text-sm whitespace-pre-wrap [-webkit-touch-callout:none]"
+        className="rw-body w-full select-none px-3 pt-2 text-left text-sm whitespace-pre-wrap [-webkit-touch-callout:none]"
         data-testid={`tuiqiao-candidate-text-${index}`}
         onPointerDown={event => press.down(event)}
         onPointerMove={event => press.move(event)}

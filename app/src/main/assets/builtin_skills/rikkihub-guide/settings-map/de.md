@@ -7,6 +7,7 @@ A path reads: Einstellungen › <page> › <item>. `##` headings are the groups 
 
 - Design
   - Oberfläche
+  - Lesen und Schreiben
   - Symbolpaket
   - Symbole anpassen
   - Farbmodus
@@ -133,6 +134,7 @@ A path reads: Einstellungen › <page> › <item>. `##` headings are the groups 
 - CC-Tarnung
 - Cache-Keep-Alive
 - Arbeitsbereich-CLI
+  - CLI-Regeln prüfen
   - Standard-Genehmigung
   - Geteilte CLI-Laufzeit (Nur Chat)
   - Neuen Sitzungen den bisherigen Chat geben

@@ -9,6 +9,8 @@ import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import me.rerere.rikkihub.data.db.dao.NoteDAO
 import me.rerere.rikkihub.data.db.entity.NoteEntity
+import me.rerere.rikkihub.ui.pages.notes.NoteEditorState
+import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -92,8 +94,11 @@ class NoteRepositoryTest {
         assertEquals("independent", dao.getById(other.id)?.content)
         assertFalse("second" in dao.writes)
 
-        repository.delete(note.id)
+        val deletion = async { repository.delete(note.id) }
+        runCurrent()
+        assertFalse(deletion.isCompleted)
         releaseOldWrite.complete(Unit)
+        deletion.await()
         flush.await()
         assertEquals(listOf("first", "independent", "second"), dao.writes)
         assertNull(dao.getById(note.id))
@@ -119,6 +124,105 @@ class NoteRepositoryTest {
         assertNull(repository.currentNoteId.value)
     }
 
+    @Test
+    fun concurrentEditorsDoNotCoalesceOrReviveDeletedNotes() = runTest {
+        val repository = NoteRepository(MemoryNotes(), backgroundScope)
+        val id = repository.create("base").id
+        var stale = false
+        val first = { error("first edit should be accepted") }
+        repository.save(id, "A", expected = "base", conflict = first)
+        repository.save(id, "AA", expected = "A", conflict = first)
+        repository.save(id, "B", expected = "base") { stale = true }
+        assertEquals("AA", repository.getById(id)?.content)
+        assertTrue(stale)
+        repository.delete(id)
+        stale = false
+        repository.save(id, "C", expected = "AA") { stale = true }
+        assertNull(repository.getById(id))
+        assertTrue(stale)
+    }
+
+    @Test
+    fun closingWaitsForEveryKeystrokeAndUnchangedEditsDoNotOverwriteOtherWindows() = runTest {
+        val dao = MemoryNotes()
+        val repository = NoteRepository(dao, backgroundScope)
+        val note = repository.create("initial")
+        val editor = NoteEditorState(repository, note)
+        val other = NoteEditorState(repository, note)
+        val unblock = CompletableDeferred<Unit>()
+        dao.beforeUpdate = { if (it == "intermediate") unblock.await() }
+        editor.textState.setTextAndPlaceCursorAtEnd("intermediate")
+        val leaving = async { editor.finish() }
+        runCurrent()
+        assertFalse(leaving.isCompleted)
+        editor.textState.setTextAndPlaceCursorAtEnd("latest")
+        unblock.complete(Unit)
+        assertTrue(leaving.await())
+        assertEquals("latest", dao.getById(note.id)?.content)
+        other.textState.setTextAndPlaceCursorAtEnd("conflicting text")
+        assertFalse(other.finish())
+        assertTrue(other.conflict)
+        assertFalse(other.delete())
+        assertEquals("latest", dao.getById(note.id)?.content)
+        assertEquals("conflicting text", other.textState.text.toString())
+    }
+
+    @Test
+    fun forcedDisposalRetainsConflictingDraftUntilExplicitSaveAndNeverRecreatesDeletedNote() = runTest {
+        val dao = MemoryNotes()
+        val repository = NoteRepository(dao, backgroundScope)
+        val original = repository.create("before")
+        val editor = NoteEditorState(repository, original)
+        assertTrue(repository.delete(original.id, original.content, original.createdAt))
+        editor.textState.setTextAndPlaceCursorAtEnd("lost on disposal")
+        editor.release()
+        repository.flushAll()
+        assertNull(dao.getById(original.id))
+        val recovered = repository.conflicts.value.entries.single()
+        assertEquals("lost on disposal", recovered.value)
+        repository.saveConflict(recovered.key)
+        repository.saveConflict(recovered.key)
+        assertTrue(repository.conflicts.value.isEmpty())
+        assertEquals(1, dao.countAll())
+        assertNull(dao.getById(original.id))
+    }
+
+    @Test
+    fun conditionalDeleteCannotRemoveTextSavedInAnotherEditorOrAnotherGeneration() = runTest {
+        val dao = MemoryNotes()
+        val repository = NoteRepository(dao, backgroundScope)
+        val note = repository.create("initial")
+        val editor = NoteEditorState(repository, note)
+        repository.save(note.id, "someone else", expected = "initial")
+        assertFalse(editor.delete())
+        assertTrue(editor.conflict)
+        assertEquals("someone else", dao.getById(note.id)?.content)
+        val new = note.copy(createdAt = note.createdAt + 1)
+        dao.deleteById(note.id)
+        dao.insert(new)
+        assertFalse(repository.delete(note.id, note.content, note.createdAt))
+        val stale = NoteEditorState(repository, note)
+        stale.textState.setTextAndPlaceCursorAtEnd("wrong origin")
+        assertFalse(stale.finish())
+        assertEquals(new, dao.getById(note.id))
+    }
+
+    @Test
+    fun emptyEditorDoesNotCreateARowAndFirstSaveCanBeFollowedByAnEditOrDelete() = runTest {
+        val dao = MemoryNotes()
+        val repository = NoteRepository(dao, backgroundScope)
+        val blank = NoteEditorState(repository)
+        assertTrue(blank.finish())
+        assertEquals(0, dao.countAll())
+        blank.textState.setTextAndPlaceCursorAtEnd("first")
+        blank.flush()
+        blank.textState.setTextAndPlaceCursorAtEnd("second")
+        assertTrue(blank.finish())
+        assertEquals("second", dao.getById(blank.id)?.content)
+        assertTrue(blank.delete())
+        assertEquals(0, dao.countAll())
+    }
+
     private class MemoryNotes : NoteDAO {
         private val rows = mutableMapOf<String, NoteEntity>()
         val writes = mutableListOf<String>()
@@ -134,10 +238,19 @@ class NoteRepositoryTest {
             rows[id] = note.copy(content = content, updatedAt = updatedAt)
             return 1
         }
+        override suspend fun updateUnchanged(id: String, expected: String, content: String, updatedAt: Long, createdAt: Long?): Int {
+            if (rows[id]?.content != expected || createdAt != null && rows[id]?.createdAt != createdAt) return 0
+            return updateContentIfExists(id, content, updatedAt)
+        }
         override suspend fun updatePinned(id: String, pinned: Boolean) {
             rows[id]?.let { rows[id] = it.copy(pinned = pinned) }
         }
-        override suspend fun deleteById(id: String) { rows.remove(id) }
+        override suspend fun deleteById(id: String, expected: String?, createdAt: Long?): Int {
+            val current = rows[id] ?: return 0
+            if (expected != null && current.content != expected || createdAt != null && current.createdAt != createdAt) return 0
+            rows.remove(id)
+            return 1
+        }
         override suspend fun countAll() = rows.size
     }
 

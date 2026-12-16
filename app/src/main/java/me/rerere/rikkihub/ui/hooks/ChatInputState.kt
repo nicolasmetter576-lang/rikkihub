@@ -8,12 +8,16 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.text.TextRange
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkihub.data.cli.CliInput
+import me.rerere.rikkihub.service.DRAFT_QUOTE_PREFIX
 import kotlin.uuid.Uuid
 
 class ChatInputState {
     val textContent = TextFieldState()
-    internal var importedArguments: Pair<List<Uri>, String?>? = null
+    internal var importedArguments by mutableStateOf<Pair<List<Uri>, String?>?>(null)
     internal var savingSketch by mutableStateOf(false)
+    private var quoteInserted = false
+    internal val containsQuote get() = quoteInserted && DRAFT_QUOTE_PREFIX in textContent.text
     private var attachments by mutableStateOf(listOf<UIMessagePart>())
     private var materialTargets by mutableStateOf(emptyMap<String, String>())
     var messageContent: List<UIMessagePart>
@@ -44,6 +48,7 @@ class ChatInputState {
     private var editingAttachmentUrls: Set<String> = emptySet()
 
     fun clearInput() {
+        quoteInserted = false
         textContent.setTextAndPlaceCursorAtEnd("")
         messageContent = emptyList()
         editingMessage = null
@@ -55,7 +60,30 @@ class ChatInputState {
     fun isEditing() = editingMessage != null
 
     fun setMessageText(text: String) {
+        quoteInserted = false
         textContent.setTextAndPlaceCursorAtEnd(text)
+    }
+
+    internal fun insertQuote(text: String, cli: Boolean): Boolean {
+        if (isEditing() || text.isEmpty()) return false
+        val input = textContent.text
+        if (cli && CliInput.hasCommandHead(input.toString())) return false
+        val end = textContent.selection.max
+        val position = if (end in 1 until input.length && input[end - 1].isHighSurrogate() && input[end].isLowSurrogate()) {
+            end + 1
+        } else end
+        val quote = buildString {
+            if (position > 0 && input[position - 1] != '\n') append('\n')
+            append(DRAFT_QUOTE_PREFIX)
+            append(text.replace("\n", "\n" + DRAFT_QUOTE_PREFIX))
+            if (position == input.length || input[position] != '\n') append('\n')
+        }
+        textContent.edit {
+            replace(position, position, quote)
+            selection = TextRange(position + quote.length)
+        }
+        quoteInserted = true
+        return true
     }
 
     fun insertTextAtSelection(text: String) {
@@ -78,6 +106,7 @@ class ChatInputState {
     }
 
     fun setContents(contents: List<UIMessagePart>) {
+        quoteInserted = false
         materialTargets = emptyMap()
         val lastTextIndex = contents.indexOfLast { it is UIMessagePart.Text }
         val text = if (lastTextIndex >= 0) {

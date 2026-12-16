@@ -1,10 +1,11 @@
 package me.rerere.rikkihub.ui.components.ai
 
 import android.net.Uri
-import android.util.Log
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -30,7 +31,13 @@ import me.rerere.rikkihub.ui.context.LocalNavController
 import me.rerere.rikkihub.ui.context.LocalToaster
 import me.rerere.rikkihub.ui.pages.files.FileManagerPicks
 import me.rerere.rikkihub.Screen
-import androidx.lifecycle.compose.LifecycleResumeEffect
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
+import androidx.core.net.toUri
+import me.rerere.rikkihub.data.model.localFileUrls
+import java.io.Serializable
 import me.rerere.rikkihub.ui.hooks.ChatInputState
 import org.koin.compose.koinInject
 import java.io.File
@@ -49,24 +56,23 @@ internal data class ChatAttachmentPickerActions(
     val onSketch: () -> Unit,
 )
 
+private data class AttachmentRequest(
+    val recipient: String,
+    val type: String,
+    val id: String = Uuid.random().toString(),
+) : Serializable
+
 @Composable
 internal fun rememberChatAttachmentPickerActions(
     inputState: ChatInputState,
     setting: Settings,
-    /** Stable per chat: files picked in the file manager come back under this key. */
-    fileManagerRequest: String,
+    owner: ViewModel,
+    recipient: String?,
     onAttachmentAdded: () -> Unit,
 ): ChatAttachmentPickerActions {
     val context = LocalContext.current
     val navController = LocalNavController.current
     val fileManagerPicks: FileManagerPicks = koinInject()
-    LifecycleResumeEffect(fileManagerRequest) {
-        fileManagerPicks.take(fileManagerRequest)?.let { parts ->
-            inputState.messageContent += parts
-            onAttachmentAdded()
-        }
-        onPauseOrDispose {}
-    }
     val resources = LocalResources.current
     val toaster = LocalToaster.current
     val filesManager: FilesManager = koinInject()
@@ -74,143 +80,164 @@ internal fun rememberChatAttachmentPickerActions(
     val cameraPermission = rememberPermissionState(PermissionCamera)
     PermissionManager(permissionState = cameraPermission)
 
-    suspend fun consumeCroppedImage(croppedUri: Uri) {
-        val files = withContext(Dispatchers.IO) {
-            filesManager.createChatFilesByContents(listOf(croppedUri))
-        }
-        if (files.isEmpty()) throw IOException(resources.getString(R.string.chat_crop_save_failed))
-        withContext(Dispatchers.Main) {
-            inputState.addImages(files)
-            onAttachmentAdded()
+    val latestRecipient by rememberUpdatedState(recipient)
+    val latestAdded by rememberUpdatedState(onAttachmentAdded)
+    var external by rememberSaveable { mutableStateOf<AttachmentRequest?>(null) }
+    var cropping by rememberSaveable { mutableStateOf<AttachmentRequest?>(null) }
+    var manager by rememberSaveable { mutableStateOf<AttachmentRequest?>(null) }
+
+    fun matches(request: AttachmentRequest): Boolean {
+        if (request.recipient == latestRecipient) return true
+        toaster.show(resources.getString(R.string.tablet_picker_changed), type = ToastType.Warning)
+        return false
+    }
+
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val requests = fileManagerPicks.chat
+    manager?.let { target ->
+        LaunchedEffect(target, lifecycle) {
+            lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                val parts = requests.await(target.id)
+                if (manager == target) manager = null
+                if (parts == null) return@repeatOnLifecycle
+                if (matches(target)) {
+                    inputState.messageContent += parts
+                    latestAdded()
+                } else filesManager.deleteChatFiles(parts.localFileUrls().map { it.toUri() })
+            }
         }
     }
 
+    suspend fun attach(request: AttachmentRequest, copy: suspend () -> List<Uri>) {
+        if (!matches(request)) return
+        var copied = emptyList<Uri>()
+        var accepted = false
+        try {
+            withContext(Dispatchers.IO) { copied = copy() }
+            if (copied.isEmpty()) throw IOException(resources.getString(R.string.chat_crop_save_failed))
+            if (!matches(request)) return
+            when (request.type) {
+                "audio/*" -> inputState.addAudios(copied)
+                "video/*" -> inputState.addVideos(copied)
+                else -> inputState.addImages(copied)
+            }
+            accepted = true
+            latestAdded()
+        } finally {
+            if (!accepted && copied.isNotEmpty()) filesManager.deleteChatFiles(copied)
+        }
+    }
+
+    fun addSelection(request: AttachmentRequest, copy: suspend () -> List<Uri>) {
+        scope.launch {
+            try {
+                attach(request, copy)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                toaster.show(error.message ?: resources.getString(R.string.chat_crop_save_failed), type = ToastType.Error)
+            }
+        }
+    }
+
+    val launchCrop = useCropLauncher(onCroppedImageReady = { uri ->
+        val target = cropping
+        if (target != null) {
+            attach(target) { filesManager.createChatFilesByContents(listOf(uri)) }
+            if (cropping == target) cropping = null
+        }
+    })
     var cameraOutputUri by rememberSaveable { mutableStateOf<Uri?>(null) }
     var cameraOutputFile by rememberSaveable { mutableStateOf<File?>(null) }
-    val launchCameraCrop = useCropLauncher(onCroppedImageReady = ::consumeCroppedImage)
-    val cameraLauncher = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { captureSuccessful ->
-        val capturedUri = cameraOutputUri
-        val outputFile = cameraOutputFile
-        // Transfer only this capture's temporary to the crop request; never read a
-        // mutable camera pointer later when a newer capture could have replaced it.
+    val cameraLauncher = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { successful ->
+        val request = external?.takeIf { it.type == "camera" } ?: return@rememberLauncherForActivityResult
+        external = null
+        val captured = cameraOutputUri
+        val temporary = cameraOutputFile
         cameraOutputFile = null
         cameraOutputUri = null
-        if (captureSuccessful && capturedUri != null) {
-            if (setting.displaySetting.skipCropImage) {
-                scope.launch(start = CoroutineStart.UNDISPATCHED) {
-                    try {
-                        consumeCroppedImage(capturedUri)
-                    } catch (error: CancellationException) {
-                        throw error
-                    } catch (error: Exception) {
-                        toaster.show(error.message ?: resources.getString(R.string.chat_crop_save_failed), type = ToastType.Error)
-                    } finally {
-                        withContext(NonCancellable + Dispatchers.IO) {
-                            deleteOwnedCameraFile(context.cacheDir, outputFile?.path)
-                        }
-                    }
-                }
-            } else {
-                launchCameraCrop(capturedUri, outputFile)
-            }
+        if (successful && captured != null && matches(request) && !setting.displaySetting.skipCropImage) {
+            cropping = request
+            launchCrop(captured, temporary)
         } else {
             scope.launch(start = CoroutineStart.UNDISPATCHED) {
-                withContext(NonCancellable + Dispatchers.IO) {
-                    deleteOwnedCameraFile(context.cacheDir, outputFile?.path)
+                try {
+                    if (successful && captured != null) {
+                        attach(request) { filesManager.createChatFilesByContents(listOf(captured)) }
+                    }
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (error: Exception) {
+                    toaster.show(error.message ?: resources.getString(R.string.chat_crop_save_failed), type = ToastType.Error)
+                } finally {
+                    withContext(NonCancellable + Dispatchers.IO) {
+                        deleteOwnedCameraFile(context.cacheDir, temporary?.path)
+                    }
                 }
             }
         }
     }
-    val onTakePicture: () -> Unit = {
-        if (cameraPermission.allRequiredPermissionsGranted) {
-            cameraOutputFile = context.cacheDir.resolve("camera_${Uuid.random()}.jpg")
-            cameraOutputUri = FileProvider.getUriForFile(
-                context, "${context.packageName}.fileprovider", cameraOutputFile!!
-            )
-            cameraLauncher.launch(cameraOutputUri!!)
-        } else {
-            cameraPermission.requestPermissions()
+    val mediaPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetMultipleContents()) { uris ->
+        val request = external?.takeIf { it.type != "camera" } ?: return@rememberLauncherForActivityResult
+        external = null
+        if (uris.isEmpty() || !matches(request)) return@rememberLauncherForActivityResult
+        if (request.type == "image/*" && !setting.displaySetting.skipCropImage && uris.size == 1) {
+            cropping = request
+            launchCrop(uris.single(), null)
+        } else addSelection(request) { filesManager.createChatFilesByContents(uris) }
+    }
+
+    fun launch(type: String) {
+        if (external != null || recipient == null) return
+        external = AttachmentRequest(recipient, type)
+        try {
+            if (type == "camera") {
+                cameraOutputFile = context.cacheDir.resolve("camera_${Uuid.random()}.jpg")
+                cameraOutputUri = FileProvider.getUriForFile(
+                    context, "${context.packageName}.fileprovider", cameraOutputFile!!
+                )
+                cameraLauncher.launch(cameraOutputUri!!)
+            } else mediaPicker.launch(type)
+        } catch (error: Exception) {
+            external = null
+            deleteOwnedCameraFile(context.cacheDir, cameraOutputFile?.path)
+            cameraOutputFile = null
+            cameraOutputUri = null
+            throw error
         }
     }
 
-    val launchImageCrop = useCropLauncher(onCroppedImageReady = ::consumeCroppedImage)
-    val imagePickerLauncher =
-        rememberLauncherForActivityResult(ActivityResultContracts.GetMultipleContents()) { selectedUris ->
-            if (selectedUris.isNotEmpty()) {
-                Log.d("ImagePickButton", "Selected URIs: $selectedUris")
-                if (setting.displaySetting.skipCropImage) {
-                    scope.launch(Dispatchers.IO) {
-                        val files = filesManager.createChatFilesByContents(selectedUris)
-                        withContext(Dispatchers.Main) {
-                            inputState.addImages(files)
-                            onAttachmentAdded()
-                        }
-                    }
-                } else if (selectedUris.size == 1) {
-                    // The crop launcher owns copying/probing/HEIF preparation on IO,
-                    // so input suffix and alpha policy no longer depend on a fake .jpg name.
-                    launchImageCrop(selectedUris.first(), null)
-                } else {
-                    scope.launch(Dispatchers.IO) {
-                        val files = filesManager.createChatFilesByContents(selectedUris)
-                        withContext(Dispatchers.Main) {
-                            inputState.addImages(files)
-                            onAttachmentAdded()
-                        }
-                    }
-                }
-            } else {
-                Log.d("ImagePickButton", "No images selected")
-            }
-        }
-
-    val videoPickerLauncher =
-        rememberLauncherForActivityResult(ActivityResultContracts.GetMultipleContents()) { selectedUris ->
-            if (selectedUris.isNotEmpty()) {
-                scope.launch(Dispatchers.IO) {
-                    val files = filesManager.createChatFilesByContents(selectedUris)
-                    withContext(Dispatchers.Main) {
-                        inputState.addVideos(files)
-                        onAttachmentAdded()
-                    }
-                }
-            }
-        }
-
-    val audioPickerLauncher =
-        rememberLauncherForActivityResult(ActivityResultContracts.GetMultipleContents()) { selectedUris ->
-            if (selectedUris.isNotEmpty()) {
-                scope.launch(Dispatchers.IO) {
-                    val files = filesManager.createChatFilesByContents(selectedUris)
-                    withContext(Dispatchers.Main) {
-                        inputState.addAudios(files)
-                        onAttachmentAdded()
-                    }
-                }
-            }
-        }
-
-    var showSketch by remember { mutableStateOf(false) }
-    if (showSketch) {
+    var sketch by remember { mutableStateOf<AttachmentRequest?>(null) }
+    sketch?.let { request ->
         SketchDialog(
-            onDismiss = { showSketch = false },
+            onDismiss = { sketch = null },
             onConfirm = { result ->
-                showSketch = false
-                scope.launch {
-                    inputState.addImages(listOfNotNull(filesManager.createChatFileBySketch(result)))
-                    onAttachmentAdded()
-                }
+                sketch = null
+                addSelection(request) { listOfNotNull(filesManager.createChatFileBySketch(result)) }
             },
         )
     }
-
     return ChatAttachmentPickerActions(
-        onTakePicture = onTakePicture,
-        onPickImage = { imagePickerLauncher.launch("image/*") },
-        onPickVideo = { videoPickerLauncher.launch("video/*") },
-        onPickAudio = { audioPickerLauncher.launch("audio/*") },
-        onPickFile = { navController.navigate(Screen.FileManager(pickRequest = fileManagerRequest)) },
-        onSketch = { showSketch = true },
+        onTakePicture = {
+            if (cameraPermission.allRequiredPermissionsGranted) launch("camera")
+            else cameraPermission.requestPermissions()
+        },
+        onPickImage = { launch("image/*") },
+        onPickVideo = { launch("video/*") },
+        onPickAudio = { launch("audio/*") },
+        onPickFile = {
+            if (recipient != null) {
+                val id = requests.open()
+                owner.addCloseable("chat-attachments") {
+                    requests.take(id)?.let { parts ->
+                        filesManager.deleteChatFiles(parts.localFileUrls().map { it.toUri() })
+                    }
+                }
+                manager = AttachmentRequest(recipient, "file", id)
+                navController.navigate(Screen.FileManager(pickRequest = id))
+            }
+        },
+        onSketch = { if (recipient != null) sketch = AttachmentRequest(recipient, "sketch") },
     )
 }
 

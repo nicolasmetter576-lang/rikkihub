@@ -9,6 +9,7 @@ import { CollaborationSettingsDialog } from "~/components/collaboration-settings
 import { CompressReviewDialog } from "~/components/compress-dialog";
 import { ContextManager, type ContextTarget } from "~/components/context-manager";
 import { CompanionComposer, emptyDraft, type CompanionDraft } from "~/components/companion-composer";
+import { ReadingSurface } from "~/components/reading-surface";
 import Markdown from "~/components/markdown/markdown";
 import { SubagentPreview } from "~/components/message/parts/tool-part";
 import { SpecialistMemoryReviews } from "~/components/specialist-memory-reviews";
@@ -91,7 +92,9 @@ export function CompanionDraftProvider({ children }: React.PropsWithChildren) {
   return <DraftContext.Provider value={state}>{children}</DraftContext.Provider>;
 }
 
-export function CompanionFrame({ controller: c, children }: React.PropsWithChildren<{ controller: CompanionController }>) {
+export function CompanionFrame({ controller: c, assistantId, children }: React.PropsWithChildren<{
+  controller: CompanionController; assistantId?: string;
+}>) {
   const { t } = useTranslation("page");
   const frame = React.useRef<HTMLDivElement>(null);
   const [width, setWidth] = React.useState(0);
@@ -107,7 +110,7 @@ export function CompanionFrame({ controller: c, children }: React.PropsWithChild
   const drawer = width >= 620 && width < 940;
   const id = c.id;
   const content = c.open && id ? (
-    <CompanionPanel key={id} c={c} draft={drafts[id] ?? emptyDraft}
+    <CompanionPanel key={id} c={c} assistantId={assistantId} draft={drafts[id] ?? emptyDraft}
       update={(value, expected = drafts[id]) => setDrafts((all) => {
         // An upload or file read can finish after the user has resumed editing this chat.
         if (all[id] !== expected) return all;
@@ -426,7 +429,7 @@ function HistoryRow({ message: m, c, inspect }: { message: Message; c: Companion
     );
   }
   return (
-    <article className={cn("min-w-0 rounded-xl p-3 text-sm", m.kind === "USER" ? "ml-6 bg-muted" : "border bg-card")}>
+    <article data-reading-message className={cn("min-w-0 rounded-xl p-3 text-sm", m.kind === "USER" ? "ml-6 bg-muted" : "border bg-card")}>
       <header className="mb-1 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
         <strong>{m.kind === "USER"
           ? t(`companion.sources.${m.source}`, { defaultValue: t("companion.request") })
@@ -435,7 +438,7 @@ function HistoryRow({ message: m, c, inspect }: { message: Message; c: Companion
         {m.status && m.status !== "DONE" && <span>{t(`companion.state.${m.status}`, { defaultValue: m.status })}</span>}
         {m.kind === "STEWARD" && <Button size="xs" variant="ghost" onClick={() => inspect(m.id)}>{t("context.records")}</Button>}
       </header>
-      {m.text && <p className="whitespace-pre-wrap break-words">{m.text}</p>}
+      {m.text && <p className="rw-body whitespace-pre-wrap break-words">{m.text}</p>}
       {!m.text && !!m.toolCount && !m.tasks.length &&
         <p className="text-muted-foreground">{t("companion.toolCount", { count: m.toolCount })}</p>}
       {m.images > 0 && (
@@ -741,7 +744,8 @@ function CompanionHistory({ c, data, visible, scroller, follow, inspect }: {
   </>;
 }
 
-function CompanionPanel({ c, draft, update }: {
+function CompanionPanel({ c, assistantId, draft, update }: {
+  assistantId?: string;
   c: CompanionController; draft: CompanionDraft; update: (draft: CompanionDraft, expected?: CompanionDraft) => void;
 }) {
   const { t } = useTranslation("page");
@@ -796,6 +800,7 @@ function CompanionPanel({ c, draft, update }: {
         </Button>
       </div>
       {data?.activity && <CompanionProgress c={c} activity={data.activity} />}
+      <ReadingSurface scene={data && showHistory ? "chat" : undefined} className="rw-companion flex min-h-0 flex-1 flex-col">
       <div ref={scroller} onScroll={(event) => {
         const el = event.currentTarget;
         follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 70;
@@ -841,13 +846,14 @@ function CompanionPanel({ c, draft, update }: {
           </>}
         </>}
       </div>
+      </ReadingSurface>
       <SpecialistMemoryReviews c={c} />
       {context && c.id && data && <ContextManager key={data.identity} conversationId={c.id}
         target={context} busy={active || c.busy} close={() => setContext(undefined)}
         draft={!draft.material && draft.text.trim() && draft.recipient?.identity === data.identity
           ? [{ type: "text", text: draft.text }] : []}
         onCompress={data.canCompress ? () => { setContext(undefined); void c.submit({ action: "compress" }); } : undefined} />}
-      {data && companion && <CompanionComposer c={c} data={data} draft={draft} update={update}
+      {data && companion && <CompanionComposer c={c} assistantId={assistantId} data={data} draft={draft} update={update}
         onSent={() => { follow.current = true; }} />}
       {c.id && <CollaborationSettingsDialog id={c.id} scope="conversations" onMaterials={c.openMaterials} open={settings} onOpenChange={setSettings} />}
     </div>

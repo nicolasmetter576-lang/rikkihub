@@ -1,0 +1,153 @@
+package me.rerere.rikkihub.ui.pages.chat
+
+import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.LayoutDirection
+import kotlin.uuid.Uuid
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
+import kotlinx.coroutines.runBlocking
+import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkihub.data.cli.CliInput
+import me.rerere.rikkihub.data.model.CollaborationMode
+import me.rerere.rikkihub.service.MessageQueue
+import me.rerere.rikkihub.service.QueuedMessage
+import me.rerere.rikkihub.ui.components.ai.TabletComposerActions
+import me.rerere.rikkihub.ui.hooks.ChatInputState
+import me.rerere.rikkihub.ui.pages.files.FileManagerPicks
+import org.junit.Assert.*
+import org.junit.Test
+
+class TabletDraftTest {
+    @Test fun roleDraftsAndDirectAttachmentsRemainSeparate() = runBlocking {
+        val draft = ChatDraft(this, ChatDraft.Owner(Uuid.random(), Uuid.random(), 0))
+        val only = UIMessagePart.Image("file:///private.png")
+        draft.main.messageContent = listOf(only, UIMessagePart.Image("file:///ordinary.png"))
+        draft.main.targetMaterial(only, "old-runtime")
+        draft.material.destination = MaterialRecipient("agent", "target", "Helper")
+        draft.material.instructions = "Review material"
+        draft.companion(CollaborationMode.FUSION, "editor").setMessageText("Editing")
+        draft.companion(CollaborationMode.TRINE, null).setMessageText("Management")
+        assertTrue(draft.companion(CollaborationMode.FUSION, "other").isEmpty())
+        assertEquals("Editing", draft.companion(CollaborationMode.FUSION, "editor").textContent.text.toString())
+        assertEquals("Management", draft.companion(CollaborationMode.TRINE, null).textContent.text.toString())
+        assertEquals(listOf(only), draft.main.directAttachments)
+        assertEquals("old-runtime", draft.main.materialTarget(only))
+        assertEquals(listOf(UIMessagePart.Image("file:///ordinary.png")), draft.main.getContents())
+        assertEquals(setOf("file:///private.png", "file:///ordinary.png"), draft.main.draftAttachmentFileUrls().toSet())
+        assertEquals("target", draft.material.destination?.key)
+        assertTrue(draft.hasContent())
+    }
+
+    @Test fun quoteFollowsReversedSelectionAndDoesNotConsumeAttachments() {
+        val state = ChatInputState()
+        state.setMessageText("前文🌊尾")
+        state.textContent.edit { selection = TextRange(4, 1) }
+        val image = UIMessagePart.Image("file:///unsent.png")
+        state.messageContent = listOf(image)
+        state.targetMaterial(image, "recipient")
+        assertTrue(state.insertQuote("一句  \r\n/compact", cli = true))
+        val inserted = "前文🌊\n> 一句  \r\n> /compact\n"
+        assertEquals(inserted + "尾", state.textContent.text.toString())
+        assertEquals(TextRange(inserted.length), state.textContent.selection)
+        assertEquals(listOf(image), state.directAttachments)
+        assertEquals(listOf(UIMessagePart.Text(inserted + "尾")), state.getContents())
+        assertTrue(state.containsQuote)
+        state.clearInput()
+        assertFalse(state.containsQuote)
+    }
+
+    @Test fun quoteCannotChangeACommandOrAHistoricalEdit() {
+        val state = ChatInputState()
+        for (command in listOf(" /login", "\n/compact next", " !", "/plan")) {
+            state.setMessageText(command)
+            assertFalse(command, state.insertQuote("quoted", cli = true))
+            assertEquals(command, state.textContent.text.toString())
+        }
+        state.setMessageText("original")
+        state.editingMessage = Uuid.random()
+        assertFalse(state.insertQuote("no", cli = false))
+        assertEquals("original", state.textContent.text.toString())
+    }
+
+    @Test fun quotingCommandSyntaxRemainsTextAcrossQueueEditAndRequeue() {
+        val state = ChatInputState()
+        assertTrue(state.insertQuote("!example\n/plan this", cli = true))
+        val queue = MessageQueue()
+        queue.enqueue(QueuedMessage(parts = state.getContents(), containsQuote = state.containsQuote))
+        state.clearInput()
+        val first = queue.takeNext()!!
+        queue.returnToFront(first)
+        queue.beginEdit(first.id)
+        queue.finishEdit(first.id, first.parts + UIMessagePart.Text("extra"))
+        val next = queue.takeNext()!!
+        assertTrue(next.containsQuote)
+        assertFalse(next.literalInput)
+        assertFalse(CliInput.hasCommandHead((next.parts.first() as UIMessagePart.Text).text))
+        assertTrue(CliInput.promotedCommand(next.parts, listOf(UIMessagePart.Text("/plan this"))))
+        assertFalse(CliInput.promotedCommand(next.parts, next.parts))
+    }
+
+    @Test fun clearedOrReplacedQuotesDoNotChangeTheNextDraftOrQueueItem() {
+        val state = ChatInputState()
+        state.insertQuote("first", cli = true)
+        state.textContent.setTextAndPlaceCursorAtEnd("")
+        assertFalse(state.containsQuote)
+        state.textContent.setTextAndPlaceCursorAtEnd("second")
+        assertFalse(state.containsQuote)
+        state.insertQuote("updated", cli = true)
+        state.appendText("further text")
+        assertTrue(state.containsQuote)
+        val queue = MessageQueue()
+        val item = QueuedMessage(parts = state.getContents(), containsQuote = state.containsQuote)
+        queue.enqueue(item)
+        queue.beginEdit(item.id)
+        queue.finishEdit(item.id)
+        assertTrue(queue.peekNext()!!.containsQuote)
+        queue.beginEdit(item.id)
+        queue.finishEdit(item.id, listOf(UIMessagePart.Text("new draft")))
+        assertFalse(queue.takeNext()!!.containsQuote)
+        state.setMessageText("> separate shortcut")
+        assertFalse(state.containsQuote)
+    }
+
+    @Test fun onlyOnePickerResultCanBeAcceptedAndCancellationIsIsolated() = runBlocking {
+        val requests = FileManagerPicks.Requests<String>()
+        val old = requests.open()
+        val current = requests.open()
+        val waiting = async(start = CoroutineStart.UNDISPATCHED) { requests.await(current) }
+        assertNull(requests.take(old))
+        assertFalse(requests.put(old, "stale"))
+        assertTrue(requests.put(current, "first"))
+        assertFalse(requests.put(current, "second"))
+        assertEquals("first", waiting.await())
+        assertFalse(requests.put(current, "duplicate"))
+        assertNull(requests.await(current))
+    }
+
+    @Test fun actionsUseThePhysicalRightAndRespectWidthsWithRecordingAndStop() {
+        for (direction in LayoutDirection.entries) {
+            for (sizes in listOf(
+                intArrayOf(48,48,48,48,48,48,36,38),
+                intArrayOf(48,48,48,48,48,38,38),
+                intArrayOf(48,48,48,48,48,48,127),
+                intArrayOf(48,48,48,48,48,38),
+            )) {
+                for (width in listOf(sizes.sum(), 517, 899)) {
+                    val positions = IntArray(sizes.size)
+                    with(TabletComposerActions) { Density(1f).arrange(width, sizes, direction, positions) }
+                    assertEquals(width, positions.last() + sizes.last())
+                    assertTrue(positions.first() >= 0)
+                    for (i in 1..sizes.lastIndex) {
+                        val gap = positions[i] - positions[i-1] - sizes[i-1]
+                        assertTrue("$direction at $width gap #$i", gap in 0..14)
+                        if (width > 500 && sizes[i] <= 48) {
+                            assertEquals(50, gap + (sizes[i] + sizes[i-1]) / 2)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

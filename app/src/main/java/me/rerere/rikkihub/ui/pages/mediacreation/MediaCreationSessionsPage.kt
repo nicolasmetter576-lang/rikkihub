@@ -11,15 +11,17 @@ import androidx.compose.material3.CircularProgressIndicator
 import me.rerere.rikkihub.ui.theme.LocalFinishes
 import me.rerere.rikkihub.ui.components.ui.AppTopBar
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItemDefaults
@@ -71,7 +73,7 @@ fun MediaCreationSessionsPage(vm: MediaCreationSessionsVM = koinViewModel()) {
     val sessions by vm.sessions.collectAsStateWithLifecycle()
     var renaming by remember { mutableStateOf<MediaCreationSession?>(null) }
     var deleting by remember { mutableStateOf<MediaCreationSession?>(null) }
-    val listState = rememberLazyListState()
+    val listState = rememberLazyGridState()
     // 列表滚动后把按钮收成只剩图标，少挡一点内容
     val fabExpanded by remember { derivedStateOf { listState.firstVisibleItemIndex == 0 } }
 
@@ -104,19 +106,19 @@ fun MediaCreationSessionsPage(vm: MediaCreationSessionsVM = koinViewModel()) {
         },
         containerColor = LocalFinishes.current.linen,
     ) { innerPadding ->
-        LazyColumn(
+        if (sessions?.isEmpty() == true) {
+            Box(Modifier.fillMaxSize().padding(innerPadding), contentAlignment = Alignment.Center) {
+                EmptySessionsState(Modifier.padding(horizontal = 20.dp))
+            }
+        } else LazyVerticalGrid(
+            columns = GridCells.Adaptive(352.dp),
             modifier = Modifier.fillMaxSize(),
             state = listState,
             // 底部留出悬浮按钮的位置，最后一项的菜单才点得到
             contentPadding = innerPadding + PaddingValues(start = 12.dp, top = 8.dp, end = 12.dp, bottom = 76.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            if (sessions?.isEmpty() == true) {
-                item {
-                    EmptySessionsState(modifier = Modifier.fillParentMaxHeight(0.7f))
-                }
-            }
-
             items(sessions.orEmpty(), key = { it.id.toString() }) { session ->
                 SessionItem(
                     session = session,

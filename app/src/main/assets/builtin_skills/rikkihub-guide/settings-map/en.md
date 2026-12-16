@@ -7,6 +7,7 @@ A path reads: Settings › <page> › <item>. `##` headings are the groups on th
 
 - Theme
   - Interface
+  - Reading and writing
   - Icon pack
   - Customize icons
   - Color Mode
@@ -133,6 +134,7 @@ A path reads: Settings › <page> › <item>. `##` headings are the groups on th
 - CC Disguise Config
 - Cache keep-alive
 - Workspace CLI
+  - Check CLI rules
   - Default approval mode
   - Shared CLI runtime (pure chat)
   - Give new sessions the earlier chat

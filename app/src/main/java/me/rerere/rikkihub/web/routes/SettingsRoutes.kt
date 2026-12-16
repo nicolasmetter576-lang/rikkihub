@@ -132,10 +132,9 @@ fun Route.settingsRoutes(
                 throw BadRequestException("lorebookIds contains unknown lorebook id")
             }
 
-            val validQuickMessageIds = settings.quickMessages.map { it.id }.toSet()
             val requestedQuickMessageIds =
-                request.quickMessageIds.map { it.toUuid("quickMessageIds") }.toSet()
-            if (!validQuickMessageIds.containsAll(requestedQuickMessageIds)) {
+                request.quickMessageIds?.map { it.toUuid("quickMessageIds") }?.toSet()
+            if (requestedQuickMessageIds != null && !settings.quickMessages.map { it.id }.toSet().containsAll(requestedQuickMessageIds)) {
                 throw BadRequestException("quickMessageIds contains unknown quick message id")
             }
 

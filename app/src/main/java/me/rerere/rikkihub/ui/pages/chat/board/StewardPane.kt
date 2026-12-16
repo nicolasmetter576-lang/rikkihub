@@ -79,6 +79,8 @@ import me.rerere.rikkihub.ui.components.ai.ChatInputTools
 import me.rerere.rikkihub.ui.components.ai.ChatModelButton
 import me.rerere.rikkihub.ui.components.ai.ChatSendButton
 import me.rerere.rikkihub.ui.components.ai.CompressReviewDialog
+import me.rerere.rikkihub.ui.theme.LocalReadingColors
+import me.rerere.rikkihub.ui.theme.ReadingTheme
 
 internal sealed interface StewardDisplayItem {
     val key: String
@@ -205,12 +207,12 @@ internal fun StewardPane(
                             icon = Glyphs.Companion,
                             contentDescription = null,
                             modifier = Modifier.size(28.dp),
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                            tint = LocalReadingColors.current?.ink ?: MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
                         )
                         Text(
                             text = if (legacyBoard) stringResource(R.string.board_steward_empty) else stringResource(R.string.collab_empty, companionTitle),
                             style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            color = LocalReadingColors.current?.ink ?: MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
                 }
@@ -218,11 +220,13 @@ internal fun StewardPane(
         } else {
             items(items, key = { it.key }) { item ->
                 when (item) {
-                    is StewardDisplayItem.Feed -> StewardFeedRow(
-                        item.message.toText(), onCopy = onCopy,
-                        roleChange = (item.message.parts.firstOrNull() as? UIMessagePart.Text)?.metadata
-                            ?.get(CompanionEngine.ROLE_CHANGE_KEY) == JsonPrimitive(true),
-                    )
+                    is StewardDisplayItem.Feed -> ReadingTheme(LocalReadingColors.current) {
+                        StewardFeedRow(
+                            item.message.toText(), onCopy = onCopy,
+                            roleChange = (item.message.parts.firstOrNull() as? UIMessagePart.Text)?.metadata
+                                ?.get(CompanionEngine.ROLE_CHANGE_KEY) == JsonPrimitive(true),
+                        )
+                    }
                     is StewardDisplayItem.UserRequest -> StewardUserRow(
                         text = item.message.toText(),
                         source = item.source,
@@ -416,32 +420,40 @@ private fun StewardUserRow(
                         else stringResource(R.string.collab_inbox),
                     modifier = Modifier.clickable(onClick = onOpenInbox).padding(vertical = 8.dp),
                     style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.tertiary,
+                    color = LocalReadingColors.current?.quote ?: MaterialTheme.colorScheme.tertiary,
                 )
             }
             Text(
                 text = sourceLabel,
                 style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                color = LocalReadingColors.current?.ink ?: MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
-        Surface(
-            shape = RoundedCornerShape(14.dp, 4.dp, 14.dp, 14.dp),
-            color = if (pending) MaterialTheme.colorScheme.surfaceContainerHigh else MaterialTheme.colorScheme.primaryContainer,
-            modifier = Modifier.widthIn(max = 310.dp),
-        ) {
-            SelectionContainer {
-                Text(
-                    text = text,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = if (pending) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onPrimaryContainer,
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                )
+        ReadingTheme(LocalReadingColors.current) {
+            val colors = MaterialTheme.colorScheme
+            val paper = LocalReadingColors.current
+            Surface(
+                shape = RoundedCornerShape(14.dp, 4.dp, 14.dp, 14.dp),
+                color = when {
+                    pending -> colors.surfaceContainerHigh
+                    paper != null -> colors.secondaryContainer
+                    else -> colors.primaryContainer
+                },
+                modifier = Modifier.widthIn(max = 310.dp),
+            ) {
+                SelectionContainer {
+                    Text(
+                        text = text,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = paper?.ink ?: if (pending) colors.onSurface else colors.onPrimaryContainer,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    )
+                }
             }
         }
         if (status != null) Text(
             "$status · ${stringResource(R.string.collab_inbox)}",
-            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.tertiary,
+            style = MaterialTheme.typography.bodySmall, color = LocalReadingColors.current?.quote ?: MaterialTheme.colorScheme.tertiary,
             modifier = Modifier.clickable(onClick = onOpenInbox).padding(vertical = AppSpacing.xs),
         )
         if (inboxItem?.row?.images != null) Text(stringResource(R.string.collab_contains_images), style = MaterialTheme.typography.labelSmall)
@@ -467,7 +479,7 @@ private fun StewardUserRow(
                     icon = Glyphs.Copy,
                     contentDescription = stringResource(R.string.copy),
                     modifier = Modifier.size(14.dp),
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    tint = LocalReadingColors.current?.ink ?: MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
         }
@@ -506,7 +518,7 @@ private fun StewardReplyRow(
                 icon = Glyphs.Companion,
                 contentDescription = null,
                 modifier = Modifier.size(15.dp),
-                tint = MaterialTheme.colorScheme.primary,
+                tint = LocalReadingColors.current?.link ?: MaterialTheme.colorScheme.primary,
             )
             Text(
                 text = if (loading) companionTitle else CompanionEngine.companionName(item.message)
@@ -515,7 +527,7 @@ private fun StewardReplyRow(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f, fill = false),
                 style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                color = LocalReadingColors.current?.ink ?: MaterialTheme.colorScheme.onSurfaceVariant,
             )
             if (loading) {
                 UpdatingMark()
@@ -554,9 +566,17 @@ private fun StewardReplyRow(
                             icon = Glyphs.Copy,
                             contentDescription = stringResource(R.string.copy),
                             modifier = Modifier.size(15.dp),
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            tint = LocalReadingColors.current?.ink ?: MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
+                }
+                val tablet = me.rerere.rikkihub.ui.context.LocalTablet.current
+                if (tablet?.editor != null && item.status != CompanionEngine.STATUS_RUNNING && copyable.isNotEmpty()) {
+                    var selecting by remember(item.message.id) { mutableStateOf(false) }
+                    TextButton(onClick = { selecting = true }) { Text(stringResource(R.string.tablet_write)) }
+                    if (selecting) me.rerere.rikkihub.ui.components.message.ReplySelection(
+                        tablet, item.message, assistant,
+                    ) { selecting = false }
                 }
                 if (onContinue != null && statusBadge != null) {
                     TextButton(onClick = onContinue) { Text(stringResource(R.string.companion_continue)) }
@@ -595,6 +615,7 @@ internal fun StewardInputBar(
     modelLabel: String? = null,
     modelId: String? = null,
     onOpenModel: (() -> Unit)? = null,
+    assistant: Assistant? = null,
     sending: Boolean = false,
 ) {
     val hasText = state.textContent.text.isNotBlank()
@@ -604,6 +625,7 @@ internal fun StewardInputBar(
     )
     ChatInputPanel(
         state = state,
+        assistant = assistant,
         modifier = modifier,
         hazeState = hazeState,
         tools = tools,

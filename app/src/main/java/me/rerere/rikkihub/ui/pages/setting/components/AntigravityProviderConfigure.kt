@@ -38,6 +38,7 @@ import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ProviderManager
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.rikkihub.R
+import me.rerere.rikkihub.ui.pages.setting.SettingVM
 import me.rerere.rikkihub.data.antigravity.AntigravityAccount
 import me.rerere.rikkihub.data.antigravity.AntigravityAccountRepository
 import me.rerere.rikkihub.data.antigravity.AntigravityModelQuota
@@ -54,8 +55,9 @@ import kotlin.math.roundToInt
 import me.rerere.rikkihub.ui.theme.AppSpacing
 
 @Composable
-fun AntigravityProviderConfigure(
+internal fun AntigravityProviderConfigure(
     provider: ProviderSetting.Antigravity,
+    login: SettingVM.ProviderLogin,
     onEdit: (ProviderSetting.Antigravity) -> Unit,
     onModelsRefreshed: (List<Model>) -> Unit,
 ) {
@@ -68,8 +70,8 @@ fun AntigravityProviderConfigure(
     val toaster = LocalToaster.current
     val context = LocalContext.current
     val canEnable = accounts.any { it.enabled && it.status != AntigravityTokenStatus.INVALID }
-    var clientVersion by remember(provider.id) { mutableStateOf(provider.clientVersion) }
-    var manualInput by remember { mutableStateOf("") }
+    val clientVersion = login.version ?: provider.clientVersion
+    val manualInput = login.manualInput
 
     LaunchedEffect(oauthStatus) {
         when (val status = oauthStatus) {
@@ -137,7 +139,7 @@ fun AntigravityProviderConfigure(
 
         OutlinedTextField(
             value = manualInput,
-            onValueChange = { manualInput = it },
+            onValueChange = { login.manualInput = it },
             modifier = Modifier.fillMaxWidth(),
             label = { Text(stringResource(R.string.antigravity_manual_input_hint)) },
             singleLine = true,
@@ -145,7 +147,7 @@ fun AntigravityProviderConfigure(
                 TextButton(
                     onClick = {
                         oauthManager.loginWithManualInput(manualInput)
-                        manualInput = ""
+                        login.manualInput = ""
                     },
                     enabled = manualInput.isNotBlank(),
                 ) {
@@ -180,7 +182,7 @@ fun AntigravityProviderConfigure(
 
         OutlinedTextField(
             value = clientVersion,
-            onValueChange = { clientVersion = it },
+            onValueChange = { login.version = it },
             modifier = Modifier.fillMaxWidth(),
             label = { Text(stringResource(R.string.antigravity_client_version)) },
             placeholder = { Text(stringResource(R.string.antigravity_client_version_auto)) },

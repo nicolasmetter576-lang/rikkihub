@@ -57,7 +57,10 @@ import me.rerere.rikkihub.data.repository.MemoryWriteResult
 import me.rerere.rikkihub.ui.components.nav.BackButton
 import me.rerere.rikkihub.ui.components.richtext.MarkdownBlock
 import me.rerere.rikkihub.ui.components.ui.CardGroup
+import me.rerere.rikkihub.ui.context.ConfirmDetailExit
 import me.rerere.rikkihub.ui.context.LocalNavController
+import me.rerere.rikkihub.ui.context.LocalTablet
+import me.rerere.rikkihub.ui.context.LocalSettings
 import me.rerere.rikkihub.ui.context.LocalToaster
 import me.rerere.rikkihub.ui.theme.CustomColors
 import me.rerere.rikkihub.ui.theme.JetbrainsMono
@@ -88,6 +91,10 @@ fun MemoryFilePage(memoryId: String, path: String?) {
 
     val isNew = path == null
     val isGlobal = memoryId == MemoryRepository.GLOBAL_MEMORY_ID
+    val owner = if (!isGlobal && LocalTablet.current?.enabled == true) {
+        LocalSettings.current.assistants.firstOrNull { it.id.toString() == memoryId }?.name?.takeIf { it.isNotBlank() }
+            ?: stringResource(R.string.memory_scope_assistant_label)
+    } else null
     val file = (state as? MemoryFileState.Loaded)?.file
     // 新文件没有内容可看，直接进编辑
     var editing by rememberSaveable { mutableStateOf(isNew) }
@@ -125,9 +132,32 @@ fun MemoryFilePage(memoryId: String, path: String?) {
     val draftContentValid = MemoryFile.fitsLimit(draftContent.toByteArray().size, currentBytes)
     val canSave = draftContentValid && if (isNew) draftPathValid else draftContent != unchangedContent
 
+    ConfirmDetailExit(
+        dirty = {
+            editing && if (isNew) {
+                draftPath.isNotEmpty() || draftTitle.isNotEmpty() || draftDescription.isNotEmpty() ||
+                    draftAliasInput.isNotEmpty() || draftAliases.isNotEmpty() || draftBody.isNotEmpty()
+            } else {
+                draftContent != unchangedContent
+            }
+        },
+        discard = {
+            editing = isNew
+            draftPath = ""
+            draftTitle = ""
+            draftDescription = ""
+            draftAliasInput = ""
+            draftAliases = emptyList()
+            draftBody = ""
+        },
+    )
+
     fun onSaved(result: MemoryWriteResult) {
         when (result) {
-            is MemoryWriteResult.Success -> if (isNew) navController.popBackStack() else editing = false
+            is MemoryWriteResult.Success -> {
+                editing = false
+                if (isNew) navController.popBackStack()
+            }
             is MemoryWriteResult.Conflict -> toaster.show(
                 message = if (isNew) pathConflictMessage else changedConflictMessage,
                 type = ToastType.Error,
@@ -154,6 +184,7 @@ fun MemoryFilePage(memoryId: String, path: String?) {
                 subtitle = {
                     val subtitleText = when {
                         path != null && isGlobal -> "${stringResource(R.string.memory_scope_global_label)} · ${file?.path ?: path}"
+                        owner != null -> listOfNotNull(owner, file?.path ?: path).joinToString(" · ")
                         path != null -> file?.path ?: path
                         isGlobal -> stringResource(R.string.memory_scope_global_label)
                         else -> null

@@ -81,9 +81,9 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.hugeicons.HugeIcons
+import me.rerere.hugeicons.stroke.CheckList
 import me.rerere.hugeicons.stroke.Cancel01
 import me.rerere.hugeicons.stroke.ChartColumn
-import me.rerere.hugeicons.stroke.Bot
 import me.rerere.hugeicons.stroke.DashboardSquare02
 import me.rerere.hugeicons.stroke.TransactionHistory
 import me.rerere.hugeicons.stroke.Voice
@@ -106,7 +106,7 @@ import me.rerere.rikkihub.service.contextUsage
 import me.rerere.rikkihub.ui.context.LocalToaster
 import me.rerere.rikkihub.data.ai.mcp.McpManager
 import me.rerere.rikkihub.data.datastore.Settings
-import me.rerere.rikkihub.data.datastore.getCurrentChatModel
+import me.rerere.ai.provider.Model
 import me.rerere.rikkihub.data.datastore.findProvider
 import me.rerere.rikkihub.data.db.entity.WorkspaceEntity
 import me.rerere.rikkihub.data.model.Assistant
@@ -122,11 +122,15 @@ import me.rerere.hugeicons.stroke.PaintBoard
 import me.rerere.hugeicons.stroke.Clean
 import me.rerere.hugeicons.stroke.PencilEdit01
 import me.rerere.rikkihub.ui.components.ui.CompactListItem
+import me.rerere.hugeicons.stroke.TextFont
+import androidx.compose.ui.text.style.TextAlign
 
 @Composable
 internal fun FilesPicker(
+    onOpenReading: () -> Unit,
     conversation: Conversation,
     assistant: Assistant,
+    chatModel: Model?,
     mcpManager: McpManager,
     onOpenCompressDialog: () -> Unit,
     onUpdateAssistant: (Assistant) -> Unit,
@@ -148,13 +152,11 @@ internal fun FilesPicker(
     meter: ContextMeter,
     isStewardView: Boolean = false,
     onOpenBoard: (() -> Unit)? = null,
-    onOpenCollaboration: (() -> Unit)? = null,
     onSendMaterial: (() -> Unit)? = null,
     boardLoaded: Boolean = true,
     hasBoard: Boolean = false,
 ) {
     val settings = LocalSettings.current
-    val chatModel = settings.getCurrentChatModel()
     val provider = chatModel?.findProvider(providers = settings.providers)
     val codexAudio = if (provider is ProviderSetting.Codex) {
         koinInject<me.rerere.rikkihub.data.codex.CodexAccountRepository>().accounts.collectAsStateWithLifecycle().value
@@ -173,6 +175,7 @@ internal fun FilesPicker(
     Column(
         modifier = Modifier
             .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
             .padding(horizontal = 12.dp)
             .padding(bottom = 12.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -260,9 +263,13 @@ internal fun FilesPicker(
         AttachmentGrid(
             actions = buildList {
                 if (isStewardView) {
-                    onOpenCollaboration?.let {
-                        add(AttachmentAction(HugeIcons.Bot, R.string.collab_title, it, testTag = "chat_more_collaboration"))
-                    }
+                    add(AttachmentAction(
+                        HugeIcons.CheckList, R.string.hub_join,
+                        {
+                            onDismiss()
+                            navController.navigate(Screen.Work("projects", target = "join", extra = conversation.id.toString()))
+                        }, testTag = "chat_more_join_task",
+                    ))
                     onSendMaterial?.let {
                         add(AttachmentAction(HugeIcons.File02, R.string.collab_material, it, testTag = "chat_more_material"))
                     }
@@ -290,10 +297,6 @@ internal fun FilesPicker(
                             HugeIcons.Idea01, R.string.setting_provider_page_reasoning,
                             { showReasoningPicker = true }, testTag = "chat_more_reasoning",
                         ))
-                    }
-                    // 看板：无看板开创建面板，已有看板开看板设置页
-                    onOpenCollaboration?.let {
-                        add(AttachmentAction(HugeIcons.Bot, R.string.collab_title, it, testTag = "chat_more_collaboration"))
                     }
                     onSendMaterial?.let {
                         add(AttachmentAction(HugeIcons.File02, R.string.collab_material, it, testTag = "chat_more_material"))
@@ -344,6 +347,7 @@ internal fun FilesPicker(
                         add(AttachmentAction(HugeIcons.PencilEdit01, R.string.tavern_sheet_title, { showTavernSheet = true }))
                     }
                 }
+                add(AttachmentAction(HugeIcons.TextFont, R.string.reading_appearance, onOpenReading, testTag = "chat_more_reading"))
             }
         )
 
@@ -616,10 +620,6 @@ internal fun InjectionQuickConfigSheet(
                 conversation = conversation,
                 onUpdateConversation = onUpdateConversation,
                 modifier = Modifier.weight(1f),
-                onNavigateToQuickMessages = {
-                    onDismiss()
-                    navController.navigate(Screen.QuickMessages)
-                },
                 onNavigateToPrompts = { tab ->
                     onDismiss()
                     navController.navigate(Screen.Prompts(tab = tab))
@@ -822,14 +822,16 @@ private fun AttachmentTile(
             val glyph = Glyphs.moreByLabel[action.label]
             if (glyph != null) GlyphIcon(glyph, null, tint = contentColor, size = 24.dp)
             else Icon(action.icon, null, Modifier.size(24.dp), contentColor)
+            val reading = action.label == R.string.reading_appearance
             Text(
                 text = stringResource(action.label),
                 color = contentColor,
                 style = MaterialTheme.typography.labelMedium.copy(lineHeight = 15.sp),
                 // 五个并排时较长的译文放不下，自动缩小字号
                 autoSize = TextAutoSize.StepBased(minFontSize = 9.5.sp, maxFontSize = 12.sp),
-                maxLines = 1,
-                softWrap = false,
+                maxLines = if (reading) 2 else 1,
+                softWrap = reading,
+                textAlign = TextAlign.Center,
                 overflow = TextOverflow.Ellipsis,
             )
         }

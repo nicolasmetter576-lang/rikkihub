@@ -20,6 +20,9 @@
   var KIND_ALIASES = { character: "actor", npc: "actor", person: "actor", place: "location", scene: "location", clue: "item", object: "item", prop: "item", faction: "group" };
 
   var token = null;
+  var interaction = 0;
+  var frameGeneration = 0;
+  var frameState = null;
   var current = null;
   var frames = {};      // key -> {iframe, panelId, loaded, hasContent, height, mode}
   var ui = {};          // component UI state that survives re-renders: "panel/path" -> value
@@ -417,7 +420,7 @@
   }
 
   function act(node, ctx) {
-    if (!node || typeof node !== "object") return;
+    if (!node || typeof node !== "object" || (ctx && ctx.interaction != null && ctx.interaction !== interaction)) return;
     if (node.fill != null) post({ type: "fill", text: interp(node.fill, ctx) });
     if (node.send != null) post({ type: "send", text: interp(node.send, ctx) });
     if (node.report != null) post({ type: "report", text: interp(node.report, ctx) });
@@ -507,6 +510,7 @@
 
   // ---------- BoardModuleRegistry ----------
   function makeModuleApi(panelId, path, extractingDock) {
+    var created = interaction;
     return Object.freeze({
       el: el,
       svgEl: svgEl,
@@ -532,6 +536,7 @@
         return hasOwn(locals, key) ? locals[key] : fallback;
       },
       localSet: function (key, val) {
+        if (created !== interaction) return false;
         var k = String(key);
         if (current) {
           if (!current.local || typeof current.local !== "object") current.local = {};
@@ -547,6 +552,7 @@
       renderIcon: function (iconRef, opts) { return renderIconSvg(iconRef, opts); },
       imageSrc: imageSrc,
       openLightbox: function (opts) {
+        if (created !== interaction) return false;
         if (!opts || typeof opts !== "object") return;
         var rawSrc = opts.src != null ? String(opts.src).trim() : "";
         if (!rawSrc) return;
@@ -563,9 +569,10 @@
       },
       fillText: function (text) {
         var t = text != null ? String(text) : "";
-        if (t.trim()) post({ type: "fill", text: t });
+        if (created === interaction && t.trim()) post({ type: "fill", text: t });
       },
       setStatePath: function (statePath, val) {
+        if (created !== interaction) return false;
         var targetPath = statePath ? String(statePath).trim() : "";
         if (!targetPath) return false;
         var patch = buildStatePatchForPath((current && current.state) || {}, targetPath, val);
@@ -574,11 +581,13 @@
         return true;
       },
       patchItem: function (arrayPath, rowId, field, val) {
+        if (created !== interaction) return false;
         if (!arrayPath || !rowId || !field) return false;
         post({ type: "patchItem", arrayPath: String(arrayPath), rowId: String(rowId), field: String(field), value: val });
         return true;
       },
       advanceTurn: function (opts) {
+        if (created !== interaction) return false;
         if (!opts || !opts.entriesPath || !opts.activePath) return false;
         post({
           type: "advanceTurn",
@@ -589,9 +598,10 @@
         });
         return true;
       },
-      act: act,
+      act: function (node, ctx) { if (created === interaction) act(node, ctx); },
       hasAction: hasAction,
       commitOps: function (ops) {
+        if (created !== interaction) return false;
         if (Array.isArray(ops)) post({ type: "commitOps", ops: ops, panelId: panelId });
       },
       mapEditSave: function (req) {
@@ -600,10 +610,14 @@
       exportMap: function (req) {
         if (req && typeof req === "object") post(Object.assign({}, req, { type: "exportMap", panelId: panelId }));
       },
-      mapEditorState: function (editing, dirty) {
-        post({ type: "mapEditorState", editing: !!editing, dirty: !!dirty, panelId: panelId });
+      mapEditorState: function (editing, dirty, sessionId, requestId, opening) {
+        if (opening && created !== interaction) return false;
+        if (!token || !window.RkBoardHost) return;
+        return post({ type: "mapEditorState", editing: !!editing, dirty: !!dirty, panelId: panelId,
+          editorSessionId: sessionId, requestId: requestId, opening: !!opening });
       },
       requestEditInFocus: function (target) {
+        if (created !== interaction) return false;
         if (target && typeof target === "object") {
           post({
             type: "openFocusEdit",
@@ -614,9 +628,11 @@
         }
       },
       requestEnableGm: function () {
+        if (created !== interaction) return false;
         post({ type: "enableGm", panelId: panelId });
       },
       openMapTarget: function (targetPanelId, layerId, returnCrumb) {
+        if (created !== interaction) return false;
         return openMapTarget(targetPanelId, layerId, returnCrumb);
       },
       listEntities: function () {
@@ -631,13 +647,16 @@
       getBoardId: function () { return (current && current.boardId) || ""; },
       getRevisionId: function () { return (current && current.revisionId) || null; },
       openEntityCard: function (entityId) {
+        if (created !== interaction) return false;
         if (entityId) post({ type: "openEntity", entityId: String(entityId), fromPanelId: panelId });
       },
       focusMapEntity: function (entityId) {
+        if (created !== interaction) return false;
         if (!entityId) return;
         if (!focusEntityInMap(entityId)) post({ type: "locateEntity", entityId: String(entityId) });
       },
       emit: function (eventName, payload) {
+        if (created !== interaction) return false;
         activeModNodes.forEach(function (node) {
           var inst = mountedModInstances && mountedModInstances.get(node);
           if (inst && inst.def && typeof inst.def.onEvent === "function" && document.body.contains(node)) {
@@ -941,6 +960,7 @@
           itemPath = baseBind + "." + (origIdx >= 0 ? origIdx : i);
         }
         var childCtx = {
+          interaction: interaction,
           state: ctx.state,
           panelId: ctx.panelId,
           item: item,
@@ -1150,6 +1170,7 @@
             slot.type = "button";
             slot.addEventListener("click", function (ev) {
               ev.stopPropagation();
+              if (ctx.interaction !== interaction) return;
               var nextVal = (idx + 1 === v) ? idx : (idx + 1);
               var targetPath = resolveStatePath(ctx, n.bind);
               var patch = targetPath ? buildStatePatchForPath((current && current.state) || {}, targetPath, nextVal) : null;
@@ -1194,6 +1215,7 @@
       if (togglePath) {
         btn.addEventListener("click", function (ev) {
           ev.stopPropagation();
+          if (ctx.interaction !== interaction) return;
           var patch = buildStatePatchForPath((current && current.state) || {}, togglePath, !checked);
           if (patch) post({ type: "setState", patch: patch });
         });
@@ -1307,6 +1329,7 @@
         if (n.lightbox) {
           vp.addEventListener("click", function (ev) {
             ev.stopPropagation();
+            if (ctx.interaction !== interaction) return;
             post({ type: "openLightbox", src: rawSrc, caption: caption, meta: meta, entityId: entityId });
           });
         }
@@ -1330,7 +1353,7 @@
         if (entityId) {
           var entBtn = el("button", "rk-btn ghost", label("details", "Profile"));
           entBtn.type = "button";
-          entBtn.addEventListener("click", function (ev) { ev.stopPropagation(); post({ type: "openEntity", entityId: entityId, fromPanelId: ctx.panelId }); });
+          entBtn.addEventListener("click", function (ev) { ev.stopPropagation(); if (ctx.interaction === interaction) post({ type: "openEntity", entityId: entityId, fromPanelId: ctx.panelId }); });
           bar.appendChild(entBtn);
         }
         vp.appendChild(bar);
@@ -1472,7 +1495,7 @@
             if (!hasAction(actObj)) return;
             var b = el("button", "rk-btn ghost", interp(actObj.label || "↵", ctx));
             b.type = "button";
-            b.addEventListener("click", function (ev) { ev.stopPropagation(); act(actObj, { state: ctx.state, item: sel }); });
+            b.addEventListener("click", function (ev) { ev.stopPropagation(); act(actObj, { interaction: ctx.interaction, state: ctx.state, item: sel }); });
             actRow.appendChild(b);
           });
           if (actRow.children.length) wrap.appendChild(actRow);
@@ -1731,6 +1754,7 @@
       });
     }
     var init = {
+      action: interaction,
       state: (current && current.state) || {},
       local: ((current && current.local) || {})[panelId] || {},
       paused: paused,
@@ -1801,13 +1825,15 @@
         return init.assetBase + encodeURIComponent(key);
       }
     };
-    function send(m) { parent.postMessage(m, "*"); }
+    function send(m) { m.action = init.action; parent.postMessage(m, "*"); }
     window.board = board;
     if (init.paused) document.documentElement.classList.add("rk-paused");
     window.addEventListener("message", function (e) {
       if (e.source !== parent || !e.data) return;
       var d = e.data;
-      if (d.type === "state") {
+      if (d.type === "channel") {
+        init.action = d.action;
+      } else if (d.type === "state") {
         board.state = d.state;
         stateFns.forEach(function (f) { try { f(d.state); } catch (err) { console.error(err); } });
       } else if (d.type === "pause") {
@@ -1911,15 +1937,24 @@
     f._panelId = panelId;
     f._mode = mode;
     f._fixedHeight = !!(opts && opts.height);
-    frames[key] = { iframe: f, panelId: panelId, loaded: false, hasContent: true, height: 0, mode: mode };
+    f._interaction = interaction;
+    f._state = f._initialState = frameState || (frameState = JSON.stringify(current.state || {}));
+    frames[key] = { iframe: f, generation: frameGeneration, panelId: panelId, loaded: false, hasContent: true, height: 0, mode: mode };
     return f;
   }
 
-  function pushState(node) {
-    Array.prototype.forEach.call(node.querySelectorAll ? node.querySelectorAll("iframe.rk-frame") : [], function (f) {
-      if (f.contentWindow) f.contentWindow.postMessage({ type: "state", state: current.state || {} }, "*");
-    });
-    if (node.tagName === "IFRAME" && node.contentWindow) node.contentWindow.postMessage({ type: "state", state: current.state || {} }, "*");
+  function syncFrame(f) {
+    var target = f.contentWindow;
+    if (!target) return;
+    if (f._interaction !== interaction) {
+      f._interaction = interaction;
+      target.postMessage({ type: "channel", action: interaction }, "*");
+    }
+    var state = frameState || (frameState = JSON.stringify(current.state || {}));
+    if (state !== f._state) {
+      f._state = state;
+      target.postMessage({ type: "state", state: current.state || {} }, "*");
+    }
   }
 
   window.addEventListener("message", function (e) {
@@ -1927,14 +1962,21 @@
     Object.keys(frames).forEach(function (k) {
       if (frames[k].iframe.contentWindow === e.source) entry = frames[k];
     });
-    if (!entry || !e.data || typeof e.data !== "object") return;
+    if (!entry || !e.source || entry.generation !== frameGeneration || !e.data || typeof e.data !== "object") return;
     var frame = entry.iframe;
     var d = e.data, panelId = frame._panelId;
+    if (current.frameOwner && d.action !== interaction) {
+      // An update can race the first load of srcdoc. Resend the channel, never the action.
+      if (d.type !== "height") return;
+      frame._interaction = d.action;
+      if (d.loaded && !entry.loaded) frame._state = frame._initialState;
+      syncFrame(frame);
+    }
     switch (d.type) {
       case "height": {
         var h = num(d.height, 0);
         entry.height = h;
-        if (d.loaded) entry.loaded = true;
+        if (d.loaded) { entry.loaded = true; frame._initialState = null; }
         if (typeof d.hasContent === "boolean") entry.hasContent = d.hasContent;
         if (!frame._fixedHeight && current && current.mode !== "background") {
           var minH = current.mode === "dock" ? 0 : 24;
@@ -1990,7 +2032,7 @@
     } else {
       var tree = parseComponent(panel);
       if (tree != null) {
-        var node = renderNode(tree, { state: current.state || {}, panelId: panel.id, barCounter: 0 }, "r");
+        var node = renderNode(tree, { interaction: interaction, state: current.state || {}, panelId: panel.id, barCounter: 0 }, "r");
         if (node) body.appendChild(node);
       }
     }
@@ -1998,6 +2040,7 @@
   }
 
   function panelHead(panel) {
+    var created = interaction;
     var head = el("div", "rk-panel-head");
     var caret = el("span", "rk-caret");
     caret.appendChild(svgIcon(["M6 9l6 6 6-6"], false));
@@ -2010,18 +2053,18 @@
     pin.title = label("pin", "Pin");
     pin.setAttribute("aria-label", pin.title);
     pin.appendChild(svgIcon(["M12 17v5", "M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V17h14v-1.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6a1 1 0 0 1 1-1h.5a.5.5 0 0 0 0-1h-9a.5.5 0 0 0 0 1H8a1 1 0 0 1 1 1z"], !!panel.pinned));
-    pin.addEventListener("click", function (e) { e.stopPropagation(); post({ type: "pin", panelId: panel.id, pinned: !panel.pinned }); });
+    pin.addEventListener("click", function (e) { e.stopPropagation(); if (created === interaction) post({ type: "pin", panelId: panel.id, pinned: !panel.pinned }); });
 
     var expand = el("button", "rk-act");
     expand.type = "button";
     expand.title = label("expand", "Expand");
     expand.setAttribute("aria-label", expand.title);
     expand.appendChild(svgIcon(["M15 3h6v6", "M9 21H3v-6", "M21 3l-7 7", "M3 21l7-7"], false));
-    expand.addEventListener("click", function (e) { e.stopPropagation(); post({ type: "expand", panelId: panel.id }); });
+    expand.addEventListener("click", function (e) { e.stopPropagation(); if (created === interaction) post({ type: "expand", panelId: panel.id }); });
 
     head.appendChild(pin);
     head.appendChild(expand);
-    head.addEventListener("click", function () { post({ type: "collapse", panelId: panel.id, collapsed: !panel.collapsed }); });
+    head.addEventListener("click", function () { if (created === interaction) post({ type: "collapse", panelId: panel.id, collapsed: !panel.collapsed }); });
     return head;
   }
 
@@ -2054,7 +2097,7 @@
 
   /** Free panels keep their frame while doc, vars, revealHidden, and interaction mode are unchanged (P0-4). */
   function frameSig(content, panel, mode) {
-    return "f\u0000" + (mode || "") + "\u0000" + content + "\u0000" +
+    return "f" + frameGeneration + "\u0000" + (mode || "") + "\u0000" + content + "\u0000" +
       JSON.stringify(current.vars || {}) + "\u0000" + panel.bare + "\u0000" +
       isDockInteractive() + "\u0000" + !!(current && current.revealHidden);
   }
@@ -2186,8 +2229,7 @@
           var w = el("div", "rk-dock-free");
           w.appendChild(makeFrame(panel.id + "#dock", freeHtml, panel.id, { mode: "dock" }));
           return w;
-        },
-        update: pushState
+        }
       };
     }
 
@@ -2200,8 +2242,7 @@
           var w = el("div", "rk-dock-free");
           w.appendChild(makeFrame(panel.id + "#dock", customRaw, panel.id, { mode: "dock" }));
           return w;
-        },
-        update: pushState
+        }
       };
     }
 
@@ -2218,7 +2259,7 @@
             w.appendChild(el("div", "rk-panel-error", "dock JSON: " + e.message));
             return w;
           }
-          var rendered = renderNode(tree, { state: current.state || {}, panelId: panel.id, barCounter: 0 }, "d");
+          var rendered = renderNode(tree, { interaction: interaction, state: current.state || {}, panelId: panel.id, barCounter: 0 }, "d");
           if (rendered) w.appendChild(rendered);
           return w;
         }
@@ -2233,7 +2274,7 @@
         w.style.display = "contents";
         var tree = parseComponent(panel);
         if (tree == null) return w;
-        var full = renderNode(tree, { state: current.state || {}, panelId: panel.id, barCounter: 0, extractingDock: true }, "r");
+        var full = renderNode(tree, { interaction: interaction, state: current.state || {}, panelId: panel.id, barCounter: 0, extractingDock: true }, "r");
         (function walk(n) {
           if (!n) return;
           if (typeof n._dockExtractor === "function") {
@@ -2262,7 +2303,7 @@
         key: p.id,
         sig: frameSig(p.content, p, mode) + (opts && opts.chrome ? "" : "#b"),
         build: function () { return opts && opts.chrome ? panelEl(p, opts) : panelBody(p, mode); },
-        update: function (node) { if (opts && opts.chrome) decoratePanel(node, p); pushState(node); }
+        update: function (node) { if (opts && opts.chrome) decoratePanel(node, p); }
       };
     }
     if (window.rkBoardMapEditor && typeof window.rkBoardMapEditor.isEditing === "function" && window.rkBoardMapEditor.isEditing(p.id)) {
@@ -2446,7 +2487,18 @@
   }
 
   function render(payload) {
-    if (payload.token) token = payload.token;
+    var channelChanged = payload.token && payload.token !== token;
+    var ownerChanged = !current || current.boardId !== payload.boardId ||
+      (payload.frameOwner ? payload.frameOwner !== current.frameOwner : channelChanged);
+    // Only a change of owner retires the sandbox. Focus, busy state and new turns rotate
+    // just the action channel, so a panel's startup script is never replayed for these.
+    if (ownerChanged) frameGeneration++;
+    if (channelChanged || ownerChanged || prevRevisionId !== payload.revisionId) {
+      if (payload.token) token = payload.token;
+      interaction++;
+      lastFocusBlankTap = null;
+      tapDown = null;
+    }
     if (typeof payload.paused === "boolean") paused = payload.paused;
     var previousMode = current && current.mode;
     var previousRevealHidden = !!(current && current.revealHidden);
@@ -2463,6 +2515,7 @@
     }
 
     current = payload;
+    frameState = null;
     if (prevBoardId != null && prevBoardId !== current.boardId &&
         window.rkBoardMapEditor && typeof window.rkBoardMapEditor.resetAll === "function") {
       window.rkBoardMapEditor.resetAll();
@@ -2476,6 +2529,7 @@
     var ambientOff = paused || current.ambientEnabled === false;
     document.body.className = "mode-" + current.mode +
       (dockStyle === "bare" ? " dock-bare" : "") +
+      (current.scrollDock ? " dock-pane" : "") +
       (paused ? " paused" : "") +
       (ambientOff ? " ambient-off" : "") +
       (updating ? " updating" : "");
@@ -2562,6 +2616,7 @@
     reconcile(container, items);
     Object.keys(frames).forEach(function (k) {
       if (!document.body.contains(frames[k].iframe)) delete frames[k];
+      else syncFrame(frames[k].iframe);
     });
 
     prevBoardId = payload.boardId;
@@ -2751,13 +2806,14 @@
     openMapTarget: openMapTarget,
     startMapEdit: startMapEdit,
     canPullDownAt: canPullDownAt,
-    handleMapEditorBack: function () {
-      return !!(window.rkBoardMapEditor && typeof window.rkBoardMapEditor.handleBack === "function" && window.rkBoardMapEditor.handleBack());
+    handleMapEditorBack: function (explicitDiscard) {
+      return !!(window.rkBoardMapEditor && typeof window.rkBoardMapEditor.handleBack === "function" && window.rkBoardMapEditor.handleBack(explicitDiscard));
     },
     onMapSaveResult: function (res) {
       if (window.rkBoardMapEditor && typeof window.rkBoardMapEditor.onSaveResult === "function") {
-        window.rkBoardMapEditor.onSaveResult(res);
+        return window.rkBoardMapEditor.onSaveResult(res);
       }
+      return false;
     },
     // Exposed strictly for pure Node/JS unit tests (never contains token or host refs)
     _testHelpers: Object.freeze({

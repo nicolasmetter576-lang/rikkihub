@@ -33,6 +33,24 @@ class PendingRestoreTest {
         restore.publish(it)
     }
 
+    @Test fun databaseAndFileRestoresInvalidatePinsBeforeInstallAndCannotReuseGenerationAfterRollback() = runBlocking {
+        val noBackup = temporary.newFolder("private")
+        val restore = PendingRestore(File(noBackup, "backup-restore"), database(), File(temporary.root, "files"))
+        assertEquals("", restoreGeneration(noBackup))
+        val stage = restore.createStagingDirectory()
+        write(File(stage, "payload/files/upload/photo"), "different")
+        restore.publish(stage)
+        assertTrue(restore.apply {})
+        val first = restoreGeneration(noBackup)
+        assertTrue(first.isNotEmpty())
+        stage(restore)
+        assertTrue(runCatching {
+            restore.apply { throw IOException("settings rejected") }
+        }.exceptionOrNull() is RestoreFailedException)
+        assertTrue(first != restoreGeneration(noBackup))
+        assertEquals("different", File(temporary.root, "files/upload/photo").readText())
+    }
+
     @Test fun publishingDoesNotTouchLiveFiles() {
         write(database(), "old database")
         write(File(database().path + "-wal"), "old wal")

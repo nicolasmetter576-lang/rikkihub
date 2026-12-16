@@ -50,6 +50,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import me.rerere.ai.provider.CustomHeader
 import me.rerere.rikkihub.R
+import me.rerere.rikkihub.Screen
 import me.rerere.rikkihub.data.cli.CliAgent
 import me.rerere.rikkihub.data.cli.CliAgentDefaultConfig
 import me.rerere.rikkihub.data.cli.CliCatalogStore
@@ -129,7 +130,7 @@ fun SettingCliPage(vm: SettingVM = koinViewModel()) {
     ) { innerPadding ->
         CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
         LazyColumn(
-            state = rememberSettingSearchListState(),
+            state = rememberSettingSearchListState(Screen.SettingCli),
             modifier = Modifier
                 .fillMaxSize()
                 .imePadding(),
@@ -144,6 +145,34 @@ fun SettingCliPage(vm: SettingVM = koinViewModel()) {
                     modifier = Modifier.padding(horizontal = AppSpacing.xxs),
                     title = { Text(stringResource(R.string.cli_global_defaults_title)) },
                 ) {
+                    formItem(
+                        headlineContent = { Text(stringResource(R.string.wc_calibrate)) },
+                        supportingContent = { Text(stringResource(R.string.hub_calibration_hint)) },
+                        searchKey = R.string.wc_calibrate,
+                    ) {
+                        var busy by remember { mutableStateOf(false) }
+                        var result by remember { mutableStateOf<Int?>(null) }
+                        TextButton(
+                            enabled = !busy,
+                            modifier = Modifier.testTag("cli_context_maintenance"),
+                            onClick = {
+                                busy = true
+                                scope.launch {
+                                    try {
+                                        result = me.rerere.rikkihub.service.ContextMaintenance.refresh()
+                                    } finally {
+                                        busy = false
+                                    }
+                                }
+                            },
+                        ) {
+                            if (busy) CircularProgressIndicator(Modifier.size(18.dp))
+                            else Text(stringResource(R.string.wc_calibrate))
+                        }
+                        result?.let { count ->
+                            Text(if (count < 0) stringResource(R.string.work_error) else stringResource(R.string.wc_rebuilt, count))
+                        }
+                    }
                     formItem(
                         headlineContent = { Text(stringResource(R.string.cli_default_permission_title)) },
                         supportingContent = { Text(stringResource(R.string.cli_default_permission_desc)) },

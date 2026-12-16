@@ -2,10 +2,15 @@ package me.rerere.rikkihub.data.repository
 
 import me.rerere.workspace.LocalWorkspaceBackend
 import me.rerere.workspace.WorkspaceBackend
+import me.rerere.workspace.WorkspaceStorageArea
 import me.rerere.workspace.WorkspaceChanges
 import me.rerere.workspace.WorkspaceFileOperationException
 import me.rerere.workspace.WorkspaceFileRevisionConflictException
 import me.rerere.workspace.WorkspaceTextWriteResult
+import me.rerere.workspace.WorkspaceTextWriteGuard
+import me.rerere.workspace.WorkspaceTextSnapshot
+import me.rerere.rikkihub.data.db.dao.WorkspaceRemoteConfigDAO
+import me.rerere.rikkihub.data.db.entity.WorkspaceRemoteConfigEntity
 import me.rerere.rikkihub.data.book.history.BookHistory
 import me.rerere.rikkihub.data.book.history.BookLockedException
 import me.rerere.rikkihub.data.book.history.HistorySource
@@ -393,6 +398,175 @@ class WorkspaceRepositoryPublicationTest {
     ) { epochs -> body(epochs) }
 
     @Test
+    fun `editor identities isolate same names and bytes, advance on own saves and stop on replacement`() = runBlocking {
+        newHarness().use { h ->
+            val manager = WorkspaceManager(h.baseDir)
+            val files = listOf("a", "b").map { id ->
+                h.dao.insert(newWorkspace(id))
+                manager.ensureWorkspace(id)
+                manager.filesDir(id).resolve("draft.md").apply { writeText("same") }
+            }
+            val first = h.repo.EditorFile("a", WorkspaceStorageArea.FILES, "draft.md")
+            val second = h.repo.EditorFile("b", WorkspaceStorageArea.FILES, "draft.md")
+            val (disk, origin) = first.read(null)
+            assertTrue(runCatching { second.read(origin) }.exceptionOrNull() is WorkspaceRepository.EditorSourceChanged)
+            assertTrue(runCatching {
+                second.write("wrong", disk.revision, origin, null)
+            }.exceptionOrNull() is WorkspaceRepository.EditorSourceChanged)
+            val (nextRevision, nextSource) = first.write("saved", disk.revision, origin, null)
+            assertEquals("saved", first.read(nextSource).first.content)
+            assertEquals("same", files[1].readText())
+            files[0].renameTo(files[0].resolveSibling("previous.md"))
+            files[0].writeText("saved")
+            assertTrue(runCatching {
+                first.write("wrong", nextRevision, nextSource, null)
+            }.exceptionOrNull() is WorkspaceRepository.EditorSourceChanged)
+            assertEquals("saved", files[0].readText())
+            manager.filesDir("a").deleteRecursively()
+            assertTrue(runCatching { first.read(nextSource) }.isFailure)
+            assertFalse(manager.filesDir("a").exists())
+        }
+    }
+
+    @Test
+    fun `editor refuses writes after restore or source rebinding even if all bytes match`() = runBlocking {
+        newHarness().use { h ->
+            val manager = WorkspaceManager(h.baseDir)
+            var generation = ""
+            val repo = WorkspaceRepository(
+                h.dao, LocalWorkspaceBackend(manager, RootfsInstaller(manager), File("/nonexistent-native"), null),
+                detachedSettingsStore(), restoreGeneration = { generation },
+            )
+            h.dao.insert(newWorkspace("a"))
+            listOf("a", "b").forEach {
+                manager.ensureWorkspace(it)
+                manager.filesDir(it).resolve("same.txt").writeText("same")
+            }
+            val target = repo.EditorFile("a", WorkspaceStorageArea.FILES, "same.txt")
+            val (disk, source) = target.read(null)
+            generation = "after restore"
+            assertTrue(runCatching { target.write("changed", disk.revision, source, null) }.isFailure)
+            val current = target.read(null).second
+            h.dao.deleteById("a")
+            h.dao.insert(newWorkspace("a").copy(root = "b"))
+            assertTrue(runCatching { target.write("changed", disk.revision, current, null) }.isFailure)
+            assertEquals("same", manager.filesDir("a").resolve("same.txt").readText())
+            assertEquals("same", manager.filesDir("b").resolve("same.txt").readText())
+        }
+    }
+
+    @Test
+    fun `guest preview exports the checked bytes even if the target changes while the provider opens`() = runBlocking {
+        newHarness().use { h ->
+            val manager = WorkspaceManager(h.baseDir)
+            h.dao.insert(newWorkspace("a"))
+            manager.ensureWorkspace("a")
+            val file = manager.filesDir("a").resolve("book/ch.txt")
+            file.parentFile.mkdirs()
+            val raw = "\uFEFFa\r\nb".encodeToByteArray() + 0xff.toByte()
+            file.writeBytes(raw)
+            val path = "/workspace/book/ch.txt"
+            val (displayed, source) = h.repo.readEditorPreview("a", path, "book")
+            assertTrue(raw.contentEquals(displayed))
+            assertTrue(h.repo.matchesPreviewSource("a", path, "book", source))
+            assertTrue(runCatching { h.repo.readEditorPreview("a", path, "other", source) }.isFailure)
+            assertTrue(runCatching { h.repo.readEditorPreview("a", path, null, source) }.isFailure)
+            val (export, _) = h.repo.readEditorPreview("a", path, "book", source)
+            file.renameTo(file.resolveSibling("old.txt"))
+            file.writeText("other document")
+            assertTrue(raw.contentEquals(export))
+            assertFalse(h.repo.matchesPreviewSource("a", path, "book", source))
+            assertTrue(runCatching { h.repo.readEditorPreview("a", path, "book", source) }.isFailure)
+            file.writeBytes(raw)
+            assertTrue(runCatching { h.repo.readEditorPreview("a", path, "book", source) }.isFailure)
+        }
+    }
+
+    @Test
+    fun `a lost remote acknowledgement is reconciled once and offline results are never retried`() = runBlocking {
+        newHarness().use { h ->
+            val manager = WorkspaceManager(h.baseDir)
+            h.dao.insert(newWorkspace("remote").copy(remoteEnabled = true))
+            manager.ensureWorkspace("remote")
+            val file = manager.filesDir("remote").resolve("draft.txt").apply { writeText("previous") }
+            val delegate = LocalWorkspaceBackend(manager, RootfsInstaller(manager), File("/nonexistent-native"), null)
+            var writes = 0
+            val disconnecting = object : WorkspaceBackend by delegate {
+                override fun writeTextWithRevision(
+                    root: String, path: String, text: String, expectedRevision: String, guard: WorkspaceTextWriteGuard?,
+                ): WorkspaceTextWriteResult {
+                    writes++
+                    delegate.writeTextWithRevision(root, path, text, expectedRevision, guard)
+                    throw java.io.IOException("Acknowledgement lost")
+                }
+
+                override fun readTextSnapshot(root: String, path: String, area: WorkspaceStorageArea): WorkspaceTextSnapshot {
+                    if (writes > 1) throw java.io.IOException("Offline")
+                    return delegate.readTextSnapshot(root, path, area)
+                }
+            }
+            val endpoint = WorkspaceRemoteConfigEntity(
+                workspaceId = "remote", host = "localhost", username = "editor", remotePath = "/", updatedAt = 1,
+            )
+            val remotes = java.lang.reflect.Proxy.newProxyInstance(
+                WorkspaceRemoteConfigDAO::class.java.classLoader, arrayOf(WorkspaceRemoteConfigDAO::class.java),
+            ) { _, method, _ ->
+                check(method.name == "getByWorkspaceId")
+                endpoint
+            } as WorkspaceRemoteConfigDAO
+            val repo = WorkspaceRepository(h.dao, disconnecting, detachedSettingsStore(), remoteConfigDao = remotes)
+            val target = repo.EditorFile("remote", WorkspaceStorageArea.FILES, file.name)
+            val (before, source) = target.read(null)
+            val (next, after) = target.write("acknowledged by reading", before.revision, source, null)
+            assertEquals(next, target.read(after).first.revision)
+            assertEquals(1, writes)
+            val failure = runCatching { target.write("unknown state", next, after, null) }.exceptionOrNull()
+            assertTrue(failure is WorkspaceRepository.UnconfirmedEditorWrite)
+            assertEquals(2, writes)
+            assertEquals("unknown state", file.readText())
+        }
+    }
+
+    @Test
+    fun `manual saves can move a passage lock but reply commits cannot change it and must keep the exact raw version`() = runBlocking {
+        newHarness().use { h ->
+            val manager = WorkspaceManager(h.baseDir)
+            val history = BookHistory(this, freeSpace = { Long.MAX_VALUE })
+            val repo = WorkspaceRepository(
+                h.dao, LocalWorkspaceBackend(manager, RootfsInstaller(manager), File("/nonexistent-native"), null),
+                detachedSettingsStore(), bookHistory = history,
+            )
+            h.dao.insert(newWorkspace("a").copy(bookMode = true))
+            manager.ensureWorkspace("a")
+            val files = manager.filesDir("a")
+            val file = files.resolve("chapter.txt").apply { writeText("\uFEFF原稿已锁定，请勿替换这一段。\r\n后记\r\n") }
+            history.setBooks(mapOf("a" to files))
+            history.lockPassage("a", file.name, file.readBytes(), 0..0, web = false)
+            val previous = WorkspaceChanges.observers
+            WorkspaceChanges.observers = listOf(history::onChange)
+            try {
+                val target = repo.EditorFile("a", WorkspaceStorageArea.FILES, file.name)
+                val (disk, source) = target.read(null)
+                val edited = disk.content.replace("已", "刚")
+                val (baseline, savedSource) = target.write(edited, disk.revision, source, null)
+                val before = file.readBytes()
+                val failure = runCatching {
+                    target.write(disk.content, baseline, savedSource, WorkspaceRepository.ReplyEdit(2..2) { true })
+                }
+                assertTrue(failure.exceptionOrNull() is BookLockedException)
+                val at = edited.indexOf("后记")
+                val reply = WorkspaceRepository.ReplyEdit(at until at + 2) { true }
+                val (next, newSource) = target.write(edited.replace("后记", "后记   "), baseline, savedSource, reply)
+                assertEquals("\uFEFF原稿刚锁定，请勿替换这一段。\r\n后记   \r\n", file.readText())
+                assertTrue(checkNotNull(history.editorStore("a", files).read(baseline)).contentEquals(before))
+                assertEquals(next, target.read(newSource).first.revision)
+            } finally {
+                WorkspaceChanges.observers = previous
+            }
+        }
+    }
+
+    @Test
     fun `note append registers a book before it checks a chapter lock`() = runBlocking {
         newHarness().use { h ->
             val workspace = newWorkspace("book").copy(bookMode = true)
@@ -441,11 +615,14 @@ class WorkspaceRepositoryPublicationTest {
             val backend = LocalWorkspaceBackend(manager, RootfsInstaller(manager), File("/nonexistent-native"), null)
             var writes = 0
             val racingBackend = object : WorkspaceBackend by backend {
-                override fun writeTextWithRevision(root: String, path: String, text: String, expectedRevision: String): WorkspaceTextWriteResult {
+                override fun writeTextWithRevision(
+                    root: String, path: String, text: String, expectedRevision: String,
+                    guard: WorkspaceTextWriteGuard?,
+                ): WorkspaceTextWriteResult {
                     writes++
                     assertEquals("Before\nExtra", text)
                     file.writeText("External edit")
-                    return backend.writeTextWithRevision(root, path, text, expectedRevision)
+                    return backend.writeTextWithRevision(root, path, text, expectedRevision, guard)
                 }
             }
             val repo = WorkspaceRepository(h.dao, racingBackend, detachedSettingsStore())

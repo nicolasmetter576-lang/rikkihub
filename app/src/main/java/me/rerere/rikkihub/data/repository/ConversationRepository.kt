@@ -26,6 +26,9 @@ import me.rerere.rikkihub.data.board.WorkStatus
 import me.rerere.rikkihub.data.db.AppDatabase
 import me.rerere.rikkihub.data.db.fts.MessageFtsManager
 import me.rerere.rikkihub.data.db.fts.MessageSearchSort
+import me.rerere.rikkihub.data.db.fts.MessageSearchResult
+import me.rerere.rikkihub.data.projects.isProjectPart
+import me.rerere.rikkihub.data.projects.withoutProjectHistory
 import me.rerere.rikkihub.data.db.fts.PersistedFtsEntry
 import me.rerere.rikkihub.data.db.dao.ConversationDAO
 import me.rerere.rikkihub.data.db.dao.ConversationInvalidationRow
@@ -1363,6 +1366,23 @@ class ConversationRepository(
     /** 只在 [assistantIds] 这些助手的对话里搜索 */
     suspend fun searchMessagesOfAssistants(keyword: String, assistantIds: Set<Uuid>) =
         messageFtsManager.search(keyword, MessageSearchSort.RELEVANCE, assistantIds.map { it.toString() })
+
+    // An old FTS snippet may embed a CLI result. User search keeps its original record.
+    internal suspend fun modelSearchHits(hits: List<MessageSearchResult>): List<MessageSearchResult> {
+        if (hits.isEmpty()) return hits
+        val rows = messageNodeDAO.getNodesByIds(hits.map { it.nodeId }.distinct()).associateBy { it.id }
+        return hits.filter { hit ->
+            val row = rows[hit.nodeId]?.takeIf { it.conversationId == hit.conversationId } ?: return@filter false
+            val message = MessageNodeJson.decodeFromString<List<UIMessage>>(row.messages)
+                .firstOrNull { it.id.toString() == hit.messageId } ?: return@filter false
+            when {
+                message.parts.any { it.isProjectPart() } -> false
+                message.isContextCheckpoint -> getConversationById(Uuid.parse(hit.conversationId), seedBaseline = false)
+                    ?.withoutProjectHistory()?.getMessageNodeByMessageId(message.id)?.currentMessage?.parts == message.parts
+                else -> true
+            }
+        }
+    }
 
     suspend fun rebuildAllIndexes(onProgress: (current: Int, total: Int) -> Unit = { _, _ -> }) {
         clearBaselines()

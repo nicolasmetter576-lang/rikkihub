@@ -3,6 +3,8 @@ package me.rerere.rikkihub.ui.components.ai
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
@@ -21,6 +23,7 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -43,6 +46,8 @@ import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
@@ -51,6 +56,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.input.KeyboardActionHandler
 import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.foundation.text.input.TextFieldState
+import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.material3.BasicAlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.IconButton
@@ -73,7 +79,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.focus.onFocusChanged
@@ -82,8 +87,9 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
-import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -99,6 +105,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
@@ -131,7 +139,6 @@ import me.rerere.rikkihub.data.datastore.findProvider
 import me.rerere.rikkihub.data.datastore.getQuickMessagesOfAssistant
 import me.rerere.rikkihub.data.files.FilesManager
 import me.rerere.rikkihub.data.model.Assistant
-import me.rerere.rikkihub.data.model.QuickMessage
 import me.rerere.rikkihub.service.MessageQueueState
 import me.rerere.rikkihub.service.QueuedMessage
 import me.rerere.rikkihub.ui.components.ai.completion.ChatCompletionContext
@@ -149,6 +156,7 @@ import me.rerere.rikkihub.ui.components.ui.toast.ToastType
 import me.rerere.rikkihub.ui.context.LocalASRState
 import me.rerere.rikkihub.ui.context.LocalNavController
 import me.rerere.rikkihub.ui.context.LocalSettings
+import me.rerere.rikkihub.ui.context.LocalTablet
 import me.rerere.rikkihub.ui.context.LocalToaster
 import me.rerere.rikkihub.ui.floating.assistive.AssistiveChatCommand
 import me.rerere.rikkihub.ui.hooks.ChatInputState
@@ -168,9 +176,43 @@ import me.rerere.rikkihub.ui.theme.dockedComposerTopSeam
 import me.rerere.rikkihub.utils.SoundEffectPlayer
 import me.rerere.rikkihub.utils.computeAIIconByName
 import org.koin.compose.koinInject
+import me.rerere.rikkihub.ui.theme.ReadingSurface
+import me.rerere.rikkihub.ui.theme.ReadingPanel
+import me.rerere.rikkihub.ui.theme.ReadingScene
+import me.rerere.rikkihub.ui.theme.LocalReadingColors
+import me.rerere.rikkihub.ui.pages.extensions.workspace.readingSample
+import me.rerere.rikkihub.ui.pages.extensions.workspace.rememberReadingSelection
+import androidx.compose.ui.unit.IntSize
+import me.rerere.rikkihub.ui.pages.extensions.workspace.readingFieldSelectionColors
+import androidx.compose.runtime.saveable.rememberSaveable
+import me.rerere.rikkihub.ui.pages.extensions.QuickMessagesSheet
+import androidx.compose.material3.DropdownMenuItem
+import me.rerere.hugeicons.stroke.Add01
+import me.rerere.hugeicons.stroke.Tick01
+
+private val LocalNarrowComposer = compositionLocalOf { false }
 
 private val narrowComposer: Boolean
-    @Composable get() = LocalConfiguration.current.screenWidthDp < 340
+    @Composable get() = LocalNarrowComposer.current
+
+// The send/stop buttons and live dictation have natural widths. Keep their hit boxes intact,
+// then spend only the available space between adjacent centres, starting at the physical right.
+internal object TabletComposerActions : Arrangement.Horizontal {
+    override fun Density.arrange(totalSize: Int, sizes: IntArray, layoutDirection: LayoutDirection, outPositions: IntArray) {
+        val step = 50.dp.roundToPx()
+        var extra = totalSize - sizes.sum()
+        var end = totalSize
+        for (i in sizes.indices.reversed()) {
+            if (i < sizes.lastIndex) {
+                val gap = minOf(extra, step - (sizes[i] + sizes[i + 1]) / 2).coerceAtLeast(0)
+                end -= gap
+                extra -= gap
+            }
+            end -= sizes[i]
+            outPositions[i] = end
+        }
+    }
+}
 
 private val composerSendSize = 38.dp
 internal val ComposerHeaderButtonSize: DpSize
@@ -195,10 +237,11 @@ internal data class ChatInputTools(
 @Composable
 internal fun ChatInput(
     state: ChatInputState,
+    modelId: Uuid?,
     loading: Boolean,
     settings: Settings,
     hazeState: HazeState,
-    assistant: Assistant,
+    assistant: Assistant?,
     modifier: Modifier = Modifier,
     placeholderText: String? = null,
     completionProviders: List<ChatCompletionProvider> = emptyList(),
@@ -231,14 +274,12 @@ internal fun ChatInput(
     materialTarget: String? = null,
     materialRecipient: String? = null,
     materialBusy: Boolean = false,
+    onInputFocusChanged: (Boolean) -> Unit = {},
 ) {
     val toaster = LocalToaster.current
     val polishing = polishState is PromptPolishState.Running
     LaunchedEffect(state) {
         snapshotFlow { state.textContent.text.toString() }.collect { onPolishTextChanged(it) }
-    }
-    val quickMessages = remember(settings.quickMessages, assistant.quickMessageIds) {
-        settings.getQuickMessagesOfAssistant(assistant)
     }
 
     val navController = LocalNavController.current
@@ -246,7 +287,7 @@ internal fun ChatInput(
     val focusManager = LocalFocusManager.current
 
     val modelListState = rememberModelListState(
-        modelId = assistant.chatModelId ?: settings.chatModelId,
+        modelId = modelId,
         providers = settings.providers,
         type = ModelType.CHAT,
     )
@@ -277,7 +318,7 @@ internal fun ChatInput(
         asrBaseText = state.textContent.text.toString()
         asr.start { transcript ->
             val spacer = if (asrBaseText.isBlank() || transcript.isBlank()) "" else " "
-            state.setMessageText(asrBaseText + spacer + transcript)
+            state.textContent.setTextAndPlaceCursorAtEnd(asrBaseText + spacer + transcript)
         }
     }
     fun toggleDictation() {
@@ -389,11 +430,7 @@ internal fun ChatInput(
                 )
             }
         },
-        headerActions = {
-            if (quickMessages.isNotEmpty()) {
-                QuickMessageButton(quickMessages, state, enabled = !polishing)
-            }
-        },
+        assistant = assistant,
         editor = { onOpenFullScreen ->
             if (voiceState.phase != VoicePhase.Off) {
                 Box(Modifier.padding(horizontal = 7.dp)) {
@@ -422,6 +459,7 @@ internal fun ChatInput(
 
             TextInputRow(
                 state = state,
+                onInputFocusChanged = onInputFocusChanged,
                 completionProviders = completionProviders,
                 onSendMessage = { if (!polishing) sendMessage() },
                 placeholderText = placeholderText,
@@ -502,106 +540,118 @@ internal fun ChatInputPanel(
     readOnly: Boolean = false,
     moreTag: String? = null,
     beforePanel: (@Composable () -> Unit)? = null,
-    headerActions: (@Composable () -> Unit)? = null,
+    assistant: Assistant? = null,
 ) {
     var isFullScreen by remember(state) { mutableStateOf(false) }
     val settings = LocalSettings.current
     val blur = settings.displaySetting.enableBlurEffect
     val design = LocalDesign.current
     val face = LocalFinishes.current
-    val inset = if (narrowComposer) minOf(design.composerInset, 6.dp) else design.composerInset
-    val headerSize = ComposerHeaderButtonSize
-    val containerShape = if (inset == 0.dp) RectangleShape else MaterialTheme.shapes.medium
-    Surface(
-        color = Color.Transparent,
-    ) {
-        Column(
-            modifier = modifier
-                .imePadding()
-                .then(if (inset > 0.dp) Modifier.navigationBarsPadding() else Modifier)
-                .padding(horizontal = inset)
-                .padding(bottom = if (inset == 0.dp) 0.dp else 4.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            beforePanel?.invoke()
+    val tablet = LocalTablet.current?.enabled == true
+    BoxWithConstraints(modifier.fillMaxWidth().imePadding()) {
+        CompositionLocalProvider(LocalNarrowComposer provides (maxWidth < 340.dp)) {
+            val inset = if (narrowComposer) minOf(design.composerInset, 6.dp) else design.composerInset
+            val headerSize = ComposerHeaderButtonSize
+            val containerShape = if (inset == 0.dp) RectangleShape else MaterialTheme.shapes.medium
             Surface(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .then(if (face.control != null) Modifier.drawWithCache {
-                        val depth = 4.dp.toPx()
-                        val shade = Brush.verticalGradient(listOf(Color.Transparent, Color(0x22000000)), -depth, 0f)
-                        onDrawBehind { drawRect(shade, topLeft = Offset(0f, -depth), size = Size(size.width, depth)) }
-                    } else Modifier)
-                    .clip(containerShape)
-                    .then(
-                        if (blur) Modifier.hazeBlur(
-                            input = HazeInput.Sources(hazeState),
-                            style = HazeBlurStyle.Material3 { blurRadius(12.dp) },
-                        ) else Modifier
-                    ),
-                shape = containerShape,
-                tonalElevation = 0.dp,
-                border = if (inset == 0.dp) null else amoledOutlineBorder(),
                 color = Color.Transparent,
             ) {
                 Column(
                     modifier = Modifier
-                        .composerSurface(containerShape, blur)
-                        .then(if (inset == 0.dp) Modifier.dockedComposerTopSeam() else Modifier)
-                        .then(
-                            if (inset == 0.dp) {
-                                Modifier.windowInsetsPadding(
-                                    WindowInsets.navigationBars.exclude(WindowInsets.ime).only(WindowInsetsSides.Bottom)
-                                )
-                            } else Modifier
-                        )
-                        .padding(vertical = 4.dp),
+                        .then(if (inset > 0.dp) Modifier.navigationBarsPadding() else Modifier)
+                        .padding(horizontal = inset)
+                        .padding(bottom = if (inset == 0.dp) 0.dp else 4.dp),
+                    verticalArrangement = Arrangement.spacedBy(if (tablet) 0.dp else 8.dp)
                 ) {
-                    Row(
+                    if (tablet) {
+                        Column(
+                            Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) { beforePanel?.invoke() }
+                    } else beforePanel?.invoke()
+                    Surface(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 7.dp)
-                            .padding(start = AppSpacing.xxs, end = (composerSendSize - headerSize.width) / 2),
-                        verticalAlignment = Alignment.CenterVertically,
+                            .then(if (face.control != null) Modifier.drawWithCache {
+                                val depth = 4.dp.toPx()
+                                val shade = Brush.verticalGradient(listOf(Color.Transparent, Color(0x22000000)), -depth, 0f)
+                                onDrawBehind { drawRect(shade, topLeft = Offset(0f, -depth), size = Size(size.width, depth)) }
+                            } else Modifier)
+                            .clip(containerShape)
+                            .then(
+                                if (blur) Modifier.hazeBlur(
+                                    input = HazeInput.Sources(hazeState),
+                                    style = HazeBlurStyle.Material3 { blurRadius(12.dp) },
+                                ) else Modifier
+                            ),
+                        shape = containerShape,
+                        tonalElevation = 0.dp,
+                        border = if (inset == 0.dp) null else amoledOutlineBorder(),
+                        color = Color.Transparent,
                     ) {
-                        Box(Modifier.weight(1f)) { model() }
-                        headerActions?.invoke()
-                        IconButton(
-                            onClick = tools.onOpenNotes,
-                            modifier = Modifier.size(headerSize),
-                            shape = MaterialTheme.shapes.small,
+                        Column(
+                            modifier = Modifier
+                                .composerSurface(containerShape, blur)
+                                .then(if (inset == 0.dp) Modifier.dockedComposerTopSeam() else Modifier)
+                                .then(
+                                    if (inset == 0.dp) {
+                                        Modifier.windowInsetsPadding(
+                                            WindowInsets.navigationBars.exclude(WindowInsets.ime).only(WindowInsetsSides.Bottom)
+                                        )
+                                    } else Modifier
+                                )
+                                .padding(vertical = 4.dp),
                         ) {
-                            GlyphIcon(Glyphs.Notes, size = ComposerHeaderIconSize)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 7.dp)
+                                    .padding(start = AppSpacing.xxs, end = (composerSendSize - headerSize.width) / 2),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Box(Modifier.weight(1f)) { model() }
+                                QuickMessageButton(assistant, state, enabled = !readOnly && assistant != null)
+                                IconButton(
+                                    onClick = tools.onOpenNotes,
+                                    modifier = Modifier.size(headerSize),
+                                    shape = MaterialTheme.shapes.small,
+                                ) {
+                                    GlyphIcon(Glyphs.Notes, size = ComposerHeaderIconSize)
+                                }
+                                SearchPickerButton(
+                                    mode = tools.searchMode,
+                                    settings = settings,
+                                    onClick = tools.onSearchClick,
+                                    onLongClick = tools.onLongPressSearch,
+                                )
+                                collaborationButton()
+                            }
+                            val extras = rememberScrollState()
+                            Column(
+                                if (tablet) Modifier.weight(1f, fill = false).verticalScroll(extras, reverseScrolling = true) else Modifier,
+                            ) { editor { if (!readOnly) isFullScreen = true } }
+                            // Reserve the natural width for recording and send/stop. All other icons share the rest.
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = if (tablet) TabletComposerActions else Arrangement.SpaceBetween,
+                            ) {
+                                ToolbarIconButton(tools.onPickImage, Glyphs.Photo)
+                                ToolbarIconButton(
+                                    onClick = tools.onOpenPrompt,
+                                    icon = Glyphs.Prompt,
+                                    onLongClick = tools.onLongPressPrompt,
+                                    onLongClickLabel = stringResource(R.string.chat_more_open_assistant_settings),
+                                    tag = "chat_more_prompt",
+                                )
+                                ToolbarIconButton(tools.onPickFile, Glyphs.File)
+                                ToolbarIconButton(tools.onOpenExtensions, Glyphs.Extensions)
+                                ToolbarIconButton(onMoreClick, Glyphs.More, tag = moreTag)
+                                actions()
+                            }
                         }
-                        SearchPickerButton(
-                            mode = tools.searchMode,
-                            settings = settings,
-                            onClick = tools.onSearchClick,
-                            onLongClick = tools.onLongPressSearch,
-                        )
-                        collaborationButton()
-                    }
-                    editor { if (!readOnly) isFullScreen = true }
-                    // Reserve the natural width for recording and send/stop. All other icons share the rest.
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 7.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        ToolbarIconButton(tools.onPickImage, Glyphs.Photo)
-                        ToolbarIconButton(
-                            onClick = tools.onOpenPrompt,
-                            icon = Glyphs.Prompt,
-                            onLongClick = tools.onLongPressPrompt,
-                            onLongClickLabel = stringResource(R.string.chat_more_open_assistant_settings),
-                            tag = "chat_more_prompt",
-                        )
-                        ToolbarIconButton(tools.onPickFile, Glyphs.File)
-                        ToolbarIconButton(tools.onOpenExtensions, Glyphs.Extensions)
-                        ToolbarIconButton(onMoreClick, Glyphs.More, tag = moreTag)
-                        actions()
                     }
                 }
             }
@@ -894,6 +944,7 @@ private fun ComposerFullscreenEdgeBar(
 @Composable
 private fun TextInputRow(
     state: ChatInputState,
+    onInputFocusChanged: (Boolean) -> Unit,
     completionProviders: List<ChatCompletionProvider>,
     onSendMessage: () -> Unit,
     placeholderText: String?,
@@ -1035,6 +1086,7 @@ private fun TextInputRow(
                 .contentReceiver(receiveContentListener)
                 .onFocusChanged {
                     isFocused = it.isFocused
+                    onInputFocusChanged(it.isFocused)
                 },
             keyboardOptions = KeyboardOptions(
                 capitalization = KeyboardCapitalization.Sentences,
@@ -1141,63 +1193,123 @@ private fun ChatInputState.applyCompletion(
 }
 
 @Composable
-private fun QuickMessageButton(
-    quickMessages: List<QuickMessage>,
-    state: ChatInputState,
-    enabled: Boolean = true,
+internal fun ComposerHeaderAction(
+    modifier: Modifier,
+    enabled: Boolean,
+    onClick: () -> Unit,
+    onLongClickLabel: String,
+    onLongClick: () -> Unit,
+    content: @Composable () -> Unit,
 ) {
-    var expanded by remember { mutableStateOf(false) }
-    val hapticFeedback = LocalHapticFeedback.current
-    IconButton(
-        enabled = enabled,
-        onClick = { expanded = !expanded },
-        modifier = Modifier.size(ComposerHeaderButtonSize),
-        shape = MaterialTheme.shapes.small,
+    val source = remember { MutableInteractionSource() }
+    val pressed by source.collectIsPressedAsState()
+    val scale = animateFloatAsState(
+        if (pressed) .88f else 1f,
+        animationSpec = tween(if (pressed) 85 else 150),
+        label = "Composer key press",
+    )
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = modifier.size(ComposerHeaderButtonSize).clip(MaterialTheme.shapes.small)
+            .combinedClickable(
+                interactionSource = source,
+                indication = androidx.compose.foundation.LocalIndication.current,
+                enabled = enabled,
+                role = Role.Button,
+                onClick = onClick,
+                onLongClickLabel = onLongClickLabel,
+                onLongClick = onLongClick,
+            ),
     ) {
-        GlyphIcon(Glyphs.QuickMessages, size = 19.dp)
+        Box(Modifier.graphicsLayer {
+            scaleX = scale.value
+            scaleY = scale.value
+            alpha = if (enabled) 1f else .38f
+        }) { content() }
+    }
+}
+
+private enum class QuickMessagePopup { OPTIONS, LIBRARY, NEW }
+
+@Composable
+private fun QuickMessageButton(assistant: Assistant?, state: ChatInputState, enabled: Boolean) {
+    val settings = LocalSettings.current
+    val messages = remember(settings.quickMessages, assistant?.quickMessageIds) {
+        assistant?.let { settings.getQuickMessagesOfAssistant(it) }.orEmpty()
+    }
+    var popup by rememberSaveable(state, assistant?.id, enabled) { mutableStateOf<QuickMessagePopup?>(null) }
+    ComposerHeaderAction(
+        modifier = Modifier.testTag("chat_quick_messages"),
+        enabled = enabled,
+        onClick = { popup = QuickMessagePopup.OPTIONS },
+        onLongClickLabel = stringResource(R.string.quick_manage),
+        onLongClick = { popup = QuickMessagePopup.LIBRARY },
+    ) {
+        GlyphIcon(Glyphs.QuickMessages, size = ComposerHeaderIconSize)
         DropdownMenu(
-            expanded = expanded,
-            onDismissRequest = { expanded = false },
-            modifier = Modifier
-                .widthIn(min = 200.dp, max = 360.dp)
+            expanded = popup == QuickMessagePopup.OPTIONS,
+            onDismissRequest = { popup = null },
+            modifier = Modifier.widthIn(min = 200.dp, max = 360.dp),
         ) {
-            quickMessages.forEach { quickMessage ->
-                // 短按追加到输入框末尾，长按替换输入框内容
-                Surface(
-                    color = Color.Transparent,
+            if (messages.isEmpty()) {
+                val hasLibrary = settings.quickMessages.isNotEmpty()
+                Text(
+                    stringResource(if (hasLibrary) R.string.quick_none_available else R.string.quick_messages_page_empty_title),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                )
+                DropdownMenuItem(
+                    text = { Text(stringResource(R.string.quick_new)) },
+                    leadingIcon = { Icon(HugeIcons.Add01, null, Modifier.size(18.dp)) },
+                    onClick = { popup = QuickMessagePopup.NEW },
+                    modifier = Modifier.testTag("quick_menu_new"),
+                )
+                if (hasLibrary) DropdownMenuItem(
+                    text = { Text(stringResource(R.string.quick_enable_existing)) },
+                    leadingIcon = { Icon(HugeIcons.Tick01, null, Modifier.size(18.dp)) },
+                    onClick = { popup = QuickMessagePopup.LIBRARY },
+                    modifier = Modifier.testTag("quick_menu_enable"),
+                )
+            }
+            messages.forEach { message ->
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .combinedClickable(
+                            role = Role.Button,
+                            onClickLabel = stringResource(R.string.quick_append),
                             onClick = {
-                                state.appendText(quickMessage.content)
-                                expanded = false
+                                state.appendText(message.content)
+                                popup = null
                             },
+                            onLongClickLabel = stringResource(R.string.quick_replace),
                             onLongClick = {
-                                hapticFeedback.performHapticFeedback(HapticFeedbackType.LongPress)
-                                state.setMessageText(quickMessage.content)
-                                expanded = false
+                                state.setMessageText(message.content)
+                                popup = null
                             },
-                        ),
+                        )
+                        .padding(horizontal = 12.dp, vertical = 7.dp),
                 ) {
-                    Column(
-                        modifier = Modifier.padding(8.dp)
-                    ) {
-                        Text(
-                            text = quickMessage.title,
-                            style = MaterialTheme.typography.titleMedium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Text(
-                            text = quickMessage.content,
-                            style = MaterialTheme.typography.bodySmall,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
+                    Text(
+                        message.title.ifBlank { stringResource(R.string.quick_messages_page_untitled) },
+                        style = MaterialTheme.typography.titleSmall,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        message.content,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
             }
         }
+    }
+    if (assistant != null && (popup == QuickMessagePopup.LIBRARY || popup == QuickMessagePopup.NEW)) {
+        QuickMessagesSheet(assistant, create = popup == QuickMessagePopup.NEW) { popup = null }
     }
 }
 
@@ -1236,7 +1348,15 @@ private fun FullScreenEditor(
                     horizontalAlignment = Alignment.End,
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
+                    var readingOpen by remember(textState) { mutableStateOf(false) }
+                    var readingViewport by remember(textState) { mutableStateOf(IntSize.Zero) }
+                    if (readingOpen) ReadingPanel(
+                        ReadingScene.WRITE, textState.readingSample(), viewport = readingViewport,
+                    ) { readingOpen = false }
                     Row {
+                        TextButton(modifier = Modifier.weight(1f, fill = false), onClick = { readingOpen = true }) {
+                            Text(stringResource(R.string.reading_appearance))
+                        }
                         TextButton(
                             onClick = {
                                 onDone()
@@ -1244,25 +1364,33 @@ private fun FullScreenEditor(
                             Text(stringResource(R.string.chat_page_save))
                         }
                     }
-                    TextField(
-                        state = textState,
-                        modifier = Modifier
-                            .padding(bottom = 2.dp)
-                            .fillMaxSize(),
-                        shape = MaterialTheme.shapes.medium,
-                        placeholder = {
-                            Text(placeholder)
-                        },
-                        keyboardOptions = KeyboardOptions(
-                            capitalization = KeyboardCapitalization.Sentences,
-                        ),
-                        colors = TextFieldDefaults.colors().copy(
-                            unfocusedIndicatorColor = Color.Transparent,
-                            focusedIndicatorColor = Color.Transparent,
-                            focusedContainerColor = Color.Transparent,
-                            unfocusedContainerColor = Color.Transparent,
-                        ),
-                    )
+                    ReadingSurface(ReadingScene.WRITE, Modifier.fillMaxSize(), onViewport = { readingViewport = it }) {
+                        val paper = LocalReadingColors.current
+                        TextField(
+                            state = textState,
+                            outputTransformation = rememberReadingSelection(),
+                            modifier = Modifier
+                                .padding(bottom = 2.dp)
+                                .fillMaxSize(),
+                            shape = MaterialTheme.shapes.medium,
+                            placeholder = {
+                                Text(placeholder)
+                            },
+                            keyboardOptions = KeyboardOptions(
+                                capitalization = KeyboardCapitalization.Sentences,
+                            ),
+                            colors = TextFieldDefaults.colors(
+                                cursorColor = paper?.caret ?: Color.Unspecified,
+                                selectionColors = readingFieldSelectionColors(),
+                                focusedPlaceholderColor = paper?.ink ?: Color.Unspecified,
+                                unfocusedPlaceholderColor = paper?.ink ?: Color.Unspecified,
+                                unfocusedIndicatorColor = Color.Transparent,
+                                focusedIndicatorColor = Color.Transparent,
+                                focusedContainerColor = Color.Transparent,
+                                unfocusedContainerColor = Color.Transparent,
+                            ),
+                        )
+                    }
                 }
             }
         }

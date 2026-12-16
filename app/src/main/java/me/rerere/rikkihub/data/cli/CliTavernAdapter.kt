@@ -117,22 +117,9 @@ object CliTavernAdapter {
                     else -> Unit
                 }
             } else {
-                val raw = entry.content.orEmpty()
-                val override = when (entry.identifier) {
-                    PromptMarkers.MAIN -> base.systemPromptOverride?.takeIf { entry.forbidOverrides != true && it.isNotBlank() }
-                    PromptMarkers.JAILBREAK -> base.jailbreakPromptOverride?.takeIf { entry.forbidOverrides != true && it.isNotBlank() }
-                    else -> null
-                }
-                val source = if (override != null) {
-                    override.replace("{{original}}", raw)
-                } else {
-                    raw
-                }
-                if (source.isNotBlank()) {
-                    turn.substituteFrozen(source).trim().takeIf { it.isNotEmpty() }?.let {
-                        val label = entry.name?.trim().orEmpty().ifEmpty { entry.identifier.ifBlank { "Prompt entry" } }
-                        emit("preset:${entry.identifier}", label, it)
-                    }
+                turn.entryText(entry).trim().takeIf { it.isNotEmpty() }?.let {
+                    val label = entry.name?.trim().orEmpty().ifEmpty { entry.identifier.ifBlank { "Prompt entry" } }
+                    emit("preset:${entry.identifier}", label, it)
                 }
             }
         }
@@ -213,12 +200,11 @@ object CliTavernAdapter {
             .filter {
                 it.enabled &&
                     it.marker != true &&
-                    it.injectionPosition == InjectionPosition.ABSOLUTE &&
-                    !it.content.isNullOrBlank()
+                    it.injectionPosition == InjectionPosition.ABSOLUTE
             }
             .sortedWith(compareBy<me.rerere.tavern.prompt.PromptEntry> { it.injectionDepth ?: 0 }.thenBy { it.injectionOrder ?: 0 })
             .mapNotNull { entry ->
-                turn.substituteFrozen(entry.content.orEmpty()).trim().takeIf { it.isNotEmpty() }
+                turn.entryText(entry).trim().takeIf { it.isNotEmpty() }
             }
         if (absoluteEntries.isNotEmpty()) {
             val block = absoluteEntries.joinToString("\n\n")

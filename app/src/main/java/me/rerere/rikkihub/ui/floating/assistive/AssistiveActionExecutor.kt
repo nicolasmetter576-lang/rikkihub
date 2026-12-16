@@ -95,7 +95,7 @@ internal class AssistiveActionExecutor(
                 when (action) {
                     CHAT_PANEL -> {
                         val id = chat ?: recentConversation(null) ?: Uuid.random()
-                        service.value.prepareAssistivePanelConversation(id)
+                        service.value.prepareChat(id)
                         windows.openChatPanel(id)
                     }
                     NEW_CHAT -> open(AssistiveRouteRequest.Chat(Uuid.random()), windows)

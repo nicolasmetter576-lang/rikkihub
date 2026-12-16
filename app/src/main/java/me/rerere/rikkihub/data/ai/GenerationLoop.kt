@@ -1,5 +1,10 @@
 package me.rerere.rikkihub.data.ai
 
+import me.rerere.rikkihub.data.projects.PROJECT_BOARD
+import me.rerere.rikkihub.data.projects.ProjectDelivery
+import me.rerere.rikkihub.data.projects.isProjectPart
+import me.rerere.rikkihub.data.projects.withoutOldProjectCalls
+
 import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
@@ -398,7 +403,14 @@ private data class ProviderAttemptRequest(
     val snapshot: ChatToolSnapshot,
     val internalMessages: List<UIMessage>,
     val params: TextGenerationParams,
-)
+    val projectDelivery: ProjectDelivery? = null,
+) {
+    fun checkProjectScope() {
+        if (snapshot.projectAccess?.current() == false || projectDelivery?.current() == false) {
+            throw StaleToolSnapshotException(0)
+        }
+    }
+}
 
 /**
  * 组装一次 provider 请求所需的输入（正常对话的每一步与压缩摘要共用，二者前缀一致才能命中提示词缓存）。
@@ -420,6 +432,7 @@ private data class ProviderRequestInputs(
     val harnessMinimalWorkspace: Boolean,
     val exposeUpload: Boolean,
     val requestConversationTitle: Boolean = false,
+    val deliverProjects: Boolean = false,
 )
 
 /**
@@ -452,6 +465,7 @@ class GenerationLoop(
                 // Account-based Antigravity stays entirely outside transport observation.
                 if (provider is ProviderSetting.Antigravity) {
                     runCatching {
+                        run.recordDispatch(messages)
                         val source = "Antigravity · RikkiHub #${run.requestCount.incrementAndGet()}"
                         run.add("error", "Antigravity", "账号通道不采集最终请求体。下列内容为应用交给提供商的消息。", source, failed = true)
                         for (message in messages) run.add("history", message.role.name, message.inspectionText(), source)
@@ -461,7 +475,11 @@ class GenerationLoop(
                 }
                 val tagged = runCatching {
                     params.copy(requestCapture = TextRequestCapture(
-                        params.model.modelId, run.requestCount.incrementAndGet(), params.customBody, run::add,
+                        params.model.modelId, run.requestCount.incrementAndGet(), params.customBody,
+                        { kind, title, text, source, failed ->
+                            run.add(kind, title, text, source, failed)
+                            if (kind == "request") run.recordDispatch(messages, wire = text)
+                        },
                     ))
                 }.getOrElse {
                     runCatching { run.add("error", "API", "未能建立请求记录", failed = true) }
@@ -1479,7 +1497,7 @@ class GenerationLoop(
                             tool = timedTool.copy(
                                 output = maybeTruncateToolOutput(
                                     toolCallId = tool.toolCallId,
-                                    exempt = isToolOutputTruncationExempt(
+                                    exempt = tool.isProjectPart() || isToolOutputTruncationExempt(
                                         toolName = tool.toolName,
                                         overrides = settings.toolOverrides,
                                         stableId = toolDef.workspaceIdentity?.stableId,
@@ -1677,6 +1695,7 @@ class GenerationLoop(
                     processingStatus = inputs.processingStatus,
                     onSwitched = { switched = true },
                 ) {
+                    attempt.checkProjectScope()
                     providerImpl.generateText(
                         providerSetting = provider,
                         // 压缩指令不经过输入转换器（模板转换器会把其中的花括号当成模板语法）
@@ -1895,6 +1914,7 @@ class GenerationLoop(
         var messages: List<UIMessage> = messages
         val codexTask = currentCoroutineContext()[CodexTask].takeIf { provider is ProviderSetting.Codex }
         val requestInputs = ProviderRequestInputs(
+            deliverProjects = continuation == null,
             assistant = assistant,
             settings = settings,
             transformers = transformers,
@@ -2042,11 +2062,13 @@ class GenerationLoop(
                     }
 
                     try {
+                        attempt.projectDelivery?.record(currentCoroutineContext()[ContextRun])
                         notifyRequestObserver(requestObserver, provider, internalMessages, params, messages)
                         withCredentialSwitchObserver(
                             processingStatus = processingStatus,
                             onSwitched = { credentialSwitched = true },
                         ) {
+                            attempt.checkProjectScope()
                             providerImpl.streamText(
                                 providerSetting = provider,
                                 messages = internalMessages,
@@ -2120,6 +2142,7 @@ class GenerationLoop(
                             Log.w(TAG, "generateInternal: Gemini/AI Studio MALFORMED_FUNCTION_CALL on stream; retrying once with formatting hint")
                             continue
                         }
+                        attempt.projectDelivery?.received()
                         messages = attemptMessages.withStepStats(
                             firstChunk, streamChunkHandler.hasCompleteUsage, stepFinished = true,
                         )
@@ -2257,6 +2280,7 @@ class GenerationLoop(
                                 parts = listOf(UIMessagePart.Text(hint)),
                             )
                         } ?: attempt.internalMessages
+                        attempt.projectDelivery?.record(currentCoroutineContext()[ContextRun])
                         notifyRequestObserver(
                             requestObserver,
                             provider,
@@ -2270,6 +2294,7 @@ class GenerationLoop(
                             processingStatus = processingStatus,
                             onSwitched = { switched = true },
                         ) {
+                            attempt.checkProjectScope()
                             providerImpl.generateText(
                                 providerSetting = provider,
                                 messages = reqMessages,
@@ -2277,6 +2302,7 @@ class GenerationLoop(
                             )
                         }.also {
                             if (switched) processingStatus.value = null
+                            attempt.projectDelivery?.received()
                         }
                     }
                     if (continuation == null && result.finishReason == "MALFORMED_FUNCTION_CALL" && nonStreamMalformedRetries < 1) {
@@ -2343,7 +2369,14 @@ class GenerationLoop(
         )
         // rikkihub 自有段：记忆、工具说明、并行提示。每项前面一个换行（空项也占一个），
         // 去掉最前面的换行后放在系统块里，和旧版拼进系统提示词时逐字一致
-        val ownSection = requestPromptSection(assistant, memories, settings, snapshot, model, messages)
+        val history = messages.withoutOldProjectCalls(
+            snapshot.projectAccess.takeIf { deliverProjects }, snapshot.collaborationIdentities.keys,
+        )
+        val boardDelivery = if (deliverProjects && PROJECT_BOARD in snapshot.collaborationIdentities) {
+            snapshot.projectAccess?.delivery()
+        } else null
+        val ownSection = requestPromptSection(assistant, memories, settings, snapshot, model, history) +
+            boardDelivery?.let { "\n${it.text}" }.orEmpty()
         suspend fun List<UIMessage>.runTransformers(which: List<MessageTransformer>) = transforms(
             transformers = which,
             context = context,
@@ -2357,7 +2390,7 @@ class GenerationLoop(
             workspaceCapabilities = snapshot.workspaceCapabilities,
         )
         val (preTransformers, postTransformers) = transformers.partition { it is PreAssemblyTransformer }
-        val chat = messages.limitContext(assistant.contextMessageLimit).runTransformers(preTransformers)
+        val chat = history.limitContext(assistant.contextMessageLimit).runTransformers(preTransformers)
         val assembled = if (turn != null) {
             // 酒馆组装：系统块、世界书、库条目、深度注入按预设布局落位，聊天消息原样保留。
             // 其余转换器在组装之后——它们要看到完整的请求消息（文档包装、OCR、消息模板……）
@@ -2403,7 +2436,9 @@ class GenerationLoop(
             allowStreamedToolArguments = allowStreamedToolArguments,
             requestConversationTitle = requestConversationTitle,
         )
-        ProviderAttemptRequest(snapshot, internalMessages, params)
+        ProviderAttemptRequest(snapshot, internalMessages, params, boardDelivery?.takeIf { delivery ->
+            internalMessages.any { message -> message.parts.any { it is UIMessagePart.Text && delivery.text in it.text } }
+        })
     }
 
     // 请求构建完成后、notifyRequestObserver/streamText 之前复查快照时效：
@@ -2418,7 +2453,7 @@ class GenerationLoop(
     ): ProviderAttemptRequest {
         var attempt = buildProviderRequest(inputs, messages, allowStreamedToolArguments)
         var rebuilds = 0
-        while (!attempt.snapshot.isCurrent()) {
+        while (!attempt.snapshot.isCurrent() || attempt.projectDelivery?.current() == false) {
             rebuilds++
             if (rebuilds > MAX_STALE_SNAPSHOT_REBUILDS) {
                 throw StaleToolSnapshotException(MAX_STALE_SNAPSHOT_REBUILDS)

@@ -40,6 +40,7 @@ fun ImagePreviewDialog(
     initialPage: Int = 0,
     // 底部操作栏里额外的按钮，参数是当前页
     actions: @Composable RowScope.(page: Int) -> Unit = {},
+    validateSave: (suspend () -> Boolean)? = null,
     onDismissRequest: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -89,6 +90,7 @@ fun ImagePreviewDialog(
                             runCatching {
                                 val progress = toaster.showProgress(context.getString(R.string.image_preview_saving))
                                 try {
+                                    if (validateSave?.invoke() == false) error(context.getString(R.string.tablet_missing))
                                     val imgUrl = images[state.currentPage]
                                     filesManager.saveMessageImage(context, imgUrl)
                                 } finally {

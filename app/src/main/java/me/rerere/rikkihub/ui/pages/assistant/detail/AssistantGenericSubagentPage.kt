@@ -26,6 +26,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import me.rerere.rikkihub.R
+import me.rerere.rikkihub.ui.context.ConfirmDetailExit
 import me.rerere.rikkihub.data.model.GenericSubagentDefaults
 import me.rerere.rikkihub.data.model.SubagentEdit
 import me.rerere.rikkihub.data.model.SubagentState
@@ -64,6 +65,7 @@ fun AssistantGenericSubagentPage(id: String) {
         }
     }
     LaunchedEffect(owner) { load() }
+    if (state != null && busy) ConfirmDetailExit(dirty = { false }, discard = {}, busy = { busy })
 
     Scaffold(
         topBar = {

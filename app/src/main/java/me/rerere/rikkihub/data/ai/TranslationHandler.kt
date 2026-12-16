@@ -23,6 +23,7 @@ import me.rerere.ai.ui.StreamChunk
 import me.rerere.ai.ui.StreamChunkHandler
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.ai.ui.classifyProviderFinishReason
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.datastore.findModelById
 import me.rerere.rikkihub.data.datastore.findProvider
@@ -78,8 +79,14 @@ class TranslationHandler(
         sourceText: String,
         targetLanguage: Locale,
         sensitiveContent: Boolean = false,
+        requireComplete: Boolean = false,
         onStreamUpdate: ((String) -> Unit)? = null,
     ): Flow<String> = flow {
+        fun checkFinish(reason: String?) {
+            check(!requireComplete || classifyProviderFinishReason(reason) == null) {
+                "Translation stopped before completion"
+            }
+        }
         val model = settings.providers.findModelById(settings.translateModeId)
             ?: error("Translation model not found")
         val provider = model.findProvider(settings.providers)
@@ -92,8 +99,8 @@ class TranslationHandler(
         if (!ModelRegistry.QWEN_MT.match(model.modelId)) {
             // Use regular translation with prompt
             val prompt = settings.translatePrompt.applyPlaceholders(
-                "source_text" to sourceText,
                 "target_lang" to targetLanguage.toString(),
+                "source_text" to sourceText,
             )
 
             var messages = listOf(UIMessage.user(prompt))
@@ -108,6 +115,7 @@ class TranslationHandler(
                     sensitiveContent = sensitiveContent,
                 ),
             ).collect { chunk ->
+                if (chunk is StreamChunk.Finish) checkFinish(chunk.finishReason)
                 messages = streamChunkHandler.handle(messages, chunk)
                 val translatedText = messages.lastOrNull()?.toText() ?: ""
 
@@ -141,6 +149,7 @@ class TranslationHandler(
                     sensitiveContent = sensitiveContent,
                 ),
             )
+            checkFinish(result.finishReason)
             val translatedText = result.message.toText()
 
             if (translatedText.isNotBlank()) {

@@ -94,6 +94,35 @@ class WorkspaceEditorAutoSaveTest {
     }
 
     @Test
+    fun `protected undo and redo leave the live editor untouched until the save succeeds`() {
+        val before = "左\n重复句。\n重复句。\n右"
+        val at = before.lastIndexOf("重复句。")
+        val after = before.replaceRange(at, at + 4, "雨🌧  ")
+        val state = TextFieldState(before)
+        val history = WorkspaceReplyHistory()
+        state.edit { replace(at, at + 4, "雨🌧  ") }
+        history.record(before, after, at until at + 4, at until at + 5)
+        history.step(state, false) { candidate, range, _ ->
+            assertEquals(before, candidate)
+            assertEquals(at until at + 5, range)
+        }
+        assertEquals(after, state.text.toString())
+        assertTrue(state.undoState.canUndo)
+        history.step(state, false) { _, _, publish -> publish() }
+        assertEquals(before, state.text.toString())
+        history.step(state, true) { candidate, range, publish ->
+            assertEquals(after, candidate)
+            assertEquals(at until at + 4, range)
+            assertEquals(before, state.text.toString())
+            publish()
+        }
+        assertEquals(after, state.text.toString())
+        state.edit { append("手写") }
+        history.step(state, false) { _, _, _ -> error("Manual edits retain native undo") }
+        assertEquals(after, state.text.toString())
+    }
+
+    @Test
     fun `revert unavailable without opened text`() {
         assertFalse(workspaceEditorCanRevert(null, "anything"))
         assertFalse(workspaceEditorCanRevert("same", "same"))

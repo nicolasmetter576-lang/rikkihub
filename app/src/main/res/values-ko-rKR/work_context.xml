@@ -1,0 +1,26 @@
+<resources>
+  <string name="wc_active">임시 덮어쓰기</string>
+  <string name="wc_exclude">구간 제외</string>
+  <string name="wc_undo">덮어쓰기 취소</string>
+  <string name="wc_cancel_all">표시된 변경 취소</string>
+  <string name="wc_until">취소할 때까지 적용되며 원문과 이전 요청은 유지됩니다.</string>
+  <string name="wc_unused">미포함</string>
+  <string name="wc_empty">일치하는 요청 없음</string>
+  <string name="wc_open">출처 열기</string>
+  <string name="wc_compare">비교</string>
+  <string name="wc_base">비교할 요청을 선택하세요</string>
+  <string name="wc_identical">확인된 변경 없음</string>
+  <string name="wc_unknown">기록 부족</string>
+  <string name="wc_raw">원본</string>
+  <string name="wc_read">읽기</string>
+  <string name="wc_export">마스킹 후 내보내기</string>
+  <string name="wc_more">더 보기</string>
+  <string name="wc_settings">기록 설정</string>
+  <string name="wc_latest">원문 변경됨</string>
+  <string name="wc_agy">AGY %1$s에서 최종 요청 일부를 가져올 수 없습니다. 해당 버전 규칙과 저장된 자료로 재구성합니다.</string>
+  <string name="wc_rebuilt">저장된 요청 %1$d개 재구성</string>
+  <string name="wc_selection">이 대화의 다른 역할</string>
+  <string name="wc_no_rules">임시 변경 없음</string>
+  <string name="wc_origin">원문</string>
+  <string name="wc_filter">대화, 역할 또는 출처</string>
+</resources>

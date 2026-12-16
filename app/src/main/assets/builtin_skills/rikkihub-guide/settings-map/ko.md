@@ -7,6 +7,7 @@ A path reads: 설정 › <page> › <item>. `##` headings are the groups on the 
 
 - 테마
   - 인터페이스
+  - 읽기 및 쓰기 화면
   - 아이콘 팩
   - 아이콘 맞춤설정
   - 색상 모드
@@ -133,6 +134,7 @@ A path reads: 설정 › <page> › <item>. `##` headings are the groups on the 
 - CC 위장 설정
 - 캐시 유지
 - 작업 공간 CLI
+  - CLI 규칙 확인
   - 기본 승인 방식
   - 공유 CLI 런타임 (순수 채팅용)
   - 새 세션에 이전 대화 전달

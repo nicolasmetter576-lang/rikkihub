@@ -24,6 +24,7 @@ import { extractErrorMessage } from "~/lib/error";
 import { cn } from "~/lib/utils";
 import { useSettingsStore } from "~/stores";
 import {
+  COMMON_LANGUAGE_TAGS,
   TRANSLATOR_MAX_TEXT_BYTES,
   TRANSLATOR_HISTORY_PAGE_SIZE,
   buildTranslatorRequest,
@@ -43,25 +44,6 @@ import { SettingsSegmented } from "@overlay/components/settings/settings-ui";
 
 const CUSTOM_LANGUAGE_VALUE = "__custom__";
 const DEFAULT_MODEL_VALUE = "__default__";
-
-/** 常用目标语言（值即 BCP-47 tag，直接发给后端）。 */
-const COMMON_LANGUAGE_TAGS = [
-  "en",
-  "zh-CN",
-  "zh-TW",
-  "ja",
-  "ko",
-  "fr",
-  "de",
-  "es",
-  "ru",
-  "pt",
-  "it",
-  "ar",
-  "th",
-  "vi",
-  "id",
-] as const;
 
 const REMARK_PLUGINS: StreamdownProps["remarkPlugins"] = [remarkGfm];
 // 安全渲染：不挂 rehype-raw —— 模型输出的原始 HTML 节点会被丢弃不执行；
@@ -291,7 +273,7 @@ export default function TranslatorPage() {
     setCopied(false);
     setSourceText(item.sourceText);
     setResult(item.translatedText);
-    const common = (COMMON_LANGUAGE_TAGS as readonly string[]).includes(item.targetLanguage);
+    const common = COMMON_LANGUAGE_TAGS.includes(item.targetLanguage);
     if (common) {
       setLanguageChoice(item.targetLanguage);
     } else {

@@ -45,6 +45,12 @@ import me.rerere.workspace.WorkspaceFileOperationException
 import me.rerere.workspace.WorkspaceImportNode
 import me.rerere.workspace.WorkspaceImportResult
 import me.rerere.rikkihub.data.book.history.BookHistory
+import me.rerere.rikkihub.data.book.history.BookHistoryStore
+import me.rerere.workspace.WorkspaceFileRevisionConflictException
+import me.rerere.workspace.WorkspaceTextSnapshot
+import me.rerere.workspace.WorkspaceTextWriteGuard
+import java.nio.file.LinkOption
+import java.nio.file.attribute.BasicFileAttributes
 import me.rerere.rikkihub.data.book.history.HistorySource
 import me.rerere.workspace.WorkspaceBackend
 import me.rerere.workspace.WorkspaceManager
@@ -57,6 +63,7 @@ import me.rerere.workspace.WorkspaceTransferItemResult
 import me.rerere.workspace.WorkspaceTransferMode
 import me.rerere.workspace.WorkspaceTransferProgress
 import me.rerere.workspace.WorkspaceTransferResult
+import me.rerere.workspace.ssh.SshWorkspaceBackend
 import me.rerere.workspace.ssh.SyncedBookSshBackend
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -84,6 +91,8 @@ class WorkspaceRepository(
     private val runtimeManagerProvider: (() -> me.rerere.rikkihub.data.workspace.WorkspaceRuntimeManager)? = null,
     private val localWorkspaceManager: WorkspaceManager? = null,
     private val onTopologyDeleted: (root: String) -> Unit = {},
+    private val restoreGeneration: () -> String = { "" },
+    private val directSsh: SshWorkspaceBackend? = null,
 ) {
     fun listFlow(): Flow<List<WorkspaceEntity>> = dao.listFlow()
 
@@ -954,13 +963,19 @@ class WorkspaceRepository(
         }
     }
 
-    /** Single-file lightweight change check for remote editor polling (avoids full-tree remote book scans). */
-    suspend fun checkFileChangedForPreview(
-        id: String,
-        area: WorkspaceStorageArea,
-        path: String,
-        expectedRevision: String,
-    ): me.rerere.workspace.WorkspaceTextSnapshot? = runtimeGate.withOperation(
+    private fun fileStamp(file: File): String {
+        val path = file.toPath()
+        val attrs = Files.readAttributes(path, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+        if (!attrs.isRegularFile) throw EditorSourceChanged()
+        val changed = runCatching { Files.getAttribute(path, "unix:ctime", LinkOption.NOFOLLOW_LINKS) }.getOrNull()
+        val stamp = listOf(attrs.fileKey() ?: editorProcess, attrs.creationTime(), attrs.lastModifiedTime(), changed)
+        return BookHistoryStore.sha256(stamp.toString().encodeToByteArray())
+    }
+
+    private suspend fun <T> previewAccess(
+        id: String, path: String, filesScope: String?,
+        read: (backend: WorkspaceBackend, root: String, mounts: WorkspaceMountSelection, source: () -> String) -> T,
+    ): T = runtimeGate.withOperation(
         workspaceId = id,
         kind = WorkspaceOperationKind.FILE_OPERATION,
         handleClass = WorkspaceHandleClass.FILE_OPERATION,
@@ -968,10 +983,182 @@ class WorkspaceRepository(
         validate = { dao.getById(id) != null },
     ) {
         withContext(Dispatchers.IO) {
-            val workspace = requireWorkspace(id)
+            val workspace = dao.getById(id) ?: throw EditorSourceChanged()
             requireFilesAvailable(workspace)
-            withLinuxAreaGuard(workspace, area, requireReady = false) {
-                manager.checkFileChanged(workspace.root, path, expectedRevision, area)
+            val mounts = agentMounts(workspace, filesScope)
+            val remote = if (workspace.remoteEnabled) remoteConfigDao?.getByWorkspaceId(id) ?: throw EditorSourceChanged() else null
+            val location = listOf(
+                restoreGeneration(), id, workspace.root, workspace.createdAt, workspace.bookMode, workspace.linuxRuntimeId,
+                path, filesScope, remote?.host, remote?.port, remote?.username, remote?.remotePath, remote?.trustedFingerprint,
+                remote?.updatedAt, if (remote == null) null else editorProcess,
+            ).joinToString("\u0000")
+            // The synchronized book backend may serve its offline mirror. A pin needs a live source.
+            val reader = if (remote != null && workspace.bookMode) checkNotNull(directSsh) else manager
+            read(reader, workspace.root, mounts) {
+                val target = if (remote == null) {
+                    val file = manager.resolveRootfsFile(workspace.root, path, mounts) ?: throw EditorSourceChanged()
+                    listOf(file.canonicalPath, fileStamp(file))
+                } else {
+                    val stat = reader.rootfsStat(workspace.root, path, mounts)
+                    if (!stat.isFile) throw EditorSourceChanged()
+                    listOf(stat.path, stat.sizeBytes, stat.updatedAt)
+                }
+                BookHistoryStore.sha256((location + target).encodeToByteArray())
+            }
+        }
+    }
+
+    internal suspend fun matchesPreviewSource(id: String, path: String, filesScope: String?, expected: String): Boolean =
+        previewAccess(id, path, filesScope) { _, _, _, source -> source() == expected.substringBefore(':') }
+
+    internal suspend fun readEditorPreview(
+        id: String, path: String, filesScope: String?, expectedSource: String? = null,
+    ): Pair<ByteArray, String> = previewAccess(id, path, filesScope) { backend, root, mounts, source ->
+        val before = source()
+        if (expectedSource != null && expectedSource.substringBefore(':') != before) throw EditorSourceChanged()
+        val bytes = backend.openRootfsFileBounded(root, path, 8L * 1024 * 1024, mounts).use { it.readBytes() }
+        // An SFTP replacement may have the same size and whole-second timestamp as the displayed file.
+        val identity = "$before:${BookHistoryStore.sha256(bytes)}"
+        if (before != source() || expectedSource != null && identity != expectedSource) throw EditorSourceChanged()
+        bytes to identity
+    }
+
+    internal class ReplyEdit(val range: IntRange, val valid: () -> Boolean)
+    internal class EditorSourceChanged : IllegalStateException("Editor source changed")
+    internal class UnconfirmedEditorWrite : IllegalStateException("Cannot verify the remote save")
+
+    /** Editor reads and commits must identify the same backend *after* admission. Never ensure a missing root. */
+    internal inner class EditorFile(val id: String, val area: WorkspaceStorageArea, val path: String) {
+        private suspend fun <T> access(
+            block: (workspace: WorkspaceEntity, book: BookHistoryStore?, source: () -> String) -> T,
+        ): T = runtimeGate.withOperation(
+            workspaceId = id,
+            kind = WorkspaceOperationKind.FILE_OPERATION,
+            handleClass = WorkspaceHandleClass.FILE_OPERATION,
+            waitIfSealed = true,
+            validate = { dao.getById(id) != null },
+        ) {
+            withContext(Dispatchers.IO) {
+                val workspace = dao.getById(id) ?: throw EditorSourceChanged()
+                requireFilesAvailable(workspace)
+                val remote = if (workspace.remoteEnabled) {
+                    remoteConfigDao?.getByWorkspaceId(id) ?: throw EditorSourceChanged()
+                } else null
+                val root = when (area) {
+                    WorkspaceStorageArea.FILES -> manager.filesDir(workspace.root)
+                    WorkspaceStorageArea.LINUX -> checkNotNull(localWorkspaceManager).linuxDir(workspace.root)
+                }.canonicalFile
+                val book = if (workspace.bookMode && area == WorkspaceStorageArea.FILES) {
+                    val history = checkNotNull(bookHistory)
+                    history.ensureBookRegistered(id, root)
+                    history.editorStore(id, root)
+                } else null
+                val session = if (remote == null) null else editorProcess
+                val location = listOf(
+                    restoreGeneration(), id, workspace.createdAt, workspace.root, root.path,
+                    workspace.bookMode, area.name, path, remote?.host, remote?.port, remote?.username,
+                    remote?.remotePath, remote?.trustedFingerprint, remote?.updatedAt, session,
+                ).joinToString("\u0000")
+                fun source(): String {
+                    val file = File(root, path).canonicalFile
+                    if (remote == null && !file.toPath().startsWith(root.toPath())) throw EditorSourceChanged()
+                    val actual = if (remote == null) file.relativeTo(root).invariantSeparatorsPath else path
+                    val stamp = if (remote == null) fileStamp(file) else null
+                    val branch = if (book != null && bookHistory!!.isBranchPath(actual)) book.branchByPath(actual) else null
+                    val digest = BookHistoryStore.sha256(
+                        listOf(location, file.path, branch?.id, branch?.chapterKey).joinToString("\u0000").encodeToByteArray(),
+                    )
+                    val token = if (stamp == null) digest else "$digest/$stamp"
+                    val key = book?.keyOf(actual)
+                    return if (key == null) token else "$token:$key"
+                }
+                withLinuxAreaGuard(workspace, area, requireReady = false) { block(workspace, book, ::source) }
+            }
+        }
+
+        // A first scan can register a chapter while it is open. Never replace a key we already knew.
+        private fun matchesSource(expected: String, current: String) =
+            current == expected || current.substringBefore(':') == expected
+
+        suspend fun sameTarget(otherArea: WorkspaceStorageArea, otherPath: String): Boolean = access { workspace, _, _ ->
+            if (workspace.remoteEnabled) {
+                area == otherArea && File("/", path).normalize() == File("/", otherPath).normalize()
+            } else {
+                val local = checkNotNull(localWorkspaceManager)
+                Files.isSameFile(
+                    local.resolveFile(workspace.root, path, area).toPath(),
+                    local.resolveFile(workspace.root, otherPath, otherArea).toPath(),
+                )
+            }
+        }
+
+        suspend fun read(expected: String?, cleanRevision: String? = null): Pair<WorkspaceTextSnapshot, String> = access { workspace, _, source ->
+            val before = source()
+            val changed = expected != null && !matchesSource(expected, before)
+            if (expected != null && changed) {
+                if (cleanRevision == null || expected.substringBefore('/') != before.substringBefore('/') ||
+                    expected.substringAfter(':', "") != before.substringAfter(':', "")
+                ) throw EditorSourceChanged()
+            }
+            val snapshot = if (expected != null && workspace.remoteEnabled && workspace.bookMode) {
+                checkNotNull(directSsh).readTextSnapshot(workspace.root, path, area)
+            } else manager.readTextSnapshot(workspace.root, path, area)
+            val after = source()
+            if (!matchesSource(before, after) && (expected != null || !workspace.remoteEnabled)) throw EditorSourceChanged()
+            if (changed && snapshot.revision == cleanRevision) throw EditorSourceChanged()
+            snapshot to after
+        }
+
+        suspend fun poll(revision: String, expected: String?): WorkspaceTextSnapshot? = access { workspace, _, source ->
+            if (expected == null || !matchesSource(expected, source())) throw EditorSourceChanged()
+            manager.checkFileChanged(workspace.root, path, revision, area)
+        }
+
+        suspend fun write(
+            text: String, revision: String, expected: String?, reply: ReplyEdit?,
+        ): Pair<String, String> {
+            val writer = if (reply == null) HistorySource.Manual else HistorySource.Replace
+            return withContext(BookHistory.sourceElement(writer)) {
+                access { workspace, book, source ->
+                    check(area == WorkspaceStorageArea.FILES)
+                    if (expected == null || !matchesSource(expected, source())) throw EditorSourceChanged()
+                    val root = manager.filesDir(workspace.root).canonicalFile
+                    var committed: String = expected
+                    var replacing = false
+                    val guard = WorkspaceTextWriteGuard(
+                        validate = {
+                            if (reply?.valid?.invoke() == false) throw WorkspaceFileRevisionConflictException()
+                            if (book != null && bookHistory!!.editorStore(id, root) !== book) throw EditorSourceChanged()
+                            if (!matchesSource(expected, source())) throw EditorSourceChanged()
+                        },
+                        beforeWrite = { file, original, replacement ->
+                            if (book != null && reply != null) {
+                                book.checkpointReply(checkNotNull(file), original, replacement, reply.range)
+                            }
+                            replacing = true
+                        },
+                        written = { committed = source() },
+                    )
+                    val result = try {
+                        manager.writeTextWithRevision(workspace.root, path, text, revision, guard).revision
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (failure: Exception) {
+                        if (!workspace.remoteEnabled || !replacing || failure is WorkspaceFileRevisionConflictException ||
+                            failure is me.rerere.workspace.WorkspaceLockedException || failure is EditorSourceChanged
+                        ) throw failure
+                        // A disconnected upload may already be installed. Read the PC, never the cached mirror.
+                        val disk = runCatching {
+                            if (workspace.bookMode) checkNotNull(directSsh).readTextSnapshot(workspace.root, path, area)
+                            else manager.readTextSnapshot(workspace.root, path, area)
+                        }.getOrElse { throw UnconfirmedEditorWrite() }
+                        if (disk.revision == revision) throw failure
+                        if (disk.content != text) throw WorkspaceFileRevisionConflictException()
+                        committed = source()
+                        disk.revision
+                    }
+                    result to committed
+                }
             }
         }
     }
@@ -2053,6 +2240,8 @@ class WorkspaceRepository(
     }
 
     companion object {
+        // SFTP has no portable persistent object ID. Reopening a remote pin after restart needs reselection.
+        private val editorProcess = Uuid.random().toString()
         private const val TAG = "WorkspaceRepository"
         private const val MAX_PREVIEW_BYTES = 512L * 1024
         private const val UNSPECIFIED_RUNTIME_OVERRIDE = "__unspecified__"

@@ -5,6 +5,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.material3.VerticalDivider
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -187,10 +188,11 @@ fun ChapterOutlinePage(workspaceId: String, chapterId: String) {
                     modifier = modifier,
                 )
             }
-            if (!wide) plan(Modifier.fillMaxSize(), true)
-            else Row(Modifier.fillMaxSize()) {
-                plan(Modifier.weight(1f), false)
-                LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(AppSpacing.sm)) {
+            val pointsState = rememberLazyListState()
+            Row(Modifier.fillMaxSize()) {
+                plan(Modifier.weight(1f), !wide)
+                if (wide) VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                if (wide) LazyColumn(Modifier.weight(1f), state = pointsState, contentPadding = PaddingValues(AppSpacing.sm)) {
                     item { SectionTitle(stringResource(R.string.book_outline_points)) }
                     items(points, key = { it.id }) { point ->
                         val numbers = matches.orEmpty().values.filter { point.id in it.pointIds }.map { match -> notes.beats.indexOfFirst { it.id == match.beatId } + 1 }

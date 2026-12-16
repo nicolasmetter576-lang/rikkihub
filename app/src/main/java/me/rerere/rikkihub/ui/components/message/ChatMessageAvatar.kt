@@ -30,6 +30,7 @@ import me.rerere.rikkihub.ui.theme.LocalFinishes
 import me.rerere.rikkihub.ui.theme.LocalIconPack
 import me.rerere.rikkihub.ui.theme.finish
 import me.rerere.rikkihub.utils.computeAIIconByName
+import me.rerere.rikkihub.ui.theme.LocalReadingColors
 
 @Composable
 fun ChatMessageUserAvatar(
@@ -156,7 +157,7 @@ private fun MessageTitleLabel(title: String?, modifier: Modifier = Modifier) {
     Text(
         text = title,
         style = MaterialTheme.typography.labelMedium,
-        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+        color = LocalReadingColors.current?.ink ?: MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
         maxLines = 1,
         overflow = TextOverflow.Ellipsis,
         modifier = modifier,

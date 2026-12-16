@@ -11,6 +11,7 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
@@ -92,33 +93,40 @@ data class FileManagerState(
     val selectedCount: Int get() = left.selected.size + right.selected.size
 }
 
-/**
- * Picks waiting for the chat that opened the file manager, keyed by the request id the chat
- * passed in. The chat takes its entry when it is shown again.
- */
 class FileManagerPicks {
-    private val pending = MutableStateFlow<Map<String, List<UIMessagePart>>>(emptyMap())
-    private val imports = MutableStateFlow<Map<String, List<FileManagerSource>>>(emptyMap())
+    val chat = Requests<List<UIMessagePart>>()
+    val imports = Requests<List<FileManagerSource>>()
 
-    fun put(request: String, parts: List<UIMessagePart>) = pending.update { it + (request to parts) }
+    // A request must already belong to a live caller. The first result wins even while
+    // that caller is off screen. A late result cannot replace it or reopen a consumed request.
+    class Requests<T : Any> {
+        private val pending = MutableStateFlow<Map<String, T?>>(emptyMap())
 
-    fun take(request: String): List<UIMessagePart>? {
-        var taken: List<UIMessagePart>? = null
-        pending.update { current -> taken = current[request]; current - request }
-        return taken
-    }
+        @Synchronized
+        fun open(): String {
+            val id = Uuid.random().toString()
+            pending.value += id to null
+            return id
+        }
 
-    /** Files and folders picked for a workspace import (the workspace copies them itself). */
-    fun putImport(request: String, sources: List<FileManagerSource>) = imports.update { it + (request to sources) }
+        @Synchronized
+        fun put(id: String, value: T): Boolean {
+            if (id !in pending.value || pending.value[id] != null) return false
+            pending.value += id to value
+            return true
+        }
 
-    fun takeImport(request: String): List<FileManagerSource>? {
-        var taken: List<FileManagerSource>? = null
-        imports.update { current -> taken = current[request]; current - request }
-        return taken
-    }
+        @Synchronized
+        fun take(id: String): T? {
+            val result = pending.value[id]
+            pending.value -= id
+            return result
+        }
 
-    companion object {
-        fun newRequest(): String = Uuid.random().toString()
+        suspend fun await(id: String): T? {
+            pending.first { id !in it || it[id] != null }
+            return take(id)
+        }
     }
 }
 
@@ -450,9 +458,15 @@ class FileManagerVM(
             result.unsupported.forEach { emit(context.getString(R.string.chat_input_unsupported_file_type, it)) }
             result.failed.forEach { emit(context.getString(R.string.chat_input_file_read_failed, it)) }
             if (result.attachments.isNotEmpty()) {
-                picks.put(request, result.attachments.map { it.part })
-                clearSelection()
-                onDone()
+                if (picks.chat.put(request, result.attachments.map { it.part })) {
+                    clearSelection()
+                    onDone()
+                } else {
+                    withContext(kotlinx.coroutines.NonCancellable) {
+                        result.attachments.forEach { filesManager.deleteManagedUpload(it.file.id) }
+                    }
+                    emit(context.getString(R.string.tablet_picker_changed))
+                }
             }
         }
     }
@@ -467,7 +481,10 @@ class FileManagerVM(
                 .getOrDefault(emptyList())
         }
         if (sources.isEmpty()) return
-        picks.putImport(request, sources)
+        if (!picks.imports.put(request, sources)) {
+            _messages.tryEmit(context.getString(R.string.tablet_picker_changed))
+            return
+        }
         clearSelection()
         onDone()
     }

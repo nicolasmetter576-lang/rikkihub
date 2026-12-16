@@ -315,6 +315,8 @@ val repositoryModule = module {
             },
             syncedBookBackend = get(),
             remoteConfigDao = get(),
+            restoreGeneration = { me.rerere.rikkihub.data.sync.restoreGeneration(context.noBackupFilesDir) },
+            directSsh = get(),
             runtimeCoordinator = get(),
             runtimeManagerProvider = { koin.get<me.rerere.rikkihub.data.workspace.WorkspaceRuntimeManager>() },
             localWorkspaceManager = get(),

@@ -9,9 +9,10 @@ import me.rerere.rikkihub.ui.theme.TitleGlyph
 
 @Composable
 fun BackButton(modifier: Modifier = Modifier, onClick: (() -> Unit)? = null) {
+    val directory = me.rerere.rikkihub.ui.context.LocalDirectory.current
     val navController = LocalNavController.current
     IconButton(
-        onClick = { if (onClick != null) onClick() else navController.popBackStack() },
+        onClick = { if (onClick != null) onClick() else if (directory) navController.closeDirectory() else navController.popBackStack() },
         modifier = modifier,
     ) {
         TitleGlyph(Glyphs.Back)

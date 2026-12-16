@@ -1,0 +1,26 @@
+<resources>
+  <string name="wc_active">臨時覆蓋</string>
+  <string name="wc_exclude">排除整段</string>
+  <string name="wc_undo">取消覆蓋</string>
+  <string name="wc_cancel_all">取消所列覆蓋</string>
+  <string name="wc_until">持續到手動取消，來源與歷史請求保持原樣。</string>
+  <string name="wc_unused">未帶入</string>
+  <string name="wc_empty">沒有符合條件的請求</string>
+  <string name="wc_open">定位來源</string>
+  <string name="wc_compare">比較</string>
+  <string name="wc_base">再選一筆請求進行比較</string>
+  <string name="wc_identical">可核對的內容沒有變化</string>
+  <string name="wc_unknown">記錄不足，無法核對</string>
+  <string name="wc_raw">原始</string>
+  <string name="wc_read">閱讀</string>
+  <string name="wc_export">去識別匯出</string>
+  <string name="wc_more">載入更多</string>
+  <string name="wc_settings">記錄設定</string>
+  <string name="wc_latest">原文已更新</string>
+  <string name="wc_agy">AGY %1$s 可能無法提供完整請求。RikkiHub 依據對應版本規則和留存資料推測可還原的內容。</string>
+  <string name="wc_rebuilt">已重新還原 %1$d 筆留存請求</string>
+  <string name="wc_selection">同一對話的其他角色</string>
+  <string name="wc_no_rules">暫無臨時覆蓋</string>
+  <string name="wc_origin">來源原文</string>
+  <string name="wc_filter">對話、角色或來源</string>
+</resources>

@@ -17,6 +17,7 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.shape.CircleShape
 import me.rerere.rikkihub.ui.components.ui.Card
+import me.rerere.rikkihub.ui.components.ui.directorySelection
 import androidx.compose.material3.CardDefaults
 import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.IconButton
@@ -159,6 +160,7 @@ internal fun AssistantCardGrid(
     onReorderAssistants: (movedId: Uuid, targetId: Uuid) -> Unit,
     modifier: Modifier = Modifier,
     selectedAssistantId: Uuid? = null,
+    directory: Boolean = false,
     showDisabledBadge: Boolean = false,
     contentPadding: PaddingValues = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
     onDraggingChange: (Boolean) -> Unit = {},
@@ -168,8 +170,10 @@ internal fun AssistantCardGrid(
 ) {
     val lazyGridState = rememberLazyGridState()
     var frozenSpans by remember { mutableStateOf<Map<Uuid, Int>?>(null) }
-    val slots = remember(assistants, frozenSpans, showDisabledBadge) {
-        planAssistantGrid(
+    val slots = remember(assistants, frozenSpans, showDisabledBadge, directory) {
+        if (directory) assistants.map { assistant ->
+            AssistantGridSlot(assistant, 1, autoExpanded = false, rowHasNote = assistant.hasCardSubline(showDisabledBadge))
+        } else planAssistantGrid(
             assistants = assistants,
             frozenSpans = frozenSpans,
             showDisabledBadge = showDisabledBadge,
@@ -196,7 +200,7 @@ internal fun AssistantCardGrid(
     }
 
     LazyVerticalGrid(
-        columns = GridCells.Fixed(2),
+        columns = GridCells.Fixed(if (directory) 1 else 2),
         state = lazyGridState,
         modifier = modifier,
         contentPadding = contentPadding,
@@ -226,6 +230,7 @@ internal fun AssistantCardGrid(
                     modifier = Modifier
                         .zIndex(if (isDragging) 1f else 0f)
                         .scale(if (isDragging) 0.96f else 1f)
+                        .directorySelection(directory && selected)
                         .then(
                             if (dragEnabled) {
                                 Modifier.longPressDraggableHandle(

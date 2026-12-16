@@ -509,8 +509,8 @@ class AcpSession(
             check(agent.embeddedContext || blocks.none { it.str("type") == "resource" }) {
                 "当前 CLI 未声明支持嵌入资料。成果已保留。"
             }
-            val record = currentCoroutineContext()[ContextRun]?.takeIf { it.source == "agy" }
-            val current = Turn(onUpdate, onPermission, record)
+            val record = currentCoroutineContext()[ContextRun]?.takeIf { it.source == "agy" || it.source == "cli" }
+            val current = Turn(onUpdate, onPermission, record?.takeIf { it.source == "agy" })
             lastPromptUsed = null
             turn = current
             try {

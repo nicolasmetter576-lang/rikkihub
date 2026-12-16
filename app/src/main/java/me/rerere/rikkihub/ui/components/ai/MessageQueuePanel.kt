@@ -17,6 +17,10 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import me.rerere.rikkihub.data.files.FilesManager
+import me.rerere.rikkihub.ui.pages.chat.maintainDraftLeases
+import org.koin.compose.koinInject
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -122,6 +126,8 @@ internal fun MessageQueuePanel(
                 setContents(message.parts)
             }
         }
+        val files = koinInject<FilesManager>()
+        LaunchedEffect(input, files) { files.maintainDraftLeases(input::draftAttachmentFileUrls) }
         val finishEdit by rememberUpdatedState(onFinishEdit)
         // Leaving the page or dismissing the dialog must release the queue item.
         DisposableEffect(message.id) {

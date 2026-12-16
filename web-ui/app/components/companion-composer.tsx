@@ -3,6 +3,7 @@ import { ArrowUp, FileText, ImagePlus, LoaderCircle, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { cliCompactInput } from "~/lib/cli";
 import { formatBytes } from "@overlay/lib/storage-utils";
+import { QuickMessageButton } from "~/components/input/quick-message-button";
 import { Button } from "~/components/ui/button";
 import {
   companionImageLimit, companionTextLimit, type CompanionController, type CompanionSnapshot,
@@ -33,7 +34,8 @@ const textExtensions = [
   ".py", ".kt", ".kts", ".java", ".c", ".cpp", ".h", ".go", ".rs", ".sh", ".tex", ".srt", ".vtt",
 ];
 
-export function CompanionComposer({ c, data, draft, update, onSent }: {
+export function CompanionComposer({ c, assistantId, data, draft, update, onSent }: {
+  assistantId?: string;
   c: CompanionController;
   data: CompanionSnapshot;
   draft: CompanionDraft;
@@ -41,6 +43,7 @@ export function CompanionComposer({ c, data, draft, update, onSent }: {
   onSent: () => void;
 }) {
   const { t } = useTranslation("page");
+  const textInput = React.useRef<HTMLTextAreaElement>(null);
   const imageInput = React.useRef<HTMLInputElement>(null);
   const documentInput = React.useRef<HTMLInputElement>(null);
   const picker = React.useRef<string | null>(null);
@@ -155,7 +158,9 @@ export function CompanionComposer({ c, data, draft, update, onSent }: {
             </Button>
           ))}
         </div>
-        <span className="ml-auto text-right text-xs text-muted-foreground">
+        <QuickMessageButton key={`${data.identity}:${assistantId}`} assistantId={assistantId} disabled={busy || changed} value={draft.text}
+          inputRef={textInput} onChange={text => change({ text })} />
+        <span className="ml-auto min-w-0 text-right text-xs text-muted-foreground">
           {t(material ? "companion.materialPrivacy" : "companion.private")}
         </span>
       </div>
@@ -193,7 +198,7 @@ export function CompanionComposer({ c, data, draft, update, onSent }: {
           {documentText.slice(0, 800)}
         </pre>
       </details>}
-      <textarea rows={2} className="block max-h-40 w-full resize-y rounded-lg border bg-background p-2 text-sm"
+      <textarea ref={textInput} rows={2} className="block max-h-40 w-full resize-y rounded-lg border bg-background p-2 text-sm"
         value={draft.text} placeholder={t(material ? "companion.materialPlaceholder" : "companion.placeholder", { role: c.role })}
         disabled={busy} onChange={(event) => change({ text: event.target.value })}
         onKeyDown={(event) => {

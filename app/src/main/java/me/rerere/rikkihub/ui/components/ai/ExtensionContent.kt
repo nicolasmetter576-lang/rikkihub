@@ -251,7 +251,6 @@ fun QuickMessagesContent(
     selectedIds: Set<kotlin.uuid.Uuid>,
     onToggle: (kotlin.uuid.Uuid, Boolean) -> Unit,
     modifier: Modifier = Modifier,
-    onManage: (() -> Unit)? = null,
 ) {
     LazyColumn(
         modifier = modifier.fillMaxSize(),
@@ -282,9 +281,6 @@ fun QuickMessagesContent(
                 },
                 colors = ListItemDefaults.colors(containerColor = Color.Transparent),
             )
-        }
-        if (onManage != null) {
-            item { ManageButton(onClick = onManage) }
         }
     }
 }

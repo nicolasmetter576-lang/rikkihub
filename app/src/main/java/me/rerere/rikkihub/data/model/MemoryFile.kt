@@ -12,7 +12,9 @@ data class MemoryFile(
     val path: String,
     val content: String,
     val updatedAt: Long,
+    private val projection: String? = null,
 ) {
+    internal val promptContent: String get() = projection ?: content
     val version: String by lazy { memoryVersionOf(content) }
 
     internal val parsedFrontmatter by lazy { SkillFrontmatterParser.parse(content) }

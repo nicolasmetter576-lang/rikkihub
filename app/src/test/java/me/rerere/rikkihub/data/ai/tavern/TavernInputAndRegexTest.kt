@@ -9,6 +9,7 @@ import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkihub.data.ai.transformers.TransformerContext
 import me.rerere.rikkihub.data.datastore.Settings
+import me.rerere.rikkihub.data.cli.CliInput
 import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.data.model.AssistantPresets
 import me.rerere.rikkihub.data.model.TavernSettings
@@ -68,6 +69,17 @@ class TavernInputAndRegexTest {
     @Test fun regexRunsBeforeMacros() {
         val a = assistantWith(script("r", "/@name/g", "{{user}}", RegexPlacement.USER_INPUT))
         assertEquals("hi Alice", send("hi @name", a).text())
+    }
+
+    @Test fun aRegexOrMacroCannotTurnAQuotedDraftIntoAnImplicitCommand() {
+        val stripPrefix = assistantWith(script("strip", "/^> /", "", RegexPlacement.USER_INPUT))
+        val macro = assistantWith(script("expand", "/^> /", "{{setvar::action::/compact}}{{getvar::action}} ", RegexPlacement.USER_INPUT))
+        for ((draft, assistant) in listOf("> /login" to stripPrefix, "> !example" to stripPrefix, "> next" to macro)) {
+            val processed = send(draft, assistant)
+            assertTrue(processed.text(), CliInput.promotedCommand(listOf(UIMessagePart.Text(draft)), processed.parts))
+        }
+        val command = "/plan {{user}}"
+        assertFalse(CliInput.promotedCommand(listOf(UIMessagePart.Text(command)), send(command, macro).parts))
     }
 
     @Test fun onlyUnflaggedUserInputScriptsRunAtSendTime() {

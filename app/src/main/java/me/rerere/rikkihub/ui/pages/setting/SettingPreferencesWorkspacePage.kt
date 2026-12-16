@@ -58,6 +58,7 @@ import me.rerere.hugeicons.stroke.DragDropVertical
 import me.rerere.hugeicons.stroke.MinusSign
 import me.rerere.hugeicons.stroke.PlusSign
 import me.rerere.rikkihub.R
+import me.rerere.rikkihub.Screen
 import me.rerere.rikkihub.data.datastore.DisplaySetting
 import me.rerere.rikkihub.data.datastore.EditorTypography
 import me.rerere.rikkihub.data.datastore.appEditorTypography
@@ -114,7 +115,7 @@ fun SettingPreferencesWorkspacePage(vm: SettingVM = koinViewModel()) {
         containerColor = LocalFinishes.current.linen,
     ) { contentPadding ->
         LazyColumn(
-            state = rememberSettingSearchListState(),
+            state = rememberSettingSearchListState(Screen.SettingPreferencesWorkspace),
             modifier = Modifier.fillMaxSize(),
             contentPadding = contentPadding + PaddingValues(8.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -441,6 +442,7 @@ private fun ToolbarOrderSheet(
                                         Spacer(Modifier.width(8.dp))
                                         Switch(
                                             checked = visible,
+                                            contentDescription = stringResource(item.label),
                                             onCheckedChange = { on ->
                                                 onChange(displaySetting.copy(workspaceEditorToolbarHidden = if (on) hidden - item.id else hidden + item.id))
                                             },

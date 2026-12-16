@@ -56,6 +56,7 @@ import me.rerere.hugeicons.stroke.ArrowRight01
 import me.rerere.hugeicons.stroke.View
 import me.rerere.hugeicons.stroke.ViewOff
 import me.rerere.rikkihub.R
+import me.rerere.rikkihub.Screen
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.ui.components.ai.ModelListSheet
 import me.rerere.rikkihub.ui.components.ai.ReasoningButton
@@ -114,7 +115,7 @@ fun SettingModelPage(vm: SettingVM = koinViewModel()) {
 private fun ModelSettingsPage(settings: Settings, vm: SettingVM, contentPadding: PaddingValues) {
     val scope = rememberCoroutineScope()
     LazyColumn(
-        state = rememberSettingSearchListState(),
+        state = rememberSettingSearchListState(Screen.SettingModels),
         modifier = Modifier.fillMaxSize(),
         contentPadding = contentPadding + PaddingValues(horizontal = AppSpacing.sm),
         verticalArrangement = Arrangement.spacedBy(16.dp),

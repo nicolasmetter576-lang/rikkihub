@@ -11,6 +11,7 @@ import me.rerere.workspace.WorkspaceShellRequest
 import me.rerere.workspace.WorkspaceStorageArea
 import me.rerere.workspace.WorkspaceSubprocessRequest
 import me.rerere.workspace.WorkspaceTransferMode
+import me.rerere.workspace.WorkspaceTextWriteGuard
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -123,6 +124,28 @@ class SshWorkspaceBackendTest {
         pool.evict("ws1")
         currentTarget = currentTarget!!.copy(secret = SshSecret.PrivateKey(SshTestServerRule.toPkcs8Pem(kp)))
         assertEquals("hi ssh", sshBackend.readText("ws1", "hello.md"))
+    }
+
+    @Test
+    fun `a guarded upload rechecks remote bytes before replacing the original`() {
+        currentTarget = passwordTarget()
+        val file = File(server.rootDir, "chapter.txt").apply { writeText("Base") }
+        val baseline = sshBackend.readTextSnapshot("ws1", file.name).revision
+        val stamp = file.lastModified()
+        val guard = WorkspaceTextWriteGuard(
+            validate = {},
+            beforeWrite = { _, _, _ ->
+                file.writeText("Edit")
+                file.setLastModified(stamp)
+            },
+            written = { fail("The concurrent edit was overwritten") },
+        )
+        val failure = runCatching {
+            sshBackend.writeTextWithRevision("ws1", file.name, "Reply", baseline, guard)
+        }.exceptionOrNull()
+        assertTrue(failure.toString(), failure is WorkspaceFileRevisionConflictException)
+        assertEquals("Edit", file.readText())
+        assertEquals(listOf(file.name), server.rootDir.list()!!.toList())
     }
 
     @Test

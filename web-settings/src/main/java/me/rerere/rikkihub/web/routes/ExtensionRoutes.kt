@@ -5,40 +5,86 @@ import io.ktor.server.request.receive
 import io.ktor.server.response.respond
 import io.ktor.server.routing.Route
 import io.ktor.server.routing.delete
+import io.ktor.server.routing.patch
 import io.ktor.server.routing.post
 import io.ktor.server.routing.put
 import io.ktor.server.routing.route
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonObject
 import me.rerere.rikkihub.data.ai.mcp.McpServerConfig
-import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.datastore.SettingsStore
+import me.rerere.rikkihub.data.datastore.replaceQuickMessage
+import me.rerere.rikkihub.data.datastore.withQuickMessageEnabled
 import me.rerere.rikkihub.data.model.QuickMessage
+import me.rerere.rikkihub.web.BadRequestException
+import me.rerere.rikkihub.web.ConflictException
 import me.rerere.rikkihub.web.NotFoundException
 import me.rerere.rikkihub.web.projectMcpServerForWeb
+import me.rerere.rikkihub.web.toAssistantUuid
 import kotlin.uuid.Uuid
 
 fun Route.extensionRoutes(settingsStore: SettingsStore) {
-    crudRoutes<QuickMessage>(
-        path = "/quick-messages",
-        idParam = "quickMessageId",
-        notFoundMessage = "Quick message not found",
-        settingsStore = settingsStore,
-        getList = { it.quickMessages },
-        withList = { settings, list -> settings.copy(quickMessages = list) },
-        idOf = { it.id },
-        copyWithId = { item, id -> item.copy(id = id) },
-        onDelete = { settings, id ->
-            settings.copy(
-                assistants = settings.assistants.map { assistant ->
-                    assistant.copy(quickMessageIds = assistant.quickMessageIds - id)
+    route("/quick-messages") {
+        post {
+            val assistantId = call.request.queryParameters["assistantId"]?.toAssistantUuid()
+            val created = call.receive<QuickMessage>().copy(id = Uuid.random())
+            settingsStore.update { settings ->
+                val updated = settings.copy(quickMessages = settings.quickMessages + created)
+                if (assistantId == null) updated else {
+                    if (settings.assistants.none { it.id == assistantId }) throw NotFoundException("Assistant not found")
+                    updated.withQuickMessageEnabled(assistantId, created.id, true)
                 }
-            )
-        },
-    )
+            }
+            call.respond(HttpStatusCode.Created, created)
+        }
 
-    // MCP 用显式路由：PUT 需要 presence-aware 的秘密 merge（headers 值在
-    // 投影响应中掩码，客户端回写 masked/null 必须保留服务端最新值），
-    // 不能走 crudRoutes 的整对象 decode。
+        put("/{id}") {
+            val id = call.parameters["id"].toUuid("quickMessageId")
+            val replacement = call.receive<QuickMessage>().copy(id = id)
+            settingsStore.update { settings ->
+                if (settings.quickMessages.none { it.id == id }) throw NotFoundException("Quick message not found")
+                settings.copy(quickMessages = settings.quickMessages.map { if (it.id == id) replacement else it })
+            }
+            call.respond(HttpStatusCode.OK, replacement)
+        }
+
+        // The drawer confirms a shared edit against both the text and the assistants displayed.
+        patch("/{id}") {
+            val id = call.parameters["id"].toUuid("quickMessageId")
+            val change = call.receive<QuickMessageChange>()
+            if (change.original.id != id || change.replacement?.id?.let { it != id } == true) {
+                throw BadRequestException("Quick message id does not match the selected item")
+            }
+            settingsStore.update { settings ->
+                settings.replaceQuickMessage(change.original, change.owners, change.replacement)
+                    ?: throw ConflictException("Quick message or enabled assistants changed")
+            }
+            call.respond(HttpStatusCode.OK, mapOf("status" to "ok"))
+        }
+
+        delete("/{id}") {
+            val id = call.parameters["id"].toUuid("quickMessageId")
+            settingsStore.update { settings ->
+                if (settings.quickMessages.none { it.id == id }) throw NotFoundException("Quick message not found")
+                settings.copy(quickMessages = settings.quickMessages.filterNot { it.id == id })
+            }
+            call.respond(HttpStatusCode.NoContent)
+        }
+    }
+
+    put("/assistants/{assistantId}/quick-messages/{id}") {
+        val assistantId = call.parameters["assistantId"].toAssistantUuid()
+        val messageId = call.parameters["id"].toUuid("quickMessageId")
+        val request = call.receive<QuickMessageToggle>()
+        settingsStore.update { settings ->
+            if (settings.assistants.none { it.id == assistantId }) throw NotFoundException("Assistant not found")
+            if (settings.quickMessages.none { it.id == messageId }) throw NotFoundException("Quick message not found")
+            settings.withQuickMessageEnabled(assistantId, messageId, request.enabled)
+        }
+        call.respond(HttpStatusCode.OK, mapOf("status" to "ok"))
+    }
+
+    // 客户端回写掩码时保留服务端最新的 MCP 密钥。
     route("/mcp-servers") {
         post {
             val raw = call.receive<JsonObject>()
@@ -102,56 +148,8 @@ fun Route.extensionRoutes(settingsStore: SettingsStore) {
     }
 }
 
-private inline fun <reified T : Any> Route.crudRoutes(
-    path: String,
-    idParam: String,
-    notFoundMessage: String,
-    settingsStore: SettingsStore,
-    crossinline getList: (Settings) -> List<T>,
-    crossinline withList: (Settings, List<T>) -> Settings,
-    crossinline idOf: (T) -> Uuid,
-    crossinline copyWithId: (T, Uuid) -> T,
-    crossinline mergeForUpdate: (T, T) -> T = { _, incoming -> incoming },
-    crossinline onDelete: (Settings, Uuid) -> Settings = { settings, _ -> settings },
-) {
-    route(path) {
-        post {
-            val incoming = call.receive<T>()
-            val created = copyWithId(incoming, Uuid.random())
-            settingsStore.update { settings ->
-                withList(settings, getList(settings) + created)
-            }
-            call.respond(HttpStatusCode.Created, created)
-        }
+@Serializable
+private data class QuickMessageToggle(val enabled: Boolean)
 
-        put("/{id}") {
-            val id = call.parameters["id"].toUuid(idParam)
-            val incoming = call.receive<T>()
-            lateinit var merged: T
-            settingsStore.update { settings ->
-                val existing = getList(settings).find { idOf(it) == id }
-                    ?: throw NotFoundException(notFoundMessage)
-                merged = copyWithId(mergeForUpdate(existing, incoming), id)
-                withList(
-                    settings,
-                    getList(settings).map { item -> if (idOf(item) == id) merged else item },
-                )
-            }
-            call.respond(HttpStatusCode.OK, merged)
-        }
-
-        delete("/{id}") {
-            val id = call.parameters["id"].toUuid(idParam)
-            settingsStore.update { settings ->
-                if (getList(settings).none { idOf(it) == id }) {
-                    throw NotFoundException(notFoundMessage)
-                }
-                onDelete(
-                    withList(settings, getList(settings).filter { idOf(it) != id }),
-                    id,
-                )
-            }
-            call.respond(HttpStatusCode.NoContent)
-        }
-    }
-}
+@Serializable
+private data class QuickMessageChange(val original: QuickMessage, val owners: Set<Uuid>, val replacement: QuickMessage?)

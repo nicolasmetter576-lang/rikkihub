@@ -173,10 +173,15 @@ internal fun ContextUsageBreakdownSheet(
                     }
                 }
             }
-            val tabs = listOf(R.string.ctx_order, R.string.ctx_sources, R.string.ctx_edit) +
-                if (!data.cli && onOpenCompress != null) listOf(R.string.ctx_stats) else emptyList()
+            val tabs = buildList {
+                add(0 to R.string.ctx_order)
+                add(1 to R.string.ctx_sources)
+                add(2 to R.string.ctx_edit)
+                if (!data.cli && onOpenCompress != null) add(3 to R.string.ctx_stats)
+                if (data.sections.any { it.omitted != null }) add(4 to R.string.wc_unused)
+            }
             Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
-                tabs.forEachIndexed { index, label ->
+                tabs.forEach { (index, label) ->
                     TextButton(onClick = { mode = index; focus = null }, enabled = !busy,
                         contentPadding = PaddingValues(horizontal = 10.dp),
                         modifier = Modifier.testTag("context_inspect_tab_$index")) {
@@ -214,9 +219,15 @@ internal fun ContextUsageBreakdownSheet(
                 else -> {
                     val ordered = remember(data, mode, search) {
                         val filtered = data.sections.filter {
-                            search.isBlank() || it.title.contains(search, true) || it.text.contains(search, true) || it.source.contains(search, true)
+                            val visible = when (mode) {
+                                4 -> it.omitted != null
+                                0 -> it.omitted == null && it.kind !in setOf("template", "variables", "world_info", "tool_group")
+                                else -> it.omitted == null
+                            }
+                            visible && (search.isBlank() || it.title.contains(search, true) ||
+                                it.omitted == null && it.text.contains(search, true) || it.source.contains(search, true))
                         }
-                        if (mode == 0) filtered else filtered.sortedBy { it.kind }
+                        if (mode == 0) filtered else filtered.map { if (it.omitted != null) it.copy(text = "") else it }.sortedBy { it.kind }
                     }
                     OutlinedTextField(value = search, onValueChange = { search = it },
                         placeholder = { Text(stringResource(R.string.journal_search), fontSize = 13.sp) },
@@ -225,7 +236,6 @@ internal fun ContextUsageBreakdownSheet(
                         verticalArrangement = Arrangement.spacedBy(5.dp)) {
                         item {
                             if (data.cli) {
-                                Text(stringResource(R.string.ctx_cli), style = MaterialTheme.typography.bodySmall)
                                 TextButton(
                                     onClick = onOpenRecords,
                                     enabled = !busy,
@@ -299,40 +309,43 @@ private fun ContextSection.groupLabel() = when (kind) {
 }
 
 @Composable
+internal fun ContextSection.omissionLabel(): String? = when (omitted) {
+    null -> null
+    "invalidated" -> stringResource(R.string.ctx_invalidated)
+    "reference" -> stringResource(R.string.ctx_reference)
+    "disabled" -> stringResource(R.string.ctx_disabled)
+    "duplicate" -> stringResource(R.string.ctx_duplicate)
+    "retained" -> stringResource(R.string.ctx_retained)
+    "unavailable" -> stringResource(R.string.ctx_unavailable)
+    "history" -> stringResource(R.string.ctx_omitted)
+    "trigger" -> stringResource(R.string.ctx_reason_trigger)
+    "character" -> stringResource(R.string.ctx_reason_character)
+    "delay" -> stringResource(R.string.ctx_reason_delay)
+    "cooldown" -> stringResource(R.string.ctx_reason_cooldown)
+    "recursion" -> stringResource(R.string.ctx_reason_recursion)
+    "decorator" -> stringResource(R.string.ctx_reason_decorator)
+    "keyword" -> stringResource(R.string.ctx_reason_keyword)
+    "secondary" -> stringResource(R.string.ctx_reason_secondary)
+    "group" -> stringResource(R.string.ctx_reason_group)
+    "overridden" -> stringResource(R.string.ctx_reason_overridden)
+    "probability" -> stringResource(R.string.ctx_reason_probability)
+    "dry_run" -> stringResource(R.string.ctx_reason_dry_run)
+    "budget" -> stringResource(R.string.ctx_reason_budget)
+    "empty" -> stringResource(R.string.ctx_reason_empty)
+    "outlet" -> stringResource(R.string.ctx_reason_outlet)
+    "position" -> stringResource(R.string.ctx_reason_position)
+    "resume_run_id" -> stringResource(R.string.ctx_reason_resume_run_id)
+    "pending" -> stringResource(R.string.ctx_reason_pending)
+    "limit" -> stringResource(R.string.ctx_reason_limit)
+    "checkpoint" -> stringResource(R.string.ctx_reason_checkpoint)
+    "excluded" -> stringResource(if (kind == "tool_group") R.string.ctx_tool_group_excluded else R.string.ctx_reason_excluded)
+    else -> stringResource(R.string.ctx_omitted) + " · " + omitted
+}
+
+@Composable
 private fun SectionCard(section: ContextSection, index: Int, onSource: (ContextSection) -> Unit, onEdit: () -> Unit) {
     var open by remember { mutableStateOf(false) }
-    val status = when (section.omitted) {
-        null -> null
-        "invalidated" -> stringResource(R.string.ctx_invalidated)
-        "reference" -> stringResource(R.string.ctx_reference)
-        "disabled" -> stringResource(R.string.ctx_disabled)
-        "duplicate" -> stringResource(R.string.ctx_duplicate)
-        "retained" -> stringResource(R.string.ctx_retained)
-        "unavailable" -> stringResource(R.string.ctx_unavailable)
-        "history" -> stringResource(R.string.ctx_omitted)
-        "trigger" -> stringResource(R.string.ctx_reason_trigger)
-        "character" -> stringResource(R.string.ctx_reason_character)
-        "delay" -> stringResource(R.string.ctx_reason_delay)
-        "cooldown" -> stringResource(R.string.ctx_reason_cooldown)
-        "recursion" -> stringResource(R.string.ctx_reason_recursion)
-        "decorator" -> stringResource(R.string.ctx_reason_decorator)
-        "keyword" -> stringResource(R.string.ctx_reason_keyword)
-        "secondary" -> stringResource(R.string.ctx_reason_secondary)
-        "group" -> stringResource(R.string.ctx_reason_group)
-        "overridden" -> stringResource(R.string.ctx_reason_overridden)
-        "probability" -> stringResource(R.string.ctx_reason_probability)
-        "dry_run" -> stringResource(R.string.ctx_reason_dry_run)
-        "budget" -> stringResource(R.string.ctx_reason_budget)
-        "empty" -> stringResource(R.string.ctx_reason_empty)
-        "outlet" -> stringResource(R.string.ctx_reason_outlet)
-        "position" -> stringResource(R.string.ctx_reason_position)
-        "resume_run_id" -> stringResource(R.string.ctx_reason_resume_run_id)
-        "pending" -> stringResource(R.string.ctx_reason_pending)
-        "limit" -> stringResource(R.string.ctx_reason_limit)
-        "checkpoint" -> stringResource(R.string.ctx_reason_checkpoint)
-        "excluded" -> stringResource(if (section.kind == "tool_group") R.string.ctx_tool_group_excluded else R.string.ctx_reason_excluded)
-        else -> stringResource(R.string.ctx_omitted) + " · " + section.omitted
-    }
+    val status = section.omissionLabel()
     val delivery = when (section.delivery) {
         "WORKSPACE_AGENT_FILE" -> stringResource(R.string.ctx_delivery_workspace_agent_file)
         "AGENT_MD_BODY" -> stringResource(R.string.ctx_delivery_agent_md_body)
@@ -484,7 +497,7 @@ private fun ColumnScope.ContextAdjustment(
             color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
     Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), horizontalArrangement = Arrangement.SpaceBetween) {
-        TextButton(onClick = { edited = ContextPolicy(); variables = "{}"; hint = ""; also = emptySet() }, enabled = !busy) {
+        TextButton(onClick = { edited = ContextPolicy(temporary = data.policy.temporary); variables = "{}"; hint = ""; also = emptySet() }, enabled = !busy) {
             Text(stringResource(R.string.ctx_reset))
         }
         FilledTonalButton(onClick = { onSave(ContextEdit(data.role, next, data.policy, also)) },

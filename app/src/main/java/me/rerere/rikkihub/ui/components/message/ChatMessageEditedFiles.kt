@@ -41,6 +41,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
+import me.rerere.rikkihub.ui.pages.extensions.workspace.workspaceQuote
 import androidx.compose.ui.input.pointer.motionEventSpy
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -52,6 +53,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import java.io.File
+import java.io.OutputStream
+import kotlin.uuid.Uuid
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -81,6 +84,18 @@ import me.rerere.rikkihub.ui.theme.amoledOutline
 import me.rerere.workspace.WorkspaceFilesScope
 import me.rerere.workspace.WorkspaceManager
 import org.koin.compose.koinInject
+import me.rerere.rikkihub.ui.theme.ReadingSurface
+import me.rerere.rikkihub.ui.theme.ReadingPanel
+import me.rerere.rikkihub.ui.theme.ReadingScene
+import me.rerere.rikkihub.ui.pages.extensions.workspace.rememberReadingSelection
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.runtime.snapshots.Snapshot
+import androidx.compose.ui.text.TextLayoutResult
+import me.rerere.rikkihub.ui.pages.extensions.workspace.readingSample
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.foundation.text.selection.LocalTextSelectionColors
+import androidx.compose.runtime.CompositionLocalProvider
+import me.rerere.rikkihub.ui.pages.extensions.workspace.readingFieldSelectionColors
 
 private const val DEFAULT_VISIBLE_COUNT = 3
 private val WORKSPACE_FILE_TOOL_NAMES = setOf(
@@ -402,6 +417,10 @@ internal fun EditedFilePreview(
     workspaceCwdScoped: Boolean,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
+    backEnabled: Boolean = true,
+    visible: Boolean = true,
+    readPreview: (suspend () -> ByteArray)? = null,
+    onQuote: ((String) -> Unit)? = null,
 ) {
     val repository: WorkspaceRepository = koinInject()
     val context = LocalContext.current
@@ -421,10 +440,14 @@ internal fun EditedFilePreview(
     var content by remember(workspaceId, path, scopeResult) { mutableStateOf<Result<String>?>(null) }
     var retry by remember { mutableStateOf(0) }
     var showActions by remember { mutableStateOf(false) }
+    var readingOpen by remember(workspaceId, path) { mutableStateOf(false) }
     LaunchedEffect(workspaceId, path, scopeResult, retry) {
         content = null
         content = try {
-            Result.success(repository.readRootfsText(
+            if (readPreview != null) {
+                val bytes = readPreview()
+                Result.success(withContext(Dispatchers.Default) { bytes.decodeToString() })
+            } else Result.success(repository.readRootfsText(
                 workspaceId, path, maxBytes = 8L * 1024 * 1024,
                 filesScope = scopeResult.getOrThrow(),
             ))
@@ -434,7 +457,7 @@ internal fun EditedFilePreview(
             Result.failure(e)
         }
     }
-    BackHandler(onBack = onDismiss)
+    BackHandler(enabled = backEnabled, onBack = onDismiss)
     Surface(
         modifier = modifier.fillMaxSize()
             .amoledOutline(MaterialTheme.shapes.medium)
@@ -455,7 +478,7 @@ internal fun EditedFilePreview(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
-                IconButton(onClick = { showActions = true }, enabled = scopeResult.isSuccess) {
+                IconButton(onClick = { showActions = true }, enabled = scopeResult.isSuccess && (readPreview == null || content?.isSuccess == true)) {
                     Icon(HugeIcons.MoreVertical, stringResource(R.string.more_options))
                 }
                 IconButton(onClick = onDismiss, modifier = Modifier.testTag("workspace-file-preview-close")) {
@@ -465,8 +488,7 @@ internal fun EditedFilePreview(
             // Observe double taps without consuming the text field's selection or scrolling gestures.
             Box(
                 modifier = Modifier.weight(1f).fillMaxWidth()
-                    .motionEventSpy { detector.onTouchEvent(it) }
-                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                    .motionEventSpy { detector.onTouchEvent(it) },
             ) {
                 val loaded = content
                 when {
@@ -486,20 +508,37 @@ internal fun EditedFilePreview(
                     else -> {
                         val text = loaded.getOrThrow()
                         val state = remember(text) { TextFieldState(text) }
-                        BasicTextField(
-                            state = state,
-                            readOnly = true,
-                            modifier = Modifier.fillMaxSize().testTag("workspace-file-preview-text"),
-                            textStyle = MaterialTheme.typography.bodyMedium.copy(
-                                color = MaterialTheme.colorScheme.onSurface,
-                                fontFamily = FontFamily.Monospace,
-                            ),
-                        )
-                        if (text.isEmpty()) {
-                            Text(
-                                stringResource(R.string.workspace_editor_empty),
-                                modifier = Modifier.align(Alignment.Center),
-                            )
+                        val scroll = rememberScrollState()
+                        var layout by remember(state) { mutableStateOf<TextLayoutResult?>(null) }
+                        var readingViewport by remember(state) { mutableStateOf(IntSize.Zero) }
+                        if (readingOpen) {
+                            val anchor = layout?.let { it.getLineStart(it.getLineForVerticalPosition(scroll.value.toFloat())) }
+                            ReadingPanel(
+                                ReadingScene.PREVIEW, state.readingSample(anchor ?: 0),
+                                viewport = if (visible) readingViewport else IntSize.Zero,
+                            ) { readingOpen = false }
+                        }
+                        ReadingSurface(ReadingScene.PREVIEW, Modifier.fillMaxSize(), onViewport = { readingViewport = it }) {
+                            CompositionLocalProvider(LocalTextSelectionColors provides readingFieldSelectionColors()) {
+                                BasicTextField(
+                                    state = state,
+                                    readOnly = true,
+                                    scrollState = scroll,
+                                    onTextLayout = { current -> Snapshot.withoutReadObservation { layout = current() } },
+                                    outputTransformation = rememberReadingSelection(),
+                                    modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 8.dp)
+                                        .workspaceQuote(state, onQuote).testTag("workspace-file-preview-text"),
+                                    textStyle = MaterialTheme.typography.bodyMedium.copy(
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        fontFamily = FontFamily.Monospace,
+                                    ),
+                                )
+                            }
+                            if (text.isEmpty()) {
+                                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                    Text(stringResource(R.string.workspace_editor_empty))
+                                }
+                            }
                         }
                     }
                 }
@@ -509,6 +548,11 @@ internal fun EditedFilePreview(
     if (showActions) {
         EditedFileActionsSheet(
             workspaceId, path, scopeResult.getOrThrow(),
+            readPreview = readPreview,
+            onReading = if (content?.isSuccess == true) ({
+                showActions = false
+                readingOpen = true
+            }) else null,
             onDismiss = { showActions = false },
         )
     }
@@ -519,21 +563,30 @@ private fun EditedFileActionsSheet(
     workspaceId: String,
     path: String,
     filesScope: String? = null,
+    readPreview: (suspend () -> ByteArray)? = null,
+    onReading: (() -> Unit)? = null,
     onDismiss: () -> Unit,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val toaster = LocalToaster.current
     val workspaceRepository: WorkspaceRepository = koinInject()
+    suspend fun export(open: () -> OutputStream) {
+        // Opening a document provider can suspend for an arbitrary time. Never resolve a checked
+        // preview's path again after handing control to the provider.
+        val bytes = readPreview?.invoke()
+        withContext(Dispatchers.IO) {
+            open().use { output ->
+                if (bytes != null) output.write(bytes)
+                else workspaceRepository.exportRootfsFile(workspaceId, path, output, filesScope)
+            }
+        }
+    }
     val exportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("*/*")) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
         scope.launch {
             try {
-                withContext(Dispatchers.IO) {
-                    context.contentResolver.openOutputStream(uri)?.use { output ->
-                        workspaceRepository.exportRootfsFile(workspaceId, path, output, filesScope)
-                    }
-                }
+                export { checkNotNull(context.contentResolver.openOutputStream(uri)) }
                 onDismiss()
             } catch (e: CancellationException) {
                 throw e
@@ -556,12 +609,18 @@ private fun EditedFileActionsSheet(
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Text(
-                text = fileName,
-                style = MaterialTheme.typography.titleMedium,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = fileName,
+                    modifier = Modifier.weight(1f),
+                    style = MaterialTheme.typography.titleMedium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (onReading != null) TextButton(onClick = onReading) {
+                    Text(stringResource(R.string.reading_appearance))
+                }
+            }
             Card(
                 onClick = {
                     exportLauncher.launch(fileName)
@@ -590,12 +649,11 @@ private fun EditedFileActionsSheet(
                 onClick = {
                     scope.launch {
                         try {
-                            val dir = File(context.cacheDir, "workspace_share").apply { mkdirs() }
+                            val dir = File(context.cacheDir, "workspace_share/${Uuid.random()}")
                             val file = File(dir, fileName)
-                            withContext(Dispatchers.IO) {
-                                file.outputStream().use { output ->
-                                    workspaceRepository.exportRootfsFile(workspaceId, path, output, filesScope)
-                                }
+                            export {
+                                dir.mkdirs()
+                                file.outputStream()
                             }
                             val uri = FileProvider.getUriForFile(
                                 context,

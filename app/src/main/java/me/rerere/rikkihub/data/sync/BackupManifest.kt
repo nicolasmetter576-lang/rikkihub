@@ -3,6 +3,8 @@ package me.rerere.rikkihub.data.sync
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import me.rerere.rikkihub.data.db.AppDatabase
+import me.rerere.rikkihub.data.files.FileFolders
+import me.rerere.rikkihub.data.files.ReadingFiles
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.InputStream
@@ -102,11 +104,16 @@ object BackupCompatibilityChecker {
                 var hasSettings = false
                 var hasDatabase = false
                 var attachmentCount = 0
+                val readingImages = mutableSetOf<String>()
                 var headerDbVersion: Int? = null
                 var invalidDbHeader = false
 
                 for (entry in zip.entries()) {
                     if (entry.isDirectory) continue
+                    if (includeFiles && entry.name.startsWith("${FileFolders.READING_BACKGROUNDS}/")) {
+                        require(BackupManager.isManagedAttachmentPath(entry.name) &&
+                            entry.size in 1..ReadingFiles.MAX_ASSET_BYTES.toLong() && readingImages.add(entry.name))
+                    }
                     when (entry.name) {
                         BackupManifest.ENTRY_NAME -> {
                             val bytes = zip.getInputStream(entry).use { readBounded(it, MAX_MANIFEST_BYTES) }
@@ -133,6 +140,7 @@ object BackupCompatibilityChecker {
                 }
 
                 val willRestoreSettings = hasSettings
+                require(readingImages.isEmpty() || hasSettings)
                 val willRestoreDatabase = includeDatabase && hasDatabase
                 val willRestoreFiles = includeFiles && attachmentCount > 0
 

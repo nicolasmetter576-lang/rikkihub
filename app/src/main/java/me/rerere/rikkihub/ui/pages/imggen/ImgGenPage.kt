@@ -20,6 +20,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -299,6 +301,8 @@ private fun ImageGenScreen(
     ) {
         Box(
             modifier = Modifier
+                .align(Alignment.CenterHorizontally)
+                .widthIn(max = 840.dp)
                 .fillMaxWidth()
                 .weight(1f)
                 .verticalScroll(rememberScrollState()),
@@ -341,7 +345,7 @@ private fun ImageGenScreen(
             referenceImages = referenceImages,
             settings = settings,
             onShowSettings = { showSettingsSheet = true },
-            modifier = Modifier
+            modifier = Modifier.align(Alignment.CenterHorizontally).widthIn(max = 680.dp)
         )
     }
 
@@ -651,9 +655,9 @@ private fun ImageGalleryScreen(
                         )
                     }
                 }
-            } else {
+            } else BoxWithConstraints(Modifier.fillMaxSize()) {
                 LazyVerticalGrid(
-                    columns = GridCells.Fixed(2),
+                    columns = if (maxWidth >= 740.dp) GridCells.Adaptive(222.dp) else GridCells.Fixed(2),
                     contentPadding = PaddingValues(AppSpacing.sm),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),

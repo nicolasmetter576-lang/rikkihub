@@ -64,6 +64,8 @@ import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.ArrowDown01
 import me.rerere.hugeicons.stroke.ArrowUp01
 import me.rerere.rikkihub.R
+import me.rerere.rikkihub.Screen
+import me.rerere.rikkihub.ui.context.LocalNavController
 import me.rerere.rikkihub.data.cli.arr
 import me.rerere.rikkihub.data.cli.str
 import me.rerere.rikkihub.service.ContextEntry
@@ -216,6 +218,10 @@ internal fun ContextJournalPanel(
         anchor != null || query.isNotBlank() || records.any { row -> row.entries.any { it.kind == "reconstruction" } }
     }?.key
     val first = baseline
+    val nav = LocalNavController.current
+    groups[target]?.asSequence()?.flatMap { it.entries.asSequence() }?.firstOrNull {
+        it.kind == "reconstruction" && it.source.startsWith("agy ")
+    }?.let { AgyFirstNotice(it.source.substringAfter("agy ").substringBefore(' ')) }
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(AppSpacing.xxs)) {
         OutlinedTextField(
             value = query,
@@ -295,6 +301,11 @@ internal fun ContextJournalPanel(
                             color = if (record.role == initialRole) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
                             modifier = Modifier.weight(1f),
                         )
+                        TextButton(onClick = {
+                            nav.navigate(Screen.Work("context", conversationId.toString(), "request", record.anchor, record.id, query))
+                        }, contentPadding = actionPadding) {
+                            Text(stringResource(R.string.wc_read), style = MaterialTheme.typography.labelMedium)
+                        }
                         if (onInspectRole != null && record.role != "compression") {
                             TextButton(onClick = { onInspectRole(record.role) }, contentPadding = actionPadding) {
                                 Text(stringResource(R.string.chat_page_context_breakdown_title), style = MaterialTheme.typography.labelMedium)
@@ -303,16 +314,12 @@ internal fun ContextJournalPanel(
                     }
                 }
                 val (reconstructed, remaining) = record.entries.partition { it.kind == "reconstruction" }
-                val (archives, observed) = remaining.partition { it.kind == "archive" }
+                val (archives, observed) = remaining.filterNot { it.kind == "source_text" }.partition { it.kind == "archive" }
                 if (reconstructed.isNotEmpty() || record.source == "agy" && record.finished) item {
                     if (reconstructed.isNotEmpty()) {
                         Text(
                             stringResource(R.string.journal_reconstruction_title) + " · ${reconstructed.size}",
                             style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary,
-                        )
-                        Text(
-                            stringResource(if (archives.isEmpty()) R.string.journal_reconstruction_notice else R.string.journal_archive_rebuilt),
-                            style = MaterialTheme.typography.bodySmall,
                         )
                     } else {
                         Text(
@@ -404,6 +411,7 @@ private fun ContextEntry.displayTitle(): String {
 
 @Composable
 private fun ContextEntry.kindLabel(): String = when (kind) {
+    "source_text" -> stringResource(R.string.ctx_sources)
     "request" -> stringResource(R.string.ctx_request)
     "response_status", "status" -> stringResource(R.string.ctx_status)
     "template" -> stringResource(R.string.ctx_template)
@@ -423,7 +431,7 @@ private fun ContextEntry.kindLabel(): String = when (kind) {
     else -> kind
 }
 
-private fun Context.roleLabel(role: String): String = when (role) {
+internal fun Context.roleLabel(role: String): String = when (role) {
     "main" -> getString(R.string.journal_main)
     "companion" -> getString(R.string.journal_companion)
     "expert:00000000-0000-0000-0000-000000000000" -> getString(R.string.ctx_worker)
@@ -444,10 +452,8 @@ private fun JournalHeader(
     onRemove: () -> Unit,
 ) {
     val context = LocalContext.current
-    val warning = when {
-        records.any { it.source == "agy" } -> R.string.journal_cli_missing
-        records.any { it.failed } -> R.string.journal_missing
-        else -> null
+    val failure = records.any { record ->
+        if (record.source == "agy") record.entries.any { it.kind == "error" && it.failed } else record.failed
     }
     Surface(
         color = if (opened) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainer,
@@ -465,8 +471,8 @@ private fun JournalHeader(
             records.firstNotNullOfOrNull { row -> row.entries.firstOrNull { it.kind == "message" } }?.let { input ->
                 Text(input.title, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
-            if (warning != null) {
-                Text(stringResource(if (!opened && warning == R.string.journal_cli_missing) R.string.ctx_cli_short else warning), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelSmall)
+            if (failure) {
+                Text(stringResource(R.string.journal_missing), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelSmall)
             }
             FlowRow(
                 modifier = Modifier.fillMaxWidth(),
@@ -491,12 +497,13 @@ private fun JournalHeader(
 }
 
 @Composable
-private fun JournalSettings(
+internal fun JournalSettings(
     prefs: ContextPreferences,
     busy: Boolean,
     onBack: () -> Unit,
     onClean: () -> Unit,
     onSave: (Boolean, Boolean, Int, Boolean) -> Unit,
+    global: Boolean = false,
 ) {
     val context = LocalContext.current
     var enabled by remember { mutableStateOf(prefs.enabled) }
@@ -523,7 +530,7 @@ private fun JournalSettings(
                 stringResource(R.string.journal_archive_privacy),
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.heightIn(min = 42.dp)) {
+            if (!global) Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.heightIn(min = 42.dp)) {
                 Text(stringResource(R.string.journal_exclude), modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
                 Switch(optedOut, { optedOut = it }, modifier = Modifier.testTag("journal_exclude"), enabled = !busy)
             }
@@ -545,7 +552,7 @@ private fun JournalSettings(
                 stringResource(R.string.journal_retention),
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            TextButton(onClick = onClean, enabled = !busy, contentPadding = actionPadding) {
+            if (!global) TextButton(onClick = onClean, enabled = !busy, contentPadding = actionPadding) {
                 Text(stringResource(R.string.journal_clean), color = MaterialTheme.colorScheme.error)
             }
         }
@@ -724,7 +731,6 @@ private fun JournalText(
     val context = LocalContext.current
     val selection = listOfNotNull(baseline, selected)
     val experimental = selection.any { it.entry.kind == "reconstruction" }
-    val archive = selection.any { it.entry.kind == "archive" }
     val reconstruct = selection.all { it.entry.kind == "reconstruction" }
     val identical = baseline?.entry?.digest == selected.entry.digest
     var find by remember { mutableStateOf(query) }
@@ -820,22 +826,6 @@ private fun JournalText(
         ) {
             Text(stringResource(R.string.copy_all), style = MaterialTheme.typography.labelMedium)
         }
-    }
-    if (experimental || archive) {
-        val hasEvidence = loaded?.any { document ->
-            document.snapshot?.let { it.arr("evidence").isNotEmpty() || "sessionId" in it || "compressionThreshold" in it } == true
-        } == true
-        val disclosure = when {
-            archive -> stringResource(R.string.journal_archive_notice)
-            field == ReconstructionField.PREDICTIONS -> stringResource(R.string.journal_archive_prediction_notice)
-            hasEvidence -> stringResource(R.string.journal_archive_rebuilt)
-            else -> stringResource(R.string.journal_reconstruction_notice)
-        }
-        Text(
-            (if (experimental) stringResource(R.string.journal_reconstruction_title) + "  " else "") +
-                disclosure + " " + stringResource(R.string.journal_cli_missing),
-            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
     }
     if (browsable) {
         FlowRow(

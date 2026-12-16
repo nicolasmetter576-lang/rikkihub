@@ -30,6 +30,8 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
+import me.rerere.rikkihub.ui.context.LocalTablet
+import me.rerere.rikkihub.ui.context.MaterialPage
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -115,7 +117,7 @@ private val WorkStage.title: Int
     }
 
 @Composable
-private fun WorkTask.name(): String {
+internal fun WorkTask.name(): String {
     val roleName = when (role) {
         "main" -> stringResource(R.string.journal_main)
         "companion" -> stringResource(R.string.work_recipient)
@@ -126,7 +128,7 @@ private fun WorkTask.name(): String {
 }
 
 @Composable
-private fun WorkTask.stateLabel(tasks: List<WorkTask>): String {
+internal fun WorkTask.stateLabel(tasks: List<WorkTask>): String {
     val state = when {
         awaitingApproval -> R.string.revision_pending
         pauseRequested -> R.string.work_pausing
@@ -337,12 +339,15 @@ internal fun WorkPanel(
     conversationId: String,
     global: Boolean,
     onInspect: ((String) -> Unit)?,
+    initialTab: Int = 0,
+    initialTask: WorkTask? = null,
     onDismiss: () -> Unit,
 ) {
     val ledger = work.ledger
+    val tablet = LocalTablet.current
     var allChats by remember { mutableStateOf(global) }
-    var tab by remember { mutableStateOf(0) }
-    var detail by remember { mutableStateOf<WorkTask?>(null) }
+    var tab by remember { mutableStateOf(initialTab) }
+    var detail by remember { mutableStateOf(initialTask) }
     var version by remember { mutableStateOf<String?>(null) }
     var tree by remember { mutableStateOf<WorkTask?>(null) }
     var segment by remember { mutableStateOf<Int?>(null) }
@@ -363,7 +368,7 @@ internal fun WorkPanel(
     fun back() {
         when {
             version != null -> version = null
-            detail != null -> detail = null
+            detail != null && initialTask == null -> detail = null
             else -> onDismiss()
         }
     }
@@ -420,7 +425,12 @@ internal fun WorkPanel(
                     if (tab == 2) {
                         if (documents.isEmpty()) item { Hint(stringResource(R.string.work_empty)) }
                         items(documents, key = { it.id }) { document ->
-                            Column(Modifier.fillMaxWidth().clickable { version = document.id }.testTag("work_doc_${document.id}").padding(vertical = 8.dp)) {
+                            Column(Modifier.fillMaxWidth().clickable {
+                                if (tablet?.enabled == true && tablet.activeChatId != null && document.kind == "DOCUMENT") {
+                                    tablet.open(MaterialPage.Document(document.id, document.conversationId, document.sha256))
+                                    onDismiss()
+                                } else version = document.id
+                            }.testTag("work_doc_${document.id}").padding(vertical = 8.dp)) {
                                 Text("${document.label} · v${document.version}", style = MaterialTheme.typography.titleSmall)
                                 Hint(Instant.ofEpochMilli(document.createdAt).toLocalDateTime() + " · ${document.bytes} B")
                             }

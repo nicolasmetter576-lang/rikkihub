@@ -123,7 +123,7 @@ export function ChatMessageTranslation({
   }
 
   return (
-    <div className="mt-1 w-full">
+    <div className="rw-ui mt-1 w-full">
       <Separator className="opacity-50" />
       <div className="flex items-center gap-2 pt-2">
         <Languages className="size-4 shrink-0 text-primary" />

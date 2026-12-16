@@ -67,6 +67,7 @@ import androidx.compose.runtime.State
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -107,6 +108,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -148,6 +150,13 @@ import me.rerere.rikkihub.ui.context.LocalToaster
 import me.rerere.rikkihub.ui.theme.AppSpacing
 import me.rerere.rikkihub.utils.openUrl
 import org.koin.compose.koinInject
+import me.rerere.rikkihub.ui.theme.LocalAmoledStrong
+import me.rerere.rikkihub.ui.theme.LocalReadingColors
+import me.rerere.rikkihub.ui.theme.readingLuminance
+import androidx.compose.runtime.CompositionLocalProvider
+import me.rerere.rikkihub.ui.pages.chat.canReadOn
+import me.rerere.rikkihub.ui.pages.chat.compositeBound
+import kotlin.math.ceil
 
 @Composable
 internal fun boardLabels(): Map<String, String> = mapOf(
@@ -250,19 +259,55 @@ private fun ResolvedBoardThemeVars.nativeSurfaceColor(
 
 /** Behind the chat list, above the user's own background image (which it never replaces). */
 @Composable
-fun BoardBackgroundLayer(board: ChatBoard, modifier: Modifier = Modifier) {
-    val view = board.view ?: return
-    if (view.settings.backgroundMode != BoardBackgroundMode.AMBIENT) return
-    if (view.snapshot.panels.none { it.background }) return
-    val vars = rememberBoardVars(view).vars
-    val labels = boardLabels()
-    val powerSave = rememberPowerSaveMode()
-    BoardWebView(
-        payload = remember(view, vars, powerSave) { boardPayload(view, BoardMode.BACKGROUND, vars, labels, powerSaveMode = powerSave) },
-        paused = true,
-        onMessage = {},
-        modifier = modifier.fillMaxSize().alpha(view.settings.backgroundOpacity.coerceIn(0.05f, 1f)),
-    )
+fun BoardBackgroundLayer(
+    board: ChatBoard,
+    modifier: Modifier = Modifier,
+    content: @Composable () -> Unit,
+) {
+    val view = if (LocalAmoledStrong.current) null else board.view?.takeIf { candidate ->
+        candidate.settings.backgroundMode == BoardBackgroundMode.AMBIENT && candidate.snapshot.panels.any { it.background }
+    }
+    val opacity = view?.settings?.backgroundOpacity?.coerceIn(0.05f, 1f) ?: 0f
+    val paper = LocalReadingColors.current
+    val (veil, layered) = remember(paper, opacity) {
+        if (paper == null || !paper.guard || opacity == 0f) return@remember Color.Transparent to paper
+        // The live board can repaint anywhere between transparent, opaque black and opaque white.
+        val alpha = ceil(opacity * 255f) / 255f
+        val dimmest = Color.Black.copy(alpha = alpha).compositeBound(paper.minRgb, upper = false)
+        val brightest = Color.White.copy(alpha = alpha).compositeBound(paper.maxRgb, upper = true)
+        val worst = if (paper.dark) brightest else dimmest
+        var low = 0
+        var high = 255
+        while (low < high) {
+            val mid = (low + high) / 2
+            val backdrop = paper.bg.copy(alpha = mid / 255f).compositeBound(worst, upper = paper.dark)
+            if (paper.canReadOn(backdrop)) high = mid else low = mid + 1
+        }
+        val shade = paper.bg.copy(alpha = low / 255f)
+        val min = shade.compositeBound(dimmest, upper = false)
+        val max = shade.compositeBound(brightest, upper = true)
+        shade to paper.copy(
+            minRgb = min, maxRgb = max,
+            minLuminance = min.readingLuminance(), maxLuminance = max.readingLuminance(),
+        )
+    }
+    if (view != null) {
+        val vars = rememberBoardVars(view).vars
+        val labels = boardLabels()
+        val powerSave = rememberPowerSaveMode()
+        Box(modifier.fillMaxSize()) {
+            BoardWebView(
+                payload = remember(view, vars, powerSave, labels) {
+                    boardPayload(view, BoardMode.BACKGROUND, vars, labels, powerSaveMode = powerSave)
+                },
+                paused = true,
+                onMessage = {},
+                modifier = Modifier.fillMaxSize().alpha(opacity),
+            )
+            if (veil.alpha > 0f) Box(Modifier.fillMaxSize().background(veil))
+        }
+    }
+    CompositionLocalProvider(LocalReadingColors provides layered, content = content)
 }
 
 private val HandleHeight = 18.dp
@@ -401,7 +446,7 @@ fun BoardDock(
         board.syncRest(animate = false)
     }
     DisposableEffect(Unit) { onDispose { clearMeasures() } }
-    if (view == null) {
+    if (view == null || board.inPane) {
         LaunchedEffect(Unit) { clearMeasures() }
         return
     }
@@ -424,7 +469,7 @@ fun BoardDock(
     val panels = remember(view) { view.displayPanels() }
     val dockPanels = remember(panels) { panels.dockEligiblePanels() }
     val hasCustomDock = remember(dockPanels) { dockPanels.hasCustomDockContent() }
-    val imeVisible = WindowInsets.isImeVisible
+    val imeVisible = WindowInsets.isImeVisible && board.tabletHost?.rightFocused != true
     val dot = board.hasUpdate
 
     val availableHeightDp = if (board.sheetAvailableHeightPx > 0f) {
@@ -585,6 +630,7 @@ fun BoardDock(
                     val recentDice = remember(board.currentMessages) { BoardDiceBridge.extractRecentRolls(board.currentMessages) }
                     val powerSave = rememberPowerSaveMode()
                     BoardWebView(
+                        board = board,
                         payload = remember(view, vars, recentDice, powerSave) {
                             boardPayload(view, BoardMode.DOCK, vars, labels, recentDice = recentDice, powerSaveMode = powerSave)
                         },
@@ -664,12 +710,40 @@ fun BoardSheetLayer(
     onActiveChange: (Boolean) -> Unit = {},
     onOpenSteward: () -> Unit = {},
     onOpenCollaboration: () -> Unit = {},
+    recipient: String = "",
 ) {
+    val host = LocalTabletBoardHost.current
+    val sourceChanged = stringResource(R.string.board_source_changed)
+    val editorLost = stringResource(R.string.board_editor_lost)
+    SideEffect {
+        board.recipient = recipient
+        board.sourceChangedMessage = sourceChanged
+        board.editorLostMessage = editorLost
+    }
+    host?.Bind(board) {
+        BoxWithConstraints(Modifier.fillMaxSize()) {
+            BoardFocusContent(
+                board = board,
+                widthPx = constraints.maxWidth.toFloat(),
+                heightPx = constraints.maxHeight.toFloat(),
+                pullDownCallbacks = null,
+                onFill = onFill,
+                onSend = onSend,
+                onCopy = onCopy,
+                onOpenSteward = onOpenSteward,
+                pane = host,
+            )
+            BoardFloatWindow(board, onFill, onSend, onCopy, inPane = true)
+        }
+    }
     val view = board.view
     val density = LocalDensity.current
-    val imeVisible = WindowInsets.isImeVisible
+    val imeVisible = WindowInsets.isImeVisible && board.tabletHost?.rightFocused != true
     val statusBarTopPx = WindowInsets.statusBars.getTop(density).toFloat()
-    val raised = board.sheetRaised
+    val raised = !board.inPane && board.sheetRaised
+    LaunchedEffect(board, view?.board?.id, view?.resolvedPath, view?.settings?.revealHidden) {
+        if (view != null) board.observePresentation(view)
+    }
 
     LaunchedEffect(raised) { onActiveChange(raised) }
     DisposableEffect(Unit) { onDispose { onActiveChange(false) } }
@@ -679,10 +753,9 @@ fun BoardSheetLayer(
     var shownBoardId by remember { mutableStateOf(view?.board?.id) }
     LaunchedEffect(view?.board?.id) {
         val id = view?.board?.id
-        if (shownBoardId != null && id != shownBoardId) board.resetSheet()
-        if (id != shownBoardId) {
-            board.focusMapEditingActive = false
-            board.floatMapEditingActive = false
+        if (shownBoardId != null && id != shownBoardId) {
+            board.resetSheet()
+            if (id == null && board.inPane) host?.onClose?.invoke()
         }
         shownBoardId = id
     }
@@ -695,7 +768,7 @@ fun BoardSheetLayer(
         }
     }
     LaunchedEffect(imeVisible, view?.settings?.dockCollapseWithIme) {
-        if (imeVisible && view?.settings?.dockCollapseWithIme == true && board.detent == BoardDetent.TRAY) board.closeSheet()
+        if (!board.inPane && imeVisible && view?.settings?.dockCollapseWithIme == true && board.detent == BoardDetent.TRAY) board.closeSheet()
     }
     val backScope = rememberCoroutineScope()
     val backProgress = remember { Animatable(0f) }
@@ -709,7 +782,7 @@ fun BoardSheetLayer(
         }
     }
 
-    val sheetCanTakeBack = !board.detent.isRest && board.floatPanelId == null && board.activeEntityId == null && board.activeLightbox == null
+    val sheetCanTakeBack = !board.inPane && !board.detent.isRest && board.floatPanelId == null && board.activeEntityId == null && board.activeLightbox == null
     val focusEditorBack = sheetCanTakeBack && board.focusMapEditingActive && board.detent == BoardDetent.FULL
     PredictiveBackHandler(enabled = sheetCanTakeBack && !focusEditorBack) { progressFlow ->
         backResetJob?.cancel()
@@ -806,6 +879,7 @@ fun BoardSheetLayer(
                 if (y.isFinite()) containerTopOnScreen = y
             },
     ) {
+        if (board.inPane) return@BoxWithConstraints
         val containerPx = constraints.maxHeight.toFloat()
         val containerWidthPx = constraints.maxWidth.toFloat()
         val maxSheetWidthPx = with(density) { BoardDockLayout.WIDE_SHEET_MAX_WIDTH_DP.dp.toPx() }
@@ -1143,6 +1217,7 @@ private fun BoardTrayContent(
             val recentDice = remember(board.currentMessages) { BoardDiceBridge.extractRecentRolls(board.currentMessages) }
             val powerSave = rememberPowerSaveMode()
             BoardWebView(
+                board = board,
                 payload = remember(view, vars, trayView, recentDice, powerSave) {
                     boardPayload(view, BoardMode.TRAY, vars, labels, trayView = trayView, recentDice = recentDice, powerSaveMode = powerSave)
                 },
@@ -1203,13 +1278,20 @@ private fun BoardFocusContent(
     board: ChatBoard,
     widthPx: Float,
     heightPx: Float,
-    pullDownCallbacks: DockGestureCallbacks,
+    pullDownCallbacks: DockGestureCallbacks?,
     onFill: (String) -> Unit,
     onSend: (String) -> Unit,
     onCopy: (String) -> Unit,
     onOpenSteward: () -> Unit = {},
+    pane: TabletBoardHost? = null,
 ) {
     val view = board.view
+    val mode = pane?.mode ?: BoardMode.FOCUS
+    if (pane != null) {
+        LaunchedEffect(view?.revision?.id, pane.visible) {
+            if (pane.visible) board.markSeen()
+        }
+    }
     val density = LocalDensity.current
     val hostIsDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
     val resolvedTheme = view?.let { rememberBoardVars(it) }
@@ -1221,11 +1303,11 @@ private fun BoardFocusContent(
             .width(with(density) { widthPx.toDp() })
             .wrapContentHeight(Alignment.Top, unbounded = true)
             .height(with(density) { heightPx.toDp() })
-            .graphicsLayer { alpha = board.sheetGeometry().focusAlpha }
+            .graphicsLayer { alpha = if (pane != null) 1f else board.sheetGeometry().focusAlpha }
             .background(focusBg),
     ) {
         // Static dimmed ambient backdrop when the board declares a background panel (no real-time blur).
-        if (view != null && view.snapshot.panels.any { it.background }) {
+        if (!LocalAmoledStrong.current && view != null && view.snapshot.panels.any { it.background }) {
             val bgVars = resolvedTheme?.vars ?: MaterialTheme.colorScheme.boardVars()
             val bgLabels = boardLabels()
             BoardWebView(
@@ -1253,24 +1335,28 @@ private fun BoardFocusContent(
                 .systemBarsPadding()
                 .boardDoubleTap(enabled = board.focusOpen && board.floatPanelId == null && !board.focusMapEditingActive) { board.closeSheet() },
         ) {
-            // Tall enough that the grabber sits below the zone where the status bar takes a downward swipe for the
-            // notification shade (about 16dp under the bar on stock Android).
-            Box(
-                Modifier
-                    .fillMaxWidth()
-                    .height(40.dp)
-                    .boardSheetDrag(board),
-                contentAlignment = Alignment.Center,
-            ) {
-                val hinted = board.sheetDragging && board.sheetProjected != board.sheetDragStart
+            if (pane != null) {
+                if (view != null) BoardPaneTabs(board, pane, view)
+            } else {
+                // Tall enough that the grabber sits below the zone where the status bar takes a downward swipe for the
+                // notification shade (about 16dp under the bar on stock Android).
                 Box(
                     Modifier
-                        .size(width = if (hinted) 44.dp else 34.dp, height = 3.5.dp)
-                        .background(
-                            if (hinted) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.28f),
-                            CircleShape,
-                        )
-                )
+                        .fillMaxWidth()
+                        .height(40.dp)
+                        .boardSheetDrag(board),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    val hinted = board.sheetDragging && board.sheetProjected != board.sheetDragStart
+                    Box(
+                        Modifier
+                            .size(width = if (hinted) 44.dp else 34.dp, height = 3.5.dp)
+                            .background(
+                                if (hinted) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.28f),
+                                CircleShape,
+                            )
+                    )
+                }
             }
             if (view != null && view.updatedElsewhere) {
                 Banner(
@@ -1318,45 +1404,50 @@ private fun BoardFocusContent(
                     val labels = boardLabels()
                     val recentDice = remember(board.currentMessages) { BoardDiceBridge.extractRecentRolls(board.currentMessages) }
                     val powerSave = rememberPowerSaveMode()
-                    BoardWebView(
-                        payload = remember(view, vars, labels, recentDice, powerSave) {
-                            boardPayload(view, BoardMode.FOCUS, vars, labels, recentDice = recentDice, powerSaveMode = powerSave)
-                        },
-                        paused = false,
-                        updating = board.updating,
-                        sheetPullDownCallbacks = pullDownCallbacks,
-                        onMessage = { message ->
-                            board.handle(message, BoardMode.FOCUS, onFill, onSend, onCopy)
-                        },
-                        pendingFocusEntityId = board.pendingLocateEntityId,
-                        onFocusEntityHandled = { board.pendingLocateEntityId = null },
-                        pendingMapTarget = board.pendingMapTarget,
-                        onMapTargetHandled = { board.pendingMapTarget = null },
-                        pendingEditMap = board.pendingEditMap,
-                        onEditMapHandled = { board.pendingEditMap = null },
-                        mapSaveAck = board.pendingMapSaveAcks.firstOrNull { it.targetMode == BoardMode.FOCUS },
-                        onMapSaveAckHandled = { board.pendingMapSaveAcks.remove(it) },
-                        mapBackTrigger = board.mapEditorBackTrigger,
-                        onMapBackResult = { consumed ->
-                            if (!consumed) {
-                                board.focusMapEditingActive = false
-                                board.closeSheet()
-                            }
-                        },
-                        modifier = Modifier.fillMaxSize(),
-                    )
+                    key(view.board.id) {
+                        BoardWebView(
+                            board = board,
+                            payload = remember(view, vars, labels, mode, recentDice, powerSave) {
+                                boardPayload(view, mode, vars, labels, recentDice = recentDice, powerSaveMode = powerSave)
+                            },
+                            paused = pane?.visible == false,
+                            updating = board.updating,
+                            sheetPullDownCallbacks = pullDownCallbacks,
+                            onMessage = { message ->
+                                board.handle(message, mode, onFill, onSend, onCopy)
+                            },
+                            pendingFocusEntityId = board.pendingLocateEntityId,
+                            onFocusEntityHandled = { board.pendingLocateEntityId = null },
+                            pendingMapTarget = board.pendingMapTarget,
+                            onMapTargetHandled = { board.pendingMapTarget = null },
+                            pendingEditMap = board.pendingEditMap,
+                            onEditMapHandled = { board.pendingEditMap = null },
+                            mapSaveAck = board.pendingMapSaveAcks.firstOrNull { it.targetMode == BoardMode.FOCUS },
+                            onMapSaveAckHandled = board::consumed,
+                            mapBackTrigger = board.mapEditorBackTrigger,
+                            onMapBackResult = { consumed ->
+                                if (!consumed) {
+                                    board.editorClosed(BoardMode.FOCUS)
+                                    board.closeSheet()
+                                }
+                            },
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    }
                 }
             }
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
             Row(
                 Modifier
                     .fillMaxWidth()
-                    .boardSheetDrag(board)
+                    .then(if (pane == null) Modifier.boardSheetDrag(board) else Modifier)
                     .padding(horizontal = AppSpacing.xs, vertical = AppSpacing.xxs),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                IconButton(onClick = { board.closeSheet() }) {
-                    Icon(HugeIcons.Cancel01, contentDescription = stringResource(R.string.board_close))
+                if (pane == null) {
+                    IconButton(onClick = { board.closeSheet() }) {
+                        Icon(HugeIcons.Cancel01, contentDescription = stringResource(R.string.board_close))
+                    }
                 }
                 if (view != null) {
                     Row(
@@ -1408,6 +1499,43 @@ private fun BoardFocusContent(
                 } else {
                     Spacer(Modifier.weight(1f))
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun BoardPaneTabs(board: ChatBoard, pane: TabletBoardHost, view: BoardView) {
+    val panels = remember(view) { view.displayPanels() }
+    val hasDock = panels.dockEligiblePanels().isNotEmpty()
+    val hasTray = panels.any { it.tray }
+    val mode = pane.mode
+    LaunchedEffect(mode, hasDock, hasTray) {
+        if ((mode == BoardMode.DOCK && !hasDock) || (mode == BoardMode.TRAY && !hasTray)) {
+            pane.show(BoardMode.FOCUS)
+        }
+    }
+    if (!hasDock && !hasTray) return
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        val options = buildList {
+            add(BoardMode.FOCUS to R.string.board_tray_tab_all)
+            if (hasTray) add(BoardMode.TRAY to R.string.board_detent_tray)
+            if (hasDock) add(BoardMode.DOCK to R.string.board_detent_dock)
+        }
+        options.forEach { (tab, label) ->
+            val active = mode == tab
+            TextButton(
+                onClick = { if (!active) pane.show(tab) },
+                modifier = Modifier.weight(1f).semantics { selected = active },
+                enabled = !board.mapEditingActive || active,
+            ) {
+                Text(
+                    stringResource(label),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    color = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                    fontWeight = if (active) FontWeight.Bold else FontWeight.Normal,
+                )
             }
         }
     }
@@ -1585,14 +1713,16 @@ fun BoardFloatWindow(
     onSend: (String) -> Unit,
     onCopy: (String) -> Unit,
     onBoundsChange: (Rect?) -> Unit = {},
+    inPane: Boolean = false,
 ) {
+    if (board.inPane != inPane) return
     val panelId = board.floatPanelId ?: return
     val view = board.view ?: return
     val panel = view.displayPanels().firstOrNull { it.id == panelId } ?: run { board.floatPanelId = null; return }
     DisposableEffect(panelId) {
         onDispose { onBoundsChange(null) }
     }
-    BackHandler {
+    BackHandler(enabled = !inPane || board.tabletHost?.let { it.visible && it.backEnabled } == true) {
         if (board.floatMapEditingActive) {
             board.floatMapEditorBackTrigger++
         } else {
@@ -1607,8 +1737,10 @@ fun BoardFloatWindow(
     BoxWithConstraints(Modifier.fillMaxSize().systemBarsPadding()) {
         val maxW = maxWidth.value
         val maxH = maxHeight.value
-        val w = if (maximized) maxW else widthDp.coerceIn(200f, maxW)
-        val h = if (maximized) maxH else heightDp.coerceIn(160f, maxH)
+        val minW = minOf(maxW, 200f)
+        val minH = minOf(maxH, 160f)
+        val w = if (maximized) maxW else widthDp.coerceIn(minW, maxW)
+        val h = if (maximized) maxH else heightDp.coerceIn(minH, maxH)
         val x = if (maximized) 0f else offset.x.coerceIn(0f, maxW - w)
         val y = if (maximized) 0f else offset.y.coerceIn(0f, maxH - h)
         val hostIsDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
@@ -1658,7 +1790,9 @@ fun BoardFloatWindow(
                             modifier = Modifier.size(16.dp),
                         )
                     }
-                    IconButton(onClick = { board.floatPanelId = null }, modifier = Modifier.size(32.dp)) {
+                    IconButton(onClick = {
+                        if (board.floatMapEditingActive) board.floatMapEditorBackTrigger++ else board.floatPanelId = null
+                    }, modifier = Modifier.size(32.dp)) {
                         Icon(HugeIcons.Cancel01, contentDescription = stringResource(R.string.board_close), modifier = Modifier.size(16.dp))
                     }
                 }
@@ -1668,10 +1802,11 @@ fun BoardFloatWindow(
                     val recentDice = remember(board.currentMessages) { BoardDiceBridge.extractRecentRolls(board.currentMessages) }
                     val powerSave = rememberPowerSaveMode()
                     BoardWebView(
+                        board = board,
                         payload = remember(view, vars, labels, panelId, recentDice, powerSave) {
                             boardPayload(view, BoardMode.FLOAT, vars, labels, panelId, recentDice = recentDice, powerSaveMode = powerSave)
                         },
-                        paused = false,
+                        paused = inPane && board.tabletHost?.visible != true,
                         updating = board.updating,
                         onMessage = { board.handle(it, BoardMode.FLOAT, onFill, onSend, onCopy) },
                         pendingMapTarget = board.pendingMapTarget?.takeIf { it.panelId == null || it.panelId == panelId },
@@ -1679,11 +1814,11 @@ fun BoardFloatWindow(
                         pendingEditMap = board.pendingEditMap?.takeIf { it.panelId == panelId },
                         onEditMapHandled = { board.pendingEditMap = null },
                         mapSaveAck = board.pendingMapSaveAcks.firstOrNull { it.targetMode == BoardMode.FLOAT },
-                        onMapSaveAckHandled = { board.pendingMapSaveAcks.remove(it) },
+                        onMapSaveAckHandled = board::consumed,
                         mapBackTrigger = board.floatMapEditorBackTrigger,
                         onMapBackResult = { consumed ->
                             if (!consumed) {
-                                board.floatMapEditingActive = false
+                                board.editorClosed(BoardMode.FLOAT)
                                 board.floatPanelId = null
                             }
                         },
@@ -1698,8 +1833,8 @@ fun BoardFloatWindow(
                                 .pointerInput(maxW, maxH) {
                                     detectDragGestures { change, drag ->
                                         change.consume()
-                                        widthDp = (widthDp.coerceIn(200f, maxW) + drag.x / density.density).coerceIn(200f, maxW)
-                                        heightDp = (heightDp.coerceIn(160f, maxH) + drag.y / density.density).coerceIn(160f, maxH)
+                                        widthDp = (widthDp.coerceIn(minW, maxW) + drag.x / density.density).coerceIn(minW, maxW)
+                                        heightDp = (heightDp.coerceIn(minH, maxH) + drag.y / density.density).coerceIn(minH, maxH)
                                     }
                                 }
                         ) {

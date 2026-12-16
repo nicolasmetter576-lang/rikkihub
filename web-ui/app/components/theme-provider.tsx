@@ -47,6 +47,14 @@ export type Appearance = {
 
 const plain: Appearance = { design: "square", icons: "auto", amoled: false, replacements: {} };
 
+function readThemeValue(key: string) {
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
 function readAppearance(key: string): Appearance {
   try {
     const value = JSON.parse(localStorage.getItem(key) ?? "{}");
@@ -177,18 +185,18 @@ export function ThemeProvider({
   }, [appearance, iconPack]);
 
   const [theme, setTheme] = useState<ThemeMode>(() => {
-    const stored = localStorage.getItem(storageKey);
+    const stored = readThemeValue(storageKey);
     return isThemeMode(stored) ? stored : defaultTheme;
   });
 
   const [colorTheme, setColorTheme] = useState<ColorTheme>(() => {
-    const stored = localStorage.getItem(colorThemeStorageKey);
+    const stored = readThemeValue(colorThemeStorageKey);
     return isColorTheme(stored) ? stored : defaultColorTheme;
   });
 
   const [customThemeCss, setCustomThemeCss] = useState<CustomThemeCss>(() => ({
-    light: localStorage.getItem(customThemeLightStorageKey) ?? "",
-    dark: localStorage.getItem(customThemeDarkStorageKey) ?? "",
+    light: readThemeValue(customThemeLightStorageKey) ?? "",
+    dark: readThemeValue(customThemeDarkStorageKey) ?? "",
   }));
 
   useEffect(() => {

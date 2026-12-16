@@ -17,7 +17,6 @@ import {
   Video,
   WandSparkles,
   X,
-  Zap,
 } from "lucide-react";
 import { flushSync } from "react-dom";
 import { useTranslation } from "react-i18next";
@@ -32,6 +31,7 @@ import { ModelList } from "~/components/input/model-list";
 import { ReasoningPickerButton } from "~/components/input/reasoning-picker";
 import { SearchPickerButton } from "~/components/input/search-picker";
 import { McpPickerButton } from "~/components/input/mcp-picker";
+import { QuickMessageButton } from "~/components/input/quick-message-button";
 import { ExtensionPickerButton } from "~/components/input/extension-picker";
 import { WorkspacePickerButton, WorkspaceTerminalButton } from "~/components/input/workspace-picker";
 import { TavernPickerButton } from "~/components/input/tavern-picker";
@@ -420,22 +420,6 @@ function ChatInputInner({
     setDismissedCommand(null);
   }, [conversation?.id, conversation?.cliSession?.agentId]);
 
-  const quickMessages = React.useMemo(() => {
-    const ids = currentAssistant?.quickMessageIds;
-    const allQuickMessages = settings?.quickMessages ?? [];
-    if (!Array.isArray(ids) || ids.length === 0 || allQuickMessages.length === 0) {
-      return [] as QuickMessageOption[];
-    }
-    const idSet = new Set(ids);
-    return allQuickMessages
-      .filter((qm) => idSet.has(qm.id))
-      .map((qm) => ({
-        title: qm.title.trim() || t("chat.quick_message_default_title"),
-        content: qm.content.trim(),
-      }))
-      .filter((item): item is QuickMessageOption => item.content.length > 0);
-  }, [currentAssistant?.quickMessageIds, settings?.quickMessages, t]);
-
   const imageInputRef = React.useRef<HTMLInputElement | null>(null);
   const fileInputRef = React.useRef<HTMLInputElement | null>(null);
   const textareaRef = React.useRef<HTMLTextAreaElement | null>(null);
@@ -800,22 +784,6 @@ function ChatInputInner({
     [completion, error, onValueChange, pickedCommand],
   );
 
-  const handleQuickMessageSelect = React.useCallback(
-    (content: string) => {
-      if (!canUseQuickMessage || !content) {
-        return;
-      }
-
-      const needLineBreak = value.length > 0 && !value.endsWith("\n");
-      onValueChange(`${value}${needLineBreak ? "\n" : ""}${content}`);
-      if (error) {
-        setError(null);
-      }
-      textareaRef.current?.focus();
-    },
-    [canUseQuickMessage, error, onValueChange, value],
-  );
-
   const handleSuggestionSelect = React.useCallback(
     (suggestion: string) => {
       if (!canUseQuickMessage || !suggestion) {
@@ -1153,15 +1121,17 @@ function ChatInputInner({
           ) : null}
 
           <div className="flex items-start gap-0.5">
-          {quickMessages.length > 0 ? (
-            <div className="shrink-0 pt-1">
-              <QuickMessageButton
-                quickMessages={quickMessages}
-                disabled={!canUseQuickMessage}
-                onSelect={handleQuickMessageSelect}
-              />
-            </div>
-          ) : null}
+          <QuickMessageButton
+            key={`${draftKey ?? conversation?.id}:${conversation?.assistantId ?? currentAssistant?.id}`}
+            assistantId={conversation?.assistantId ?? currentAssistant?.id}
+            disabled={!canUseQuickMessage}
+            value={value}
+            inputRef={textareaRef}
+            onChange={next => {
+              onValueChange(next);
+              if (error) setError(null);
+            }}
+          />
           <Textarea
             ref={textareaRef}
             value={value}
@@ -1371,6 +1341,7 @@ function ChatInputInner({
               {!isCliSession ? <McpPickerButton disabled={!canSwitchModel} /> : null}
               <ExtensionPickerButton
                 conversationId={conversation?.id ?? null}
+                assistantId={conversation?.assistantId}
                 conversationModeInjectionIds={conversation?.modeInjectionIds}
                 conversationLorebookIds={conversation?.lorebookIds}
                 conversationDiceIds={conversation?.diceIds}
@@ -1523,65 +1494,3 @@ function ChatInputInner({
 
 export const ChatInput = React.memo(ChatInputInner);
 ChatInput.displayName = "ChatInput";
-
-type QuickMessageOption = {
-  title: string;
-  content: string;
-};
-
-interface QuickMessageButtonProps {
-  quickMessages: QuickMessageOption[];
-  disabled?: boolean;
-  onSelect: (content: string) => void;
-}
-
-function QuickMessageButton({
-  quickMessages,
-  disabled = false,
-  onSelect,
-}: QuickMessageButtonProps) {
-  if (quickMessages.length === 0) {
-    return null;
-  }
-
-  return (
-    <DropdownMenu>
-      <DropdownMenuTrigger asChild>
-        <Button
-          type="button"
-          variant="ghost"
-          size="icon"
-          disabled={disabled}
-          className="size-8 rounded-full text-muted-foreground hover:text-foreground"
-        >
-          <Zap className="size-4" />
-        </Button>
-      </DropdownMenuTrigger>
-      <DropdownMenuContent
-        className="w-[min(92vw,20rem)] max-h-64 overflow-y-auto"
-        side="top"
-        align="start"
-      >
-        {quickMessages.map((quickMessage, index) => {
-          const key = `${quickMessage.title}-${index}`;
-          return (
-            <DropdownMenuItem
-              key={key}
-              className="items-start"
-              onClick={() => {
-                onSelect(quickMessage.content);
-              }}
-            >
-              <div className="min-w-0">
-                <div className="truncate text-sm font-medium">{quickMessage.title}</div>
-                <div className="text-muted-foreground mt-0.5 line-clamp-2 text-xs">
-                  {quickMessage.content}
-                </div>
-              </div>
-            </DropdownMenuItem>
-          );
-        })}
-      </DropdownMenuContent>
-    </DropdownMenu>
-  );
-}

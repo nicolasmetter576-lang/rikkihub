@@ -39,6 +39,7 @@ import me.rerere.ai.provider.ProviderManager
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.rikkihub.ui.pages.assistant.detail.CustomHeaders
 import me.rerere.rikkihub.R
+import me.rerere.rikkihub.ui.pages.setting.SettingVM
 import me.rerere.rikkihub.data.devin.DevinAccount
 import me.rerere.rikkihub.data.devin.DevinAccountRepository
 import me.rerere.rikkihub.data.devin.DevinAccountStatus
@@ -53,8 +54,9 @@ import kotlin.math.roundToInt
 import me.rerere.rikkihub.ui.theme.AppSpacing
 
 @Composable
-fun DevinProviderConfigure(
+internal fun DevinProviderConfigure(
     provider: ProviderSetting.Devin,
+    login: SettingVM.ProviderLogin,
     onEdit: (ProviderSetting.Devin) -> Unit,
     onModelsRefreshed: (List<Model>) -> Unit,
 ) {
@@ -67,8 +69,8 @@ fun DevinProviderConfigure(
     val toaster = LocalToaster.current
     val context = LocalContext.current
     val canEnable = accounts.any { it.enabled && it.status != DevinAccountStatus.INVALID }
-    var clientVersion by remember(provider.id) { mutableStateOf(provider.clientVersion) }
-    var manualInput by remember { mutableStateOf("") }
+    val clientVersion = login.version ?: provider.clientVersion
+    val manualInput = login.manualInput
 
     LaunchedEffect(oauthStatus) {
         when (val status = oauthStatus) {
@@ -123,7 +125,7 @@ fun DevinProviderConfigure(
 
         OutlinedTextField(
             value = manualInput,
-            onValueChange = { manualInput = it },
+            onValueChange = { login.manualInput = it },
             modifier = Modifier.fillMaxWidth(),
             label = { Text(stringResource(R.string.devin_manual_token_hint)) },
             singleLine = true,
@@ -131,7 +133,7 @@ fun DevinProviderConfigure(
                 TextButton(
                     onClick = {
                         oauthManager.loginWithManualInput(manualInput)
-                        manualInput = ""
+                        login.manualInput = ""
                     },
                     enabled = manualInput.isNotBlank(),
                 ) {
@@ -169,7 +171,7 @@ fun DevinProviderConfigure(
 
         OutlinedTextField(
             value = clientVersion,
-            onValueChange = { clientVersion = it },
+            onValueChange = { login.version = it },
             modifier = Modifier.fillMaxWidth(),
             label = { Text(stringResource(R.string.devin_client_version)) },
             singleLine = true,

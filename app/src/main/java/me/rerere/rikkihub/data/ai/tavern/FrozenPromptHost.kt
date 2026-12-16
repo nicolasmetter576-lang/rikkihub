@@ -26,6 +26,7 @@ internal class FrozenPromptHost(
     @Volatile var history: List<UIMessage> = emptyList(),
     /** 组装预算有限时要真实计数；预算不设限（默认）时历史用估算，省掉每步给全部历史分词。 */
     private val exactHistoryTokens: Boolean,
+    private val project: (String, String, Boolean) -> String = { _, text, _ -> text },
 ) : PromptHost {
     private val memo = LinkedHashMap<String, String>()
     private val tokenCache = object : LinkedHashMap<String, Int>(256, 0.75f, true) {
@@ -40,7 +41,12 @@ internal class FrozenPromptHost(
         return synchronized(memo) { memo.getOrPut(text) { result } }
     }
 
-    fun evaluations() = synchronized(memo) { memo.toMap() }
+    private val resolved = mutableMapOf<String, String>()
+
+    override fun projectEntry(identifier: String, content: String, cardOverride: Boolean): String =
+        project(identifier, content, cardOverride).also { synchronized(resolved) { resolved[identifier] = it } }
+
+    fun resolvedEntry(identifier: String): String = synchronized(resolved) { resolved[identifier].orEmpty() }
 
     override fun countTokens(text: String): Int {
         if (text.startsWith(OPAQUE_PREFIX)) {

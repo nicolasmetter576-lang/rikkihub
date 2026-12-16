@@ -105,6 +105,7 @@ import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.provider.filterByKeywords
 import me.rerere.ai.registry.ModelRegistry
 import me.rerere.rikkihub.R
+import me.rerere.rikkihub.ui.context.ConfirmDetailExit
 import me.rerere.rikkihub.data.ai.ModelsDevUpdater
 import me.rerere.rikkihub.ui.components.ai.ModelAbilityTag
 import me.rerere.rikkihub.ui.components.ai.ModelModalityTag
@@ -137,6 +138,7 @@ import me.rerere.rikkihub.ui.theme.CustomColors
 import me.rerere.rikkihub.ui.theme.compactSheetTitle
 import me.rerere.rikkihub.utils.plus
 import me.rerere.rikkihub.utils.replaceByKey
+import me.rerere.rikkihub.data.datastore.mergeObjectEdits
 import org.koin.androidx.compose.koinViewModel
 import org.koin.compose.koinInject
 import sh.calvin.reorderable.ReorderableItem
@@ -149,6 +151,22 @@ import androidx.compose.ui.graphics.Shape
 import me.rerere.rikkihub.ui.components.ui.CardGroupDivider
 import me.rerere.rikkihub.ui.components.ui.cardGroupItemShape
 
+internal fun ProviderDraft<ProviderSetting>.mergeConfiguration(current: ProviderSetting): ProviderSetting {
+    require(base.id == current.id && edited.id == current.id && current::class == base::class)
+    if (current == base) return edited
+    if (base::class != edited::class) {
+        // A type conversion is a complete configuration. Only the independent list controls can be replayed.
+        require(current.copyProvider(models = base.models, enabled = base.enabled) == base)
+        return edited.copyProvider(
+            models = current.models,
+            enabled = if (edited.enabled == base.enabled) current.enabled else edited.enabled,
+        )
+    }
+    return mergeObjectEdits(ProviderSetting.serializer(), base, edited, current).copyProvider(
+        builtIn = current.builtIn, description = current.description, shortDescription = current.shortDescription,
+    )
+}
+
 @Composable
 fun SettingProviderDetailPage(id: Uuid, openModels: Boolean = false, vm: SettingVM = koinViewModel()) {
     val settings by vm.settings.collectAsStateWithLifecycle()
@@ -158,6 +176,26 @@ fun SettingProviderDetailPage(id: Uuid, openModels: Boolean = false, vm: Setting
     val scope = rememberCoroutineScope()
     val toaster = LocalToaster.current
     val context = LocalContext.current
+
+    val providerManager = koinInject<ProviderManager>()
+    val pending = vm.providerDraft?.takeIf { it.base.id == id }
+    val login = vm.loginDraft(id)
+    val version = when (provider) {
+        is ProviderSetting.Devin -> provider.clientVersion
+        is ProviderSetting.Antigravity -> provider.clientVersion
+        else -> null
+    }
+    ConfirmDetailExit(
+        dirty = {
+            vm.providerDraft?.let { it.base.id == id && it.base != it.edited } == true ||
+                login.manualInput.isNotBlank() || login.version?.let { it.trim() != version } == true
+        },
+        discard = {
+            vm.providerDraft = null
+            login.manualInput = ""
+            login.version = null
+        },
+    )
 
     // 在最新的提供商列表上只替换 / 删除这一个，其余提供商取最新值
     val onEdit = { newProvider: ProviderSetting ->
@@ -172,6 +210,7 @@ fun SettingProviderDetailPage(id: Uuid, openModels: Boolean = false, vm: Setting
         vm.updateSettings { latest -> latest.withProviderReferencePrices(id) }
     }
     val onDelete = {
+        vm.providerDraft = null
         vm.updateSettings { latest -> latest.copy(providers = latest.providers.filter { it.id != provider.id }) }
         navController.popBackStack()
     }
@@ -255,6 +294,27 @@ fun SettingProviderDetailPage(id: Uuid, openModels: Boolean = false, vm: Setting
                     ProviderSpendLimitRow(provider)
                     SettingProviderConfigPage(
                         provider = provider,
+                        internalProvider = pending?.edited ?: provider,
+                        login = login,
+                        onDraft = { updated ->
+                            val base = pending?.base ?: provider
+                            vm.providerDraft = if (updated == base) null else ProviderDraft(base, updated)
+                        },
+                        onSave = { saved ->
+                            val base = pending?.base ?: provider
+                            val result = vm.saveProvider { latest ->
+                                val current = requireNotNull(latest.providers.find { it.id == id })
+                                val merged = ProviderDraft(base, saved).mergeConfiguration(current)
+                                latest.copy(providers = latest.providers.replaceByKey({ it.id }, merged))
+                            }
+                            scope.launch {
+                                if (result.await()) {
+                                    providerManager.credentialPool.resetChanged(provider.id.toString(), base, saved)
+                                    if (vm.providerDraft === pending) vm.providerDraft = null
+                                    toaster.show(context.getString(R.string.setting_provider_page_save_success), type = ToastType.Success)
+                                }
+                            }
+                        },
                         onModelsRefreshed = onModelsRefreshed,
                         onEdit = {
                             onEdit(it)
@@ -284,6 +344,10 @@ fun SettingProviderDetailPage(id: Uuid, openModels: Boolean = false, vm: Setting
 @Composable
 private fun SettingProviderConfigPage(
     provider: ProviderSetting,
+    internalProvider: ProviderSetting,
+    login: SettingVM.ProviderLogin,
+    onDraft: (ProviderSetting) -> Unit,
+    onSave: (ProviderSetting) -> Unit,
     onEdit: (ProviderSetting) -> Unit,
     onModelsRefreshed: (List<Model>) -> Unit,
     onDelete: () -> Unit
@@ -291,6 +355,7 @@ private fun SettingProviderConfigPage(
     if (provider is ProviderSetting.Antigravity) {
         AntigravityProviderConfigure(
             provider = provider,
+            login = login,
             onEdit = onEdit,
             onModelsRefreshed = onModelsRefreshed,
         )
@@ -299,6 +364,7 @@ private fun SettingProviderConfigPage(
     if (provider is ProviderSetting.Devin) {
         DevinProviderConfigure(
             provider = provider,
+            login = login,
             onEdit = onEdit,
             onModelsRefreshed = onModelsRefreshed,
         )
@@ -308,9 +374,7 @@ private fun SettingProviderConfigPage(
         CodexProviderConfigure(provider, onEdit)
         return
     }
-    var internalProvider by remember(provider) { mutableStateOf(provider) }
     var showDeleteDialog by remember { mutableStateOf(false) }
-    val providerManager = koinInject<ProviderManager>()
 
     Column(
         modifier = Modifier
@@ -322,21 +386,19 @@ private fun SettingProviderConfigPage(
     ) {
         ProviderConfigure(
             provider = internalProvider,
-            onEdit = {
-                internalProvider = it
-            }
+            onEdit = onDraft,
         )
 
         CustomHeaders(
             headers = internalProvider.customHeaders,
-            onUpdate = { internalProvider = internalProvider.copyProvider(customHeaders = it) },
+            onUpdate = { onDraft(internalProvider.copyProvider(customHeaders = it)) },
         )
 
         if (internalProvider is ProviderSetting.OpenAI) {
             SettingProviderBalanceOption(
                 provider = internalProvider,
                 balanceOption = internalProvider.balanceOption,
-                onEdit = { internalProvider = internalProvider.copyProvider(balanceOption = it) }
+                onEdit = { onDraft(internalProvider.copyProvider(balanceOption = it)) }
             )
             ProviderBalanceText(providerSetting = provider, style = MaterialTheme.typography.labelSmall)
         }
@@ -364,7 +426,7 @@ private fun SettingProviderConfigPage(
 
             IconButton(
                 onClick = {
-                    internalProvider = internalProvider.resetBaseUrlToDefault()
+                    onDraft(internalProvider.resetBaseUrlToDefault())
                 },
                 enabled = !internalProvider.isUsingDefaultBaseUrl(),
             ) {
@@ -377,8 +439,7 @@ private fun SettingProviderConfigPage(
             Button(
                 onClick = {
                     val savedProvider = internalProvider.copyProvider(name = internalProvider.name.trim())
-                    providerManager.credentialPool.resetChanged(provider.id.toString(), provider, savedProvider)
-                    onEdit(savedProvider)
+                    onSave(savedProvider)
                 },
                 shape = MaterialTheme.shapes.medium,
             ) {

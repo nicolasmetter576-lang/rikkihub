@@ -23,7 +23,13 @@ import me.rerere.rikkihub.data.db.AppDatabaseFactory
 import me.rerere.rikkihub.data.db.SQLiteConfiguration
 import me.rerere.rikkihub.data.files.FileFolders
 import me.rerere.rikkihub.data.files.MediaCreationFiles
+import me.rerere.rikkihub.data.files.ReadingFiles
 import me.rerere.rikkihub.data.repository.ConversationRepository
+import me.rerere.rikkihub.data.vault.WorkVault
+import me.rerere.rikkihub.data.vault.backupVault
+import me.rerere.rikkihub.data.vault.prepareVaultRestore
+import me.rerere.rikkihub.data.vault.readVaultPart
+import me.rerere.rikkihub.ui.theme.fromStorage
 import org.koin.core.context.GlobalContext
 import java.io.BufferedOutputStream
 import java.io.File
@@ -189,17 +195,27 @@ class BackupManager(
             }
 
             if (includeFiles) {
+                attachmentFileCount += backupVault(context.filesDir, zip)
                 for (folder in ATTACHMENT_FOLDERS) {
+                    if (folder == WorkVault.DIRECTORY) continue
                     val directory = File(context.filesDir, folder)
-                    val files = if (folder in NESTED_ATTACHMENT_FOLDERS) directory.walkTopDown().asSequence()
-                    else directory.listFiles().orEmpty().asSequence()
+                    val files = when (folder) {
+                        "work-projects" -> sequenceOf(File(directory, "state.json"))
+                        FileFolders.READING_BACKGROUNDS -> ReadingFiles.references(settings).asSequence()
+                            .mapNotNull { ReadingFiles.asset(context, it) }
+                            .filter(ReadingFiles::matches)
+                        in NESTED_ATTACHMENT_FOLDERS -> directory.walkTopDown().asSequence()
+                        else -> directory.listFiles().orEmpty().asSequence()
+                    }
                     for (file in files.filter { it.isFile }) {
                         currentCoroutineContext().ensureActive()
                         // 还在下载的媒体结果不完整，下完会改名
                         if (folder == FileFolders.MEDIA_CREATION &&
                             file.name.endsWith(MediaCreationFiles.PARTIAL_SUFFIX)
                         ) continue
-                        val relative = file.relativeTo(directory).invariantSeparatorsPath
+                        val relative = if (folder in NESTED_ATTACHMENT_FOLDERS) {
+                            file.relativeTo(directory).invariantSeparatorsPath
+                        } else file.name
                         PendingRestore.resolveInside(directory, relative)
                         addArchiveFile(zip, file, "$folder/$relative", buffer)
                         attachmentFileCount++
@@ -254,6 +270,7 @@ class BackupManager(
                     val durableTargets = mutableSetOf(stagedDatabase, stagedWal)
                     val settingsFile = File(staging, "settings.json")
                     val seen = mutableSetOf<String>()
+                    val readingImages = mutableListOf<File>()
                     var restoredEntries = 0
                     ZipFile(archive).use { zip ->
                         for (entry in zip.entries()) {
@@ -274,7 +291,14 @@ class BackupManager(
                             }
                             zip.getInputStream(entry).use { input ->
                                 FileOutputStream(target).use { output ->
-                                    input.copyTo(output)
+                                    if (entry.name.startsWith("${WorkVault.DIRECTORY}/")) {
+                                        output.write(input.readVaultPart(entry.size, entry.name.endsWith("/state.json")))
+                                    } else if (entry.name.startsWith("${FileFolders.READING_BACKGROUNDS}/")) {
+                                        ReadingFiles.copyBounded(input, output, ReadingFiles.MAX_ASSET_BYTES)
+                                        readingImages.add(target)
+                                    } else {
+                                        input.copyTo(output)
+                                    }
                                     if (target in durableTargets || target == settingsFile) {
                                         output.fd.sync()
                                     }
@@ -283,6 +307,7 @@ class BackupManager(
                             restoredEntries++
                         }
                     }
+                    prepareVaultRestore(File(payload, "files"))
                     require(restoredEntries > 0) { "No selected data found in the backup" }
                     require(!stagedWal.exists() || stagedDatabase.exists()) { "Backup WAL has no matching database" }
                     // 旧备份的助手没有酒馆模式开关：和角色聊过、写过作者注释的会话所属的助手要开（见 SettingsJsonMigrator V7）
@@ -308,9 +333,18 @@ class BackupManager(
                         RandomAccessFile(stagedDatabase, "rw").use { it.fd.sync() }
                     }
 
+                    require(readingImages.isEmpty() || settingsFile.exists()) { "Missing background settings" }
                     if (settingsFile.exists()) {
-                        val settings = json.decodeFromString<Settings>(SettingsJsonMigrator.migrate(settingsFile.readText(), tavernAssistantIds))
+                        val migrated = SettingsJsonMigrator.migrate(settingsFile.readText(), tavernAssistantIds)
+                        val restored = json.decodeFromString<Settings>(migrated)
+                        val settings = restored.copy(appearance = restored.appearance.fromStorage())
                         require(!settings.init) { "Backup contains uninitialized settings" }
+                        val referenced = ReadingFiles.references(settings)
+                        readingImages.forEach { file ->
+                            currentCoroutineContext().ensureActive()
+                            require(file.name in referenced) { "Unexpected reading background" }
+                            ReadingFiles.verifyRestore(file)
+                        }
                         // Persist the migrated value once, including generated IDs, for restart/retry consistency.
                         PendingRestore.writeDurably(settingsFile, json.encodeToString(settings))
                     }
@@ -335,6 +369,11 @@ class BackupManager(
         val folder = name.substringBefore('/')
         if (folder !in ATTACHMENT_FOLDERS || '/' !in name) return false
         val relative = name.substringAfter('/')
+        if (folder == WorkVault.DIRECTORY) require(relative == "state.json" || Regex("chunks/[a-f0-9]{64}").matches(relative))
+        if (folder == "work-projects") require(relative == "state.json")
+        if (folder == FileFolders.READING_BACKGROUNDS) {
+            require(ReadingFiles.assetName.matches(relative)) { "Invalid reading background name" }
+        }
         require(relative.isNotBlank()) { "Invalid backup attachment: $name" }
         require(folder in NESTED_ATTACHMENT_FOLDERS || '/' !in relative) { "Invalid backup attachment: $name" }
         return true
@@ -354,11 +393,12 @@ class BackupManager(
         private val ATTACHMENT_FOLDERS = listOf(
             FileFolders.UPLOAD, FileFolders.SKILLS, FileFolders.FONTS, FileFolders.MEDIA_CREATION,
             FileFolders.CHARACTERS, FileFolders.LIBRARY, FileFolders.BOARDS, FileFolders.COMPANION_MATERIALS,
+            FileFolders.READING_BACKGROUNDS, WorkVault.DIRECTORY, "work-projects",
         )
 
         /** 连同子目录一起备份；其余目录只有顶层文件。 */
         private val NESTED_ATTACHMENT_FOLDERS =
-            setOf(FileFolders.SKILLS, FileFolders.MEDIA_CREATION, FileFolders.CHARACTERS, FileFolders.LIBRARY, FileFolders.BOARDS, FileFolders.COMPANION_MATERIALS)
+            setOf(FileFolders.SKILLS, FileFolders.MEDIA_CREATION, FileFolders.CHARACTERS, FileFolders.LIBRARY, FileFolders.BOARDS, FileFolders.COMPANION_MATERIALS, WorkVault.DIRECTORY)
 
         internal fun shouldStoreUncompressed(entryName: String): Boolean {
             val ext = entryName.substringAfterLast('.', missingDelimiterValue = "").lowercase(Locale.ROOT)
@@ -419,6 +459,7 @@ class BackupManager(
             val folder = name.substringBefore('/')
             if (folder !in ATTACHMENT_FOLDERS || '/' !in name) return false
             val relative = name.substringAfter('/')
+            if (folder == FileFolders.READING_BACKGROUNDS) return ReadingFiles.assetName.matches(relative)
             if (relative.isBlank() || relative.startsWith('/') || '\\' in relative) return false
             if (relative.split('/').any { it == ".." || it == "." || it.isBlank() }) return false
             return folder in NESTED_ATTACHMENT_FOLDERS || '/' !in relative

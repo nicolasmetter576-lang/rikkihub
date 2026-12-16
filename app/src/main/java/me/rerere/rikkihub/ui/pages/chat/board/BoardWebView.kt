@@ -30,8 +30,14 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.net.toUri
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -43,6 +49,7 @@ import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import me.rerere.rikkihub.R
+import me.rerere.rikkihub.data.board.BoardDetent
 import me.rerere.rikkihub.data.board.BoardOp
 import me.rerere.rikkihub.data.board.BoardPackCodec
 import me.rerere.rikkihub.data.board.BoardPresetRegistry
@@ -55,6 +62,7 @@ import java.io.ByteArrayInputStream
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.coroutines.resume
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.roundToInt
@@ -121,7 +129,15 @@ sealed interface BoardMessage {
     ) : BoardMessage
     data class MapEditSave(val request: MapEditSaveRequest, val editorSessionId: String) : BoardMessage
     data class ExportMap(val panelId: String, val title: String, val content: String, val editorSessionId: String) : BoardMessage
-    data class MapEditorState(val editing: Boolean, val dirty: Boolean, val panelId: String) : BoardMessage
+    data class MapEditorState(
+        val editing: Boolean,
+        val dirty: Boolean,
+        val panelId: String,
+        val editorSessionId: String = "",
+        val requestId: String? = null,
+        val opening: Boolean = false,
+        val invalidated: Boolean = false,
+    ) : BoardMessage
     data class OpenFocusEdit(val panelId: String, val nodePath: String, val layerId: String) : BoardMessage
     data class EnableGm(val panelId: String) : BoardMessage
     data object OpenFocus : BoardMessage
@@ -250,6 +266,9 @@ sealed interface BoardMessage {
                     editing = bool("editing") ?: false,
                     dirty = bool("dirty") ?: false,
                     panelId = panelId,
+                    editorSessionId = str("editorSessionId").orEmpty(),
+                    requestId = str("requestId")?.takeIf(String::isNotBlank),
+                    opening = bool("opening") == true,
                 )
                 "openFocusEdit" -> panelId.trim().takeIf { it.isNotEmpty() }?.let { pid ->
                     OpenFocusEdit(
@@ -285,6 +304,20 @@ private fun BoardMessage.requiresUserActivation(): Boolean = when (this) {
     is BoardMessage.AdvanceTurn,
     -> true
     else -> false
+}
+
+/** Appending turns keeps the sandbox. A sibling or truncated path retires it permanently. */
+internal class BoardFrameOwner {
+    private var path = emptyList<String>()
+    private var id = Uuid.random().toString()
+
+    fun forPath(rendered: List<String>): String {
+        if (rendered.size < path.size || path.indices.any { path[it] != rendered[it] }) {
+            id = Uuid.random().toString()
+        }
+        path = rendered
+        return id
+    }
 }
 
 /**
@@ -324,13 +357,51 @@ fun BoardWebView(
     onMapBackResult: (Boolean) -> Unit = {},
     previewMode: Boolean = false,
     previewAssets: Map<String, ByteArray> = emptyMap(),
+    board: ChatBoard? = null,
 ) {
     var generation by remember { mutableIntStateOf(0) }
     val presetRegistry: BoardPresetRegistry = koinInject()
     val catalog by presetRegistry.catalog.collectAsState()
     LaunchedEffect(presetRegistry) { presetRegistry.ensureLoaded() }
-    key(generation, previewMode) {
-        val token = remember { Uuid.random().toString() }
+    key(generation, previewMode, board) {
+        val host = LocalTabletBoardHost.current
+        val lifecycle = LocalLifecycleOwner.current.lifecycle
+        val lifecycleState by lifecycle.currentStateFlow.collectAsState()
+        val resumed = lifecycleState == Lifecycle.State.RESUMED
+        val latestLifecycle by rememberUpdatedState(lifecycle)
+        val mode = payload["mode"]?.jsonPrimitive?.content
+        val pane = board?.inPane == true
+        val panelId = payload["panelId"]?.jsonPrimitive?.contentOrNull
+        val foreground by rememberUpdatedState {
+            when {
+                board == null -> true
+                host != null && host.activeConversationId != board.conversationId -> false
+                pane != board.inPane || pane && host?.visible != true -> false
+                mode == BoardMode.FLOAT.wire -> panelId != null && panelId == board.floatPanelId
+                pane -> host?.mode?.wire == mode
+                mode == BoardMode.DOCK.wire -> board.detent == BoardDetent.DOCK
+                mode == BoardMode.TRAY.wire -> board.detent == BoardDetent.TRAY
+                mode == BoardMode.FOCUS.wire -> board.focusOpen
+                else -> true
+            }
+        }
+        val window = LocalWindowInfo.current
+        val active = !paused && resumed && foreground() && window.isWindowFocused
+        val viewState = board?.view
+        val recipient = board?.recipient
+        val inputGate = board?.inputGate
+        // Revoking a queued action must not re-run startup scripts in the same recipient's panel.
+        val frame = remember(board, recipient, mode, payload["panelId"], payload["boardId"]) { BoardFrameOwner() }
+        val page = remember { Uuid.random().toString() }
+        val token = remember(
+            frame, active, inputGate, viewState?.resolvedPath, payload["revisionId"],
+            viewState?.settings?.allowSend, viewState?.settings?.revealHidden,
+        ) { "$page.${Uuid.random()}" }
+        val latestToken by rememberUpdatedState(token)
+        val latestActive by rememberUpdatedState(active)
+        val latestSource by rememberUpdatedState(viewState)
+        val latestRecipient by rememberUpdatedState(recipient)
+        val latestInputGate by rememberUpdatedState(inputGate)
         var ready by remember { mutableStateOf(false) }
         var pushedIconRevision by remember { mutableIntStateOf(-1) }
         var handledBackTrigger by remember { mutableIntStateOf(mapBackTrigger) }
@@ -384,7 +455,8 @@ fun BoardWebView(
             factory = { context ->
                 val touchHostMode = when {
                     dockGestureCallbacks != null -> BoardTouchHostMode.DOCK
-                    sheetPullDownCallbacks != null -> BoardTouchHostMode.PULL_DOWN_HANDOFF
+                    sheetPullDownCallbacks != null || board != null && mode != BoardMode.FLOAT.wire ->
+                        BoardTouchHostMode.PULL_DOWN_HANDOFF
                     else -> null
                 }
                 val wv = WebView(context).apply {
@@ -431,41 +503,59 @@ fun BoardWebView(
                             object {
                                 @JavascriptInterface
                                 fun post(messageToken: String, json: String): Boolean {
-                                    if (disposed.get() || messageToken != token) return false
+                                    if (disposed.get() || !messageToken.startsWith("$page.")) return false
                                     val message = BoardMessage.parse(json) ?: return false
-                                    if (message is BoardMessage.MapEditorState) {
-                                        reportedEditing.set(message.editing)
-                                    }
-                                    return main.post {
-                                        if (disposed.get()) return@post
+                                    val metadata = message is BoardMessage.MapEditorState || message is BoardMessage.Ready ||
+                                        message is BoardMessage.DockMetrics || message is BoardMessage.Height ||
+                                        message is BoardMessage.RequestHeight
+                                    // A closing editor may acknowledge a save during a role change. Only editor
+                                    // bookkeeping can outlive the interaction that initiated it, on this same page.
+                                    val closing = message is BoardMessage.MapEditorState && !message.editing
+                                    if (messageToken != latestToken && !closing) return false
+                                    if ((!metadata || message is BoardMessage.MapEditorState && message.opening) && !latestActive) return false
+                                    if (message is BoardMessage.MapEditorState && message.editing) reportedEditing.set(true)
+                                    return main.post dispatch@{
+                                        if (disposed.get()) return@dispatch
+                                        val live = messageToken == latestToken && latestActive && window.isWindowFocused &&
+                                            latestLifecycle.currentState == Lifecycle.State.RESUMED &&
+                                            board?.recipient == latestRecipient && board?.inputGate === latestInputGate &&
+                                            board?.view == latestSource && foreground()
+                                        if (!live && !metadata && message !is BoardMessage.MapEditSave) return@dispatch
                                         when (message) {
                                             is BoardMessage.MapEditSave -> {
-                                                if (!hasFreshEditorActivation()) {
+                                                if (!live || !hasFreshEditorActivation()) {
                                                     val ack = JsonObject(
                                                         mapOf(
                                                             "requestId" to JsonPrimitive(message.request.requestId),
+                                                            "editorSessionId" to JsonPrimitive(message.editorSessionId),
                                                             "status" to JsonPrimitive("rejected"),
-                                                            "message" to JsonPrimitive(context.getString(R.string.board_map_save_activation_expired)),
+                                                            "message" to JsonPrimitive(context.getString(
+                                                                if (live) R.string.board_map_save_activation_expired else R.string.board_source_changed
+                                                            )),
                                                         )
                                                     )
                                                     webView?.evaluateJavascript(
                                                         "window.rkBoard&&rkBoard.onMapSaveResult(${JsonInstant.encodeToString(JsonObject.serializer(), ack)})",
                                                         null,
                                                     )
-                                                    return@post
+                                                    return@dispatch
                                                 }
                                                 latestOnMessage(message)
                                             }
                                             is BoardMessage.ExportMap -> {
-                                                if (!hasFreshEditorActivation()) return@post
+                                                if (!hasFreshEditorActivation()) return@dispatch
                                                 latestOnMessage(message)
                                             }
                                             is BoardMessage.MapEditorState -> {
-                                                reportedEditing.set(message.editing)
-                                                latestOnMessage(message)
+                                                // A start accepted on the bridge thread may be obsolete by dispatch.
+                                                // Keep a leave guard for its JS draft, never a new write target.
+                                                if (live || closing || message.opening) {
+                                                    latestOnMessage(message.copy(invalidated = !live && message.opening))
+                                                }
+                                                reportedEditing.set(board?.mapEditingActive ?: message.editing)
                                             }
                                             else -> {
-                                                if (message.requiresUserActivation() && !consumeFreshUserActivation()) return@post
+                                                if (message.requiresUserActivation() && !consumeFreshUserActivation()) return@dispatch
                                                 latestOnMessage(message)
                                             }
                                         }
@@ -526,7 +616,11 @@ fun BoardWebView(
             },
         )
 
-        LaunchedEffect(ready, catalog.loaded, catalog.revision, payload) {
+        LaunchedEffect(token) {
+            clearUserActivation()
+            lastTouchOrKeyUptimeMs.set(0L)
+        }
+        LaunchedEffect(ready, catalog.loaded, catalog.revision, payload, token) {
             val view = webView ?: return@LaunchedEffect
             if (!ready || !catalog.loaded || disposed.get()) return@LaunchedEffect
             if (pushedIconRevision != catalog.revision) {
@@ -536,7 +630,11 @@ fun BoardWebView(
             val renderObj = if (previewMode) {
                 JsonObject(payload - "token")
             } else {
-                JsonObject(payload + ("token" to JsonPrimitive(token)))
+                JsonObject(payload + mapOf(
+                    "token" to JsonPrimitive(token),
+                    "frameOwner" to JsonPrimitive(frame.forPath(viewState?.resolvedPath.orEmpty())),
+                    "scrollDock" to JsonPrimitive(board?.inPane == true && mode == BoardMode.DOCK.wire),
+                ))
             }
             view.evaluateJavascript("window.rkBoard&&rkBoard.render(${JsonInstant.encodeToString(JsonObject.serializer(), renderObj)})", null)
         }
@@ -574,6 +672,7 @@ fun BoardWebView(
             val obj = JsonObject(
                 buildMap {
                     put("requestId", JsonPrimitive(ack.requestId))
+                    put("editorSessionId", JsonPrimitive(ack.editorSessionId))
                     put("status", JsonPrimitive(ack.status))
                     put("message", JsonPrimitive(ack.message))
                     if (ack.createdIds.isNotEmpty()) {
@@ -582,8 +681,23 @@ fun BoardWebView(
                 }
             )
             val encoded = JsonInstant.encodeToString(JsonObject.serializer(), obj)
-            view.evaluateJavascript("window.rkBoard&&rkBoard.onMapSaveResult($encoded)", null)
-            latestOnMapSaveAckHandled(ack)
+            // Retrying this idempotent receipt never replays the database operation.
+            val script = "!!(window.rkBoard&&rkBoard.onMapSaveResult($encoded))"
+            while (!disposed.get()) {
+                val accepted = withTimeoutOrNull(1_000L) {
+                    suspendCancellableCoroutine<Boolean> { result ->
+                        view.evaluateJavascript(script) { raw ->
+                            if (result.isActive) result.resume(raw == "true")
+                        }
+                    }
+                }
+                if (accepted == true) {
+                    latestOnMapSaveAckHandled(ack)
+                    break
+                }
+                if (accepted == false && board?.awaits(ack) != true) break
+                delay(150)
+            }
         }
         LaunchedEffect(mapBackTrigger) {
             if (mapBackTrigger <= handledBackTrigger) return@LaunchedEffect
@@ -593,12 +707,15 @@ fun BoardWebView(
                 latestOnMapBackResult(false)
                 return@LaunchedEffect
             }
-            view.evaluateJavascript("!!(window.rkBoard&&rkBoard.handleMapEditorBack())") { raw ->
-                latestOnMapBackResult(raw == "true")
+            val explicitDiscard = board?.inPane == true
+            view.evaluateJavascript("!!(window.rkBoard&&rkBoard.handleMapEditorBack($explicitDiscard))") { raw ->
+                if (!disposed.get()) latestOnMapBackResult(raw == "true")
             }
         }
-        LaunchedEffect(ready, paused) {
-            if (ready && !disposed.get()) webView?.evaluateJavascript("window.rkBoard&&rkBoard.setPaused($paused)", null)
+        LaunchedEffect(ready, paused, resumed) {
+            if (ready && !disposed.get()) {
+                webView?.evaluateJavascript("window.rkBoard&&rkBoard.setPaused(${paused || !resumed})", null)
+            }
         }
         LaunchedEffect(ready, updating) {
             if (ready && !disposed.get()) webView?.evaluateJavascript("window.rkBoard&&rkBoard.setUpdating($updating)", null)

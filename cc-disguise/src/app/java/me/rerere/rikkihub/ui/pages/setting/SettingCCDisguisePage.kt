@@ -68,6 +68,7 @@ import me.rerere.rikkihub.ui.components.nav.BackButton
 import me.rerere.rikkihub.ui.components.ui.CardGroup
 import me.rerere.rikkihub.ui.components.ui.Switch
 import me.rerere.rikkihub.ui.context.LocalNavController
+import me.rerere.rikkihub.ui.context.ConfirmDetailExit
 import me.rerere.rikkihub.ui.context.LocalToaster
 import me.rerere.rikkihub.ui.theme.CustomColors
 import me.rerere.rikkihub.utils.JsonInstant
@@ -118,6 +119,7 @@ fun SettingCCDisguisePage(vm: SettingVM = koinViewModel()) {
         mutableStateOf(initialConfig)
     }
     val hasChanges = draft != initialConfig
+    ConfirmDetailExit(dirty = { draft != initialConfig }, discard = { draft = initialConfig })
 
     // Dialog states
     var showDiscardDialog by remember { mutableStateOf(false) }
@@ -196,6 +198,7 @@ fun SettingCCDisguisePage(vm: SettingVM = koinViewModel()) {
             confirmButton = {
                 TextButton(onClick = {
                     showDiscardDialog = false
+                    draft = initialConfig
                     navController.popBackStack()
                 }) {
                     Text(stringResource(R.string.setting_page_cc_disguise_discard_confirm))

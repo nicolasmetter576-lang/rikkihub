@@ -36,6 +36,8 @@ internal suspend fun runWorkspaceEditorAutoSave(
 enum class WorkspaceEditorAutoSavePause(val messageRes: Int) {
     CONFLICT(R.string.workspace_editor_autosave_conflict),
     FAILED(R.string.workspace_editor_autosave_failed),
+    UNVERIFIED(R.string.workspace_editor_source_unknown),
+    UNCONFIRMED(R.string.workspace_editor_uncertain),
 }
 
 /** Revert target is the disk text when this session opened the file; null = unknown (pre-v3 draft). */

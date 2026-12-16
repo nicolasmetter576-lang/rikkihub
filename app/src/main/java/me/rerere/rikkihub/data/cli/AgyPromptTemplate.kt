@@ -21,6 +21,10 @@ internal object AgyPromptTemplate {
     )
 
     const val VERSION = "1.5.29"
+    const val MANAGED_VERSION = "1.5.31"
+
+    fun supports(version: String) = version == VERSION || version == MANAGED_VERSION
+
 
     @Serializable
     private data class Template(
@@ -51,6 +55,38 @@ internal object AgyPromptTemplate {
 
     private val mcpName = Regex("[a-zA-Z0-9_.-]+")
 
+    // The two independent synthetic gateway probes used the same static sections and
+    // declarations as the earlier client, but no inference parameters are shared.
+    private val verified by lazy { verifyManagedProfile() }
+
+    fun verifyManagedProfile(): Boolean {
+        fun probe(body: String, cwd: String, names: List<String>, digest: String): Boolean {
+            val sample = reconstruct(
+                VERSION, "sample-$body", cwd, body, null, emptyList(), AcpLocalBridge.SERVER_NAME,
+                names, board = false,
+            )
+            val parts = sample.systemInstruction?.get("parts") as? JsonArray ?: return false
+            val text = (parts.singleOrNull() as? JsonObject)?.get("text")?.jsonPrimitive?.content ?: return false
+            val tools = sample.tools ?: return false
+            return sample.gaps.isEmpty() && sha256(text) == digest && sha256(canonical(tools).toString()) ==
+                "cf4814fb71b6922fadb48c8450c9ea0cbf1780edec72576ad64e02447f6251e4"
+        }
+        return probe("alpha", "/workspace", listOf("lookup"),
+            "73fc2e65bc13c6226d70e68af75137449382c3de28041f730975dc848cb594a2") &&
+            probe("beta", "/workspace/example", listOf("save", "list", "note"),
+                "b85cc2b10df492e62d8a204e5c7366c3968ca1f1b081336c16b7c67a2a76ff97")
+    }
+
+    private fun canonical(value: kotlinx.serialization.json.JsonElement): kotlinx.serialization.json.JsonElement =
+        when (value) {
+            is JsonObject -> JsonObject(value.toSortedMap().mapValues { canonical(it.value) })
+            is JsonArray -> JsonArray(value.map { canonical(it) })
+            else -> value
+        }
+
+    private fun sha256(text: String) = java.security.MessageDigest.getInstance("SHA-256")
+        .digest(text.toByteArray()).toHexString()
+
     fun reconstruct(
         version: String,
         sessionId: String,
@@ -65,7 +101,14 @@ internal object AgyPromptTemplate {
         agents: List<Pair<String, String>> = emptyList(),
         processCwd: String = cwd,
     ): Result {
-        if (version != VERSION) return Result(null, null, listOf("AGY_VERSION"))
+        if (!supports(version)) return Result(null, null, listOf("AGY_VERSION"))
+        if (version == MANAGED_VERSION) {
+            if (agentBody == null || board || agents.isNotEmpty() || builtinTools.isNotEmpty() ||
+                serverName != AcpLocalBridge.SERVER_NAME || toolNames.isEmpty() || !append.isNullOrBlank() ||
+                processCwd != cwd
+            ) return Result(null, null, listOf("AGY_PROFILE"))
+            if (!verified) return Result(null, null, listOf("AGY_TEMPLATE"))
+        }
         val source = template ?: return Result(null, null, listOf("AGY_TEMPLATE"))
         val raw = agentBody == null
         val root = WorkspaceManager.ROOTFS_WORKSPACE_DIR

@@ -14,7 +14,7 @@ import { safeStringArray } from "~/lib/type-guards";
 import { cn } from "~/lib/utils";
 import api from "~/services/api";
 import { useChatInputStore } from "~/stores";
-import type { ConversationDto, QuickMessage } from "~/types";
+import type { ConversationDto } from "~/types";
 import { Button } from "~/components/ui/button";
 import { Checkbox } from "~/components/ui/checkbox";
 import { Popover, PopoverContent, PopoverTitle, PopoverTrigger } from "~/components/ui/popover";
@@ -31,6 +31,7 @@ export interface ExtensionPickerButtonProps {
   isCliSession?: boolean;
   className?: string;
   conversationId?: string | null;
+  assistantId?: string;
   conversationModeInjectionIds?: string[];
   conversationLorebookIds?: string[];
   conversationDiceIds?: string[];
@@ -83,31 +84,13 @@ function getDice(source: unknown): Dice[] {
   return source.filter((item): item is Dice => Boolean(item && typeof item === "object" && typeof item.id === "string"));
 }
 
-function getQuickMessages(source: unknown): QuickMessage[] {
-  if (!Array.isArray(source)) {
-    return [];
-  }
-
-  return source.filter((item): item is QuickMessage =>
-    Boolean(
-      item &&
-      typeof item === "object" &&
-      typeof item.id === "string" &&
-      typeof item.content === "string" &&
-      item.content.trim().length > 0,
-    ),
-  );
-}
-
-type ActiveTab = "quickmessages" | "mode" | "lorebook" | "dice" | "skills";
-/** Same tabs as the App's ExtensionSelector, always shown (empty ones link to their manager). */
-export const EXTENSION_TABS: ReadonlyArray<ActiveTab> = ["quickmessages", "mode", "lorebook", "dice", "skills"];
+export const EXTENSION_TABS = ["skills", "mode", "lorebook", "dice"] as const;
+type ActiveTab = typeof EXTENSION_TABS[number];
 export const EXTENSION_MANAGE_LINKS: Record<ActiveTab, string> = {
-  quickmessages: "/settings/extensions?tab=quick",
+  skills: "/settings/skills",
   mode: "/settings/extensions?tab=library",
   lorebook: "/settings/extensions?tab=lorebook",
   dice: "/settings/extensions?tab=dice",
-  skills: "/settings/skills",
 };
 
 function ExtensionEmptyState({
@@ -136,13 +119,15 @@ export function ExtensionPickerButton({
   isCliSession = false,
   className,
   conversationId = null,
+  assistantId,
   conversationModeInjectionIds,
   conversationLorebookIds,
   conversationDiceIds,
   draftKey = null,
 }: ExtensionPickerButtonProps) {
   const { t } = useTranslation("input");
-  const { settings, currentAssistant } = useCurrentAssistant();
+  const { settings, currentAssistant: fallback } = useCurrentAssistant();
+  const currentAssistant = conversationId ? settings?.assistants.find(item => item.id === assistantId) : fallback;
   const draftModeInjectionIds = useChatInputStore(
     React.useCallback(
       (state) =>
@@ -165,8 +150,8 @@ export function ExtensionPickerButton({
   );
   const setDraftPromptInjectionIds = useChatInputStore((state) => state.setPromptInjectionIds);
 
-  const [activeTab, setActiveTab] = React.useState<ActiveTab>("quickmessages");
-  const currentTab: ActiveTab = EXTENSION_TABS.includes(activeTab) ? activeTab : "quickmessages";
+  const [currentTab, setActiveTab] = React.useState<ActiveTab>("skills");
+  const tabContent = React.useRef<HTMLDivElement>(null);
 
   const canUse = Boolean(settings && currentAssistant && !disabled);
   const { error, setError, popoverProps } = usePickerPopover(canUse);
@@ -191,22 +176,12 @@ export function ExtensionPickerButton({
   );
   const lorebooks = React.useMemo(() => getLorebooks(settings?.lorebooks), [settings?.lorebooks]);
   const dice = React.useMemo(() => getDice(settings?.dice), [settings?.dice]);
-  const quickMessages = React.useMemo(
-    () => getQuickMessages(settings?.quickMessages),
-    [settings?.quickMessages],
-  );
-
   const modeInjectionIdSet = React.useMemo(
     () => new Set(modeInjections.map((item) => item.id)),
     [modeInjections],
   );
   const lorebookIdSet = React.useMemo(() => new Set(lorebooks.map((item) => item.id)), [lorebooks]);
   const diceIdSet = React.useMemo(() => new Set(dice.map((item) => item.id)), [dice]);
-  const quickMessageIdSet = React.useMemo(
-    () => new Set(quickMessages.map((item) => item.id)),
-    [quickMessages],
-  );
-
   const assistantModeInjectionIds = React.useMemo(
     () => safeStringArray(currentAssistant?.libraryEntryIds),
     [currentAssistant?.libraryEntryIds],
@@ -218,10 +193,6 @@ export function ExtensionPickerButton({
   const assistantDiceIds = React.useMemo(
     () => safeStringArray(currentAssistant?.diceIds),
     [currentAssistant?.diceIds],
-  );
-  const selectedQuickMessageIds = React.useMemo(
-    () => safeStringArray(currentAssistant?.quickMessageIds),
-    [currentAssistant?.quickMessageIds],
   );
   const useConversationInjections = currentAssistant?.allowConversationPromptInjection === true;
   const selectedModeInjectionIds = React.useMemo(
@@ -251,7 +222,6 @@ export function ExtensionPickerButton({
 
   const selectedCount =
     selectedModeInjectionIds.length +
-    selectedQuickMessageIds.length +
     selectedLorebookIds.length +
     selectedSkillNames.length +
     selectedDiceIds.filter((id) => diceIdSet.has(id)).length;
@@ -261,33 +231,17 @@ export function ExtensionPickerButton({
     }
   }, [canUse]);
 
-  React.useEffect(() => {
-    if (quickMessages.length > 0) {
-      setActiveTab("quickmessages");
-    } else if (modeInjections.length > 0) {
-      setActiveTab("mode");
-    } else if (lorebooks.length > 0) {
-      setActiveTab("lorebook");
-    } else if (dice.length > 0) {
-      setActiveTab("dice");
-    } else if (skills.length > 0) {
-      setActiveTab("skills");
-    }
-  }, [quickMessages.length, modeInjections.length, lorebooks.length, dice.length, skills.length]);
-
   const updateAssistantExtensionsMutation = useMutation({
     mutationFn: ({
       assistantId,
       modeInjectionIds,
       lorebookIds,
       diceIds,
-      quickMessageIds,
     }: {
       assistantId: string;
       modeInjectionIds: string[];
       lorebookIds: string[];
       diceIds: string[];
-      quickMessageIds: string[];
       key: string;
     }) =>
       api.post<{ status: string }>("settings/assistant/injections", {
@@ -295,7 +249,7 @@ export function ExtensionPickerButton({
         modeInjectionIds,
         lorebookIds,
         diceIds,
-        quickMessageIds,
+        quickMessageIds: null,
       }),
     onError: (updateError) => {
       setError(extractErrorMessage(updateError, t("injection.update_failed")));
@@ -350,37 +304,6 @@ export function ExtensionPickerButton({
     updateConversationInjectionsMutation.isPending ||
     updateSkillsMutation.isPending;
 
-  const buildAssistantPayload = React.useCallback(
-    (overrides: {
-      modeInjectionIds?: string[];
-      lorebookIds?: string[];
-      diceIds?: string[];
-      quickMessageIds?: string[];
-    }) => ({
-      assistantId: currentAssistant!.id,
-      modeInjectionIds:
-        overrides.modeInjectionIds ??
-        assistantModeInjectionIds.filter((id) => modeInjectionIdSet.has(id)),
-      lorebookIds:
-        overrides.lorebookIds ?? assistantLorebookIds.filter((id) => lorebookIdSet.has(id)),
-      diceIds: overrides.diceIds ?? assistantDiceIds.filter((id) => diceIdSet.has(id)),
-      quickMessageIds:
-        overrides.quickMessageIds ??
-        selectedQuickMessageIds.filter((id) => quickMessageIdSet.has(id)),
-    }),
-    [
-      assistantDiceIds,
-      assistantLorebookIds,
-      assistantModeInjectionIds,
-      currentAssistant,
-      diceIdSet,
-      lorebookIdSet,
-      modeInjectionIdSet,
-      quickMessageIdSet,
-      selectedQuickMessageIds,
-    ],
-  );
-
   /** The prompt library entries, lorebooks and dice the chat uses: the conversation's own selection, or the assistant's. */
   const updatePromptInjections = React.useCallback(
     (key: string, change: { modeInjectionIds?: string[]; lorebookIds?: string[]; diceIds?: string[] }) => {
@@ -400,13 +323,10 @@ export function ExtensionPickerButton({
         return;
       }
 
-      updateAssistantExtensionsMutation.mutate({
-        ...buildAssistantPayload(ids),
-        key,
-      });
+      updateAssistantExtensionsMutation.mutate({ assistantId: currentAssistant!.id, ...ids, key });
     },
     [
-      buildAssistantPayload,
+      currentAssistant,
       conversationId,
       diceIdSet,
       draftKey,
@@ -459,29 +379,6 @@ export function ExtensionPickerButton({
     [canUse, currentAssistant, dice, diceIdSet, selectedDiceIds, updatePromptInjections],
   );
 
-  const handleToggleQuickMessage = React.useCallback(
-    (id: string, checked: boolean) => {
-      if (!canUse || !currentAssistant) return;
-      const nextIds = new Set(
-        selectedQuickMessageIds.filter((item) => quickMessageIdSet.has(item)),
-      );
-      if (checked) nextIds.add(id);
-      else nextIds.delete(id);
-      updateAssistantExtensionsMutation.mutate({
-        ...buildAssistantPayload({ quickMessageIds: Array.from(nextIds) }),
-        key: `quickmessage:${id}`,
-      });
-    },
-    [
-      buildAssistantPayload,
-      canUse,
-      currentAssistant,
-      quickMessageIdSet,
-      selectedQuickMessageIds,
-      updateAssistantExtensionsMutation,
-    ],
-  );
-
   const handleToggleSkill = (name: string, checked: boolean) => {
     if (!canUse || !currentAssistant) return;
     updateSkillsMutation.mutate({
@@ -492,7 +389,10 @@ export function ExtensionPickerButton({
   };
 
   return (
-    <Popover {...popoverProps}>
+    <Popover open={popoverProps.open} onOpenChange={open => {
+      if (open) setActiveTab("skills");
+      popoverProps.onOpenChange(open);
+    }}>
       <PopoverTrigger asChild>
         <Button
           type="button"
@@ -502,15 +402,16 @@ export function ExtensionPickerButton({
           size="sm"
           disabled={!canUse || isUpdating}
           className={cn(
-            "h-8 rounded-full px-2 text-muted-foreground hover:text-foreground",
+            "group/extensions h-8 rounded-full px-2 text-muted-foreground hover:text-foreground motion-reduce:transition-none",
             selectedCount > 0 && "text-primary hover:bg-primary/10",
             className,
           )}
         >
           {isUpdating ? (
-            <LoaderCircle className="size-4 animate-spin" />
+            <LoaderCircle className="size-4 animate-spin motion-reduce:animate-none" />
           ) : (
-            <AppearanceIcon slot="tool/box" fallback={PackageIcon} className="size-4" />
+            <AppearanceIcon slot="tool/box" fallback={PackageIcon}
+              className="size-4 motion-safe:transition-transform motion-safe:group-active/extensions:scale-90" />
           )}
           {selectedCount > 0 ? (
             <span className="rounded-full bg-primary/10 px-1.5 py-0.5 text-[10px] text-primary">
@@ -524,7 +425,11 @@ export function ExtensionPickerButton({
         side="top"
         align="end"
         sideOffset={8}
-        className="w-[min(92vw,20rem)] max-h-[var(--radix-popover-content-available-height)] overflow-y-auto space-y-3 p-4"
+        className={cn(
+          "w-[min(92vw,20rem)] max-h-[var(--radix-popover-content-available-height)] overflow-y-auto space-y-3 p-4",
+          "data-[state=open]:duration-170 data-[state=closed]:duration-110 ease-out",
+          "motion-reduce:animate-none! motion-reduce:**:animate-none! motion-reduce:**:transition-none!",
+        )}
       >
         <PopoverTitle className="text-sm">{t("injection.title")}</PopoverTitle>
 
@@ -539,13 +444,21 @@ export function ExtensionPickerButton({
                 role="tab"
                 aria-selected={currentTab === tab}
                 className={cn(
-                  "rounded-full px-3 py-1 text-xs transition",
+                  "rounded-full px-3 py-1 text-xs transition ease-out motion-safe:active:scale-95",
                   currentTab === tab
                     ? "bg-background text-foreground shadow-sm"
                     : "text-muted-foreground",
                 )}
                 onClick={() => {
+                  if (currentTab === tab) return;
                   setActiveTab(tab);
+                  if (window.matchMedia("(prefers-reduced-motion: no-preference)").matches) {
+                    const offset = EXTENSION_TABS.indexOf(tab) > EXTENSION_TABS.indexOf(currentTab) ? 6 : -6;
+                    tabContent.current?.animate(
+                      [{ opacity: 0.65, transform: `translateX(${offset}px)` }, { opacity: 1, transform: "none" }],
+                      { duration: 160, easing: "cubic-bezier(.2,.8,.2,1)" },
+                    );
+                  }
                 }}
               >
                 {t(`injection.tab_${tab}`)}
@@ -553,7 +466,7 @@ export function ExtensionPickerButton({
             ))}
           </div>
 
-          <div className="max-h-64 overflow-y-auto">
+          <div ref={tabContent} className="max-h-64 overflow-y-auto">
             {currentTab === "skills" ? (
               skills.length > 0 ? (
                 <div className="space-y-2">
@@ -598,54 +511,6 @@ export function ExtensionPickerButton({
                 <ExtensionEmptyState
                   message={t("injection.empty_skills")}
                   to={EXTENSION_MANAGE_LINKS.skills}
-                  onNavigate={() => popoverProps.onOpenChange(false)}
-                />
-              )
-            ) : currentTab === "quickmessages" ? (
-              quickMessages.length > 0 ? (
-                <div className="space-y-2">
-                  {quickMessages.map((item) => {
-                    const checked = selectedQuickMessageIds.includes(item.id);
-                    const switching =
-                      updateAssistantExtensionsMutation.isPending &&
-                      updateAssistantExtensionsMutation.variables?.key ===
-                        `quickmessage:${item.id}`;
-
-                    return (
-                      <label
-                        key={item.id}
-                        className={cn(
-                          "flex cursor-pointer items-center gap-2 rounded-lg px-2 py-2 transition hover:bg-muted",
-                          checked && "bg-primary/5",
-                        )}
-                      >
-                        {switching ? (
-                          <LoaderCircle className="size-4 animate-spin" />
-                        ) : (
-                          <Checkbox
-                            checked={checked}
-                            disabled={disabled || isUpdating}
-                            onCheckedChange={(nextChecked) => {
-                              handleToggleQuickMessage(item.id, Boolean(nextChecked));
-                            }}
-                          />
-                        )}
-                        <div className="min-w-0">
-                          <div className="truncate text-sm font-medium">
-                            {getDisplayName(item.title, t("injection.unnamed_quickmessage"))}
-                          </div>
-                          <div className="text-muted-foreground mt-0.5 line-clamp-1 text-xs">
-                            {item.content}
-                          </div>
-                        </div>
-                      </label>
-                    );
-                  })}
-                </div>
-              ) : (
-                <ExtensionEmptyState
-                  message={t("injection.empty_quickmessages")}
-                  to={EXTENSION_MANAGE_LINKS.quickmessages}
                   onNavigate={() => popoverProps.onOpenChange(false)}
                 />
               )

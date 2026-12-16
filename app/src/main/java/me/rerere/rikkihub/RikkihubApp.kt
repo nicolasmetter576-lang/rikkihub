@@ -43,6 +43,7 @@ import me.rerere.rikkihub.di.dataSourceModule
 import me.rerere.rikkihub.di.repositoryModule
 import me.rerere.rikkihub.di.viewModelModule
 import me.rerere.rikkihub.data.files.FilesManager
+import me.rerere.rikkihub.data.files.ReadingFiles
 import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.sync.BackupManager
 import me.rerere.rikkihub.data.sync.LocalSnapshotScheduler
@@ -125,6 +126,7 @@ class RikkihubApp : Application(), SingletonImageLoader.Factory {
             workManagerFactory()
             modules(appModule, viewModelModule, dataSourceModule, repositoryModule)
         }
+        me.rerere.rikkihub.service.ContextMaintenance.install(this, get<AppScope>())
         ModelRegistry.installCatalog(get<ModelsDevUpdater>()::loadInitial)
         // Pending restore is installed before Koin or this asynchronous package prewarm.
         prewarmBuiltinSkills()
@@ -331,6 +333,8 @@ class RikkihubApp : Application(), SingletonImageLoader.Factory {
                 dir.deleteRecursively()
             }
             BackupManager.cleanupTempDir(this@RikkihubApp)
+            runCatching { ReadingFiles.sweep(this@RikkihubApp) }
+                .onFailure { Log.w(TAG, "Reading background cleanup failed", it) }
             runCatching { get<LocalSnapshotStore>().sweepIncomplete() }
                 .onFailure { Log.w(TAG, "sweepIncomplete snapshots failed", it) }
         }
@@ -741,6 +745,7 @@ class RikkihubApp : Application(), SingletonImageLoader.Factory {
         val isRunningLow = level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
             level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL
         if (isBackground || isRunningLow) {
+            ReadingFiles.trimMemory()
             koin.getOrNull<PebbleEngine>()?.templateCache?.invalidateAll()
             me.rerere.rikkihub.ui.components.richtext.SettledMarkdownAstCache.clear()
             me.rerere.rikkihub.ui.components.richtext.CodeHighlightCache.clear()

@@ -27,6 +27,7 @@ import me.rerere.workspace.WorkspaceStorageArea
 import me.rerere.workspace.WorkspaceSubprocess
 import me.rerere.workspace.WorkspaceSubprocessRequest
 import me.rerere.workspace.WorkspaceTextSnapshot
+import me.rerere.workspace.WorkspaceTextWriteGuard
 import me.rerere.workspace.WorkspaceTextWriteResult
 import me.rerere.workspace.WorkspaceTransferItemResult
 import me.rerere.workspace.WorkspaceTransferMode
@@ -97,7 +98,8 @@ class RoutingWorkspaceBackend(
         path: String,
         text: String,
         expectedRevision: String,
-    ): WorkspaceTextWriteResult = backendFor(root).writeTextWithRevision(root, path, text, expectedRevision)
+        guard: WorkspaceTextWriteGuard?,
+    ): WorkspaceTextWriteResult = backendFor(root).writeTextWithRevision(root, path, text, expectedRevision, guard)
 
     override fun mkdir(root: String, path: String, area: WorkspaceStorageArea): WorkspaceFileEntry =
         backendFor(root).mkdir(root, path, area)

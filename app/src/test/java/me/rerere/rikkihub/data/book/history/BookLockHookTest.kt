@@ -187,6 +187,61 @@ class BookLockHookTest {
         assertNotNull(refusal { as_(HistorySource.Replace) { save("第1章.md", read("第1章.md").replace("眉眼", "眉目")) } })
     }
 
+    @Test
+    fun `reply checkpoints reject edge whitespace, adjacent line breaks, locks and corrupt tables`() {
+        val file = seed("第一章.md", chapter)
+        val store = history.editorStore("w", files)
+        lockPassage(file.name, locked)
+        val start = chapter.indexOf(locked)
+        val end = start + locked.length
+        fun attempt(range: IntRange, replacement: String) = store.checkpointReply(
+            file, file.readBytes(), chapter.replaceRange(range, replacement).encodeToByteArray(), range,
+        )
+        for ((where, text) in listOf(
+            start until start to " ", end until end to " ", start - 1 until start to "", end until end + 1 to "",
+        )) assertNotNull("must protect $where", refusal { attempt(where, text) })
+        lockChapter(file.name)
+        assertEquals(BookLockedException.Reason.CHAPTER, refusal { attempt(0..0, "改") }?.reason)
+        val dir = File(files.parent, "history")
+        File(dir, "locks.json").writeText("corrupt")
+        File(dir, "locks.json.bak").writeText("corrupt")
+        assertTrue(runCatching { attempt(0..0, "改") }.exceptionOrNull() is LockTableBrokenException)
+        assertEquals(chapter, file.readText())
+    }
+
+    @Test
+    fun `strict checkpoint refuses unavailable bytes and corrupted objects but reuses a healthy version under low space`() {
+        val file = seed("chapter.md", chapter)
+        var free = 1L
+        val store = BookHistoryStore(files, { now }, { free })
+        fun prepare() = store.checkpointReply(file, file.readBytes(), "新稿".encodeToByteArray(), 0 until chapter.length)
+        assertTrue(runCatching { prepare() }.isFailure)
+        assertTrue(store.entries(file.name).isEmpty())
+        free = Long.MAX_VALUE
+        prepare()
+        val sha = BookHistoryStore.sha256(file.readBytes())
+        assertTrue(store.read(sha)!!.contentEquals(file.readBytes()))
+        free = 1L
+        prepare()
+        assertEquals(1, store.entries(file.name).size)
+        File(files.parent, "history/objects/$sha.gz").writeText("not gzip")
+        assertTrue(runCatching { prepare() }.isFailure)
+        assertEquals(chapter, file.readText())
+    }
+
+    @Test
+    fun `reply checkpoint refuses oversized book chapters but leaves unrelated untracked files alone`() {
+        val file = seed("chapter.md", chapter)
+        val store = history.editorStore("w", files)
+        val oversized = ByteArray(me.rerere.rikkihub.data.book.BookStore.MAX_TEXT_BYTES.toInt() + 1)
+        assertTrue(runCatching {
+            store.checkpointReply(file, file.readBytes(), oversized, 0..0)
+        }.isFailure)
+        val script = seed("helper.js", "text")
+        store.checkpointReply(script, script.readBytes(), oversized, 0..0)
+        assertTrue(store.entries(script.name).isEmpty())
+    }
+
     // ---- 删除与移动 ----
 
     @Test

@@ -114,6 +114,8 @@ class WorkspaceFileSelectionTest {
     @Test
     fun `pending snapshots survive java serialization like rememberSaveable`() {
         val folderImport = PendingImport(
+            request = "request",
+            source = "source",
             area = WorkspaceStorageArea.LINUX,
             destinationPath = "root/sub",
         )

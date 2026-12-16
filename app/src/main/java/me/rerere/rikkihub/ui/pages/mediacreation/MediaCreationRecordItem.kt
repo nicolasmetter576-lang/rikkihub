@@ -6,6 +6,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -17,6 +18,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -42,7 +44,10 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -58,7 +63,12 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
@@ -107,6 +117,79 @@ import java.time.ZoneId
 /** 正在全屏查看的文件。 */
 private data class MediaPreview(val file: File, val isVideo: Boolean)
 
+@Composable
+internal fun MediaRecordSummary(
+    node: MediaCreationNode,
+    focused: Boolean,
+    editing: Boolean,
+    selected: Boolean?,
+    vm: MediaCreationVM,
+    onPreview: () -> Unit,
+) {
+    val record = node.record
+    val haptic = LocalHapticFeedback.current
+    val active = selected ?: focused
+    val shape = MaterialTheme.shapes.medium
+    val colors = MaterialTheme.colorScheme
+    Row(
+        modifier = Modifier.fillMaxWidth().testTag("media_record_${node.id}").clip(shape)
+            .background(if (active) colors.primary.copy(alpha = .10f) else Color.Transparent)
+            .then(if (active) Modifier.border(1.dp, colors.primary.copy(alpha = .6f), shape) else Modifier)
+            .semantics { this.selected = active }
+            .combinedClickable(
+                onClick = {
+                    onPreview()
+                    if (selected != null) vm.toggleSelection(node.id)
+                },
+                onLongClick = if (selected == null) ({
+                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    onPreview()
+                    vm.startSelection(node.id)
+                }) else null,
+            )
+            .padding(10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        record.outputs.firstOrNull()?.let { output ->
+            MediaThumbnail(
+                file = vm.resolve(output.path),
+                isVideo = output.isVideo,
+                poster = output.posterPath?.let(vm::resolve),
+                modifier = Modifier.size(50.dp).clip(MaterialTheme.shapes.small),
+                playIconSize = 12.dp,
+            )
+        }
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(
+                text = record.prompt.ifBlank { record.modelId },
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                style = if (focused) MaterialTheme.typography.titleSmall else MaterialTheme.typography.bodyMedium,
+            )
+            val version = if (node.versionCount > 1) "${node.versionIndex + 1}/${node.versionCount}" else null
+            val count = if (record.outputs.size > 1) {
+                stringResource(
+                    if (record.outputs.first().isVideo) R.string.media_creation_page_summary_video_count
+                    else R.string.media_creation_page_summary_image_count,
+                    record.outputs.size,
+                )
+            } else null
+            Text(
+                text = listOfNotNull(
+                    if (editing) stringResource(R.string.media_creation_page_editing_hint) else record.status.label,
+                    version, count,
+                ).joinToString(" · "),
+                style = MaterialTheme.typography.labelMedium,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                color = if (record.status == MediaCreationStatus.FAILED) colors.error else colors.onSurfaceVariant,
+            )
+        }
+        if (selected != null) SelectionMark(selected)
+    }
+}
+
 /**
  * 时间线上的一项，显示它当前选中的版本：上面是这次生成的输入，下面是进度或产出，
  * 最后一行是可以对它做的操作，有多个版本时右下角可以切换。
@@ -121,9 +204,10 @@ internal fun MediaCreationRecordItem(
     selected: Boolean?,
     vm: MediaCreationVM,
     modifier: Modifier = Modifier,
+    previewHeight: Dp? = null,
 ) {
     val record = node.record
-    var preview by remember { mutableStateOf<MediaPreview?>(null) }
+    var preview by remember(record.id) { mutableStateOf<MediaPreview?>(null) }
     val haptic = LocalHapticFeedback.current
     var lastPreview by remember(record.id) { mutableStateOf<BitmapPainter?>(null) }
     if (record.params.image26?.partialImages != null) {
@@ -172,10 +256,11 @@ internal fun MediaCreationRecordItem(
                     onPreview = { preview = it },
                 )
                 when {
-                    record.status.isActive -> RecordProgress(record, lastPreview)
+                    record.status.isActive -> RecordProgress(record, lastPreview, previewHeight)
                     record.status == MediaCreationStatus.SUCCEEDED -> RecordOutputs(
                         record = record,
                         lastPreview = lastPreview,
+                        previewHeight = previewHeight,
                         onLoaded = { lastPreview = null },
                         vm = vm,
                         onPreview = { preview = it },
@@ -328,7 +413,7 @@ private fun InputThumbnail(
 }
 
 @Composable
-private fun RecordProgress(record: MediaCreationRecord, preview: BitmapPainter?) {
+private fun RecordProgress(record: MediaCreationRecord, preview: BitmapPainter?, previewHeight: Dp?) {
     if (preview != null) {
         val trace = remember(preview) {
             var drawn = false
@@ -343,10 +428,11 @@ private fun RecordProgress(record: MediaCreationRecord, preview: BitmapPainter?)
         Image(
             painter = preview,
             contentDescription = stringResource(R.string.media_image26_preview),
-            modifier = Modifier
-                .sizeIn(maxWidth = SingleOutputMaxWidth, maxHeight = OutputMaxHeight)
-                .clip(RoundedCornerShape(12.dp))
-                .then(trace),
+            modifier = (if (previewHeight == null) {
+                Modifier.sizeIn(maxWidth = SingleOutputMaxWidth, maxHeight = OutputMaxHeight)
+            } else {
+                Modifier.fillMaxWidth().height(previewHeight)
+            }).clip(RoundedCornerShape(12.dp)).then(trace),
         )
     }
     // 当前阶段已经持续的时间
@@ -418,21 +504,58 @@ private const val OUTPUT_COLUMNS = 3
 private fun RecordOutputs(
     record: MediaCreationRecord,
     lastPreview: BitmapPainter?,
+    previewHeight: Dp?,
     onLoaded: () -> Unit,
     vm: MediaCreationVM,
     onPreview: (MediaPreview) -> Unit,
 ) {
     val outputs = record.outputs
+    if (previewHeight != null && outputs.isNotEmpty()) {
+        var selected by rememberSaveable(record.id) { mutableIntStateOf(0) }
+        val index = selected.coerceAtMost(outputs.lastIndex)
+        val output = outputs[index]
+        key(output.path) {
+            OutputTile(
+                output = output,
+                placeholder = lastPreview,
+                onLoaded = onLoaded,
+                vm = vm,
+                onPreview = onPreview,
+                previewHeight = previewHeight,
+            )
+        }
+        if (outputs.size > 1) {
+            Row(
+                Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                outputs.forEachIndexed { i, item ->
+                    val shape = MaterialTheme.shapes.small
+                    val outline = if (i == index) Modifier.border(2.dp, MaterialTheme.colorScheme.primary, shape) else Modifier
+                    MediaThumbnail(
+                        file = vm.resolve(item.path),
+                        isVideo = item.isVideo,
+                        poster = item.posterPath?.let(vm::resolve),
+                        playIconSize = 12.dp,
+                        modifier = Modifier.size(54.dp).clip(shape).then(outline)
+                            .semantics { this.selected = index == i }
+                            .clickable(onClickLabel = "${i + 1}/${outputs.size}") { selected = i },
+                    )
+                }
+            }
+        }
+    }
     if (outputs.size == 1) {
-        // 不铺满整行：横图受宽度限制，竖图受高度限制，免得一条记录占掉大半屏
-        OutputTile(
-            output = outputs.single(),
-            placeholder = lastPreview,
-            onLoaded = onLoaded,
-            vm = vm,
-            onPreview = onPreview,
-            modifier = Modifier.sizeIn(maxWidth = SingleOutputMaxWidth, maxHeight = OutputMaxHeight),
-        )
+        if (previewHeight == null) {
+            OutputTile(
+                output = outputs.single(),
+                placeholder = lastPreview,
+                onLoaded = onLoaded,
+                vm = vm,
+                onPreview = onPreview,
+                modifier = Modifier.sizeIn(maxWidth = SingleOutputMaxWidth, maxHeight = OutputMaxHeight),
+            )
+        }
         val output = outputs.single()
         output.patchPath?.let { patch ->
             val original = record.inputs.first { it.role == ImageRole.REFERENCE }
@@ -455,7 +578,7 @@ private fun RecordOutputs(
                 }
             }
         }
-    } else {
+    } else if (previewHeight == null) {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             outputs.chunked(OUTPUT_COLUMNS).forEach { row ->
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -493,11 +616,13 @@ private fun OutputTile(
     modifier: Modifier = Modifier,
     placeholder: BitmapPainter? = null,
     onLoaded: (() -> Unit)? = null,
+    previewHeight: Dp? = null,
 ) {
     val file = remember(output.path) { vm.resolve(output.path) }
     Box(
         modifier = modifier
-            .aspectRatio(output.aspectRatio())
+            .then(if (previewHeight == null) Modifier.aspectRatio(output.aspectRatio())
+                else Modifier.fillMaxWidth().height(previewHeight).testTag("media_selected_output"))
             .clip(RoundedCornerShape(12.dp))
             .clickable { onPreview(MediaPreview(file, output.isVideo)) },
     ) {
@@ -506,6 +631,7 @@ private fun OutputTile(
             isVideo = output.isVideo,
             poster = output.posterPath?.let(vm::resolve),
             placeholder = placeholder,
+            contentScale = if (previewHeight == null) ContentScale.Crop else ContentScale.Fit,
             onLoaded = onLoaded,
             modifier = Modifier.fillMaxSize(),
         )
@@ -526,6 +652,7 @@ private fun OutputTile(
             file = file,
             vm = vm,
             modifier = Modifier.align(Alignment.TopEnd),
+            showSave = previewHeight != null,
         )
     }
 }
@@ -537,11 +664,30 @@ private fun OutputMenu(
     file: File,
     vm: MediaCreationVM,
     modifier: Modifier = Modifier,
+    showSave: Boolean = false,
 ) {
     val context = LocalContext.current
     val toaster = LocalToaster.current
     val scope = rememberCoroutineScope()
     var expanded by remember { mutableStateOf(false) }
+
+    fun save() {
+        scope.launch {
+            runCatching { saveMediaToGallery(context, file, output.mimeType) }
+                .onSuccess {
+                    toaster.show(
+                        context.getString(R.string.media_creation_page_saved_to_gallery),
+                        type = ToastType.Success,
+                    )
+                }
+                .onFailure {
+                    toaster.show(
+                        it.message ?: context.getString(R.string.media_creation_page_save_failed),
+                        type = ToastType.Error,
+                    )
+                }
+        }
+    }
 
     @Composable
     fun MenuItem(text: String, icon: ImageVector, onClick: () -> Unit) {
@@ -555,7 +701,12 @@ private fun OutputMenu(
         )
     }
 
-    Box(modifier = modifier) {
+    Row(modifier = modifier, verticalAlignment = Alignment.CenterVertically) {
+        if (showSave) {
+            FilledTonalIconButton(onClick = ::save) {
+                Icon(HugeIcons.Download01, stringResource(R.string.media_creation_page_save_to_gallery))
+            }
+        }
         Box(
             modifier = Modifier
                 .padding(6.dp)
@@ -591,23 +742,7 @@ private fun OutputMenu(
                     vm.useImage(output, ImageRole.LAST_FRAME)
                 }
             }
-            MenuItem(stringResource(R.string.media_creation_page_save_to_gallery), HugeIcons.Download01) {
-                scope.launch {
-                    runCatching { saveMediaToGallery(context, file, output.mimeType) }
-                        .onSuccess {
-                            toaster.show(
-                                context.getString(R.string.media_creation_page_saved_to_gallery),
-                                type = ToastType.Success,
-                            )
-                        }
-                        .onFailure {
-                            toaster.show(
-                                it.message ?: context.getString(R.string.media_creation_page_save_failed),
-                                type = ToastType.Error,
-                            )
-                        }
-                }
-            }
+            MenuItem(stringResource(R.string.media_creation_page_save_to_gallery), HugeIcons.Download01, ::save)
             MenuItem(stringResource(R.string.share), HugeIcons.Share01) {
                 runCatching { shareMedia(context, file, output.mimeType) }
                     .onFailure {
@@ -630,8 +765,8 @@ private fun RecordActions(
     val hasVersions = node.versionCount > 1
     val context = LocalContext.current
     val toaster = LocalToaster.current
-    var confirmCancel by remember { mutableStateOf(false) }
-    var confirmDelete by remember { mutableStateOf(false) }
+    var confirmCancel by remember(record.id) { mutableStateOf(false) }
+    var confirmDelete by remember(record.id) { mutableStateOf(false) }
 
     // 右边的版本切换和左边的最后一行对齐
     Row(verticalAlignment = Alignment.Bottom) {

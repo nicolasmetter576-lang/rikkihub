@@ -25,6 +25,7 @@ import java.util.UUID
  *   long textLen + UTF-8 全文 |
  *   [v2+] bool hasBaseline (+ long len + UTF-8 原文 | int len + revision) |
  *   [v3+] bool hasOpened (+ long len + UTF-8 打开时的磁盘文本, 「还原」目标) |
+ *   [v4+] int sourceLen + UTF-8 来源摘要 (0 = 老草稿或独立文件管理器) + bool verifyBeforeSaving
  *   int selStart | int selEnd (UTF-16 字符偏移选区)
  */
 internal class WorkspaceEditorDraftStore(
@@ -32,7 +33,8 @@ internal class WorkspaceEditorDraftStore(
     private val onError: (Throwable) -> Unit = {},
 ) {
     class RestoredDraft(val fileKey: String, val text: String, val selStart: Int, val selEnd: Int,
-        val originalText: String? = null, val revision: String? = null, val openedText: String? = null)
+        val originalText: String? = null, val revision: String? = null, val openedText: String? = null, val source: String? = null,
+        val verifyBeforeSaving: Boolean = false)
 
     fun newToken(): String = UUID.randomUUID().toString()
 
@@ -56,6 +58,8 @@ internal class WorkspaceEditorDraftStore(
         originalText: String? = null,
         revision: String? = null,
         openedText: String? = null,
+        source: String? = null,
+        verifyBeforeSaving: Boolean = false,
     ): String? {
         if (existingToken != null && !isValidToken(existingToken)) return null
         val token = existingToken ?: newToken()
@@ -98,6 +102,8 @@ internal class WorkspaceEditorDraftStore(
                     out.writeLong(openedBytes.size.toLong())
                     out.write(openedBytes)
                 }
+                writeString(out, source.orEmpty())
+                out.writeBoolean(verifyBeforeSaving)
                 out.writeInt(selStart)
                 out.writeInt(selEnd)
                 out.flush()
@@ -155,6 +161,10 @@ internal class WorkspaceEditorDraftStore(
                     inp.readFully(openedBytes)
                     openedText = String(openedBytes, Charsets.UTF_8)
                 }
+                val source = if (version >= 4) {
+                    String(readBytes(inp, 256) ?: return discard(file), Charsets.UTF_8).ifEmpty { null }
+                } else null
+                val verifyBeforeSaving = version >= 4 && inp.readBoolean()
                 val selStart = inp.readInt()
                 val selEnd = inp.readInt()
                 if (inp.read() != -1) return discard(file)
@@ -164,7 +174,7 @@ internal class WorkspaceEditorDraftStore(
                 if (selStart !in 0..text.length || selEnd !in 0..text.length) {
                     return discard(file)
                 }
-                RestoredDraft(String(keyBytes, Charsets.UTF_8), text, selStart, selEnd, originalText, revision, openedText)
+                RestoredDraft(String(keyBytes, Charsets.UTF_8), text, selStart, selEnd, originalText, revision, openedText, source, verifyBeforeSaving)
             }
         } catch (e: EOFException) {
             onError(e)
@@ -277,7 +287,7 @@ internal class WorkspaceEditorDraftStore(
     companion object {
         const val DIR_NAME = "workspace_editor_drafts"
         private const val MAGIC = 0x524B4431 // "RKD1"
-        private const val VERSION = 3
+        private const val VERSION = 4
         private val REVISION_PATTERN = Regex("[0-9a-f]{64}")
         private const val MAX_KEY_BYTES = 1 shl 20
         private const val MAX_TEXT_BYTES = 256L * 1024 * 1024

@@ -2,6 +2,8 @@ package me.rerere.rikkihub.ui.pages.chat.board
 
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
@@ -12,10 +14,12 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import me.rerere.rikkihub.data.board.BoardAssetOrigin
+import me.rerere.rikkihub.data.board.BoardKind
 import me.rerere.rikkihub.data.board.BoardLayout
 import me.rerere.rikkihub.data.board.BoardMap
 import me.rerere.rikkihub.data.board.BoardModules
 import me.rerere.rikkihub.data.board.BoardOp
+import me.rerere.rikkihub.data.board.BoardOpException
 import me.rerere.rikkihub.data.board.BoardPackCodec
 import me.rerere.rikkihub.data.board.BoardPanelType
 import me.rerere.rikkihub.data.board.BoardPresetRegistry
@@ -56,6 +60,61 @@ class ChatBoardPhase3BridgeTest {
 
     private fun assetsRoot(): File =
         File("src/main/assets").takeIf { it.isDirectory } ?: File("app/src/main/assets")
+
+    @Test
+    fun `panels survive append but retire their sandbox on alternate replies and truncation`() {
+        val frame = BoardFrameOwner()
+        val initial = frame.forPath(emptyList())
+        assertEquals(initial, frame.forPath(listOf("root", "first")))
+        assertEquals(initial, frame.forPath(listOf("root", "first")))
+        val sibling = frame.forPath(listOf("root", "other"))
+        assertFalse(initial == sibling)
+        assertEquals(sibling, frame.forPath(listOf("root", "other", "more")))
+        val shortened = frame.forPath(listOf("root"))
+        assertFalse(sibling == shortened)
+        assertEquals(shortened, frame.forPath(listOf("root", "first")))
+        assertFalse(initial == shortened)
+    }
+
+    @Test
+    fun `map status binds dirty state and save request to one editor`() {
+        val opened = BoardMessage.parse(
+            """{"type":"mapEditorState","editing":true,"opening":true,"editorSessionId":"ed","panelId":"map"}"""
+        )
+        assertEquals(BoardMessage.MapEditorState(true, false, "map", "ed", opening = true), opened)
+        val status = BoardMessage.parse(
+            """{"type":"mapEditorState","editing":true,"dirty":true,"panelId":"map","editorSessionId":"ed","requestId":"req"}"""
+        )
+        assertEquals(BoardMessage.MapEditorState(true, true, "map", "ed", "req"), status)
+    }
+
+    @Test
+    fun `view retains the resolved path and an invalidated edit cannot publish on a sibling branch`() = runBlocking {
+        val dao = InMemoryBoardDao()
+        val repository = BoardRepository(dao, tempFolder.newFolder("assets"))
+        val board = repository.createBoard("Routes", BoardKind.CONVERSATION, "chat")
+        val first = repository.commit(
+            board.id, null, "chat", "first", BoardRevisionSource.USER,
+            listOf(BoardOp.StateSet(obj("""{"value":1}"""))),
+        )
+        val path = listOf("root", "first")
+        val rendered = repository.observeView("chat", "assistant", flowOf(path)).first()!!
+        val sibling = repository.observeView("chat", "assistant", flowOf(listOf("root", "second"))).first()!!
+        assertEquals(path, rendered.resolvedPath)
+        assertEquals(first.id, rendered.revision?.id)
+        assertEquals(listOf("root", "second"), sibling.resolvedPath)
+        val refused = runCatching {
+            repository.tryCommitOnBranch(
+                board.id, "chat", path, "first", BoardRevisionSource.USER,
+                beforeCommit = {
+                    if (rendered.resolvedPath != sibling.resolvedPath) throw BoardOpException("branch changed")
+                },
+            ) { _, _, _ -> listOf(BoardOp.StateSet(obj("""{"value":2}"""))) }
+        }
+        assertTrue(refused.exceptionOrNull() is BoardOpException)
+        assertEquals(listOf(first.id), dao.revisions.keys.toList())
+        assertEquals(first.id, repository.getBoard(board.id)?.headRevisionId)
+    }
 
     // ==================== 1. BoardMessage parsing & preflight limits ====================
 

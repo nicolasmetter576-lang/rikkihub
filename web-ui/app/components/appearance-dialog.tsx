@@ -1,9 +1,10 @@
 import { useState, useRef } from "react";
-import { ChevronDown } from "lucide-react";
+import { BookOpen, ChevronDown, ChevronRight } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { AppearanceIcon, actionIcons, settingIcons, type IconSlot } from "~/components/appearance-icon";
 import { designIcons, iconPacks, useTheme, type Appearance } from "~/components/theme-provider";
+import { useReading } from "~/components/reading-controller";
 import { Button } from "~/components/ui/button";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "~/components/ui/dialog";
 import { Switch } from "~/components/ui/switch";
@@ -36,6 +37,7 @@ export function AppearanceDialog({ open, onOpenChange }: { open: boolean; onOpen
   const { t } = useTranslation();
   const { t: settings } = useTranslation("settings");
   const { appearance, setAppearance } = useTheme();
+  const reading = useReading();
   const [slot, setSlot] = useState<IconSlot>("tool/image");
   const [preview, setPreview] = useState<string>();
   const request = useRef(0);
@@ -83,6 +85,16 @@ export function AppearanceDialog({ open, onOpenChange }: { open: boolean; onOpen
           {t("appearance.amoled")}
           <Switch checked={appearance.amoled} onCheckedChange={(amoled) => apply({ amoled })} />
         </label>
+        {reading.library && (
+          <Button variant="outline" className="h-auto justify-start py-2" onClick={() => {
+            request.current++;
+            setPreview(undefined);
+            onOpenChange(false);
+            reading.open({ scene: "edit" });
+          }}>
+            <BookOpen />{t("reading:title")}<ChevronRight className="ml-auto" />
+          </Button>
+        )}
         <div className="rk-composer flex items-center gap-3 rounded-lg p-3" aria-hidden>
           <AppearanceIcon slot="tool/image" className="size-6" />
           <AppearanceIcon slot="tool/plus" className="size-6" />

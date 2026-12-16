@@ -20,6 +20,7 @@ import { SpecialistMemoryReviews } from "~/components/specialist-memory-reviews"
 import { useCompanion } from "~/hooks/use-companion";
 import { WorkPanel, WorkProgress, WorkToggle } from "~/components/work-panel";
 import { useWork, type WorkVersion } from "~/hooks/use-work";
+import { ReadingSurface } from "~/components/reading-surface";
 import { ConversationSettingsMenu } from "~/components/conversation-settings-menu";
 import { CONVERSATION_SIDEBAR_STYLE, ConversationSidebar } from "~/components/conversation-sidebar";
 import {
@@ -1229,6 +1230,7 @@ const ConversationTimeline = React.memo(
     );
 
     return (
+      <ReadingSurface scene="chat" className="flex min-h-0 flex-1 flex-col">
       <Conversation className="flex-1 min-h-0">
         <ConversationContent
           className={cn("mx-auto w-full max-w-3xl gap-4 px-4 py-6", contentClassName)}
@@ -1333,6 +1335,7 @@ const ConversationTimeline = React.memo(
 
         <ConversationScrollButton />
       </Conversation>
+      </ReadingSurface>
     );
   },
 );
@@ -3008,7 +3011,7 @@ function ConversationsPageInner() {
           </button>
         </div>
       ) : null}
-      <CompanionFrame controller={companion}>{chatContent}</CompanionFrame>
+      <CompanionFrame controller={companion} assistantId={detail?.assistantId}>{chatContent}</CompanionFrame>
     </div>
   );
 

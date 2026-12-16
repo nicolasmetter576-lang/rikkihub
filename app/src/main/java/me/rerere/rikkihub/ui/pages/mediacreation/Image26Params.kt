@@ -57,6 +57,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import me.rerere.hugeicons.HugeIcons
@@ -85,9 +86,9 @@ internal fun ColumnScope.Image26Params(
     val error = params.image26Error()
     val density = LocalDensity.current
     val configuration = LocalConfiguration.current
-    var measured by remember { mutableStateOf(Dp.Unspecified) }
+    var measured by remember { mutableStateOf(IntSize.Zero) }
     var countHeight by remember(
-        options.format, density, configuration.screenWidthDp, configuration.screenHeightDp, WindowInsets.isImeVisible,
+        options.format, density, measured.width, configuration.screenHeightDp, WindowInsets.isImeVisible,
     ) {
         mutableStateOf(Dp.Unspecified)
     }
@@ -117,7 +118,7 @@ internal fun ColumnScope.Image26Params(
     Column(
         modifier = Modifier.weight(1f, fill = false)
             .height(countHeight)
-            .onSizeChanged { measured = with(density) { it.height.toDp() } }
+            .onSizeChanged { measured = it }
             .verticalScroll(rememberScrollState()),
         verticalArrangement = if (!single && countHeight != Dp.Unspecified) {
             Arrangement.SpaceBetween
@@ -165,7 +166,7 @@ internal fun ColumnScope.Image26Params(
                 ) { count ->
                     // 数量切换时固定本次面板高度，预览选项在下面滚动，不挪动手指下的按键。
                     if (canPreview && single != ((count ?: 1) == 1) && countHeight == Dp.Unspecified) {
-                        countHeight = measured
+                        countHeight = with(density) { measured.height.toDp() }
                     }
                     change(options.copy(partialImages = options.partialImages.takeIf { (count ?: 1) == 1 }), count)
                 }

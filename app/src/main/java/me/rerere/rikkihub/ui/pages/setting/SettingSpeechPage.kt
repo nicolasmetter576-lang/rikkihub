@@ -4,7 +4,9 @@ import me.rerere.rikkihub.ui.components.ui.BottomTabs
 import me.rerere.rikkihub.ui.components.ui.BottomTab
 import me.rerere.rikkihub.ui.theme.LocalFinishes
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import me.rerere.rikkihub.ui.theme.AppSpacing
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Tick01
@@ -96,7 +98,7 @@ fun SettingSpeechPage(vm: SettingVM = koinViewModel()) {
     val settings by vm.settings.collectAsStateWithLifecycle()
     var editingTTSProvider by remember { mutableStateOf<TTSProviderSetting?>(null) }
     var editingASRProvider by remember { mutableStateOf<ASRProviderSetting?>(null) }
-    var selectedPage by remember { mutableIntStateOf(0) }
+    var selectedPage by rememberSaveable { mutableIntStateOf(0) }
     var deleteTarget by remember { mutableStateOf<SpeechDeletionTarget?>(null) }
     var deleting by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
@@ -206,13 +208,7 @@ fun SettingSpeechPage(vm: SettingVM = koinViewModel()) {
             },
             sheetState = bottomSheetState,
         ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(AppSpacing.sm)
-                    .heightIn(max = LocalConfiguration.current.screenHeightDp.dp * 0.8f),
-                verticalArrangement = Arrangement.spacedBy(AppSpacing.xs)
-            ) {
+            SpeechProviderForm {
                 Text(
                     text = stringResource(R.string.setting_tts_page_edit_provider),
                     style = MaterialTheme.typography.compactSheetTitle
@@ -265,13 +261,7 @@ fun SettingSpeechPage(vm: SettingVM = koinViewModel()) {
             },
             sheetState = bottomSheetState,
         ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(AppSpacing.sm)
-                    .heightIn(max = LocalConfiguration.current.screenHeightDp.dp * 0.8f),
-                verticalArrangement = Arrangement.spacedBy(AppSpacing.xs)
-            ) {
+            SpeechProviderForm {
                 Text(
                     text = stringResource(R.string.setting_asr_page_edit_provider),
                     style = MaterialTheme.typography.compactSheetTitle
@@ -460,6 +450,18 @@ private fun ASRProviderList(
 }
 
 @Composable
+private fun SpeechProviderForm(content: @Composable ColumnScope.() -> Unit) {
+    BoxWithConstraints(Modifier.fillMaxWidth().imePadding()) {
+        val limit = if (maxHeight < 480.dp) maxHeight else maxHeight * .85f
+        Column(
+            Modifier.fillMaxWidth().heightIn(max = limit).padding(AppSpacing.sm),
+            verticalArrangement = Arrangement.spacedBy(AppSpacing.xs),
+            content = content,
+        )
+    }
+}
+
+@Composable
 private fun AddTTSProviderButton(onAdd: (TTSProviderSetting) -> Unit) {
     var showBottomSheet by remember { mutableStateOf(false) }
     var currentProvider: TTSProviderSetting by remember { mutableStateOf(TTSProviderSetting.SystemTTS()) }
@@ -481,13 +483,7 @@ private fun AddTTSProviderButton(onAdd: (TTSProviderSetting) -> Unit) {
             },
             sheetState = bottomSheetState,
         ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(AppSpacing.sm)
-                    .heightIn(max = LocalConfiguration.current.screenHeightDp.dp * 0.8f),
-                verticalArrangement = Arrangement.spacedBy(AppSpacing.xs)
-            ) {
+            SpeechProviderForm {
                 Text(
                     text = stringResource(R.string.setting_tts_page_add_provider),
                     style = MaterialTheme.typography.compactSheetTitle
@@ -596,13 +592,7 @@ private fun AddASRProviderButton(onAdd: (ASRProviderSetting) -> Unit) {
             },
             sheetState = bottomSheetState,
         ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(AppSpacing.sm)
-                    .heightIn(max = LocalConfiguration.current.screenHeightDp.dp * 0.8f),
-                verticalArrangement = Arrangement.spacedBy(AppSpacing.xs)
-            ) {
+            SpeechProviderForm {
                 Text(
                     text = stringResource(R.string.setting_asr_page_add_provider),
                     style = MaterialTheme.typography.compactSheetTitle

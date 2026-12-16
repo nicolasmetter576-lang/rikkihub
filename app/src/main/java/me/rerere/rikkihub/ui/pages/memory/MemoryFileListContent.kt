@@ -29,7 +29,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import me.rerere.rikkihub.Screen
+import me.rerere.rikkihub.ui.context.LocalDetail
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.util.fastForEach
@@ -61,6 +67,7 @@ private const val DAY_MS = 24L * 60 * 60 * 1000
  */
 @Composable
 internal fun MemoryFileListContent(
+    memoryId: String,
     memories: List<MemoryFile>,
     consolidation: MemoryConsolidationStatus?,
     autoDream: Boolean,
@@ -75,9 +82,11 @@ internal fun MemoryFileListContent(
     headerContent: (@Composable ColumnScope.() -> Unit)? = null,
     emptyStateContent: @Composable () -> Unit,
 ) {
-    var pendingDeleteMemory by remember { mutableStateOf<MemoryFile?>(null) }
-    var showBackfillDialog by remember { mutableStateOf(false) }
+    var pendingDeleteMemory by remember(memoryId) { mutableStateOf<MemoryFile?>(null) }
+    var showBackfillDialog by remember(memoryId) { mutableStateOf(false) }
     val memoryGroups = remember(memories) { memories.groupByDirectory() }
+    val current = (LocalDetail.current as? Screen.MemoryFile)?.takeIf { it.memoryId == memoryId }
+    val selectedPath = current?.path?.let(MemoryFile::normalizePath)
 
     if (memoryGroups.isEmpty()) {
         Column(
@@ -132,8 +141,10 @@ internal fun MemoryFileListContent(
                     title = { Text(memorySectionTitle(directory)) },
                 ) {
                     files.fastForEach { memory ->
+                        val active = selectedPath == memory.path
                         item(
-                            onClick = { onOpenMemory(memory.path) },
+                            modifier = if (active) Modifier.semantics { selected = true } else Modifier,
+                            onClick = { if (!active) onOpenMemory(memory.path) },
                             trailingContent = {
                                 ItemActionMenu(
                                     actions = listOf(
@@ -149,6 +160,8 @@ internal fun MemoryFileListContent(
                             headlineContent = {
                                 Text(
                                     text = memory.title,
+                                    fontWeight = if (active) FontWeight.Bold else null,
+                                    color = if (active) MaterialTheme.colorScheme.primary else Color.Unspecified,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )

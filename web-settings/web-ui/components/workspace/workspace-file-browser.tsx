@@ -618,6 +618,8 @@ export function WorkspaceFileBrowser({
           {notice}
           {guard}
           <WorkspaceTextEditor
+            workspaceSession={session}
+            readingScene={session.editable && !staleEditorTopology ? "edit" : "preview"}
             key={`${workspaceId}:${editor?.area}:${editor?.path}`}
             value={editorDraft}
             onChange={setEditorDraft}

@@ -204,7 +204,6 @@ object PromptAssembler {
             var injectionPosition: Int? = null,    // 0=RELATIVE 1=ABSOLUTE
             var injectionDepth: Int? = null,
             var injectionOrder: Int = DEFAULT_INJECTION_ORDER,
-            var injectionTrigger: List<String> = emptyList(),
             var forbidOverrides: Boolean? = null,
             var extension: Boolean = false,
             var name: String? = null,
@@ -223,9 +222,6 @@ object PromptAssembler {
             }
         }
 
-        private fun shouldTrigger(p: P, type: String): Boolean =
-            p.injectionTrigger.isEmpty() || type in p.injectionTrigger
-
         private fun entryToP(entry: PromptEntry): P =
             P(
                 identifier = entry.identifier,
@@ -235,7 +231,6 @@ object PromptAssembler {
                 injectionPosition = entry.injectionPosition,
                 injectionDepth = entry.injectionDepth,
                 injectionOrder = entry.injectionOrder ?: DEFAULT_INJECTION_ORDER,
-                injectionTrigger = entry.injectionTrigger ?: emptyList(),
                 forbidOverrides = entry.forbidOverrides,
                 orderEnabled = entry.enabled,
             )
@@ -253,7 +248,7 @@ object PromptAssembler {
             val prompts = PromptCollection()
             for (entry in input.layout.entries) {
                 val p = entryToP(entry)
-                val allowedTrigger = entry.enabled && shouldTrigger(p, type)
+                val allowedTrigger = entry.appliesTo(type)
                 if (allowedTrigger) {
                     prompts.add(preparePrompt(p))
                 } else if (entry.identifier == PromptMarkers.MAIN) {
@@ -280,7 +275,7 @@ object PromptAssembler {
             systemPrompts.add(P("charPersonality", PromptRole.SYSTEM, charPersonalityText, true))
             systemPrompts.add(P("scenario", PromptRole.SYSTEM, scenarioText, true))
             systemPrompts.add(P("impersonate", PromptRole.SYSTEM,
-                if (o.impersonationPrompt.isNotEmpty()) substitute(o.impersonationPrompt) else "", true))
+                if (type == "impersonate" && o.impersonationPrompt.isNotEmpty()) substitute(o.impersonationPrompt) else "", true))
             systemPrompts.add(P("quietPrompt", PromptRole.SYSTEM, input.quietPrompt, true))
             systemPrompts.add(P("groupNudge", PromptRole.SYSTEM, "", true))
             systemPrompts.add(P("bias", PromptRole.ASSISTANT, input.bias, true))
@@ -342,7 +337,6 @@ object PromptAssembler {
                 if (markerIndex != -1) {
                     val markerEntry = prompts.collection[markerIndex]
                     newPrompt.orderEnabled = markerEntry.orderEnabled
-                    newPrompt.injectionTrigger = markerEntry.injectionTrigger
                     newPrompt.forbidOverrides = markerEntry.forbidOverrides
                     prompts.collection[markerIndex] = newPrompt
                 } else prompts.add(newPrompt)
@@ -366,6 +360,13 @@ object PromptAssembler {
                 }
             }
 
+            for (entry in input.layout.entries) {
+                if (entry.marker == true || !entry.enabled) continue
+                val p = prompts.get(entry.identifier) ?: continue
+                if (p.content.isNotBlank()) {
+                    p.content = host.projectEntry(entry.identifier, p.content, entry.identifier in prompts.overriddenPrompts)
+                }
+            }
             return prompts
         }
 

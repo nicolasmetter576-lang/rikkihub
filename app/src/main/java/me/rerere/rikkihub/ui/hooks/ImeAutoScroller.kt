@@ -6,28 +6,23 @@ import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.platform.LocalDensity
+import me.rerere.rikkihub.ui.context.LocalTablet
 
 @Composable
-fun ImeLazyListAutoScroller(
-    lazyListState: LazyListState,
-) {
+fun ImeLazyListAutoScroller(lazyListState: LazyListState) {
     val ime = WindowInsets.ime
-    val localDensity = LocalDensity.current
-    var imeHeigh by remember { mutableIntStateOf(0) }
-    LaunchedEffect(Unit) {
-        snapshotFlow {
-            ime.getBottom(localDensity)
-        }.collect { keyboardHeight ->
-            if (keyboardHeight > 0) {
-                lazyListState.scrollBy((keyboardHeight - imeHeigh).toFloat())
-                imeHeigh = keyboardHeight
+    val density = LocalDensity.current
+    val tablet = LocalTablet.current?.enabled == true
+    LaunchedEffect(lazyListState, ime, density, tablet) {
+        // A different pane can already have opened the keyboard when the composer gains focus.
+        var previous = if (tablet) ime.getBottom(density) else 0
+        snapshotFlow { ime.getBottom(density) }.collect { height ->
+            if (height > 0 && height != previous) {
+                lazyListState.scrollBy((height - previous).toFloat())
             }
+            if (tablet || height > 0) previous = height
         }
     }
 }

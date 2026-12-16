@@ -7,6 +7,7 @@ import me.rerere.rikkihub.ui.pages.memory.MemoryFileVM
 import me.rerere.rikkihub.ui.pages.assistant.AssistantVM
 import me.rerere.rikkihub.ui.pages.assistant.detail.AssistantDetailVM
 import me.rerere.rikkihub.ui.pages.backup.BackupVM
+import me.rerere.rikkihub.ui.pages.chat.ChatDraftStore
 import me.rerere.rikkihub.ui.pages.chat.ChatDrawerVM
 import me.rerere.rikkihub.ui.pages.character.CharacterVM
 import me.rerere.rikkihub.ui.pages.chat.ChatVM
@@ -46,10 +47,12 @@ import me.rerere.rikkihub.ui.pages.mediacreation.MediaCreationVM
 import me.rerere.rikkihub.ui.pages.mediacreation.MediaCreationSessionsVM
 
 val viewModelModule = module {
+    viewModelOf(::ChatDraftStore)
     viewModel<ChatVM> { params ->
         ChatVM(
             id = params.get(),
             characterId = params.getOrNull<Uuid>(),
+            drafts = params.get<ChatDraftStore>(),
             context = get(),
             settingsStore = get(),
             conversationRepo = get(),

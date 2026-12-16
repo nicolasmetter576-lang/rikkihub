@@ -25,7 +25,15 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.wrapContentWidth
-import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.semantics.progressBarRangeInfo
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.setProgress
 import androidx.compose.foundation.rememberScrollState
 import me.rerere.rikkihub.ui.components.ui.Card
 import androidx.compose.material3.CircularProgressIndicator
@@ -89,6 +97,7 @@ import java.time.format.FormatStyle
 import java.time.format.TextStyle
 import java.time.temporal.TemporalAdjusters
 import java.util.Locale
+import kotlin.math.roundToInt
 import me.rerere.rikkihub.ui.theme.AppSpacing
 
 @Composable
@@ -147,29 +156,48 @@ fun StatsPage(vm: StatsVM = koinViewModel()) {
                 CircularProgressIndicator()
             }
         } else {
-            LazyColumn(
-                modifier = Modifier.fillMaxSize(),
-                contentPadding = padding + PaddingValues(horizontal = AppSpacing.sm, vertical = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                item { RangeSelector(range = stats.range, onChange = vm::setRange) }
-                item { SummaryCard(report = report) }
-                item {
-                    Text(stringResource(R.string.stats_scope_note), style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+            BoxWithConstraints(Modifier.fillMaxSize()) {
+                val columns = if (maxWidth >= 840.dp && LocalDensity.current.fontScale <= 1.5f) 2 else 1
+                val paired = report.providers.isNotEmpty() && report.models.isNotEmpty()
+                LazyVerticalGrid(
+                    columns = GridCells.Fixed(columns),
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = padding + PaddingValues(horizontal = AppSpacing.sm, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    item(key = "range", span = { GridItemSpan(maxLineSpan) }) {
+                        RangeSelector(range = stats.range, onChange = vm::setRange)
+                    }
+                    item(key = "summary") {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            SummaryCard(report = report)
+                            Text(
+                                stringResource(R.string.stats_scope_note),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                    item(key = "trend") { TrendCard(report = report) }
+                    if (report.providers.isNotEmpty()) {
+                        item(key = "providers", span = { GridItemSpan(if (paired) 1 else maxLineSpan) }) {
+                            ProvidersCard(report = report, onDelete = { pendingDeletion = it })
+                        }
+                    }
+                    if (report.models.isNotEmpty()) {
+                        item(key = "models", span = { GridItemSpan(if (paired) 1 else maxLineSpan) }) {
+                            ModelsCard(report = report, onDelete = { pendingDeletion = it })
+                        }
+                    }
+                    if (report.sources.isNotEmpty()) {
+                        item(key = "sources", span = { GridItemSpan(maxLineSpan) }) { SourcesCard(report = report) }
+                    }
+                    item(key = "heatmap", span = { GridItemSpan(maxLineSpan) }) {
+                        HeatmapCard(requestsPerDay = stats.requestsPerDay)
+                    }
+                    item(key = "overview", span = { GridItemSpan(maxLineSpan) }) { OverviewGrid(stats = stats) }
                 }
-                item { TrendCard(report = report) }
-                if (report.providers.isNotEmpty()) {
-                    item { ProvidersCard(report = report, onDelete = { pendingDeletion = it }) }
-                }
-                if (report.models.isNotEmpty()) {
-                    item { ModelsCard(report = report, onDelete = { pendingDeletion = it }) }
-                }
-                if (report.sources.isNotEmpty()) {
-                    item { SourcesCard(report = report) }
-                }
-                item { HeatmapCard(requestsPerDay = stats.requestsPerDay) }
-                item { OverviewGrid(stats = stats) }
             }
         }
     }
@@ -296,52 +324,67 @@ private fun TrendCard(report: UsageStatsReport) {
         val barColor = MaterialTheme.colorScheme.primary
         val dimColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)
         val trackColor = MaterialTheme.colorScheme.surfaceVariant
-        Canvas(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(120.dp)
-                .pointerInput(buckets) {
-                    detectTapGestures { offset ->
-                        val slot = size.width / buckets.size.toFloat()
-                        selected = (offset.x / slot).toInt().coerceIn(0, buckets.lastIndex)
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
+            val width = if (me.rerere.rikkihub.ui.context.LocalTablet.current?.wide == true) {
+                maxOf(maxWidth, 16.dp * buckets.size)
+            } else maxWidth
+            val scroll = rememberScrollState(initial = Int.MAX_VALUE)
+            Column(Modifier.horizontalScroll(scroll).width(width)) {
+                Canvas(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(120.dp)
+                        .semantics {
+                            progressBarRangeInfo = ProgressBarRangeInfo(selected.toFloat(), 0f..buckets.lastIndex.toFloat())
+                            setProgress {
+                                selected = it.roundToInt().coerceIn(buckets.indices)
+                                true
+                            }
+                        }
+                        .pointerInput(buckets) {
+                            detectTapGestures { offset ->
+                                val slot = size.width / buckets.size.toFloat()
+                                selected = (offset.x / slot).toInt().coerceIn(0, buckets.lastIndex)
+                            }
+                        },
+                ) {
+                    val slot = size.width / buckets.size
+                    val gap = (slot * 0.25f).coerceAtMost(4.dp.toPx())
+                    val barWidth = (slot - gap).coerceAtLeast(1f)
+                    buckets.forEachIndexed { index, bucket ->
+                        val left = index * slot + gap / 2
+                        drawRoundRect(
+                            color = trackColor,
+                            topLeft = Offset(left, 0f),
+                            size = Size(barWidth, size.height),
+                            cornerRadius = CornerRadius(2.dp.toPx()),
+                        )
+                        val value = bucket.amount.totalTokens
+                        if (value > 0) {
+                            val h = (value.toFloat() / max * size.height).coerceAtLeast(2.dp.toPx())
+                            drawRoundRect(
+                                color = if (index == selected) barColor else dimColor,
+                                topLeft = Offset(left, size.height - h),
+                                size = Size(barWidth, h),
+                                cornerRadius = CornerRadius(2.dp.toPx()),
+                            )
+                        }
                     }
-                },
-        ) {
-            val slot = size.width / buckets.size
-            val gap = (slot * 0.25f).coerceAtMost(4.dp.toPx())
-            val barWidth = (slot - gap).coerceAtLeast(1f)
-            buckets.forEachIndexed { index, bucket ->
-                val left = index * slot + gap / 2
-                drawRoundRect(
-                    color = trackColor,
-                    topLeft = Offset(left, 0f),
-                    size = Size(barWidth, size.height),
-                    cornerRadius = CornerRadius(2.dp.toPx()),
-                )
-                val value = bucket.amount.totalTokens
-                if (value > 0) {
-                    val h = (value.toFloat() / max * size.height).coerceAtLeast(2.dp.toPx())
-                    drawRoundRect(
-                        color = if (index == selected) barColor else dimColor,
-                        topLeft = Offset(left, size.height - h),
-                        size = Size(barWidth, h),
-                        cornerRadius = CornerRadius(2.dp.toPx()),
+                }
+                Row {
+                    Text(
+                        buckets.first().bucket,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Text(
+                        buckets.last().bucket,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
             }
-        }
-        Row {
-            Text(
-                buckets.first().bucket,
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.weight(1f),
-            )
-            Text(
-                buckets.last().bucket,
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
         }
     }
 }
@@ -718,9 +761,10 @@ private fun ChatHeatmap(requestsPerDay: Map<LocalDate, Int>) {
     val q1 = activeCounts.getOrElse((activeCounts.size * 0.25).toInt()) { 1 }
     val q2 = activeCounts.getOrElse((activeCounts.size * 0.50).toInt()) { 2 }
     val q3 = activeCounts.getOrElse((activeCounts.size * 0.75).toInt()) { 3 }
-    val cellSize = 11.dp
+    val labelScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+    val cellSize = (11 * labelScale).roundToInt().dp
     val cellSpacing = 2.dp
-    val monthLabelHeight = 14.dp
+    val monthLabelHeight = (14 * labelScale).dp
 
     // Day-of-week labels (only Mon/Wed/Fri to save space, Sun=0)
     val dowLabels = listOf(
@@ -738,13 +782,13 @@ private fun ChatHeatmap(requestsPerDay: Map<LocalDate, Int>) {
 
     Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
         Column(
-            modifier = Modifier.width(12.dp),
+            horizontalAlignment = Alignment.End,
             verticalArrangement = Arrangement.spacedBy(cellSpacing),
         ) {
             Spacer(Modifier.height(monthLabelHeight + 2.dp))
             dowLabels.forEach { label ->
                 Box(
-                    modifier = Modifier.size(cellSize),
+                    modifier = Modifier.height(cellSize),
                     contentAlignment = Alignment.Center,
                 ) {
                     if (label.isNotEmpty()) {
@@ -752,6 +796,8 @@ private fun ChatHeatmap(requestsPerDay: Map<LocalDate, Int>) {
                             text = label,
                             style = MaterialTheme.typography.labelSmall,
                             fontSize = MaterialTheme.typography.labelSmall.fontSize * 0.7,
+                            lineHeight = MaterialTheme.typography.labelSmall.fontSize,
+                            softWrap = false,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }

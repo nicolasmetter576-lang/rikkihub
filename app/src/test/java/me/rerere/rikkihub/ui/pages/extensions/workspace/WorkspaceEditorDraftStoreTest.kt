@@ -351,6 +351,18 @@ class WorkspaceEditorDraftStoreTest {
     }
 
     @Test
+    fun `source identity remains separate from the old file key and preserves backwards selections`() {
+        val store = newStore()
+        val original = "a".repeat(64) + "/" + "b".repeat(64) + ":" + "c".repeat(32)
+        val token = store.save(key, "未完成的修改", 6, 2, source = original)!!
+        val restored = newStore().restore(token)!!
+        assertEquals(original, restored.source)
+        assertEquals(key, restored.fileKey)
+        assertEquals(6, restored.selStart)
+        assertEquals(2, restored.selEnd)
+    }
+
+    @Test
     fun `legacy v2 draft still restores without opened text`() {
         val store = newStore()
         draftDir.mkdirs()
@@ -373,6 +385,7 @@ class WorkspaceEditorDraftStoreTest {
         val restored = store.restore(token)!!
         assertEquals("v2 text", restored.text)
         assertEquals("v2 original", restored.originalText)
+        assertNull(restored.source)
         assertEquals(rev, restored.revision)
         assertNull(restored.openedText)
         assertEquals(2, restored.selStart)

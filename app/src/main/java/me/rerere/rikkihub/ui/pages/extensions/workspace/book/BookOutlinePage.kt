@@ -1,6 +1,7 @@
 package me.rerere.rikkihub.ui.pages.extensions.workspace.book
 
 import me.rerere.rikkihub.ui.theme.LocalFinishes
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -13,6 +14,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -39,6 +41,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.graphics.Color
+import me.rerere.rikkihub.ui.context.LocalDetail
+import me.rerere.rikkihub.ui.context.LocalDirectory
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -85,6 +94,9 @@ fun BookOutlinePage(workspaceId: String) {
         state.error?.let { toaster.show(it, type = ToastType.Error) }
         vm.clearMessages()
     }
+    val chapter = (LocalDetail.current as? Screen.ChapterOutline)?.chapterId
+    val inDirectory = LocalDirectory.current
+    val actionPadding = if (inDirectory) PaddingValues(6.dp) else ButtonDefaults.ContentPadding
     val pending = state.rows.filter { it.pending }
     val comparable = state.rows.count { it.comparePending }
     Scaffold(
@@ -113,15 +125,16 @@ fun BookOutlinePage(workspaceId: String) {
         },
         bottomBar = {
             Surface(color = MaterialTheme.colorScheme.surfaceContainer) {
-                Column(Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = AppSpacing.md, vertical = 6.dp)) {
+                Column(Modifier.fillMaxWidth().navigationBarsPadding().wrapContentWidth().widthIn(max = 760.dp).padding(horizontal = AppSpacing.md, vertical = 6.dp)) {
                     OutlineProgressRow(progress, title = { id -> state.book?.entry(id)?.title.orEmpty() }, onStop = vm::stop, onDismiss = vm::dismissProgress)
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedButton(
                             onClick = vm::comparePending,
                             enabled = progress?.running != true && comparable > 0,
                             shape = MaterialTheme.shapes.medium,
+                            contentPadding = actionPadding,
                             modifier = Modifier.weight(1f).testTag("book-outline-compare"),
-                        ) { Text(stringResource(R.string.book_outline_compare_count, comparable), maxLines = 1) }
+                        ) { Text(stringResource(R.string.book_outline_compare_count, comparable), maxLines = if (inDirectory) 2 else 1, overflow = TextOverflow.Ellipsis) }
                         Button(
                             onClick = {
                                 vm.estimate()
@@ -129,8 +142,9 @@ fun BookOutlinePage(workspaceId: String) {
                             },
                             enabled = progress?.running != true && pending.isNotEmpty(),
                             shape = MaterialTheme.shapes.medium,
+                            contentPadding = actionPadding,
                             modifier = Modifier.weight(1f).testTag("book-outline-extract"),
-                        ) { Text(stringResource(R.string.book_outline_extract_count, pending.size), maxLines = 1) }
+                        ) { Text(stringResource(R.string.book_outline_extract_count, pending.size), maxLines = if (inDirectory) 2 else 1, overflow = TextOverflow.Ellipsis) }
                     }
                 }
             }
@@ -138,11 +152,13 @@ fun BookOutlinePage(workspaceId: String) {
         containerColor = LocalFinishes.current.linen,
     ) { padding ->
         LazyColumn(
-            Modifier.fillMaxSize().padding(padding),
+            Modifier.fillMaxSize().padding(padding).wrapContentWidth().widthIn(max = 760.dp),
             contentPadding = PaddingValues(horizontal = AppSpacing.sm, vertical = AppSpacing.xs),
         ) {
             items(state.rows, key = { it.entry.id }) { row ->
-                OutlineRowItem(row) { nav.navigate(Screen.ChapterOutline(workspaceId, row.entry.id)) }
+                OutlineRowItem(row, active = row.entry.id == chapter) {
+                    if (row.entry.id != chapter) nav.navigate(Screen.ChapterOutline(workspaceId, row.entry.id))
+                }
             }
         }
     }
@@ -174,9 +190,11 @@ fun BookOutlinePage(workspaceId: String) {
 }
 
 @Composable
-private fun OutlineRowItem(row: OutlineRow, onOpen: () -> Unit) {
+private fun OutlineRowItem(row: OutlineRow, active: Boolean, onOpen: () -> Unit) {
     Row(
-        Modifier.fillMaxWidth().clickable(onClick = onOpen).heightIn(min = 48.dp).padding(horizontal = 8.dp),
+        Modifier.fillMaxWidth().semantics { selected = active }
+            .background(if (active) MaterialTheme.colorScheme.primary.copy(alpha = .10f) else Color.Transparent)
+            .clickable(onClick = onOpen).heightIn(min = 48.dp).padding(horizontal = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
@@ -186,7 +204,7 @@ private fun OutlineRowItem(row: OutlineRow, onOpen: () -> Unit) {
             modifier = Modifier.widthIn(min = 28.dp),
         )
         Column(Modifier.weight(1f).padding(vertical = 6.dp)) {
-            Text(row.entry.title, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(row.entry.title, maxLines = 1, overflow = TextOverflow.Ellipsis, fontWeight = if (active) FontWeight.SemiBold else null)
             val parts = ArrayList<String>()
             if (row.notes.beats.isNotEmpty()) parts += stringResource(R.string.book_outline_plan_count, row.notes.beats.size)
             row.notes.outline?.let { parts += stringResource(R.string.book_outline_point_count, it.points.size) }

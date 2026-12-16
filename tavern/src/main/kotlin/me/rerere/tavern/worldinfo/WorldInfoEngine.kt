@@ -22,6 +22,8 @@ interface WorldInfoHost {
      */
     fun substitute(text: String): String
 
+    fun projectContent(book: String, uid: Int, text: String): String = text
+
     /**
      * 对应上游 `getRegexedString(text, regex_placement.WORLD_INFO, { depth, isMarkdown: false, isPrompt: true })`。
      * [depth] 只有 atDepth 条目才有值（`entry.depth ?? 4`），其它位置为 null。
@@ -353,7 +355,8 @@ class WorldInfoEngine(private val host: WorldInfoHost) {
         for (scan in allActivatedEntries.values.sortedWith(compareByDescending { it.entry.order })) {
             val entry = scan.entry
             val regexDepth = if (entry.position == WorldInfoPosition.AT_DEPTH) entry.depth else null
-            val content = host.applyWorldInfoRegex(scan.content, regexDepth)
+            val evaluated = host.applyWorldInfoRegex(scan.content, regexDepth)
+            val content = if (evaluated.isBlank()) evaluated else host.projectContent(scan.world, entry.uid, evaluated)
             if (onDecision != null) {
                 val reason = when {
                     content.isEmpty() -> Omission.EMPTY

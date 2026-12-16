@@ -7,6 +7,7 @@ A path reads: 設定 › <page> › <item>. `##` headings are the groups on the 
 
 - テーマ
   - 画面デザイン
+  - 読み書きの表示
   - アイコンパック
   - アイコンを変更
   - カラーモード
@@ -133,6 +134,7 @@ A path reads: 設定 › <page> › <item>. `##` headings are the groups on the 
 - CC 偽装設定
 - キャッシュのキープアライブ
 - ワークスペース CLI
+  - CLI 規則を確認
   - 既定の承認方式
   - 共有 CLI ランタイム（純チャット用）
   - 新しいセッションにこれまでの会話を渡す

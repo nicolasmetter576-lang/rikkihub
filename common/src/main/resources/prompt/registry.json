@@ -303,6 +303,11 @@
   "title": "creator_propose_undo · 说明"
  },
  {
+  "key": "tool.creator_cli_context.description",
+  "group": "09-创造助手工具",
+  "title": "creator_cli_context · 说明"
+ },
+ {
   "key": "tool.creator_test_provider.description",
   "group": "09-创造助手工具",
   "title": "creator_test_provider · 说明"

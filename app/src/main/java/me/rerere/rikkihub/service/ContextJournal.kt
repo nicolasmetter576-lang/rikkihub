@@ -18,6 +18,8 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import kotlinx.serialization.json.intOrNull
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
@@ -36,6 +38,7 @@ import me.rerere.rikkihub.data.cli.CliAgent
 import me.rerere.rikkihub.data.cli.ConversationCliSession
 import me.rerere.rikkihub.data.cli.str
 import me.rerere.rikkihub.data.model.Conversation
+import me.rerere.rikkihub.data.model.MemoryFile
 import okio.utf8Size
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -83,16 +86,73 @@ internal class ContextRun(
         }
     }
 
-    fun recordTurn(turn: PreparedTurn) {
+    private val linked = ConcurrentHashMap.newKeySet<String>()
+
+    fun addSource(kind: String, title: String, text: String, key: String, original: String, origin: String, tokens: Int? = null) {
+        if (!linked.add(key)) return
+        if (text.isBlank()) {
+            if (original.isNotBlank()) add(kind, "未带入 · excluded · $title", "", origin)
+            return
+        }
+        val link = ContextSourceLink(kind, key, origin, tokens)
+        add("source_text", title, text, Json.encodeToString(ContextSourceLink.serializer(), link))
+    }
+
+    private var candidates: List<ContextSection> = emptyList()
+    private var originalMessages: Map<Uuid, UIMessage> = emptyMap()
+
+    fun recordTurn(turn: PreparedTurn, originals: List<UIMessage> = emptyList(), memory: List<MemoryFile> = emptyList(),
+                   memoryId: String = "", assistantId: String = "") {
         val sections = runCatching { turn.contextSources() }.getOrElse {
             add("error", "无法读取提示词来源", it.javaClass.simpleName, "RikkiHub", failed = true)
             return
         }
-        sections.forEach { section ->
-            val label = section.omitted?.let { "未带入 · $it · ${section.title}" } ?: section.title
-            add(section.kind, label, section.text, section.source.take(160))
+        originalMessages = originals.associateBy { it.id }
+        candidates = buildList {
+            for (section in sections) {
+                if (section.omitted != null) {
+                    this@ContextRun.add(section.kind, "未带入 · ${section.omitted} · ${section.title}", "", section.origin ?: section.source.take(160))
+                } else if (section.temporaryKey != null) add(section)
+            }
+            for (file in memory) {
+                if (file.path != MemoryFile.PROFILE_PATH && file.path != MemoryFile.PREFERENCES_PATH) continue
+                add(ContextSection("memory", file.path, file.promptContent.trim(), origin = "memory/$assistantId",
+                    temporaryKey = file.temporaryKey(memoryId)))
+            }
         }
     }
+
+    // Record only projected text still present at dispatch. Never copy a skipped candidate into the journal.
+    fun recordDispatch(messages: List<UIMessage>, system: String = "", wire: String? = null) {
+        if (candidates.isEmpty() && originalMessages.isEmpty()) return
+        val sent = messages.map { it.inspectionText() } + system
+        fun included(text: String) = wire == null || text in wire || JsonPrimitive(text).toString().removeSurrounding("\"") in wire
+        for (section in candidates) {
+            val key = section.temporaryKey ?: continue
+            if (section.text.isNotBlank() && sent.any { section.text in it } && included(section.text)) {
+                addSource(section.kind, section.title, section.text, key, section.text, section.origin.orEmpty(), section.tokens)
+            }
+        }
+        for (message in messages) {
+            val original = originalMessages[message.id] ?: continue
+            if (original.isSynthetic || original.isContextCheckpoint || original.parts.any(me.rerere.rikkihub.data.cli.AcpParts::isLocalCommand)) continue
+            val origin = "message/${message.id}"
+            message.parts.forEachIndexed { index, part ->
+                val old = original.parts.getOrNull(index)
+                if (part is UIMessagePart.Text && old is UIMessagePart.Text && included(part.text)) {
+                    addSource("history", message.role.name, part.text, "$origin/$index", old.text, origin,
+                        if (message.parts.size == 1) message.estimatedTokens() else null)
+                } else if (part is UIMessagePart.Tool && old is UIMessagePart.Tool && old.canProjectResult() && part.toolCallId == old.toolCallId) {
+                    part.output.forEachIndexed { offset, value ->
+                        if (value is UIMessagePart.Text && old.output.getOrNull(offset) is UIMessagePart.Text && included(value.text)) {
+                            addSource("tool_result", part.toolName, value.text, original.outputKey(index, old, offset), value.text, origin)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
 }
 
 /** Only the managed AGY main chat displays the bridged name. Other roles edit the raw tool name. */
@@ -154,6 +214,33 @@ internal object ContextJournal {
     private val scratch get() = File(root, "archive-copy")
     @Volatile private var failure: String? = null
     val changes = MutableStateFlow(0L)
+    val overrideCount = MutableStateFlow(0)
+    val changedSources = MutableStateFlow<Map<TemporarySelection, String>>(emptyMap())
+
+    // The next eligible assembly refreshes this in-memory view. It is never used to build a request.
+    fun observedSource(policy: ContextPolicy, key: String, rule: TemporaryContext, text: String) {
+        val owner = options.policies.entries.firstOrNull { it.value === policy }?.key ?: return
+        val id = Uuid.parseOrNull(owner.substringBefore('/')) ?: return
+        val entry = TemporarySelection(id, owner.substringAfter('/'), key, rule)
+        changedSources.update { observed ->
+            when {
+                options.policies[owner] !== policy -> observed
+                text == rule.original -> observed - entry
+                text == observed[entry] -> observed
+                else -> observed + (entry to text)
+            }
+        }
+    }
+
+    fun overrides(): List<TemporarySelection> = options.policies.flatMap { (owner, policy) ->
+        val id = Uuid.parseOrNull(owner.substringBefore('/')) ?: return@flatMap emptyList()
+        policy.temporary.map { (key, rule) -> TemporarySelection(id, owner.substringAfter('/'), key, rule) }
+    }
+
+    fun preferences(conversationId: Uuid?): ContextPreferences = options.let {
+        ContextPreferences(it.enabled, conversationId?.toString() in it.off, it.capacityMiB,
+            journalFile.length() + walFile.length(), failure, it.archive)
+    }
     private var database: SQLiteDatabase? = null
 
     fun install(context: Context) {
@@ -165,6 +252,7 @@ internal object ContextJournal {
             runCatching { options = codec.decodeFromString<Options>(optionsFile.readFully().decodeToString()) }
                 .onFailure { failure = "settings" }
         }
+        overrideCount.value = options.policies.values.sumOf { it.temporary.size }
         if (journalFile.exists()) enqueue {
             db().rawQuery("SELECT key, value FROM meters", null).use { rows ->
                 while (rows.moveToNext()) {
@@ -196,11 +284,20 @@ internal object ContextJournal {
             for (id in (options.off - next.off) + (next.off - options.off)) optOutChanges[id] = now
         }
         options = next
+        overrideCount.value = next.policies.values.sumOf { it.temporary.size }
+        changedSources.update { observed ->
+            observed.filterKeys { entry -> next.policies["${entry.conversationId}/${entry.role}"]?.temporary?.get(entry.key) == entry.rule }
+        }
         changes.update { it + 1 }
     }
 
     fun policy(conversationId: Uuid, role: String = "main"): ContextPolicy =
         options.policies["$conversationId/$role"] ?: ContextPolicy()
+
+    fun cliPolicy(conversationId: Uuid, agent: String?): ContextPolicy {
+        val current = policy(conversationId)
+        return if (agent == null || agent == CliAgent.AGY) current else ContextPolicy(temporary = current.temporary)
+    }
 
     fun meter(conversationId: Uuid, role: String): ContextMeter? = meters["$conversationId/$role"]
 
@@ -236,14 +333,20 @@ internal object ContextJournal {
                 disabledTools = edit.sharedToolChanges(role, previous.disabledTools, main.cliSession),
                 excluded = (previous.excluded - (edit.previous.excluded - edit.policy.excluded)) +
                     (edit.policy.excluded - edit.previous.excluded),
+                temporary = (previous.temporary - (edit.previous.temporary.keys - edit.policy.temporary.keys)) +
+                    edit.policy.temporary.filter { (k, v) -> edit.previous.temporary[k] != v || k == edit.selectedTemporaryKey },
                 corrections = (previous.corrections - (edit.previous.corrections.keys - edit.policy.corrections.keys)) +
                     edit.policy.corrections.filter { (k, v) -> edit.previous.corrections[k] != v },
             )
-            val changed = previous.excluded != selection.excluded || previous.corrections != selection.corrections
+            fun ContextPolicy.messageOverrides() = temporary.keys.filter { it.startsWith("message/") }
+                .map { it.substringAfter('/').substringBefore('/') }
+            val changed = previous.excluded != selection.excluded || previous.corrections != selection.corrections ||
+                previous.messageOverrides() != selection.messageOverrides()
             val invalidated = if (!changed) previous.invalidated else buildSet<String> {
-                val edited = selection.excluded.mapTo(mutableSetOf()) { it.substringBefore("/tool/") } + selection.corrections.keys
+                val edited = selection.excluded.mapTo(mutableSetOf()) { it.substringBefore("/tool/") } + selection.corrections.keys + selection.messageOverrides()
                 val missing = previous.excluded.mapTo(mutableSetOf()) { it.substringBefore("/tool/") }
                 missing.addAll(previous.corrections.keys)
+                missing.addAll(previous.messageOverrides())
                 missing.retainAll(edited)
                 fun invalidateSummaries(history: Conversation, fromMain: Boolean) {
                     var affected = false
@@ -541,7 +644,7 @@ internal object ContextJournal {
         enqueue {
             try {
                 if (!enabled(run.conversationId)) return@enqueue
-                persistEntry(run, kind, label, text, source, failed, size)
+                persistEntry(run.id, kind, label, text, source, failed, size)
             } catch (e: Exception) {
                 db().execSQL("UPDATE runs SET failed=1 WHERE id=?", arrayOf(run.id))
                 if (e !is CapacityExceeded) throw e
@@ -589,13 +692,13 @@ internal object ContextJournal {
     }
 
     private fun persistEntry(
-        run: ContextRun, kind: String, label: String, text: String, source: String, failed: Boolean, size: Long,
+        runId: String, kind: String, label: String, text: String, source: String, failed: Boolean, size: Long, allowEviction: Boolean = true,
     ): Long {
         var sequence = 0L
         db().write {
-            if (!exists("SELECT 1 FROM runs WHERE id=?", run.id)) return@write
+            if (!exists("SELECT 1 FROM runs WHERE id=?", runId)) return@write
             execSQL("INSERT INTO entries(run,kind,title,origin,bytes,digest,failed) VALUES(?,?,?,?,?,'',?)",
-                arrayOf<Any>(run.id, kind, label, source, size, if (failed) 1 else 0))
+                arrayOf<Any>(runId, kind, label, source, size, if (failed) 1 else 0))
             val seq = long("SELECT last_insert_rowid()")
             sequence = seq
             val checksum = MessageDigest.getInstance("SHA-256")
@@ -610,8 +713,8 @@ internal object ContextJournal {
                 execSQL("INSERT INTO chunks VALUES(?,?,?)", arrayOf<Any>(seq, pos, hash))
             }
             execSQL("UPDATE entries SET digest=? WHERE seq=?", arrayOf<Any>(checksum.digest().toHexString(), seq))
-            if (failed) execSQL("UPDATE runs SET failed=1 WHERE id=?", arrayOf(run.id))
-            if (!trim()) throw CapacityExceeded()
+            if (failed) execSQL("UPDATE runs SET failed=1 WHERE id=?", arrayOf(runId))
+            if (!trim(allowEviction)) throw CapacityExceeded()
         }
         return sequence
     }
@@ -659,10 +762,10 @@ internal object ContextJournal {
             val origin = "agy ${input.version.take(80)}"
             fun save(step: AgyContents.Step?, body: String, size: Long = body.utf8Size()) {
                 val label = "#${step?.stepIndex ?: 0} · ${step?.type ?: "UNKNOWN"}"
-                persistEntry(run, "reconstruction", label, body, origin, step == null || step.type == "API_ERROR", size)
+                persistEntry(run.id, "reconstruction", label, body, origin, step == null || step.type == "API_ERROR", size)
             }
             fun missing(code: String) = save(null, input.snapshot(null, null, code).toString())
-            if (input.version != AgyPromptTemplate.VERSION) return@enqueue missing("AGY_VERSION")
+            if (!AgyPromptTemplate.supports(input.version)) return@enqueue missing("AGY_VERSION")
             if (cursor == null || endDigest == null) return@enqueue missing("MISSING_TRANSCRIPT")
             try {
                 val range = db.rawQuery("""SELECT max(CASE WHEN kind='acp' AND origin='session/prompt' THEN seq END),
@@ -736,7 +839,7 @@ internal object ContextJournal {
                 var proofSeq: Long? = null
                 if (proofText != null) {
                     try {
-                        proofSeq = persistEntry(run, "archive", "AGY · #${after + 1}–#${after + count}", proofText,
+                        proofSeq = persistEntry(run.id, "archive", "AGY · #${after + 1}–#${after + count}", proofText,
                             "agy ${input.version}", false, proofText.utf8Size())
                     } catch (_: CapacityExceeded) {
                         current.archiveGap = "ARCHIVE_LIMIT"
@@ -789,7 +892,7 @@ internal object ContextJournal {
                     }
                 }
                 val limited = available < 0 || previous.isNotEmpty() && (history.size >= 512 || total >= 4000)
-                val steps = current.reconstruct(input.sessionId, history.flatten(), after).iterator()
+                val steps = current.reconstruct(input.sessionId, history.flatten(), after, input.version).iterator()
                 if (!steps.hasNext()) return@enqueue missing("STEP_UNKNOWN")
                 // Reserve room for the final request when images repeat across many tool steps.
                 var remaining = 24L * 1024 * 1024
@@ -821,6 +924,79 @@ internal object ContextJournal {
         }
     }
 
+    // Pre-adapter records lack the chain proof. Rebuild only the retained steps of that same ACP turn.
+    suspend fun recalibrate(): Int {
+        val version = AgyPromptTemplate.MANAGED_VERSION
+        val live = "agy $version"
+        val recovered = "agy $version · local-v1"
+        val pending = withContext(io) {
+            if (!options.enabled || !journalFile.exists()) return@withContext emptyList()
+            db().rawQuery("""SELECT r.id,r.cid FROM runs r WHERE r.source='agy' AND r.done=1
+                AND EXISTS (SELECT 1 FROM entries WHERE run=r.id AND kind='reconstruction' AND origin=? AND title LIKE '%UNKNOWN')
+                AND NOT EXISTS (SELECT 1 FROM entries WHERE run=r.id AND origin=?) ORDER BY stamp DESC""",
+                arrayOf(live, recovered)).use { rows ->
+                buildList {
+                    while (rows.moveToNext()) if (rows.getString(1) !in options.off) add(rows.getString(0) to rows.getString(1))
+                }
+            }
+        }
+        var count = 0
+        for ((run, cid) in pending) {
+            val added = withContext(io) {
+                if (!options.enabled || cid in options.off) return@withContext false
+                val db = db()
+                var session: String? = null
+                val prompt = AgyReconstruction.Prompt()
+                var remaining = 12L * 1024 * 1024
+                db.rawQuery("""SELECT seq,kind,bytes,digest,origin FROM entries WHERE run=?
+                    AND ((kind='acp' AND origin='session/prompt') OR (kind='history' AND origin IN
+                    ('transcript_full.jsonl','transcript.jsonl')) OR origin=?) ORDER BY seq""", arrayOf(run, recovered)).use { rows ->
+                    while (rows.moveToNext()) {
+                        currentCoroutineContext().ensureActive()
+                        if (rows.getString(4) == recovered) return@withContext false
+                        remaining -= rows.getLong(2)
+                        if (remaining < 0) return@withContext false
+                        val body = db.content(rows.getLong(0), rows.getString(3)) ?: return@withContext false
+                        val item = runCatching { Json.parseToJsonElement(body) as? JsonObject }.getOrNull() ?: return@withContext false
+                        if (rows.getString(1) == "acp") {
+                            if (session != null || prompt.steps.isNotEmpty()) return@withContext false
+                            session = item.str("sessionId") ?: return@withContext false
+                        }
+                        prompt.accept(rows.getString(1), item)
+                    }
+                }
+                val sid = session ?: return@withContext false
+                if (prompt.steps.size != 2 || prompt.steps[0].str("type") != "USER_INPUT" ||
+                    prompt.steps[1].str("type") != "PLANNER_RESPONSE" ||
+                    prompt.steps.any { it.str("status") != "DONE" || "truncated_fields" in it }
+                ) return@withContext false
+                val first = prompt.steps.first()
+                val start = ((first["step_index"] ?: first["stepIndex"]) as? JsonPrimitive)?.intOrNull ?: return@withContext false
+                if (!prompt.matches(sid, start - 1, 2)) return@withContext false
+                val step = prompt.reconstruct(sid, emptyList(), start - 1, version).singleOrNull() ?: return@withContext false
+                if (step.contents.isEmpty()) return@withContext false
+                val body = buildJsonObject {
+                    put("basis", "retained")
+                    put("version", version)
+                    put("stepIndex", step.stepIndex)
+                    put("type", step.type)
+                    put("contents", step.contents)
+                    put("gaps", JsonArray((step.gaps + "AGY_PROFILE").map(::JsonPrimitive)))
+                }.toString()
+                try {
+                    persistEntry(run, "reconstruction", "#${step.stepIndex} · ${step.type}", body, recovered,
+                        false, body.utf8Size(), allowEviction = false)
+                } catch (_: CapacityExceeded) {
+                    return@withContext false
+                }
+                true
+            }
+            if (added) count++
+        }
+        if (count > 0) changes.update { it + 1 }
+        return count
+    }
+
     private class CapacityExceeded : Exception()
 
     private fun SQLiteDatabase.long(sql: String) = compileStatement(sql).use { it.simpleQueryForLong() }
@@ -837,10 +1013,11 @@ internal object ContextJournal {
         }
     }
 
-    private fun SQLiteDatabase.trim(): Boolean {
+    private fun SQLiteDatabase.trim(allowEviction: Boolean = true): Boolean {
         val pageLimit = options.capacityMiB * 1024L * 1024 / pageSize
         fun fits() = long("PRAGMA page_count") - long("PRAGMA freelist_count") <= pageLimit
         if (fits()) return true
+        if (!allowEviction) return false
         val candidates = rawQuery("""SELECT grp FROM runs GROUP BY grp HAVING max(locked)=0 AND min(done)=1
             ORDER BY min(stamp),min(rowid)""", null).use { rows ->
             buildList { while (rows.moveToNext()) add(rows.getString(0)) }
@@ -878,7 +1055,7 @@ internal object ContextJournal {
     }
 
     suspend fun configure(
-        conversationId: Uuid,
+        conversationId: Uuid?,
         enabled: Boolean,
         optedOut: Boolean,
         capacityMiB: Int,
@@ -886,12 +1063,12 @@ internal object ContextJournal {
         archive: Boolean? = null,
     ) = withContext(io) {
         require(capacityMiB in 1..32768)
-        val id = conversationId.toString()
+        val id = conversationId?.toString()
         require(previous.enabled == options.enabled && previous.optedOut == (id in options.off) &&
             previous.capacityMiB == options.capacityMiB && (archive == null || previous.archive == options.archive))
         failure = null
         save(options.copy(enabled = enabled, archive = enabled && (archive ?: options.archive),
-            off = if (optedOut) options.off + id else options.off - id, capacityMiB = capacityMiB))
+            off = if (id == null) options.off else if (optedOut) options.off + id else options.off - id, capacityMiB = capacityMiB))
         db().write { trim() }
         db().checkpoint()
     }
@@ -986,12 +1163,45 @@ internal object ContextJournal {
         changes.update { it + 1 }
     }
 
+    suspend fun searchRequests(
+        query: String,
+        limit: Int = 50,
+        conversationId: Uuid? = null,
+        offset: Int = 0,
+    ): List<ContextRequestHit> {
+        val db = withContext(io) { db() }
+        return withContext(reads) {
+            val search = query.takeIf { it.isNotBlank() }?.let(::EntrySearch)
+            val scope = if (conversationId == null) "" else "WHERE cid=?"
+            val args = conversationId?.let { arrayOf(it.toString()) }
+            var skip = offset
+            db.rawQuery("""SELECT cid,id,anchor,role,source,stamp,
+                    (SELECT title FROM entries WHERE run=r.id AND kind='message' ORDER BY seq LIMIT 1)
+                    FROM runs r $scope ORDER BY stamp DESC,rowid DESC""", args).use { cursor ->
+                buildList {
+                    while (size < limit && cursor.moveToNext()) {
+                        currentCoroutineContext().ensureActive()
+                        val cid = cursor.getString(0)
+                        val run = cursor.getString(1)
+                        if (search != null && !search.matches(db, cid, run, byRun = true)) continue
+                        if (skip-- > 0) continue
+                        add(ContextRequestHit(
+                            Uuid.parse(cid), run, cursor.getString(2), cursor.getString(3), cursor.getString(4),
+                            cursor.getLong(5), cursor.getString(6).orEmpty().ifBlank { cursor.getString(4).uppercase() },
+                        ))
+                    }
+                }
+            }
+        }
+    }
+
     suspend fun page(
         conversationId: Uuid,
         query: String = "",
         anchor: String? = null,
         offset: Int = 0,
         runId: String? = null,
+        userView: Boolean = false,
     ): ContextPage {
         val db = withContext(io) { db() }
         return withContext(reads) {
@@ -1024,7 +1234,7 @@ internal object ContextJournal {
                     buildList {
                         while (runs.moveToNext()) {
                             val id = runs.getString(0)
-                            val policy = if (runId != null) policy(conversationId, runs.getString(1)) else null
+                            val policy = if (runId != null && !userView) policy(conversationId, runs.getString(1)) else null
                             if (policy != null && (!enabled(conversationId) || runs.getString(3) in policy.excluded ||
                                     runs.getString(3) in policy.invalidated || runs.getString(3) in policy.corrections)
                             ) continue
@@ -1066,9 +1276,10 @@ internal object ContextJournal {
             override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Part>?) = size > limit
         }
 
-        suspend fun matches(db: SQLiteDatabase, cid: String, group: String): Boolean {
+        suspend fun matches(db: SQLiteDatabase, cid: String, group: String, byRun: Boolean = false): Boolean {
             val caller = currentCoroutineContext()
-            db.rawQuery("SELECT seq,title,origin FROM entries JOIN runs ON run=runs.id WHERE cid=? AND grp=?",
+            val target = if (byRun) "run" else "grp"
+            db.rawQuery("SELECT seq,title,origin FROM entries JOIN runs ON run=runs.id WHERE cid=? AND $target=?",
                 arrayOf(cid, group)).use { rows ->
                 while (rows.moveToNext()) {
                     caller.ensureActive()

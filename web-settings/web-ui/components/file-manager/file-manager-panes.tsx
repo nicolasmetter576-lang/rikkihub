@@ -456,6 +456,7 @@ export function FileManagerPanes({
           <DialogHeader><DialogTitle className="break-all">{editorTarget?.path}</DialogTitle></DialogHeader>
           {notice}
           <WorkspaceTextEditor
+            readingScene={session.editable ? "edit" : "preview"}
             key={`${editorTarget?.root}:${editorTarget?.path}`}
             value={session.source}
             onChange={(value) => session.change(value)}

@@ -1,6 +1,8 @@
 package me.rerere.rikkihub.ui.theme
 
 import androidx.annotation.StringRes
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Box
@@ -10,8 +12,10 @@ import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -28,6 +32,7 @@ import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.TileMode
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalView
@@ -45,6 +50,7 @@ data class Appearance(
     val design: String = "square",
     val icons: String? = null,
     val replacements: Map<String, String> = emptyMap(),
+    val reading: ReadingSettings = ReadingSettings(),
 )
 
 internal class InterfaceDesign(
@@ -190,6 +196,16 @@ internal fun Modifier.finish(
             if (light.alpha > 0f) drawLine(light, Offset(0f, highlight), Offset(size.width, highlight), highlight)
         }
     }
+
+@Composable
+internal fun Modifier.panelEntrance(page: Any? = Unit): Modifier {
+    val enter = remember(page) { Animatable(0f) }
+    LaunchedEffect(enter) { enter.animateTo(1f, tween(180)) }
+    return graphicsLayer {
+        alpha = .35f + .65f * enter.value
+        translationY = (1f - enter.value) * 8.dp.toPx()
+    }
+}
 
 @Composable
 internal fun Modifier.composerSurface(shape: Shape = RectangleShape, blur: Boolean = false): Modifier {

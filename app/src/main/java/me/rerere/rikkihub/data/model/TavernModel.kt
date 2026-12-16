@@ -349,6 +349,7 @@ fun Assistant.inferTavernMode(personaDescription: String, globalAuthorsNote: Str
  */
 fun PromptPreset.withTextEntries(entries: List<PromptEntry>): PromptPreset {
     val oldIds = textEntries().map { it.identifier }.toSet()
+    val removedIds = oldIds + entries.map { it.identifier }
     val globalId = PromptPreset.GLOBAL_ORDER_ID.toString()
     val lists = if (promptOrder.any { it.characterIdString == globalId }) promptOrder else
         promptOrder + PromptOrderList(JsonPrimitive(PromptPreset.GLOBAL_ORDER_ID), layout().entries.map { PromptOrderEntry(it.identifier, it.enabled) })
@@ -356,12 +357,12 @@ fun PromptPreset.withTextEntries(entries: List<PromptEntry>): PromptPreset {
     val updated = lists.map { list ->
         if (list.characterIdString != globalId) return@map list
         val firstOld = list.order.indexOfFirst { it.identifier in oldIds }
-        val kept = list.order.filter { it.identifier !in oldIds }
-        val at = if (firstOld >= 0) list.order.take(firstOld).count { it.identifier !in oldIds }
+        val kept = list.order.filter { it.identifier !in removedIds }
+        val at = if (firstOld >= 0) list.order.take(firstOld).count { it.identifier !in removedIds }
         else (kept.indexOfFirst { it.identifier == "worldInfoBefore" } + 1)
         list.copy(order = kept.take(at) + newOrderEntries + kept.drop(at))
     }
-    return copy(prompts = prompts.filter { it.identifier !in oldIds } + entries, promptOrder = updated)
+    return copy(prompts = prompts.filter { it.identifier !in removedIds } + entries, promptOrder = updated)
 }
 
 // ---------------------------------------------------------------------------------------------

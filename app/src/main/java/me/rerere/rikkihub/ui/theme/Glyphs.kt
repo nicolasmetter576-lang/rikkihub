@@ -53,7 +53,6 @@ import me.rerere.hugeicons.stroke.ArrowTurnBackward
 import me.rerere.hugeicons.stroke.ArrowUp01
 import me.rerere.hugeicons.stroke.ArrowUp02
 import me.rerere.hugeicons.stroke.BookOpen01
-import me.rerere.hugeicons.stroke.Bot
 import me.rerere.hugeicons.stroke.Brain02
 import me.rerere.hugeicons.stroke.Camera01
 import me.rerere.hugeicons.stroke.ChartColumn
@@ -96,6 +95,7 @@ import me.rerere.hugeicons.stroke.VolumeHigh
 import me.rerere.hugeicons.stroke.Wrench01
 import me.rerere.hugeicons.stroke.Zap
 import me.rerere.rikkihub.R
+import me.rerere.hugeicons.stroke.TextFont
 
 internal class Glyph(
     val id: String,
@@ -175,6 +175,7 @@ internal object Glyphs {
     val Forward = Glyph("action/forward", R.string.chat_find_next, R.drawable.rk_metal_chevron_right,
         silver = R.drawable.rk_silver_chevron_right, vector = HugeIcons.ArrowRight01)
 
+    val Work = Glyph("drawer/work", R.string.work_access, R.drawable.rk_object_clipboard_check, R.drawable.rk_line_clipboard_check)
     val Settings = Glyph("drawer/settings", R.string.settings, R.drawable.rk_object_settings_2, R.drawable.rk_line_settings_2)
     val DrawerNotes = Glyph("drawer/notes", R.string.notes, R.drawable.rk_object_sticky_note, R.drawable.rk_line_sticky_note)
     val Translator = Glyph("drawer/translator", R.string.chat_page_menu_ai_translator, R.drawable.rk_object_languages, R.drawable.rk_line_languages)
@@ -197,7 +198,7 @@ internal object Glyphs {
     val moreByLabel = listOf(
         Glyph("more/camera", R.string.take_picture, R.drawable.rk_object_gallery_horizontal_end, vector = HugeIcons.Camera01),
         Glyph("more/sketch", R.string.sketch, R.drawable.rk_object_sun, vector = HugeIcons.PaintBoard),
-        Glyph("more/companion", R.string.collab_title, R.drawable.rk_tool_bot, vector = HugeIcons.Bot),
+        Glyph("more/reading", R.string.reading_appearance, R.drawable.rk_object_book_open, vector = HugeIcons.TextFont),
         Glyph("more/material", R.string.collab_material, R.drawable.rk_object_files, vector = HugeIcons.File02),
         Glyph("more/board", R.string.board_default_name, R.drawable.rk_object_layout_dashboard, vector = HugeIcons.DashboardSquare02),
         Glyph("more/warm", R.string.setting_page_cache_keep_alive, R.drawable.rk_object_zap, vector = HugeIcons.Fire),
@@ -209,7 +210,7 @@ internal object Glyphs {
         Glyph("more/history", R.string.chat_page_context_records, R.drawable.rk_object_history, vector = HugeIcons.TransactionHistory),
         Glyph("more/usage", R.string.chat_page_context_usage_breakdown, R.drawable.rk_object_cpu, vector = HugeIcons.ChartColumn),
     ).associateBy { it.label }
-    val drawer = listOf(Settings, Translator, Media, Statistics, DrawerNotes)
+    val drawer = listOf(Work, Settings, Translator, Media, Statistics, DrawerNotes)
     val tools = listOf(QuickMessages, Notes, Search, Companion, Fullscreen, Terminal, Photo, Prompt, File, Extensions, More, Polish)
     val actions = listOf(
         Send, Model, Previous, Next, Menu, Speak, Actions, Copy, Retry, Context, Output,

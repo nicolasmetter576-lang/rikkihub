@@ -125,7 +125,8 @@ data class UpdateAssistantInjectionsRequest(
     val assistantId: String,
     val modeInjectionIds: List<String>,
     val lorebookIds: List<String>,
-    val quickMessageIds: List<String> = emptyList(),
+    // Omitted keeps the legacy empty list. The separate quick-message drawer sends null to preserve membership.
+    val quickMessageIds: List<String>? = emptyList(),
     /** null = 不改（旧网页端不发这个字段）。 */
     val diceIds: List<String>? = null,
 )

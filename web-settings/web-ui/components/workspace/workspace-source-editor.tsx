@@ -1,4 +1,4 @@
-import { undo, redo } from "@codemirror/commands";
+import { isolateHistory, undo, redo } from "@codemirror/commands";
 import { useTranslation } from "react-i18next";
 import { formatWorkspaceSource, type SourceFormat } from "@overlay/lib/workspace-source-format";
 import { cn } from "~/lib/utils";
@@ -9,17 +9,21 @@ import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
 import { GFM } from "@lezer/markdown";
 import { markdownSemanticTheme, markdownSizeTheme, workspaceMarkdownStyles, markdownStylesDegraded } from "@overlay/lib/workspace-markdown-styles";
 import { useSettingsStore } from "~/stores/settings";
-import { Prec, type Extension } from "@codemirror/state";
+import { Prec, type Extension, type SelectionRange, type Text } from "@codemirror/state";
 import { EditorView, keymap, type ViewUpdate } from "@codemirror/view";
 import { ChevronDown, FoldVertical, Indent, Lock, Space, UnfoldVertical } from "lucide-react";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuTrigger } from "~/components/ui/dropdown-menu";
 import { applyFormat, formatKindOf, type FormatCommand, type FormatKind } from "@overlay/lib/writing-format";
 import { writingFind } from "@overlay/lib/writing-find";
 import { writingPairs } from "@overlay/lib/writing-pairs";
+import { ReadingSurface } from "~/components/reading-surface";
 import { WorkspaceFindPanel, type FindPanelRequest } from "@overlay/components/workspace/workspace-find-panel";
 import { tuiqiaoChange, tuiqiaoEnabledFor, tuiqiaoSelectionUsable, type TuiqiaoCandidate, type TuiqiaoPrepared } from "@overlay/lib/tuiqiao";
 import { WorkspaceTuiqiaoPanel, type TuiqiaoPanelRequest } from "@overlay/components/workspace/workspace-tuiqiao-panel";
 import { WorkspaceZaizaoPanel, type ZaizaoPanelRequest } from "@overlay/components/workspace/workspace-zaizao-panel";
+import { WorkspaceTranslatePanel } from "@overlay/components/workspace/workspace-translate-panel";
+import { useTranslateShortcut } from "@overlay/components/workspace/workspace-typography";
+import { TRANSLATOR_MAX_TEXT_BYTES, translatorTextByteLength } from "@overlay/lib/translator";
 import { ZAIZAO_MAX_SELECTION_CHARS, zaizaoChange } from "@overlay/lib/zaizao";
 import { WEB_EDITOR_TYPOGRAPHY_DEFAULT, editorFocusMaxWidth, editorTypographyStyle, type EditorTypography } from "@overlay/lib/editor-typography";
 import { takeReveal } from "@overlay/lib/editor-reveal";
@@ -27,13 +31,16 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { WorkspaceBeatsPanel } from "@overlay/components/workspace/workspace-beats-panel";
 import { WorkspaceBookHistory } from "@overlay/components/workspace/workspace-book-history";
 import { useBookBranches } from "@overlay/components/workspace/workspace-book-branches";
-import { bookApi, bookLocksQueryKey, bookQueryKey, insertionChanges, isBranchPath, type BeatInsertion } from "@overlay/lib/book";
+import { bookApi, bookLocksQueryKey, bookQueryKey, insertionChanges, isBranchPath, type BeatInsertion, type BookFileLocks } from "@overlay/lib/book";
 import { lockedPassages, setLockedRanges, touchesLocked } from "@overlay/lib/book-locks";
 import { reportSettingsError } from "@overlay/components/settings/settings-ui";
 import { workspaceApi, workspaceQueryKeys } from "@overlay/lib/workspace";
+import type { WorkspaceEditorSession } from "@overlay/lib/workspace-editor-session";
 
 
 export interface WorkspaceSourceEditorProps {
+  readingScene?: "edit" | "preview";
+  workspaceSession?: WorkspaceEditorSession;
   value: string;
   onChange: (value: string) => void;
   readOnly?: boolean;
@@ -127,10 +134,21 @@ function isMarkdownFileName(fileName?: string): boolean {
   return name.endsWith(".md") || name.endsWith(".markdown");
 }
 
+type TranslationSelection = {
+  view: EditorView;
+  doc: Text;
+  range: SelectionRange;
+  source: string;
+  original: string;
+  locks?: BookFileLocks;
+};
+
 export function WorkspaceSourceEditor({
   value,
   onChange,
   readOnly: readOnlyProp = false,
+  readingScene,
+  workspaceSession,
   fileName,
   className,
   semantic = true,
@@ -184,21 +202,24 @@ export function WorkspaceSourceEditor({
   const tuiqiaoExtensions = useSettingsStore(s => s.settings?.tuiqiao?.extensions);
   const tuiqiaoEnabled = tuiqiaoEnabledFor(fileName, tuiqiaoExtensions) && !readOnly;
   const wrapperRef = useRef<HTMLDivElement | null>(null);
-  const [selection, setSelection] = useState<{ from: number; to: number; top: number; left: number } | null>(null);
+  const [selection, setSelection] = useState<{ top: number; left: number; room: number } | null>(null);
   const [tuiqiaoRequest, setTuiqiaoRequest] = useState<TuiqiaoPanelRequest | null>(null);
   // 再造 is offered wherever 推敲 is, each button with its own selection limit (再造 allows longer selections).
   const [zaizaoRequest, setZaizaoRequest] = useState<ZaizaoPanelRequest | null>(null);
+  const translateEnabled = !!workspaceSession && !readOnly;
+  const showTranslateShortcut = useTranslateShortcut();
+  const [translateRequest, setTranslateRequest] = useState<TranslationSelection | null>(null);
   const [selectionKinds, setSelectionKinds] = useState({ tuiqiao: false, zaizao: false });
   const trackSelection = useCallback((view: EditorView) => {
     const range = view.state.selection.main;
     const wrapper = wrapperRef.current;
-    const doc = view.state.doc.toString();
+    const selected = range.empty ? "" : view.state.doc.sliceString(range.from, range.to);
     const kinds = {
-      tuiqiao: tuiqiaoEnabled && !range.empty && tuiqiaoSelectionUsable(doc, range.from, range.to),
-      zaizao: tuiqiaoEnabled && !range.empty && zaizaoSelectionUsable(doc, range.from, range.to),
+      tuiqiao: tuiqiaoEnabled && tuiqiaoSelectionUsable(selected, 0, selected.length),
+      zaizao: tuiqiaoEnabled && zaizaoSelectionUsable(selected, 0, selected.length),
     };
     setSelectionKinds(previous => previous.tuiqiao === kinds.tuiqiao && previous.zaizao === kinds.zaizao ? previous : kinds);
-    if (!wrapper || (!kinds.tuiqiao && !kinds.zaizao)) {
+    if (!wrapper || (!kinds.tuiqiao && !kinds.zaizao && !(translateEnabled && selected.trim()))) {
       setSelection(null);
       return;
     }
@@ -209,13 +230,13 @@ export function WorkspaceSourceEditor({
       return;
     }
     const rect = wrapper.getBoundingClientRect();
+    const left = Math.max(8, Math.min(coords.left - rect.left - 24, rect.width - 148));
     setSelection({
-      from: range.from,
-      to: range.to,
       top: Math.min(coords.bottom - rect.top + 6, rect.height - 36),
-      left: Math.max(8, Math.min(coords.left - rect.left - 24, rect.width - 148)),
+      left,
+      room: rect.width - left - 8,
     });
-  }, [tuiqiaoEnabled]);
+  }, [tuiqiaoEnabled, translateEnabled]);
   const selectionListener = useRef(onSelectionChange);
   selectionListener.current = onSelectionChange;
   const onEditorUpdate = useCallback((update: ViewUpdate) => {
@@ -245,6 +266,97 @@ export function WorkspaceSourceEditor({
     if (!view || !range || !tuiqiaoEnabled || !zaizaoSelectionUsable(view.state.doc.toString(), range.from, range.to)) return;
     const name = fileName ?? "untitled.md";
     setZaizaoRequest({ fileKey: tuiqiaoKey ?? name, fileName: name, getSource: () => view.state.doc.toString(), start: range.from, end: range.to });
+  };
+  const translationBlock = ({ view, doc, range, source, locks }: TranslationSelection) => {
+    if (chapterLocked) return t("book.lock.file_locked");
+    if (!translateEnabled || !workspaceSession.canSave || workspaceSession.source !== source ||
+      viewRef.current !== view || view.state.readOnly || source !== value ||
+      view.state.doc !== doc || !view.state.selection.main.eq(range)) {
+      return t("translate.changed");
+    }
+    if (workspaceFile && !branchMode && (!workspace.isSuccess || (inBook && (!locks || !fileLocks.isSuccess)))) {
+      return t("translate.check_lock");
+    }
+    if (touchesLocked(view.state, range.from, range.to)) return t("book.lock.apply_blocked");
+  };
+  const currentTranslation = useRef({ request: translateRequest, check: translationBlock });
+  currentTranslation.current = { request: translateRequest, check: translationBlock };
+  const openTranslate = () => {
+    const view = viewRef.current;
+    if (!view || !translateEnabled) return;
+    const range = view.state.selection.main;
+    if (view.state.doc.toString() !== value) {
+      toast.info(t("translate.changed"));
+      return;
+    }
+    const original = value.slice(range.from, range.to);
+    if (!original.trim()) {
+      toast.info(t("translate.select_first"));
+      view.focus();
+      return;
+    }
+    if (translatorTextByteLength(original) > TRANSLATOR_MAX_TEXT_BYTES) {
+      toast.info(t("translate.too_long"));
+      return;
+    }
+    const request = { view, doc: view.state.doc, range, source: value, original, locks: inBook && !branchMode ? fileLocks.data : undefined };
+    const blocked = translationBlock(request);
+    if (blocked) toast.info(blocked);
+    else setTranslateRequest(request);
+  };
+  const applyTranslation = async (insert: string, signal: AbortSignal): Promise<string | undefined> => {
+    if (!workspaceSession || !translateRequest) return t("translate.changed");
+    const { view, range: { from, to }, locks } = translateRequest;
+    const check = () => {
+      signal.throwIfAborted();
+      const current = currentTranslation.current;
+      return current.request === translateRequest ? current.check(translateRequest) : t("translate.changed");
+    };
+    const blocked = check();
+    if (blocked) return blocked;
+    if (locks && workspaceFile) {
+      const { path } = workspaceFile;
+      let latest: BookFileLocks;
+      let revision: string | undefined;
+      do {
+        revision = workspaceSession.revision;
+        latest = await bookApi.fileLocks(bookWorkspaceId, path, signal);
+        // Join only a pending save, then re-read if it overtook the lock request.
+        if (workspaceSession.status === "saving") await workspaceSession.save();
+        const changed = check();
+        if (changed) return changed;
+      } while (revision !== workspaceSession.revision && latest.revision !== workspaceSession.revision);
+      if (!latest.revision || latest.path !== path || workspaceSession.path !== path) return t("translate.check_lock");
+      const previous = new Map(locks.passages.map(item => [item.id, item]));
+      const locksChanged = previous.size !== latest.passages.length || latest.passages.some(item => {
+        const prior = previous.get(item.id);
+        return !prior || prior.paused !== item.paused ||
+          (locks.revision === latest.revision && (prior.start !== item.start || prior.end !== item.end));
+      });
+      if (latest.revision !== workspaceSession.revision || latest.chapter || locksChanged) {
+        // Reopening must fetch new locks without overwriting any open pane's mapped positions.
+        void queryClient.invalidateQueries({ queryKey: locksKey, exact: true, refetchType: "none" });
+        if (latest.chapter) return t("book.lock.file_locked");
+        if (latest.revision !== workspaceSession.revision) return t("translate.file_changed");
+        return t("translate.locks_changed");
+      }
+      // Server offsets belong to the saved text. Keep CodeMirror's mapped locks for unsaved edits.
+      for (const passage of latest.passages) {
+        if (passage.paused) continue;
+        if (passage.start == null || passage.end == null) return t("translate.check_lock");
+        if (!workspaceSession.dirty && passage.start < to && passage.end > from) return t("book.lock.apply_blocked");
+      }
+    }
+    keepVersion();
+    view.dispatch({
+      changes: { from, to, insert },
+      selection: { anchor: from, head: from + insert.length },
+      annotations: isolateHistory.of("full"),
+      userEvent: "input.translate",
+      scrollIntoView: true,
+    });
+    toast.success(t("tuiqiao.replaced"));
+    return undefined;
   };
   const pickZaizao = (range: { start: number; end: number; original: string }, text: string): boolean => {
     const view = viewRef.current;
@@ -384,16 +496,20 @@ export function WorkspaceSourceEditor({
 
   const writingButtons = (
     <>
-      <button type="button" disabled={!selectionKinds.tuiqiao} data-testid="tuiqiao-toolbar"
+      {tuiqiaoEnabled && <button type="button" disabled={!selectionKinds.tuiqiao} data-testid="tuiqiao-toolbar"
         className="rounded px-1.5 py-1 text-xs font-medium text-primary hover:bg-muted disabled:opacity-40"
-        title={t("tuiqiao.hint")} onMouseDown={event => event.preventDefault()} onClick={openTuiqiao}>{t("tuiqiao.title")}</button>
-      <button type="button" disabled={!selectionKinds.zaizao} data-testid="zaizao-toolbar"
+        title={t("tuiqiao.hint")} onMouseDown={event => event.preventDefault()} onClick={openTuiqiao}>{t("tuiqiao.title")}</button>}
+      {tuiqiaoEnabled && <button type="button" disabled={!selectionKinds.zaizao} data-testid="zaizao-toolbar"
         className="rounded px-1.5 py-1 text-xs font-medium text-primary hover:bg-muted disabled:opacity-40"
-        title={t("zaizao.hint")} onMouseDown={event => event.preventDefault()} onClick={openZaizao}>{t("zaizao.title")}</button>
+        title={t("zaizao.hint")} onMouseDown={event => event.preventDefault()} onClick={openZaizao}>{t("zaizao.title")}</button>}
+      {translateEnabled && showTranslateShortcut && (
+        <button type="button" data-testid="translate-toolbar" className="rounded px-1.5 py-1 text-xs font-medium text-primary hover:bg-muted"
+          title={t("translate.hint")} onMouseDown={event => event.preventDefault()} onClick={openTranslate}>{t("translator:action.translate")}</button>
+      )}
     </>
   );
 
-  /** 作品里的文件：应用推敲、再造、节拍前把现在的稿子存一版（不等它，失败也不挡）。 */
+  /** 作品里的文件：应用写作工具的结果前存一版（不等它，失败也不挡）。 */
   function keepVersion() {
     const view = viewRef.current;
     if (!view || !inBook || !workspaceFile) return;
@@ -498,14 +614,14 @@ export function WorkspaceSourceEditor({
         ))}
         {findButton}
         {formatMenu}
-        {tuiqiaoEnabled ? writingButtons : null}
+        {writingButtons}
         {beatsButton}
         {historyButton}
         {lockMenu}
-      </div> : <div role="toolbar" aria-label={t("writing.find")} className="flex shrink-0 flex-wrap gap-1 border-b px-2 py-1">
+      </div> : <div role="toolbar" aria-label={t("writing.find")} className={cn("flex shrink-0 flex-wrap gap-1 border-b px-2 py-1", translateEnabled && "pr-12")}>
         {findButton}
         {formatMenu}
-        {tuiqiaoEnabled ? writingButtons : null}
+        {writingButtons}
         {beatsButton}
         {historyButton}
         {lockMenu}
@@ -516,7 +632,7 @@ export function WorkspaceSourceEditor({
       {findRequest ? (
         <WorkspaceFindPanel view={viewRef.current} doc={value} readOnly={readOnly} request={findRequest} onClose={() => setFindRequest(null)} />
       ) : null}
-    <div ref={wrapperRef} className="relative min-h-0 flex-1 overflow-hidden">
+    <ReadingSurface scene={readingScene} containerRef={wrapperRef} className="relative min-h-0 flex-1 overflow-hidden">
     <CodeMirror
       value={value}
       onChange={onChange}
@@ -539,9 +655,10 @@ export function WorkspaceSourceEditor({
         searchKeymap: false,
       }}
     />
-      {selection && !tuiqiaoRequest && !zaizaoRequest ? (
-        <div className="absolute z-10 flex overflow-hidden rounded-full border bg-background text-xs font-medium text-primary shadow-md"
-          style={{ top: selection.top, left: selection.left }}>
+      {selection && !tuiqiaoRequest && !zaizaoRequest && !translateRequest ? (
+        <div className={cn("absolute z-10 flex overflow-hidden rounded-full border bg-background text-xs font-medium text-primary shadow-md",
+          translateEnabled && "w-max max-w-[calc(100%-16px)] overflow-x-auto rounded-lg whitespace-nowrap motion-safe:animate-in motion-safe:fade-in motion-safe:slide-in-from-bottom-1 motion-safe:duration-150")}
+          style={{ top: selection.top, left: selection.left, translate: translateEnabled ? `min(0px, calc(${selection.room}px - 100%))` : undefined }}>
           {selectionKinds.tuiqiao ? (
             <button type="button" data-testid="tuiqiao-floating" className="px-3 py-1 hover:bg-muted"
               onMouseDown={event => event.preventDefault()} onClick={openTuiqiao}>{t("tuiqiao.title")}</button>
@@ -551,11 +668,28 @@ export function WorkspaceSourceEditor({
             <button type="button" data-testid="zaizao-floating" className="px-3 py-1 hover:bg-muted"
               onMouseDown={event => event.preventDefault()} onClick={openZaizao}>{t("zaizao.title")}</button>
           ) : null}
+          {translateEnabled && (selectionKinds.tuiqiao || selectionKinds.zaizao) && <span className="my-1 w-px bg-border" />}
+          {translateEnabled && (
+            <button type="button" data-testid="translate-floating" className="px-3 py-1 hover:bg-muted"
+              onMouseDown={event => event.preventDefault()} onClick={openTranslate}>{t("translator:action.translate")}</button>
+          )}
         </div>
       ) : null}
-    </div>
+    </ReadingSurface>
     {tuiqiaoEnabled ? <WorkspaceTuiqiaoPanel request={tuiqiaoRequest} onClose={() => setTuiqiaoRequest(null)} onPick={pickTuiqiao} /> : null}
     {tuiqiaoEnabled ? <WorkspaceZaizaoPanel request={zaizaoRequest} onClose={() => setZaizaoRequest(null)} onPick={pickZaizao} /> : null}
+    {translateRequest && (
+      <WorkspaceTranslatePanel
+        original={translateRequest.original}
+        markdown={isMarkdownFileName(fileName)}
+        blocked={translationBlock(translateRequest)}
+        onApply={applyTranslation}
+        onClose={() => {
+          setTranslateRequest(null);
+          viewRef.current?.focus();
+        }}
+      />
+    )}
     {historyOpen && workspaceFile ? (
       <WorkspaceBookHistory workspaceId={bookWorkspaceId} path={workspaceFile.path} onClose={() => setHistoryOpen(false)} onChanged={onFileReplaced} onOpenFile={onOpenFile} />
     ) : null}

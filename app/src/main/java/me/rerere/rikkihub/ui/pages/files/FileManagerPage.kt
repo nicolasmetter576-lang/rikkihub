@@ -1,5 +1,8 @@
 package me.rerere.rikkihub.ui.pages.files
 
+import me.rerere.rikkihub.data.vault.WorkVault
+import me.rerere.rikkihub.ui.theme.GlyphIcon
+import me.rerere.rikkihub.ui.theme.Glyphs
 import me.rerere.rikkihub.ui.theme.composerSurface
 import me.rerere.rikkihub.ui.components.ui.keySurface
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -161,6 +164,8 @@ import java.util.Date
 @Composable
 fun FileManagerPage(pickRequest: String? = null, importToWorkspace: Boolean = false) {
     val vm = koinViewModel<FileManagerVM>()
+    val vault = koinInject<WorkVault>()
+    val files = koinInject<FileManagerService>()
     val state by vm.state.collectAsStateWithLifecycle()
     val nav = LocalNavController.current
     val toaster = LocalToaster.current
@@ -260,6 +265,21 @@ fun FileManagerPage(pickRequest: String? = null, importToWorkspace: Boolean = fa
                 title = { Text(stringResource(R.string.file_manager_title)) },
                 navigationIcon = { BackButton() },
                 actions = {
+                    if (pickRequest == null) {
+                        val action = if (state.selectedCount > 0) R.string.vault_collect else R.string.work_documents
+                        IconButton(onClick = {
+                            if (state.selectedCount > 0) {
+                                val chosen = FileManagerSide.entries.map { state.pane(it) }
+                                vault.transfer.submit(context.getString(action)) {
+                                    chosen.forEach { pane -> vault.collectSelection(files, pane.root, pane.selected) }
+                                }
+                                vm.clearSelection()
+                            }
+                            nav.navigate(Screen.Work("vault"))
+                        }, modifier = Modifier.testTag("file_manager_vault")) {
+                            GlyphIcon(if (state.selectedCount > 0) Glyphs.AddReference else Glyphs.Work, stringResource(action))
+                        }
+                    }
                     IconButton(onClick = vm::openSearch, modifier = Modifier.testTag("file_manager_search")) {
                         Icon(HugeIcons.Search01, contentDescription = stringResource(R.string.file_manager_search))
                     }
@@ -1029,11 +1049,11 @@ fun FileManagerEditorPage(root: FileManagerRoot, path: String) {
             fileName = path.substringAfterLast('/'),
             displayPath = if (root is FileManagerRoot.Library) "$libraryName/$path" else service.file(root, path).path,
             editable = true,
-            read = { service.readText(root, path) },
+            read = { _, _ -> service.readText(root, path) to null },
             // 编辑器保存是你自己写的：段落锁跟着走（整章锁仍然挡住）
-            write = { text, revision ->
+            write = { text, revision, _, _ ->
                 kotlinx.coroutines.withContext(BookHistory.sourceElement(me.rerere.rikkihub.data.book.history.HistorySource.Manual)) {
-                    service.writeText(root, path, text, revision)
+                    service.writeText(root, path, text, revision).revision to null
                 }
             },
             keepVersion = { text -> history.checkpoint(service.file(root, path), text) },

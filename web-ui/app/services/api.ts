@@ -41,6 +41,7 @@ export class ApiError extends Error {
   }
 }
 
+export const WEB_LOGOUT_EVENT = "rikkihub:web-logout";
 const WEB_AUTH_REQUIRED_EVENT = "rikkihub:web-auth-required";
 /**
  * 后端 fail-closed 的稳定 errorCode（WebApiPolicy 契约；只认机器码，
@@ -140,6 +141,7 @@ export async function requestWebAuthTicket(
 
 /** Revoke the current session server-side and clear its cookie. */
 export async function logoutWebAuth(): Promise<void> {
+  if (isBrowser()) window.dispatchEvent(new Event(WEB_LOGOUT_EVENT));
   await api.post("auth/logout");
 }
 

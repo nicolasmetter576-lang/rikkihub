@@ -35,8 +35,14 @@ class LocalWorkspaceBackend(
     override fun stat(root: String, path: String, area: WorkspaceStorageArea) = manager.stat(root, path, area)
     override fun readText(root: String, path: String) = manager.readText(root, path)
     override fun readTextSnapshot(root: String, path: String, area: WorkspaceStorageArea) = manager.readTextSnapshot(root, path, area)
-    override fun writeTextWithRevision(root: String, path: String, text: String, expectedRevision: String) =
-        manager.writeTextWithRevision(root, path, text, expectedRevision)
+    override fun writeTextWithRevision(
+        root: String,
+        path: String,
+        text: String,
+        expectedRevision: String,
+        guard: WorkspaceTextWriteGuard?,
+    ) =
+        manager.writeTextWithRevision(root, path, text, expectedRevision, guard)
     override fun mkdir(root: String, path: String, area: WorkspaceStorageArea) = manager.mkdir(root, path, area)
     override fun createFile(root: String, path: String, text: String) = manager.createFile(root, path, text)
     override fun createDirectory(root: String, path: String) = manager.createDirectory(root, path)

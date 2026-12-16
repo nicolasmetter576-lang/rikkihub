@@ -236,7 +236,7 @@ fun SettingAssistiveBallPage(vm: SettingVM = koinViewModel()) {
         containerColor = LocalFinishes.current.linen,
     ) { padding ->
         LazyColumn(
-            state = rememberSettingSearchListState(),
+            state = rememberSettingSearchListState(Screen.SettingAssistiveBall),
             modifier = Modifier.fillMaxSize(),
             contentPadding = padding + PaddingValues(12.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),

@@ -80,8 +80,9 @@ import me.rerere.rikkihub.utils.writeClipboardText
 import me.rerere.workspace.WorkspaceArchiveExtractor
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.Screen
+import me.rerere.rikkihub.data.vault.WorkVault
+import me.rerere.rikkihub.ui.pages.vault.WorkspacePicker
 import me.rerere.rikkihub.ui.pages.files.FileManagerPicks
-import androidx.lifecycle.compose.LifecycleResumeEffect
 import org.koin.compose.koinInject
 import me.rerere.rikkihub.ui.components.ui.FileNameDialog
 import me.rerere.rikkihub.ui.components.ui.ImagePreviewDialog
@@ -218,18 +219,20 @@ fun WorkspaceFilesBrowser(
     // Import goes through the built-in file manager (files and folders). Area + destination are
     // snapshotted before it opens so navigating here meanwhile cannot redirect the import.
     val fileManagerPicks: FileManagerPicks = koinInject()
-    val importRequest = rememberSaveable(workspaceId) { FileManagerPicks.newRequest() }
-    var pendingImport by rememberSaveable(workspaceId) {
-        mutableStateOf<PendingImport?>(null)
-    }
-    LifecycleResumeEffect(importRequest) {
-        val sources = fileManagerPicks.takeImport(importRequest)
-        val target = pendingImport
-        if (sources != null && target != null) {
-            pendingImport = null
-            vm.importSources(sources, target.area, target.destinationPath)
+    var pendingImport by rememberSaveable(workspaceId) { mutableStateOf<PendingImport?>(null) }
+    val target = pendingImport
+    if (target != null && !state.isTransferring) {
+        LaunchedEffect(vm, target, lifecycleOwner) {
+            lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                val sources = fileManagerPicks.imports.await(target.request)
+                if (pendingImport == target) {
+                    pendingImport = null
+                    if (sources == null || target.source != vm.importSource) {
+                        toaster.show(context.getString(R.string.tablet_picker_changed), type = ToastType.Warning)
+                    } else vm.importSources(sources, target.area, target.destinationPath)
+                }
+            }
         }
-        onPauseOrDispose { }
     }
 
     // Single-file export keeps a saveable path snapshot for the same reason.
@@ -364,7 +367,16 @@ fun WorkspaceFilesBrowser(
         clearSelection()
     }
 
+    var showVault by remember(workspaceId) { mutableStateOf(false) }
+    if (showVault && state.area == WorkspaceStorageArea.FILES && selectedPaths.isNotEmpty()) {
+        WorkspacePicker(
+            vault = koinInject<WorkVault>(), parent = null, selected = emptyList(), versionId = null,
+            project = null, task = null, source = workspaceId, sources = selectedPaths,
+            close = { showVault = false },
+        )
+    }
     WorkspaceFilesPage(
+        onCollect = if (state.area == WorkspaceStorageArea.FILES) ({ showVault = true }) else null,
         state = state,
         modifier = modifier,
         contentPadding = contentPadding,
@@ -387,8 +399,11 @@ fun WorkspaceFilesBrowser(
         onGoUp = vm::goUp,
         onImport = {
             if (!state.isTransferring) {
-                pendingImport = PendingImport(area = state.area, destinationPath = state.path)
-                navController.navigate(Screen.FileManager(pickRequest = importRequest, importToWorkspace = true))
+                val requests = fileManagerPicks.imports
+                val request = requests.open()
+                vm.addCloseable("workspace-import") { requests.take(request) }
+                pendingImport = PendingImport(request, vm.importSource, state.area, state.path)
+                navController.navigate(Screen.FileManager(pickRequest = request, importToWorkspace = true))
             }
         },
         onToggleSelect = { toggleSelection(it) },
@@ -685,6 +700,7 @@ internal fun WorkspaceFilesPage(
     /** true when the current selection contains at least one directory entry */
     selectionHasDirectories: Boolean = false,
     onImport: (() -> Unit)? = null,
+    onCollect: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     LazyColumn(
@@ -724,6 +740,7 @@ internal fun WorkspaceFilesPage(
         if (selectionMode) {
             workspaceBlock {
                 WorkspaceSelectionBar(
+                    onCollect = onCollect,
                     selectedCount = selectedPaths.size,
                     totalCount = state.entries.size,
                     transferring = transferring,
@@ -848,6 +865,7 @@ internal fun WorkspaceFilesPage(
 
 @Composable
 private fun WorkspaceSelectionBar(
+    onCollect: (() -> Unit)?,
     selectedCount: Int,
     totalCount: Int,
     transferring: Boolean,
@@ -926,6 +944,9 @@ private fun WorkspaceSelectionBar(
             ) {
                 Text(stringResource(R.string.workspace_export_directory_action))
             }
+        }
+        if (onCollect != null) TextButton(onClick = onCollect, enabled = selectedCount > 0 && !transferring) {
+            Text(stringResource(R.string.vault_collect))
         }
         if (selectionHasDirectories) {
             Text(

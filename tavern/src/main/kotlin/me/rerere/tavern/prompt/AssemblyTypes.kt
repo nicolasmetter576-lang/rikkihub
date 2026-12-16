@@ -44,6 +44,8 @@ interface PromptHost {
     /** ST `substituteParams`：提示词文本里的宏求值（由接入层把 `MacroEngine` 注入进来）。 */
     fun substitute(text: String): String
 
+    fun projectEntry(identifier: String, content: String, cardOverride: Boolean): String = content
+
     /** ST `tokenHandler.countAsync` 的文本计数（cl100k 等），消息开销由组装器自己加。 */
     fun countTokens(text: String): Int
 

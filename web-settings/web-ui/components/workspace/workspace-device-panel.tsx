@@ -236,7 +236,7 @@ export function WorkspaceDevicePanel({ workspaceId }: { workspaceId: string }) {
         <DialogContent className="max-h-[85svh] sm:max-w-3xl">
           <DialogHeader><DialogTitle>{editorTarget?.file.path}</DialogTitle></DialogHeader>
           {notice}
-          <WorkspaceTextEditor key={`${workspaceId}:${editorTarget?.mount.id}:${editorTarget?.mount.viewToken}:${editorTarget?.file.path}`} value={session.source} onChange={value => session.change(value)} readOnly={!session.editable || !session.revision} fileName={editorTarget?.file.path} tuiqiaoKey={`${workspaceId}:device:${editorTarget?.mount.id}:${editorTarget?.file.path}`} documentLimit="device" className="h-[55svh]" />
+          <WorkspaceTextEditor workspaceSession={session} readingScene={session.editable ? "edit" : "preview"} key={`${workspaceId}:${editorTarget?.mount.id}:${editorTarget?.mount.viewToken}:${editorTarget?.file.path}`} value={session.source} onChange={value => session.change(value)} readOnly={!session.editable || !session.revision} fileName={editorTarget?.file.path} tuiqiaoKey={`${workspaceId}:device:${editorTarget?.mount.id}:${editorTarget?.file.path}`} documentLimit="device" className="h-[55svh]" />
           <DialogFooter>
             <Button variant="outline" onClick={closeDeviceEditor}>{t("files.cancel")}</Button>
             <Button disabled={!session.canSave || !session.dirty || session.status === "saving"} onClick={async () => { if (await session.save()) { toast.success(t("files.saved")); setEditorTarget(null); } }}>{t("files.save")}</Button>

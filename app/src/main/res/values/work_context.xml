@@ -1,0 +1,26 @@
+<resources>
+  <string name="wc_active">Temporary overrides</string>
+  <string name="wc_exclude">Exclude section</string>
+  <string name="wc_undo">Cancel override</string>
+  <string name="wc_cancel_all">Cancel shown overrides</string>
+  <string name="wc_until">Applied until canceled. Source and past requests stay unchanged.</string>
+  <string name="wc_unused">Not included</string>
+  <string name="wc_empty">No matching requests</string>
+  <string name="wc_open">Go to source</string>
+  <string name="wc_compare">Compare</string>
+  <string name="wc_base">Select another request to compare</string>
+  <string name="wc_identical">No visible changes</string>
+  <string name="wc_unknown">Insufficient data</string>
+  <string name="wc_raw">Raw</string>
+  <string name="wc_read">Read</string>
+  <string name="wc_export">Redacted export</string>
+  <string name="wc_more">Show more</string>
+  <string name="wc_settings">Recording settings</string>
+  <string name="wc_latest">Source updated</string>
+  <string name="wc_agy">AGY %1$s may omit parts of the final request. RikkiHub reconstructs supported fields from matching version rules and retained evidence.</string>
+  <string name="wc_rebuilt">Reconstructed %1$d retained requests</string>
+  <string name="wc_selection">Other roles in this chat</string>
+  <string name="wc_no_rules">No active overrides</string>
+  <string name="wc_origin">Source text</string>
+  <string name="wc_filter">Chat, role or source</string>
+</resources>

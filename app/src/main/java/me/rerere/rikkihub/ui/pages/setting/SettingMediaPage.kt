@@ -73,6 +73,8 @@ import me.rerere.rikkihub.ui.components.ui.TagType
 import me.rerere.rikkihub.ui.components.ui.longPressReorder
 import me.rerere.rikkihub.ui.components.ui.s3ConnectionItems
 import me.rerere.rikkihub.ui.context.LocalNavController
+import me.rerere.rikkihub.ui.context.LocalDetail
+import me.rerere.rikkihub.ui.components.ui.directorySelection
 import me.rerere.rikkihub.ui.context.LocalToaster
 import me.rerere.rikkihub.ui.pages.setting.components.ProviderTypeSheet
 import me.rerere.rikkihub.ui.pages.setting.components.label
@@ -208,6 +210,7 @@ private fun MediaProviderList(
                     MediaProviderItem(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .directorySelection((LocalDetail.current as? Screen.SettingMediaProviderDetail)?.providerId == provider.id.toString())
                             .then(longPressReorder(isDragging)),
                         provider = provider,
                         shape = cardGroupItemShape(index, settings.mediaGenerationProviders.size),

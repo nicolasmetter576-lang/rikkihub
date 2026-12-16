@@ -101,7 +101,13 @@ interface WorkspaceBackend {
             else -> throw e
         }
     }
-    fun writeTextWithRevision(root: String, path: String, text: String, expectedRevision: String): WorkspaceTextWriteResult
+    fun writeTextWithRevision(
+        root: String,
+        path: String,
+        text: String,
+        expectedRevision: String,
+        guard: WorkspaceTextWriteGuard? = null,
+    ): WorkspaceTextWriteResult
     fun mkdir(root: String, path: String, area: WorkspaceStorageArea = WorkspaceStorageArea.FILES): WorkspaceFileEntry
     fun createFile(root: String, path: String, text: String = ""): WorkspaceFileEntry
     fun createDirectory(root: String, path: String): WorkspaceFileEntry

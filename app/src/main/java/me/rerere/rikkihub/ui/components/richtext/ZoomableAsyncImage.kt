@@ -31,6 +31,7 @@ fun ZoomableAsyncImage(
     contentScale: ContentScale = ContentScale.Fit,
     alpha: Float = DefaultAlpha,
     memoryCacheKey: String? = null,
+    onClick: (() -> Unit)? = null,
 ) {
     var showImageViewer by remember { mutableStateOf(false) }
     val context = LocalContext.current
@@ -49,9 +50,7 @@ fun ZoomableAsyncImage(
         contentDescription = contentDescription,
         modifier = modifier
             .shimmer(isLoading = loading)
-            .clickable {
-                showImageViewer = true
-            },
+            .clickable { if (onClick == null) showImageViewer = true else onClick() },
         contentScale = contentScale,
         alpha = alpha,
         alignment = alignment,

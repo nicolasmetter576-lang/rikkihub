@@ -59,6 +59,7 @@ import me.rerere.rikkihub.data.ai.transformers.DocumentAsPromptTransformer
 import me.rerere.rikkihub.data.board.CompanionEngine
 import me.rerere.rikkihub.data.board.CompanionRoute
 import me.rerere.rikkihub.data.files.FilesManager
+import me.rerere.rikkihub.data.model.localFileUrls
 import me.rerere.rikkihub.data.repository.WorkspaceRepository
 import me.rerere.rikkihub.data.workspace.WorkspaceImageContext
 import me.rerere.rikkihub.data.workspace.workspaceImageContext
@@ -94,7 +95,9 @@ internal class CompanionMaterialDraft(val scope: CoroutineScope) {
     var problem by mutableStateOf<String?>(null)
     var prepared: CompanionMaterial? = null
     var addition by mutableStateOf<Addition?>(null)
-    var pickingDocuments by mutableStateOf(false)
+    class DocumentRequest(val destination: String?, val recipient: String?)
+    var documentRequest by mutableStateOf<DocumentRequest?>(null)
+    val pickingDocuments get() = documentRequest != null
 
     fun hasContent() = !input.isEmpty() || instructions.isNotBlank()
 
@@ -282,7 +285,12 @@ internal fun MaterialSheet(
         draft.scope.launch {
             try {
                 val added = withContext(Dispatchers.IO) { load() }
-                input.messageContent += added
+                if (draft.destination?.key == selected?.key && latestRecipient?.key == recipient?.key) {
+                    input.messageContent += added
+                } else {
+                    files.deleteChatFiles(added.localFileUrls().map { it.toUri() })
+                    draft.problem = context.getString(R.string.tablet_picker_changed)
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (limit: MaterialLimit) {
@@ -295,8 +303,12 @@ internal fun MaterialSheet(
         }
     }
     val openDocuments = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
-        if (!draft.pickingDocuments) return@rememberLauncherForActivityResult
-        draft.pickingDocuments = false
+        val request = draft.documentRequest ?: return@rememberLauncherForActivityResult
+        draft.documentRequest = null
+        if (request.destination != draft.destination?.key || request.recipient != latestRecipient?.key) {
+            draft.problem = context.getString(R.string.tablet_picker_changed)
+            return@rememberLauncherForActivityResult
+        }
         if (uris.isNotEmpty()) attach {
             val images = parts.filterIsInstance<UIMessagePart.Image>()
             var count = images.size
@@ -329,11 +341,11 @@ internal fun MaterialSheet(
     }
     fun pickDocuments(mime: String) {
         if (draft.pickingDocuments || draft.busy || input.savingSketch) return
-        draft.pickingDocuments = true
+        draft.documentRequest = CompanionMaterialDraft.DocumentRequest(selected?.key, recipient?.key)
         try {
             openDocuments.launch(arrayOf(mime))
         } catch (e: Exception) {
-            draft.pickingDocuments = false
+            draft.documentRequest = null
             if (e is CancellationException) throw e
             draft.problem = context.getString(R.string.collab_unreadable)
         }

@@ -1347,7 +1347,7 @@ internal class AssistiveBallWindowController(
         if (newPanelChatJob?.isActive == true) return
         newPanelChatJob = scope.launch {
             val newId = Uuid.random()
-            runCatching { lazyChatService.value.prepareAssistivePanelConversation(newId, assistantId = assistantId) }
+            runCatching { lazyChatService.value.prepareChat(newId, preferredAssistantId = assistantId) }
             if (overlay !is Overlay.Chat) return@launch
             tracker.select(newId)
             if ((overlay as? Overlay.Chat)?.fullText == true) {
@@ -1843,16 +1843,32 @@ internal class AssistiveBallWindowController(
     }
 
     private fun flushNotes() {
-        if (overlay is Overlay.Notes) scope.launch(start = CoroutineStart.UNDISPATCHED) { lazyNotes.value.flushAll() }
+        val current = overlay as? Overlay.Notes ?: return
+        current.editor?.flush()
+        scope.launch(start = CoroutineStart.UNDISPATCHED) { lazyNotes.value.flushAll() }
+    }
+
+    private fun changeNote(showing: Overlay.Notes, next: NoteEditorState?) {
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            if (showing.editor?.finish() == false || overlay !== showing) return@launch
+            overlay = showing.copy(editor = next)
+            render()
+        }
     }
 
     fun closeOverlay() {
-        if (overlay == null) return
-        flushNotes()
-        overlay = null
-        tracker.update(chatActivity, foreground, panelOpen = false)
-        wakeBall()
-        render()
+        val current = overlay ?: return
+        fun close() {
+            overlay = null
+            tracker.update(chatActivity, foreground, panelOpen = false)
+            wakeBall()
+            render()
+        }
+        if (current is Overlay.Notes && current.editor != null) {
+            scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                if (current.editor.finish() && overlay === current) close()
+            }
+        } else close()
     }
 
     fun scrollPanelToBottom() { scrollRequest++ }
@@ -1909,11 +1925,7 @@ internal class AssistiveBallWindowController(
                 render()
             }
             showing is Overlay.Notes && showing.editor != null -> {
-                if (!showing.editor.dismissAction()) {
-                    flushNotes()
-                    overlay = showing.copy(editor = null)
-                    render()
-                }
+                if (!showing.editor.dismissAction()) changeNote(showing, null)
             }
             showing is Overlay.Notes -> if (!showing.list.dismissAction()) closeOverlay()
             else -> dismissLayer()
@@ -2113,23 +2125,20 @@ internal class AssistiveBallWindowController(
                         onClick = {},
                     ) {
                         val target = noteChatTarget
-                        key(target) {
+                        val receive = target?.let { it.activity.noteInputs[it.conversationId] }
+                        key(target, receive) {
                             NotePanel(
                                 repository = lazyNotes.value,
                                 editor = showing.editor,
                                 list = showing.list,
-                                onEdit = { editor ->
-                                    if (editor == null) flushNotes()
-                                    overlay = showing.copy(editor = editor)
-                                    render()
-                                },
+                                onEdit = { editor -> changeNote(showing, editor) },
                                 onClose = ::closeOverlay,
                                 onSendToAi = { text ->
                                     closeOverlay()
                                     actions.open(AssistiveRouteRequest.Chat(Uuid.random(), initialText = text), this@AssistiveBallWindowController)
                                 },
-                                onPaste = if (target == null) null else { paste: NotePaste ->
-                                    val accepted = target.activity.pasteNotes(target.conversationId, paste) {
+                                onPaste = if (target == null || receive == null) null else { paste: NotePaste ->
+                                    val accepted = receive(paste) {
                                         overlay === showing && noteChatTarget == target
                                     }
                                     if (accepted) closeOverlay()
@@ -2969,7 +2978,7 @@ internal class AssistiveBallWindowController(
         service.addConversationReference(id)
         try {
             kotlinx.coroutines.coroutineScope {
-                launch { runCatching { service.prepareAssistivePanelConversation(id) } }
+                launch { runCatching { service.prepareChat(id) } }
                 emitAll(observeChatState(id))
             }
         } finally {

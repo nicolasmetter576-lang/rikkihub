@@ -11,8 +11,10 @@ import me.rerere.rikkihub.data.model.AssistantPresets
 import me.rerere.rikkihub.data.model.libraryEnabled
 import me.rerere.rikkihub.data.model.plainLayout
 import me.rerere.rikkihub.data.model.regexScripts
+import me.rerere.rikkihub.data.model.textEntries
 import me.rerere.rikkihub.data.model.withTextEntries
 import me.rerere.rikkihub.service.ContextSection
+import me.rerere.rikkihub.service.ContextJournal
 import me.rerere.tavern.core.ChatLine
 import me.rerere.tavern.core.GenerationType
 import me.rerere.tavern.core.JsRegexFactory
@@ -29,6 +31,7 @@ import me.rerere.tavern.prompt.AssemblyInput
 import me.rerere.tavern.prompt.AssemblyOptions
 import me.rerere.tavern.prompt.HistoryItem
 import me.rerere.tavern.prompt.PromptAssembler
+import me.rerere.tavern.prompt.PromptEntry
 import me.rerere.tavern.prompt.PromptLayout
 import me.rerere.tavern.prompt.PromptMarkers
 import me.rerere.tavern.regex.RegexParams
@@ -100,6 +103,7 @@ class TurnPreparation(private val runtime: TavernRuntime) {
         val options = preset.options
         val maxContext = minOf(options.contextSize, request.model.contextLength).coerceAtLeast(1)
 
+        val policy = request.conversationId?.let { ContextJournal.policy(it) }
         val local = state.localScope(request.variableOverrides)
         val global = VariableScope(settings.tavern.globalVariables)
         val chat = chatLines(request.messages, request.userName, request.charName)
@@ -124,6 +128,13 @@ class TurnPreparation(private val runtime: TavernRuntime) {
         val card = character?.record?.card
         val macros = session(fields.macroEnv())
         val sources = mutableListOf<ContextSection>()
+        if (request.collectSources && assistant.allowConversationSystemPrompt && !request.customSystemPrompt.isNullOrBlank()) {
+            val replaced = assistant.promptPreset.textEntries().map { it.identifier }.toSet() + PromptMarkers.MAIN
+            assistant.promptPreset.layout().entries.filter { it.identifier in replaced }.forEach { entry ->
+                sources += ContextSection("template", entry.name.orEmpty().ifBlank { entry.identifier }.take(96), "",
+                    entry.identifier, omitted = "overridden", origin = "assistant/${assistant.id}")
+            }
+        }
         fun field(name: String, raw: String?, output: String) {
             val input = raw?.trim().orEmpty()
             if (input.isBlank() || input == output) return
@@ -164,6 +175,8 @@ class TurnPreparation(private val runtime: TavernRuntime) {
                     regexScripts, text, RegexPlacement.WORLD_INFO, macros.regexHost,
                     RegexParams(isPrompt = true, depth = depth),
                 )
+            override fun projectContent(book: String, uid: Int, text: String): String =
+                policy?.applyTemporary("world/$book/$uid", text) ?: text
             override val regexFactory: JsRegexFactory get() = runtime.regexFactory
             override fun countTokens(text: String) = TokenCounter.count(text)
             override val random: TavernRandom get() = request.random
@@ -191,24 +204,20 @@ class TurnPreparation(private val runtime: TavernRuntime) {
                 val title = entry.comment.ifBlank { name }.take(96)
                 val origin = if (character != null && characterBooks.any { it.id.toString() == book })
                     "character/${character.id}" else "book/$book"
-                val reason = omission?.name?.lowercase()
-                // 未入选的候选只留判定依据，尤其不要把整本未激活的正文保存在记录里。
-                val detail = output ?: when (omission) {
-                    WorldInfoEngine.Omission.KEYWORD -> entry.key.take(4).joinToString { it.take(64) }
-                    WorldInfoEngine.Omission.SECONDARY -> entry.keysecondary.take(4).joinToString { it.take(64) }
-                    WorldInfoEngine.Omission.GROUP, WorldInfoEngine.Omission.OVERRIDDEN -> entry.group.take(96)
-                    WorldInfoEngine.Omission.PROBABILITY -> "${entry.probability}%"
-                    WorldInfoEngine.Omission.TRIGGER -> entry.triggers.take(4).joinToString { it.take(48) }
-                    else -> ""
-                }
-                if (output != null && output != entry.content) {
-                    sources += ContextSection("template", title, entry.content, source, omitted = reason, origin = origin)
-                }
-                sources += ContextSection("world_info", title, detail, source, omitted = reason, origin = origin)
+                val key = "world/$book/${entry.uid}"
+                val exclusion = policy?.temporary?.get(key)?.let { it.replacement == null } == true
+                val reason = if (exclusion && omission == WorldInfoEngine.Omission.EMPTY) "excluded" else omission?.name?.lowercase()
+                sources += ContextSection(
+                    "world_info", title, if (reason == null) output.orEmpty() else "", source,
+                    omitted = reason, origin = origin, temporaryKey = key,
+                )
             },
         )
         macros.outlets = worldInfo.prompt.outletEntries
-        val activations = worldInfo.activated.map { WorldInfoActivation(it.book, bookNames[it.book].orEmpty(), it) }
+        val activations = worldInfo.activated.map { item ->
+            val text = policy?.applyTemporary("world/${item.book}/${item.uid}", item.content) ?: item.content
+            WorldInfoActivation(item.book, bookNames[item.book].orEmpty(), if (item.content == text) item else item.copy(content = text))
+        }
         val constantWorldInfoKeys = (lorebooks + characterBooks).flatMapTo(HashSet()) { book ->
             book.entries.filter { it.constant && !it.disable }.map { "${book.id}:${it.uid}" }
         }
@@ -218,14 +227,28 @@ class TurnPreparation(private val runtime: TavernRuntime) {
             .mapTo(HashSet()) { it.toString() }
         val (library, disabledLibrary) = settings.promptLibrary.filter { it.identifier in libraryIds }.partition { it.libraryEnabled }
         if (request.collectSources) for (entry in disabledLibrary) {
-            sources += ContextSection("template", entry.name.orEmpty().take(96), "", entry.identifier.take(96), omitted = "disabled")
+            sources += ContextSection("template", entry.name.orEmpty().take(96), "", entry.identifier.take(96), omitted = "disabled", origin = "library")
         }
         val layout = PromptLayout(LibraryLayout.dropBlankText(LibraryLayout.merge(preset.layout().entries, library)))
 
+        fun owner(id: String, overridden: Boolean): String = when {
+            overridden && character != null -> "character/${character.id}"
+            id in libraryIds -> "library"
+            id == PromptMarkers.MAIN && assistant.allowConversationSystemPrompt &&
+                !request.customSystemPrompt.isNullOrBlank() -> "conversation"
+            else -> "assistant/${assistant.id}"
+        }
+        val origins = mutableMapOf<String, Pair<String, String>>()
         val host = FrozenPromptHost(
             evaluate = macros::evaluate,
             history = request.messages,
             exactHistoryTokens = options.contextSize < UNLIMITED_CONTEXT,
+            project = { id, text, overridden ->
+                val origin = owner(id, overridden)
+                val key = "preset/$origin/$id"
+                origins[id] = key to origin
+                policy?.applyTemporary(key, text) ?: text
+            },
         )
         val base = AssemblyInput(
             layout = layout,
@@ -261,6 +284,8 @@ class TurnPreparation(private val runtime: TavernRuntime) {
             local = local,
             variableOverrides = request.variableOverrides,
             sources = sources,
+            origins = origins,
+            sourceOwner = { id -> owner(id, false) },
             global = global,
             timedEffects = worldInfo.timedEffects,
             state = state,
@@ -321,56 +346,50 @@ class PreparedTurn internal constructor(
     private val local: VariableScope,
     private val variableOverrides: JsonObject?,
     private val sources: List<ContextSection>,
+    private val origins: Map<String, Pair<String, String>>,
+    private val sourceOwner: (String) -> String,
     private val global: VariableScope,
     private val timedEffects: me.rerere.tavern.worldinfo.TimedEffectsState,
     private val state: TavernConversationState,
 ) {
-    /** 只读取已冻结的结果，不能再执行一次带随机或写变量副作用的宏。 */
+    private fun cardOverride(entry: PromptEntry): String? {
+        if (!entry.enabled || entry.forbidOverrides == true) return null
+        return when (entry.identifier) {
+            PromptMarkers.MAIN -> base.systemPromptOverride
+            PromptMarkers.JAILBREAK -> base.jailbreakPromptOverride.takeIf { entry.appliesTo(base.generationType.wire) }
+            else -> null
+        }?.takeIf { it.isNotEmpty() }
+    }
+
+    internal fun entryText(entry: PromptEntry): String =
+        if (entry.enabled && entry.marker != true) host.resolvedEntry(entry.identifier) else ""
+
     internal fun contextSources(): List<ContextSection> = buildList {
-        add(ContextSection("variables", "user · char", "${macros.names.user} · ${macros.names.char}", "RikkiHub"))
-        val variables = local.toJson()
-        if (variables.isNotEmpty()) add(ContextSection("variables", "variables", variables.toString(), "tavern"))
-        val evaluated = host.evaluations()
-        val used = hashSetOf<String>()
         for (entry in base.layout.entries) {
-            val raw = entry.content.orEmpty()
-            if (entry.marker == true || raw.isBlank()) continue
+            if (entry.marker == true) continue
             val id = entry.identifier
             val title = entry.name.orEmpty().ifBlank { id }.take(96)
             val source = id.take(96)
-            val override = when (id) {
-                PromptMarkers.MAIN -> base.systemPromptOverride
-                PromptMarkers.JAILBREAK -> base.jailbreakPromptOverride
-                else -> null
-            }?.takeIf { it.isNotEmpty() && entry.forbidOverrides != true && entry.enabled }
-            val triggers = entry.injectionTrigger.orEmpty()
+            val override = cardOverride(entry)
             val reason = when {
                 !entry.enabled -> "disabled"
-                triggers.isNotEmpty() && base.generationType.wire !in triggers -> "trigger"
-                override != null -> "overridden"
+                !entry.appliesTo(base.generationType.wire) -> "trigger"
+                override != null && "{{original}}" !in override -> "overridden"
                 else -> null
             }
-            val output = evaluated[raw].takeIf { reason == null || reason == "overridden" }
-            add(ContextSection("template", title, raw, source, omitted = reason))
-            if (output != null) {
-                used += raw
-                if (output != raw) add(ContextSection("variables", title, output, source, omitted = reason))
+            if (reason != null && !entry.content.isNullOrBlank()) {
+                add(ContextSection("template", title, "", source, omitted = reason, origin = sourceOwner(id)))
             }
-            if (override != null) {
-                val substituted = override.replace("{{original}}", output.orEmpty())
-                used += substituted
-                add(ContextSection("template", title, override, "character · $source"))
-                evaluated[substituted]?.takeUnless { it == override }?.let {
-                    add(ContextSection("variables", title, it, "character · $source"))
-                }
+            val output = entryText(entry)
+            if (output.isNotBlank()) {
+                val origin = if (override == null) source else "character · $source"
+                val location = origins[id]
+                add(ContextSection("template", title, output, origin, temporaryKey = location?.first, origin = location?.second))
+            } else if (reason == null && origins[id] != null) {
+                add(ContextSection("template", title, "", source, omitted = "excluded", origin = origins[id]?.second))
             }
         }
-        addAll(sources)
-        for ((input, output) in evaluated) {
-            if (input == output || input in used) continue
-            add(ContextSection("template", "macro", input, "tavern"))
-            add(ContextSection("variables", "macro", output, "tavern"))
-        }
+        addAll(sources.map { if (it.omitted == null) it else it.copy(text = "") })
     }
 
     internal fun substituteFrozen(text: String): String = host.substitute(text)

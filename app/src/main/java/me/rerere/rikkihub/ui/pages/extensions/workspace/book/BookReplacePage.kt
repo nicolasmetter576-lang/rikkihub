@@ -10,6 +10,8 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
@@ -135,7 +137,7 @@ fun BookReplacePage(workspaceId: String) {
         containerColor = LocalFinishes.current.linen,
     ) { padding ->
         LazyColumn(
-            Modifier.fillMaxSize().padding(padding),
+            Modifier.fillMaxSize().padding(padding).wrapContentWidth().widthIn(max = 840.dp),
             contentPadding = PaddingValues(horizontal = AppSpacing.sm, vertical = AppSpacing.xs),
         ) {
             itemsIndexed(state.pairs, key = { index, _ -> "pair$index" }) { index, pair ->

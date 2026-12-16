@@ -66,6 +66,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import me.rerere.rikkihub.R
+import me.rerere.rikkihub.ui.context.ConfirmDetailExit
 import me.rerere.rikkihub.data.ai.tools.SpecialistCategory
 import me.rerere.rikkihub.data.ai.tools.SpecialistPresets
 import me.rerere.rikkihub.data.ai.tools.SubagentPresetModelSelection
@@ -291,13 +292,19 @@ fun SubagentLibraryPage(presetId: String? = null, vm: SubagentLibraryVM = koinVi
         }
     }
     state.draft?.let { draft ->
+        val changed = draft.role != draft.originalRole || draft.workspaceIds != draft.originalWorkspaceIds
+        ConfirmDetailExit(
+            dirty = { changed },
+            discard = vm::dismissDraft,
+            busy = { vm.state.value.busy },
+        )
         val blocked = draft.workspaceIds.any { id -> state.workspaces.firstOrNull { it.id == id }
             ?.let { subagentBindingBlock(draft.role.preset, it) != null } != false }
         WorkspaceSubagentPresetEditor(
             draft = draft.role, conflict = draft.conflict, busy = state.busy,
             corrupt = state.corrupt || state.presets == null, workspace = null, presets = state.presets,
             onChange = vm::updateRole, onSave = vm::save, onDismiss = vm::dismissDraft,
-            hasChanges = draft.role != draft.originalRole || draft.workspaceIds != draft.originalWorkspaceIds,
+            hasChanges = changed,
             global = true, saveBlocked = blocked || state.loading || state.error == R.string.subagent_library_page_load_failed,
             extraContent = {
                 Text(stringResource(R.string.subagent_library_page_notice), style = MaterialTheme.typography.bodySmall)

@@ -13,6 +13,8 @@ import me.rerere.rikkihub.data.model.addLocalFileUrls
 import me.rerere.rikkihub.data.model.localFileUrls
 import kotlin.uuid.Uuid
 
+internal const val DRAFT_QUOTE_PREFIX = "> "
+
 data class QueuedMessage(
     val id: Uuid = Uuid.random(),
     val parts: List<UIMessagePart>,
@@ -23,6 +25,7 @@ data class QueuedMessage(
     val runId: Uuid = Uuid.random(),
     val modelOverrideId: Uuid? = null,
     val literalInput: Boolean = false,
+    val containsQuote: Boolean = false,
     val siwcPermit: SiwcPermit? = null,
     val postAction: AssistivePostAction = AssistivePostAction.NONE,
 )
@@ -119,6 +122,9 @@ class MessageQueue {
                 if (it.id == id) it.copy(
                     parts = parts?.toList() ?: it.parts,
                     siwcPermit = if (parts == null) it.siwcPermit else siwcPermit,
+                    containsQuote = it.containsQuote && (parts == null || parts.any { part ->
+                        part is UIMessagePart.Text && DRAFT_QUOTE_PREFIX in part.text
+                    }),
                     isEditing = false
                 ) else it
             },

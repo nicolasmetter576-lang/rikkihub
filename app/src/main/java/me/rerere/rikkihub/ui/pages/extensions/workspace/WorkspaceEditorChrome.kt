@@ -14,6 +14,17 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.Box
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.IconButton
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.style.TextOverflow
+import me.rerere.rikkihub.ui.components.ui.AppBarAction
+import me.rerere.rikkihub.ui.components.ui.DropdownMenu
+import me.rerere.rikkihub.ui.theme.Glyphs
+import me.rerere.rikkihub.ui.theme.TitleGlyph
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.widthIn
@@ -160,4 +171,49 @@ internal fun WorkspaceEditorTopBar(
         actions = actions,
         expandedHeight = 48.dp,
     )
+}
+
+@Composable
+internal fun WorkspaceEmbeddedFileActions(
+    saving: Boolean,
+    editable: Boolean,
+    onSave: (() -> Unit)?,
+    onCompare: (() -> Unit)?,
+    onReader: (() -> Unit)?,
+    onTypography: () -> Unit,
+    onRevert: (() -> Unit)?,
+) {
+    var menu by remember { mutableStateOf(false) }
+    if (editable) {
+        AppBarAction(onClick = { onSave?.invoke() }, enabled = onSave != null) {
+            Text(
+                stringResource(if (saving) R.string.workspace_editor_saving else R.string.common_save),
+                modifier = Modifier.widthIn(max = 86.dp), maxLines = 1, overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+    Box {
+        IconButton(onClick = { menu = true }, modifier = Modifier.testTag("workspace_editor_actions")) {
+            TitleGlyph(Glyphs.Actions)
+        }
+        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+            if (onCompare != null) DropdownMenuItem(
+                text = { Text(stringResource(R.string.workspace_reference_open)) },
+                onClick = { menu = false; onCompare() },
+            )
+            if (onReader != null) DropdownMenuItem(
+                text = { Text(stringResource(R.string.workspace_reader_open)) },
+                onClick = { menu = false; onReader() },
+                modifier = Modifier.testTag("workspace_editor_reader"),
+            )
+            DropdownMenuItem(
+                text = { Text(stringResource(R.string.editor_typography_title)) },
+                onClick = { menu = false; onTypography() },
+            )
+            if (onRevert != null) DropdownMenuItem(
+                text = { Text(stringResource(R.string.workspace_editor_revert)) },
+                onClick = { menu = false; onRevert() },
+            )
+        }
+    }
 }

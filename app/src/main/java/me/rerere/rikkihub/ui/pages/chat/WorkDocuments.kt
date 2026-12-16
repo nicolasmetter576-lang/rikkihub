@@ -30,6 +30,10 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.SideEffect
+import androidx.activity.compose.BackHandler
+import me.rerere.rikkihub.ui.context.TabletState
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -79,6 +83,8 @@ import me.rerere.rikkihub.ui.components.message.tools.SubagentTimelineItem
 import me.rerere.rikkihub.ui.components.message.tools.readSubagentLogState
 import me.rerere.rikkihub.ui.components.message.tools.subagentTimelineItems
 import me.rerere.rikkihub.service.WorkCoordinator
+import me.rerere.rikkihub.data.vault.WorkVault
+import me.rerere.rikkihub.ui.pages.vault.VaultCheck
 import me.rerere.rikkihub.ui.components.ui.AlertDialog
 import me.rerere.rikkihub.ui.components.ui.ModalBottomSheet
 import me.rerere.rikkihub.ui.components.ui.OutlinedTextField
@@ -94,6 +100,14 @@ import me.rerere.rikkihub.utils.writeClipboardText
 import org.koin.compose.koinInject
 import java.time.Instant
 import kotlin.uuid.Uuid
+import me.rerere.rikkihub.ui.theme.ReadingScene
+import me.rerere.rikkihub.ui.pages.extensions.workspace.WorkspaceEditorTypographySheet
+import me.rerere.rikkihub.ui.pages.extensions.workspace.readingSample
+import me.rerere.hugeicons.HugeIcons
+import me.rerere.hugeicons.stroke.TextFont
+import androidx.compose.material3.IconButton
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
+import androidx.compose.ui.unit.IntSize
 
 @Composable
 internal fun SaveWorkDialog(conversationId: String, text: String, onDismiss: () -> Unit) {
@@ -101,6 +115,8 @@ internal fun SaveWorkDialog(conversationId: String, text: String, onDismiss: () 
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     val toaster = LocalToaster.current
+    val vault = koinInject<WorkVault>()
+    var collect by remember { mutableStateOf(true) }
     val default = stringResource(R.string.work_result)
     var label by remember { mutableStateOf(text.lineSequence().firstOrNull { it.isNotBlank() }?.take(48) ?: default) }
     var busy by remember { mutableStateOf(false) }
@@ -108,17 +124,33 @@ internal fun SaveWorkDialog(conversationId: String, text: String, onDismiss: () 
         onDismissRequest = { if (!busy) onDismiss() },
         title = { Text(stringResource(R.string.work_save)) },
         text = {
-            OutlinedTextField(
-                label = { Text(stringResource(R.string.work_rename)) }, value = label, singleLine = true,
-                onValueChange = { label = it }, enabled = !busy, modifier = Modifier.fillMaxWidth(),
-            )
+            Column {
+                OutlinedTextField(
+                    label = { Text(stringResource(R.string.work_rename)) }, value = label, singleLine = true,
+                    onValueChange = { label = it }, enabled = !busy, modifier = Modifier.fillMaxWidth(),
+                )
+                VaultCheck(stringResource(R.string.vault_collect), collect) { if (!busy) collect = it }
+            }
         },
         confirmButton = {
             TextButton(enabled = label.isNotBlank() && !busy, onClick = {
                 busy = true
                 scope.launch {
                     try {
-                        work.ledger.save(conversationId, label.trim(), text)
+                        val saved = work.ledger.save(conversationId, label.trim(), text)
+                        if (collect) {
+                            try {
+                                vault.collectDocument(work.ledger, saved.id)
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (_: Exception) {
+                                toaster.show(context.getString(R.string.vault_legacy) + " · " +
+                                    context.getString(R.string.work_saved) + "\n" + context.getString(R.string.vault_error),
+                                    ToastType.Warning)
+                                onDismiss()
+                                return@launch
+                            }
+                        }
                         toaster.show(context.getString(R.string.work_saved), ToastType.Success)
                         onDismiss()
                     } catch (e: CancellationException) {
@@ -160,8 +192,17 @@ internal fun readableWorkHistory(raw: String, anchor: String?, user: String, ass
 }
 
 @Composable
-internal fun WorkDocument(work: WorkCoordinator, versionId: String, conversationId: String, onDismiss: () -> Unit) {
+internal fun WorkDocument(
+    work: WorkCoordinator,
+    versionId: String,
+    conversationId: String,
+    tablet: TabletState? = null,
+    digest: String? = null,
+    onSource: ((String?) -> Unit)? = null,
+    onDismiss: () -> Unit,
+) {
     val ledger = work.ledger
+    val vault = koinInject<WorkVault>()
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     val toaster = LocalToaster.current
@@ -173,9 +214,17 @@ internal fun WorkDocument(work: WorkCoordinator, versionId: String, conversation
     var discard by remember { mutableStateOf(false) }
     var transfer by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
+    val documents = if (tablet == null) null else remember(ledger, versionId) {
+        ledger.observeVersions(conversationId)
+    }.collectAsStateWithLifecycle(null).value
+    val revoked = tablet != null && documents != null && documents.none {
+        it.id == versionId && it.conversationId == conversationId && it.sha256 == digest
+    }
+    if (revoked) SideEffect { onSource?.invoke(null) }
     LaunchedEffect(versionId) {
         try {
             val selected = checkNotNull(ledger.version(versionId))
+            if (tablet != null) check(selected.kind == "DOCUMENT" && selected.conversationId == conversationId && selected.sha256 == digest)
             version = selected
             body = if (selected.kind == "HISTORY") withContext(Dispatchers.Default) {
                 val anchor = selected.taskId?.let { ledger.get(it) }?.takeIf { it.role == "main" }?.anchor
@@ -185,6 +234,7 @@ internal fun WorkDocument(work: WorkCoordinator, versionId: String, conversation
                     context.getString(R.string.chat_message_tool_call_title),
                 ).ifBlank { context.getString(R.string.work_empty) }
             } else ledger.text(versionId)
+            onSource?.invoke(selected.sha256)
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
@@ -195,6 +245,7 @@ internal fun WorkDocument(work: WorkCoordinator, versionId: String, conversation
         busy = true
         scope.launch {
             try {
+                if (tablet != null) check(ledger.version(versionId) == version && !revoked)
                 block()
                 toaster.show(context.getString(R.string.work_saved), ToastType.Success)
             } catch (e: CancellationException) {
@@ -222,22 +273,37 @@ internal fun WorkDocument(work: WorkCoordinator, versionId: String, conversation
             else -> onDismiss()
         }
     }
-    ModalBottomSheet(
-        modifier = Modifier.semantics { testTagsAsResourceId = true },
-        onDismissRequest = ::back,
-        sheetGesturesEnabled = false,
-        sheetState = rememberBottomSheetState(initialValue = SheetValue.Hidden, enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded)),
-    ) {
+    val panel: @Composable () -> Unit = {
         Column(Modifier.fillMaxWidth().imePadding().padding(horizontal = 12.dp).testTag("work_document")) {
             val current = version
             val original = body
             val editor = edit
+            var typographyOpen by remember(editor) { mutableStateOf(false) }
+            var readingViewport by remember(editor) { mutableStateOf(IntSize.Zero) }
+            if (typographyOpen && editor != null && !revoked) WorkspaceEditorTypographySheet(
+                scene = ReadingScene.EDIT,
+                sample = editor.readingSample(),
+                viewport = if (tablet?.rightVisible == false) IntSize.Zero else readingViewport,
+                onDismiss = { typographyOpen = false },
+            )
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(current?.let { "${it.label} · v${it.version}" }.orEmpty(), Modifier.weight(1f),
                     maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.compactSheetTitle)
+                if (editor != null && !revoked) IconButton(onClick = { typographyOpen = true }) {
+                    Icon(HugeIcons.TextFont, contentDescription = stringResource(R.string.editor_typography_title))
+                }
                 TextButton(onClick = ::back, enabled = !busy) { Text(stringResource(R.string.back)) }
             }
             when {
+                revoked -> {
+                    Hint(stringResource(R.string.tablet_missing), warning = true)
+                    if (editor != null && editor.text.toString() != original) {
+                        TextButton(onClick = { context.writeClipboardText(editor.text.toString()) }) {
+                            Text(stringResource(R.string.copy))
+                        }
+                        WorkspaceMarkdownEditor(editor, markdown = false, scene = ReadingScene.EDIT, modifier = Modifier.weight(1f), readOnly = true)
+                    }
+                }
                 failed -> Hint(stringResource(R.string.work_error), warning = true)
                 current == null || original == null -> LinearProgressIndicator(Modifier.fillMaxWidth())
                 current.kind == "HISTORY" -> SearchableText(original, query, { query = it }, "work_history")
@@ -247,12 +313,21 @@ internal fun WorkDocument(work: WorkCoordinator, versionId: String, conversation
                         val next = editor.text.toString()
                         save {
                             val result = ledger.save(current.conversationId, current.label, next, previousId = current.id)
-                            version = result
-                            body = next
                             edit = null
+                            if (tablet == null) {
+                                version = result
+                                body = next
+                            } else {
+                                tablet.session.visit(me.rerere.rikkihub.ui.context.MaterialPage.Document(
+                                    result.id, result.conversationId, result.sha256,
+                                ))
+                            }
                         }
                     }, modifier = Modifier.testTag("work_save_version")) { Text(stringResource(R.string.common_save)) }
-                    WorkspaceMarkdownEditor(editor, markdown = false, modifier = Modifier.weight(1f), readOnly = busy)
+                    WorkspaceMarkdownEditor(
+                        editor, markdown = false, scene = ReadingScene.EDIT, modifier = Modifier.weight(1f),
+                        readOnly = busy, onQuote = tablet?.boundQuote(), onViewport = { readingViewport = it },
+                    )
                 }
                 else -> {
                     Hint(Instant.ofEpochMilli(current.createdAt).toLocalDateTime() + " · ${current.bytes} B")
@@ -261,6 +336,9 @@ internal fun WorkDocument(work: WorkCoordinator, versionId: String, conversation
                         TextButton(onClick = { context.writeClipboardText(original) }) { Text(stringResource(R.string.copy)) }
                         TextButton(enabled = !busy, onClick = { exporter.launch("${current.label}-v${current.version}.txt") }) {
                             Text(stringResource(R.string.common_export))
+                        }
+                        TextButton(enabled = !busy, onClick = { save { vault.collectDocument(ledger, current.id) } }) {
+                            Text(stringResource(R.string.vault_collect))
                         }
                         if (current.kind == "DOCUMENT") {
                             TextButton(enabled = !busy, onClick = { edit = TextFieldState(original) }) { Text(stringResource(R.string.edit)) }
@@ -273,10 +351,31 @@ internal fun WorkDocument(work: WorkCoordinator, versionId: String, conversation
                             }) { Text(stringResource(R.string.work_save)) }
                         }
                     }
-                    SearchableText(original, query, { query = it }, "work_document")
+                    SearchableText(original, query, { query = it }, "work_document",
+                        onQuote = tablet?.boundQuote(), scene = ReadingScene.PREVIEW)
                 }
             }
         }
+    }
+    if (tablet == null) {
+        ModalBottomSheet(
+            modifier = Modifier.semantics { testTagsAsResourceId = true },
+            onDismissRequest = ::back,
+            sheetGesturesEnabled = false,
+            sheetState = rememberBottomSheetState(initialValue = SheetValue.Hidden, enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded)),
+        ) {
+            panel()
+        }
+    } else {
+        BackHandler(tablet.rightBack && (busy || edit != null || transfer), onBack = ::back)
+        DisposableEffect(tablet) {
+            tablet.validateLeave = {
+                if (edit != null && edit?.text?.toString() != body) discard = true
+                !busy && !discard
+            }
+            onDispose { tablet.validateLeave = null }
+        }
+        panel()
     }
     if (discard) AlertDialog(
         onDismissRequest = { discard = false },

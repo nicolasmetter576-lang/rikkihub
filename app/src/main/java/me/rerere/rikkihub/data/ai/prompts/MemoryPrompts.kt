@@ -258,7 +258,7 @@ private fun StringBuilder.appendMemoryState(files: List<MemoryFile>) {
 
 private fun StringBuilder.appendPinnedFile(tag: String, file: MemoryFile?) {
     appendLine("<$tag version=\"${file?.version ?: MemoryRepository.NEW_FILE_VERSION}\">")
-    appendLine(file?.content?.trim().orEmpty().ifEmpty { "(empty)" })
+    appendLine(file?.promptContent?.trim().orEmpty().ifEmpty { "(empty)" })
     appendLine("</$tag>")
 }
 

@@ -630,6 +630,9 @@ function createHarness() {
     body: bodyNode,
     posted,
     clearPosted,
+    fromFrame(source, data) {
+      for (const handler of winListeners.message) handler({ source, data });
+    },
     renderPayload,
     stepRaf,
     activeRafCount: () => rafQueue.size,
@@ -1250,6 +1253,124 @@ function panelOf(id, tree, extra = {}) {
   });
   expect(body.querySelectorAll(".rk-mod-ambient-stage").length === 0, "stage ambient dispose() removes stage element");
   expect(h.activeRafCount() === 0, "stage ambient dispose() stops all rAF");
+}
+
+// The same persistent board may outlive the selected input. A timer from an old FREE frame
+// cannot be allowed to address whichever recipient is visible when its message arrives.
+{
+  const h = createHarness();
+  const panels = [
+    panelOf("script", null, { type: "FREE", content: "<button>Fill</button>" }),
+    panelOf("quick", { type: "button", label: "Send", send: "reply" }),
+  ];
+  const body = h.renderPayload({ panels, token: "main-first" });
+  const oldFrame = body.querySelector("iframe");
+  const oldButton = body.querySelector(".rk-btn");
+  const firstWindow = oldFrame.contentWindow = { postMessage() {} };
+  expect(!oldFrame.srcdoc.includes("main-first"), "the native interaction token stays in the main frame");
+  h.fromFrame(firstWindow, { type: "send", text: "valid" });
+  expect(h.posted.length === 1 && h.posted[0].token === "main-first", "the current FREE frame can send normally");
+  h.renderPayload({ panels, token: "main-first", revisionId: "new-state" });
+  expect(oldFrame === body.querySelector("iframe"), "ordinary board updates retain the sandbox and its local state");
+  h.renderPayload({ panels, token: "companion" });
+  const secondary = body.querySelector("iframe");
+  const secondWindow = secondary.contentWindow = { postMessage() {} };
+  expect(secondary !== oldFrame, "changing recipients retires the old frame even when the panel and board are identical");
+  h.clearPosted();
+  oldButton.click();
+  h.fromFrame(firstWindow, { type: "fill", text: "late main" });
+  h.fromFrame(firstWindow, { type: "send", text: "late main" });
+  expect(h.posted.length === 0, "delayed main actions cannot be forwarded to the companion");
+  h.renderPayload({ panels, token: "main-return" });
+  const finalWindow = body.querySelector("iframe").contentWindow = { postMessage() {} };
+  h.fromFrame(firstWindow, { type: "fill", text: "late main" });
+  h.fromFrame(secondWindow, { type: "fill", text: "late companion" });
+  h.fromFrame(finalWindow, { type: "fill", text: "valid" });
+  expect(h.posted.length === 1 && h.posted[0].token === "main-return" && h.posted[0].msg.text === "valid",
+    "returning to main does not re-enable either stale channel");
+}
+
+// A send may cause a busy transition, an append and finally another foreground render.
+// Exercise the real sandbox shim, including a queued message that crosses each transition.
+for (const mode of ["focus", "dock"]) {
+  const h = createHarness();
+  const source = "<script>board.fill('first'); board.send('second')</script>";
+  const panels = mode === "focus"
+    ? [panelOf("script", null, { type: "FREE", content: source })]
+    : [panelOf("script", { type: "text", text: "Normal" }, { dock: source })];
+  const render = (token, revisionId = "one", frameOwner = "same", state = {}) =>
+    h.renderPayload({ panels, mode, token, revisionId, frameOwner, state }).querySelector("iframe");
+  const frame = render("ready");
+  const outbound = [];
+  const parent = { postMessage: msg => outbound.push(msg) };
+  const events = {};
+  const child = frame.contentWindow = {
+    addEventListener(type, callback) { events[type] = callback; },
+    postMessage(msg) { events.message({ source: parent, data: msg }); },
+  };
+  const document = { addEventListener() {}, documentElement: new FakeNode("html") };
+  const shim = frame.srcdoc.match(/<script>([\s\S]+?)<\/script>/)[1];
+  vm.runInNewContext(shim, { window: child, document, parent });
+  child.board.fill("first");
+  child.board.send("second");
+  for (const msg of outbound.splice(0)) h.fromFrame(child, msg);
+  expect(h.posted.map(x => x.msg.type).join() === "fill,send", mode + ": current startup API can fill and send");
+  let stateChanges = 0;
+  child.board.onState(() => { stateChanges++; });
+  h.clearPosted();
+  for (const token of ["busy", "append", "blur", "resume", "idle"]) {
+    child.board.send("queued during preceding interaction");
+    expect(render(token) === frame, mode + ": keep the sandbox on " + token);
+    h.fromFrame(child, outbound.shift());
+    expect(!h.posted.length, mode + ": drop a queued message across " + token);
+  }
+  expect(!stateChanges, mode + ": channel changes do not replay the onState handler");
+  child.board.send("old revision");
+  expect(render("idle", "two", "same", { turns: 1 }) === frame, mode + ": keep the sandbox on state change");
+  h.fromFrame(child, outbound.shift());
+  expect(!h.posted.length && stateChanges === 1, mode + ": a new revision publishes its state, not queued actions");
+  child.board.send("live");
+  h.fromFrame(child, outbound.shift());
+  expect(h.posted.length === 1 && h.posted[0].msg.text === "live" && h.posted[0].token === "idle",
+    mode + ": new actions from the still-mounted frame use the fresh channel");
+  expect(render("other-token", "three", "sibling") !== frame, mode + ": branch change permanently retires the frame");
+  child.board.send("stale");
+  h.fromFrame(child, outbound.shift());
+  expect(h.posted.length === 1, mode + ": old frame cannot address a sibling branch");
+}
+
+// The DOM which produced a queued action must still belong to the current revision.
+{
+  const h = createHarness();
+  let moduleApi;
+  h.window.rkBoardModules.register({
+    id: "channel_test", apiVersion: 1,
+    types: { channel_test: { render(_node, _ctx, _path, api) { moduleApi = api; return api.el("div"); } } },
+  });
+  const panels = [
+    panelOf("test", { type: "channel_test" }),
+    panelOf("action", { type: "button", send: "old", label: "Old" }),
+  ];
+  const body = h.renderPayload({ panels, frameOwner: "main", revisionId: "old" });
+  const oldModule = moduleApi;
+  const oldButton = body.querySelector(".rk-btn");
+  const oldPin = body.querySelector(".pin");
+  h.renderPayload({ panels, frameOwner: "main", revisionId: "new" });
+  h.clearPosted();
+  oldButton.click();
+  oldPin.click();
+  oldModule.fillText("old");
+  oldModule.openLightbox({ src: "asset:secret.png" });
+  oldModule.requestEditInFocus({});
+  oldModule.requestEnableGm();
+  oldModule.setStatePath("value", 12);
+  oldModule.patchItem("rows", "id", "name", "other");
+  oldModule.advanceTurn({ entriesPath: "turns", activePath: "active" });
+  oldModule.commitOps([]);
+  expect(oldModule.mapEditorState(true, false, "old-session", "", true) === false && !h.posted.length,
+    "old module timers and detached panel controls cannot act on a newer revision");
+  moduleApi.fillText("current");
+  expect(h.posted.length === 1 && h.posted[0].msg.text === "current", "current module remains interactive");
 }
 
 // ---------- 9. Core: button actions and preset list buttons ----------

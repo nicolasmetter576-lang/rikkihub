@@ -49,6 +49,7 @@ import me.rerere.rikkihub.ui.context.LocalToaster
 internal enum class WorkspaceEditorToolbarItem(val id: String, @StringRes val label: Int, val command: WorkspaceMarkdownCommand? = null) {
     TUIQIAO("tuiqiao", R.string.tuiqiao_title),
     ZAIZAO("zaizao", R.string.zaizao_title),
+    TRANSLATE("translate", R.string.translate),
     QUBAGU("qubagu", R.string.qubagu_toolbar),
     BEATS("beats", R.string.book_beats_title),
     FIND("find", R.string.workspace_editor_find),
@@ -82,8 +83,7 @@ internal fun workspaceEditorToolbarOrder(stored: List<String>): List<WorkspaceEd
 internal fun workspaceEditorToolbarShown(stored: List<String>, hidden: List<String>): List<WorkspaceEditorToolbarItem> =
     workspaceEditorToolbarOrder(stored).filterNot { it.id in hidden }
 
-/** Buttons per row in multi-row mode; 18 puts every button of a Markdown chapter on one row. */
-internal val WORKSPACE_TOOLBAR_PER_ROW = 3..18
+internal val WORKSPACE_TOOLBAR_PER_ROW = 3..WorkspaceEditorToolbarItem.entries.size
 
 /**
  * Multi-row mode cuts the buttons in order into rows of [perRow] (clamped to [WORKSPACE_TOOLBAR_PER_ROW]),
@@ -107,6 +107,7 @@ internal class WorkspaceEditorToolbarActions(
     val formatKind: WorkspaceFormatKind?,
     val onTuiqiao: ((start: Int, end: Int) -> Unit)? = null,
     val onZaizao: ((start: Int, end: Int) -> Unit)? = null,
+    val onTranslate: (() -> Unit)? = null,
     val onFind: () -> Unit = {},
     val qubagu: WorkspaceEditorQubagu? = null,
     val onBeats: (() -> Unit)? = null,
@@ -117,6 +118,7 @@ internal class WorkspaceEditorToolbarActions(
     val onBeforeAction: () -> Unit = {},
     /** True while an embedded sub-editor holds pending un-flushed edits that flush into an undo step. */
     val hasPendingEdits: Boolean = false,
+    val onHistoryStep: ((redo: Boolean) -> Unit)? = null,
 ) {
     val locked: Boolean get() = qubagu?.active == true
 }
@@ -126,6 +128,7 @@ internal fun WorkspaceEditorToolbarItem.availableFor(actions: WorkspaceEditorToo
 } else when (this) {
     WorkspaceEditorToolbarItem.TUIQIAO -> actions.onTuiqiao != null
     WorkspaceEditorToolbarItem.ZAIZAO -> actions.onZaizao != null
+    WorkspaceEditorToolbarItem.TRANSLATE -> actions.onTranslate != null
     WorkspaceEditorToolbarItem.QUBAGU -> actions.qubagu != null
     WorkspaceEditorToolbarItem.BEATS -> actions.onBeats != null
     WorkspaceEditorToolbarItem.HISTORY -> actions.onHistory != null
@@ -191,7 +194,7 @@ private fun WorkspaceEditorToolbarButton(
         WorkspaceEditorToolbarItem.UNDO -> WorkspaceEditorToolbarTextButton(onClick = {
             actions.onBeforeAction()
             if (state.undoState.canUndo) {
-                state.undoState.undo()
+                actions.onHistoryStep?.invoke(false) ?: state.undoState.undo()
                 onEdited()
             }
         }, size, enabled = unlocked && (state.undoState.canUndo || actions.hasPendingEdits), fill = fill) { ToolbarLabel(label, fill) }
@@ -199,7 +202,7 @@ private fun WorkspaceEditorToolbarButton(
         WorkspaceEditorToolbarItem.REDO -> WorkspaceEditorToolbarTextButton(onClick = {
             actions.onBeforeAction()
             if (state.undoState.canRedo) {
-                state.undoState.redo()
+                actions.onHistoryStep?.invoke(true) ?: state.undoState.redo()
                 onEdited()
             }
         }, size, enabled = unlocked && state.undoState.canRedo, fill = fill) { ToolbarLabel(label, fill) }
@@ -235,6 +238,11 @@ private fun WorkspaceEditorToolbarButton(
                 ToolbarLabel(label, fill)
             }
         }
+
+        WorkspaceEditorToolbarItem.TRANSLATE -> WorkspaceEditorToolbarTextButton(onClick = {
+            actions.onBeforeAction()
+            actions.onTranslate?.invoke()
+        }, size, enabled = unlocked, fill = fill) { ToolbarLabel(label, fill) }
 
         WorkspaceEditorToolbarItem.FIND -> WorkspaceEditorToolbarTextButton(onClick = {
             actions.onBeforeAction()

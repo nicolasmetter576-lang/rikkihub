@@ -1,0 +1,26 @@
+<resources>
+  <string name="wc_active">临时覆盖</string>
+  <string name="wc_exclude">排除整段</string>
+  <string name="wc_undo">取消覆盖</string>
+  <string name="wc_cancel_all">取消所列覆盖</string>
+  <string name="wc_until">持续到手动取消，来源与历史请求保持原样。</string>
+  <string name="wc_unused">未带入</string>
+  <string name="wc_empty">没有符合条件的请求</string>
+  <string name="wc_open">定位来源</string>
+  <string name="wc_compare">对比</string>
+  <string name="wc_base">再选一条请求进行对比</string>
+  <string name="wc_identical">可核对的内容没有变化</string>
+  <string name="wc_unknown">记录不足，无法核对</string>
+  <string name="wc_raw">原始</string>
+  <string name="wc_read">阅读</string>
+  <string name="wc_export">脱敏导出</string>
+  <string name="wc_more">加载更多</string>
+  <string name="wc_settings">记录设置</string>
+  <string name="wc_latest">原文已更新</string>
+  <string name="wc_agy">AGY %1$s 可能无法提供完整的最终请求。RikkiHub 根据该版本适用的规则和本轮留存材料推测可还原的内容。</string>
+  <string name="wc_rebuilt">已重新还原 %1$d 条留存请求</string>
+  <string name="wc_selection">同一会话的其他角色</string>
+  <string name="wc_no_rules">暂无临时覆盖</string>
+  <string name="wc_origin">来源原文</string>
+  <string name="wc_filter">会话、角色或来源</string>
+</resources>

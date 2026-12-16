@@ -11,6 +11,8 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -156,7 +158,7 @@ fun BookTurnReviewPage(workspaceId: String, conversationId: String, messageId: S
         },
         containerColor = LocalFinishes.current.linen,
     ) { padding ->
-        Box(Modifier.fillMaxSize().padding(padding)) {
+        Box(Modifier.fillMaxSize().padding(padding).wrapContentWidth().widthIn(max = 880.dp)) {
             when {
                 state.loading -> CircularProgressIndicator(Modifier.align(Alignment.Center))
                 review == null -> Text(
