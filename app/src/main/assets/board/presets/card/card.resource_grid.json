@@ -130,7 +130,11 @@
               "else": "${params.inventoryBind}"
             },
             "filter": {
-              "kind": "item"
+              "$ifParam": "sourceMode",
+              "equals": "entities",
+              "then": {
+                "kind": "item"
+              }
             },
             "categories": "${params.categories}",
             "emptyText": "${params.emptyText}",

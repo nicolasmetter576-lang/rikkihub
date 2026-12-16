@@ -1,6 +1,6 @@
 {
-  "name": "Role-play",
-  "description": "Scene map, status bars, inventory and a clue card with pull-up mini canvas support.",
+  "name": "Role-play (classic)",
+  "description": "Original scene map, status strip and scripted clue card.",
   "guide": "This board follows a role-play scene. Keep its shape and update the values:\n- Scene header (`theme.header`) shows `location`, `time` and `weather` from state.\n- Scene map (background panel): keep `location` / `location_id` on the current place; add a place to `places` when the story reaches or names one, and a route to `routes` when the way between two places becomes known. Set `time` and `weather` from the story.\n- Status (pinned to the dock): `meters` are the protagonist's bars (value and max); move them only when the story says so. `conditions` are short tags such as injuries or moods; drop them when they end.\n- Inventory: what the protagonist carries now; add, use up and drop items as the story does.\n- Clue: the newest lead or open question in one or two lines; replace it when a better one appears.\nAdd a panel or a dedicated `tray:true` mini canvas only for something the story keeps coming back to, and keep the board compact.",
   "ops": [
     {

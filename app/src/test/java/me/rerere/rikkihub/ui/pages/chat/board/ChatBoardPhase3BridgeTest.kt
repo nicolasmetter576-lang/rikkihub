@@ -30,6 +30,7 @@ import me.rerere.rikkihub.data.board.BoardStateFilter
 import me.rerere.rikkihub.data.board.FileBoardAssetSource
 import me.rerere.rikkihub.data.board.MapEditSaveRequest
 import me.rerere.rikkihub.data.board.apply
+import me.rerere.rikkihub.data.db.dao.BoardBindingRow
 import me.rerere.rikkihub.data.db.dao.BoardDAO
 import me.rerere.rikkihub.data.db.dao.BoardHistoryRow
 import me.rerere.rikkihub.data.db.dao.BoardRevisionRefRow
@@ -657,6 +658,11 @@ class ChatBoardPhase3BridgeTest {
         override suspend fun upsertConversationBinding(binding: BoardConversationBindingEntity) { convBindings[binding.conversationId] = binding; tick.value++ }
         override suspend fun deleteConversationBinding(conversationId: String) { convBindings.remove(conversationId); tick.value++ }
         override fun observeConversationBindingCount(boardId: String): Flow<Int> = tick.map { convBindings.values.count { it.boardId == boardId } }
+        override suspend fun boardBindings(boardId: String) =
+            asstBindings.values.filter { it.boardId == boardId }.map { BoardBindingRow(it.assistantId, null) } +
+                convBindings.values.filter { it.boardId == boardId }.map { BoardBindingRow(it.conversationId, it.conversationId) }
+        override suspend fun referencesAsset(boardId: String, name: String) =
+            getAllRevisions(boardId).any { name in it.state || name in it.theme } || getAllBlobs(boardId).any { name in it.content }
         override fun observeAssistantBinding(assistantId: String): Flow<BoardAssistantBindingEntity?> = tick.map { asstBindings[assistantId] }
         override suspend fun getAssistantBinding(assistantId: String): BoardAssistantBindingEntity? = asstBindings[assistantId]
         override suspend fun upsertAssistantBinding(binding: BoardAssistantBindingEntity) { asstBindings[binding.assistantId] = binding; tick.value++ }

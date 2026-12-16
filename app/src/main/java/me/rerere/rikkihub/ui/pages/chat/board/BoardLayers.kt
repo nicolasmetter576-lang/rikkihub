@@ -29,6 +29,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
@@ -51,6 +52,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.Button
 import me.rerere.rikkihub.ui.components.ui.OutlinedTextField
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.ui.platform.LocalFocusManager
@@ -102,6 +104,10 @@ import androidx.compose.ui.layout.onPlaced
 import androidx.compose.ui.layout.positionOnScreen
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
+import androidx.core.view.WindowCompat
+import androidx.lifecycle.compose.LifecycleResumeEffect
+import me.rerere.rikkihub.utils.getActivity
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.stringResource
@@ -124,11 +130,13 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonObject
 import me.rerere.hugeicons.HugeIcons
+import me.rerere.hugeicons.stroke.Add01
 import me.rerere.hugeicons.stroke.ArrowDown01
 import me.rerere.hugeicons.stroke.ArrowExpand01
 import me.rerere.hugeicons.stroke.ArrowShrink01
 import me.rerere.hugeicons.stroke.Cancel01
 import me.rerere.hugeicons.stroke.Delete01
+import me.rerere.hugeicons.stroke.DashboardSquare02
 import me.rerere.hugeicons.stroke.PencilEdit01
 import me.rerere.hugeicons.stroke.Settings03
 import me.rerere.hugeicons.stroke.TransactionHistory
@@ -139,12 +147,16 @@ import me.rerere.rikkihub.data.board.BoardDiceBridge
 import me.rerere.rikkihub.data.board.BoardDockLayout
 import me.rerere.rikkihub.data.board.BoardDockStyle
 import me.rerere.rikkihub.data.board.BoardMediaGenNotice
+import me.rerere.rikkihub.data.board.BoardKind
+import me.rerere.rikkihub.data.board.WorkStatus
+import me.rerere.rikkihub.service.ChatService
 import me.rerere.rikkihub.data.board.BoardSafeCss
 import me.rerere.rikkihub.data.board.BoardTemplate
 import me.rerere.rikkihub.data.board.BoardTemplates
 import me.rerere.rikkihub.data.board.ResolvedBoardThemeVars
 import me.rerere.rikkihub.data.repository.BoardRepository
 import me.rerere.rikkihub.data.repository.BoardView
+import me.rerere.rikkihub.data.repository.boardKind
 import me.rerere.rikkihub.ui.components.ui.toast.ToastType
 import me.rerere.rikkihub.ui.context.LocalToaster
 import me.rerere.rikkihub.ui.theme.AppSpacing
@@ -541,7 +553,7 @@ fun BoardDock(
         }
     }
     val revealOf = { height: Float -> if (dockPx == null) 0f else ramp(ramp(height, handlePx, dockPx), 0f, 0.4f) }
-    val handleShown by remember(handlePx, dockPx) {
+    val handleShown by remember(board, handlePx, dockPx) {
         derivedStateOf { dockPx == null || board.sheetHeightPx.floatValue <= handlePx + 1f }
     }
     var handleDragging by remember { mutableStateOf(false) }
@@ -635,7 +647,7 @@ fun BoardDock(
                             boardPayload(view, BoardMode.DOCK, vars, labels, recentDice = recentDice, powerSaveMode = powerSave)
                         },
                         paused = false,
-                        updating = board.updating,
+                        updating = board.maintaining,
                         dockGestureCallbacks = dockCallbacks,
                         onMessage = { board.handle(it, BoardMode.DOCK, onFill, onSend, onCopy) },
                         modifier = Modifier
@@ -659,7 +671,7 @@ fun BoardDock(
                                 )
                         )
                         Box(Modifier.align(Alignment.TopEnd).padding(top = 3.dp, end = 4.dp)) {
-                            if (board.updating) UpdatingMark()
+                            if (board.maintaining) UpdatingMark()
                             else if (board.stale) StaleMark()
                             else if (dot) UpdateDot()
                         }
@@ -685,7 +697,7 @@ fun BoardDock(
                                 CircleShape,
                             )
                     )
-                    if (board.updating) UpdatingMark(Modifier.padding(start = 6.dp))
+                    if (board.maintaining) UpdatingMark(Modifier.padding(start = 6.dp))
                     else if (board.stale) StaleMark(Modifier.padding(start = 6.dp))
                     else if (dot) UpdateDot(Modifier.padding(start = 6.dp))
                 }
@@ -759,12 +771,17 @@ fun BoardSheetLayer(
         }
         shownBoardId = id
     }
-    LaunchedEffect(board.designedBoard, view?.board?.id, board.conversationId, imeVisible) {
+    LaunchedEffect(board.designedBoard, view?.board?.id, view?.revision?.id, board.conversationId, imeVisible) {
         val (conversationId, boardId) = board.designedBoard ?: return@LaunchedEffect
         if (conversationId != board.conversationId) board.designedBoard = null
         else if (boardId == view?.board?.id && !imeVisible) {
+            val panelId = board.pendingPanelId
+            if (panelId != null && view.snapshot.panels.none { it.id == panelId } && board.addedRevisionId != view.revision?.id) {
+                return@LaunchedEffect
+            }
             board.designedBoard = null
-            board.open()
+            board.addedRevisionId = null
+            board.showAddedPanel(board.panelDestination ?: BoardMode.FOCUS)
         }
     }
     LaunchedEffect(imeVisible, view?.settings?.dockCollapseWithIme) {
@@ -912,12 +929,12 @@ fun BoardSheetLayer(
         }
         LaunchedEffect(trayPx, dockBottomPx) { board.followOpenDetent() }
 
-        val visible by remember { derivedStateOf { board.sheetRaised } }
+        val visible by remember(board) { derivedStateOf { board.sheetRaised } }
         var trayKept by remember(view?.board?.id) { mutableStateOf(false) }
-        val trayWanted by remember {
+        val trayWanted by remember(board) {
             derivedStateOf { board.sheetRaised && !board.sheetSkipsTray && board.detents.any { it.first == BoardDetent.TRAY } }
         }
-        val focusWanted by remember {
+        val focusWanted by remember(board) {
             derivedStateOf {
                 val geometry = board.sheetGeometry()
                 board.detent == BoardDetent.FULL ||
@@ -1165,10 +1182,7 @@ private fun BoardTrayContent(
                     )
                 }
                 when {
-                    board.updating && board.solo -> TextButton(onClick = board::stopMaintenance) {
-                        Text(stringResource(R.string.stop))
-                    }
-                    board.updating -> UpdatingMark(Modifier.padding(end = 6.dp))
+                    board.maintaining -> BoardMaintenanceButton(board)
                     board.error != null -> Box(
                         Modifier
                             .size(28.dp)
@@ -1222,7 +1236,7 @@ private fun BoardTrayContent(
                     boardPayload(view, BoardMode.TRAY, vars, labels, trayView = trayView, recentDice = recentDice, powerSaveMode = powerSave)
                 },
                 paused = paused,
-                updating = board.updating,
+                updating = board.maintaining,
                 sheetPullDownCallbacks = pullDownCallbacks,
                 onMessage = { board.handle(it, BoardMode.TRAY, onFill, onSend, onCopy) },
                 modifier = Modifier.fillMaxSize().alpha(contentAlpha),
@@ -1297,6 +1311,17 @@ private fun BoardFocusContent(
     val resolvedTheme = view?.let { rememberBoardVars(it) }
     val focusBg = resolvedTheme?.nativeSurfaceColor("--rk-bg", MaterialTheme.colorScheme.background, hostIsDark)
         ?: MaterialTheme.colorScheme.background
+    if (pane == null && board.focusOpen) {
+        val root = LocalView.current
+        val window = root.context.getActivity()?.window
+        val darkIcons = focusBg.luminance() > 0.45f
+        if (window != null) LifecycleResumeEffect(root, darkIcons) {
+            val controller = WindowCompat.getInsetsController(window, root)
+            val previous = controller.isAppearanceLightStatusBars
+            controller.isAppearanceLightStatusBars = darkIcons
+            onPauseOrDispose { controller.isAppearanceLightStatusBars = previous }
+        }
+    }
     Box(
         Modifier
             .wrapContentWidth(Alignment.CenterHorizontally, unbounded = true)
@@ -1306,38 +1331,17 @@ private fun BoardFocusContent(
             .graphicsLayer { alpha = if (pane != null) 1f else board.sheetGeometry().focusAlpha }
             .background(focusBg),
     ) {
-        // Static dimmed ambient backdrop when the board declares a background panel (no real-time blur).
-        if (!LocalAmoledStrong.current && view != null && view.snapshot.panels.any { it.background }) {
-            val bgVars = resolvedTheme?.vars ?: MaterialTheme.colorScheme.boardVars()
-            val bgLabels = boardLabels()
-            BoardWebView(
-                payload = remember(view, bgVars) { boardPayload(view, BoardMode.BACKGROUND, bgVars, bgLabels) },
-                paused = true,
-                onMessage = {},
-                modifier = Modifier.fillMaxSize().alpha(0.18f),
-            )
-            Box(
-                Modifier
-                    .fillMaxSize()
-                    .background(
-                        Brush.verticalGradient(
-                            listOf(
-                                focusBg.copy(alpha = 0.45f),
-                                focusBg.copy(alpha = 0.72f),
-                            )
-                        )
-                    )
-            )
-        }
+        val editing = board.focusMapEditingActive
         Column(
             Modifier
                 .fillMaxSize()
                 .systemBarsPadding()
+                .then(if (editing) Modifier.imePadding() else Modifier)
                 .boardDoubleTap(enabled = board.focusOpen && board.floatPanelId == null && !board.focusMapEditingActive) { board.closeSheet() },
         ) {
             if (pane != null) {
-                if (view != null) BoardPaneTabs(board, pane, view)
-            } else {
+                if (view != null && !editing) BoardPaneTabs(board, pane, view)
+            } else if (!editing) {
                 // Tall enough that the grabber sits below the zone where the status bar takes a downward swipe for the
                 // notification shade (about 16dp under the bar on stock Android).
                 Box(
@@ -1358,14 +1362,17 @@ private fun BoardFocusContent(
                     )
                 }
             }
-            if (view != null && view.updatedElsewhere) {
+            if (!editing && view != null && view.updatedElsewhere) {
                 Banner(
                     text = stringResource(R.string.board_updated_elsewhere),
-                    action = stringResource(R.string.board_sync_here) to board::syncHere,
+                    action = stringResource(R.string.board_sync_here) to {
+                        board.pendingHistoryRevisionId = view.board.headRevisionId
+                        board.sheet = BoardSheet.HISTORY
+                    },
                     secondary = stringResource(R.string.board_dismiss) to board::dismissElsewhere,
                 )
             }
-            if (view != null && board.solo && board.canMaintain && !board.updating) {
+            if (!editing && view != null && board.solo && board.canMaintain && !board.updating && board.soloResultHere) {
                 val engine: CompanionEngine = koinInject()
                 val results by engine.soloResults.collectAsState()
                 val problems by engine.problems.collectAsState()
@@ -1377,7 +1384,7 @@ private fun BoardFocusContent(
                     val toaster = LocalToaster.current
                     val unavailable = stringResource(R.string.board_update_unavailable)
                     Banner(
-                        text = status,
+                        text = if (problem != null && problem.contains("Exception")) boardFailureText(problem, expanded = true) else status,
                         action = stringResource(R.string.board_dismiss) to { dismissed = true },
                         secondary = if (problem != null && !view.board.locked) {
                             stringResource(R.string.collab_retry) to {
@@ -1386,6 +1393,22 @@ private fun BoardFocusContent(
                         } else null,
                     )
                 }
+            }
+            if (!editing && board.canRetryDesign) {
+                val toaster = LocalToaster.current
+                val failed = stringResource(R.string.board_design_pending)
+                Banner(
+                    text = failed,
+                    action = stringResource(R.string.collab_retry) to {
+                        board.retryDesign(onUnavailable = { toaster.show(failed, type = ToastType.Error) }) {
+                            if (!board.solo) {
+                                board.closeSheet()
+                                onOpenSteward()
+                            }
+                        }
+                    },
+                    secondary = stringResource(R.string.board_edit) to { board.sheet = BoardSheet.EDIT },
+                )
             }
             board.error?.let { message ->
                 Banner(text = message, action = stringResource(R.string.board_dismiss) to { board.error = null })
@@ -1399,6 +1422,18 @@ private fun BoardFocusContent(
                             onOpenSteward()
                         },
                     )
+                } else if (view.snapshot.panels.isEmpty() && !editing && mode == BoardMode.FOCUS) {
+                    Column(Modifier.fillMaxWidth().padding(AppSpacing.sm)) {
+                        Text(stringResource(R.string.board_no_panels), style = MaterialTheme.typography.bodyMedium)
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            TextButton(onClick = { board.sheet = BoardSheet.CATALOG }) {
+                                Text(stringResource(R.string.board_add_panel))
+                            }
+                            TextButton(onClick = { board.sheet = BoardSheet.EDIT }) {
+                                Text(stringResource(R.string.board_edit))
+                            }
+                        }
+                    }
                 } else {
                     val vars = resolvedTheme?.vars ?: MaterialTheme.colorScheme.boardVars()
                     val labels = boardLabels()
@@ -1411,7 +1446,7 @@ private fun BoardFocusContent(
                                 boardPayload(view, mode, vars, labels, recentDice = recentDice, powerSaveMode = powerSave)
                             },
                             paused = pane?.visible == false,
-                            updating = board.updating,
+                            updating = board.maintaining,
                             sheetPullDownCallbacks = pullDownCallbacks,
                             onMessage = { message ->
                                 board.handle(message, mode, onFill, onSend, onCopy)
@@ -1436,68 +1471,43 @@ private fun BoardFocusContent(
                     }
                 }
             }
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .then(if (pane == null) Modifier.boardSheetDrag(board) else Modifier)
-                    .padding(horizontal = AppSpacing.xs, vertical = AppSpacing.xxs),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                if (pane == null) {
-                    IconButton(onClick = { board.closeSheet() }) {
-                        Icon(HugeIcons.Cancel01, contentDescription = stringResource(R.string.board_close))
+            if (!editing) {
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 52.dp)
+                        .then(if (pane == null) Modifier.boardSheetDrag(board) else Modifier)
+                        .padding(horizontal = AppSpacing.xs),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (pane == null) {
+                        IconButton(onClick = { board.closeSheet() }, modifier = Modifier.size(40.dp)) {
+                            Icon(HugeIcons.Cancel01, contentDescription = stringResource(R.string.board_close))
+                        }
                     }
-                }
-                if (view != null) {
-                    Row(
-                        Modifier.weight(1f).padding(horizontal = AppSpacing.xxs),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
+                    if (view != null) {
                         Text(
                             view.board.name,
                             style = MaterialTheme.typography.titleSmall,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f, fill = false),
+                            modifier = Modifier.weight(1f).padding(horizontal = 4.dp),
                         )
-                        if (board.solo && board.canMaintain && (!view.board.locked || board.updating)) {
-                            SoloMaintenanceButton(board)
-                        } else if (board.updating) {
-                            UpdatingMark(Modifier.padding(start = AppSpacing.xs))
-                            Text(
-                                stringResource(R.string.board_updating),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.padding(start = 4.dp),
-                            )
-                        } else if (board.stale && board.canMaintain) {
-                            val toaster = LocalToaster.current
-                            val unavailable = stringResource(R.string.board_update_unavailable)
-                            TextButton(
-                                onClick = { board.updateNow { toaster.show(unavailable, type = ToastType.Info) } },
-                                modifier = Modifier.padding(start = AppSpacing.xxs),
-                            ) {
-                                StaleMark()
-                                Text(
-                                    stringResource(R.string.board_stale),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    modifier = Modifier.padding(start = 4.dp),
-                                )
-                            }
+                        if (board.canMaintain) BoardMaintenanceButton(board)
+                        IconButton(onClick = { board.sheet = BoardSheet.CATALOG }, modifier = Modifier.size(42.dp)) {
+                            Icon(HugeIcons.Add01, contentDescription = stringResource(R.string.board_add_panel))
+                        }
+                        IconButton(onClick = { board.sheet = BoardSheet.HISTORY }, modifier = Modifier.size(42.dp)) {
+                            Icon(HugeIcons.TransactionHistory, contentDescription = stringResource(R.string.board_history))
+                        }
+                        IconButton(onClick = { board.sheet = BoardSheet.EDIT }, modifier = Modifier.size(42.dp)) {
+                            Icon(HugeIcons.PencilEdit01, contentDescription = stringResource(R.string.board_edit))
+                        }
+                        IconButton(onClick = { board.sheet = BoardSheet.SETTINGS }, modifier = Modifier.size(42.dp)) {
+                            Icon(HugeIcons.Settings03, contentDescription = stringResource(R.string.board_settings))
                         }
                     }
-                    IconButton(onClick = { board.sheet = BoardSheet.HISTORY }) {
-                        Icon(HugeIcons.TransactionHistory, contentDescription = stringResource(R.string.board_history))
-                    }
-                    IconButton(onClick = { board.sheet = BoardSheet.EDIT }) {
-                        Icon(HugeIcons.PencilEdit01, contentDescription = stringResource(R.string.board_edit))
-                    }
-                    IconButton(onClick = { board.sheet = BoardSheet.SETTINGS }) {
-                        Icon(HugeIcons.Settings03, contentDescription = stringResource(R.string.board_settings))
-                    }
-                } else {
-                    Spacer(Modifier.weight(1f))
                 }
             }
         }
@@ -1557,26 +1567,58 @@ private fun Banner(text: String, action: Pair<String, () -> Unit>, secondary: Pa
 }
 
 @Composable
-internal fun SoloMaintenanceButton(board: ChatBoard) {
+internal fun BoardMaintenanceButton(board: ChatBoard) {
     val toaster = LocalToaster.current
-    val unavailable = stringResource(R.string.board_update_unavailable)
-    TextButton(
-        enabled = !board.requesting,
-        onClick = {
-            if (board.updating) board.stopMaintenance()
-            else board.updateNow { toaster.show(unavailable, type = ToastType.Error) }
+    val context = LocalContext.current
+    val work = koinInject<ChatService>().work
+    val maintenance = board.maintenance
+    val locked = board.view?.board?.locked == true
+    val shared = maintenance?.activity?.sharedRequest == true
+    val waiting = maintenance?.task?.status in setOf(
+        WorkStatus.PAUSED, WorkStatus.INTERRUPTED, WorkStatus.UNKNOWN, WorkStatus.SLEEPING,
+    )
+    val label = when {
+        waiting || shared -> R.string.board_label_details
+        maintenance?.queued == true -> R.string.board_withdraw
+        maintenance != null -> R.string.stop
+        else -> R.string.collab_update
+    }
+    val message = stringResource(R.string.board_update_unavailable)
+    Box(
+        Modifier.width(60.dp).height(44.dp).clickable {
+            when {
+                shared || waiting -> {
+                    board.sheet = null
+                    if (maintenance?.task != null) board.selectedWork = maintenance.task
+                    else board.showSharedRequest = true
+                }
+                maintenance != null -> board.stopMaintenance(work) {
+                    toaster.show(context.getString(R.string.work_conflict), type = ToastType.Warning)
+                }
+                locked -> toaster.show(context.getString(R.string.board_locked_hint), onClick = { board.sheet = BoardSheet.SETTINGS })
+                board.requesting -> toaster.show(context.getString(R.string.work_queue))
+                else -> board.updateNow { toaster.show(message, type = ToastType.Error) }
+            }
         },
+        contentAlignment = Alignment.Center,
     ) {
-        if (board.updating) UpdatingMark() else if (board.stale) StaleMark()
-        Text(
-            stringResource(if (board.updating) R.string.stop else R.string.collab_update),
-            style = MaterialTheme.typography.labelMedium,
-            modifier = Modifier.padding(start = 4.dp),
-        )
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+            if (board.maintaining) UpdatingMark() else if (board.stale) StaleMark()
+            Text(
+                stringResource(label), maxLines = 1, overflow = TextOverflow.Ellipsis,
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.primary.copy(alpha = if (locked && maintenance == null) 0.48f else 1f),
+            )
+        }
     }
 }
 
-/** Start a board for this chat or pick one from the library; [onPicked] runs after a choice is made. */
+private class BoardChoice(
+    val title: String,
+    val design: Boolean,
+    val apply: (keepCurrent: Boolean) -> Unit,
+)
+
 @Composable
 internal fun BoardCreatePane(
     board: ChatBoard,
@@ -1586,62 +1628,149 @@ internal fun BoardCreatePane(
     val repository: BoardRepository = koinInject()
     val library by repository.observePersistentBoards().collectAsState(initial = emptyList())
     val templates by rememberBoardTemplates()
+    val view = board.view
+    val current = view?.board
+    val currentName = board.settingsNameDraft?.trim()?.takeIf { it.isNotEmpty() } ?: current?.name.orEmpty()
     val defaultName = stringResource(R.string.board_default_name)
-    val focusManager = LocalFocusManager.current
+    val focus = LocalFocusManager.current
+    val mode = board.designMode
+    val context = LocalContext.current
+    val toaster = LocalToaster.current
+    var requirements by rememberSaveable(board.conversationId.toString(), mode) { mutableStateOf("") }
+    var choice by remember(board, current?.id) { mutableStateOf<BoardChoice?>(null) }
+    var deleting by remember(board) { mutableStateOf<BoardTemplate?>(null) }
+    val busy = board.requesting || board.saving
+    fun select(title: String, design: Boolean = false, apply: (Boolean) -> Unit) {
+        if (busy) return
+        focus.clearFocus()
+        if (current == null) apply(true) else choice = BoardChoice(title, design, apply)
+    }
+    fun unavailable() {
+        if (board.designBoardCreated) {
+            onPicked()
+        } else {
+            toaster.show(context.getString(R.string.board_design_unavailable), type = ToastType.Error)
+        }
+    }
+    val designTitle = stringResource(when (mode) {
+        CollaborationMode.SOLO -> R.string.collab_design
+        CollaborationMode.FUSION -> R.string.board_design_specialist
+        CollaborationMode.TRINE -> R.string.board_design
+    })
+    fun design() = select(designTitle, design = true) {
+        board.designConversationBoard(
+            name = defaultName, requirements = requirements, expected = view,
+            onUnavailable = ::unavailable,
+            onReady = {
+                onPicked()
+                if (mode != CollaborationMode.SOLO) onDesigned()
+            },
+        )
+    }
+
+    val selected = choice
+    if (selected != null && current != null) {
+        val onlyHere = current.boardKind == BoardKind.CONVERSATION
+        var confirmDelete by remember(selected) { mutableStateOf(false) }
+        BackHandler(enabled = !busy) { choice = null }
+        Column(Modifier.fillMaxWidth().padding(horizontal = AppSpacing.sm, vertical = AppSpacing.xs)) {
+            Text(selected.title, style = MaterialTheme.typography.titleMedium)
+            Text(
+                stringResource(when {
+                    confirmDelete -> R.string.board_replace_warning
+                    onlyHere -> R.string.board_keep_explanation
+                    view.inherited -> R.string.board_replace_inherited
+                    else -> R.string.board_replace_persistent
+                }, currentName),
+                style = MaterialTheme.typography.bodyMedium,
+                modifier = Modifier.padding(vertical = AppSpacing.sm),
+            )
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End, verticalAlignment = Alignment.CenterVertically) {
+                TextButton(onClick = { choice = null }, enabled = !busy) { Text(stringResource(R.string.cancel)) }
+                if (confirmDelete) {
+                    TextButton(onClick = { selected.apply(false) }, enabled = !busy) {
+                        Text(stringResource(R.string.board_replace_delete), color = MaterialTheme.colorScheme.error)
+                    }
+                } else {
+                    Button(onClick = { selected.apply(true) }, enabled = !busy) {
+                        if (busy) UpdatingMark()
+                        Text(stringResource(when {
+                            onlyHere && selected.design -> R.string.board_keep_design
+                            onlyHere -> R.string.board_keep_switch
+                            selected.design -> R.string.board_start_design
+                            else -> R.string.board_replace_use
+                        }))
+                    }
+                }
+            }
+            if (onlyHere && !selected.design && !confirmDelete) {
+                HorizontalDivider(Modifier.padding(top = AppSpacing.sm))
+                TextButton(onClick = { confirmDelete = true }, enabled = !busy) {
+                    Text(stringResource(R.string.board_replace_delete), color = MaterialTheme.colorScheme.error)
+                }
+            }
+        }
+        return
+    }
+    deleting?.let { template ->
+        val users by produceState<List<String>?>(null, template.id) { value = repository.templateUsers(template.id) }
+        AlertDialog(
+            onDismissRequest = { deleting = null },
+            title = { Text(stringResource(R.string.board_delete_template)) },
+            text = {
+                Column {
+                    Text(stringResource(R.string.board_template_delete_warning, template.name))
+                    val affected = users
+                    if (affected == null) UpdatingMark()
+                    else if (affected.isNotEmpty()) {
+                        LazyColumn(Modifier.heightIn(max = 164.dp)) {
+                            items(affected) { Text(it, style = MaterialTheme.typography.bodyMedium) }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(enabled = users != null, onClick = { board.deleteTemplate(template.id); deleting = null }) {
+                    Text(stringResource(R.string.delete), color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = { TextButton(onClick = { deleting = null }) { Text(stringResource(R.string.cancel)) } },
+        )
+    }
     LazyColumn(
-        modifier = Modifier.fillMaxSize().imePadding().padding(horizontal = AppSpacing.md),
+        modifier = Modifier.fillMaxWidth().heightIn(max = 480.dp).imePadding().padding(horizontal = AppSpacing.sm),
         verticalArrangement = Arrangement.spacedBy(AppSpacing.xs),
     ) {
-        item {
-            Spacer(Modifier.height(AppSpacing.lg))
-            Text(stringResource(R.string.board_none_title), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-            Text(
-                stringResource(R.string.board_none_hint) + "\n" + stringResource(R.string.board_enter_hint),
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            Spacer(Modifier.height(AppSpacing.sm))
-            val toaster = LocalToaster.current
-            val unavailable = stringResource(R.string.board_design_unavailable)
-            if (board.canMaintain) {
-                val mode = board.designMode
-                var requirements by rememberSaveable(board.conversationId.toString(), mode) { mutableStateOf("") }
-                fun design() {
-                    if (board.requesting) return
-                    focusManager.clearFocus()
-                    board.designConversationBoard(
-                        name = defaultName,
-                        requirements = requirements,
-                        onUnavailable = { toaster.show(unavailable, type = ToastType.Error) },
-                        onReady = {
-                            onPicked()
-                            if (mode != CollaborationMode.SOLO) onDesigned()
-                        },
-                    )
-                }
+        if (current != null) {
+            item {
+                Text(
+                    stringResource(R.string.board_switch_current, currentName),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+        if (board.canMaintain) {
+            item {
                 if (mode == CollaborationMode.SOLO) {
                     OutlinedTextField(
                         value = requirements,
                         onValueChange = { requirements = it },
                         label = { Text(stringResource(R.string.collab_design_requirements)) },
                         modifier = Modifier.fillMaxWidth(),
-                        enabled = !board.requesting,
+                        enabled = !busy,
                         singleLine = true,
                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
                         keyboardActions = KeyboardActions(onSend = { design() }),
                     )
-                    Spacer(Modifier.height(AppSpacing.xs))
                 }
                 Surface(
                     shape = RoundedCornerShape(10.dp),
                     color = MaterialTheme.colorScheme.primaryContainer,
-                    modifier = Modifier.fillMaxWidth().clickable(enabled = !board.requesting, onClick = ::design),
+                    modifier = Modifier.fillMaxWidth().clickable(enabled = !busy, onClick = ::design),
                 ) {
                     Column(Modifier.padding(AppSpacing.sm)) {
-                        Text(
-                            stringResource(if (mode == CollaborationMode.TRINE) R.string.board_design else R.string.collab_design),
-                            style = MaterialTheme.typography.titleSmall,
-                        )
+                        Text(designTitle, style = MaterialTheme.typography.titleSmall)
                         Text(
                             stringResource(when (mode) {
                                 CollaborationMode.SOLO -> R.string.collab_design_solo
@@ -1650,49 +1779,67 @@ internal fun BoardCreatePane(
                             }),
                             style = MaterialTheme.typography.bodySmall,
                         )
-                        if (board.requesting) CircularProgressIndicator(Modifier.size(16.dp))
+                        if (board.requesting) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                UpdatingMark()
+                                Text(stringResource(R.string.board_design_progress), Modifier.padding(start = 6.dp))
+                            }
+                        }
                     }
                 }
             }
-            Spacer(Modifier.height(AppSpacing.xs))
-            Text(stringResource(R.string.board_create_conversation), style = MaterialTheme.typography.labelLarge)
+        }
+        if (current == null) {
+            item {
+                TextButton(onClick = { board.sheet = BoardSheet.CATALOG }, enabled = !busy) {
+                    Icon(HugeIcons.Add01, null, Modifier.size(18.dp))
+                    Text(stringResource(R.string.board_from_panel))
+                }
+            }
         }
         items(templates, key = { "template:" + it.id }) { template ->
-            Surface(
-                shape = RoundedCornerShape(10.dp),
-                color = MaterialTheme.colorScheme.secondaryContainer,
-                modifier = Modifier.fillMaxWidth().clickable { board.createConversationBoard(defaultName, template); onPicked() },
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f).padding(AppSpacing.sm)) {
-                        Text(template.name, style = MaterialTheme.typography.titleSmall)
-                        if (template.description.isNotEmpty()) {
-                            Text(template.description, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
+            Row(
+                Modifier.fillMaxWidth().clickable(enabled = !busy) {
+                    select(template.name) { keep ->
+                        board.createConversationBoard(defaultName, template, keep, view, onPicked)
                     }
-                    if (template.id.startsWith(BoardTemplates.USER_PREFIX)) {
-                        IconButton(onClick = { board.deleteTemplate(template.id) }) {
-                            Icon(HugeIcons.Delete01, contentDescription = stringResource(R.string.board_delete_template))
-                        }
+                }.padding(vertical = AppSpacing.xs),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text(template.name, style = MaterialTheme.typography.titleSmall)
+                    if (template.description.isNotBlank()) {
+                        Text(template.description, style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     }
                 }
+                if (template.id.startsWith(BoardTemplates.USER_PREFIX)) {
+                    IconButton(onClick = { deleting = template }, enabled = !busy) {
+                        Icon(HugeIcons.Delete01, contentDescription = stringResource(R.string.board_delete_template))
+                    }
+                }
+            }
+        }
+        item {
+            BoardBlueprintRows(board) { name, guide, plan ->
+                select(name) { keep -> board.createFromPlan(name, plan, guide, keep, view, onPicked) }
             }
         }
         if (library.isNotEmpty()) {
-            item {
-                Spacer(Modifier.height(AppSpacing.xs))
-                Text(stringResource(R.string.board_pick_library), style = MaterialTheme.typography.labelLarge)
-            }
+            item { Text(stringResource(R.string.board_pick_library), style = MaterialTheme.typography.labelLarge) }
             items(library, key = { it.id }) { entity ->
-                Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = MaterialTheme.colorScheme.surfaceContainer,
-                    modifier = Modifier.fillMaxWidth().clickable { board.bindPersistent(entity.id); onPicked() },
+                val active = entity.id == current?.id
+                Row(
+                    Modifier.fillMaxWidth().heightIn(min = 42.dp).clickable(enabled = !busy && !active) {
+                        select(entity.name) { keep -> board.bindPersistent(entity, keep, view, onPicked) }
+                    }, verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(entity.name, modifier = Modifier.padding(AppSpacing.sm), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(entity.name, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    if (active) Text(stringResource(R.string.board_history_current), style = MaterialTheme.typography.labelMedium)
                 }
             }
         }
+        item { Spacer(Modifier.height(AppSpacing.sm)) }
     }
 }
 
@@ -1718,7 +1865,12 @@ fun BoardFloatWindow(
     if (board.inPane != inPane) return
     val panelId = board.floatPanelId ?: return
     val view = board.view ?: return
-    val panel = view.displayPanels().firstOrNull { it.id == panelId } ?: run { board.floatPanelId = null; return }
+    val panel = view.displayPanels().firstOrNull { it.id == panelId }
+    val initialTitle = remember(board, view.board.id, panelId) { panel?.title.orEmpty() }
+    if (panel == null && !board.floatMapEditingActive) {
+        LaunchedEffect(panelId) { board.floatPanelId = null }
+        return
+    }
     DisposableEffect(panelId) {
         onDispose { onBoundsChange(null) }
     }
@@ -1730,11 +1882,14 @@ fun BoardFloatWindow(
         }
     }
     val density = LocalDensity.current
-    var maximized by rememberSaveable(panelId) { mutableStateOf(false) }
-    var offset by remember(panelId) { mutableStateOf(Offset.Zero) } // dp
+    var maximizeWindow by rememberSaveable(panelId) { mutableStateOf(false) }
+    val maximized = maximizeWindow || board.floatMapEditingActive
+    var offset by remember(panelId) { mutableStateOf(Offset(12f, 24f)) } // dp
     var widthDp by rememberSaveable(panelId) { mutableStateOf(320f) }
     var heightDp by rememberSaveable(panelId) { mutableStateOf(300f) }
-    BoxWithConstraints(Modifier.fillMaxSize().systemBarsPadding()) {
+    BoxWithConstraints(
+        Modifier.fillMaxSize().systemBarsPadding().then(if (board.floatMapEditingActive) Modifier.imePadding() else Modifier)
+    ) {
         val maxW = maxWidth.value
         val maxH = maxHeight.value
         val minW = minOf(maxW, 200f)
@@ -1776,24 +1931,34 @@ fun BoardFloatWindow(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        panel.title,
+                        panel?.title ?: initialTitle,
                         fontSize = 13.sp,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f),
                     )
-                    IconButton(onClick = { maximized = !maximized }, modifier = Modifier.size(32.dp)) {
+                    if (!inPane && !board.floatMapEditingActive) {
+                        IconButton(onClick = {
+                            board.floatPanelId = null
+                            board.panelDestination = BoardMode.FOCUS
+                            board.pendingPanelId = panelId
+                            board.open()
+                        }, modifier = Modifier.size(36.dp)) {
+                            Icon(HugeIcons.DashboardSquare02, stringResource(R.string.board_tray_fullscreen), Modifier.size(17.dp))
+                        }
+                    }
+                    IconButton(onClick = { maximizeWindow = !maximized }, enabled = !board.floatMapEditingActive, modifier = Modifier.size(32.dp)) {
                         Icon(
                             if (maximized) HugeIcons.ArrowShrink01 else HugeIcons.ArrowExpand01,
-                            contentDescription = stringResource(R.string.board_expand),
+                            contentDescription = stringResource(if (maximized) R.string.board_float_restore else R.string.board_float_maximize),
                             modifier = Modifier.size(16.dp),
                         )
                     }
                     IconButton(onClick = {
                         if (board.floatMapEditingActive) board.floatMapEditorBackTrigger++ else board.floatPanelId = null
                     }, modifier = Modifier.size(32.dp)) {
-                        Icon(HugeIcons.Cancel01, contentDescription = stringResource(R.string.board_close), modifier = Modifier.size(16.dp))
+                        Icon(HugeIcons.Cancel01, contentDescription = stringResource(R.string.board_float_close), modifier = Modifier.size(16.dp))
                     }
                 }
                 Box(Modifier.weight(1f).fillMaxWidth()) {
@@ -1807,7 +1972,7 @@ fun BoardFloatWindow(
                             boardPayload(view, BoardMode.FLOAT, vars, labels, panelId, recentDice = recentDice, powerSaveMode = powerSave)
                         },
                         paused = inPane && board.tabletHost?.visible != true,
-                        updating = board.updating,
+                        updating = board.maintaining,
                         onMessage = { board.handle(it, BoardMode.FLOAT, onFill, onSend, onCopy) },
                         pendingMapTarget = board.pendingMapTarget?.takeIf { it.panelId == null || it.panelId == panelId },
                         onMapTargetHandled = { board.pendingMapTarget = null },
@@ -1822,7 +1987,7 @@ fun BoardFloatWindow(
                                 board.floatPanelId = null
                             }
                         },
-                        modifier = Modifier.fillMaxSize(),
+                        modifier = Modifier.fillMaxSize().padding(bottom = if (maximized) 0.dp else 20.dp),
                     )
                     if (!maximized) {
                         // Resize from the bottom-right corner.

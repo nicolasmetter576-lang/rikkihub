@@ -387,6 +387,30 @@ private fun StewardFeedRow(text: String, onCopy: (String) -> Unit, roleChange: B
     }
 }
 
+private val boardErrorCode = Regex("""(?i)\b(?:HTTP(?:/\d(?:\.\d)?)?\s*|status[ :=]+)([45]\d\d)\b""")
+
+@Composable
+internal fun boardFailureText(error: String, expanded: Boolean): String {
+    val status = boardErrorCode.find(error)?.groupValues?.get(1)
+    val reason = when {
+        status == "401" || status == "403" -> R.string.board_error_auth
+        status == "429" -> R.string.board_error_limit
+        error.contains("timeout", true) || error.contains("timed out", true) -> R.string.chat_generation_network_timeout
+        error.contains("ConnectException") || error.contains("UnknownHostException") ||
+            error.contains("failed to connect", true) || error.contains("SocketException") -> R.string.board_error_connect
+        else -> R.string.board_steward_status_failed
+    }
+    val heading = stringResource(reason)
+    if (!expanded) return heading
+    val suggestion = when (reason) {
+        R.string.board_error_auth -> R.string.board_error_auth_help
+        R.string.board_error_connect, R.string.chat_generation_network_timeout -> R.string.board_error_network_help
+        R.string.board_error_limit -> null
+        else -> R.string.collab_status_reply_failed
+    }
+    return listOfNotNull(heading, status?.let { "HTTP $it" }, suggestion?.let { stringResource(it) }).joinToString(" · ")
+}
+
 @Composable
 private fun StewardUserRow(
     text: String,
@@ -397,6 +421,8 @@ private fun StewardUserRow(
     onOpenInbox: () -> Unit = {},
 ) {
     val pending = inboxItem != null
+    val button = source == CompanionEngine.Source.BUTTON.name && !pending
+    var reveal by rememberSaveable(text) { mutableStateOf(false) }
     val status = inboxItem?.materialStatus()
     val sourceLabel = when (source) {
         CompanionEngine.Source.DIRECT_ROUTE.name -> stringResource(R.string.collab_material_tag)
@@ -443,10 +469,13 @@ private fun StewardUserRow(
             ) {
                 SelectionContainer {
                     Text(
-                        text = text,
+                        text = if (!button || reveal) text else stringResource(
+                            if (text.contains("设计看板")) R.string.board_request_design else R.string.board_request_update
+                        ) + " ›",
                         style = MaterialTheme.typography.bodyMedium,
                         color = paper?.ink ?: if (pending) colors.onSurface else colors.onPrimaryContainer,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        modifier = Modifier.then(if (button) Modifier.clickable { reveal = !reveal } else Modifier)
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
                     )
                 }
             }
@@ -546,18 +575,40 @@ private fun StewardReplyRow(
                 }
             }
         }
-        ProvideTextStyle(MaterialTheme.typography.bodyMedium) {
+        val (errors, parts) = remember(item.message) {
+            item.message.parts.partition { it is UIMessagePart.Text && it.metadata?.get("steward_error") == JsonPrimitive(true) }
+        }
+        if (parts.isNotEmpty()) ProvideTextStyle(MaterialTheme.typography.bodyMedium) {
             MessagePartsBlock(
                 assistant = assistant,
                 role = MessageRole.ASSISTANT,
                 model = model,
-                parts = item.message.parts,
+                parts = parts,
                 annotations = item.message.annotations,
                 loading = loading,
                 isCliSession = isAgy,
             )
         }
-        val copyable = remember(item.message) { item.message.toText().trim() }
+        val problem = errors.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text }
+        var expanded by rememberSaveable(item.key) { mutableStateOf(false) }
+        val incomplete = item.status == CompanionEngine.STATUS_STOPPED || item.status == CompanionEngine.STATUS_INTERRUPTED
+        val diagnostic = when {
+            problem.isEmpty() -> ""
+            incomplete -> statusBadge?.first.orEmpty()
+            else -> boardFailureText(problem, expanded = true)
+        }
+        if (problem.isNotEmpty() && !incomplete) {
+            Text(
+                boardFailureText(problem, expanded = false) + " · " + stringResource(R.string.board_label_details),
+                modifier = Modifier.clickable { expanded = !expanded }.padding(vertical = 6.dp),
+                color = MaterialTheme.colorScheme.error,
+            )
+            if (expanded) SelectionContainer { Text(diagnostic, style = MaterialTheme.typography.bodySmall) }
+        }
+        val reply = remember(item.message) { item.message.copy(parts = parts) }
+        val copyable = remember(reply, diagnostic) {
+            listOf(reply.toText().trim(), diagnostic).filter { it.isNotBlank() }.joinToString("\n")
+        }
         if (!loading && (copyable.isNotEmpty() || onContinue != null)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 if (copyable.isNotEmpty()) {
@@ -571,11 +622,11 @@ private fun StewardReplyRow(
                     }
                 }
                 val tablet = me.rerere.rikkihub.ui.context.LocalTablet.current
-                if (tablet?.editor != null && item.status != CompanionEngine.STATUS_RUNNING && copyable.isNotEmpty()) {
+                if (tablet?.editor != null && item.status != CompanionEngine.STATUS_RUNNING && reply.toText().isNotBlank()) {
                     var selecting by remember(item.message.id) { mutableStateOf(false) }
                     TextButton(onClick = { selecting = true }) { Text(stringResource(R.string.tablet_write)) }
                     if (selecting) me.rerere.rikkihub.ui.components.message.ReplySelection(
-                        tablet, item.message, assistant,
+                        tablet, reply, assistant,
                     ) { selecting = false }
                 }
                 if (onContinue != null && statusBadge != null) {

@@ -2097,12 +2097,16 @@
     return pathSvg;
   }
 
+  function playerMarkers(grid, layer, markers) {
+    return markers.filter(function (m) { return m.hidden !== true && !isMarkerFogged(grid, layer, m); });
+  }
+
   function buildUnitsLayer(api, ctx, n, grid, layer, layers, onLayer, currentMarker, W, H, v, reveal, opts) {
     var layerUnits = api.el("div", "rk-map2-units");
     var visible = [];
     onLayer.forEach(function (m) {
       if (m.hidden === true && !reveal) return;
-      if (!reveal && isMarkerFogged(grid, layer, m)) return;
+      if (!reveal && !opts.previewFog && isMarkerFogged(grid, layer, m)) return;
       visible.push(m);
     });
 
@@ -2142,7 +2146,7 @@
           fanX = fixed(Math.cos(a) * fanRadius);
           fanY = fixed(Math.sin(a) * fanRadius);
         }
-        var fogged = reveal && isMarkerFogged(grid, layer, m);
+        var fogged = (reveal || opts.previewFog) && isMarkerFogged(grid, layer, m);
         layerUnits.appendChild(unitButton(api, ctx, n, m, p, W, H, v, list.length >= 5 && !open ? list.length - 1 : 0, k, m === currentMarker, fanX, fanY, fogged, layers, opts));
       });
     });
@@ -2194,6 +2198,7 @@
     }
 
     var interactive = mode === "focus" || mode === "tray" || mode === "float";
+    if (api.isPreview && api.isPreview()) editorMod = null;
     var boardId = typeof api.getBoardId === "function" ? api.getBoardId() : "";
 
     function openLayerById(targetLayerId, returnCrumb) {
@@ -2314,11 +2319,12 @@
         });
         bar.appendChild(b);
       });
-      root.appendChild(bar);
     }
 
     var gridVisible = !v.gridOff && !(activeLayer.grid && activeLayer.grid.visible === false);
-    var built = getCachedTerrain(api, ctx.panelId, path, activeLayer, grid, gridVisible, reveal, editing);
+    // Only the terrain already available to this editor may show through a newly painted fog layer.
+    var previewPlayer = !!(edState && edState.previewPlayer);
+    var built = getCachedTerrain(api, ctx.panelId, path, activeLayer, grid, gridVisible, editing ? !previewPlayer : reveal, editing);
     var W = built.W, H = built.H;
 
     var vp = api.el("div", "rk-map2-vp");
@@ -2330,7 +2336,7 @@
     var terrainEl = editing ? built.svg : built.svg.cloneNode(true);
     stage.appendChild(terrainEl);
 
-    var pathSvg = buildPathsSvg(api, grid, W, H, onLayer, edState ? edState.paths : units.paths);
+    var pathSvg = buildPathsSvg(api, grid, W, H, previewPlayer ? playerMarkers(grid, activeLayer, onLayer) : onLayer, edState ? edState.paths : units.paths);
     if (pathSvg) stage.appendChild(pathSvg);
 
     var previewSvg = null, previewG = null;
@@ -2341,8 +2347,9 @@
       stage.appendChild(previewSvg);
     }
 
-    var builtUnits = buildUnitsLayer(api, ctx, n, grid, activeLayer, layers, onLayer, current, W, H, v, reveal, {
+    var builtUnits = buildUnitsLayer(api, ctx, n, grid, activeLayer, layers, onLayer, current, W, H, v, reveal && !previewPlayer, {
       editing: editing,
+      previewFog: editing && !previewPlayer,
       selectedId: edState && edState.selectedMarkerId
     });
     var unitsWrap = builtUnits.el;
@@ -2410,10 +2417,14 @@
           previewSvg: previewSvg,
           previewG: previewG,
           unitsWrap: unitsWrap,
-          refreshCanvas: function (nextDraftLayer, nextMarkers, nextCurrentId, nextSelectedId, paths) {
+          fit: function () {
+            v.zoom = 1; v.tx = 0; v.ty = 0;
+            applyView(vp, stage, v, true);
+          },
+          refreshCanvas: function (nextDraftLayer, nextMarkers, nextCurrentId, nextSelectedId, paths, player) {
             var nextGrid = parseGrid(nextDraftLayer);
             var nextGV = !v.gridOff && !(nextDraftLayer.grid && nextDraftLayer.grid.visible === false);
-            var nextBuilt = buildTerrain(api, nextDraftLayer, nextGrid, nextGV, api.isRevealHidden());
+            var nextBuilt = buildTerrain(api, nextDraftLayer, nextGrid, nextGV, !player);
             var nW = nextBuilt.W, nH = nextBuilt.H;
             if (nW !== liveStage.W || nH !== liveStage.H) {
               liveStage.W = nW; liveStage.H = nH;
@@ -2431,12 +2442,13 @@
             liveStage.terrainEl = nextBuilt.svg;
             var nextOnLayer = (nextMarkers || []).filter(function (m) { return (m.layer != null ? m.layer : firstId) === layerId; });
             var nextCur = nextCurrentId != null ? nextOnLayer.filter(function (m) { return m.id === nextCurrentId; })[0] : null;
-            var nextPaths = buildPathsSvg(api, nextGrid, nW, nH, nextOnLayer, paths);
+            var nextPaths = buildPathsSvg(api, nextGrid, nW, nH, player ? playerMarkers(nextGrid, nextDraftLayer, nextOnLayer) : nextOnLayer, paths);
             if (liveStage.pathSvg && liveStage.pathSvg.parentNode === stage) stage.removeChild(liveStage.pathSvg);
             liveStage.pathSvg = nextPaths;
             if (nextPaths) stage.insertBefore(nextPaths, liveStage.previewSvg);
-            var nextUnits = buildUnitsLayer(api, ctx, n, nextGrid, nextDraftLayer, layers, nextOnLayer, nextCur, nW, nH, v, api.isRevealHidden(), {
+            var nextUnits = buildUnitsLayer(api, ctx, n, nextGrid, nextDraftLayer, layers, nextOnLayer, nextCur, nW, nH, v, api.isRevealHidden() && !player, {
               editing: true,
+              previewFog: !player,
               selectedId: nextSelectedId
             });
             if (liveStage.unitsWrap && liveStage.unitsWrap.parentNode === stage) {
@@ -2445,9 +2457,17 @@
               stage.appendChild(nextUnits.el);
             }
             liveStage.unitsWrap = nextUnits.el;
+            alignUnits();
             return { grid: nextGrid, W: nW, H: nH };
           }
         };
+        function alignUnits() {
+          var m = meetMetrics(vp.clientWidth, vp.clientHeight, liveStage.W, liveStage.H);
+          var style = liveStage.unitsWrap.style;
+          style.left = style.right = fixed(m.ox) + "px";
+          style.top = style.bottom = fixed(m.oy) + "px";
+        }
+        gestureOpts.onResize = alignUnits;
         gestureOpts.editor = editorMod.mount(root, {
           panelId: ctx.panelId,
           nodePath: path,
@@ -2489,7 +2509,10 @@
         var sel = !measureActive && v.selected != null ? visibleUnits.filter(function (m) { return m.id === v.selected; })[0] : null;
         if (sel) root.appendChild(unitCard(api, ctx, n, sel, current, grid, activeLayer, layers, visibleUnits, v, drillInto));
 
-        vp.appendChild(mapTools(api, v, vp, stage, n, editorMod, beginEditForLayer));
+        var header = api.el("div", "rk-map2-header");
+        if (bar) header.appendChild(bar);
+        header.appendChild(mapTools(api, v, vp, stage, n, editorMod, beginEditForLayer));
+        root.insertBefore(header, vp);
       }
 
       attachGestures(vp, stage, v, api, gestureOpts);
@@ -2509,12 +2532,9 @@
         layers.forEach(function (l) { if (!target && l.id === (hit.layer != null ? hit.layer : firstId)) target = l; });
         target = target || layer;
         var g = parseGrid(target), sz = canvasSize(g), q = markerPoint(g, hit);
-        var z = Math.max(v.zoom, 1.6), w = vp.clientWidth || 300, h = vp.clientHeight || 200;
-        v.layer = target.id; v.selected = hit.id; v.fan = null; v.measure = null; v.zoom = z;
-        var pct = worldToStagePct(q[0], q[1], sz[0], sz[1], w, h);
-        v.tx = w / 2 - (pct[0] / 100) * w * z;
-        v.ty = h / 2 - (pct[1] / 100) * h * z;
-        clampView(v, w, h);
+        if (!reveal && (hit.hidden === true || isMarkerFogged(g, target, hit))) return false;
+        v.layer = target.id; v.selected = hit.id; v.fan = null; v.measure = null;
+        focusPoint(vp, v, q[0] / sz[0], q[1] / sz[1]);
         v.pulse = hit.id; v.pulseAt = Date.now();
         api.uiSet("view", v, true);
         return true;
@@ -2653,6 +2673,7 @@
         }
         if (extra > 0) { v.fan = cellKey; v.selected = null; }
         else v.selected = v.selected === m.id ? null : m.id;
+        if (extra > 0 || v.selected != null) focusPoint(b.closest(".rk-map2-vp"), v, p[0] / W, p[1] / H);
         api.uiSet("view", v, true);
       });
     }
@@ -2685,14 +2706,14 @@
       enterBtn.addEventListener("click", function (ev) { ev.stopPropagation(); drillInto(childTarget); });
       acts.appendChild(enterBtn);
     }
-    if (m.entityId != null) {
+    if (m.entityId != null && !(api.isPreview && api.isPreview())) {
       var prof = api.el("button", "rk-btn ghost", api.label("details", "Profile"));
       prof.type = "button";
       prof.addEventListener("click", function (ev) { ev.stopPropagation(); api.openEntityCard(String(m.entityId)); });
       acts.appendChild(prof);
     }
     var action = m.action || (n.action ? { fill: n.action.fill, label: n.action.label } : null);
-    if (action && api.hasAction(action)) {
+    if (action && api.hasAction(action) && !(api.isPreview && api.isPreview())) {
       var actx = { state: ctx.state, item: Object.assign({}, m, { label: unitLabel(api, m) }) };
       var go = api.el("button", "rk-btn", api.interp(action.label || "↵", actx));
       go.type = "button";
@@ -2731,6 +2752,8 @@
           chip.addEventListener("click", function (ev) {
             ev.stopPropagation();
             v.selected = o.id;
+            var pt = markerPoint(grid, o), size = canvasSize(grid);
+            focusPoint(pop.parentNode.querySelector(".rk-map2-vp"), v, pt[0] / size[0], pt[1] / size[1]);
             api.uiSet("view", v, true);
           });
           pres.appendChild(chip);
@@ -2771,6 +2794,7 @@
     measBtn.type = "button";
     measBtn.setAttribute("aria-label", api.label("mapMeasure", "测距"));
     measBtn.appendChild(toolIcon(api, "M3 17L17 3l4 4L7 21H3v-4zM13 7l2 2M10 10l1.5 1.5M7 13l2 2"));
+    measBtn.appendChild(api.el("span", null, api.label("mapMeasure", "测距")));
     measBtn.addEventListener("click", function (ev) {
       ev.stopPropagation();
       if (v.measure && v.measure.on) v.measure = null;
@@ -2787,6 +2811,7 @@
       editBtn.type = "button";
       editBtn.setAttribute("aria-label", api.label("mapEdit", "编辑"));
       editBtn.appendChild(toolIcon(api, "M12 20h9M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4z"));
+      editBtn.appendChild(api.el("span", null, api.label("mapEdit", "编辑")));
       editBtn.addEventListener("click", function (ev) {
         ev.stopPropagation();
         onStartEdit();
@@ -2799,14 +2824,23 @@
   // ---------- zoom, pan & unified gesture state machine (10-15) ----------
   var MIN_ZOOM = 0.6, MAX_ZOOM = 3.5;
 
+  function focusPoint(vp, v, x, y) {
+    var w = vp.clientWidth, h = vp.clientHeight;
+    v.zoom = Math.max(v.zoom, 1.8);
+    v.tx = w * (0.5 - v.zoom * clamp(x, 0, 1));
+    v.ty = h * (0.5 - v.zoom * clamp(y, 0, 1));
+    v.width = w; v.height = h;
+  }
+
   function clampView(v, w, h) {
     if (v.zoom <= 1) {
       v.tx = (w - w * v.zoom) / 2;
       v.ty = (h - h * v.zoom) / 2;
       return;
     }
-    v.tx = clamp(v.tx, w - w * v.zoom, 0);
-    v.ty = clamp(v.ty, h - h * v.zoom, 0);
+    // Even an edge marker can sit under the centre of the viewport.
+    v.tx = clamp(v.tx, w * (0.5 - v.zoom), w / 2);
+    v.ty = clamp(v.ty, h * (0.5 - v.zoom), h / 2);
   }
 
   function applyView(vp, stage, v, isEditing) {
@@ -2830,6 +2864,21 @@
     var g = null;
     var waitAllUp = false;
     var lastTouchAt = 0;
+    var observer;
+    if (typeof ResizeObserver !== "undefined") {
+      observer = new ResizeObserver(function () {
+        var w = vp.clientWidth, h = vp.clientHeight;
+        if (!w || !h) return;
+        if (v.width && v.height) {
+          v.tx *= w / v.width; v.ty *= h / v.height;
+        }
+        v.width = w; v.height = h;
+        clampView(v, w, h);
+        if (opts.onResize) opts.onResize();
+        applyView(vp, stage, v, editingNow());
+      });
+      observer.observe(vp);
+    }
 
     function editingNow() { return !!(opts.isEditing && opts.isEditing()); }
     function measuringNow() { return !!(opts.isMeasuring && opts.isMeasuring()); }
@@ -2843,7 +2892,7 @@
     }
     function markGestured() {
       vp._gestured = true;
-      setTimeout(function () { vp._gestured = false; }, 350);
+      // The next physical press clears this, without swallowing a quick deliberate tap.
     }
     function abortActive() {
       if (g && g.mode === "edit" && opts.editor && typeof opts.editor.cancelStroke === "function") {
@@ -2876,6 +2925,7 @@
 
     vp.addEventListener("touchstart", function (e) {
       lastTouchAt = Date.now();
+      vp._gestured = false;
       if (ignoreTarget(e.target)) return;
       if (e.touches.length >= 2) {
         startPinch(e);
@@ -2884,19 +2934,36 @@
       if (e.touches.length !== 1) return;
       if (waitAllUp) return;
       var t = e.touches[0];
-      if (editingNow() && opts.editor) {
+      if (editingNow() && opts.editor && !opts.editor.panning()) {
         if (e.cancelable) e.preventDefault();
         var wp = clientToWorld(vp, v, opts.W, opts.H, t.clientX, t.clientY);
         g = { mode: "edit", p0: pt(t), lastWp: wp, moved: false };
         if (typeof opts.editor.onPointerDown === "function") opts.editor.onPointerDown(wp, e);
-      } else if (v.zoom > 1.02) {
-        g = { mode: "pan", p0: pt(t), tx0: v.tx, ty0: v.ty, w: vp.clientWidth || opts.W || 300, h: vp.clientHeight || opts.H || 200, moved: false, clientX: t.clientX, clientY: t.clientY };
+      } else if (v.zoom > 1.02 || !measuringNow()) {
+        g = { mode: "pan", p0: pt(t), z0: v.zoom, tx0: v.tx, ty0: v.ty, w: vp.clientWidth, h: vp.clientHeight, moved: false, clientX: t.clientX, clientY: t.clientY };
       } else if (measuringNow()) {
         g = { mode: "tap", p0: pt(t), moved: false, clientX: t.clientX, clientY: t.clientY };
       } else {
         g = null;
       }
     }, { passive: false });
+
+    function panTo(p, e) {
+      var dx = p[0] - g.p0[0], dy = p[1] - g.p0[1];
+      if (!g.moved && Math.hypot(dx, dy) < 6) return;
+      if (!g.moved && v.zoom <= 1.02) {
+        if (!editingNow() && Math.abs(dx) < Math.abs(dy)) { g = null; return; }
+        v.zoom = 1.25;
+        g.tx0 = g.p0[0] - (g.p0[0] - g.tx0) * v.zoom / g.z0;
+        g.ty0 = g.p0[1] - (g.p0[1] - g.ty0) * v.zoom / g.z0;
+      }
+      g.moved = true;
+      v.tx = g.tx0 + dx; v.ty = g.ty0 + dy;
+      stage.classList.add("moving");
+      if (e.cancelable) e.preventDefault();
+      clampView(v, g.w, g.h);
+      applyView(vp, stage, v, editingNow());
+    }
 
     vp.addEventListener("touchmove", function (e) {
       lastTouchAt = Date.now();
@@ -2920,14 +2987,7 @@
         g.moved = true; g.lastWp = wp;
         if (typeof opts.editor.onPointerMove === "function") opts.editor.onPointerMove(wp, e);
       } else if (g.mode === "pan") {
-        var p = pt(t);
-        if (!g.moved && Math.hypot(p[0] - g.p0[0], p[1] - g.p0[1]) < 6) return;
-        g.moved = true;
-        v.tx = g.tx0 + p[0] - g.p0[0]; v.ty = g.ty0 + p[1] - g.p0[1];
-        stage.classList.add("moving");
-        if (e.cancelable) e.preventDefault();
-        clampView(v, g.w, g.h);
-        applyView(vp, stage, v, editingNow());
+        panTo(pt(t), e);
       } else if (g.mode === "tap") {
         var tp = pt(t);
         if (Math.hypot(tp[0] - g.p0[0], tp[1] - g.p0[1]) > 10) g.moved = true;
@@ -2993,15 +3053,25 @@
     var mouseDown = false;
     vp.addEventListener("mousedown", function (e) {
       if (Date.now() - lastTouchAt < 500 || e.button !== 0 || ignoreTarget(e.target)) return;
-      if (editingNow() && opts.editor) {
+      vp._gestured = false;
+      if (editingNow() && opts.editor && !opts.editor.panning()) {
         mouseDown = true;
         var wp = clientToWorld(vp, v, opts.W, opts.H, e.clientX, e.clientY);
         g = { mode: "edit", lastWp: wp, moved: false };
         if (typeof opts.editor.onPointerDown === "function") opts.editor.onPointerDown(wp, e);
+      } else if (v.zoom > 1.02 || editingNow()) {
+        mouseDown = true;
+        g = { mode: "pan", p0: pt(e), tx0: v.tx, ty0: v.ty, z0: v.zoom, w: vp.clientWidth, h: vp.clientHeight };
       }
     });
     vp.addEventListener("mousemove", function (e) {
-      if (!mouseDown || !g || g.mode !== "edit" || !opts.editor) return;
+      if (!mouseDown || !g) return;
+      if (g.mode === "pan") {
+        if (!e.buttons) { mouseDown = false; abortActive(); return; }
+        panTo(pt(e), e);
+        return;
+      }
+      if (g.mode !== "edit" || !opts.editor) return;
       var wp = clientToWorld(vp, v, opts.W, opts.H, e.clientX, e.clientY);
       g.moved = true; g.lastWp = wp;
       if (typeof opts.editor.onPointerMove === "function") opts.editor.onPointerMove(wp, e);
@@ -3009,6 +3079,13 @@
     vp.addEventListener("mouseup", function (e) {
       if (!mouseDown) return;
       mouseDown = false;
+      if (g && g.mode === "pan") {
+        var dragged = g.moved;
+        g = null;
+        stage.classList.remove("moving");
+        if (dragged) markGestured();
+        return;
+      }
       if (g && g.mode === "edit" && opts.editor && typeof opts.editor.onPointerUp === "function") {
         opts.editor.onPointerUp(clientToWorld(vp, v, opts.W, opts.H, e.clientX, e.clientY), e);
       }
@@ -3016,11 +3093,17 @@
       markGestured();
     });
     vp.addEventListener("click", function (e) {
-      if (editingNow() || vp._gestured || ignoreTarget(e.target)) return;
-      if (measuringNow() && opts.onMeasureTap && (!e.target || !e.target.closest || !e.target.closest(".rk-map2-unit"))) {
+      if (vp._gestured && e.detail) { e.preventDefault(); e.stopPropagation(); return; }
+      if (editingNow() || ignoreTarget(e.target) || e.target.closest("button, .rk-map-pop")) return;
+      if (measuringNow() && opts.onMeasureTap) {
         opts.onMeasureTap(clientToWorld(vp, v, opts.W, opts.H, e.clientX, e.clientY), e);
+      } else if (!measuringNow()) {
+        var point = pt(e);
+        focusPoint(vp, v, (point[0] - v.tx) / (v.zoom * vp.clientWidth), (point[1] - v.ty) / (v.zoom * vp.clientHeight));
+        applyView(vp, stage, v, false);
+        api.uiSet("view", v, false);
       }
-    });
+    }, true);
 
     if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
       var onVis = function () { if (typeof document === "undefined" || document.hidden) abortActive(); };
@@ -3029,12 +3112,21 @@
         document.addEventListener("visibilitychange", onVis);
       }
       vp._cleanupGestures = function () {
+        if (observer) observer.disconnect();
         window.removeEventListener("blur", abortActive);
         if (typeof document !== "undefined" && typeof document.removeEventListener === "function") {
           document.removeEventListener("visibilitychange", onVis);
         }
       };
     }
+  }
+
+  function attachLegacy(vp, stage, v, api) {
+    attachGestures(vp, stage, v, api, {});
+    applyView(vp, stage, v, false);
+    return function (marker) {
+      focusPoint(vp, v, numOr(marker.x, 50) / 100, numOr(marker.y, 50) / 100);
+    };
   }
 
   function openTarget(panelId, layerId, returnCrumb) {
@@ -3086,6 +3178,7 @@
   window.rkBoardMap = Object.freeze({
     geo: geo,
     render: render,
+    attachLegacy: attachLegacy,
     openTarget: openTarget
   });
 })();

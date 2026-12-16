@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="board_media_close">이미지 닫기</string>
+    <string name="board_media_reset">원래 크기</string>
+    <string name="board_media_gallery">갤러리에 저장</string>
+    <string name="board_media_write_failed">이미지를 저장할 수 없어요. 저장 공간을 확인하고 다시 시도하세요.</string>
+    <string name="board_media_missing">이미지를 표시할 수 없어요. 이 보드에 원본이 있는지 확인하세요.</string>
+</resources>

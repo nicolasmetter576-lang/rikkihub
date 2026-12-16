@@ -1,0 +1,843 @@
+{
+  "name": "Role-play",
+  "description": "Explore two editable map layers, profiles, status, inventory and clues. Swipe up for quick access.",
+  "guide": "Follow the story. Keep location, time and weather in the scene header. Use _map_units.map for markers, paths, layer and current on the two editable layers of map. Keep user drawings. Link people to _entities by entityId. Update meters, conditions, inventory and clue (name, code, desc) from events in the conversation. The quick tray shares this state. Preserve user edits.",
+  "ops": [
+    {
+      "op": "theme.set",
+      "value": {
+        "dockStyle": "card",
+        "header": {
+          "title": "location",
+          "subtitle": [
+            "time",
+            "weather"
+          ]
+        }
+      }
+    },
+    {
+      "op": "panel.add",
+      "id": "map",
+      "title": "Scene map",
+      "type": "component",
+      "content": {
+        "type": "map",
+        "version": 2,
+        "editable": true,
+        "iconPack": "core-map-v1",
+        "action": {
+          "label": "Go here",
+          "fill": "Go to {{item.label}}"
+        },
+        "layers": [
+          {
+            "id": "1F",
+            "label": "Ground",
+            "cols": 20,
+            "rows": 14,
+            "worldBounds": {
+              "width": 480,
+              "height": 336
+            },
+            "grid": {
+              "type": "free",
+              "cellSize": 24,
+              "visible": true,
+              "snap": true,
+              "snapSubdiv": 2,
+              "coordLabels": false,
+              "opacity": 0.21
+            },
+            "scale": {
+              "perCell": 5,
+              "unit": "m"
+            },
+            "vectors": [
+              {
+                "id": "park",
+                "kind": "polygon",
+                "points": [
+                  [
+                    0,
+                    12
+                  ],
+                  [
+                    220,
+                    12
+                  ],
+                  [
+                    232,
+                    192
+                  ],
+                  [
+                    88,
+                    244
+                  ],
+                  [
+                    0,
+                    209
+                  ]
+                ],
+                "fill": "ok-soft",
+                "pattern": "foliage"
+              },
+              {
+                "id": "lake",
+                "kind": "ellipse",
+                "center": [
+                  383,
+                  65
+                ],
+                "rx": 90,
+                "ry": 50,
+                "fill": "info-soft",
+                "pattern": "water"
+              },
+              {
+                "id": "avenue",
+                "kind": "bezier",
+                "points": [
+                  [
+                    0,
+                    304
+                  ],
+                  [
+                    123,
+                    252
+                  ],
+                  [
+                    240,
+                    204
+                  ],
+                  [
+                    341,
+                    211
+                  ],
+                  [
+                    480,
+                    267
+                  ]
+                ],
+                "stroke": "var(--rk-muted)",
+                "strokeWidth": 12
+              },
+              {
+                "id": "trail",
+                "kind": "bezier",
+                "points": [
+                  [
+                    125,
+                    250
+                  ],
+                  [
+                    176,
+                    189
+                  ],
+                  [
+                    158,
+                    106
+                  ],
+                  [
+                    66,
+                    42
+                  ],
+                  [
+                    0,
+                    55
+                  ]
+                ],
+                "stroke": "var(--rk-muted)",
+                "strokeWidth": 8
+              },
+              {
+                "id": "rim",
+                "kind": "ellipse",
+                "center": [
+                  158,
+                  105
+                ],
+                "rx": 62,
+                "ry": 62,
+                "fill": "warn-soft",
+                "stroke": "var(--rk-warn)",
+                "strokeWidth": 4
+              },
+              {
+                "id": "rim_inner",
+                "kind": "ellipse",
+                "center": [
+                  158,
+                  105
+                ],
+                "rx": 48,
+                "ry": 48,
+                "stroke": "var(--rk-warn)",
+                "strokeWidth": 2
+              },
+              {
+                "id": "cabin",
+                "kind": "rect",
+                "x": 314,
+                "y": 166,
+                "width": 88,
+                "height": 68,
+                "rx": 4,
+                "pattern": "wood",
+                "fill": "warn-soft",
+                "borderPreset": "wall"
+              },
+              {
+                "id": "spoke_0",
+                "kind": "polyline",
+                "points": [
+                  [
+                    158,
+                    105
+                  ],
+                  [
+                    220,
+                    105
+                  ]
+                ],
+                "stroke": "var(--rk-warn)",
+                "strokeWidth": 1
+              },
+              {
+                "id": "car_0",
+                "kind": "ellipse",
+                "center": [
+                  220,
+                  105
+                ],
+                "rx": 6,
+                "ry": 6,
+                "fill": "var(--rk-warn)"
+              },
+              {
+                "id": "spoke_1",
+                "kind": "polyline",
+                "points": [
+                  [
+                    158,
+                    105
+                  ],
+                  [
+                    212,
+                    136
+                  ]
+                ],
+                "stroke": "var(--rk-warn)",
+                "strokeWidth": 1
+              },
+              {
+                "id": "car_1",
+                "kind": "ellipse",
+                "center": [
+                  212,
+                  136
+                ],
+                "rx": 6,
+                "ry": 6,
+                "fill": "var(--rk-warn)"
+              },
+              {
+                "id": "spoke_2",
+                "kind": "polyline",
+                "points": [
+                  [
+                    158,
+                    105
+                  ],
+                  [
+                    189,
+                    159
+                  ]
+                ],
+                "stroke": "var(--rk-warn)",
+                "strokeWidth": 1
+              },
+              {
+                "id": "car_2",
+                "kind": "ellipse",
+                "center": [
+                  189,
+                  159
+                ],
+                "rx": 6,
+                "ry": 6,
+                "fill": "var(--rk-warn)"
+              },
+              {
+                "id": "spoke_3",
+                "kind": "polyline",
+                "points": [
+                  [
+                    158,
+                    105
+                  ],
+                  [
+                    158,
+                    167
+                  ]
+                ],
+                "stroke": "var(--rk-warn)",
+                "strokeWidth": 1
+              },
+              {
+                "id": "car_3",
+                "kind": "ellipse",
+                "center": [
+                  158,
+                  167
+                ],
+                "rx": 6,
+                "ry": 6,
+                "fill": "var(--rk-warn)"
+              },
+              {
+                "id": "spoke_4",
+                "kind": "polyline",
+                "points": [
+                  [
+                    158,
+                    105
+                  ],
+                  [
+                    127,
+                    159
+                  ]
+                ],
+                "stroke": "var(--rk-warn)",
+                "strokeWidth": 1
+              },
+              {
+                "id": "car_4",
+                "kind": "ellipse",
+                "center": [
+                  127,
+                  159
+                ],
+                "rx": 6,
+                "ry": 6,
+                "fill": "var(--rk-warn)"
+              },
+              {
+                "id": "spoke_5",
+                "kind": "polyline",
+                "points": [
+                  [
+                    158,
+                    105
+                  ],
+                  [
+                    104,
+                    136
+                  ]
+                ],
+                "stroke": "var(--rk-warn)",
+                "strokeWidth": 1
+              },
+              {
+                "id": "car_5",
+                "kind": "ellipse",
+                "center": [
+                  104,
+                  136
+                ],
+                "rx": 6,
+                "ry": 6,
+                "fill": "var(--rk-warn)"
+              },
+              {
+                "id": "spoke_6",
+                "kind": "polyline",
+                "points": [
+                  [
+                    158,
+                    105
+                  ],
+                  [
+                    96,
+                    105
+                  ]
+                ],
+                "stroke": "var(--rk-warn)",
+                "strokeWidth": 1
+              },
+              {
+                "id": "car_6",
+                "kind": "ellipse",
+                "center": [
+                  96,
+                  105
+                ],
+                "rx": 6,
+                "ry": 6,
+                "fill": "var(--rk-warn)"
+              },
+              {
+                "id": "spoke_7",
+                "kind": "polyline",
+                "points": [
+                  [
+                    158,
+                    105
+                  ],
+                  [
+                    104,
+                    74
+                  ]
+                ],
+                "stroke": "var(--rk-warn)",
+                "strokeWidth": 1
+              },
+              {
+                "id": "car_7",
+                "kind": "ellipse",
+                "center": [
+                  104,
+                  74
+                ],
+                "rx": 6,
+                "ry": 6,
+                "fill": "var(--rk-warn)"
+              },
+              {
+                "id": "spoke_8",
+                "kind": "polyline",
+                "points": [
+                  [
+                    158,
+                    105
+                  ],
+                  [
+                    127,
+                    51
+                  ]
+                ],
+                "stroke": "var(--rk-warn)",
+                "strokeWidth": 1
+              },
+              {
+                "id": "car_8",
+                "kind": "ellipse",
+                "center": [
+                  127,
+                  51
+                ],
+                "rx": 6,
+                "ry": 6,
+                "fill": "var(--rk-warn)"
+              },
+              {
+                "id": "spoke_9",
+                "kind": "polyline",
+                "points": [
+                  [
+                    158,
+                    105
+                  ],
+                  [
+                    158,
+                    43
+                  ]
+                ],
+                "stroke": "var(--rk-warn)",
+                "strokeWidth": 1
+              },
+              {
+                "id": "car_9",
+                "kind": "ellipse",
+                "center": [
+                  158,
+                  43
+                ],
+                "rx": 6,
+                "ry": 6,
+                "fill": "var(--rk-warn)"
+              },
+              {
+                "id": "spoke_10",
+                "kind": "polyline",
+                "points": [
+                  [
+                    158,
+                    105
+                  ],
+                  [
+                    189,
+                    51
+                  ]
+                ],
+                "stroke": "var(--rk-warn)",
+                "strokeWidth": 1
+              },
+              {
+                "id": "car_10",
+                "kind": "ellipse",
+                "center": [
+                  189,
+                  51
+                ],
+                "rx": 6,
+                "ry": 6,
+                "fill": "var(--rk-warn)"
+              },
+              {
+                "id": "spoke_11",
+                "kind": "polyline",
+                "points": [
+                  [
+                    158,
+                    105
+                  ],
+                  [
+                    212,
+                    74
+                  ]
+                ],
+                "stroke": "var(--rk-warn)",
+                "strokeWidth": 1
+              },
+              {
+                "id": "car_11",
+                "kind": "ellipse",
+                "center": [
+                  212,
+                  74
+                ],
+                "rx": 6,
+                "ry": 6,
+                "fill": "var(--rk-warn)"
+              }
+            ]
+          },
+          {
+            "id": "2F",
+            "label": "Upper level",
+            "cols": 20,
+            "rows": 14,
+            "worldBounds": {
+              "width": 480,
+              "height": 336
+            },
+            "grid": {
+              "type": "free",
+              "cellSize": 24,
+              "visible": true,
+              "snap": true,
+              "snapSubdiv": 2,
+              "coordLabels": false,
+              "opacity": 0.21
+            },
+            "scale": {
+              "perCell": 5,
+              "unit": "m"
+            },
+            "vectors": [
+              {
+                "id": "platform",
+                "kind": "rect",
+                "x": 84,
+                "y": 64,
+                "width": 312,
+                "height": 209,
+                "rx": 10,
+                "fill": "surface-2",
+                "pattern": "tile",
+                "borderPreset": "wall"
+              },
+              {
+                "id": "stairs",
+                "kind": "rect",
+                "x": 96,
+                "y": 214,
+                "width": 69,
+                "height": 47,
+                "pattern": "stairs",
+                "fill": "accent-soft"
+              },
+              {
+                "id": "railing",
+                "kind": "polyline",
+                "points": [
+                  [
+                    98,
+                    83
+                  ],
+                  [
+                    376,
+                    83
+                  ],
+                  [
+                    376,
+                    258
+                  ]
+                ],
+                "borderPreset": "dashed"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "op": "panel.add",
+      "id": "status",
+      "title": "Status",
+      "type": "component",
+      "pinned": true,
+      "content": {
+        "type": "column",
+        "gap": 10,
+        "children": [
+          {
+            "type": "list",
+            "bind": "meters",
+            "item": {
+              "type": "bar",
+              "label": "{{item.label}}",
+              "bind": "item.value",
+              "maxBind": "item.max",
+              "format": "{value} / {max}",
+              "editField": true
+            }
+          },
+          {
+            "type": "tags",
+            "bind": "conditions"
+          }
+        ]
+      },
+      "dock": {
+        "type": "list",
+        "bind": "meters",
+        "layout": "row",
+        "scroll": "x",
+        "gap": 9,
+        "item": {
+          "type": "text",
+          "text": "{{item.label}} {{item.value}} / {{item.max}}"
+        }
+      }
+    },
+    {
+      "op": "panel.add",
+      "id": "items",
+      "title": "Inventory",
+      "type": "component",
+      "content": {
+        "type": "items",
+        "bind": "inventory"
+      }
+    },
+    {
+      "op": "panel.add",
+      "id": "clue",
+      "title": "Clue",
+      "type": "component",
+      "collapsed": false,
+      "content": {
+        "type": "column",
+        "gap": 5,
+        "children": [
+          {
+            "type": "text",
+            "bind": "clue.name",
+            "style": "title"
+          },
+          {
+            "type": "text",
+            "bind": "clue.code",
+            "style": "muted small"
+          },
+          {
+            "type": "text",
+            "bind": "clue.desc"
+          }
+        ]
+      }
+    },
+    {
+      "op": "panel.add",
+      "id": "quick",
+      "type": "component",
+      "tray": true,
+      "title": "Quick view",
+      "content": {
+        "type": "column",
+        "gap": 8,
+        "children": [
+          {
+            "type": "row",
+            "gap": 6,
+            "wrap": true,
+            "children": [
+              {
+                "type": "chip",
+                "bind": "location"
+              },
+              {
+                "type": "button",
+                "label": "{{_entities.keeper.name}}",
+                "openEntity": "keeper",
+                "style": "ghost"
+              }
+            ]
+          },
+          {
+            "type": "text",
+            "bind": "clue.desc"
+          },
+          {
+            "type": "items",
+            "bind": "inventory"
+          }
+        ]
+      },
+      "collapsed": true
+    },
+    {
+      "op": "state.set",
+      "value": {
+        "time": "23:47",
+        "weather": "Drizzle",
+        "location": "Plaza gate",
+        "meters": [
+          {
+            "label": "Stamina",
+            "value": 82,
+            "max": 100,
+            "id": "stamina"
+          },
+          {
+            "label": "Sanity",
+            "value": 64,
+            "max": 100,
+            "id": "sanity"
+          },
+          {
+            "label": "Minutes left",
+            "value": 13,
+            "max": 60,
+            "id": "time"
+          }
+        ],
+        "conditions": [
+          "Soaked",
+          "Alert"
+        ],
+        "inventory": [
+          {
+            "name": "Flashlight",
+            "icon": "🔦",
+            "desc": "The battery is running low."
+          },
+          {
+            "name": "Old key",
+            "icon": "🗝️",
+            "desc": "A number 7 is carved into the bow."
+          },
+          {
+            "name": "Coins",
+            "icon": "🪙",
+            "count": 3,
+            "desc": "They fit the ride machines."
+          }
+        ],
+        "clue": {
+          "name": "Half a ticket",
+          "code": "No. 013",
+          "desc": "On the back: only the matching half lets you leave."
+        },
+        "_map_units": {
+          "map": {
+            "markers": [
+              {
+                "id": "gate",
+                "label": "Plaza gate",
+                "x": 125,
+                "y": 252,
+                "layer": "1F",
+                "desc": "Where you came in. The iron gate is half open.",
+                "kind": "place",
+                "icon": "core-map-v1/place_door"
+              },
+              {
+                "id": "wheel",
+                "label": "Ferris wheel",
+                "x": 158,
+                "y": 105,
+                "layer": "1F",
+                "desc": "Stopped. The light at the top is still on.",
+                "kind": "place",
+                "icon": "core-map-v1/sig_star",
+                "childMap": "2F"
+              },
+              {
+                "id": "office",
+                "label": "Office",
+                "x": 358,
+                "y": 198,
+                "layer": "1F",
+                "desc": "A radio plays by the window.",
+                "kind": "place",
+                "icon": "core-map-v1/place_store"
+              },
+              {
+                "id": "deck",
+                "label": "Lookout",
+                "x": 244,
+                "y": 144,
+                "layer": "2F",
+                "desc": "You can see the whole park from here.",
+                "kind": "place",
+                "icon": "core-map-v1/place_tower"
+              },
+              {
+                "id": "keeper",
+                "entityId": "keeper",
+                "layer": "1F",
+                "x": 267,
+                "y": 146,
+                "icon": "core-map-v1/unit_guard",
+                "kind": "actor"
+              },
+              {
+                "id": "lake",
+                "kind": "place",
+                "label": "Mirror Lake",
+                "icon": "core-map-v1/place_water",
+                "x": 383,
+                "y": 53,
+                "layer": "1F"
+              }
+            ],
+            "current": "gate",
+            "layer": "1F",
+            "paths": [
+              {
+                "from": "gate",
+                "to": "wheel"
+              },
+              {
+                "from": "gate",
+                "to": "office"
+              }
+            ]
+          }
+        },
+        "_entities": {
+          "keeper": {
+            "id": "keeper",
+            "kind": "actor",
+            "name": "Keeper",
+            "summary": "The night keeper carries a ring of brass keys.",
+            "icon": "core-map-v1/unit_guard"
+          }
+        }
+      }
+    }
+  ]
+}

@@ -31,7 +31,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
-import me.rerere.rikkihub.ui.components.ui.AlertDialog
 import me.rerere.rikkihub.ui.components.ui.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ColorScheme
@@ -43,7 +42,6 @@ import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import me.rerere.rikkihub.ui.components.ui.OutlinedButton
-import me.rerere.rikkihub.ui.components.ui.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -56,7 +54,13 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.saveable.rememberSaveable
+import me.rerere.hugeicons.stroke.ArrowLeft01
+import me.rerere.rikkihub.data.board.BoardSnapshot
+import me.rerere.rikkihub.data.repository.BoardView
+import me.rerere.rikkihub.data.repository.decodeLayout
+import me.rerere.rikkihub.data.repository.decodeSettings
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -100,12 +104,10 @@ import me.rerere.hugeicons.stroke.Delete01
 import me.rerere.hugeicons.stroke.Share01
 import me.rerere.rikkihub.AppScope
 import me.rerere.rikkihub.R
-import me.rerere.rikkihub.data.board.BoardApplyTarget
 import me.rerere.rikkihub.data.board.BoardAssetOrigin
 import me.rerere.rikkihub.data.board.BoardBlueprintSpec
 import me.rerere.rikkihub.data.board.BoardIconPackSpec
 import me.rerere.rikkihub.data.board.BoardIconSpec
-import me.rerere.rikkihub.data.board.BoardKind
 import me.rerere.rikkihub.data.board.BoardPackCodec
 import me.rerere.rikkihub.data.board.BoardPresetCatalog
 import me.rerere.rikkihub.data.board.BoardPresetSpec
@@ -207,7 +209,6 @@ fun BoardPreviewLabSheet(
     onNotify: (String, ToastType) -> Unit,
 ) {
     val appScope: AppScope = koinInject()
-    val uiScope = rememberCoroutineScope()
     val context = LocalContext.current
     val locale = LocalConfiguration.current.locales[0]
     val hostColorScheme = MaterialTheme.colorScheme
@@ -237,23 +238,15 @@ fun BoardPreviewLabSheet(
         mutableStateOf(if (subject is PreviewLabSubject.Skin) subject.registered.spec.id else null)
     }
     var activeMode by remember(subject.kind, subject.id, sample.defaultMode) { mutableStateOf(sample.defaultMode) }
-    var scriptConfirmed by remember(subject.kind, subject.id) { mutableStateOf(false) }
+    var scriptConfirmed by remember(subject) { mutableStateOf(false) }
     var showQ10Sources by remember(subject.kind, subject.id) { mutableStateOf(false) }
     var showDetails by remember(subject.kind, subject.id) { mutableStateOf(false) }
     var showBoardPicker by remember { mutableStateOf(false) }
     var showNewBoardDialog by remember { mutableStateOf(false) }
-    var pendingConflictReasons by remember { mutableStateOf<List<String>?>(null) }
-    var pendingScriptApplyAction by remember { mutableStateOf<(() -> Unit)?>(null) }
+    var showOptions by remember { mutableStateOf(false) }
+    var applyingTo by remember { mutableStateOf<BoardEntity?>(null) }
+    var newName by rememberSaveable(subject.id) { mutableStateOf(subject.name) }
     var busy by remember { mutableStateOf(false) }
-
-    val applyTarget: BoardApplyTarget? = remember(subject) {
-        when (subject) {
-            is PreviewLabSubject.Skin -> BoardApplyTarget.Skin(subject.registered.spec)
-            is PreviewLabSubject.Preset -> BoardApplyTarget.Preset(subject.registered.spec)
-            is PreviewLabSubject.Blueprint -> BoardApplyTarget.Blueprint(subject.registered.spec)
-            is PreviewLabSubject.IconPack -> null
-        }
-    }
 
     val effectiveSkin: BoardSkinSpec? = remember(selectedSkinId, subject, catalog) {
         val id = selectedSkinId ?: when (subject) {
@@ -297,120 +290,40 @@ fun BoardPreviewLabSheet(
         }
     }
 
-    fun guardScriptBeforeWrite(action: () -> Unit) {
-        if (sample.containsCustomScript && !scriptConfirmed) {
-            pendingScriptApplyAction = action
-        } else {
-            action()
-        }
-    }
-
-    fun applyToExistingBoard(board: BoardEntity) {
-        val target = applyTarget ?: return
+    fun submit(view: BoardView?, plan: SafeApplyPlan) {
+        if (busy) return
         busy = true
+        val creatingName = newName.trim()
         appScope.launch {
-            val outcome = runCatching {
-                // Dry-run against current head to check conflicts and stage blueprint assets safely.
-                val liveBoard = repository.getBoard(board.id) ?: return@runCatching ApplyExecutionResult.NotFound
-                val headRev = liveBoard.headRevisionId?.let { repository.getRevision(it) }
-                val headSnap = headRev?.toSnapshot() ?: me.rerere.rikkihub.data.board.BoardSnapshot()
-                val headBlobs = repository.loadBlobs(board.id, headSnap.panels)
-                val dryPlan = BoardPreviewSamples.buildSafeApplyPlan(
-                    targetSnapshot = headSnap,
-                    targetBlobs = headBlobs,
-                    target = target,
-                    registeredModuleIds = registeredModuleIds,
-                    locale = locale,
-                )
-                if (dryPlan.requiresNewBoard) {
-                    return@runCatching ApplyExecutionResult.Conflict(dryPlan.conflictReasons)
-                }
-                if (dryPlan.assets.isNotEmpty()) {
-                    for ((assetName, bytes) in dryPlan.assets) {
-                        repository.putAsset(board.id, assetName, bytes)
-                    }
-                }
-                var lockedPlan: SafeApplyPlan? = null
-                val commitRes = repository.commitOnHead(
-                    boardId = board.id,
-                    source = BoardRevisionSource.USER,
-                    expectedHeadRevisionId = liveBoard.headRevisionId,
-                ) { _, liveSnapshot, liveBlobs ->
-                    val plan = BoardPreviewSamples.buildSafeApplyPlan(
-                        targetSnapshot = liveSnapshot,
-                        targetBlobs = liveBlobs,
-                        target = target,
-                        registeredModuleIds = registeredModuleIds,
-                        locale = locale,
-                    )
-                    lockedPlan = plan
-                    if (plan.requiresNewBoard) null else plan.ops
-                }
-                when (commitRes) {
-                    is CommitOnHeadResult.Committed -> ApplyExecutionResult.Success(board.name)
-                    is CommitOnHeadResult.HeadChanged -> ApplyExecutionResult.HeadChanged
-                    CommitOnHeadResult.BoardNotFound -> ApplyExecutionResult.NotFound
-                    CommitOnHeadResult.NoOp -> {
-                        val conflicts = lockedPlan?.conflictReasons.orEmpty()
-                        if (conflicts.isNotEmpty()) ApplyExecutionResult.Conflict(conflicts) else ApplyExecutionResult.NoOp
+            val result = runCatching {
+                if (view == null) {
+                    val guide = (subject as? PreviewLabSubject.Blueprint)?.registered?.spec?.guide.orEmpty()
+                    val board = repository.createPersistentBoard(creatingName, BoardSettings(instructions = guide), plan)
+                    context.getString(R.string.board_lab_created_board, board.name)
+                } else {
+                    val committed = repository.commitOnHead(
+                        boardId = view.board.id, source = BoardRevisionSource.USER,
+                        expectedHeadRevisionId = view.revision?.id, checkHead = true, assets = plan.assets,
+                    ) { _, _, _ -> plan.ops }
+                    when (committed) {
+                        is CommitOnHeadResult.Committed -> context.getString(R.string.board_lab_applied_to, view.board.name)
+                        is CommitOnHeadResult.HeadChanged, CommitOnHeadResult.BoardNotFound -> null
+                        CommitOnHeadResult.NoOp -> context.getString(R.string.board_lab_nothing_to_apply)
                     }
                 }
             }
-            withContext(Dispatchers.Main) {
+            withContext(Dispatchers.Main.immediate) {
                 busy = false
-                outcome.onSuccess { res ->
-                    when (res) {
-                        is ApplyExecutionResult.Success -> onNotify(context.getString(R.string.board_lab_applied_to, res.boardName), ToastType.Success)
-                        is ApplyExecutionResult.Conflict -> pendingConflictReasons = res.reasons
-                        ApplyExecutionResult.HeadChanged -> onNotify(context.getString(R.string.board_lab_head_changed), ToastType.Error)
-                        ApplyExecutionResult.NotFound -> onNotify(context.getString(R.string.board_lab_board_not_found), ToastType.Error)
-                        ApplyExecutionResult.NoOp -> onNotify(context.getString(R.string.board_lab_nothing_to_apply), ToastType.Normal)
+                result.onSuccess { message ->
+                    if (message == null) {
+                        onNotify(context.getString(R.string.board_lab_head_changed), ToastType.Error)
+                    } else {
+                        onNotify(message, ToastType.Success)
+                        onDismiss()
                     }
                 }.onFailure { err ->
-                    onNotify(err.message ?: context.getString(R.string.board_lab_apply_failed), ToastType.Error)
-                }
-            }
-        }
-    }
-
-    fun createPersistentBoardFromSubject(boardName: String) {
-        val target = applyTarget ?: return
-        busy = true
-        appScope.launch {
-            val res = runCatching {
-                val plan = BoardPreviewSamples.buildNewBoardPlan(
-                    target = target,
-                    registeredModuleIds = registeredModuleIds,
-                    locale = locale,
-                )
-                if (plan.requiresNewBoard) {
-                    error(plan.conflictReasons.joinToString("; ").ifBlank { context.getString(R.string.board_lab_apply_failed) })
-                }
-                val guide = (target as? BoardApplyTarget.Blueprint)?.spec?.guide.orEmpty()
-                val board = repository.createBoard(
-                    name = boardName,
-                    kind = BoardKind.PERSISTENT,
-                    settings = BoardSettings(instructions = guide),
-                )
-                try {
-                    for ((assetName, bytes) in plan.assets) {
-                        repository.putAsset(board.id, assetName, bytes)
-                    }
-                    if (plan.ops.isNotEmpty()) {
-                        repository.commitOnHead(board.id, BoardRevisionSource.USER) { _, _, _ -> plan.ops }
-                    }
-                    board
-                } catch (e: Throwable) {
-                    repository.delete(board.id)
-                    throw e
-                }
-            }
-            withContext(Dispatchers.Main) {
-                busy = false
-                res.onSuccess { created ->
-                    onNotify(context.getString(R.string.board_lab_created_board, created.name), ToastType.Success)
-                }.onFailure { err ->
-                    onNotify(err.message ?: context.getString(R.string.board_lab_apply_failed), ToastType.Error)
+                    val reason = if (err is BoardRepository.AssetConflict) R.string.board_asset_conflict else R.string.board_save_failed
+                    onNotify(context.getString(reason), ToastType.Error)
                 }
             }
         }
@@ -428,7 +341,78 @@ fun BoardPreviewLabSheet(
                 .padding(bottom = AppSpacing.md),
             verticalArrangement = Arrangement.spacedBy(AppSpacing.xs),
         ) {
-            // Header row
+            val picked = applyingTo
+            if (showNewBoardDialog || picked != null) {
+                val live = boards.firstOrNull { it.id == picked?.id }
+                val loaded by produceState<Result<BoardView>?>(null, live) {
+                    if (live != null) value = runCatching {
+                        val head = live.headRevisionId?.let { repository.getRevision(it) }
+                        val snap = head?.toSnapshot() ?: BoardSnapshot()
+                        BoardView(
+                            board = live, settings = live.decodeSettings(), layout = live.decodeLayout(),
+                            revision = head, snapshot = snap, blobs = repository.loadBlobs(live.id, snap.panels),
+                            updatedElsewhere = false,
+                        )
+                    }
+                }
+                val expected = loaded?.getOrNull()
+                when {
+                    picked != null && (live == null || loaded?.isFailure == true) -> {
+                        Text(stringResource(R.string.board_lab_board_not_found))
+                        TextButton(onClick = { applyingTo = null }) { Text(stringResource(R.string.cancel)) }
+                    }
+                    picked != null && expected == null -> CircularProgressIndicator()
+                    else -> BoardApplyContent(
+                        subject = subject,
+                        view = if (picked == null) null else expected,
+                        catalog = catalog,
+                        busy = busy || (picked != null && expected?.board != live),
+                        onBack = {
+                            applyingTo = null
+                            showNewBoardDialog = false
+                            showBoardPicker = picked != null
+                        },
+                        onSubmit = { plan, _ -> submit(if (picked == null) null else expected, plan) },
+                        onCreateInstead = if (picked == null) null else ({
+                            applyingTo = null
+                            showNewBoardDialog = true
+                        }),
+                        name = newName.takeIf { picked == null },
+                        onNameChange = { newName = it },
+                    )
+                }
+                return@Column
+            }
+            if (showBoardPicker) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(onClick = { showBoardPicker = false }) {
+                        Icon(HugeIcons.ArrowLeft01, stringResource(R.string.assistive_nav_back))
+                    }
+                    Text(stringResource(R.string.board_lab_pick_board), style = MaterialTheme.typography.titleMedium)
+                }
+                Column(
+                    modifier = Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    if (boards.isEmpty()) Text(stringResource(R.string.board_lab_no_boards))
+                    boards.forEach { board ->
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainer,
+                            modifier = Modifier.fillMaxWidth().clickable {
+                                showBoardPicker = false
+                                applyingTo = board
+                            },
+                        ) {
+                            Text(board.name, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(12.dp))
+                        }
+                    }
+                }
+                TextButton(onClick = { showBoardPicker = false; showNewBoardDialog = true }) {
+                    Text(stringResource(R.string.board_library_new))
+                }
+                return@Column
+            }
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -447,13 +431,9 @@ fun BoardPreviewLabSheet(
                         verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
                         LabBadge(text = subjectKindLabel(subject), highlighted = false)
-                        LabBadge(
-                            text = stringResource(
-                                if (subject.origin == BoardAssetOrigin.BUILTIN) R.string.board_assets_origin_builtin
-                                else R.string.board_assets_origin_user
-                            ),
-                            highlighted = subject.origin == BoardAssetOrigin.USER,
-                        )
+                        if (subject is PreviewLabSubject.Preset || subject is PreviewLabSubject.Skin) {
+                            LabBadge(text = stringResource(R.string.board_catalog_example), highlighted = true)
+                        }
                         if (sample.containsCustomScript) {
                             LabBadge(
                                 text = stringResource(R.string.board_assets_script_custom),
@@ -473,8 +453,18 @@ fun BoardPreviewLabSheet(
                 }
             }
 
-            // Compact preview controls (4-state preview theme, skin selector, view mode)
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                TextButton(onClick = { showOptions = !showOptions; showDetails = false }) {
+                    Text(stringResource(R.string.board_catalog_options))
+                }
+                TextButton(onClick = { showDetails = !showDetails; showOptions = false }) {
+                    Text(stringResource(if (showDetails) R.string.board_lab_back_preview else R.string.board_lab_details_source))
+                }
+            }
+            if (showOptions) Column(
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+                modifier = Modifier.heightIn(max = 180.dp).verticalScroll(rememberScrollState()),
+            ) {
                 Text(
                     text = stringResource(R.string.board_lab_preview_theme_hint),
                     style = MaterialTheme.typography.labelSmall,
@@ -558,7 +548,7 @@ fun BoardPreviewLabSheet(
                     sample.error != null -> {
                         Box(Modifier.fillMaxSize().padding(AppSpacing.md), contentAlignment = Alignment.Center) {
                             Text(
-                                text = sample.error,
+                                text = stringResource(R.string.board_catalog_invalid),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.error,
                             )
@@ -734,198 +724,23 @@ fun BoardPreviewLabSheet(
                 }
             }
 
-            // Bottom action bar
             FlowRow(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(AppSpacing.xs),
+                horizontalArrangement = Arrangement.spacedBy(AppSpacing.xs, Alignment.End),
                 verticalArrangement = Arrangement.spacedBy(AppSpacing.xxs),
             ) {
-                if (applyTarget != null) {
-                    FilledTonalButton(
-                        enabled = !busy && sample.error == null,
-                        onClick = { guardScriptBeforeWrite { showBoardPicker = true } },
-                    ) {
-                        Text(stringResource(R.string.board_lab_apply_persistent), maxLines = 1)
+                TextButton(onClick = onDismiss) { Text(stringResource(R.string.board_catalog_close)) }
+                if (subject !is PreviewLabSubject.IconPack) {
+                    OutlinedButton(enabled = !busy, onClick = { showNewBoardDialog = true }) {
+                        Text(stringResource(R.string.board_library_new))
                     }
-                    OutlinedButton(
-                        enabled = !busy && sample.error == null,
-                        onClick = { guardScriptBeforeWrite { showNewBoardDialog = true } },
-                    ) {
-                        Text(stringResource(R.string.board_lab_new_persistent), maxLines = 1)
+                    if (boards.isNotEmpty()) FilledTonalButton(enabled = !busy, onClick = { showBoardPicker = true }) {
+                        Text(stringResource(R.string.board_catalog_choose_board))
                     }
-                }
-                OutlinedButton(
-                    onClick = { showDetails = !showDetails },
-                ) {
-                    Text(
-                        stringResource(if (showDetails) R.string.board_lab_back_preview else R.string.board_lab_details_source),
-                        maxLines = 1,
-                    )
-                }
-                TextButton(onClick = onDismiss) {
-                    Text(stringResource(R.string.board_close), maxLines = 1)
                 }
             }
         }
     }
-
-    if (showBoardPicker) {
-        AlertDialog(
-            onDismissRequest = { showBoardPicker = false },
-            title = { Text(stringResource(R.string.board_lab_pick_board)) },
-            text = {
-                if (boards.isEmpty()) {
-                    Text(stringResource(R.string.board_lab_no_boards), style = MaterialTheme.typography.bodyMedium)
-                } else {
-                    Column(
-                        modifier = Modifier
-                            .heightIn(max = 300.dp)
-                            .verticalScroll(rememberScrollState()),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        boards.forEach { board ->
-                            Surface(
-                                shape = RoundedCornerShape(10.dp),
-                                color = MaterialTheme.colorScheme.surfaceContainer,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable {
-                                        showBoardPicker = false
-                                        applyToExistingBoard(board)
-                                    },
-                            ) {
-                                Text(
-                                    text = board.name,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                                )
-                            }
-                        }
-                    }
-                }
-            },
-            confirmButton = {
-                if (boards.isEmpty()) {
-                    TextButton(onClick = {
-                        showBoardPicker = false
-                        showNewBoardDialog = true
-                    }) { Text(stringResource(R.string.board_lab_new_persistent)) }
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showBoardPicker = false }) { Text(stringResource(R.string.cancel)) }
-            },
-        )
-    }
-
-    if (showNewBoardDialog) {
-        var newName by remember(subject.name) { mutableStateOf(subject.name) }
-        AlertDialog(
-            onDismissRequest = { showNewBoardDialog = false },
-            title = { Text(stringResource(R.string.board_lab_new_persistent)) },
-            text = {
-                OutlinedTextField(
-                    value = newName,
-                    onValueChange = { newName = it },
-                    label = { Text(stringResource(R.string.board_name)) },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            },
-            confirmButton = {
-                TextButton(
-                    enabled = newName.isNotBlank() && !busy,
-                    onClick = {
-                        showNewBoardDialog = false
-                        createPersistentBoardFromSubject(newName.trim())
-                    },
-                ) { Text(stringResource(R.string.confirm)) }
-            },
-            dismissButton = {
-                TextButton(onClick = { showNewBoardDialog = false }) { Text(stringResource(R.string.cancel)) }
-            },
-        )
-    }
-
-    pendingConflictReasons?.let { reasons ->
-        AlertDialog(
-            onDismissRequest = { pendingConflictReasons = null },
-            title = { Text(stringResource(R.string.board_lab_conflict_title)) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text(stringResource(R.string.board_lab_conflict_desc), style = MaterialTheme.typography.bodySmall)
-                    reasons.forEach { reason ->
-                        Text(
-                            text = "• $reason",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.error,
-                        )
-                    }
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    pendingConflictReasons = null
-                    showNewBoardDialog = true
-                }) { Text(stringResource(R.string.board_lab_new_persistent)) }
-            },
-            dismissButton = {
-                TextButton(onClick = { pendingConflictReasons = null }) { Text(stringResource(R.string.cancel)) }
-            },
-        )
-    }
-
-    pendingScriptApplyAction?.let { action ->
-        AlertDialog(
-            onDismissRequest = { pendingScriptApplyAction = null },
-            title = { Text(stringResource(R.string.board_import_script_warning_title)) },
-            text = {
-                Column(
-                    modifier = Modifier
-                        .heightIn(max = 320.dp)
-                        .verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Text(stringResource(R.string.board_lab_q10_apply_desc), style = MaterialTheme.typography.bodySmall)
-                    sample.scriptPreviews.forEach { script ->
-                        Surface(
-                            shape = RoundedCornerShape(8.dp),
-                            color = MaterialTheme.colorScheme.surfaceContainer,
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Column(Modifier.padding(AppSpacing.xs), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Text(script.title, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold)
-                                SelectionContainer {
-                                    Text(script.source, fontFamily = FontFamily.Monospace, fontSize = 10.sp, lineHeight = 14.sp)
-                                }
-                            }
-                        }
-                    }
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    scriptConfirmed = true
-                    val next = action
-                    pendingScriptApplyAction = null
-                    uiScope.launch { next() }
-                }) { Text(stringResource(R.string.board_lab_q10_confirm_apply)) }
-            },
-            dismissButton = {
-                TextButton(onClick = { pendingScriptApplyAction = null }) { Text(stringResource(R.string.cancel)) }
-            },
-        )
-    }
-}
-
-private sealed interface ApplyExecutionResult {
-    data class Success(val boardName: String) : ApplyExecutionResult
-    data class Conflict(val reasons: List<String>) : ApplyExecutionResult
-    data object HeadChanged : ApplyExecutionResult
-    data object NotFound : ApplyExecutionResult
-    data object NoOp : ApplyExecutionResult
 }
 
 @Composable
@@ -1370,7 +1185,7 @@ internal fun PersistentBoardPreviewSheet(
                     Text(stringResource(R.string.board_rename), maxLines = 1)
                 }
                 TextButton(onClick = onDismiss) {
-                    Text(stringResource(R.string.board_close), maxLines = 1)
+                    Text(stringResource(R.string.board_catalog_close), maxLines = 1)
                 }
             }
         }
@@ -1401,12 +1216,12 @@ private fun IconPackGridPreview(
     val cardBg = parseHexColorOrNull(vars["--rk-surface-2"]) ?: MaterialTheme.colorScheme.surfaceContainerHigh
     val badgeBg = parseHexColorOrNull(vars["--rk-surface-highest"]) ?: MaterialTheme.colorScheme.surfaceContainerHighest
     val borderColor = parseHexColorOrNull(vars["--rk-border"]) ?: MaterialTheme.colorScheme.outlineVariant
-    val accentSoft = parseHexColorOrNull(vars["--rk-accent-soft"]) ?: MaterialTheme.colorScheme.secondaryContainer
+    val accentSoft = MaterialTheme.colorScheme.primary
     val chipColors = FilterChipDefaults.filterChipColors(
         containerColor = cardBg,
         labelColor = fgColor,
         selectedContainerColor = accentSoft,
-        selectedLabelColor = fgColor,
+        selectedLabelColor = MaterialTheme.colorScheme.onPrimary,
     )
 
     Column(modifier = Modifier.fillMaxSize()) {
@@ -1427,7 +1242,7 @@ private fun IconPackGridPreview(
                         selected = selectedCategory == null,
                         borderColor = borderColor,
                     ),
-                    label = { Text(stringResource(R.string.board_lab_icon_cat_all, pack.icons.size), fontSize = 12.sp, maxLines = 1) },
+                    label = { Text((if (selectedCategory == null) "✓ " else "") + stringResource(R.string.board_lab_icon_cat_all, pack.icons.size), maxLines = 1) },
                 )
                 categories.forEach { cat ->
                     val isSelected = selectedCategory == cat
@@ -1440,7 +1255,7 @@ private fun IconPackGridPreview(
                             selected = isSelected,
                             borderColor = borderColor,
                         ),
-                        label = { Text(iconCategoryLabel(cat), fontSize = 12.sp, maxLines = 1) },
+                        label = { Text((if (isSelected) "✓ " else "") + iconCategoryLabel(cat), maxLines = 1) },
                     )
                 }
             }
@@ -1741,7 +1556,7 @@ private fun previewBoardLabels(): Map<String, String> = mapOf(
 
 @Composable
 private fun subjectKindLabel(subject: PreviewLabSubject): String = when (subject) {
-    is PreviewLabSubject.Preset -> subject.registered.spec.category.uppercase()
+    is PreviewLabSubject.Preset -> stringResource(presetCategory(subject.registered.spec.category))
     is PreviewLabSubject.Skin -> stringResource(R.string.board_lab_kind_skin)
     is PreviewLabSubject.Blueprint -> stringResource(R.string.board_lab_kind_blueprint)
     is PreviewLabSubject.IconPack -> stringResource(R.string.board_lab_kind_icon_pack)

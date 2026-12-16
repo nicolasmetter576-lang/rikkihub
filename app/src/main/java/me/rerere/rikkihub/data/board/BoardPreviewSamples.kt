@@ -775,7 +775,7 @@ object BoardPreviewSamples {
                     put("align", "baseline")
                     putJsonArray("children") {
                         add(buildJsonObject { put("type", "text"); put("text", loc.name); put("style", "title") })
-                        add(buildJsonObject { put("type", "text"); put("text", skin.recommendedDockStyle.uppercase()); put("style", "mono small muted") })
+                        add(buildJsonObject { put("type", "text"); put("text", t("示例", "Example")); put("style", "mono small muted") })
                     }
                 })
                 add(buildJsonObject {
@@ -809,7 +809,7 @@ object BoardPreviewSamples {
                     put("gap", 8)
                     putJsonArray("children") {
                         add(buildJsonObject { put("type", "button"); put("label", t("主要操作", "Primary")); put("style", "primary"); put("fill", "") })
-                        add(buildJsonObject { put("type", "button"); put("label", t("次要操作", "Secondary")); put("fill", "") })
+                        add(buildJsonObject { put("type", "button"); put("label", t("次要操作", "Secondary")); put("style", "ghost"); put("fill", "") })
                     }
                 })
             }
@@ -874,12 +874,7 @@ object BoardPreviewSamples {
             )
         }
         val decodedAssets = decodeEmbeddedAssetsSafe(blueprint.assets)
-        val mergedAssets = defaultSampleAssets + decodedAssets
-        val finalSnapshot = if (edit.snapshot.state.isEmpty()) {
-            edit.snapshot.copy(state = buildSampleState(locale))
-        } else {
-            edit.snapshot
-        }
+        val finalSnapshot = edit.snapshot
         val supportedModes = buildList {
             add("focus")
             if (finalSnapshot.panels.any { it.dockOnly || it.pinned || it.dockHash != null }) add("dock")
@@ -888,7 +883,7 @@ object BoardPreviewSamples {
         return BoardPreviewSample(
             snapshot = finalSnapshot,
             blobs = edit.newBlobs,
-            assets = mergedAssets,
+            assets = decodedAssets,
             supportedModes = supportedModes,
             defaultMode = "focus",
             scriptPreviews = scriptPreviews,
@@ -1016,6 +1011,20 @@ object BoardPreviewSamples {
         labels: Map<String, String>,
         overrideSkinId: String? = null,
     ): JsonObject {
+        val hidden = BoardStateFilter.filterForViewer(sample.snapshot.state, false).omittedEntityIds
+        val fogged = BoardMap.collectFogOnlyHiddenEntityIds(
+            sample.snapshot, sample.blobs, sample.snapshot.state, false, hidden,
+        )
+        val filtered = BoardStateFilter.filterForViewer(
+            sample.snapshot.state, false, emitRedactedFlags = true, excludedEntityIds = fogged,
+        )
+        val visibleState = BoardMap.fogFilterState(
+            sample.snapshot, sample.blobs, filtered.state, false, filtered.omittedEntityIds,
+        )
+        fun visibleBody(panel: BoardPanel, hash: String): String {
+            val body = sample.blobs[hash].orEmpty()
+            return if (panel.type == BoardPanelType.COMPONENT) BoardMap.projectMapForViewer(body, false) else body
+        }
         val effectiveTheme = if (!overrideSkinId.isNullOrBlank()) {
             sample.snapshot.theme.mergePatch(buildJsonObject { put("skinId", overrideSkinId) })
         } else {
@@ -1039,8 +1048,8 @@ object BoardPreviewSamples {
                             "id" to JsonPrimitive(p.id),
                             "title" to JsonPrimitive(p.title),
                             "type" to JsonPrimitive(p.type.name),
-                            "content" to JsonPrimitive(sample.blobs[p.contentHash].orEmpty()),
-                            "dock" to (p.dockHash?.let { sample.blobs[it] }?.let(::JsonPrimitive) ?: JsonNull),
+                            "content" to JsonPrimitive(visibleBody(p, p.contentHash)),
+                            "dock" to (p.dockHash?.let { JsonPrimitive(visibleBody(p, it)) } ?: JsonNull),
                             "pinned" to JsonPrimitive(p.pinned),
                             "collapsed" to JsonPrimitive(p.collapsed),
                             "background" to JsonPrimitive(p.background),
@@ -1052,7 +1061,7 @@ object BoardPreviewSamples {
                         )
                     )
                 }),
-                "state" to sample.snapshot.state,
+                "state" to visibleState,
                 "theme" to effectiveTheme,
                 "vars" to JsonObject(vars.mapValues { JsonPrimitive(it.value) }),
                 "labels" to JsonObject(labels.mapValues { JsonPrimitive(it.value) }),
@@ -1085,11 +1094,9 @@ object BoardPreviewSamples {
                     conflictReasons = listOf("Target board already has ${BoardLimits.MAX_PANELS} panels."),
                 )
             } else {
-                val sampleParams = synthesizeSampleParams(target.spec, locale)
-                val mergedParams = JsonObject(sampleParams + target.params)
                 val compiled = BoardPresetCompiler.compile(
                     source = target.spec,
-                    rawParams = mergedParams,
+                    rawParams = target.params,
                     registeredModuleIds = registeredModuleIds,
                     locale = locale,
                 )
@@ -1170,8 +1177,17 @@ object BoardPreviewSamples {
                     is BoardOp.ThemeSet -> if (targetSnapshot.theme.isNotEmpty()) {
                         conflicts += "Blueprint overwrites existing board theme (theme.set)."
                     }
+                    is BoardOp.StateMerge -> if (replacesData(targetSnapshot.state, op.patch)) {
+                        conflicts += "Blueprint overwrites existing board state (state.merge)."
+                    }
+                    is BoardOp.ThemeMerge -> if (replacesData(targetSnapshot.theme, op.patch)) {
+                        conflicts += "Blueprint overwrites existing board theme (theme.merge)."
+                    }
                     is BoardOp.PanelAdd -> {
                         val existing = existingPanelsById[op.id]
+                        if (op.background && targetSnapshot.panels.any { it.background }) {
+                            conflicts += "Blueprint replaces the existing board background."
+                        }
                         if (existing != null) {
                             val lockTag = when {
                                 existing.userLocked -> " (userLocked)"
@@ -1235,13 +1251,12 @@ object BoardPreviewSamples {
         target: BoardApplyTarget,
         registeredModuleIds: Set<String> = BoardModules.BUILTIN.mapTo(linkedSetOf()) { it.id },
         locale: Locale = Locale.getDefault(),
-    ): SafeApplyPlan = buildSafeApplyPlan(
-        targetSnapshot = BoardSnapshot(),
-        targetBlobs = emptyMap(),
-        target = target,
-        registeredModuleIds = registeredModuleIds,
-        locale = locale,
-    )
+    ): SafeApplyPlan {
+        val plan = buildSafeApplyPlan(BoardSnapshot(), emptyMap(), target, registeredModuleIds, locale)
+        if (target !is BoardApplyTarget.Preset || plan.requiresNewBoard) return plan
+        val defaults = target.spec.themeDefaults
+        return if (defaults.isEmpty()) plan else plan.copy(ops = listOf(BoardOp.ThemeSet(defaults)) + plan.ops)
+    }
 
     internal fun decodeEmbeddedAssetsSafe(assets: Map<String, String>): Map<String, ByteArray> {
         if (assets.isEmpty()) return emptyMap()
@@ -1258,6 +1273,11 @@ object BoardPreviewSamples {
             out[name] = decoded
         }
         return out
+    }
+
+    private fun replacesData(existing: JsonObject, patch: JsonObject): Boolean = patch.any { (key, value) ->
+        val old = existing[key] ?: return@any false
+        if (old is JsonObject && value is JsonObject) replacesData(old, value) else value is JsonNull || value != old
     }
 
     private fun hasTerrainLockedMap(body: String): Boolean {

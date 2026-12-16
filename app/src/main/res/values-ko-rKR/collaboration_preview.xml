@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="collab_preview_legacy">기존 보드 관리자는 보드 유지 관리만 맡깁니다. 다른 전문가를 사용하려면 Trine을 선택하거나 협업 설정을 저장하세요.</string>
+    <string name="collab_preview_legacy">현재 관리자는 보드만 관리합니다. 다른 전문가도 참여시키려면 아래에서 ‘Trine 활성화’를 누르고 전문가를 선택한 뒤 확인하세요.</string>
     <string name="collab_preview_solo_off">메인 채팅에서 전문가 호출과 보드 요청이 꺼져 있습니다. 아래에서 다시 켤 수 있습니다.</string>
     <string name="collab_preview_board_off">보드 유지 관리 전문가가 비활성화되었습니다. 전문가 라이브러리에서 활성화하세요.</string>
     <string name="collab_preview_board_only">보드 유지 관리 전문가는 보드 전용입니다. 다른 전담 도우미를 선택하세요.</string>

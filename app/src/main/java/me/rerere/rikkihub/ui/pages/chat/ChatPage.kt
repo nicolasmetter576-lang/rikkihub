@@ -2,6 +2,9 @@ package me.rerere.rikkihub.ui.pages.chat
 
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.hideFromAccessibility
+import androidx.compose.ui.focus.focusProperties
 import me.rerere.rikkihub.ui.theme.TitleGlyph
 import me.rerere.rikkihub.ui.theme.Glyphs
 import me.rerere.rikkihub.ui.theme.GlyphIcon
@@ -617,7 +620,7 @@ private fun ChatPageContent(
                 .flowOn(Dispatchers.Default).buffer(0)
         }.collectAsStateWithLifecycle(initialValue = null).value
     } else null
-    val stewardInbox = if (stewardViewActive) {
+    val stewardInbox = if (stewardViewActive || route.board != null) {
         remember(route, boardSteward) { boardSteward.observeInbox(route) }
             .collectAsStateWithLifecycle(initialValue = emptyList()).value
     } else emptyList()
@@ -706,6 +709,52 @@ private fun ChatPageContent(
     val tasks by remember(work, conversation.id) {
         work?.ledger?.observe(conversation.id.toString()) ?: kotlinx.coroutines.flow.flowOf(emptyList())
     }.collectAsStateWithLifecycle(initialValue = emptyList())
+    val companionActivity = boardSteward.activity.collectAsStateWithLifecycle().value[stewardKey]
+    val activeBoardRequest = companionActivity?.takeIf { activity ->
+        activity.boardTarget?.let(route::acceptsDestination) == true
+    }
+    val requested = board.submitted?.takeIf { it.conversationId == stewardKey && route.accepts(it, null) }
+    val pendingUpdates = stewardInbox.filter {
+        it.accepted && it.row.source == CompanionEngine.Source.BUTTON.name && route.accepts(it.row, null)
+    }
+    val manualTask = tasks.firstOrNull { it.id == requested?.id && it.conversationId == stewardKey }
+    val requestId = manualTask?.takeIf { !it.status.terminal }?.id ?: activeBoardRequest?.boardRequest
+        ?: pendingUpdates.firstOrNull()?.row?.id
+    val soloTarget = boardSteward.soloTargets.collectAsStateWithLifecycle().value[stewardKey]
+    SideEffect {
+        board.soloResultHere = soloTarget?.let(route::acceptsDestination) == true
+        board.maintenance = requestId?.let { id ->
+            val task = tasks.find { it.id == id && it.conversationId == stewardKey }
+            val activity = activeBoardRequest?.takeIf { it.boardRequest == id }
+            val pending = pendingUpdates.firstOrNull { it.row.id == id }
+            if (task?.status?.terminal == true || (task == null && activity == null && !board.updating)) null
+            else ChatBoard.Maintenance(id, activity, pending, task, route.identity)
+        }
+    }
+    val currentRequest by rememberUpdatedState(requested)
+    LaunchedEffect(board, boardSteward) {
+        boardSteward.legacyBoardResults.collect { (itemId, status) ->
+            if (currentRequest?.id == itemId && board.focusOpen) {
+                val label = when (status) {
+                    CompanionEngine.STATUS_DONE -> R.string.board_checked
+                    CompanionEngine.STATUS_STOPPED -> R.string.board_update_stopped
+                    else -> R.string.board_log_failed
+                }
+                toaster.show(context.getString(label), onClick = { board.showSharedRequest = true })
+            }
+        }
+    }
+    LaunchedEffect(manualTask?.id, manualTask?.status) {
+        val task = manualTask ?: return@LaunchedEffect
+        if (board.focusOpen && task.status.terminal) {
+            val result = when (task.status) {
+                WorkStatus.COMPLETED -> R.string.board_checked
+                WorkStatus.STOPPED -> R.string.board_update_stopped
+                else -> R.string.board_log_failed
+            }
+            toaster.show(context.getString(result), onClick = { board.sheet = BoardSheet.LOG })
+        }
+    }
     var treeRoot by remember(conversation.id) { mutableStateOf<WorkTask?>(null) }
     var showWork by remember(conversation.id) { mutableStateOf(false) }
     fun stopWork(task: WorkTask) {
@@ -717,11 +766,16 @@ private fun ChatPageContent(
     }
     if (work != null) {
         treeRoot?.let { WorkTreeConfirmation(work, it) { treeRoot = null } }
-        if (showWork) WorkPanel(work, conversation.id.toString(), global = false, onInspect = {
-            showWork = false
-            inspectorRole = it
-            showContextBreakdownSheet = true
-        }, onDismiss = { showWork = false })
+        if (showWork || board.selectedWork != null) WorkPanel(
+            work, conversation.id.toString(), global = false, initialTask = board.selectedWork,
+            onInspect = {
+                board.selectedWork = null
+                showWork = false
+                inspectorRole = it
+                showContextBreakdownSheet = true
+            },
+            onDismiss = { board.selectedWork = null; showWork = false },
+        )
     }
     var showClearContextConfirm by remember(conversation.id, stewardViewActive) { mutableStateOf(false) }
     var pendingStaleEdit by remember { mutableStateOf<Triple<Uuid, List<UIMessagePart>, Int>?>(null) }
@@ -1319,6 +1373,13 @@ private fun ChatPageContent(
             toaster.show(context.getString(R.string.chat_page_voice_finish_dictation), type = ToastType.Info)
         } else stewardViewActive = true
     }
+    LaunchedEffect(board.showSharedRequest) {
+        if (board.showSharedRequest) {
+            board.showSharedRequest = false
+            board.closeSheet()
+            if (showCompanion) openCompanion()
+        }
+    }
     val receiveNote = BindChatDraft(
         vm = vm,
         conversation = conversation,
@@ -1495,6 +1556,9 @@ private fun ChatPageContent(
             )
         }
         Scaffold(
+            modifier = if (board.focusOpen && !board.inPane) {
+                Modifier.focusProperties { canFocus = false }.clearAndSetSemantics { hideFromAccessibility() }
+            } else Modifier,
             topBar = {
                 TopBar(
                     settings = setting,
@@ -1634,7 +1698,7 @@ private fun ChatPageContent(
                     )
                     SpecialistMemoryReviews(conversation.id.toString())
                     if (stewardViewActive) {
-                        val activity = boardSteward.activity.collectAsStateWithLifecycle().value[stewardKey]
+                        val activity = companionActivity
                         val companionTask = tasks.find { it.id == activity?.taskId && it.status == WorkStatus.RUNNING }
                         val stewardCompressing = stewardActiveCompressState?.status == CompressStatus.RUNNING
                         if (stewardCompressing) {
@@ -1864,7 +1928,13 @@ private fun ChatPageContent(
                             onChatAreaChange(Rect(origin.x, origin.y + top, origin.x + coords.size.width, origin.y + bottom))
                         }
                     }
-                    .boardDoubleTap(enabled = !previewMode) { board.open() },
+                    .boardDoubleTap(enabled = !previewMode) {
+                        when {
+                            !board.viewLoaded -> toaster.show(context.getString(R.string.board_reading))
+                            board.view == null -> board.sheet = BoardSheet.SWITCH
+                            else -> board.open()
+                        }
+                    },
             ) {
                 BoardBackgroundLayer(board, Modifier.padding(innerPadding)) {
                     if (stewardViewActive) {
@@ -2042,6 +2112,8 @@ private fun ChatPageContent(
                 onOpenCli = { openCliSheet(mode = CliSheetMode.FULL) },
                 onDismiss = {
                     showCollaboration = false
+                    if (board.returnFromCollaboration && board.view != null) board.sheet = BoardSheet.SETTINGS
+                    board.returnFromCollaboration = false
                     showPromptSheet = false
                     focusInboxItem = null
                 },

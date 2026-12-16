@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="board_catalog_action">クイック操作の内容</string>
+    <string name="board_catalog_apply">ボードに追加</string>
+    <string name="board_catalog_choose_board">適用先を選択</string>
+    <string name="board_catalog_clock">時計の名前</string>
+    <string name="board_catalog_close">プレビューを閉じる</string>
+    <string name="board_catalog_create">ボードを作成</string>
+    <string name="board_catalog_empty">空のパネルを追加</string>
+    <string name="board_catalog_example">サンプル</string>
+    <string name="board_catalog_fill">下の項目を入力するとプレビューが表示されます。</string>
+    <string name="board_catalog_invalid">パネルを表示できません。必須項目とサイズを確認してください。</string>
+    <string name="board_catalog_limit">すでに %1$d 個のパネルがあります。一つ削除するか、新規作成してください。</string>
+    <string name="board_catalog_loss">履歴と画像も削除され、リンク中の会話とアシスタントでこのボードが使えなくなります。</string>
+    <string name="board_catalog_new_profile">新規プロフィール</string>
+    <string name="board_catalog_no_results">該当する項目はありません</string>
+    <string name="board_catalog_options">プレビュー設定</string>
+    <string name="board_catalog_remove">「%1$s」を削除しますか？</string>
+    <string name="board_catalog_scene">シーン名</string>
+    <string name="board_catalog_title">タイトル</string>
+    <string name="board_catalog_use_skin">このスキンを使用</string>
+    <string name="board_catalog_changed">変更があります。最新版を確認</string>
+    <string name="board_catalog_create_blank">空のパネルで作成</string>
+</resources>

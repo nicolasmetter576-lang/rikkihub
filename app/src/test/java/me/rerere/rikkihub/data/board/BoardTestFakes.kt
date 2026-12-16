@@ -3,6 +3,7 @@ package me.rerere.rikkihub.data.board
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.map
+import me.rerere.rikkihub.data.db.dao.BoardBindingRow
 import me.rerere.rikkihub.data.db.dao.BoardDAO
 import me.rerere.rikkihub.data.db.dao.BoardHistoryRow
 import me.rerere.rikkihub.data.db.dao.BoardRevisionRefRow
@@ -47,6 +48,11 @@ internal class InMemoryBoardDAO : BoardDAO {
     override suspend fun getConversationBinding(conversationId: String) = convBindings[conversationId]
     override fun observeConversationBinding(conversationId: String): Flow<BoardConversationBindingEntity?> = MutableStateFlow(convBindings[conversationId])
     override fun observeConversationBindingCount(boardId: String): Flow<Int> = MutableStateFlow(convBindings.values.count { it.boardId == boardId })
+    override suspend fun boardBindings(boardId: String) =
+        asstBindings.values.filter { it.boardId == boardId }.map { BoardBindingRow(it.assistantId, null) } +
+            convBindings.values.filter { it.boardId == boardId }.map { BoardBindingRow(it.conversationId, it.conversationId) }
+    override suspend fun referencesAsset(boardId: String, name: String) =
+        getAllRevisions(boardId).any { name in it.state || name in it.theme } || getAllBlobs(boardId).any { name in it.content }
     override suspend fun upsertConversationBinding(binding: BoardConversationBindingEntity) { convBindings[binding.conversationId] = binding }
     override suspend fun deleteConversationBinding(conversationId: String) { convBindings.remove(conversationId) }
     override suspend fun getSession(boardId: String, conversationId: String) = sessions[boardId to conversationId]

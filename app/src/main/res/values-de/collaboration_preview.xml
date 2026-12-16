@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="collab_preview_legacy">Die bisherige Board-Verwaltung delegiert nur Board-Pflege. Wähle Trine oder speichere die Einstellungen für die Zusammenarbeit, um weitere Fachleute einzusetzen.</string>
+    <string name="collab_preview_legacy">Die aktuelle Verwaltung kümmert sich nur um das Board. Tippe unten auf „Trine aktivieren“, wähle die Fachleute aus und bestätige die Auswahl.</string>
     <string name="collab_preview_solo_off">Anfragen an Fachleute und das Board sind für den Hauptchat deaktiviert. Du kannst sie unten aktivieren.</string>
     <string name="collab_preview_board_off">Die Board-Pflege ist deaktiviert. Aktiviere die Rolle in der Fachbibliothek.</string>
     <string name="collab_preview_board_only">Diese Rolle ist nur für die Board-Pflege vorgesehen. Wähle eine andere Assistenz.</string>

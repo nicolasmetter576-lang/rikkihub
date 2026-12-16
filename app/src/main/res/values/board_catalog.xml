@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="board_catalog_action">Quick action text</string>
+    <string name="board_catalog_apply">Add to board</string>
+    <string name="board_catalog_choose_board">Use on board</string>
+    <string name="board_catalog_clock">Clock name</string>
+    <string name="board_catalog_close">Close preview</string>
+    <string name="board_catalog_create">Create board</string>
+    <string name="board_catalog_empty">Add blank panel</string>
+    <string name="board_catalog_example">Example</string>
+    <string name="board_catalog_fill">Fill in the field below to preview this panel.</string>
+    <string name="board_catalog_invalid">Panel unavailable. Check the required fields and size limits.</string>
+    <string name="board_catalog_limit">This board already has %1$d panels. Remove a panel or use a new board.</string>
+    <string name="board_catalog_loss">History and images will be deleted. Linked chats and assistants will lose this board.</string>
+    <string name="board_catalog_new_profile">New profile</string>
+    <string name="board_catalog_no_results">No matching results</string>
+    <string name="board_catalog_options">Preview settings</string>
+    <string name="board_catalog_remove">Delete “%1$s”?</string>
+    <string name="board_catalog_scene">Scene name</string>
+    <string name="board_catalog_title">Title</string>
+    <string name="board_catalog_use_skin">Use this skin</string>
+    <string name="board_catalog_changed">Board changed · Review the latest version</string>
+    <string name="board_catalog_create_blank">Create with empty panel</string>
+</resources>

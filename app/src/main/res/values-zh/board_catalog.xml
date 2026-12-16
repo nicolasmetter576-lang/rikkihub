@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="board_catalog_action">快捷操作内容</string>
+    <string name="board_catalog_apply">添加到看板</string>
+    <string name="board_catalog_choose_board">选择看板</string>
+    <string name="board_catalog_clock">时钟名称</string>
+    <string name="board_catalog_close">关闭预览</string>
+    <string name="board_catalog_create">用它新建</string>
+    <string name="board_catalog_empty">留空添加</string>
+    <string name="board_catalog_example">示例</string>
+    <string name="board_catalog_fill">填写下方内容即可预览。</string>
+    <string name="board_catalog_invalid">无法生成面板，请检查必填内容和大小限制。</string>
+    <string name="board_catalog_limit">已有 %1$d 个面板。请移除一个面板，或另建看板。</string>
+    <string name="board_catalog_loss">历史和图片会一起删除，关联的会话和助手将失去这块看板。</string>
+    <string name="board_catalog_new_profile">新建档案</string>
+    <string name="board_catalog_no_results">没有匹配项</string>
+    <string name="board_catalog_options">预览设置</string>
+    <string name="board_catalog_remove">删除「%1$s」？</string>
+    <string name="board_catalog_scene">场景名称</string>
+    <string name="board_catalog_title">标题</string>
+    <string name="board_catalog_use_skin">使用此皮肤</string>
+    <string name="board_catalog_changed">看板有更新，点此核对新版</string>
+    <string name="board_catalog_create_blank">留空新建</string>
+</resources>

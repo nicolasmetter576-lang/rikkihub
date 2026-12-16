@@ -13,9 +13,11 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import me.rerere.rikkihub.data.repository.BoardRepository
 import me.rerere.workspace.WorkspaceSafeDelete
 import me.rerere.rikkihub.utils.JsonInstant
 import java.io.File
+import java.io.IOException
 import java.util.Locale
 import kotlin.uuid.Uuid
 
@@ -30,7 +32,12 @@ data class BoardTemplate(
     /** Model-facing design notes, sent to the maintainer next to the user's own instructions. */
     val guide: String,
     val ops: List<BoardOp>,
-)
+    private val images: List<File> = emptyList(),
+) {
+    suspend fun assets(): Map<String, ByteArray> = withContext(Dispatchers.IO) {
+        images.associate { it.name to it.readBytes() }
+    }
+}
 
 /**
  * The templates offered when a board is created. Built-ins live in `assets/board/templates/<id>/<lang>.json`; the
@@ -44,6 +51,7 @@ class BoardTemplates(private val context: Context) {
         val description: String = "",
         val guide: String = "",
         val ops: JsonArray = JsonArray(emptyList()),
+        val images: List<String> = emptyList(),
     )
 
     private val installedRoot = File(context.filesDir, "board/templates")
@@ -54,7 +62,7 @@ class BoardTemplates(private val context: Context) {
     val revision: StateFlow<Int> = _revision.asStateFlow()
 
     suspend fun list(locale: Locale = Locale.getDefault()): List<BoardTemplate> = withContext(Dispatchers.IO) {
-        val installed = installedRoot.listFiles { file -> file.isDirectory }.orEmpty().map { it.name }.sorted()
+        val installed = installedRoot.listFiles { file -> file.isDirectory && !file.name.startsWith(".saving-") }.orEmpty().map { it.name }.sorted()
         (BUILT_IN.filter { it !in installed } + installed).mapNotNull { load(it, locale) }
     }
 
@@ -68,7 +76,11 @@ class BoardTemplates(private val context: Context) {
         } ?: return null
         return runCatching {
             val file = JsonInstant.decodeFromString(TemplateFile.serializer(), text)
-            BoardTemplate(id, file.name, file.description, file.guide, BoardOp.parseList(file.ops))
+            val images = file.images.map { name ->
+                require(BoardRepository.isValidAssetName(name))
+                File(installedRoot, "$id/images/$name")
+            }
+            BoardTemplate(id, file.name, file.description, file.guide, BoardOp.parseList(file.ops), images)
         }.onFailure { Log.w(TAG, "bad board template $id", it) }.getOrNull()
     }
 
@@ -76,7 +88,13 @@ class BoardTemplates(private val context: Context) {
      * Saves a board as a template of the user's: its panels, theme and state as the starting ops, and [guide] as the
      * design notes. It is written as the English file, which every UI language falls back to.
      */
-    suspend fun save(name: String, guide: String, snapshot: BoardSnapshot, blobs: Map<String, String>) = withContext(Dispatchers.IO) {
+    suspend fun save(
+        name: String,
+        guide: String,
+        snapshot: BoardSnapshot,
+        blobs: Map<String, String>,
+        assetDir: File,
+    ): Int = withContext(Dispatchers.IO) {
         val ops = buildJsonArray {
             if (snapshot.theme.isNotEmpty()) add(buildJsonObject { put("op", "theme.set"); put("value", snapshot.theme) })
             snapshot.panels.forEach { panel ->
@@ -93,15 +111,28 @@ class BoardTemplates(private val context: Context) {
                     put("bare", panel.bare)
                     if (panel.dockOnly) put("dockOnly", true)
                     if (panel.tray) put("tray", true)
+                    if (panel.userLocked) put("userLocked", true)
                     panel.presetId?.let { put("presetId", it) }
                 })
             }
             if (snapshot.state.isNotEmpty()) add(buildJsonObject { put("op", "state.set"); put("value", snapshot.state) })
         }
-        val file = File(installedRoot, "$USER_PREFIX${Uuid.random().toString().take(8)}/en.json")
-        file.parentFile!!.mkdirs()
-        file.writeText(JsonInstant.encodeToString(TemplateFile.serializer(), TemplateFile(name, guide = guide, ops = ops)))
+        val refs = BoardReachableAssets.collectReferencedAssetNames(snapshot, blobs, revealHidden = true) +
+            BoardCharacterPackBridge.collectReachableAssetNames(snapshot, blobs)
+        val images = refs.map { File(assetDir, it) }.filter { it.isFile }
+        val id = USER_PREFIX + Uuid.random().toString().take(8)
+        val staging = File(installedRoot, ".saving-$id")
+        try {
+            staging.mkdirs()
+            images.forEach { it.copyTo(File(staging, "images/${it.name}")) }
+            val template = TemplateFile(name, guide = guide, ops = ops, images = images.map { it.name })
+            File(staging, "en.json").writeText(JsonInstant.encodeToString(TemplateFile.serializer(), template))
+            if (!staging.renameTo(File(installedRoot, id))) throw IOException("Cannot save template")
+        } finally {
+            if (staging.exists()) staging.deleteRecursively()
+        }
         _revision.update { it + 1 }
+        refs.size - images.size
     }
 
     /** Deletes a template the user saved; other templates cannot be deleted here. */
@@ -117,6 +148,6 @@ class BoardTemplates(private val context: Context) {
     companion object {
         const val USER_PREFIX = "user-"
         private const val TAG = "BoardTemplates"
-        private val BUILT_IN = listOf("roleplay", "blank")
+        private val BUILT_IN = listOf("roleplay-v2", "blank", "roleplay")
     }
 }

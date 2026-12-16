@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="board_catalog_action">Text der Schnellaktion</string>
+    <string name="board_catalog_apply">Zur Tafel hinzufügen</string>
+    <string name="board_catalog_choose_board">Tafel wählen</string>
+    <string name="board_catalog_clock">Name der Uhr</string>
+    <string name="board_catalog_close">Vorschau schließen</string>
+    <string name="board_catalog_create">Tafel erstellen</string>
+    <string name="board_catalog_empty">Leer hinzufügen</string>
+    <string name="board_catalog_example">Beispiel</string>
+    <string name="board_catalog_fill">Fülle das Feld unten für die Vorschau aus.</string>
+    <string name="board_catalog_invalid">Panel nicht verfügbar. Prüfe Pflichtfelder und Größe.</string>
+    <string name="board_catalog_limit">Schon %1$d Panels vorhanden. Entferne eines oder nutze eine neue Tafel.</string>
+    <string name="board_catalog_loss">Verlauf und Bilder werden gelöscht. Verknüpfte Chats und Assistenten verlieren diese Tafel.</string>
+    <string name="board_catalog_new_profile">Neues Profil</string>
+    <string name="board_catalog_no_results">Keine Treffer</string>
+    <string name="board_catalog_options">Vorschauoptionen</string>
+    <string name="board_catalog_remove">„%1$s“ löschen?</string>
+    <string name="board_catalog_scene">Szenenname</string>
+    <string name="board_catalog_title">Titel</string>
+    <string name="board_catalog_use_skin">Design übernehmen</string>
+    <string name="board_catalog_changed">Tafel geändert · Aktuelle Version prüfen</string>
+    <string name="board_catalog_create_blank">Mit leerem Panel erstellen</string>
+</resources>

@@ -26,6 +26,9 @@ internal data class CompanionActivity(
     val taskId: String? = null,
     val ownerReplyId: String? = null,
     val background: Boolean = false,
+    @kotlinx.serialization.Transient val boardRequest: String? = null,
+    @kotlinx.serialization.Transient val boardTarget: String? = null,
+    @kotlinx.serialization.Transient val sharedRequest: Boolean = false,
 )
 
 /** Only the host supplies the anchor, role, run paths and revision budget. */

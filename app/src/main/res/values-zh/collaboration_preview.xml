@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="collab_preview_legacy">当前沿用原看板总管，只派发看板维护。要启用其他专家，请选择 Trine 或保存协作设置。</string>
+    <string name="collab_preview_legacy">当前总管只维护看板。需要其他专家时，点下方的「启用 Trine 协作」，选好专家范围后确认启用。</string>
     <string name="collab_preview_solo_off">主会话已关闭专家调用和看板请求。可在下方重新开启。</string>
     <string name="collab_preview_board_off">看板维护专家已停用。请在专家库重新启用。</string>
     <string name="collab_preview_board_only">看板维护专家仅用于看板，请另选专属助手。</string>

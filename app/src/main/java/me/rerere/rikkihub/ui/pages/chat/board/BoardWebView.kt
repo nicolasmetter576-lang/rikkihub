@@ -9,6 +9,7 @@ import android.os.SystemClock
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.VelocityTracker
+import android.view.View
 import android.view.ViewConfiguration
 import android.webkit.JavascriptInterface
 import android.webkit.MimeTypeMap
@@ -30,6 +31,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.Alignment
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.net.toUri
@@ -54,6 +59,7 @@ import me.rerere.rikkihub.data.board.BoardOp
 import me.rerere.rikkihub.data.board.BoardPackCodec
 import me.rerere.rikkihub.data.board.BoardPresetRegistry
 import me.rerere.rikkihub.data.board.MapEditSaveRequest
+import me.rerere.rikkihub.data.board.boardContentHash
 import me.rerere.rikkihub.data.repository.BoardRepository
 import me.rerere.rikkihub.ui.components.webview.WebViewLocalAssets
 import me.rerere.rikkihub.utils.JsonInstant
@@ -114,6 +120,7 @@ sealed interface BoardMessage {
         val targetStatePath: String = "",
         val entityId: String = "",
     ) : BoardMessage
+    data class EditField(val label: String) : BoardMessage
     data class CommitOps(val ops: List<BoardOp>) : BoardMessage
     data class PatchItem(
         val arrayPath: String,
@@ -173,6 +180,7 @@ sealed interface BoardMessage {
                 "pin" -> Pin(panelId, bool("pinned") ?: false)
                 "collapse" -> Collapse(panelId, bool("collapsed") ?: false)
                 "expand" -> Expand(panelId)
+                "editField" -> str("label")?.trim()?.takeIf { it.isNotEmpty() }?.let(::EditField)
                 "height" -> (obj["height"] as? JsonPrimitive)?.doubleOrNull?.let { Height(it.roundToInt()) }
                 "dockMetrics" -> {
                     val heightDp = (obj["height"] as? JsonPrimitive)?.doubleOrNull?.roundToInt() ?: 0
@@ -300,6 +308,7 @@ private fun BoardMessage.requiresUserActivation(): Boolean = when (this) {
     is BoardMessage.RequestMediaGen,
     is BoardMessage.OpenFocusEdit,
     is BoardMessage.EnableGm,
+    is BoardMessage.EditField,
     is BoardMessage.PatchItem,
     is BoardMessage.AdvanceTurn,
     -> true
@@ -388,6 +397,13 @@ fun BoardWebView(
         val window = LocalWindowInfo.current
         val active = !paused && resumed && foreground() && window.isWindowFocused
         val viewState = board?.view
+        val readingKey = if (viewState != null && mode == BoardMode.FOCUS.wire) {
+            remember(viewState.board.id, viewState.settings.revealHidden, viewState.resolvedPath) {
+                boardContentHash("${viewState.board.id}:${viewState.settings.revealHidden}:${viewState.resolvedPath.joinToString()}")
+            }
+        } else null
+        var rendered by remember(mode, payload["boardId"]) { mutableStateOf(false) }
+        val firstFrame = remember(mode, payload["boardId"]) { mutableStateOf(false) }
         val recipient = board?.recipient
         val inputGate = board?.inputGate
         // Revoking a queued action must not re-run startup scripts in the same recipient's panel.
@@ -461,6 +477,10 @@ fun BoardWebView(
                 }
                 val wv = WebView(context).apply {
                     setBackgroundColor(Color.TRANSPARENT)
+                    if (mode == BoardMode.BACKGROUND.wire) {
+                        isFocusableInTouchMode = false
+                        isFocusable = false
+                    }
                     isVerticalScrollBarEnabled = false
                     isHorizontalScrollBarEnabled = false
                     settings.javaScriptEnabled = true
@@ -614,8 +634,21 @@ fun BoardWebView(
                     wv
                 }
             },
+            update = { hostView ->
+                // The tray can stay mounted behind the full board. Hide its native subtree as well.
+                val visible = mode != BoardMode.BACKGROUND.wire && (board == null || active)
+                val importance = if (visible) View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+                    else View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+                hostView.importantForAccessibility = importance
+                webView?.importantForAccessibility = importance
+            },
         )
 
+        if (board != null && mode == BoardMode.FOCUS.wire && !firstFrame.value) {
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                CircularProgressIndicator()
+            }
+        }
         LaunchedEffect(token) {
             clearUserActivation()
             lastTouchOrKeyUptimeMs.set(0L)
@@ -628,7 +661,7 @@ fun BoardWebView(
                 view.evaluateJavascript("window.rkBoardIcons&&rkBoardIcons.loadPacks(${catalog.runtimeIconPacksJson})", null)
             }
             val renderObj = if (previewMode) {
-                JsonObject(payload - "token")
+                JsonObject((payload - "token") + ("preview" to JsonPrimitive(true)))
             } else {
                 JsonObject(payload + mapOf(
                     "token" to JsonPrimitive(token),
@@ -636,7 +669,40 @@ fun BoardWebView(
                     "scrollDock" to JsonPrimitive(board?.inPane == true && mode == BoardMode.DOCK.wire),
                 ))
             }
-            view.evaluateJavascript("window.rkBoard&&rkBoard.render(${JsonInstant.encodeToString(JsonObject.serializer(), renderObj)})", null)
+            val restore = if (!rendered && readingKey != null && board != null && board.pendingPanelId == null &&
+                pendingFocusEntityId == null && pendingMapTarget == null && pendingEditMap == null
+            ) board.focusScrollOffsets[readingKey] else null
+            val script = "window.rkBoard&&rkBoard.render(${JsonInstant.encodeToString(JsonObject.serializer(), renderObj)})"
+            // WebView.scrollY uses physical pixels. Restore in the same render before the first paint.
+            val render = if (restore != null) "$script;window.scrollTo(0,$restore/window.devicePixelRatio)" else script
+            if (!rendered && board != null && mode == BoardMode.FOCUS.wire) {
+                view.evaluateJavascript(render) {
+                    if (!disposed.get()) view.postVisualStateCallback(0L, object : WebView.VisualStateCallback() {
+                        override fun onComplete(requestId: Long) {
+                            if (!disposed.get()) firstFrame.value = true
+                        }
+                    })
+                }
+            } else {
+                view.evaluateJavascript(render, null)
+            }
+            rendered = true
+        }
+        val pendingPanel = board?.pendingPanelId
+        LaunchedEffect(ready, catalog.loaded, active, payload, pendingPanel) {
+            val target = pendingPanel ?: return@LaunchedEffect
+            if (!ready || !catalog.loaded || !active || board.sheet == BoardSheet.ADDED ||
+                mode != (board.panelDestination ?: BoardMode.FOCUS).wire
+            ) return@LaunchedEffect
+            val encoded = JsonInstant.encodeToString(JsonPrimitive.serializer(), JsonPrimitive(target))
+            webView?.evaluateJavascript("!!(window.rkBoard&&rkBoard.showPanel($encoded))") { shown ->
+                if (shown == "true" && !disposed.get() && latestActive && board.pendingPanelId == target &&
+                    latestPayload["boardId"] == payload["boardId"]
+                ) {
+                    board.pendingPanelId = null
+                    board.panelDestination = null
+                }
+            }
         }
         LaunchedEffect(ready, catalog.loaded, pendingFocusEntityId) {
             val view = webView ?: return@LaunchedEffect
@@ -707,8 +773,7 @@ fun BoardWebView(
                 latestOnMapBackResult(false)
                 return@LaunchedEffect
             }
-            val explicitDiscard = board?.inPane == true
-            view.evaluateJavascript("!!(window.rkBoard&&rkBoard.handleMapEditorBack($explicitDiscard))") { raw ->
+            view.evaluateJavascript("!!(window.rkBoard&&rkBoard.handleMapEditorBack())") { raw ->
                 if (!disposed.get()) latestOnMapBackResult(raw == "true")
             }
         }
@@ -732,6 +797,16 @@ fun BoardWebView(
                     stopLoading()
                     if (!previewMode) removeJavascriptInterface("RkBoardHost")
                     destroy()
+                }
+            }
+        }
+        if (readingKey != null && board != null) {
+            DisposableEffect(readingKey) {
+                onDispose {
+                    if (rendered && !reportedEditing.get()) {
+                        val y = webView?.scrollY ?: 0
+                        if (y > 0) board.focusScrollOffsets[readingKey] = y else board.focusScrollOffsets.remove(readingKey)
+                    }
                 }
             }
         }

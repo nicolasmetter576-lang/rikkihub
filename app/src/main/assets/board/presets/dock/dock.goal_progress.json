@@ -120,8 +120,8 @@
               },
               {
                 "type": "text",
-                "text": "{{${params.valueBind}}}/{{${params.maxBind}}}",
-                "fallback": "0/100",
+                "joinBinds": ["${params.valueBind}", "${params.maxBind}"],
+                "separator": "/",
                 "style": "mono small muted"
               }
             ]

@@ -721,7 +721,8 @@
   function notifyEditorState(sess, opening) {
     if (sess && sess.api && typeof sess.api.mapEditorState === "function") {
       var d = sess.draft;
-      return sess.api.mapEditorState(!!d.active, !!(d.dirty || d.scaleInput), d.sessionId, d.pendingSaveRequestId || "", !!opening);
+      return sess.api.mapEditorState(!!d.active, !!(d.dirty || d.scaleInput || d.zonePrompt || d.markerDialog && d.markerDialog.changed),
+        d.sessionId, d.pendingSaveRequestId || "", !!opening);
     }
   }
 
@@ -733,7 +734,12 @@
     if (sess.api) {
       sess.api.uiSet("editor", null, false);
       notifyEditorState(sess);
-      if (rerender !== false) sess.api.uiSet("view", sess.api.uiGet("view", {}), true);
+      if (rerender !== false) {
+        var view = sess.api.uiGet("view", {});
+        Object.assign(view, sess.browsePosition);
+        sess.api.uiSet("view", view, true);
+        if (typeof window.scrollTo === "function") window.scrollTo(0, sess.scrollTop);
+      }
     }
   }
 
@@ -741,8 +747,11 @@
     var k = sessionKey(opts.panelId, opts.nodePath);
     if (sessions[k] && sessions[k].draft.active) return sessions[k].draft;
     var draft = createDraft(opts);
+    var view = opts.api.uiGet("view", {});
     var sess = {
       key: k,
+      scrollTop: window.scrollY || 0,
+      browsePosition: { zoom: view.zoom, tx: view.tx, ty: view.ty, width: view.width, height: view.height },
       draft: draft,
       node: clone(opts.node || {}),
       units: clone(opts.units || { markers: [], paths: [], current: null }),
@@ -769,6 +778,7 @@
     return {
       layerId: sess.draft.layerId,
       draftLayer: sess.draft.draftLayer,
+      previewPlayer: sess.draft.previewPlayer,
       markers: merged,
       paths: previewPaths(sess.draft, sess.units, node.layers[0].id) || [],
       current: cur,
@@ -825,11 +835,16 @@
     return !!target._startEdit(layerId || "");
   }
 
-  function handleBack(explicitDiscard) {
+  function handleBack() {
     var sess = firstActiveSession();
     if (!sess) return false;
     var d = sess.draft;
     if (d.saving) return true;
+    if (d.previewPlayer) {
+      d.previewPlayer = false;
+      sess.refreshAll();
+      return true;
+    }
     if (d.conversionPrompt) {
       d.conversionPrompt = null;
       if (sess.refreshChrome) sess.refreshChrome();
@@ -837,7 +852,8 @@
     }
     if (d.iconPickerOpen) { d.iconPickerOpen = false; if (sess.refreshChrome) sess.refreshChrome(); return true; }
     if (d.gridPopover || d.markerDialog || d.zonePrompt) {
-      d.gridPopover = false; d.markerDialog = null; d.zonePrompt = null;
+      if ((d.markerDialog || d.zonePrompt) && !sess.commitProperties()) return true;
+      d.gridPopover = false;
       if (sess.refreshChrome) sess.refreshChrome();
       return true;
     }
@@ -852,7 +868,7 @@
       if (sess.refreshChrome) sess.refreshChrome();
       return true;
     }
-    if ((d.dirty || d.scaleInput) && (explicitDiscard || !d.confirmCancel)) {
+    if (d.dirty || d.scaleInput) {
       d.confirmCancel = true;
       if (sess.refreshChrome) sess.refreshChrome();
       return true;
@@ -949,7 +965,7 @@
         var merged = mergeMarkersForDraft(sess.draft, sess.units.markers);
         var cur = sess.draft.current !== undefined ? (sess.draft.current || null) : sess.units.current;
         sess.live.refreshCanvas(sess.draft.draftLayer, merged, cur, sess.draft.selectedMarkerId,
-          previewPaths(sess.draft, sess.units, sess.node.layers[0].id) || []);
+          previewPaths(sess.draft, sess.units, sess.node.layers[0].id) || [], sess.draft.previewPlayer);
       }
     }
   }
@@ -978,6 +994,7 @@
     var layers = mountCtx.layers || [];
     var firstLayerId = layers[0] ? layers[0].id : draft.layerId;
 
+    var dragMode = false;
     var topWrap = api.el("div", "rk-map2-ed-top");
     var popWrap = api.el("div", "rk-map2-ed-popwrap");
     var dockWrap = api.el("div", "rk-map2-ed-dock");
@@ -1002,9 +1019,10 @@
       computeDirtyFlags(draft);
       notifyEditorState(sess);
       mountCtx.live.refreshCanvas(draft.draftLayer, currentMarkers(), currentFocusId(), draft.selectedMarkerId,
-        previewPaths(draft, sess.units, firstLayerId) || []);
+        previewPaths(draft, sess.units, firstLayerId) || [], draft.previewPlayer);
       renderChrome();
     }
+    sess.refreshAll = refreshAll;
 
     function commitScale(required) {
       var input = draft.scaleInput;
@@ -1036,8 +1054,56 @@
       return true;
     }
 
+    function commitProperties() {
+      var zone = draft.zonePrompt, dlg = draft.markerDialog;
+      if (zone) {
+        var list = draft.draftLayer.zones || [];
+        if (list.length >= MAX_ZONES) {
+          draft.errorMsg = tr(api, "区域已达 48 个，请先删除一个区域。", "Remove a zone first. The limit is 48.");
+          renderChrome();
+          return false;
+        }
+        var name = String(zone.name).trim() || tr(api, "区域", "Zone");
+        if (name.length > 24) {
+          draft.errorMsg = tr(api, "区域名称最多 24 个字符，请缩短后再保存。", "Shorten the zone name to 24 characters.");
+          renderChrome();
+          return false;
+        }
+        pushUndo(draft);
+        var item = { id: sanitizeId("z"), label: name };
+        if (zone.kind === "grid_rect") { item.from = zone.from; item.to = zone.to; }
+        else if (zone.kind === "free_rect") { item.x = zone.x; item.y = zone.y; item.width = zone.width; item.height = zone.height; }
+        else if (zone.kind === "poly") item.polygon = zone.points;
+        list.push(item);
+        draft.draftLayer.zones = list;
+        draft.zonePrompt = null;
+      } else if (dlg) {
+        if (dlg.changed) {
+          var patch = {};
+          ["label", "kind", "icon", "entityId"].forEach(function (key) {
+            if (dlg[key] !== dlg.original[key]) patch[key] = (key === "label" ? dlg.label.trim() : dlg[key]) || null;
+          });
+          if (dlg.childMap !== dlg.originalChild) patch.childMap = dlg.childMap ? dlg.childMap.slice(6) : null;
+          if (Object.keys(patch).length) {
+            pushUndo(draft);
+            applyMarkerPatch(draft, dlg.id, patch);
+          }
+        }
+        draft.markerDialog = null;
+        draft.iconPickerOpen = false;
+      } else return true;
+      refreshAll();
+      return true;
+    }
+    sess.commitProperties = commitProperties;
+
     function sendSave(forceOverwrite) {
-      if (!draft.active || draft.saving || draft.conversionPrompt || stroke || !commitScale(true)) return;
+      if (!draft.active || draft.saving || draft.conversionPrompt || stroke || !commitProperties() || !commitScale(true)) return;
+      if (draft.pendingPoly.length) {
+        draft.errorMsg = tr(api, "请先完成或取消正在绘制的线条或区域。", "Finish or cancel the open line or area before saving.");
+        renderChrome();
+        return;
+      }
       var req = buildSaveRequest(draft, forceOverwrite);
       if (!req.terrainChanged && !req.fogChanged && !req.terrainLockedChanged &&
           !req.unitsChanged && !req.currentChanged) {
@@ -1058,7 +1124,7 @@
     }
 
     function triggerExport() {
-      if (!draft.active || !commitScale(true)) return;
+      if (!draft.active || !commitProperties() || !commitScale(true)) return;
       // Export terrain-only map preset JSON (zero state/units, Ruling 10-17).
       var exportNode = clone(sess.node);
       exportNode.terrainLocked = draft.terrainLocked;
@@ -1190,6 +1256,15 @@
         return;
       }
       var bar = api.el("div", "rk-map2-ed-bar");
+      if (draft.previewPlayer) {
+        bar.appendChild(api.el("strong", "rk-grow", tr(api, "玩家所见", "Player preview")));
+        var leave = api.el("button", "rk-map2-ed-done", tr(api, "回到编辑", "Back to editing"));
+        leave.type = "button";
+        leave.addEventListener("click", function (ev) { ev.stopPropagation(); handleBack(); });
+        bar.appendChild(leave);
+        topWrap.appendChild(bar);
+        return;
+      }
 
       function microBtn(title, d, onClick, opts) {
         var b = api.el("button", "rk-map2-ed-btn" + (opts && opts.on ? " on" : ""));
@@ -1197,25 +1272,25 @@
         b.setAttribute("aria-label", title);
         b.title = title;
         if (draft.saving || (opts && opts.disabled)) b.disabled = true;
-        b.appendChild(iconSvg(api, d, 14));
+        b.appendChild(iconSvg(api, d, 15));
+        if (opts.caption) b.appendChild(api.el("span", null, opts.caption));
         b.addEventListener("click", function (ev) { ev.stopPropagation(); if (!draft.saving) onClick(); });
         return b;
       }
 
       undoButton = microBtn(api.label("mapUndo", tr(api, "撤回", "Undo")), "M3 7v6h6M21 17a9 9 0 0 0-15-6.7L3 13", function () {
-        if (undo(draft)) refreshAll();
+        if (commitProperties() && undo(draft)) refreshAll();
       }, { disabled: !draft.scaleInput && !draft.undo.length });
       bar.appendChild(undoButton);
 
       redoButton = microBtn(api.label("mapRedo", tr(api, "重做", "Redo")), "M21 7v6h-6M3 17a9 9 0 0 1 15-6.7L21 13", function () {
-        if (redo(draft)) refreshAll();
+        if (commitProperties() && redo(draft)) refreshAll();
       }, { disabled: !!draft.scaleInput || !draft.redo.length });
       bar.appendChild(redoButton);
 
       bar.appendChild(microBtn(api.label("mapGridSettings", tr(api, "网格设置", "Grid settings")), "M4 6h16M4 12h16M4 18h16M9 4v4M15 10v4M11 16v4", function () {
+        if (!commitProperties()) return;
         draft.gridPopover = !draft.gridPopover;
-        draft.markerDialog = null;
-        draft.iconPickerOpen = false;
         renderChrome();
       }, { on: draft.gridPopover }));
 
@@ -1227,9 +1302,9 @@
           pushUndo(draft);
           draft.terrainLocked = !draft.terrainLocked;
           refreshAll();
-        }, { on: draft.terrainLocked }));
+        }, { on: draft.terrainLocked, caption: tr(api, "地形", "Lock") }));
 
-      bar.appendChild(microBtn(api.label("mapExport", tr(api, "导出", "Export")), "M12 3v12M7 8l5-5 5 5M5 17v2a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-2", triggerExport, {}));
+      bar.appendChild(microBtn(api.label("mapExport", tr(api, "导出", "Export")), "M12 3v12M7 8l5-5 5 5M5 17v2a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-2", triggerExport, { caption: tr(api, "导出", "Export") }));
 
       bar.appendChild(api.el("span", "rk-spacer"));
 
@@ -1238,13 +1313,7 @@
       cancelBtn.disabled = draft.saving;
       cancelBtn.addEventListener("click", function (ev) {
         ev.stopPropagation();
-        if (draft.saving) return;
-        if ((draft.dirty || draft.scaleInput) && !draft.confirmCancel) {
-          draft.confirmCancel = true;
-          renderChrome();
-        } else {
-          closeSession(sess.key, true);
-        }
+        handleBack();
       });
 
       var doneBtn = api.el("button", "rk-map2-ed-done", draft.saving ? api.label("saving", tr(api, "保存中…", "Saving…")) : api.label("done", "完成"));
@@ -1256,17 +1325,36 @@
       bar.appendChild(doneBtn);
       topWrap.appendChild(bar);
 
+      if (!draft.saving && draft.draftLayer.fog && draft.draftLayer.fog.enabled && !draft.confirmCancel) {
+        var fogHint = api.el("div", "rk-map2-ed-fog");
+        fogHint.appendChild(api.el("span", "rk-grow", tr(api, "编辑预览 · 斜纹是迷雾", "Editing · stripes show fog")));
+        var preview = api.el("button", "rk-map2-ed-pill", tr(api, "玩家所见", "Player preview"));
+        preview.type = "button";
+        preview.addEventListener("click", function (ev) {
+          ev.stopPropagation();
+          if (!commitProperties()) return;
+          draft.previewPlayer = true;
+          clearPreview();
+          refreshAll();
+        });
+        fogHint.appendChild(preview);
+        topWrap.appendChild(fogHint);
+      }
       if (draft.confirmCancel) {
         var cf = api.el("div", "rk-map2-ed-confirm");
         cf.appendChild(api.el("span", "rk-grow", api.label("mapDiscardConfirm", tr(api, "放弃修改？", "Discard changes?"))));
         var keepB = api.el("button", "rk-btn ghost", api.label("mapContinueEdit", tr(api, "继续", "Keep editing")));
         keepB.type = "button";
         keepB.addEventListener("click", function (ev) { ev.stopPropagation(); draft.confirmCancel = false; renderChrome(); });
+        var saveB = api.el("button", "rk-btn", api.label("done", tr(api, "保存", "Save")));
+        saveB.type = "button";
+        saveB.addEventListener("click", function (ev) { ev.stopPropagation(); sendSave(false); });
         var dropB = api.el("button", "rk-btn danger", api.label("mapDiscard", tr(api, "放弃", "Discard")));
         dropB.type = "button";
         dropB.addEventListener("click", function (ev) { ev.stopPropagation(); if (!draft.saving) closeSession(sess.key, true); });
-        cf.appendChild(keepB);
         cf.appendChild(dropB);
+        cf.appendChild(keepB);
+        cf.appendChild(saveB);
         topWrap.appendChild(cf);
       }
 
@@ -1305,8 +1393,9 @@
 
     function renderPopovers() {
       popWrap.replaceChildren ? popWrap.replaceChildren() : (popWrap.children = []);
-      if (draft.saving || draft.conversionPrompt) return;
+      if (draft.saving || draft.conversionPrompt || draft.previewPlayer) return;
       if (draft.zonePrompt) {
+        notifyEditorState(sess);
         var zp = api.el("div", "rk-map2-ed-pop");
         var row = api.el("div", "rk-map2-ed-row");
         var inp = document.createElement("input");
@@ -1319,21 +1408,11 @@
         okB.type = "button";
         okB.addEventListener("click", function (ev) {
           ev.stopPropagation();
-          var nm = String(inp.value || "").trim() || tr(api, "区域", "Zone");
-          if (!Array.isArray(draft.draftLayer.zones)) draft.draftLayer.zones = [];
-          if (draft.draftLayer.zones.length >= MAX_ZONES) { draft.errorMsg = tr(api, "区域已达 48 上限", "Max 48 zones reached"); draft.zonePrompt = null; renderChrome(); return; }
-          pushUndo(draft);
-          var zObj = { id: sanitizeId("z"), label: nm.slice(0, 24) };
-          if (draft.zonePrompt.kind === "grid_rect") { zObj.from = draft.zonePrompt.from; zObj.to = draft.zonePrompt.to; }
-          else if (draft.zonePrompt.kind === "free_rect") { zObj.x = draft.zonePrompt.x; zObj.y = draft.zonePrompt.y; zObj.width = draft.zonePrompt.width; zObj.height = draft.zonePrompt.height; }
-          else if (draft.zonePrompt.kind === "poly") { zObj.polygon = draft.zonePrompt.points; }
-          draft.draftLayer.zones.push(zObj);
-          draft.zonePrompt = null;
-          refreshAll();
+          commitProperties();
         });
         var noB = api.el("button", "rk-btn ghost", api.label("cancel", tr(api, "取消", "Cancel")));
         noB.type = "button";
-        noB.addEventListener("click", function (ev) { ev.stopPropagation(); draft.zonePrompt = null; renderChrome(); });
+        noB.addEventListener("click", function (ev) { ev.stopPropagation(); draft.zonePrompt = null; draft.errorMsg = ""; notifyEditorState(sess); renderChrome(); });
         row.appendChild(inp);
         row.appendChild(okB);
         row.appendChild(noB);
@@ -1430,8 +1509,8 @@
         pop.appendChild(r1);
 
         var r2 = api.el("div", "rk-map2-ed-row");
-        r2.appendChild(slider(tr(api, "格", "Cell"), g.cellSize, 8, 96, function (nv) { changeGrid({ cellSize: nv }); }));
-        r2.appendChild(slider(tr(api, "距", "Gap"), g.gap, 0, 16, function (nv) { changeGrid({ cellGap: nv }); }));
+        r2.appendChild(slider(tr(api, "每格大小", "Cell size"), g.cellSize, 8, 96, function (nv) { changeGrid({ cellSize: nv }); }));
+        r2.appendChild(slider(tr(api, "间距", "Gap"), g.gap, 0, 16, function (nv) { changeGrid({ cellGap: nv }); }));
         pop.appendChild(r2);
 
         var r3 = api.el("div", "rk-map2-ed-row");
@@ -1526,12 +1605,20 @@
 
     function buildMarkerPopover() {
       var dlg = draft.markerDialog;
+      function changeMarker(key, value) {
+        dlg[key] = value;
+        if (!dlg.changed) {
+          dlg.changed = true;
+          notifyEditorState(sess);
+        }
+      }
       var pop = api.el("div", "rk-map2-ed-pop");
       var head = api.el("div", "rk-map2-ed-row");
       head.appendChild(api.el("strong", "rk-map2-ed-title rk-grow", api.label("mapMarkerProps", tr(api, "标注属性", "Marker"))));
       var closeB = api.el("button", "rk-map2-ed-pill", "×");
       closeB.type = "button";
-      closeB.addEventListener("click", function (ev) { ev.stopPropagation(); draft.markerDialog = null; draft.iconPickerOpen = false; renderChrome(); });
+      closeB.setAttribute("aria-label", tr(api, "收起标注属性", "Close marker properties"));
+      closeB.addEventListener("click", function (ev) { ev.stopPropagation(); commitProperties(); });
       head.appendChild(closeB);
       pop.appendChild(head);
 
@@ -1541,7 +1628,7 @@
       nameIn.className = "rk-map2-ed-input rk-grow";
       nameIn.placeholder = tr(api, "名称", "Name");
       nameIn.value = dlg.label || "";
-      nameIn.addEventListener("input", function () { dlg.label = nameIn.value; });
+      nameIn.addEventListener("input", function () { changeMarker("label", nameIn.value); });
 
       var kindSel = document.createElement("select");
       kindSel.className = "rk-map2-ed-select";
@@ -1551,7 +1638,7 @@
         if ((dlg.kind || "actor") === kp[0]) o.selected = true;
         kindSel.appendChild(o);
       });
-      kindSel.addEventListener("change", function () { dlg.kind = kindSel.value; });
+      kindSel.addEventListener("change", function () { changeMarker("kind", kindSel.value); });
       r1.appendChild(nameIn);
       r1.appendChild(kindSel);
       pop.appendChild(r1);
@@ -1577,7 +1664,7 @@
         if (dlg.entityId === e.id) o.selected = true;
         entSel.appendChild(o);
       });
-      entSel.addEventListener("change", function () { dlg.entityId = entSel.value; });
+      entSel.addEventListener("change", function () { changeMarker("entityId", entSel.value); });
       r2.appendChild(entSel);
       pop.appendChild(r2);
 
@@ -1599,7 +1686,7 @@
         if (l.id === draft.layerId) return;
         childOption("layer:" + l.id, tr(api, "子图: ", "Child: ") + (l.label || l.id));
       });
-      cmSel.addEventListener("change", function () { dlg.childMap = cmSel.value; });
+      cmSel.addEventListener("change", function () { changeMarker("childMap", cmSel.value); });
       r3.appendChild(cmSel);
 
       var isCur = currentFocusId() === dlg.id;
@@ -1617,18 +1704,7 @@
       applyB.type = "button";
       applyB.addEventListener("click", function (ev) {
         ev.stopPropagation();
-        pushUndo(draft);
-        var patch = {
-          label: String(dlg.label || "").trim() || null,
-          kind: dlg.kind || "actor",
-          icon: dlg.icon ? dlg.icon : null,
-          entityId: dlg.entityId ? dlg.entityId : null
-        };
-        if (dlg.childMap !== dlg.originalChild) patch.childMap = dlg.childMap ? dlg.childMap.slice(6) : null;
-        applyMarkerPatch(draft, dlg.id, patch);
-        draft.markerDialog = null;
-        draft.iconPickerOpen = false;
-        refreshAll();
+        commitProperties();
       });
       r3.appendChild(applyB);
       pop.appendChild(r3);
@@ -1660,7 +1736,7 @@
         });
         var clrIco = api.el("button", "rk-map2-ed-pill", tr(api, "无图标", "None"));
         clrIco.type = "button";
-        clrIco.addEventListener("click", function (ev) { ev.stopPropagation(); dlg.icon = ""; draft.iconPickerOpen = false; renderChrome(); });
+        clrIco.addEventListener("click", function (ev) { ev.stopPropagation(); changeMarker("icon", ""); draft.iconPickerOpen = false; renderChrome(); });
         catBar.appendChild(clrIco);
         pkWrap.appendChild(catBar);
 
@@ -1670,11 +1746,13 @@
           var cell = api.el("button", "rk-map2-ed-icon-cell" + (dlg.icon === item.ref ? " on" : ""));
           cell.type = "button";
           cell.title = isZh(api) ? (item.labelZh || item.labelEn || item.id) : (item.labelEn || item.labelZh || item.id);
+          cell.setAttribute("aria-label", cell.title);
+          cell.setAttribute("aria-pressed", String(dlg.icon === item.ref));
           var svg = api.renderIcon(item.ref, { size: 18 });
           if (svg) cell.appendChild(svg);
           cell.addEventListener("click", function (ev) {
             ev.stopPropagation();
-            dlg.icon = item.ref;
+            changeMarker("icon", item.ref);
             draft.iconPickerOpen = false;
             renderChrome();
           });
@@ -1687,11 +1765,28 @@
       return pop;
     }
 
+    var previousTool, previousOptions;
     function renderDock() {
+      var previousOffset = previousOptions && previousTool === draft.tool ? previousOptions.scrollLeft : 0;
       dockWrap.replaceChildren ? dockWrap.replaceChildren() : (dockWrap.children = []);
-      if (draft.conversionPrompt) return;
+      if (draft.conversionPrompt || draft.previewPlayer) return;
       var g = currentGrid();
       var sub = api.el("div", "rk-map2-ed-sub rk-scroll-x");
+      var tools = api.el("div", "rk-map2-ed-options");
+      var pan = api.el("button", "rk-map2-ed-pill" + (dragMode ? " on" : ""), tr(api, dragMode ? "回到绘制" : "移动地图", dragMode ? "Draw" : "Pan map"));
+      pan.type = "button";
+      pan.setAttribute("aria-pressed", String(dragMode));
+      pan.addEventListener("click", function (ev) {
+        ev.stopPropagation();
+        dragMode = !dragMode;
+        renderDock();
+      });
+      tools.appendChild(pan);
+      var fit = api.el("button", "rk-map2-ed-pill", tr(api, "全图", "Fit"));
+      fit.type = "button";
+      fit.addEventListener("click", function (ev) { ev.stopPropagation(); mountCtx.live.fit(); });
+      tools.appendChild(fit);
+      var palette = null;
 
       function pill(txt, on, onClick, clsExtra) {
         var b = api.el("button", "rk-map2-ed-pill" + (on ? " on" : "") + (clsExtra ? " " + clsExtra : ""), txt);
@@ -1702,6 +1797,7 @@
       }
 
       function swatches(curFill, onPick) {
+        palette = api.el("div", "rk-map2-ed-palette");
         FILL_LIST.forEach(function (fp) {
           var sw = api.el("button", "rk-map2-ed-swatch" + (curFill === fp[0] ? " on" : ""));
           sw.type = "button";
@@ -1709,9 +1805,10 @@
           var fl = tr(api, fp[1], fp[2]);
           sw.title = fl;
           sw.setAttribute("aria-label", fl);
+          sw.setAttribute("aria-pressed", String(curFill === fp[0]));
           sw.style.background = geo().FILL_TOKENS[fp[0]] || "var(--rk-accent)";
           sw.addEventListener("click", function (ev) { ev.stopPropagation(); if (!draft.saving) onPick(fp[0]); });
-          sub.appendChild(sw);
+          palette.appendChild(sw);
         });
       }
 
@@ -1744,6 +1841,7 @@
           var selM = currentMarkers().filter(function (m) { return m.id === draft.selectedMarkerId; })[0];
           if (selM) {
             pill(tr(api, "属性", "Edit"), !!draft.markerDialog, function () {
+              if (draft.markerDialog) { commitProperties(); return; }
               var child = selM.childMap;
               var panel = String((child && child.panelId) || "").trim();
               var layer = String(typeof child === "string" ? child : (child && child.layerId) || "").trim();
@@ -1760,14 +1858,15 @@
                 originalChild: cm,
                 childLabel: [panel, layer].filter(Boolean).join(" / ")
               };
+              draft.markerDialog.original = clone(draft.markerDialog);
               draft.gridPopover = false;
               draft.iconPickerOpen = false;
               renderChrome();
             });
             pill(tr(api, "删除", "Delete"), false, function () {
+              if (!commitProperties()) return;
               pushUndo(draft);
               applyMarkerRemove(draft, selM.id);
-              draft.markerDialog = null;
               refreshAll();
             }, "danger");
           }
@@ -1842,9 +1941,18 @@
         }
       }
 
+      if (palette) tools.appendChild(palette);
+      else {
+        var hint = dragMode ? tr(api, "拖动地图可调整位置", "Drag to move the map") : tr(api, "双指缩放或移动", "Pinch or pan with two fingers");
+        tools.appendChild(api.el("span", "rk-grow rk-ellipsis", hint));
+      }
+      dockWrap.appendChild(tools);
       dockWrap.appendChild(sub);
+      previousTool = draft.tool;
+      previousOptions = sub;
+      sub.scrollLeft = previousOffset;
 
-      // Row 2: 4 equal-width main tools
+      // Four equal-width main tools
       var row2 = api.el("div", "rk-map2-ed-tools");
       var toolDefs = g.free
         ? [
@@ -1868,6 +1976,8 @@
         b.addEventListener("click", function (ev) {
           ev.stopPropagation();
           if (draft.saving) return;
+          if (draft.tool !== td[0] && !commitProperties()) return;
+          dragMode = false;
           draft.tool = td[0];
           draft.pendingPoly = [];
           clearPreview();
@@ -1956,7 +2066,8 @@
 
     function onPointerDown(wp, ev) {
       if (!draft.active || draft.saving) return;
-      if (draft.conversionPrompt || draft.gridPopover || draft.markerDialog || draft.zonePrompt) return;
+      if (draft.conversionPrompt || draft.gridPopover || draft.markerDialog || draft.zonePrompt || draft.confirmCancel || draft.previewPlayer) return;
+      if (wp[0] < 0 || wp[1] < 0 || wp[0] > mountCtx.live.W || wp[1] > mountCtx.live.H) return;
       var g = currentGrid();
       stroke = { tool: draft.tool, grid: g, startWp: wp, curWp: wp, moved: false };
 
@@ -2310,6 +2421,7 @@
     }
 
     return {
+      panning: function () { return dragMode || !!draft.previewPlayer; },
       onPointerDown: onPointerDown,
       onPointerMove: onPointerMove,
       onPointerUp: onPointerUp,

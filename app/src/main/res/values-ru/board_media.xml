@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="board_media_close">Закрыть изображение</string>
+    <string name="board_media_reset">Сбросить</string>
+    <string name="board_media_gallery">Сохранить в галерею</string>
+    <string name="board_media_write_failed">Не удалось сохранить изображение. Проверьте свободное место и повторите попытку.</string>
+    <string name="board_media_missing">Изображение недоступно. Проверьте, сохранился ли оригинал на доске.</string>
+</resources>

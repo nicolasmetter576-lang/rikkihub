@@ -1,0 +1,843 @@
+{
+  "name": "角色扮演",
+  "description": "双层可编辑地图、人物档案、状态条、物品和线索。上滑小画板可速查。",
+  "guide": "跟随剧情更新已有看板。state.location、time、weather 用于场景标题。地图面板 map 有两层可编辑自由画布，地点、人物和连线存于 _map_units.map 的 markers 和 paths，layer 和 current 指明当前图层与所在标记。按剧情更新当前位置和地点名称，换场景时保留玩家画的地图。人物标记用 entityId 关联 _entities 中的档案。主角数值保存在 meters，状态标签在 conditions，随身物品在 inventory。clue.name、code 和 desc 记录最新线索。小画板 quick 复用同一份资料。只根据已经发生的剧情改动数据，保留玩家自己编辑的内容。",
+  "ops": [
+    {
+      "op": "theme.set",
+      "value": {
+        "dockStyle": "card",
+        "header": {
+          "title": "location",
+          "subtitle": [
+            "time",
+            "weather"
+          ]
+        }
+      }
+    },
+    {
+      "op": "panel.add",
+      "id": "map",
+      "title": "场景地图",
+      "type": "component",
+      "content": {
+        "type": "map",
+        "version": 2,
+        "editable": true,
+        "iconPack": "core-map-v1",
+        "action": {
+          "label": "前往此处",
+          "fill": "前往{{item.label}}"
+        },
+        "layers": [
+          {
+            "id": "1F",
+            "label": "地面",
+            "cols": 20,
+            "rows": 14,
+            "worldBounds": {
+              "width": 480,
+              "height": 336
+            },
+            "grid": {
+              "type": "free",
+              "cellSize": 24,
+              "visible": true,
+              "snap": true,
+              "snapSubdiv": 2,
+              "coordLabels": false,
+              "opacity": 0.21
+            },
+            "scale": {
+              "perCell": 5,
+              "unit": "米"
+            },
+            "vectors": [
+              {
+                "id": "park",
+                "kind": "polygon",
+                "points": [
+                  [
+                    0,
+                    12
+                  ],
+                  [
+                    220,
+                    12
+                  ],
+                  [
+                    232,
+                    192
+                  ],
+                  [
+                    88,
+                    244
+                  ],
+                  [
+                    0,
+                    209
+                  ]
+                ],
+                "fill": "ok-soft",
+                "pattern": "foliage"
+              },
+              {
+                "id": "lake",
+                "kind": "ellipse",
+                "center": [
+                  383,
+                  65
+                ],
+                "rx": 90,
+                "ry": 50,
+                "fill": "info-soft",
+                "pattern": "water"
+              },
+              {
+                "id": "avenue",
+                "kind": "bezier",
+                "points": [
+                  [
+                    0,
+                    304
+                  ],
+                  [
+                    123,
+                    252
+                  ],
+                  [
+                    240,
+                    204
+                  ],
+                  [
+                    341,
+                    211
+                  ],
+                  [
+                    480,
+                    267
+                  ]
+                ],
+                "stroke": "var(--rk-muted)",
+                "strokeWidth": 12
+              },
+              {
+                "id": "trail",
+                "kind": "bezier",
+                "points": [
+                  [
+                    125,
+                    250
+                  ],
+                  [
+                    176,
+                    189
+                  ],
+                  [
+                    158,
+                    106
+                  ],
+                  [
+                    66,
+                    42
+                  ],
+                  [
+                    0,
+                    55
+                  ]
+                ],
+                "stroke": "var(--rk-muted)",
+                "strokeWidth": 8
+              },
+              {
+                "id": "rim",
+                "kind": "ellipse",
+                "center": [
+                  158,
+                  105
+                ],
+                "rx": 62,
+                "ry": 62,
+                "fill": "warn-soft",
+                "stroke": "var(--rk-warn)",
+                "strokeWidth": 4
+              },
+              {
+                "id": "rim_inner",
+                "kind": "ellipse",
+                "center": [
+                  158,
+                  105
+                ],
+                "rx": 48,
+                "ry": 48,
+                "stroke": "var(--rk-warn)",
+                "strokeWidth": 2
+              },
+              {
+                "id": "cabin",
+                "kind": "rect",
+                "x": 314,
+                "y": 166,
+                "width": 88,
+                "height": 68,
+                "rx": 4,
+                "pattern": "wood",
+                "fill": "warn-soft",
+                "borderPreset": "wall"
+              },
+              {
+                "id": "spoke_0",
+                "kind": "polyline",
+                "points": [
+                  [
+                    158,
+                    105
+                  ],
+                  [
+                    220,
+                    105
+                  ]
+                ],
+                "stroke": "var(--rk-warn)",
+                "strokeWidth": 1
+              },
+              {
+                "id": "car_0",
+                "kind": "ellipse",
+                "center": [
+                  220,
+                  105
+                ],
+                "rx": 6,
+                "ry": 6,
+                "fill": "var(--rk-warn)"
+              },
+              {
+                "id": "spoke_1",
+                "kind": "polyline",
+                "points": [
+                  [
+                    158,
+                    105
+                  ],
+                  [
+                    212,
+                    136
+                  ]
+                ],
+                "stroke": "var(--rk-warn)",
+                "strokeWidth": 1
+              },
+              {
+                "id": "car_1",
+                "kind": "ellipse",
+                "center": [
+                  212,
+                  136
+                ],
+                "rx": 6,
+                "ry": 6,
+                "fill": "var(--rk-warn)"
+              },
+              {
+                "id": "spoke_2",
+                "kind": "polyline",
+                "points": [
+                  [
+                    158,
+                    105
+                  ],
+                  [
+                    189,
+                    159
+                  ]
+                ],
+                "stroke": "var(--rk-warn)",
+                "strokeWidth": 1
+              },
+              {
+                "id": "car_2",
+                "kind": "ellipse",
+                "center": [
+                  189,
+                  159
+                ],
+                "rx": 6,
+                "ry": 6,
+                "fill": "var(--rk-warn)"
+              },
+              {
+                "id": "spoke_3",
+                "kind": "polyline",
+                "points": [
+                  [
+                    158,
+                    105
+                  ],
+                  [
+                    158,
+                    167
+                  ]
+                ],
+                "stroke": "var(--rk-warn)",
+                "strokeWidth": 1
+              },
+              {
+                "id": "car_3",
+                "kind": "ellipse",
+                "center": [
+                  158,
+                  167
+                ],
+                "rx": 6,
+                "ry": 6,
+                "fill": "var(--rk-warn)"
+              },
+              {
+                "id": "spoke_4",
+                "kind": "polyline",
+                "points": [
+                  [
+                    158,
+                    105
+                  ],
+                  [
+                    127,
+                    159
+                  ]
+                ],
+                "stroke": "var(--rk-warn)",
+                "strokeWidth": 1
+              },
+              {
+                "id": "car_4",
+                "kind": "ellipse",
+                "center": [
+                  127,
+                  159
+                ],
+                "rx": 6,
+                "ry": 6,
+                "fill": "var(--rk-warn)"
+              },
+              {
+                "id": "spoke_5",
+                "kind": "polyline",
+                "points": [
+                  [
+                    158,
+                    105
+                  ],
+                  [
+                    104,
+                    136
+                  ]
+                ],
+                "stroke": "var(--rk-warn)",
+                "strokeWidth": 1
+              },
+              {
+                "id": "car_5",
+                "kind": "ellipse",
+                "center": [
+                  104,
+                  136
+                ],
+                "rx": 6,
+                "ry": 6,
+                "fill": "var(--rk-warn)"
+              },
+              {
+                "id": "spoke_6",
+                "kind": "polyline",
+                "points": [
+                  [
+                    158,
+                    105
+                  ],
+                  [
+                    96,
+                    105
+                  ]
+                ],
+                "stroke": "var(--rk-warn)",
+                "strokeWidth": 1
+              },
+              {
+                "id": "car_6",
+                "kind": "ellipse",
+                "center": [
+                  96,
+                  105
+                ],
+                "rx": 6,
+                "ry": 6,
+                "fill": "var(--rk-warn)"
+              },
+              {
+                "id": "spoke_7",
+                "kind": "polyline",
+                "points": [
+                  [
+                    158,
+                    105
+                  ],
+                  [
+                    104,
+                    74
+                  ]
+                ],
+                "stroke": "var(--rk-warn)",
+                "strokeWidth": 1
+              },
+              {
+                "id": "car_7",
+                "kind": "ellipse",
+                "center": [
+                  104,
+                  74
+                ],
+                "rx": 6,
+                "ry": 6,
+                "fill": "var(--rk-warn)"
+              },
+              {
+                "id": "spoke_8",
+                "kind": "polyline",
+                "points": [
+                  [
+                    158,
+                    105
+                  ],
+                  [
+                    127,
+                    51
+                  ]
+                ],
+                "stroke": "var(--rk-warn)",
+                "strokeWidth": 1
+              },
+              {
+                "id": "car_8",
+                "kind": "ellipse",
+                "center": [
+                  127,
+                  51
+                ],
+                "rx": 6,
+                "ry": 6,
+                "fill": "var(--rk-warn)"
+              },
+              {
+                "id": "spoke_9",
+                "kind": "polyline",
+                "points": [
+                  [
+                    158,
+                    105
+                  ],
+                  [
+                    158,
+                    43
+                  ]
+                ],
+                "stroke": "var(--rk-warn)",
+                "strokeWidth": 1
+              },
+              {
+                "id": "car_9",
+                "kind": "ellipse",
+                "center": [
+                  158,
+                  43
+                ],
+                "rx": 6,
+                "ry": 6,
+                "fill": "var(--rk-warn)"
+              },
+              {
+                "id": "spoke_10",
+                "kind": "polyline",
+                "points": [
+                  [
+                    158,
+                    105
+                  ],
+                  [
+                    189,
+                    51
+                  ]
+                ],
+                "stroke": "var(--rk-warn)",
+                "strokeWidth": 1
+              },
+              {
+                "id": "car_10",
+                "kind": "ellipse",
+                "center": [
+                  189,
+                  51
+                ],
+                "rx": 6,
+                "ry": 6,
+                "fill": "var(--rk-warn)"
+              },
+              {
+                "id": "spoke_11",
+                "kind": "polyline",
+                "points": [
+                  [
+                    158,
+                    105
+                  ],
+                  [
+                    212,
+                    74
+                  ]
+                ],
+                "stroke": "var(--rk-warn)",
+                "strokeWidth": 1
+              },
+              {
+                "id": "car_11",
+                "kind": "ellipse",
+                "center": [
+                  212,
+                  74
+                ],
+                "rx": 6,
+                "ry": 6,
+                "fill": "var(--rk-warn)"
+              }
+            ]
+          },
+          {
+            "id": "2F",
+            "label": "高处",
+            "cols": 20,
+            "rows": 14,
+            "worldBounds": {
+              "width": 480,
+              "height": 336
+            },
+            "grid": {
+              "type": "free",
+              "cellSize": 24,
+              "visible": true,
+              "snap": true,
+              "snapSubdiv": 2,
+              "coordLabels": false,
+              "opacity": 0.21
+            },
+            "scale": {
+              "perCell": 5,
+              "unit": "米"
+            },
+            "vectors": [
+              {
+                "id": "platform",
+                "kind": "rect",
+                "x": 84,
+                "y": 64,
+                "width": 312,
+                "height": 209,
+                "rx": 10,
+                "fill": "surface-2",
+                "pattern": "tile",
+                "borderPreset": "wall"
+              },
+              {
+                "id": "stairs",
+                "kind": "rect",
+                "x": 96,
+                "y": 214,
+                "width": 69,
+                "height": 47,
+                "pattern": "stairs",
+                "fill": "accent-soft"
+              },
+              {
+                "id": "railing",
+                "kind": "polyline",
+                "points": [
+                  [
+                    98,
+                    83
+                  ],
+                  [
+                    376,
+                    83
+                  ],
+                  [
+                    376,
+                    258
+                  ]
+                ],
+                "borderPreset": "dashed"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "op": "panel.add",
+      "id": "status",
+      "title": "状态",
+      "type": "component",
+      "pinned": true,
+      "content": {
+        "type": "column",
+        "gap": 10,
+        "children": [
+          {
+            "type": "list",
+            "bind": "meters",
+            "item": {
+              "type": "bar",
+              "label": "{{item.label}}",
+              "bind": "item.value",
+              "maxBind": "item.max",
+              "format": "{value} / {max}",
+              "editField": true
+            }
+          },
+          {
+            "type": "tags",
+            "bind": "conditions"
+          }
+        ]
+      },
+      "dock": {
+        "type": "list",
+        "bind": "meters",
+        "layout": "row",
+        "scroll": "x",
+        "gap": 9,
+        "item": {
+          "type": "text",
+          "text": "{{item.label}} {{item.value}} / {{item.max}}"
+        }
+      }
+    },
+    {
+      "op": "panel.add",
+      "id": "items",
+      "title": "随身物品",
+      "type": "component",
+      "content": {
+        "type": "items",
+        "bind": "inventory"
+      }
+    },
+    {
+      "op": "panel.add",
+      "id": "clue",
+      "title": "线索",
+      "type": "component",
+      "collapsed": false,
+      "content": {
+        "type": "column",
+        "gap": 5,
+        "children": [
+          {
+            "type": "text",
+            "bind": "clue.name",
+            "style": "title"
+          },
+          {
+            "type": "text",
+            "bind": "clue.code",
+            "style": "muted small"
+          },
+          {
+            "type": "text",
+            "bind": "clue.desc"
+          }
+        ]
+      }
+    },
+    {
+      "op": "panel.add",
+      "id": "quick",
+      "type": "component",
+      "tray": true,
+      "title": "随身速查",
+      "content": {
+        "type": "column",
+        "gap": 8,
+        "children": [
+          {
+            "type": "row",
+            "gap": 6,
+            "wrap": true,
+            "children": [
+              {
+                "type": "chip",
+                "bind": "location"
+              },
+              {
+                "type": "button",
+                "label": "{{_entities.keeper.name}}",
+                "openEntity": "keeper",
+                "style": "ghost"
+              }
+            ]
+          },
+          {
+            "type": "text",
+            "bind": "clue.desc"
+          },
+          {
+            "type": "items",
+            "bind": "inventory"
+          }
+        ]
+      },
+      "collapsed": true
+    },
+    {
+      "op": "state.set",
+      "value": {
+        "time": "23:47",
+        "weather": "细雨",
+        "location": "广场入口",
+        "meters": [
+          {
+            "label": "体力",
+            "value": 82,
+            "max": 100,
+            "id": "stamina"
+          },
+          {
+            "label": "理智",
+            "value": 64,
+            "max": 100,
+            "id": "sanity"
+          },
+          {
+            "label": "剩余时间（分钟）",
+            "value": 13,
+            "max": 60,
+            "id": "time"
+          }
+        ],
+        "conditions": [
+          "淋湿",
+          "警觉"
+        ],
+        "inventory": [
+          {
+            "name": "手电筒",
+            "icon": "🔦",
+            "desc": "电量不多了。"
+          },
+          {
+            "name": "旧钥匙",
+            "icon": "🗝️",
+            "desc": "钥匙柄上刻着一个数字 7。"
+          },
+          {
+            "name": "硬币",
+            "icon": "🪙",
+            "count": 3,
+            "desc": "可以投进游乐设施。"
+          }
+        ],
+        "clue": {
+          "name": "半张入场券",
+          "code": "No. 013",
+          "desc": "背面写着：须由另一半拼合方可离开。"
+        },
+        "_map_units": {
+          "map": {
+            "markers": [
+              {
+                "id": "gate",
+                "label": "广场入口",
+                "x": 125,
+                "y": 252,
+                "layer": "1F",
+                "desc": "你进来的地方，铁门半开着。",
+                "kind": "place",
+                "icon": "core-map-v1/place_door"
+              },
+              {
+                "id": "wheel",
+                "label": "摩天轮",
+                "x": 158,
+                "y": 105,
+                "layer": "1F",
+                "desc": "停转的摩天轮，顶端的灯还亮着。",
+                "kind": "place",
+                "icon": "core-map-v1/sig_star",
+                "childMap": "2F"
+              },
+              {
+                "id": "office",
+                "label": "值班室",
+                "x": 358,
+                "y": 198,
+                "layer": "1F",
+                "desc": "窗边放着一台没关的收音机。",
+                "kind": "place",
+                "icon": "core-map-v1/place_store"
+              },
+              {
+                "id": "deck",
+                "label": "观景台",
+                "x": 244,
+                "y": 144,
+                "layer": "2F",
+                "desc": "能俯瞰整个园区。",
+                "kind": "place",
+                "icon": "core-map-v1/place_tower"
+              },
+              {
+                "id": "keeper",
+                "entityId": "keeper",
+                "layer": "1F",
+                "x": 267,
+                "y": 146,
+                "icon": "core-map-v1/unit_guard",
+                "kind": "actor"
+              },
+              {
+                "id": "lake",
+                "kind": "place",
+                "label": "镜湖",
+                "icon": "core-map-v1/place_water",
+                "x": 383,
+                "y": 53,
+                "layer": "1F"
+              }
+            ],
+            "current": "gate",
+            "layer": "1F",
+            "paths": [
+              {
+                "from": "gate",
+                "to": "wheel"
+              },
+              {
+                "from": "gate",
+                "to": "office"
+              }
+            ]
+          }
+        },
+        "_entities": {
+          "keeper": {
+            "id": "keeper",
+            "kind": "actor",
+            "name": "守夜人",
+            "summary": "值夜班的老人，随身带着一串黄铜钥匙。",
+            "icon": "core-map-v1/unit_guard"
+          }
+        }
+      }
+    }
+  ]
+}

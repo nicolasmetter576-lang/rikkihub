@@ -41,6 +41,7 @@ import me.rerere.rikkihub.data.creator.session.CreatorObjectKind
 import me.rerere.rikkihub.data.creator.storage.CreatorReadDomain
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.datastore.SettingsStore
+import me.rerere.rikkihub.data.db.dao.BoardBindingRow
 import me.rerere.rikkihub.data.db.dao.BoardDAO
 import me.rerere.rikkihub.data.db.dao.BoardHistoryRow
 import me.rerere.rikkihub.data.db.dao.BoardRevisionRefRow
@@ -194,6 +195,11 @@ class BoardPhase4BEcosystemTest {
             revisionTick.map { conversationBindings[conversationId] }
         override fun observeConversationBindingCount(boardId: String): Flow<Int> =
             revisionTick.map { conversationBindings.values.count { it.boardId == boardId } }
+        override suspend fun boardBindings(boardId: String) =
+            assistantBindings.values.filter { it.boardId == boardId }.map { BoardBindingRow(it.assistantId, null) } +
+                conversationBindings.values.filter { it.boardId == boardId }.map { BoardBindingRow(it.conversationId, it.conversationId) }
+        override suspend fun referencesAsset(boardId: String, name: String) =
+            getAllRevisions(boardId).any { name in it.state || name in it.theme } || getAllBlobs(boardId).any { name in it.content }
         override suspend fun upsertConversationBinding(binding: BoardConversationBindingEntity) {
             conversationBindings[binding.conversationId] = binding
             bump()

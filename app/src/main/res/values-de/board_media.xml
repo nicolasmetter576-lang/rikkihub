@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="board_media_close">Bild schließen</string>
+    <string name="board_media_reset">Zurücksetzen</string>
+    <string name="board_media_gallery">In Galerie speichern</string>
+    <string name="board_media_write_failed">Bild konnte nicht gespeichert werden. Prüfe den freien Speicher und versuche es erneut.</string>
+    <string name="board_media_missing">Bild nicht verfügbar. Prüfe, ob das Original auf diesem Board noch vorhanden ist.</string>
+</resources>

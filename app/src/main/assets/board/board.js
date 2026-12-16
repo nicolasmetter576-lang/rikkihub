@@ -667,6 +667,7 @@
         });
       },
       getMode: function () { return (current && current.mode) || "focus"; },
+      isPreview: function () { return !!(current && current.preview); },
       isPaused: function () { return paused; },
       isRevealHidden: function () { return !!(current && current.revealHidden); },
       isAmbientEnabled: function () { return !!(current && current.ambientEnabled !== false); },
@@ -1010,12 +1011,21 @@
       var explicitColor = typeof n.color === "string" ? interp(n.color, ctx) : n.color;
       var color = nextBarColor(ctx, explicitColor);
       var changed = (n.bind != null && isPathChanged(ctx, n.bind)) || (n.maxBind != null && isPathChanged(ctx, n.maxBind)) || hasChangedTemplate(n.value, ctx);
-      var box = el("div", "rk-bar" + (n.compact ? " compact" : "") + (changed ? " rk-changed" : ""));
+      var fieldLabel = interp(n.label, ctx);
+      var editable = n.editField === true && current.mode === "focus" && !current.preview && !!token && fieldLabel.trim();
+      var box = el(editable ? "button" : "div", "rk-bar" + (n.compact ? " compact" : "") + (changed ? " rk-changed" : ""));
+      if (editable) {
+        box.type = "button";
+        box.addEventListener("click", function (event) {
+          event.stopPropagation();
+          if (ctx.interaction === interaction) post({ type: "editField", label: fieldLabel });
+        });
+      }
       var fmt = n.format != null ? String(n.format) : "{value} / {max}";
       var valText = interp(fmt.replace(/\{value\}/g, v).replace(/\{max\}/g, max), ctx);
       if (!n.hideHead) {
         var head = el("div", "rk-bar-head");
-        if (!n.hideLabel) head.appendChild(el("span", "rk-ellipsis", interp(n.label, ctx)));
+        if (!n.hideLabel) head.appendChild(el("span", "rk-ellipsis", fieldLabel));
         head.appendChild(el("span", "v", valText));
         box.appendChild(head);
       }
@@ -1025,7 +1035,7 @@
       fill.style.background = color;
       track.appendChild(fill);
       box.appendChild(track);
-      box._dock = { label: interp(n.label, ctx), value: v, max: max, color: color, text: valText, changed: changed };
+      box._dock = { label: fieldLabel, value: v, max: max, color: color, text: valText, changed: changed };
       return box;
     },
     gauge: function (n, ctx) {
@@ -1399,6 +1409,7 @@
       return img;
     },
     button: function (n, ctx) {
+      if (current.preview && interp((n.action || n).send, ctx).trim()) return null;
       var style = interp(n.style || "", ctx);
       var lbl = interp(n.label, ctx);
       if (!lbl.trim() && n.fallback != null) lbl = interp(n.fallback, ctx);
@@ -1410,7 +1421,8 @@
         if (ico) b.appendChild(ico);
       }
       b.appendChild(el("span", "rk-ellipsis", lbl));
-      b.addEventListener("click", function (ev) { ev.stopPropagation(); act(n.action || n, ctx); });
+      if (current.preview) b.disabled = true;
+      else b.addEventListener("click", function (ev) { ev.stopPropagation(); act(n.action || n, ctx); });
       return b;
     },
     timeline: function (n, ctx) {
@@ -1580,26 +1592,44 @@
       layers.forEach(function (l, i) { if (bound != null && l.id === bound) state.layer = i; });
     }
     var layer = layers[Math.min(state.layer, Math.max(0, layers.length - 1))] || {};
-    var box = el("div");
+    var box = el("div", "rk-map-layout");
+    var interactive = window.rkBoardMap && (current.mode === "focus" || current.mode === "tray" || current.mode === "float");
+    var bar = el("div", "rk-tabs-bar rk-scroll-x");
     if (layers.length > 1) {
-      var bar = el("div", "rk-tabs-bar");
       layers.forEach(function (l, i) {
         var b = el("button", "rk-tab" + (l === layer ? " on" : ""), interp(l.label || l.id, ctx));
         b.type = "button";
-        b.addEventListener("click", function (ev) { ev.stopPropagation(); state.layer = i; state.selected = null; rerenderPanel(ctx.panelId); });
+        b.addEventListener("click", function (ev) { ev.stopPropagation(); state.layer = i; state.selected = null; state.view = null; rerenderPanel(ctx.panelId); });
         bar.appendChild(b);
       });
-      box.appendChild(bar);
     }
-    var map = el("div", "rk-map");
+    var map = el("div", interactive ? "rk-map rk-map2-vp" : "rk-map");
     map.dataset.panelId = ctx.panelId;
     var aspect = String(n.aspect || "4:3").split(":");
     map.style.aspectRatio = num(aspect[0], 4) + " / " + num(aspect[1], 3);
+    var stage = map, focusMarker;
+    if (interactive) {
+      stage = el("div", "rk-map2-stage");
+      map.appendChild(stage);
+      if (!state.view) state.view = { zoom: 1, tx: 0, ty: 0 };
+      focusMarker = window.rkBoardMap.attachLegacy(map, stage, state.view, makeModuleApi(ctx.panelId, p, false));
+      var reset = el("button", "rk-tab rk-map-recenter", label("mapRecenter", "Recenter"));
+      reset.type = "button";
+      reset.addEventListener("click", function (ev) {
+        ev.stopPropagation();
+        state.view = null; state.selected = null;
+        rerenderPanel(ctx.panelId);
+      });
+      bar.appendChild(reset);
+    }
+    if (bar.children.length) box.appendChild(bar);
     var bgSrc = imageSrc(interp(layer.image, ctx), layer.svg);
     if (bgSrc) {
       var img = el("img", "bg");
+      img.alt = "";
+      img.draggable = false;
       img.src = bgSrc;
-      map.appendChild(img);
+      stage.appendChild(img);
     }
     var allBoundMarkers = n.markersBind != null ? (scope(ctx, n.markersBind) || []) : [];
     var markers = (Array.isArray(layer.markers) ? layer.markers : []).concat(
@@ -1625,7 +1655,7 @@
         if (path.style !== "solid") line.setAttribute("stroke-dasharray", "2 1.5");
         svg.appendChild(line);
       });
-      map.appendChild(svg);
+      stage.appendChild(svg);
     }
     var currentId = n.currentBind != null ? scope(ctx, n.currentBind) : null;
     markers.forEach(function (m) {
@@ -1645,10 +1675,12 @@
       b.addEventListener("click", function (ev) {
         ev.stopPropagation();
         state.selected = state.selected === m.id ? null : m.id;
+        if (focusMarker && state.selected != null) focusMarker(m);
         rerenderPanel(ctx.panelId);
       });
-      map.appendChild(b);
+      stage.appendChild(b);
     });
+    box.appendChild(map);
     var sel = state.selected ? byId[state.selected] : null;
     if (sel) {
       var pop = el("div", "rk-map-pop");
@@ -1656,7 +1688,7 @@
       txt.appendChild(el("div", "name", interp(sel.label || sel.id, ctx)));
       if (sel.desc) txt.appendChild(el("div", "desc", interp(sel.desc, ctx)));
       pop.appendChild(txt);
-      if (sel.entityId) {
+      if (sel.entityId && !current.preview) {
         var prof = el("button", "rk-btn ghost", label("details", "Profile"));
         prof.type = "button";
         prof.addEventListener("click", function (ev) {
@@ -1666,7 +1698,7 @@
         pop.appendChild(prof);
       }
       var action = sel.action || (n.action ? { fill: n.action.fill, label: n.action.label } : null);
-      if (action && hasAction(action)) {
+      if (action && hasAction(action) && !current.preview) {
         var go = el("button", "rk-btn", interp(action.label || "↵", { state: ctx.state, item: sel }));
         go.type = "button";
         go.addEventListener("click", function (ev) {
@@ -1675,12 +1707,13 @@
         });
         pop.appendChild(go);
       }
-      map.appendChild(pop);
+      box.appendChild(pop);
     }
     map._focusEntity = function (entityId) {
       for (var i = 0; i < markers.length; i++) {
         if (markers[i].entityId === entityId || markers[i].id === entityId) {
           state.selected = markers[i].id;
+          if (focusMarker) focusMarker(markers[i]);
           rerenderPanel(ctx.panelId);
           return true;
         }
@@ -1694,6 +1727,7 @@
           if (lMarkers[j].entityId === entityId || lMarkers[j].id === entityId) {
             state.layer = li;
             state.selected = lMarkers[j].id;
+            if (focusMarker) focusMarker(lMarkers[j]);
             rerenderPanel(ctx.panelId);
             return true;
           }
@@ -1704,7 +1738,6 @@
     map.addEventListener("click", function () {
       if (state.selected != null) { state.selected = null; rerenderPanel(ctx.panelId); }
     });
-    box.appendChild(map);
     return box;
   }
 
@@ -2048,6 +2081,11 @@
     head.appendChild(el("span", "rk-panel-title", panel.title || panel.id));
     head.appendChild(el("span", "rk-spacer"));
 
+    if (current.preview) {
+      caret.remove();
+      return head;
+    }
+
     var pin = el("button", "rk-act pin" + (panel.pinned ? " on" : ""));
     pin.type = "button";
     pin.title = label("pin", "Pin");
@@ -2059,7 +2097,7 @@
     expand.type = "button";
     expand.title = label("expand", "Expand");
     expand.setAttribute("aria-label", expand.title);
-    expand.appendChild(svgIcon(["M15 3h6v6", "M9 21H3v-6", "M21 3l-7 7", "M3 21l7-7"], false));
+    expand.appendChild(svgIcon(["M13 3H4a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h2", "M10 9h10a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H10a1 1 0 0 1-1-1V10a1 1 0 0 1 1-1", "M9 13h12"], false));
     expand.addEventListener("click", function (e) { e.stopPropagation(); if (created === interaction) post({ type: "expand", panelId: panel.id }); });
 
     head.appendChild(pin);
@@ -2105,6 +2143,21 @@
   function reconcile(container, items) {
     var existing = Object.create(null);
     Array.prototype.forEach.call(container.children, function (n) { if (n.dataset.key) existing[n.dataset.key] = n; });
+    // A new revision can remove a map, replace it with a script or move it to the dock.
+    // Keep its mounted draft (including the exit controls) until the editor closes.
+    var editor = window.rkBoardMapEditor;
+    if (editor && editor.isAnyEditing()) {
+      Object.keys(existing).forEach(function (id) {
+        var node = existing[id];
+        if (!editor.isEditing(id) || !node.querySelector(".rk-map2.editing")) return;
+        var index = items.findIndex(function (it) { return it.key === id; });
+        if (index >= 0 && items[index].sig === node.dataset.sig) return;
+        var held = { key: id, sig: node.dataset.sig };
+        if (index < 0) items.push(held);
+        else items[index] = held;
+        node._heldForEditor = true;
+      });
+    }
     var prev = null;
     items.forEach(function (it) {
       var node = existing[it.key];
@@ -2130,6 +2183,22 @@
     if (!prev) {
       Array.prototype.slice.call(container.children).forEach(unmountSubtree);
       container.replaceChildren();
+    }
+  }
+
+  var behindEditor = [];
+  function isolateMapEditor() {
+    while (behindEditor.length) behindEditor.pop().removeAttribute("inert");
+    if (!window.rkBoardMapEditor || !window.rkBoardMapEditor.isAnyEditing()) return;
+    var node = document.querySelector(".rk-map2.editing");
+    while (node && node !== document.body && node.parentElement) {
+      Array.prototype.forEach.call(node.parentElement.children, function (sibling) {
+        if (sibling !== node && !sibling.hasAttribute("inert")) {
+          sibling.setAttribute("inert", "");
+          behindEditor.push(sibling);
+        }
+      });
+      node = node.parentElement;
     }
   }
 
@@ -2311,8 +2380,7 @@
         key: p.id,
         sig: "editing:" + p.id + ":" + mode,
         build: function () { return opts && opts.chrome ? panelEl(p, opts) : panelBody(p, mode); },
-        update: function (node) {
-          if (opts && opts.chrome) decoratePanel(node, p);
+        update: function () {
           if (typeof window.rkBoardMapEditor.syncHostContext === "function") {
             window.rkBoardMapEditor.syncHostContext(p.id, current.state || {}, current.revisionId || null, parseComponent(p));
           }
@@ -2370,6 +2438,14 @@
       dockMetricsScheduled = false;
       if (!current || current.mode !== "dock") return;
       var m = computeDockMetrics();
+      var flow = document.querySelector(".rk-dock-flow");
+      if (flow) {
+        var available = window.innerHeight - flow.getBoundingClientRect().top;
+        flow.style.setProperty("--rk-fade-end", available + "px");
+        flow.style.setProperty("--rk-fade-start", Math.max(0, available - 9) + "px");
+        flow.classList.toggle("clipped", !current.scrollDock && available > 0 && flow.scrollHeight > available + 1);
+        flow.classList.toggle("clipped-x", flow.scrollWidth > flow.clientWidth + 1);
+      }
       var sig = m.height + "|" + m.hasContent + "|" + m.pendingFrames;
       if (sig === lastDockMetricsSig) return;
       lastDockMetricsSig = sig;
@@ -2377,10 +2453,16 @@
     });
   }
 
+  window.addEventListener("resize", scheduleDockMetrics);
+
   function rerenderPanel(id) {
     if (!current) return;
     var panel = (current.panels || []).filter(function (p) { return p.id === id; })[0];
     var node = document.querySelector('[data-key="' + CSS.escape(id) + '"]');
+    if (node && node._heldForEditor) {
+      if (!window.rkBoardMapEditor.isEditing(id)) render(current);
+      return;
+    }
     if (!panel || !node) return;
     var fresh = null;
     if (current.mode === "dock") {
@@ -2407,6 +2489,7 @@
     fresh.dataset.sig = isMapEditing ? ("editing:" + id + ":" + current.mode) : ("c" + (++buildCounter));
     unmountSubtree(node);
     node.replaceWith(fresh);
+    isolateMapEditor();
   }
 
   function applyVars() {
@@ -2514,6 +2597,7 @@
       if (Object.keys(diff).length > 0) changedPaths = diff;
     }
 
+    if (payload.paused && !payload.token && !payload.inlineAssets) payload.preview = true;
     current = payload;
     frameState = null;
     if (prevBoardId != null && prevBoardId !== current.boardId &&
@@ -2529,6 +2613,7 @@
     var ambientOff = paused || current.ambientEnabled === false;
     document.body.className = "mode-" + current.mode +
       (dockStyle === "bare" ? " dock-bare" : "") +
+      (current.preview ? " preview" : "") +
       (current.scrollDock ? " dock-pane" : "") +
       (paused ? " paused" : "") +
       (ambientOff ? " ambient-off" : "") +
@@ -2627,6 +2712,7 @@
     panels.forEach(function (p) { nextIds[p.id] = true; });
     prevPanelIds = nextIds;
     runStageHooks();
+    isolateMapEditor();
 
     if (current.mode === "dock") {
       scheduleDockMetrics();
@@ -2806,8 +2892,15 @@
     openMapTarget: openMapTarget,
     startMapEdit: startMapEdit,
     canPullDownAt: canPullDownAt,
-    handleMapEditorBack: function (explicitDiscard) {
-      return !!(window.rkBoardMapEditor && typeof window.rkBoardMapEditor.handleBack === "function" && window.rkBoardMapEditor.handleBack(explicitDiscard));
+    showPanel: function (panelId) {
+      var node = document.querySelector('[data-key="' + CSS.escape(panelId) + '"]');
+      if (node && node.classList.contains("rk-dock-auto")) node = node.firstElementChild;
+      if (!node || !node.getClientRects().length || document.querySelector(".rk-map2.editing")) return false;
+      node.scrollIntoView({ block: current.mode === "dock" ? "nearest" : "start", inline: "nearest" });
+      return true;
+    },
+    handleMapEditorBack: function () {
+      return !!(window.rkBoardMapEditor && window.rkBoardMapEditor.handleBack());
     },
     onMapSaveResult: function (res) {
       if (window.rkBoardMapEditor && typeof window.rkBoardMapEditor.onSaveResult === "function") {

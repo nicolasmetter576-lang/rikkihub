@@ -26,6 +26,8 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
@@ -564,9 +566,11 @@ class CompanionEngine(
         source: Source,
         text: String,
         expectedIdentity: String? = null,
+        expectedBranch: String? = null,
+        onEnqueued: (BoardStewardInboxEntity) -> Unit = {},
     ): Boolean {
         if (text.isBlank() || text.toByteArray().size > MAX_REQUEST_BYTES) return false
-        return enqueueRequest(conversationId, source, text, emptyList(), expectedIdentity)
+        return enqueueRequest(conversationId, source, text, emptyList(), expectedIdentity, expectedBranch, onEnqueued)
     }
 
     suspend fun submitMaterial(
@@ -595,6 +599,7 @@ class CompanionEngine(
         images: List<UIMessagePart.Image>,
         expectedIdentity: String?,
         expectedBranch: String? = null,
+        onEnqueued: (BoardStewardInboxEntity) -> Unit = {},
     ): Boolean {
         recovered.await()
         val lane = laneOf(conversationId)
@@ -650,6 +655,7 @@ class CompanionEngine(
                     materials.directory(route.key).resolve(item.id).deleteRecursively()
                 }
             }
+            onEnqueued(item)
             if (item.id !in reservedInbox) enqueueLocked(conversationId, lane)
             true
         }
@@ -947,12 +953,16 @@ class CompanionEngine(
     internal suspend fun stopActivity(id: Uuid, expectedStartedAt: Long, anchor: String?, taskId: String? = null): Boolean =
         stopTask(id, expectedStartedAt, question = false, anchor = anchor, taskId = taskId)
 
+    internal suspend fun stopBoardRequest(id: Uuid, activity: CompanionActivity, request: String): Boolean =
+        stopTask(id, activity.startedAt, question = false, taskId = null, anchor = activity.anchor, boardRequest = request)
+
     private suspend fun stopTask(
         id: Uuid,
         expectedStartedAt: Long?,
         question: Boolean,
         taskId: String?,
         anchor: String? = null,
+        boardRequest: String? = null,
     ): Boolean {
         val job = synchronized(lanes) {
             val key = id.toString()
@@ -962,6 +972,7 @@ class CompanionEngine(
                 lane.questions.singleOrNull() ?: return false
             } else {
                 val activity = _activity.value[key] ?: return false
+                if (boardRequest != null && (activity.boardRequest != boardRequest || activity.sharedRequest || activity.taskId != null)) return false
                 if (activity.startedAt != expectedStartedAt || question != activity.synchronous ||
                     activity.anchor != anchor || taskId != null && activity.taskId != taskId
                 ) return false
@@ -1157,6 +1168,7 @@ class CompanionEngine(
                         var last: String? = null
                         for (item in matching) {
                             currentCoroutineContext().ensureActive()
+                            markBoardActivity(key, listOf(item.row))
                             last = runSolo(route, item.row, chatAgy.getOrNull(), withdrawn)
                             if (last == null || _problems.value[key] == last) break
                         }
@@ -1183,6 +1195,7 @@ class CompanionEngine(
                                 item == first || used < budget / 2
                             }
                         }
+                        markBoardActivity(key, batch)
                         runCompanion(route, appSettings, checkNotNull(selected), chatAgy.getOrNull(), steward, batch, withdrawn, question,
                             continuation = continuation)
                     }
@@ -1193,6 +1206,18 @@ class CompanionEngine(
                     lane.active = null
                     _activity.update { it - key }
                 }
+            }
+        }
+    }
+
+    private fun markBoardActivity(key: String, batch: List<BoardStewardInboxEntity>) {
+        val item = batch.firstOrNull { it.source == Source.BUTTON.name }
+        synchronized(lanes) {
+            _activity.update { states ->
+                val active = states[key] ?: return@update states
+                states + (key to active.copy(
+                    boardRequest = item?.id, boardTarget = item?.target, sharedRequest = batch.size > 1,
+                ))
             }
         }
     }
@@ -1222,6 +1247,10 @@ class CompanionEngine(
         )
     }
 
+    private val _legacyBoardResults = MutableSharedFlow<Pair<String, String>>(extraBufferCapacity = 8)
+    internal val legacyBoardResults = _legacyBoardResults.asSharedFlow()
+    private val _soloTargets = MutableStateFlow<Map<String, String>>(emptyMap())
+    internal val soloTargets = _soloTargets.asStateFlow()
     private val _soloResults = MutableStateFlow<Map<String, String>>(emptyMap())
     val soloResults = _soloResults.asStateFlow()
 
@@ -1248,6 +1277,7 @@ class CompanionEngine(
                 append(feed.chunks.joinToString("\n\n").takeLast(48_000))
             }
         }
+        _soloTargets.update { it + (route.key to route.encodeDestination()) }
         val job = boardJob(route, task, target, withdrawn)
         worker.unavailableReason(job)?.let { error ->
             _problems.update { it + (route.key to error) }
@@ -1477,7 +1507,16 @@ class CompanionEngine(
             }
             throw failure
         } finally {
-            withContext(NonCancellable) { if (persisted) tools.abort() else draft?.discard() }
+            withContext(NonCancellable) {
+                if (persisted) tools.abort() else draft?.discard()
+                if (route.legacyBoard && inbox.any { it.source == Source.BUTTON.name }) {
+                    val outcome = if (persisted) dao.messagesBefore(key, Long.MAX_VALUE, 1)
+                        .firstOrNull { it.turnSeq == turnSeq && it.kind == KIND_STEWARD }?.status else null
+                    inbox.filter { it.source == Source.BUTTON.name }.forEach {
+                        _legacyBoardResults.tryEmit(it.id to (outcome ?: STATUS_FAILED))
+                    }
+                }
+            }
         }
     }
 

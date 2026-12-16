@@ -264,6 +264,16 @@ internal fun FilesPicker(
         val projects by koinInject<ProjectStore>().state.collectAsStateWithLifecycle()
         val chatId = conversation.id.toString()
         val task = projects.member(chatId)?.let { projects.task(it.taskId) }
+        val loading = stringResource(R.string.board_reading)
+        val boardAction = onOpenBoard?.let { open ->
+            AttachmentAction(
+                icon = HugeIcons.DashboardSquare02,
+                label = R.string.board_default_name,
+                onClick = { if (boardLoaded) open() else toaster.show(loading) },
+                actionLabel = if (hasBoard) R.string.board_settings else R.string.board_create_conversation,
+                testTag = "chat_more_board",
+            )
+        }
         val projectAction = AttachmentAction(
             HugeIcons.CheckList, if (task == null) R.string.hub_join else R.string.wp_view_task,
             {
@@ -279,15 +289,7 @@ internal fun FilesPicker(
                     onSendMaterial?.let {
                         add(AttachmentAction(HugeIcons.File02, R.string.collab_material, it, testTag = "chat_more_material"))
                     }
-                    if (onOpenBoard != null && boardLoaded) {
-                        add(AttachmentAction(
-                            icon = HugeIcons.DashboardSquare02,
-                            label = R.string.board_default_name,
-                            onClick = { if (boardLoaded) onOpenBoard() },
-                            checked = hasBoard,
-                            testTag = "chat_more_board",
-                        ))
-                    }
+                    boardAction?.let { add(it) }
                 } else {
                     add(AttachmentAction(HugeIcons.Camera01, R.string.take_picture, onTakePic))
                     add(AttachmentAction(HugeIcons.PaintBoard, R.string.sketch, onSketch))
@@ -307,15 +309,7 @@ internal fun FilesPicker(
                     onSendMaterial?.let {
                         add(AttachmentAction(HugeIcons.File02, R.string.collab_material, it, testTag = "chat_more_material"))
                     }
-                    if (onOpenBoard != null && boardLoaded) {
-                        add(AttachmentAction(
-                            icon = HugeIcons.DashboardSquare02,
-                            label = R.string.board_default_name,
-                            onClick = { if (boardLoaded) onOpenBoard() },
-                            checked = hasBoard,
-                            testTag = "chat_more_board",
-                        ))
-                    }
+                    boardAction?.let { add(it) }
                     if (!isCliSession) {
                         add(AttachmentAction(
                             icon = HugeIcons.Fire,
@@ -713,6 +707,7 @@ private class AttachmentAction(
     val enabled: Boolean = true,
     val testTag: String? = null,
     val taskName: String? = null,
+    @StringRes val actionLabel: Int? = null,
 )
 
 private const val ATTACHMENT_GRID_COLUMNS = 5
@@ -817,6 +812,7 @@ private fun AttachmentTile(
                 onClick = onClick,
                 onLongClick = action.onLongClick,
                 onLongClickLabel = longClickLabel,
+                onClickLabel = action.actionLabel?.let { stringResource(it) },
                 role = if (action.checked != null) Role.Switch else Role.Button,
             )
             .then(if (action.checked != null) Modifier.semantics { selected = checked } else Modifier)
@@ -833,7 +829,11 @@ private fun AttachmentTile(
             else Icon(action.icon, null, Modifier.size(24.dp), contentColor)
             val wrap = action.label == R.string.reading_appearance || action.label == R.string.hub_join || action.taskName != null
             Text(
-                text = if (action.taskName == null) stringResource(action.label) else stringResource(action.label, action.taskName),
+                text = when {
+                    action.actionLabel != null -> stringResource(action.label) + " ›"
+                    action.taskName != null -> stringResource(action.label, action.taskName)
+                    else -> stringResource(action.label)
+                },
                 color = contentColor,
                 style = MaterialTheme.typography.labelMedium.copy(lineHeight = 15.sp),
                 // 五个并排时较长的译文放不下，自动缩小字号

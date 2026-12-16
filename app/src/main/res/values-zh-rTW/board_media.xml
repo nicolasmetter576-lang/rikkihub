@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="board_media_close">關閉圖片</string>
+    <string name="board_media_reset">重設</string>
+    <string name="board_media_gallery">儲存到相簿</string>
+    <string name="board_media_write_failed">無法儲存圖片，請檢查剩餘儲存空間後再試。</string>
+    <string name="board_media_missing">無法顯示圖片，請檢查此看板是否還有原圖。</string>
+</resources>

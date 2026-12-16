@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="collab_preview_legacy">目前沿用原看板總管，只指派看板維護。要啟用其他專家，請選擇 Trine 或儲存協作設定。</string>
+    <string name="collab_preview_legacy">目前總管只維護看板。需要其他專家時，點下方的「啟用 Trine 協作」，選好專家範圍後確認啟用。</string>
     <string name="collab_preview_solo_off">主對話已關閉專家呼叫和看板請求。可在下方重新開啟。</string>
     <string name="collab_preview_board_off">看板維護專家已停用。請在專家庫重新啟用。</string>
     <string name="collab_preview_board_only">看板維護專家僅用於看板，請另選專屬助理。</string>

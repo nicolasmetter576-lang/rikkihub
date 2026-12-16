@@ -68,6 +68,7 @@ data class RegisteredBlueprint(
     val spec: BoardBlueprintSpec,
     val origin: BoardAssetOrigin,
     val containsCustomScript: Boolean,
+    val chineseSpec: BoardBlueprintSpec? = null,
 )
 
 data class LocalizedLabel(
@@ -342,7 +343,15 @@ class BoardPresetRegistry(
                 )
                 val env = BoardPackEnvelope(id = bp.id, kind = "blueprint", name = bp.name, blueprints = listOf(bp))
                 val hasScript = BoardPresetCompiler.scanScripts(env).isNotEmpty()
-                out[bp.id] = RegisteredBlueprint(bp, BoardAssetOrigin.BUILTIN, hasScript)
+                val chinese = zhObj?.let {
+                    bp.copy(
+                        name = i18n.getValue("zh").name ?: bp.name,
+                        description = i18n.getValue("zh").description ?: bp.description,
+                        guide = (it["guide"] as? JsonPrimitive)?.content ?: guide,
+                        ops = it["ops"] as? JsonArray ?: ops,
+                    )
+                }
+                out[bp.id] = RegisteredBlueprint(bp, BoardAssetOrigin.BUILTIN, hasScript, chinese)
             }.onFailure { warn("bad built-in legacy template $id", it) }
         }
     }

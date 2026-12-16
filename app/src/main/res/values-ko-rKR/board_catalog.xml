@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="board_catalog_action">빠른 작업 내용</string>
+    <string name="board_catalog_apply">보드에 추가</string>
+    <string name="board_catalog_choose_board">보드 선택</string>
+    <string name="board_catalog_clock">시계 이름</string>
+    <string name="board_catalog_close">미리보기 닫기</string>
+    <string name="board_catalog_create">보드 만들기</string>
+    <string name="board_catalog_empty">빈 패널 추가</string>
+    <string name="board_catalog_example">예시</string>
+    <string name="board_catalog_fill">아래 항목을 입력하면 미리 볼 수 있습니다.</string>
+    <string name="board_catalog_invalid">패널을 표시할 수 없습니다. 필수 입력란과 크기를 확인하세요.</string>
+    <string name="board_catalog_limit">패널이 이미 %1$d개입니다. 하나를 지우거나 새 보드를 사용하세요.</string>
+    <string name="board_catalog_loss">기록과 이미지도 삭제됩니다. 연결된 대화와 도우미는 이 보드를 잃습니다.</string>
+    <string name="board_catalog_new_profile">새 프로필</string>
+    <string name="board_catalog_no_results">검색 결과 없음</string>
+    <string name="board_catalog_options">미리보기 설정</string>
+    <string name="board_catalog_remove">“%1$s” 삭제할까요?</string>
+    <string name="board_catalog_scene">장면 이름</string>
+    <string name="board_catalog_title">제목</string>
+    <string name="board_catalog_use_skin">이 스킨 사용</string>
+    <string name="board_catalog_changed">보드 변경됨 · 최신 버전 확인</string>
+    <string name="board_catalog_create_blank">빈 패널로 만들기</string>
+</resources>

@@ -36,10 +36,12 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalViewConfiguration
+import androidx.compose.ui.res.stringResource
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -61,12 +63,12 @@ import kotlinx.serialization.json.intOrNull
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.UIMessage
 import me.rerere.rikkihub.AppScope
+import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.board.BoardCharacterPackBridge
 import me.rerere.rikkihub.data.board.BoardDetent
 import me.rerere.rikkihub.data.board.BoardDiceBridge
 import me.rerere.rikkihub.data.board.BoardDockLayout
 import me.rerere.rikkihub.data.board.BoardIdentifiers
-import me.rerere.rikkihub.data.board.BoardKind
 import me.rerere.rikkihub.data.board.BoardLayout
 import me.rerere.rikkihub.data.board.BoardLimits
 import me.rerere.rikkihub.data.board.BoardMap
@@ -88,15 +90,24 @@ import me.rerere.rikkihub.data.board.BoardTemplate
 import me.rerere.rikkihub.data.board.BoardTemplates
 import me.rerere.rikkihub.data.board.BoardThemeMode
 import me.rerere.rikkihub.data.board.CompanionEngine
+import me.rerere.rikkihub.data.board.CompanionActivity
+import me.rerere.rikkihub.data.board.CompanionRoute
+import me.rerere.rikkihub.data.board.WorkTask
+import me.rerere.rikkihub.data.board.WorkAction
+import me.rerere.rikkihub.data.board.WorkStatus
+import me.rerere.rikkihub.data.db.entity.BoardStewardInboxEntity
+import me.rerere.rikkihub.service.WorkCoordinator
 import me.rerere.rikkihub.data.board.StewardFeed
 import me.rerere.rikkihub.data.board.MapEditSaveOutcome
 import me.rerere.rikkihub.data.board.MapEditSaveRequest
 import me.rerere.rikkihub.data.board.ResolvedBoardThemeVars
+import me.rerere.rikkihub.data.board.SafeApplyPlan
 import me.rerere.rikkihub.data.board.apply
 import me.rerere.rikkihub.data.board.mergePatch
 import me.rerere.rikkihub.data.cli.AgyProfileMode
 import me.rerere.rikkihub.data.cli.CliAgent
 import me.rerere.rikkihub.data.db.entity.BoardRevisionEntity
+import me.rerere.rikkihub.data.db.entity.BoardEntity
 import me.rerere.rikkihub.data.creator.definition.CreatorAssistantDefinition
 import me.rerere.rikkihub.data.datastore.getAssistantById
 import me.rerere.rikkihub.data.model.CollaborationMode
@@ -104,6 +115,7 @@ import me.rerere.rikkihub.data.model.Conversation
 import me.rerere.rikkihub.data.model.resolveCollaboration
 import me.rerere.rikkihub.ui.context.LocalSettings
 import me.rerere.rikkihub.data.repository.BoardRepository
+import me.rerere.rikkihub.data.repository.BoardRepository.Destination
 import me.rerere.rikkihub.data.repository.BoardView
 import me.rerere.rikkihub.data.repository.decodeSettings
 import me.rerere.rikkihub.data.repository.toSnapshot
@@ -114,7 +126,7 @@ import org.koin.compose.koinInject
 import kotlin.math.abs
 import kotlin.uuid.Uuid
 
-enum class BoardSheet { SETTINGS, HISTORY, EDIT, LOG, SWITCH }
+enum class BoardSheet { SETTINGS, HISTORY, EDIT, LOG, SWITCH, CATALOG, SKINS, ADDED }
 
 data class BoardLightboxRequest(
     val src: String,
@@ -189,6 +201,9 @@ class ChatBoard(
     viewLoadedState: State<Boolean> = mutableStateOf(true),
     private val mediaGenCoordinator: BoardMediaGenCoordinator? = null,
     private val selectedMode: State<CollaborationMode?> = mutableStateOf(null),
+    private val isCurrentConversation: () -> Boolean = { true },
+    private val saveFailed: String = "",
+    private val assetConflict: String = "",
 ) {
     val collaborationConfigured get() = selectedMode.value != null
     val designMode get() = selectedMode.value ?: CollaborationMode.TRINE
@@ -198,15 +213,52 @@ class ChatBoard(
     val requesting get() = pendingRequest == conversationId
     private var retryTask: Pair<String, String>? = null
     internal var designedBoard by mutableStateOf<Pair<Uuid, String>?>(null)
+    private data class Design(val boardId: String, val text: String, val mode: CollaborationMode, val path: List<String>)
+    private var undeliveredDesign by mutableStateOf<Design?>(null)
+    val designBoardCreated get() = undeliveredDesign != null
+    val canRetryDesign get() = undeliveredDesign?.let {
+        view?.board?.id == it.boardId && designMode == it.mode && view?.resolvedPath == it.path
+    } == true
+    var saving by mutableStateOf(false)
+        private set
+    var editFieldLabel by mutableStateOf<String?>(null)
 
-    fun stopMaintenance() {
-        val id = conversationId
-        scope.launch { steward.stop(id) }
+    internal var submitted by mutableStateOf<BoardStewardInboxEntity?>(null)
+        private set
+    internal data class Maintenance(
+        val requestId: String,
+        val activity: CompanionActivity?,
+        val item: CompanionRoute.InboxItem?,
+        val task: WorkTask?,
+        val identity: String,
+    ) {
+        val queued get() = task?.status == WorkStatus.QUEUED || (task == null && activity == null)
     }
+
+    internal var soloResultHere by mutableStateOf(false)
+    internal var maintenance by mutableStateOf<Maintenance?>(null)
+    internal val maintaining get() = maintenance != null || requesting
+
+    internal fun stopMaintenance(work: WorkCoordinator?, onChanged: () -> Unit) {
+        val target = maintenance ?: return
+        val id = conversationId
+        scope.launch {
+            val stopped = when {
+                target.task != null -> work?.control(target.task, Uuid.random().toString(), WorkAction.STOP) == true
+                target.activity != null -> steward.stopBoardRequest(id, target.activity, target.requestId)
+                else -> target.item != null
+            }
+            if (stopped && target.item != null) {
+                val result = steward.updateInbox(id, target.requestId, CompanionEngine.InboxAction.DISMISS, target.identity, target.item.revision)
+                if (target.task == null && target.activity == null && result != CompanionEngine.InboxResult.Done) onChanged()
+            } else if (!stopped) onChanged()
+        }
+    }
+
     val view by viewState
     val viewLoaded by viewLoadedState
 
-    /** A writer is working on this conversation's board. */
+    /** Includes companion tasks unrelated to the board. */
     val updating by updatingState
 
     /**
@@ -230,6 +282,7 @@ class ChatBoard(
 
     /** The revision id the user last saw in the tray or full board; a newer one lights the dock dot. */
     var seenRevisionId by mutableStateOf<String?>(null)
+    internal val focusScrollOffsets = mutableMapOf<String, Int>()
     var error by mutableStateOf<String?>(null)
 
     var floatPanelId by mutableStateOf<String?>(null)
@@ -237,6 +290,10 @@ class ChatBoard(
     var activeEntityId by mutableStateOf<String?>(null)
     var activeEntityFromPanelId by mutableStateOf<String?>(null)
     var activeLightbox by mutableStateOf<BoardLightboxRequest?>(null)
+    internal var pendingHistoryRevisionId by mutableStateOf<String?>(null)
+    internal var pendingPanelId by mutableStateOf<String?>(null)
+    internal var panelDestination by mutableStateOf<BoardMode?>(null)
+    internal var addedRevisionId by mutableStateOf<String?>(null)
     var pendingLocateEntityId by mutableStateOf<String?>(null)
     var pendingMapTarget by mutableStateOf<BoardMapTarget?>(null)
     var pendingEditMap by mutableStateOf<BoardMapEditTarget?>(null)
@@ -350,12 +407,24 @@ class ChatBoard(
     var dockPendingFrames by mutableIntStateOf(0)
     var dockBoundsOnScreen by mutableStateOf<Rect?>(null)
 
+    internal var selectedWork by mutableStateOf<WorkTask?>(null)
+    internal var showSharedRequest by mutableStateOf(false)
+    internal val templateNameDraft = mutableStateOf<String?>(null)
+    internal var returnFromCollaboration by mutableStateOf(false)
+    private var parentSheet: BoardSheet? = null
     private var currentSheet by mutableStateOf<BoardSheet?>(null)
     var sheet: BoardSheet?
         get() = currentSheet
         set(value) {
-            if (value == null || canLeaveEditor()) currentSheet = value
+            if (value != null && !canLeaveEditor()) return
+            parentSheet = if (value != null && value != currentSheet) currentSheet else null
+            currentSheet = value
         }
+
+    internal fun returnToParent() {
+        currentSheet = parentSheet
+        parentSheet = null
+    }
 
     // The board sheet: one height that runs from the handle through the status bar and the mini canvas to full
     // screen, resting only at detents (BoardDockLayout.sheetDetents). It is measured up from the dock's bottom edge.
@@ -471,6 +540,18 @@ class ChatBoard(
         settle(BoardDetent.FULL, skipTray = detent.isRest)
     }
 
+    internal fun showAddedPanel(mode: BoardMode) {
+        if (tabletHost?.show(mode) == true) return
+        when (mode) {
+            BoardMode.DOCK -> if (restDetent == BoardDetent.DOCK) closeSheet() else sheet = BoardSheet.ADDED
+            BoardMode.TRAY -> if (trayView == "all" || heightOf(BoardDetent.TRAY, detents) == null) {
+                sheet = BoardSheet.ADDED
+            } else settle(BoardDetent.TRAY)
+            BoardMode.FOCUS -> open()
+            BoardMode.BACKGROUND, BoardMode.FLOAT -> Unit
+        }
+    }
+
     fun openTray() {
         if (view == null || tabletHost?.show(BoardMode.TRAY) == true || detent == BoardDetent.FULL) return
         if (heightOf(BoardDetent.TRAY, detents) != null) settle(BoardDetent.TRAY)
@@ -490,6 +571,11 @@ class ChatBoard(
     /** Back to rest at once, without animating: the board or conversation changed under the sheet. */
     internal fun resetSheet() {
         parkSheet()
+        if (designedBoard == null) {
+            pendingPanelId = null
+            panelDestination = null
+            addedRevisionId = null
+        }
         clearPanelRequests()
         floatPanelId = null
     }
@@ -499,6 +585,7 @@ class ChatBoard(
         activeEntityId = null
         activeEntityFromPanelId = null
         activeLightbox = null
+        pendingHistoryRevisionId = null
         pendingLocateEntityId = null
         pendingMapTarget = null
         pendingEditMap = null
@@ -664,6 +751,10 @@ class ChatBoard(
             view?.let { !acceptsPath(it.resolvedPath) } == true
         ) return
         when (message) {
+            is BoardMessage.EditField -> if (mode == BoardMode.FOCUS && !mapEditingActive) {
+                editFieldLabel = message.label
+                sheet = BoardSheet.EDIT
+            }
             is BoardMessage.Fill -> {
                 onFill(message.text)
                 // The mini canvas sits above the input, so it stays open for more taps; the full board covers it.
@@ -679,7 +770,10 @@ class ChatBoard(
             is BoardMessage.Local -> setLocal(message.panelId, message.key, message.value)
             is BoardMessage.Pin -> updateLayout { it.copy(pinned = it.pinned + (message.panelId to message.pinned)) }
             is BoardMessage.Collapse -> updateLayout { it.copy(collapsed = it.collapsed + (message.panelId to message.collapsed)) }
-            is BoardMessage.Expand -> if (canLeaveEditor()) floatPanelId = message.panelId
+            is BoardMessage.Expand -> if (canLeaveEditor()) {
+                if (!inPane && !detent.isRest) closeSheet()
+                floatPanelId = message.panelId
+            }
             is BoardMessage.Height -> if (mode == BoardMode.DOCK) dockHeightDp = message.px
             is BoardMessage.DockMetrics -> if (mode == BoardMode.DOCK) {
                 dockHeightDp = message.heightDp
@@ -788,19 +882,134 @@ class ChatBoard(
 
     private fun tailAnchor(): String? = conversation().currentMessages.lastOrNull()?.id?.toString()
 
-    private fun write(block: suspend () -> Unit) {
-        scope.launch {
+    private fun write(manual: Boolean = false, block: suspend () -> Unit) {
+        if (manual) {
+            if (saving || requesting || !viewLoaded || !canLeaveEditor()) return
+            saving = true
+            error = null
+        }
+        scope.launch(Dispatchers.Main.immediate) {
             try {
                 ensureSaved()
                 block()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: BoardRepository.SourceChanged) {
+                error = sourceChangedMessage
+            } catch (_: BoardRepository.AssetConflict) {
+                error = assetConflict
             } catch (e: BoardOpException) {
                 error = e.message
+            } catch (_: Exception) {
+                error = saveFailed
+            } finally {
+                if (manual) saving = false
             }
         }
     }
 
     fun markSeen() {
         seenRevisionId = view?.revision?.id ?: ""
+    }
+
+    private fun currentPath() = currentMessages.map { it.id.toString() }
+
+    private suspend fun requireEditSource(expected: BoardView) {
+        requireSource(expected, expected.resolvedPath)
+        if (!isCurrentConversation() || currentPath() != expected.resolvedPath) throw BoardRepository.SourceChanged()
+    }
+
+    private data class Undo(
+        val previous: BoardView,
+        val applied: BoardRevisionEntity,
+        val removedPanelId: String?,
+    )
+
+    private var lastEdit by mutableStateOf<Undo?>(null)
+    val canUndo: Boolean get() = lastEdit?.let {
+        val current = view
+        current?.board?.id == it.applied.boardId && current.resolvedPath == it.previous.resolvedPath &&
+            (current.revision?.id == it.applied.id || it.removedPanelId != null)
+    } == true
+
+    fun applyPlan(expected: BoardView, plan: SafeApplyPlan, onDone: (BoardRevisionEntity) -> Unit = {}) {
+        if (plan.requiresNewBoard) {
+            error = sourceChangedMessage
+            return
+        }
+        commitEdit(expected, plan.ops, plan.assets, onDone)
+    }
+
+    fun commitEdit(
+        expected: BoardView,
+        ops: List<BoardOp>,
+        assets: Map<String, ByteArray> = emptyMap(),
+        onDone: (BoardRevisionEntity) -> Unit = {},
+    ) {
+        val path = expected.resolvedPath
+        val startingSheet = sheet
+        write(manual = true) {
+            var previous = expected
+            val applied = repository.commitOnBranch(
+                expected.board.id, conversationId.toString(), path, path.lastOrNull(), BoardRevisionSource.USER,
+                assets = assets,
+                beforeCommit = { requireEditSource(expected) },
+            ) { base, latest, blobs ->
+                if (base?.id == expected.revision?.id) {
+                    expandUserOpsWithOrphanCleanup(latest, blobs, ops)
+                } else {
+                    val change = ops.singleOrNull()
+                    val edited = when (change) {
+                        is BoardOp.StateSet -> change.state
+                        is BoardOp.StateMerge -> expected.snapshot.state.mergePatch(change.patch)
+                        else -> throw BoardRepository.SourceChanged()
+                    }
+                    previous = expected.copy(revision = base, snapshot = latest, blobs = blobs)
+                    listOf(BoardOp.StateSet(mergeEditedState(expected.snapshot.state, edited, latest.state)))
+                }
+            }
+            lastEdit = Undo(previous, applied, (ops.singleOrNull() as? BoardOp.PanelRemove)?.id)
+            if (isCurrentConversation() && uiScope.isActive && startingSheet == sheet) onDone(applied)
+        }
+    }
+
+    fun undo(revisionId: String? = null) {
+        val edit = lastEdit ?: return
+        if (revisionId != null && revisionId != edit.applied.id) {
+            error = sourceChangedMessage
+            return
+        }
+        val previous = edit.previous
+        val path = previous.resolvedPath
+        write(manual = true) {
+            repository.commitOnBranch(
+                previous.board.id, conversationId.toString(), path, path.lastOrNull(), BoardRevisionSource.USER,
+                beforeCommit = { requireEditSource(previous) },
+            ) { base, latest, _ ->
+                if (base?.id == edit.applied.id) {
+                    buildList {
+                        latest.panels.forEach { add(BoardOp.PanelRemove(it.id)) }
+                        previous.snapshot.panels.forEachIndexed { i, _ -> add(previous.panelAt(i)) }
+                        add(BoardOp.StateSet(previous.snapshot.state))
+                        add(BoardOp.ThemeSet(previous.snapshot.theme))
+                    }
+                } else {
+                    val id = edit.removedPanelId ?: throw BoardRepository.SourceChanged()
+                    val add = previous.panelAt(previous.snapshot.panels.indexOfFirst { it.id == id })
+                    if (latest.panels.any { it.id == id || it.background && add.background }) throw BoardRepository.SourceChanged()
+                    val merged = mergeEditedState(edit.applied.toSnapshot().state, previous.snapshot.state, latest.state)
+                    listOf(add, BoardOp.StateSet(merged))
+                }
+            }
+            lastEdit = null
+        }
+    }
+
+    private fun BoardView.panelAt(index: Int): BoardOp.PanelAdd = with(snapshot.panels[index]) {
+        BoardOp.PanelAdd(
+            id, title, type, blobs.getValue(contentHash), dockHash?.let { blobs.getValue(it) }, index,
+            pinned, collapsed, background, bare, dockOnly, tray, presetId, userLocked,
+        )
     }
 
     /** Ops from the user or a panel script, applied on top of this branch with explicit orphan `_map_units` cleanup. */
@@ -1026,7 +1235,7 @@ class ChatBoard(
 
     fun updateLayout(change: (BoardLayout) -> BoardLayout) {
         val current = view ?: return
-        scope.launch { repository.setLayout(current.board.id, change(current.layout)) }
+        scope.launch { repository.updateLayout(current.board.id, change) }
     }
 
     fun updateSettings(change: (BoardSettings) -> BoardSettings) {
@@ -1040,15 +1249,25 @@ class ChatBoard(
         layout.copy(local = layout.local + (panelId to JsonObject(next)))
     }
 
-    fun restore(revisionId: String) {
-        val id = conversation().id.toString()
-        val anchor = tailAnchor()
-        write { repository.restore(revisionId, id, anchor) }
-    }
-
-    fun syncHere() {
-        val current = view ?: return
-        write { repository.syncFromHead(current.board.id, conversation().id.toString(), tailAnchor()) }
+    fun restore(
+        revisionId: String,
+        expected: BoardView? = view,
+        onDone: (BoardRevisionEntity) -> Unit = {},
+    ) {
+        if (expected == null || revisionId == expected.revision?.id) return
+        val path = expected.resolvedPath
+        val id = conversationId.toString()
+        val startingSheet = sheet
+        write(manual = true) {
+            val applied = repository.restore(revisionId, id, path.lastOrNull()) { target ->
+                if (target.boardId != expected.board.id ||
+                    repository.resolve(target.boardId, id, path)?.id != expected.revision?.id
+                ) throw BoardRepository.SourceChanged()
+                requireEditSource(expected)
+            }
+            lastEdit = Undo(expected, applied, null)
+            if (isCurrentConversation() && uiScope.isActive && sheet == startingSheet) onDone(applied)
+        }
     }
 
     fun dismissElsewhere() {
@@ -1056,21 +1275,99 @@ class ChatBoard(
         write { repository.dismissElsewhere(current.board.id, conversation().id.toString()) }
     }
 
-    fun createConversationBoard(name: String, template: BoardTemplate) {
-        val c = conversation()
-        write {
-            repository.unbindConversation(c.id.toString())
-            val board = repository.createBoard(name, BoardKind.CONVERSATION, c.id.toString(), BoardSettings(templateId = template.id))
-            if (template.ops.isNotEmpty()) {
-                repository.commit(board.id, null, c.id.toString(), tailAnchor(), BoardRevisionSource.USER, template.ops)
+    private data class SettingsDraft(val source: BoardEntity, val name: String, val instructions: String)
+    private var switchDraft by mutableStateOf<SettingsDraft?>(null)
+    val settingsNameDraft get() = switchDraft?.takeIf { it.source.id == view?.board?.id }?.name
+    val settingsInstructionsDraft get() = switchDraft?.takeIf { it.source.id == view?.board?.id }?.instructions
+
+    fun beginSwitch(name: String, instructions: String) {
+        val current = view ?: return
+        switchDraft = SettingsDraft(current.board, name, instructions)
+        sheet = BoardSheet.SWITCH
+    }
+
+    fun clearSettingsDraft() {
+        switchDraft = null
+    }
+
+    private suspend fun switchTo(
+        expected: BoardView?,
+        path: List<String>,
+        destination: Destination,
+        keepCurrent: Boolean,
+    ): String {
+        val draft = switchDraft?.takeIf { it.source.id == expected?.board?.id }
+        val name = draft?.let { d -> d.name.trim().takeIf { it.isNotEmpty() && it != d.source.name } }
+        val instructions = draft?.let { d -> d.instructions.takeIf { it != d.source.decodeSettings().instructions } }
+        if (draft != null && expected != null &&
+            (name != null && expected.board.name != draft.source.name ||
+                instructions != null && expected.settings.instructions != draft.source.decodeSettings().instructions)
+        ) throw BoardRepository.SourceChanged()
+        val id = repository.switchConversationBoard(
+            conversationId.toString(), assistantId.toString(), path, expected,
+            destination, keepCurrent, name, instructions,
+        ) {
+            isCurrentConversation() && currentPath() == path && acceptsPath(path) && !mapEditingActive
+        }
+        switchDraft = null
+        templateNameDraft.value = null
+        lastEdit = null
+        undeliveredDesign = null
+        return id
+    }
+
+    private fun selectBoard(
+        expected: BoardView?,
+        keepCurrent: Boolean,
+        onReady: () -> Unit,
+        destination: suspend () -> Destination,
+    ) {
+        val startingSheet = sheet
+        val path = currentPath()
+        write(manual = true) {
+            val id = switchTo(expected, path, destination(), keepCurrent)
+            if (isCurrentConversation() && uiScope.isActive && startingSheet == sheet) {
+                designedBoard = conversationId to id
+                onReady()
             }
         }
+    }
+
+    fun createConversationBoard(
+        name: String,
+        template: BoardTemplate,
+        keepCurrent: Boolean = true,
+        expected: BoardView? = view,
+        onReady: () -> Unit = {},
+    ) = selectBoard(expected, keepCurrent, onReady) {
+        Destination.New(name, BoardSettings(templateId = template.id), SafeApplyPlan(template.ops, template.assets()))
+    }
+
+    fun createFromPlan(
+        name: String,
+        plan: SafeApplyPlan,
+        guide: String = "",
+        keepCurrent: Boolean = true,
+        expected: BoardView? = view,
+        onReady: () -> Unit = {},
+    ) = selectBoard(expected, keepCurrent, onReady) {
+        Destination.New(name, BoardSettings(instructions = guide), plan)
+    }
+
+    fun bindPersistent(
+        target: BoardEntity,
+        keepCurrent: Boolean = true,
+        expected: BoardView? = view,
+        onReady: () -> Unit = {},
+    ) = selectBoard(expected, keepCurrent, onReady) {
+        Destination.Existing(target)
     }
 
     fun designConversationBoard(
         name: String,
         onUnavailable: () -> Unit,
         requirements: String = "",
+        expected: BoardView? = view,
         onReady: () -> Unit = {},
     ) {
         val mode = designMode
@@ -1079,32 +1376,37 @@ class ChatBoard(
             CollaborationMode.FUSION -> "请为这个对话设计看板。由你直接创建，有必要时先向我确认需求。"
             CollaborationMode.TRINE -> DESIGN_REQUEST
         }
-        requestMaintenance(name, request, mode, onUnavailable, onReady = onReady)
+        requestMaintenance(name, request, mode, onUnavailable, original = expected, onReady = onReady)
     }
 
-    /** Saves the board as it is now as a template of the user's; its design notes keep the template's and the user's. */
-    fun saveAsTemplate(name: String, onSaved: () -> Unit) {
+    fun retryDesign(onUnavailable: () -> Unit, onReady: () -> Unit = {}) {
+        val failed = undeliveredDesign?.takeIf { canRetryDesign } ?: return onUnavailable()
+        requestMaintenance(null, failed.text, failed.mode, onUnavailable, designRetry = true, onReady = onReady)
+    }
+
+    fun saveAsTemplate(name: String, instructions: String? = null, onSaved: (missingImages: Int) -> Unit) {
         val current = view ?: return
-        scope.launch {
+        val startingSheet = sheet
+        write(manual = true) {
             val guide = listOfNotNull(
                 current.settings.templateId?.let { templates.get(it) }?.guide,
-                current.settings.instructions,
+                instructions ?: current.settings.instructions,
             ).filter { it.isNotBlank() }.joinToString("\n\n")
-            templates.save(name, guide, current.snapshot, repository.loadBlobs(current.board.id, current.snapshot.panels))
-            onSaved()
+            requireEditSource(current)
+            val missing = templates.save(name, guide, current.snapshot, current.blobs, repository.assetDir(current.board.id))
+            if (isCurrentConversation() && uiScope.isActive && startingSheet == sheet) onSaved(missing)
         }
     }
 
     fun deleteTemplate(id: String) {
-        scope.launch { templates.delete(id) }
-    }
-
-    /** The pickers also switch boards: the board this chat had is let go first, as [BoardRepository.unbindConversation] does. */
-    fun bindPersistent(boardId: String) {
-        val c = conversation().id.toString()
-        write {
-            repository.unbindConversation(c)
-            repository.bindConversation(c, boardId)
+        scope.launch {
+            try {
+                templates.delete(id)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                error = saveFailed
+            }
         }
     }
 
@@ -1160,55 +1462,116 @@ class ChatBoard(
         mode: CollaborationMode,
         onUnavailable: () -> Unit,
         retry: Boolean = false,
+        original: BoardView? = view,
+        designRetry: Boolean = false,
         onReady: () -> Unit,
     ) {
-        if (requesting || !canMaintain || !viewLoaded) return
+        if (requesting || saving || !canMaintain || !viewLoaded) return
         val expected = conversation()
-        val oldBoard = view?.board?.id
+        val oldBoard = original?.board?.id
+        val path = currentPath()
+        val startingSheet = sheet
+        if (createName != null) undeliveredDesign = null
+        fun foreground() = isCurrentConversation() && uiScope.isActive && startingSheet == sheet && currentPath() == path
+        fun unavailable() {
+            if (!foreground()) return
+            if (createName != null) undeliveredDesign?.let { designedBoard = expected.id to it.boardId }
+            onUnavailable()
+        }
         pendingRequest = expected.id
         scope.launch(Dispatchers.Main.immediate) {
             try {
                 ensureSaved()
-                if (conversationId != expected.id || assistantId != expected.assistantId) return@launch
+                if (!isCurrentConversation() || currentPath() != path) return@launch
                 val before = steward.route(expected)
-                if (before == null || before.board?.id != oldBoard || mode != designMode) return@launch onUnavailable()
-                if (createName != null && before.board?.locked == true && before.board.ownerConversationId == expected.id.toString()) {
-                    return@launch onUnavailable()
+                if (before == null || before.board?.id != oldBoard || mode != designMode) return@launch unavailable()
+                if (createName != null && (
+                        before.board?.locked == true && before.board.ownerConversationId == expected.id.toString() ||
+                            mode != CollaborationMode.FUSION && !before.maintenanceAllowed)
+                ) {
+                    return@launch unavailable()
                 }
-                val id = if (createName == null) oldBoard ?: return@launch onUnavailable() else {
-                    repository.unbindConversation(expected.id.toString())
-                    repository.createBoard(createName, BoardKind.CONVERSATION, expected.id.toString(), BoardSettings()).id
+                val id = if (createName == null) oldBoard ?: return@launch unavailable() else {
+                    val destination = Destination.New(createName, BoardSettings(), SafeApplyPlan(emptyList()))
+                    switchTo(original, path, destination, keepCurrent = true).also {
+                        undeliveredDesign = Design(it, text, mode, path)
+                    }
                 }
                 val route = if (createName != null) steward.route(expected) else before
-                if (conversationId != expected.id) return@launch
-                if (route == null || route.board?.id != id || route.mode != mode) return@launch onUnavailable()
+                if (!isCurrentConversation() || currentPath() != path) return@launch
+                if (route == null || route.board?.id != id || route.mode != mode) return@launch unavailable()
                 val task = retryTask?.takeIf { retry && it.first == route.identity }?.second ?: text
                 if (mode == CollaborationMode.SOLO) retryTask = route.identity to task
-                val pending = if (mode == CollaborationMode.SOLO && createName == null) {
+                val pending = if (createName == null && (mode == CollaborationMode.SOLO || designRetry)) {
                     steward.observeInbox(expected.id).first().firstOrNull {
-                        it.source == CompanionEngine.Source.BUTTON.name && route.accepts(it, null)
+                        it.source == CompanionEngine.Source.BUTTON.name && route.accepts(it, null) &&
+                            (!designRetry || it.text == text)
                     }
                 } else null
                 val accepted = if (pending == null) {
-                    steward.request(expected.id, CompanionEngine.Source.BUTTON, task, route.identity)
+                    steward.request(expected.id, CompanionEngine.Source.BUTTON, task, route.identity, route.pathFingerprint) {
+                        submitted = it
+                    }
                 } else steward.updateInbox(
                     expected.id, pending.id, CompanionEngine.InboxAction.RETRY, route.identity, revision = null,
                 ) == CompanionEngine.InboxResult.Done
-                if (conversationId == expected.id) {
+                if (accepted && (createName != null || designRetry)) undeliveredDesign = null
+                if (foreground()) {
                     if (accepted) {
                         if (createName != null && mode == CollaborationMode.SOLO) designedBoard = expected.id to id
                         onReady()
-                    } else onUnavailable()
+                    } else unavailable()
                 }
             } catch (e: CancellationException) {
                 throw e
+            } catch (_: BoardRepository.SourceChanged) {
+                if (foreground()) error = sourceChangedMessage
             } catch (_: Exception) {
-                if (conversationId == expected.id) onUnavailable()
+                unavailable()
             } finally {
                 if (pendingRequest == expected.id) pendingRequest = null
             }
         }
     }
+}
+
+/** Rebase disjoint edits without treating a literal JSON null as deletion or an array offset as an identity. */
+private fun mergeEditedState(before: JsonObject, edited: JsonObject, latest: JsonObject): JsonObject {
+    fun rowIds(rows: JsonArray): List<JsonPrimitive> {
+        val ids = rows.map { row ->
+            ((row as? JsonObject)?.get("id") as? JsonPrimitive)
+                ?.takeIf { !it.contentOrNull.isNullOrBlank() } ?: throw BoardRepository.SourceChanged()
+        }
+        if (ids.toSet().size != ids.size) throw BoardRepository.SourceChanged()
+        return ids
+    }
+    fun merge(old: JsonElement?, mine: JsonElement?, live: JsonElement?): JsonElement? = when {
+        mine == old || mine == live -> live
+        old == live -> mine
+        old is JsonObject && mine is JsonObject && live is JsonObject -> {
+            val result = live.toMutableMap()
+            for (key in old.keys + mine.keys) {
+                val value = merge(old[key], mine[key], live[key])
+                if (value == null) result.remove(key) else result[key] = value
+            }
+            JsonObject(result)
+        }
+        old is JsonArray && mine is JsonArray && live is JsonArray -> {
+            val ids = rowIds(old)
+            if (ids != rowIds(mine)) throw BoardRepository.SourceChanged()
+            val positions = rowIds(live).withIndex().associate { (index, id) -> id to index }
+            val result = live.toMutableList()
+            ids.forEachIndexed { i, id ->
+                if (old[i] != mine[i]) {
+                    val index = positions[id] ?: throw BoardRepository.SourceChanged()
+                    result[index] = merge(old[i], mine[i], live[index]) ?: throw BoardRepository.SourceChanged()
+                }
+            }
+            JsonArray(result)
+        }
+        else -> throw BoardRepository.SourceChanged()
+    }
+    return merge(before, edited, latest) as JsonObject
 }
 
 private const val STALE_DELAY_MS = 2_000L
@@ -1326,7 +1689,9 @@ fun rememberChatBoard(
     val uiScope = rememberCoroutineScope()
     val current = conversation.value
     val ownConversation = key(current.id, current.assistantId, current.generation) { rememberUpdatedState(current) }
-    return remember(repository, ownConversation) {
+    val saveFailed = stringResource(R.string.board_save_failed)
+    val assetConflict = stringResource(R.string.board_asset_conflict)
+    return remember(repository, ownConversation, saveFailed, assetConflict) {
         ChatBoard(
             repository = repository,
             scope = appScope,
@@ -1342,6 +1707,13 @@ fun rememberChatBoard(
             viewLoadedState = viewLoadedState,
             mediaGenCoordinator = mediaGenCoordinator,
             selectedMode = selectedMode,
+            isCurrentConversation = {
+                val active = conversation.value
+                val owner = ownConversation.value
+                active.id == owner.id && active.assistantId == owner.assistantId && active.generation == owner.generation
+            },
+            saveFailed = saveFailed,
+            assetConflict = assetConflict,
         )
     }
 }

@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="collab_preview_legacy">The legacy board steward only delegates board maintenance. Select Trine or save collaboration settings to enable other specialists.</string>
+    <string name="collab_preview_legacy">The current steward only maintains the board. To involve other specialists, tap Enable Trine below, choose the specialists, then confirm.</string>
     <string name="collab_preview_solo_off">Specialist calls and board requests are off for the main chat. You can turn them on below.</string>
     <string name="collab_preview_board_off">The board maintainer is disabled. Enable it in the specialist library.</string>
     <string name="collab_preview_board_only">The board maintainer only handles boards. Choose a different companion.</string>

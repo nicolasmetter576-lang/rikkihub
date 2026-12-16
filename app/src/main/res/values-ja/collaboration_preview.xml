@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="collab_preview_legacy">従来のボード管理者はボードの保守のみを依頼します。他の専門家を有効にするには、Trine を選ぶか連携設定を保存してください。</string>
+    <string name="collab_preview_legacy">現在の管理者はボードの更新だけを担当します。他の専門家にも依頼するには、下の「Trine を有効化」をタップし、専門家を選んで確定してください。</string>
     <string name="collab_preview_solo_off">メインチャットからの専門家の呼び出しとボードへの依頼はオフです。下でオンにできます。</string>
     <string name="collab_preview_board_off">ボード保守担当は無効です。専門家ライブラリで有効にしてください。</string>
     <string name="collab_preview_board_only">ボード保守担当はボード専用です。別の専属アシスタントを選んでください。</string>

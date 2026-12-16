@@ -10,8 +10,8 @@ import android.os.Build
 import android.util.Base64
 import androidx.core.content.FileProvider
 import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -63,13 +63,17 @@ import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -79,6 +83,13 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.core.graphics.scale
 import coil3.compose.AsyncImage
+import coil3.compose.AsyncImagePainter
+import coil3.compose.rememberAsyncImagePainter
+import coil3.request.ImageRequest
+import coil3.size.Precision
+import com.jvziyaoyao.scale.image.viewer.ImageViewer
+import com.jvziyaoyao.scale.zoomable.zoomable.ZoomableGestureScope
+import com.jvziyaoyao.scale.zoomable.zoomable.rememberZoomableState
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -95,7 +106,6 @@ import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.ArrowDown01
 import me.rerere.hugeicons.stroke.ArrowUp01
 import me.rerere.hugeicons.stroke.Cancel01
-import me.rerere.hugeicons.stroke.Delete02
 import me.rerere.rikkihub.AppScope
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.ai.UsageSource
@@ -107,8 +117,6 @@ import me.rerere.rikkihub.data.board.BoardKind
 import me.rerere.rikkihub.data.board.BoardLogEntry
 import me.rerere.rikkihub.data.board.BoardMap
 import me.rerere.rikkihub.data.board.BoardOfflineHtmlExporter
-import me.rerere.rikkihub.data.board.BoardOp
-import me.rerere.rikkihub.data.board.BoardOpException
 import me.rerere.rikkihub.data.board.BoardPackCodec
 import me.rerere.rikkihub.data.board.BoardPanelType
 import me.rerere.rikkihub.data.board.BoardPresetRegistry
@@ -123,23 +131,27 @@ import me.rerere.rikkihub.data.board.BoardWorker
 import me.rerere.rikkihub.data.board.listAvailableBoardImageGenModels
 import me.rerere.rikkihub.data.datastore.findModelById
 import me.rerere.rikkihub.data.datastore.getAssistantById
+import me.rerere.rikkihub.data.files.FileUtils
 import me.rerere.rikkihub.data.repository.BoardRepository
 import me.rerere.rikkihub.data.repository.BoardView
+import me.rerere.rikkihub.data.repository.toSnapshot
+import me.rerere.rikkihub.data.board.BoardPlayerView
+import me.rerere.rikkihub.data.board.boardContentHash
 import me.rerere.rikkihub.data.repository.boardKind
 import me.rerere.rikkihub.ui.components.ai.ModelSelector
 import me.rerere.rikkihub.ui.components.ui.CardGroup
 import me.rerere.rikkihub.ui.components.ui.ModalBottomSheet
 import me.rerere.rikkihub.ui.components.ui.switchItem
+import me.rerere.rikkihub.ui.components.ui.toast.ToastAction
 import me.rerere.rikkihub.ui.components.ui.toast.ToastType
 import me.rerere.rikkihub.ui.context.LocalSettings
 import me.rerere.rikkihub.data.model.CollaborationMode
 import me.rerere.rikkihub.ui.context.LocalToaster
+import me.rerere.rikkihub.ui.pages.mediacreation.saveMediaToGallery
 import me.rerere.rikkihub.ui.theme.AppSpacing
 import me.rerere.rikkihub.utils.ImageUtils
-import me.rerere.rikkihub.utils.JsonInstant
 import me.rerere.rikkihub.utils.JsonInstantPretty
 import me.rerere.rikkihub.utils.formatNumber
-import me.rerere.rikkihub.utils.writeClipboardText
 import org.koin.compose.koinInject
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -584,13 +596,52 @@ fun BoardSheets(board: ChatBoard, onOpenSteward: () -> Unit = {}, onOpenCollabor
         )
     }
 
+    val settingsState = rememberSaveableStateHolder()
+    val settingsKey = board.conversationId.toString() + ":" + board.view?.board?.id
+    LaunchedEffect(board.sheet, settingsKey, board.returnFromCollaboration) {
+        if (board.sheet == null && !board.returnFromCollaboration) {
+            settingsState.removeState(settingsKey)
+            board.clearSettingsDraft()
+        }
+    }
+    if (board.sheet == BoardSheet.CATALOG || board.sheet == BoardSheet.SKINS) {
+        val catalogKey = remember(board, board.sheet) {
+            val target = board.view
+            val path = target?.resolvedPath ?: board.currentMessages.map { it.id.toString() }
+            "$settingsKey:${board.sheet}:${target?.settings?.revealHidden}:${boardContentHash(path.joinToString())}"
+        }
+        settingsState.SaveableStateProvider(catalogKey) {
+            BoardCatalogSheet(
+                board = board,
+                skins = board.sheet == BoardSheet.SKINS,
+                onDismiss = board::returnToParent,
+                onApplied = { panelId, mode, revisionId ->
+                    settingsState.removeState(catalogKey)
+                    board.sheet = null
+                    board.pendingPanelId = panelId
+                    board.panelDestination = mode.takeIf { panelId != null }
+                    if (panelId != null && revisionId != null) {
+                        board.addedRevisionId = revisionId
+                        board.view?.let { board.designedBoard = board.conversationId to it.board.id }
+                    }
+                    if (revisionId != null) {
+                        toaster.show(
+                            context.getString(R.string.board_change_saved), ToastType.Success,
+                            action = ToastAction(context.getString(R.string.history_page_undo)) { board.undo(revisionId) },
+                        )
+                    }
+                },
+            )
+        }
+        return
+    }
     if (board.sheet == BoardSheet.SWITCH) {
         BoardSwitchSheet(board, board.view, onOpenSteward = onOpenSteward)
         return
     }
     val view = board.view ?: return
     when (board.sheet) {
-        BoardSheet.SETTINGS -> key(board.conversationId, view.board.id) {
+        BoardSheet.SETTINGS -> settingsState.SaveableStateProvider(settingsKey) {
             BoardSettingsSheet(
                 board = board,
                 view = view,
@@ -603,27 +654,49 @@ fun BoardSheets(board: ChatBoard, onOpenSteward: () -> Unit = {}, onOpenCollabor
         BoardSheet.HISTORY -> key(view.board.id) { BoardHistorySheet(board, view) }
         BoardSheet.EDIT -> BoardEditSheet(board, view, onLaunchExport = launchExport)
         BoardSheet.LOG -> BoardLogSheet(board, view)
-        BoardSheet.SWITCH -> Unit
+        BoardSheet.ADDED -> {
+            val mode = board.panelDestination ?: BoardMode.DOCK
+            val panel = view.snapshot.panels.firstOrNull { it.id == board.pendingPanelId }
+            fun close() {
+                board.pendingPanelId = null
+                board.panelDestination = null
+                board.sheet = null
+            }
+            ModalBottomSheet(onDismissRequest = ::close) {
+                val dock = mode == BoardMode.DOCK
+                SheetTitle(stringResource(if (dock) R.string.board_detent_dock else R.string.board_detent_tray))
+                if (panel != null) {
+                    val vars = rememberBoardVars(view).vars
+                    val labels = boardLabels()
+                    val payload = remember(view, panel, mode, vars, labels) {
+                        val full = boardPayload(view, mode, vars, labels, trayView = "tray", powerSaveMode = true)
+                        val selected = (full["panels"] as JsonArray).filter { (it as JsonObject)["id"] == JsonPrimitive(panel.id) }
+                        JsonObject(full + ("panels" to JsonArray(selected)))
+                    }
+                    BoardWebView(
+                        payload, paused = false, onMessage = {}, previewMode = true,
+                        modifier = Modifier.fillMaxWidth().height(if (dock) 112.dp else 260.dp),
+                    )
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    TextButton(onClick = { close(); board.sheet = BoardSheet.SETTINGS }) { Text(stringResource(R.string.board_settings)) }
+                    TextButton(onClick = ::close) { Text(stringResource(R.string.board_catalog_close)) }
+                }
+            }
+        }
+        BoardSheet.SWITCH, BoardSheet.CATALOG, BoardSheet.SKINS -> Unit
         null -> Unit
     }
 }
 
-/** "换一块看板" / 新建看板面板: the create-or-pick pane; a conversation board is deleted when another takes its place. */
 @Composable
 private fun BoardSwitchSheet(board: ChatBoard, view: BoardView?, onOpenSteward: () -> Unit) {
     ModalBottomSheet(
-        onDismissRequest = { board.sheet = null },
+        onDismissRequest = board::returnToParent,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
     ) {
-        SheetTitle(stringResource(if (view != null) R.string.board_switch else R.string.board_default_name))
-        if (view != null && view.board.boardKind == BoardKind.CONVERSATION) {
-            Text(
-                stringResource(R.string.board_switch_deletes),
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.error,
-                modifier = Modifier.padding(horizontal = AppSpacing.sm),
-            )
-        }
+        SheetTitle(stringResource(if (view != null) R.string.board_switch else R.string.board_create_conversation))
+        BoardWriteError(board)
         BoardCreatePane(
             board = board,
             onPicked = { board.sheet = null },
@@ -646,7 +719,7 @@ private fun SheetTitle(text: String) {
 }
 
 @Composable
-private fun <T> Choice(options: List<Pair<T, String>>, selected: T, onSelect: (T) -> Unit) {
+internal fun <T> Choice(options: List<Pair<T, String>>, selected: T, onSelect: (T) -> Unit) {
     SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
         options.forEachIndexed { index, (value, label) ->
             SegmentedButton(
@@ -674,8 +747,11 @@ private fun BoardSettingsSheet(
     val resolvedVars = rememberBoardVars(view).vars
     val labels = boardLabels()
     val recentDice = remember(board.currentMessages) { BoardDiceBridge.extractRecentRolls(board.currentMessages) }
-    var name by remember(view.board.id) { mutableStateOf(view.board.name) }
-    var instructions by remember(view.board.id) { mutableStateOf(settings.instructions) }
+    var name by rememberSaveable { mutableStateOf(board.settingsNameDraft ?: view.board.name) }
+    var instructions by rememberSaveable { mutableStateOf(board.settingsInstructionsDraft ?: settings.instructions) }
+    var showModels by rememberSaveable { mutableStateOf(false) }
+    var showDisplay by rememberSaveable { mutableStateOf(false) }
+    var templateName by board.templateNameDraft
     var confirmUnbind by remember { mutableStateOf(false) }
     val conversationId = board.conversationId.toString()
     val binding by remember(conversationId) { repository.observeConversationBinding(conversationId) }.collectAsState(null)
@@ -699,6 +775,8 @@ private fun BoardSettingsSheet(
             recentDice = recentDice, powerSaveMode = true,
         )
         BoardExportSheet(
+            omitted = view.snapshot.panels.filter { !settings.revealHidden && it.type == BoardPanelType.FREE }
+                .joinToString { it.title.ifBlank { it.id } },
             onDismiss = { exporting = false },
             onPng = { onLaunchPngExport(boardTitle, exportPayload()) },
             onHtml = { onLaunchHtmlExport(boardTitle, exportPayload()) },
@@ -745,6 +823,7 @@ private fun BoardSettingsSheet(
             verticalArrangement = Arrangement.spacedBy(AppSpacing.xs),
         ) {
             SheetTitle(stringResource(R.string.board_settings))
+            BoardWriteError(board)
             OutlinedTextField(
                 value = name,
                 onValueChange = { name = it },
@@ -759,160 +838,171 @@ private fun BoardSettingsSheet(
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            FlowRow(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(AppSpacing.xs),
-            ) {
-                TextButton(onClick = { flushPending(); board.sheet = BoardSheet.SWITCH }) { Text(stringResource(R.string.board_switch)) }
-                if (view.board.boardKind == BoardKind.CONVERSATION) {
-                    TextButton(onClick = board::makePersistent) { Text(stringResource(R.string.board_make_persistent)) }
-                }
-                if (binding?.boardId == view.board.id) {
-                    TextButton(onClick = { confirmUnbind = true }) {
-                        Text(detachLabel, color = if (singleUse) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary)
-                    }
-                }
-                val toaster = LocalToaster.current
-                val saved = stringResource(R.string.board_template_saved)
-                TextButton(onClick = { board.saveAsTemplate(name.ifBlank { view.board.name }.trim()) { toaster.show(saved, type = ToastType.Success) } }) {
-                    Text(stringResource(R.string.board_save_template))
-                }
-                TextButton(onClick = { flushPending(); exporting = true }) {
-                    Text(stringResource(R.string.common_export))
-                }
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(AppSpacing.xs)) {
+                TextButton(onClick = { board.beginSwitch(name, instructions) }) { Text(stringResource(R.string.board_switch)) }
+                TextButton(onClick = { flushPending(); board.sheet = BoardSheet.CATALOG }) { Text(stringResource(R.string.board_add_panel)) }
+                TextButton(onClick = { flushPending(); board.sheet = BoardSheet.SKINS }) { Text(stringResource(R.string.board_lab_kind_skin)) }
             }
-
-            val appSettings = LocalSettings.current
-            if (board.collaborationConfigured && board.canMaintain) {
-                Text(stringResource(R.string.collab_managed), style = MaterialTheme.typography.bodySmall)
-                TextButton(onClick = {
-                    flushPending()
-                    board.sheet = null
-                    onOpenCollaboration()
-                }) { Text(stringResource(R.string.collab_title)) }
-            } else if (board.canMaintain) {
-                val stewardModelId = settings.stewardModelId?.let { runCatching { Uuid.parse(it) }.getOrNull() }
-                Text(stringResource(R.string.board_steward_model), style = MaterialTheme.typography.labelLarge)
-                ModelSelector(
-                    modelId = stewardModelId,
-                    providers = appSettings.providers,
-                    type = ModelType.CHAT,
-                    allowClear = true,
-                    modelFilter = { model, _ -> isToolCapableChatModel(model) },
-                    onSelect = { model ->
-                        val id = model.takeIf { it.modelId.isNotBlank() }?.id
-                        board.updateSettings { it.copy(stewardModelId = id?.toString()) }
-                    },
-                )
-                val stewardMissing = stewardModelId != null && appSettings.findModelById(stewardModelId) == null
-                Text(
-                    stringResource(if (stewardMissing) R.string.board_steward_model_missing else R.string.board_steward_model_hint),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = if (stewardMissing) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-
-            }
-
-            if (board.canMaintain && board.designMode != CollaborationMode.FUSION) {
-                val writerModelId = settings.writerModelId?.let { runCatching { Uuid.parse(it) }.getOrNull() }
-                Text(stringResource(R.string.board_writer_model), style = MaterialTheme.typography.labelLarge)
-                ModelSelector(
-                    modelId = writerModelId,
-                    providers = appSettings.providers,
-                    type = ModelType.CHAT,
-                    allowClear = true,
-                    onSelect = { model ->
-                        val id = model.takeIf { it.modelId.isNotBlank() }?.id
-                        board.updateSettings { it.copy(writerModelId = id?.toString()) }
-                    },
-                )
-                val resolvedWriterModel = writerModelId?.let { appSettings.findModelById(it) }
-                val missing = writerModelId != null && resolvedWriterModel == null
-                val effectiveApiModel = when {
-                    resolvedWriterModel != null -> resolvedWriterModel
-                    board.managedAgyChat -> null
-                    else -> appSettings.getAssistantById(board.assistantId)?.let { assistant ->
-                        appSettings.findModelById(assistant.chatModelId ?: appSettings.chatModelId)
-                    } ?: appSettings.findModelById(appSettings.chatModelId)
-                }
-                val noTools = !missing && effectiveApiModel != null && !isToolCapableChatModel(effectiveApiModel)
-                Text(
-                    stringResource(
-                        when {
-                            missing -> R.string.board_writer_model_missing
-                            noTools -> R.string.board_writer_model_no_tools
-                            else -> R.string.board_writer_model_agent_hint
-                        }
-                    ),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = if (missing || noTools) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                if (board.cliChat) {
-                    Text(
-                        stringResource(R.string.board_writer_model_agent_cli_hint),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-
-            }
-
-            val availableImageModels = remember(appSettings.mediaGenerationProviders) {
-                listAvailableBoardImageGenModels(appSettings)
-            }
-            val pinnedImgProvider = settings.imageGenProviderId?.trim()?.takeIf { it.isNotEmpty() }
-            val pinnedImgModel = settings.imageGenModelId?.trim()?.takeIf { it.isNotEmpty() }
-            val selectedImageModel = remember(availableImageModels, pinnedImgProvider, pinnedImgModel) {
-                if (pinnedImgProvider != null && pinnedImgModel != null) {
-                    availableImageModels.firstOrNull {
-                        it.providerId == pinnedImgProvider && it.modelId == pinnedImgModel
-                    }
-                } else {
-                    null
-                }
-            }
-            val imageModelMissing = (pinnedImgProvider != null || pinnedImgModel != null) && selectedImageModel == null
-            val imageModelLabel = when {
-                selectedImageModel != null -> "${selectedImageModel.displayName} (${selectedImageModel.providerName})"
-                imageModelMissing -> pinnedImgModel ?: stringResource(R.string.board_writer_model_missing)
-                else -> stringResource(R.string.board_image_gen_model_auto)
-            }
-            Text(stringResource(R.string.board_image_gen_model), style = MaterialTheme.typography.labelLarge)
-            Surface(
-                shape = RoundedCornerShape(10.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(10.dp))
-                    .clickable { showImageGenModelDialog = true },
-            ) {
+            if (board.canMaintain) {
                 Row(
-                    modifier = Modifier.padding(horizontal = AppSpacing.sm, vertical = AppSpacing.xs),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(AppSpacing.xs),
+                    Modifier.fillMaxWidth().heightIn(min = 44.dp).clickable {
+                        flushPending()
+                        board.returnFromCollaboration = true
+                        board.sheet = null
+                        onOpenCollaboration()
+                    }, verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(
-                        text = imageModelLabel,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = if (imageModelMissing) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
-                    )
-                    Icon(
-                        HugeIcons.ArrowDown01,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp),
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+                    Text(stringResource(R.string.collab_title), style = MaterialTheme.typography.titleSmall)
+                    val mode = when {
+                        !board.collaborationConfigured -> stringResource(R.string.board_legacy_steward)
+                        board.designMode == CollaborationMode.SOLO -> stringResource(R.string.collab_board_solo)
+                        board.designMode == CollaborationMode.FUSION -> stringResource(R.string.collab_assistant)
+                        else -> stringResource(R.string.board_steward_title)
+                    }
+                    Spacer(Modifier.weight(1f))
+                    Text("$mode ›", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
                 }
             }
-            if (imageModelMissing) {
-                Text(
-                    stringResource(R.string.board_writer_model_missing),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.error,
-                )
+            val appSettings = LocalSettings.current
+            BoardSettingsSection(R.string.board_maintenance_options, showModels) { showModels = !showModels }
+            if (showModels) {
+                if (!board.collaborationConfigured && board.canMaintain) {
+                    val stewardModelId = settings.stewardModelId?.let { runCatching { Uuid.parse(it) }.getOrNull() }
+                    Text(stringResource(R.string.board_steward_model), style = MaterialTheme.typography.labelLarge)
+                    ModelSelector(
+                        modelId = stewardModelId,
+                        providers = appSettings.providers,
+                        type = ModelType.CHAT,
+                        modifier = Modifier.background(MaterialTheme.colorScheme.surfaceContainerHigh, RoundedCornerShape(10.dp))
+                            .fillMaxWidth(0.83f),
+                        allowClear = true,
+                        modelFilter = { model, _ -> isToolCapableChatModel(model) },
+                        onSelect = { model ->
+                            val id = model.takeIf { it.modelId.isNotBlank() }?.id
+                            board.updateSettings { it.copy(stewardModelId = id?.toString()) }
+                        },
+                    )
+                    val stewardMissing = stewardModelId != null && appSettings.findModelById(stewardModelId) == null
+                    if (stewardMissing || stewardModelId == null) Text(
+                        stringResource(if (stewardMissing) R.string.board_steward_model_missing else R.string.board_steward_model_hint),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (stewardMissing) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                if (board.canMaintain && board.designMode != CollaborationMode.FUSION) {
+                    val writerModelId = settings.writerModelId?.let { runCatching { Uuid.parse(it) }.getOrNull() }
+                    Text(stringResource(R.string.board_writer_model), style = MaterialTheme.typography.labelLarge)
+                    ModelSelector(
+                        modelId = writerModelId,
+                        providers = appSettings.providers,
+                        type = ModelType.CHAT,
+                        modifier = Modifier.background(MaterialTheme.colorScheme.surfaceContainerHigh, RoundedCornerShape(10.dp))
+                            .fillMaxWidth(0.83f),
+                        allowClear = true,
+                        onSelect = { model ->
+                            val id = model.takeIf { it.modelId.isNotBlank() }?.id
+                            board.updateSettings { it.copy(writerModelId = id?.toString()) }
+                        },
+                    )
+                    val resolvedWriterModel = writerModelId?.let { appSettings.findModelById(it) }
+                    val missing = writerModelId != null && resolvedWriterModel == null
+                    val effectiveApiModel = when {
+                        resolvedWriterModel != null -> resolvedWriterModel
+                        board.managedAgyChat -> null
+                        else -> appSettings.getAssistantById(board.assistantId)?.let { assistant ->
+                            appSettings.findModelById(assistant.chatModelId ?: appSettings.chatModelId)
+                        } ?: appSettings.findModelById(appSettings.chatModelId)
+                    }
+                    val noTools = !missing && effectiveApiModel != null && !isToolCapableChatModel(effectiveApiModel)
+                    if (missing || noTools || writerModelId == null && !board.cliChat) Text(
+                        stringResource(
+                            when {
+                                missing -> R.string.board_writer_model_missing
+                                noTools -> R.string.board_writer_model_no_tools
+                                else -> R.string.board_writer_model_agent_hint
+                            }
+                        ),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (missing || noTools) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    if (board.cliChat && writerModelId == null) {
+                        Text(
+                            stringResource(R.string.board_writer_model_agent_cli_hint),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+
+                }
+
+                val availableImageModels = remember(appSettings.mediaGenerationProviders) {
+                    listAvailableBoardImageGenModels(appSettings)
+                }
+                val pinnedImgProvider = settings.imageGenProviderId?.trim()?.takeIf { it.isNotEmpty() }
+                val pinnedImgModel = settings.imageGenModelId?.trim()?.takeIf { it.isNotEmpty() }
+                val selectedImageModel = remember(availableImageModels, pinnedImgProvider, pinnedImgModel) {
+                    if (pinnedImgProvider != null && pinnedImgModel != null) {
+                        availableImageModels.firstOrNull {
+                            it.providerId == pinnedImgProvider && it.modelId == pinnedImgModel
+                        }
+                    } else {
+                        null
+                    }
+                }
+                val imageModelMissing = (pinnedImgProvider != null || pinnedImgModel != null) && selectedImageModel == null
+                val imageModelLabel = when {
+                    selectedImageModel != null -> "${selectedImageModel.displayName} (${selectedImageModel.providerName})"
+                    imageModelMissing -> pinnedImgModel ?: stringResource(R.string.board_writer_model_missing)
+                    else -> stringResource(R.string.board_image_gen_model_auto)
+                }
+                Text(stringResource(R.string.board_image_gen_model), style = MaterialTheme.typography.labelLarge)
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable { showImageGenModelDialog = true },
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = AppSpacing.sm, vertical = AppSpacing.xs),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(AppSpacing.xs),
+                    ) {
+                        Text(
+                            text = imageModelLabel,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = if (imageModelMissing) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Icon(
+                            HugeIcons.ArrowDown01,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+                if (imageModelMissing) {
+                    Text(
+                        stringResource(R.string.board_writer_model_missing),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+                if (board.canMaintain && board.designMode != CollaborationMode.FUSION) {
+                    OutlinedTextField(
+                        value = instructions,
+                        onValueChange = { instructions = it },
+                        label = { Text(stringResource(if (board.collaborationConfigured) R.string.collab_maintenance else R.string.board_instructions)) },
+                        minLines = 2,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+
+                }
+
             }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 TextButton(onClick = { flushPending(); board.sheet = BoardSheet.LOG }) { Text(stringResource(R.string.board_log)) }
@@ -928,102 +1018,118 @@ private fun BoardSettingsSheet(
                 )
             }
 
-            Text(stringResource(R.string.board_background_mode), style = MaterialTheme.typography.labelLarge)
-            Choice(
-                listOf(
-                    BoardBackgroundMode.HIDDEN to stringResource(R.string.board_background_hidden),
-                    BoardBackgroundMode.AMBIENT to stringResource(R.string.board_background_ambient),
-                ),
-                settings.backgroundMode,
-            ) { value -> board.updateSettings { it.copy(backgroundMode = value) } }
-            if (settings.backgroundMode == BoardBackgroundMode.AMBIENT) {
-                Text(stringResource(R.string.board_background_opacity), style = MaterialTheme.typography.bodySmall)
-                Slider(
-                    value = settings.backgroundOpacity,
-                    onValueChange = { value -> board.updateSettings { it.copy(backgroundOpacity = value) } },
-                    valueRange = 0.05f..1f,
-                )
-            }
-
-            Text(stringResource(R.string.board_dock_lines), style = MaterialTheme.typography.labelLarge)
-            Choice(
-                listOf(
-                    0 to stringResource(R.string.board_dock_auto),
-                    1 to "1",
-                    2 to "2",
-                    3 to "3",
-                ),
-                settings.dockMaxLines,
-            ) { value ->
-                board.updateSettings { it.copy(dockMaxLines = value) }
-            }
-            Text(stringResource(R.string.board_dock_max_height), style = MaterialTheme.typography.labelLarge)
-            Choice(
-                listOf(72 to "72dp", 140 to "140dp", 220 to "220dp"),
-                settings.dockMaxHeightDp,
-            ) { value ->
-                board.updateSettings { it.copy(dockMaxHeightDp = value) }
-            }
-
-            CardGroup {
-                switchItem(settings.dockEnabled, { v -> board.updateSettings { it.copy(dockEnabled = v) } }) {
-                    Text(stringResource(R.string.board_dock_enabled))
-                }
-                switchItem(settings.dockCollapseWithIme, { v -> board.updateSettings { it.copy(dockCollapseWithIme = v) } }) {
-                    Text(stringResource(R.string.board_dock_ime))
-                }
-                if (!board.collaborationConfigured && board.canMaintain) {
-                    switchItem(
-                        settings.mainAware,
-                        { v -> board.updateSettings { it.copy(mainAware = v) } },
-                        supportingContent = { Text(stringResource(R.string.board_main_aware_desc)) },
-                    ) { Text(stringResource(R.string.board_main_aware)) }
-                }
-                switchItem(
-                    settings.revealHidden,
-                    { v -> board.updateSettings { it.copy(revealHidden = v) } },
-                    supportingContent = { Text(stringResource(R.string.board_reveal_hidden_desc)) },
-                ) { Text(stringResource(R.string.board_reveal_hidden)) }
-                switchItem(
-                    settings.ambientEnabled,
-                    { v -> board.updateSettings { it.copy(ambientEnabled = v) } },
-                    supportingContent = { Text(stringResource(R.string.board_ambient_effects_desc)) },
-                ) { Text(stringResource(R.string.board_ambient_effects)) }
-                switchItem(settings.reportInteractions, { v -> board.updateSettings { it.copy(reportInteractions = v) } }) {
-                    Text(stringResource(R.string.board_report))
-                }
-                switchItem(settings.allowSend, { v -> board.updateSettings { it.copy(allowSend = v) } }) {
-                    Text(stringResource(R.string.board_allow_send))
-                }
-                switchItem(view.board.locked, board::setLocked) {
-                    Text(stringResource(if (board.collaborationConfigured) R.string.collab_lock else R.string.board_lock))
-                }
-            }
-
-            if (board.canMaintain && board.designMode != CollaborationMode.FUSION) {
-                OutlinedTextField(
-                    value = instructions,
-                    onValueChange = { instructions = it },
-                    label = { Text(stringResource(if (board.collaborationConfigured) R.string.collab_maintenance else R.string.board_instructions)) },
-                    minLines = 2,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-
-            }
-
-            val panels = view.displayPanels()
-            if (panels.size > 1) {
-                Text(stringResource(R.string.board_panel_order), style = MaterialTheme.typography.labelLarge)
-                panels.forEachIndexed { index, panel ->
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(panel.title.ifBlank { panel.id }, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        IconButton(enabled = index > 0, onClick = { board.movePanel(panels, index, index - 1) }) {
-                            Icon(HugeIcons.ArrowUp01, contentDescription = null, modifier = Modifier.size(18.dp))
-                        }
-                        IconButton(enabled = index < panels.lastIndex, onClick = { board.movePanel(panels, index, index + 1) }) {
-                            Icon(HugeIcons.ArrowDown01, contentDescription = null, modifier = Modifier.size(18.dp))
-                        }
+            BoardSettingsSection(R.string.board_display_controls, showDisplay) { showDisplay = !showDisplay }
+            if (showDisplay) {
+                Text(stringResource(R.string.board_background_mode), style = MaterialTheme.typography.labelLarge)
+                Choice(
+                    listOf(
+                        BoardBackgroundMode.HIDDEN to stringResource(R.string.board_background_hidden),
+                        BoardBackgroundMode.AMBIENT to stringResource(R.string.board_background_ambient),
+                    ),
+                    settings.backgroundMode,
+                ) { value -> board.updateSettings { it.copy(backgroundMode = value) } }
+                if (settings.backgroundMode == BoardBackgroundMode.AMBIENT) {
+                    var opacity by remember(settings.backgroundOpacity) { mutableStateOf(settings.backgroundOpacity) }
+                    Text(stringResource(R.string.board_background_opacity) + " · " + (opacity * 100).toInt() + "%", style = MaterialTheme.typography.bodySmall)
+                    Box(Modifier.fillMaxWidth().height(52.dp).background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = opacity)),
+                        contentAlignment = Alignment.Center) {
+                        Text(name, style = MaterialTheme.typography.titleMedium, maxLines = 1)
                     }
+                    Slider(
+                        value = opacity,
+                        onValueChange = { opacity = it },
+                        onValueChangeFinished = { board.updateSettings { it.copy(backgroundOpacity = opacity) } },
+                        valueRange = 0.05f..1f,
+                    )
+                }
+
+                Text(stringResource(R.string.board_dock_lines), style = MaterialTheme.typography.labelLarge)
+                Choice(
+                    listOf(
+                        0 to stringResource(R.string.board_dock_auto),
+                        1 to "1",
+                        2 to "2",
+                        3 to "3",
+                    ),
+                    settings.dockMaxLines,
+                ) { value ->
+                    board.updateSettings { it.copy(dockMaxLines = value) }
+                }
+                Text(stringResource(R.string.board_dock_max_height), style = MaterialTheme.typography.labelLarge)
+                Choice(
+                    listOf(72 to "72dp", 140 to "140dp", 220 to "220dp"),
+                    settings.dockMaxHeightDp,
+                ) { value ->
+                    board.updateSettings { it.copy(dockMaxHeightDp = value) }
+                }
+
+                CardGroup {
+                    switchItem(settings.dockEnabled, { v -> board.updateSettings { it.copy(dockEnabled = v) } }) {
+                        Text(stringResource(R.string.board_dock_enabled))
+                    }
+                    switchItem(settings.dockCollapseWithIme, { v -> board.updateSettings { it.copy(dockCollapseWithIme = v) } }) {
+                        Text(stringResource(R.string.board_dock_ime))
+                    }
+                    if (!board.collaborationConfigured && board.canMaintain) {
+                        switchItem(
+                            settings.mainAware,
+                            { v -> board.updateSettings { it.copy(mainAware = v) } },
+                            supportingContent = { Text(stringResource(R.string.board_main_aware_desc)) },
+                        ) { Text(stringResource(R.string.board_main_aware)) }
+                    }
+                    switchItem(
+                        settings.revealHidden,
+                        { v -> board.updateSettings { it.copy(revealHidden = v) } },
+                        supportingContent = { Text(stringResource(R.string.board_reveal_hidden_desc)) },
+                    ) { Text(stringResource(R.string.board_reveal_hidden)) }
+                    switchItem(
+                        settings.ambientEnabled,
+                        { v -> board.updateSettings { it.copy(ambientEnabled = v) } },
+                        supportingContent = { Text(stringResource(R.string.board_ambient_effects_desc)) },
+                    ) { Text(stringResource(R.string.board_ambient_effects)) }
+                    switchItem(settings.reportInteractions, { v -> board.updateSettings { it.copy(reportInteractions = v) } }) {
+                        Text(stringResource(R.string.board_report))
+                    }
+                    switchItem(settings.allowSend, { v -> board.updateSettings { it.copy(allowSend = v) } }) {
+                        Text(stringResource(R.string.board_allow_send))
+                    }
+                    switchItem(view.board.locked, board::setLocked) {
+                        Text(stringResource(if (board.collaborationConfigured) R.string.collab_lock else R.string.board_lock))
+                    }
+                }
+
+            }
+            val toaster = LocalToaster.current
+            val templateContext = LocalContext.current
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(AppSpacing.xs)) {
+                if (singleUse) {
+                    TextButton(onClick = board::makePersistent) { Text(stringResource(R.string.board_make_persistent)) }
+                }
+                TextButton(onClick = { templateName = name.ifBlank { view.board.name }.trim() }) {
+                    Text(stringResource(R.string.board_save_template))
+                }
+                TextButton(onClick = { flushPending(); exporting = true }) { Text(stringResource(R.string.common_export)) }
+            }
+            templateName?.let { title ->
+                OutlinedTextField(
+                    value = title, onValueChange = { templateName = it }, singleLine = true,
+                    label = { Text(stringResource(R.string.board_name_template)) }, modifier = Modifier.fillMaxWidth(),
+                )
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    TextButton(onClick = { templateName = null }) { Text(stringResource(R.string.cancel)) }
+                    TextButton(enabled = title.isNotBlank() && !board.saving, onClick = {
+                        board.saveAsTemplate(title.trim(), instructions) { missing ->
+                            templateName = null
+                            if (missing == 0) toaster.show(templateContext.getString(R.string.board_template_saved), type = ToastType.Success)
+                            else toaster.show(templateContext.getString(R.string.board_template_incomplete, missing), type = ToastType.Warning)
+                        }
+                    }) { Text(stringResource(R.string.common_save)) }
+                }
+            }
+            if (binding?.boardId == view.board.id) {
+                HorizontalDivider()
+                TextButton(onClick = { confirmUnbind = true }) {
+                    Text(detachLabel, color = if (singleUse) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary)
                 }
             }
         }
@@ -1181,6 +1287,7 @@ private fun BoardSettingsSheet(
 
 @Composable
 private fun BoardExportSheet(
+    omitted: String,
     onDismiss: () -> Unit,
     onPng: () -> Unit,
     onHtml: () -> Unit,
@@ -1210,7 +1317,10 @@ private fun BoardExportSheet(
                 ) { Text(stringResource(R.string.board_export_png)) }
                 item(
                     onClick = { onDismiss(); onHtml() },
-                    supportingContent = { Text(stringResource(R.string.board_export_html_desc)) },
+                    supportingContent = {
+                        Text(if (omitted.isBlank()) stringResource(R.string.board_export_html_desc)
+                            else stringResource(R.string.board_export_omits, omitted))
+                    },
                 ) { Text(stringResource(R.string.board_export_html)) }
                 item(
                     onClick = { expanded = !expanded },
@@ -1232,41 +1342,48 @@ private fun BoardExportSheet(
     }
 }
 
-private fun ChatBoard.movePanel(panels: List<DisplayPanel>, from: Int, to: Int) {
-    val ids = panels.map { it.id }.toMutableList()
-    ids.add(to, ids.removeAt(from))
-    updateLayout { it.copy(order = ids) }
+@Composable
+internal fun BoardWriteError(board: ChatBoard) {
+    board.error?.let { error ->
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = AppSpacing.sm),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            SelectionContainer(Modifier.weight(1f)) {
+                Text(error, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+            }
+            TextButton(onClick = { board.error = null }) { Text(stringResource(R.string.board_dismiss)) }
+        }
+    }
+}
+
+@Composable
+private fun BoardSettingsSection(title: Int, open: Boolean, onClick: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = 44.dp).clickable(onClick = onClick),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(stringResource(title), style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
+        Icon(if (open) HugeIcons.ArrowUp01 else HugeIcons.ArrowDown01, null, Modifier.size(18.dp))
+    }
 }
 
 /** What each board update returned, newest first, with "update now" on top. */
 @Composable
 private fun BoardLogSheet(board: ChatBoard, view: BoardView) {
     val runner: BoardWorker = koinInject()
-    val toaster = LocalToaster.current
-    val unavailable = stringResource(R.string.board_update_unavailable)
-    // Re-read whenever a run ends.
-    val entries by produceState(emptyList<BoardLogEntry>(), view.board.id, board.updating) {
-        value = runner.readLog(view.board.id)
-    }
-    var expanded by remember { mutableStateOf<Long?>(null) }
     val listState = rememberLazyListState()
-    // A lazy list keeps its first visible row in place, so a new run would land above the viewport.
-    LaunchedEffect(entries.firstOrNull()?.startedAt) { listState.scrollToItem(0) }
-    ModalBottomSheet(onDismissRequest = { board.sheet = null }) {
+    val entries by produceState(emptyList<BoardLogEntry>(), view.board.id, board.updating, board.maintaining) {
+        val items = runner.readLog(view.board.id)
+        val atTop = !listState.canScrollBackward
+        value = items
+        if (atTop && items.isNotEmpty()) listState.requestScrollToItem(0)
+    }
+    var expanded by remember { mutableStateOf<String?>(null) }
+    ModalBottomSheet(onDismissRequest = board::returnToParent) {
         Row(Modifier.fillMaxWidth().padding(end = AppSpacing.sm), verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.weight(1f)) { SheetTitle(stringResource(R.string.board_log)) }
-            if (board.solo && board.canMaintain && (!view.board.locked || board.updating)) {
-                SoloMaintenanceButton(board)
-            } else if (board.updating) {
-                CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
-            } else if (board.canMaintain) {
-                TextButton(
-                    enabled = !view.board.locked,
-                    onClick = { board.updateNow { toaster.show(unavailable, type = ToastType.Info) } },
-                ) {
-                    Text(stringResource(R.string.board_update_now))
-                }
-            }
+            if (board.canMaintain) BoardMaintenanceButton(board)
         }
         if (entries.isEmpty()) {
             Text(
@@ -1276,11 +1393,12 @@ private fun BoardLogSheet(board: ChatBoard, view: BoardView) {
             )
         }
         LazyColumn(Modifier.heightIn(max = 520.dp).padding(bottom = AppSpacing.md), state = listState) {
-            items(entries, key = { it.startedAt.toString() + it.replyId }) { entry ->
+            items(entries, key = { it.runId ?: it.startedAt.toString() + it.replyId }) { entry ->
+                val id = entry.runId ?: entry.startedAt.toString() + entry.replyId
                 Column(
                     Modifier
                         .fillMaxWidth()
-                        .clickable { expanded = if (expanded == entry.startedAt) null else entry.startedAt }
+                        .clickable { expanded = if (expanded == id) null else id }
                         .padding(horizontal = AppSpacing.sm, vertical = AppSpacing.xs),
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1299,7 +1417,7 @@ private fun BoardLogSheet(board: ChatBoard, view: BoardView) {
                         when (entry.outcome) {
                             BoardLogEntry.Outcome.APPLIED -> stringResource(R.string.board_log_applied, entry.ops)
                             BoardLogEntry.Outcome.NO_CHANGE -> stringResource(R.string.board_log_no_change)
-                            BoardLogEntry.Outcome.FAILED -> entry.error.ifBlank { stringResource(R.string.board_log_failed) }
+                            BoardLogEntry.Outcome.FAILED -> boardFailureText(entry.error, expanded == id)
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = when (entry.outcome) {
@@ -1315,11 +1433,11 @@ private fun BoardLogSheet(board: ChatBoard, view: BoardView) {
                             lines.joinToString(" · "),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = if (expanded == entry.startedAt) Int.MAX_VALUE else 2,
+                            maxLines = if (expanded == id) Int.MAX_VALUE else 2,
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
-                    if (expanded == entry.startedAt && entry.output.isNotEmpty()) {
+                    if (expanded == id && entry.output.isNotEmpty() && entry.outcome != BoardLogEntry.Outcome.FAILED) {
                         SelectionContainer {
                             Text(
                                 entry.output,
@@ -1340,63 +1458,114 @@ private fun BoardHistorySheet(board: ChatBoard, view: BoardView) {
     val repository: BoardRepository = koinInject()
     val history by remember(repository, view.board.id) { repository.observeHistory(view.board.id) }
         .collectAsState(initial = emptyList())
-    var restoreTarget by remember { mutableStateOf<String?>(null) }
-    val conversationId = view.revision?.conversationId
-    ModalBottomSheet(onDismissRequest = { board.sheet = null }) {
+    var target by remember { mutableStateOf(board.pendingHistoryRevisionId) }
+    LaunchedEffect(Unit) { board.pendingHistoryRevisionId = null }
+    val context = LocalContext.current
+    val toaster = LocalToaster.current
+    val renderer: BoardSnapshotRenderer = koinInject()
+    val list = rememberLazyListState()
+    ModalBottomSheet(onDismissRequest = board::returnToParent, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
         SheetTitle(stringResource(R.string.board_history))
+        BoardWriteError(board)
         if (history.isEmpty()) {
-            Text(
-                stringResource(R.string.board_history_empty),
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(AppSpacing.sm),
-            )
+            Text(stringResource(R.string.board_history_empty), Modifier.padding(AppSpacing.sm))
         }
-        LazyColumn(Modifier.heightIn(max = 480.dp).padding(bottom = AppSpacing.md)) {
+        LazyColumn(Modifier.heightIn(max = 550.dp).padding(bottom = AppSpacing.md), state = list) {
             items(history, key = { it.id }) { revision ->
-                Column(
-                    Modifier
-                        .fillMaxWidth()
-                        .clickable { restoreTarget = revision.id }
-                        .padding(horizontal = AppSpacing.sm, vertical = AppSpacing.xs),
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
+                val current = revision.id == view.revision?.id
+                val expanded = !current && revision.id == target
+                Column(Modifier.fillMaxWidth().padding(horizontal = AppSpacing.sm)) {
+                    Row(
+                        Modifier.fillMaxWidth().heightIn(min = 44.dp)
+                            .clickable(enabled = !current && !board.saving) { target = if (expanded) null else revision.id },
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
                         Text(
-                            DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(revision.createdAt)),
-                            style = MaterialTheme.typography.bodyMedium,
-                            modifier = Modifier.weight(1f),
+                            DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.MEDIUM).format(Date(revision.createdAt)),
+                            style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f),
                         )
-                        Text(
-                            stringResource(sourceLabel(revision.source)) + when {
-                                revision.id == view.revision?.id -> " · " + stringResource(R.string.board_history_current)
-                                revision.conversationId != null && revision.conversationId != conversationId &&
-                                    view.board.boardKind == BoardKind.PERSISTENT -> " · " + stringResource(R.string.board_history_elsewhere)
-                                else -> ""
-                            },
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
+                        val origin = when {
+                            current -> " · " + stringResource(R.string.board_history_current)
+                            revision.conversationId != null && revision.conversationId != board.conversationId.toString() ->
+                                " · " + stringResource(R.string.board_history_elsewhere)
+                            else -> ""
+                        }
+                        Text(stringResource(sourceLabel(revision.source)) + origin,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (current) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
+                        if (!current) Icon(if (expanded) HugeIcons.ArrowUp01 else HugeIcons.ArrowDown01,
+                            stringResource(R.string.board_library_preview), modifier = Modifier.size(18.dp))
                     }
-                    if (revision.note.isNotBlank()) {
-                        Text(revision.note, style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    if (expanded) {
+                        val original = remember(revision.id) { view }
+                        val preview = rememberPersistentBoardPreview(
+                            board = view.board.copy(headRevisionId = revision.id),
+                            repository = repository, renderer = renderer, themeMode = rememberHostBoardThemeMode(),
+                            baseVars = MaterialTheme.colorScheme.boardVars(), mode = "focus",
+                            widthPx = 640, maxHeightPx = 960,
+                        )
+                        val summary by produceState<List<String>?>(null, original, revision.id) {
+                            value = withContext(Dispatchers.IO) {
+                                val previous = repository.getRevision(revision.id)?.toSnapshot() ?: return@withContext emptyList()
+                                val old = BoardPlayerView(previous, repository.loadBlobs(view.board.id, previous.panels)).snapshot
+                                val now = BoardPlayerView(original.snapshot, original.blobs).snapshot
+                                buildList {
+                                    val oldPanels = old.panels.associateBy { it.id }
+                                    val nowPanels = now.panels.associateBy { it.id }
+                                    for (id in nowPanels.keys + oldPanels.keys) {
+                                        val a = nowPanels[id]
+                                        val b = oldPanels[id]
+                                        if (a != b) add(when {
+                                            a == null -> "+ " + b?.title.orEmpty()
+                                            b == null -> "− " + a.title
+                                            else -> a.title + " → " + b.title
+                                        })
+                                    }
+                                    val from = now.state["meters"] as? JsonArray
+                                    val to = old.state["meters"] as? JsonArray
+                                    for (element in from.orEmpty().filterIsInstance<JsonObject>()) {
+                                        val label = element["label"] as? JsonPrimitive ?: continue
+                                        val other = to.orEmpty().filterIsInstance<JsonObject>().singleOrNull { it["label"] == label } ?: continue
+                                        val before = element["value"] as? JsonPrimitive ?: continue
+                                        val after = other["value"] as? JsonPrimitive ?: continue
+                                        if (before != after) add("${label.content}　${before.content} → ${after.content}")
+                                    }
+                                    if (now.state != old.state && isEmpty()) add(context.getString(R.string.board_history_state_change))
+                                    if (now.theme != old.theme) add(context.getString(R.string.board_history_theme_change))
+                                }
+                            }
+                        }
+                        Text(stringResource(R.string.board_history_direction), style = MaterialTheme.typography.labelLarge)
+                        summary?.let { lines ->
+                            SelectionContainer {
+                                Text(lines.joinToString("\n").ifEmpty { stringResource(R.string.board_history_no_difference) },
+                                    style = MaterialTheme.typography.bodySmall)
+                            }
+                        }
+                        when (preview) {
+                            is PersistentBoardPreviewState.Ready -> Image(
+                                bitmap = preview.bitmap, contentDescription = stringResource(R.string.board_library_preview),
+                                modifier = Modifier.fillMaxWidth().heightIn(max = 244.dp),
+                            )
+                            PersistentBoardPreviewState.Failed -> Text(stringResource(R.string.board_lightbox_load_failed))
+                            PersistentBoardPreviewState.Loading -> UpdatingMark()
+                            PersistentBoardPreviewState.Empty -> Text(stringResource(R.string.board_library_preview_empty))
+                        }
+                        Text(stringResource(R.string.board_restore_desc), style = MaterialTheme.typography.bodySmall)
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                            TextButton(onClick = { target = null }) { Text(stringResource(R.string.cancel)) }
+                            TextButton(enabled = !board.saving && summary != null, onClick = {
+                                board.restore(revision.id, original) { applied ->
+                                    board.sheet = null
+                                    toaster.show(context.getString(R.string.board_change_saved), ToastType.Success,
+                                        action = ToastAction(context.getString(R.string.history_page_undo)) { board.undo(applied.id) })
+                                }
+                            }) { Text(stringResource(R.string.board_restore)) }
+                        }
                     }
                 }
             }
         }
-    }
-    restoreTarget?.let { target ->
-        AlertDialog(
-            onDismissRequest = { restoreTarget = null },
-            title = { Text(stringResource(R.string.board_restore)) },
-            text = { Text(stringResource(R.string.board_restore_desc)) },
-            confirmButton = {
-                TextButton(onClick = {
-                    board.restore(target)
-                    restoreTarget = null
-                    board.sheet = null
-                }) { Text(stringResource(R.string.confirm)) }
-            },
-            dismissButton = { TextButton(onClick = { restoreTarget = null }) { Text(stringResource(R.string.cancel)) } },
-        )
     }
 }
 
@@ -1407,140 +1576,8 @@ private fun sourceLabel(source: String): Int = when (source) {
     else -> R.string.board_source_user
 }
 
-/** Manual editing: state JSON, panels one by one, or a raw op list (e.g. pasted model output). */
-@Composable
-private fun BoardEditSheet(
-    board: ChatBoard,
-    view: BoardView,
-    onLaunchExport: (fileName: String, json: String) -> Unit,
-) {
-    var tab by remember { mutableStateOf(0) }
-    var editing by remember { mutableStateOf<DisplayPanel?>(null) }
-    var adding by remember { mutableStateOf(false) }
-    ModalBottomSheet(
-        onDismissRequest = { board.sheet = null },
-        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-    ) {
-        Column(Modifier.padding(horizontal = AppSpacing.sm).padding(bottom = AppSpacing.lg)) {
-            SheetTitle(stringResource(R.string.board_edit))
-            Choice(
-                listOf(
-                    0 to stringResource(R.string.board_edit_panels),
-                    1 to stringResource(R.string.board_edit_state),
-                    2 to stringResource(R.string.board_edit_ops),
-                    3 to stringResource(R.string.board_edit_images),
-                ),
-                tab,
-            ) { tab = it }
-            Spacer(Modifier.size(AppSpacing.xs))
-            when (tab) {
-                0 -> {
-                    view.displayPanels().forEach { panel ->
-                        Row(
-                            Modifier.fillMaxWidth().clickable { editing = panel }.padding(vertical = AppSpacing.xs),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(panel.title.ifBlank { panel.id }, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Text(
-                                stringResource(if (panel.type == BoardPanelType.FREE) R.string.board_badge_free else R.string.board_badge_component),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                    }
-                    TextButton(onClick = { adding = true }) { Text(stringResource(R.string.board_add_panel)) }
-                }
-
-                1 -> JsonCommitField(
-                    initial = JsonInstantPretty.encodeToString(JsonObject.serializer(), view.snapshot.state),
-                    onCommit = { text ->
-                        val state = JsonInstant.parseToJsonElement(text) as? JsonObject
-                            ?: throw BoardOpException("state must be a JSON object")
-                        listOf(BoardOp.StateSet(state))
-                    },
-                    board = board,
-                )
-
-                2 -> JsonCommitField(
-                    initial = "",
-                    onCommit = { text -> BoardOp.parseList(JsonInstant.parseToJsonElement(text)) },
-                    board = board,
-                    hint = stringResource(R.string.board_edit_ops_hint),
-                )
-
-                3 -> BoardImages(view.board.id)
-            }
-        }
-    }
-    editing?.let { panel -> PanelEditDialog(panel = panel, board = board, onLaunchExport = onLaunchExport, onDismiss = { editing = null }) }
-    if (adding) PanelEditDialog(panel = null, board = board, onLaunchExport = onLaunchExport, onDismiss = { adding = false })
-}
-
-/** The board's images (asset:name in panels): add from the picker, copy a name, delete. */
-@Composable
-private fun BoardImages(boardId: String) {
-    val context = LocalContext.current
-    val toaster = LocalToaster.current
-    val repository: BoardRepository = koinInject()
-    val scope = rememberCoroutineScope()
-    var version by remember { mutableIntStateOf(0) }
-    val images by produceState(emptyList<File>(), boardId, version) {
-        value = withContext(Dispatchers.IO) { repository.listAssets(boardId) }
-    }
-    val failed = stringResource(R.string.board_images_failed)
-    val picker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
-        uri ?: return@rememberLauncherForActivityResult
-        scope.launch {
-            val bytes = withContext(Dispatchers.IO) { encodeBoardImage(context, uri) }
-            if (bytes == null) toaster.show(failed, type = ToastType.Error)
-            else repository.addAsset(boardId, "webp", bytes)
-            version++
-        }
-    }
-    Text(
-        stringResource(R.string.board_images_hint),
-        style = MaterialTheme.typography.bodySmall,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
-    )
-    if (images.isEmpty()) {
-        Text(
-            stringResource(R.string.board_images_empty),
-            modifier = Modifier.padding(vertical = AppSpacing.sm),
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-    }
-    images.forEach { file ->
-        Row(Modifier.fillMaxWidth().padding(vertical = AppSpacing.xxs), verticalAlignment = Alignment.CenterVertically) {
-            AsyncImage(
-                model = file,
-                contentDescription = null,
-                contentScale = ContentScale.Crop,
-                modifier = Modifier.size(48.dp).clip(RoundedCornerShape(8.dp)),
-            )
-            Text(
-                "asset:${file.name}",
-                fontFamily = FontFamily.Monospace,
-                fontSize = 12.sp,
-                modifier = Modifier
-                    .weight(1f)
-                    .clickable {
-                        context.writeClipboardText("asset:${file.name}")
-                        toaster.show(context.getString(R.string.copied), type = ToastType.Success)
-                    }
-                    .padding(horizontal = AppSpacing.xs, vertical = AppSpacing.xs),
-            )
-            IconButton(onClick = { scope.launch { repository.deleteAsset(boardId, file.name); version++ } }) {
-                Icon(HugeIcons.Delete02, contentDescription = stringResource(R.string.delete))
-            }
-        }
-    }
-    TextButton(onClick = { picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }) {
-        Text(stringResource(R.string.board_images_add))
-    }
-}
-
 /** Scaled to at most [maxSide] px on the long side, alpha kept, as WebP; null if unreadable. */
-private fun encodeBoardImage(context: Context, uri: Uri, maxSide: Int = 1600): ByteArray? = runCatching {
+internal fun encodeBoardImage(context: Context, uri: Uri, maxSide: Int = 1600): ByteArray? = runCatching {
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
     if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
@@ -1561,182 +1598,6 @@ private fun encodeBoardImage(context: Context, uri: Uri, maxSide: Int = 1600): B
         out.toByteArray()
     }
 }.getOrNull()
-
-@Composable
-private fun JsonCommitField(
-    initial: String,
-    onCommit: (String) -> List<BoardOp>,
-    board: ChatBoard,
-    hint: String? = null,
-) {
-    var text by remember(initial) { mutableStateOf(initial) }
-    var error by remember { mutableStateOf<String?>(null) }
-    OutlinedTextField(
-        value = text,
-        onValueChange = { text = it; error = null },
-        textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-        placeholder = hint?.let { { Text(it) } },
-        isError = error != null,
-        supportingText = error?.let { { Text(it) } },
-        minLines = 8,
-        maxLines = 18,
-        modifier = Modifier.fillMaxWidth(),
-    )
-    TextButton(onClick = {
-        try {
-            board.commit(onCommit(text)) { board.sheet = null }
-        } catch (e: Exception) {
-            error = e.message
-        }
-    }) { Text(stringResource(R.string.board_apply)) }
-}
-
-@Composable
-private fun PanelEditDialog(
-    panel: DisplayPanel?,
-    board: ChatBoard,
-    onLaunchExport: (fileName: String, json: String) -> Unit,
-    onDismiss: () -> Unit,
-) {
-    var title by remember { mutableStateOf(panel?.title.orEmpty()) }
-    var type by remember { mutableStateOf(panel?.type ?: BoardPanelType.FREE) }
-    var content by remember { mutableStateOf(panel?.content.orEmpty()) }
-    var dock by remember { mutableStateOf(panel?.dock.orEmpty()) }
-    var dockOnly by remember { mutableStateOf(panel?.dockOnly ?: false) }
-    var tray by remember { mutableStateOf(panel?.tray ?: false) }
-    var userLocked by remember { mutableStateOf(panel?.userLocked ?: false) }
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(stringResource(if (panel == null) R.string.board_add_panel else R.string.board_edit_panel)) },
-        text = {
-            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(AppSpacing.xs)) {
-                OutlinedTextField(title, { title = it }, label = { Text(stringResource(R.string.board_panel_title)) }, singleLine = true)
-                Choice(
-                    listOf(
-                        BoardPanelType.COMPONENT to stringResource(R.string.board_badge_component),
-                        BoardPanelType.FREE to stringResource(R.string.board_badge_free),
-                    ),
-                    type,
-                ) { type = it }
-                OutlinedTextField(
-                    content,
-                    { content = it },
-                    label = { Text(stringResource(R.string.board_panel_content)) },
-                    textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                    minLines = 6,
-                    maxLines = 14,
-                )
-                OutlinedTextField(
-                    dock,
-                    { dock = it },
-                    label = { Text(stringResource(R.string.board_panel_dock)) },
-                    textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                    minLines = 2,
-                    maxLines = 6,
-                )
-                CardGroup {
-                    switchItem(dockOnly, { dockOnly = it }) {
-                        Text(stringResource(R.string.board_panel_dock_only))
-                    }
-                    switchItem(tray, { tray = it }) {
-                        Text(stringResource(R.string.board_panel_tray))
-                    }
-                    switchItem(
-                        userLocked,
-                        { userLocked = it },
-                        supportingContent = { Text(stringResource(R.string.board_panel_user_locked_desc)) },
-                    ) {
-                        Text(stringResource(R.string.board_panel_user_locked))
-                    }
-                }
-                if (panel != null) {
-                    val snapshotPanel = board.view?.snapshot?.panels?.firstOrNull { it.id == panel.id }
-                    val terrainLocked = remember(snapshotPanel, board.view?.blobs) {
-                        val blobs = board.view?.blobs ?: emptyMap()
-                        snapshotPanel != null && BoardMap.hasTerrainLockedMap(snapshotPanel, blobs::get)
-                    }
-                    if (terrainLocked) {
-                        Surface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f),
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Text(
-                                text = stringResource(R.string.board_panel_terrain_locked_hint),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSecondaryContainer,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                            )
-                        }
-                    }
-                    TextButton(
-                        onClick = {
-                            val json = BoardPackCodec.exportPanel(
-                                panelId = panel.id,
-                                title = title.ifBlank { panel.id },
-                                type = type,
-                                content = content,
-                                dock = dock.takeIf { it.isNotBlank() },
-                                pinned = panel.pinned,
-                                collapsed = panel.collapsed,
-                                background = panel.background,
-                                bare = panel.bare,
-                                dockOnly = dockOnly,
-                                tray = tray,
-                            )
-                            onLaunchExport(safeExportFileName(title.ifBlank { panel.id }), json)
-                        },
-                    ) { Text(stringResource(R.string.board_export_panel_preset)) }
-                }
-            }
-        },
-        confirmButton = {
-            TextButton(onClick = {
-                val op = if (panel == null) {
-                    BoardOp.PanelAdd(
-                        id = "p" + Uuid.random().toString().take(8),
-                        title = title,
-                        type = type,
-                        content = content,
-                        dock = dock.takeIf { it.isNotBlank() },
-                        index = null,
-                        pinned = dockOnly,
-                        collapsed = false,
-                        background = false,
-                        bare = false,
-                        dockOnly = dockOnly,
-                        tray = tray,
-                        userLocked = userLocked,
-                    )
-                } else {
-                    BoardOp.PanelSet(
-                        id = panel.id,
-                        title = title,
-                        type = type,
-                        content = content,
-                        dock = dock,
-                        dockOnly = dockOnly,
-                        tray = tray,
-                        userLocked = userLocked,
-                    )
-                }
-                board.commit(listOf(op))
-                onDismiss()
-            }) { Text(stringResource(R.string.board_apply)) }
-        },
-        dismissButton = {
-            Row {
-                if (panel != null) {
-                    TextButton(onClick = {
-                        board.commit(listOf(BoardOp.PanelRemove(panel.id)))
-                        onDismiss()
-                    }) { Text(stringResource(R.string.delete)) }
-                }
-                TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) }
-            }
-        },
-    )
-}
 
 private fun collectReachableInlineAssets(
     repository: BoardRepository,
@@ -1930,256 +1791,262 @@ fun BoardEntityDossierSheet(board: ChatBoard) {
         },
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
     ) {
-        Column(
-            Modifier
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = AppSpacing.sm)
-                .padding(bottom = AppSpacing.lg),
-            verticalArrangement = Arrangement.spacedBy(AppSpacing.sm),
-        ) {
-            if (entity == null) {
-                SheetTitle(entityId)
-                Text(
-                    stringResource(R.string.board_entity_not_found),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(horizontal = AppSpacing.xs),
-                )
-            } else {
-                val name = entity.str("name").ifBlank { entityId }
-                val subtitle = entity.str("subtitle").ifBlank { entity.str("role").ifBlank { entity.str("title") } }
-                val kind = entity.str("kind")
-                val group = entity.str("group").ifBlank { entity.str("faction") }
-                val status = entity.str("status")
-                val summary = entity.str("summary").ifBlank { entity.str("desc").ifBlank { entity.str("description") } }
-                val avatarRaw = entity.str("avatar").ifBlank { entity.str("portrait").ifBlank { entity.str("image") } }
-                val avatarModel = remember(view.board.id, avatarRaw) {
-                    resolveSafeBoardImageModel(repository, view.board.id, avatarRaw)
-                }
-                val tags = (entity["tags"] as? JsonArray).orEmpty().mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.takeIf(String::isNotBlank) }
-                val meters = (entity["meters"] as? JsonArray).orEmpty().mapNotNull { it as? JsonObject }
-                val fields = (entity["fields"] as? JsonArray).orEmpty().mapNotNull { it as? JsonObject }
-                val attrs = (entity["attrs"] as? JsonObject) ?: (entity["stats"] as? JsonObject)
-                val redacted = (entity["_redacted"] as? JsonPrimitive)?.booleanOrNull == true
-                val hiddenText = if (view.settings.revealHidden) {
-                    val h = entity["hidden"] ?: entity["secret"]
-                    when (h) {
-                        is JsonPrimitive -> h.contentOrNull.orEmpty()
-                        null -> ""
-                        else -> JsonInstantPretty.encodeToString(JsonElement.serializer(), h)
+        SelectionContainer {
+            Column(
+                Modifier
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = AppSpacing.sm)
+                    .padding(bottom = AppSpacing.lg),
+                verticalArrangement = Arrangement.spacedBy(AppSpacing.sm),
+            ) {
+                if (entity == null) {
+                    SheetTitle(entityId)
+                    Text(
+                        stringResource(R.string.board_entity_not_found),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = AppSpacing.xs),
+                    )
+                } else {
+                    val name = entity.str("name").ifBlank { entityId }
+                    val subtitle = entity.str("subtitle").ifBlank { entity.str("role").ifBlank { entity.str("title") } }
+                    val kind = when (val type = entity.str("kind")) {
+                        "actor", "character", "person", "npc" -> stringResource(R.string.assistant_page_memory_section_people)
+                        "place", "location" -> stringResource(R.string.board_lab_icon_cat_place)
+                        "item", "object", "prop" -> stringResource(R.string.board_lab_icon_cat_object)
+                        else -> type
                     }
-                } else ""
+                    val group = entity.str("group").ifBlank { entity.str("faction") }
+                    val status = entity.str("status")
+                    val summary = entity.str("summary").ifBlank { entity.str("desc").ifBlank { entity.str("description") } }
+                    val avatarRaw = entity.str("avatar").ifBlank { entity.str("portrait").ifBlank { entity.str("image") } }
+                    val avatarModel = remember(view.board.id, avatarRaw) {
+                        resolveSafeBoardImageModel(repository, view.board.id, avatarRaw)
+                    }
+                    val tags = (entity["tags"] as? JsonArray).orEmpty().mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.takeIf(String::isNotBlank) }
+                    val meters = (entity["meters"] as? JsonArray).orEmpty().mapNotNull { it as? JsonObject }
+                    val fields = (entity["fields"] as? JsonArray).orEmpty().mapNotNull { it as? JsonObject }
+                    val attrs = (entity["attrs"] as? JsonObject) ?: (entity["stats"] as? JsonObject)
+                    val redacted = (entity["_redacted"] as? JsonPrimitive)?.booleanOrNull == true
+                    val hiddenText = if (view.settings.revealHidden) {
+                        val h = entity["hidden"] ?: entity["secret"]
+                        when (h) {
+                            is JsonPrimitive -> h.contentOrNull.orEmpty()
+                            null -> ""
+                            else -> JsonInstantPretty.encodeToString(JsonElement.serializer(), h)
+                        }
+                    } else ""
 
-                Row(
-                    Modifier.fillMaxWidth().padding(horizontal = AppSpacing.xs),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(AppSpacing.sm),
-                ) {
-                    if (avatarModel != null) {
-                        AsyncImage(
-                            model = avatarModel,
-                            contentDescription = name,
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier
-                                .size(56.dp)
-                                .clip(RoundedCornerShape(12.dp))
-                                .clickable {
-                                    board.activeLightbox = BoardLightboxRequest(
-                                        src = avatarRaw,
-                                        caption = name,
-                                        meta = subtitle,
-                                        entityId = entityId,
-                                    )
-                                },
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = AppSpacing.xs),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(AppSpacing.sm),
+                    ) {
+                        if (avatarModel != null) {
+                            AsyncImage(
+                                model = avatarModel,
+                                contentDescription = name,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier
+                                    .size(56.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .clickable {
+                                        board.activeLightbox = BoardLightboxRequest(
+                                            src = avatarRaw,
+                                            caption = name,
+                                            meta = subtitle,
+                                            entityId = entityId,
+                                        )
+                                    },
+                            )
+                        }
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                            if (subtitle.isNotBlank()) {
+                                Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                            if (kind.isNotBlank() || group.isNotBlank() || status.isNotBlank()) {
+                                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    if (kind.isNotBlank()) PreviewPill(kind, highlighted = false)
+                                    if (group.isNotBlank()) PreviewPill(group, highlighted = false)
+                                    if (status.isNotBlank()) PreviewPill(status, highlighted = true)
+                                }
+                            }
+                        }
+                    }
+
+                    if (summary.isNotBlank()) {
+                        Text(
+                            summary,
+                            style = MaterialTheme.typography.bodyMedium,
+                            modifier = Modifier.padding(horizontal = AppSpacing.xs),
                         )
                     }
-                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text(name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                        if (subtitle.isNotBlank()) {
-                            Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                        if (kind.isNotBlank() || group.isNotBlank() || status.isNotBlank()) {
-                            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                if (kind.isNotBlank()) PreviewPill(kind, highlighted = false)
-                                if (group.isNotBlank()) PreviewPill(group, highlighted = false)
-                                if (status.isNotBlank()) PreviewPill(status, highlighted = true)
-                            }
+
+                    if (tags.isNotEmpty()) {
+                        FlowRow(
+                            Modifier.fillMaxWidth().padding(horizontal = AppSpacing.xs),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            tags.forEach { tag -> PreviewPill(tag, highlighted = false) }
                         }
                     }
-                }
 
-                if (summary.isNotBlank()) {
-                    Text(
-                        summary,
-                        style = MaterialTheme.typography.bodyMedium,
-                        modifier = Modifier.padding(horizontal = AppSpacing.xs),
-                    )
-                }
-
-                if (tags.isNotEmpty()) {
-                    FlowRow(
-                        Modifier.fillMaxWidth().padding(horizontal = AppSpacing.xs),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        tags.forEach { tag -> PreviewPill(tag, highlighted = false) }
-                    }
-                }
-
-                if (meters.isNotEmpty()) {
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Column(Modifier.padding(AppSpacing.sm), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            meters.forEach { m ->
-                                val label = m.str("label").ifBlank { m.str("name") }
-                                val value = (m["value"] as? JsonPrimitive)?.doubleOrNull
-                                val max = (m["max"] as? JsonPrimitive)?.doubleOrNull
-                                val unit = m.str("unit")
-                                val barColor = BoardSafeCss.parseHexArgb(m.str("color"))?.let(::Color) ?: MaterialTheme.colorScheme.primary
-                                val ratio = if (value != null && max != null && max > 0.0) (value / max).toFloat().coerceIn(0f, 1f) else null
-                                val valueText = buildString {
-                                    if (value != null) {
-                                        append(if (value % 1.0 == 0.0) value.toLong().toString() else "%.1f".format(value))
-                                        if (max != null && max > 0.0) {
-                                            append(" / ")
-                                            append(if (max % 1.0 == 0.0) max.toLong().toString() else "%.1f".format(max))
+                    if (meters.isNotEmpty()) {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(Modifier.padding(AppSpacing.sm), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                meters.forEach { m ->
+                                    val label = m.str("label").ifBlank { m.str("name") }
+                                    val value = (m["value"] as? JsonPrimitive)?.doubleOrNull
+                                    val max = (m["max"] as? JsonPrimitive)?.doubleOrNull
+                                    val unit = m.str("unit")
+                                    val barColor = BoardSafeCss.parseHexArgb(m.str("color"))?.let(::Color) ?: MaterialTheme.colorScheme.primary
+                                    val ratio = if (value != null && max != null && max > 0.0) (value / max).toFloat().coerceIn(0f, 1f) else null
+                                    val valueText = buildString {
+                                        if (value != null) {
+                                            append(if (value % 1.0 == 0.0) value.toLong().toString() else "%.1f".format(value))
+                                            if (max != null && max > 0.0) {
+                                                append(" / ")
+                                                append(if (max % 1.0 == 0.0) max.toLong().toString() else "%.1f".format(max))
+                                            }
+                                            if (unit.isNotBlank()) append(" $unit")
+                                        } else {
+                                            append(m.str("text"))
                                         }
-                                        if (unit.isNotBlank()) append(" $unit")
-                                    } else {
-                                        append(m.str("text"))
                                     }
-                                }
-                                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                                        Text(
-                                            label,
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            modifier = Modifier.weight(1f),
-                                        )
-                                        Text(valueText, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium)
-                                    }
-                                    if (ratio != null) {
-                                        Box(
-                                            Modifier
-                                                .fillMaxWidth()
-                                                .height(6.dp)
-                                                .clip(CircleShape)
-                                                .background(MaterialTheme.colorScheme.surfaceContainerHighest),
-                                        ) {
+                                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                            Text(
+                                                label,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.weight(1f),
+                                            )
+                                            Text(valueText, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium)
+                                        }
+                                        if (ratio != null) {
                                             Box(
                                                 Modifier
-                                                    .fillMaxWidth(ratio)
+                                                    .fillMaxWidth()
                                                     .height(6.dp)
                                                     .clip(CircleShape)
-                                                    .background(barColor),
-                                            )
+                                                    .background(MaterialTheme.colorScheme.surfaceContainerHighest),
+                                            ) {
+                                                Box(
+                                                    Modifier
+                                                        .fillMaxWidth(ratio)
+                                                        .height(6.dp)
+                                                        .clip(CircleShape)
+                                                        .background(barColor),
+                                                )
+                                            }
                                         }
                                     }
                                 }
                             }
                         }
                     }
-                }
 
-                val combinedFields = buildList {
-                    fields.forEach { f ->
-                        val k = f.str("label").ifBlank { f.str("key") }
-                        val vEl = f["value"]
-                        val v = when (vEl) {
-                            is JsonPrimitive -> vEl.contentOrNull.orEmpty()
-                            null -> f.str("text")
-                            else -> vEl.toString()
+                    val combinedFields = buildList {
+                        fields.forEach { f ->
+                            val k = f.str("label").ifBlank { f.str("key") }
+                            val vEl = f["value"]
+                            val v = when (vEl) {
+                                is JsonPrimitive -> vEl.contentOrNull.orEmpty()
+                                null -> f.str("text")
+                                else -> vEl.toString()
+                            }
+                            if (k.isNotBlank() || v.isNotBlank()) add(k to v)
                         }
-                        if (k.isNotBlank() || v.isNotBlank()) add(k to v)
-                    }
-                    attrs?.entries?.forEach { (k, v) ->
-                        val vStr = when (v) {
-                            is JsonPrimitive -> v.contentOrNull.orEmpty()
-                            else -> v.toString()
+                        attrs?.entries?.forEach { (k, v) ->
+                            val vStr = when (v) {
+                                is JsonPrimitive -> v.contentOrNull.orEmpty()
+                                else -> v.toString()
+                            }
+                            add(k to vStr)
                         }
-                        add(k to vStr)
                     }
-                }
 
-                if (combinedFields.isNotEmpty()) {
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Column(Modifier.padding(AppSpacing.sm), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            combinedFields.forEach { (k, v) ->
-                                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    if (combinedFields.isNotEmpty()) {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(Modifier.padding(AppSpacing.sm), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                combinedFields.forEach { (k, v) ->
+                                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                        Text(
+                                            k,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.weight(0.4f).padding(end = AppSpacing.xs),
+                                        )
+                                        Text(
+                                            v,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            fontWeight = FontWeight.Medium,
+                                            modifier = Modifier.weight(0.6f),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (relations.isNotEmpty()) {
+                        Text(
+                            stringResource(R.string.board_entity_relations),
+                            style = MaterialTheme.typography.labelLarge,
+                            modifier = Modifier.padding(horizontal = AppSpacing.xs),
+                        )
+                        FlowRow(
+                            Modifier.fillMaxWidth().padding(horizontal = AppSpacing.xs),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            relations.forEach { rel ->
+                                val from = rel.str("from")
+                                val to = rel.str("to")
+                                val targetId = if (from == entityId) to else from
+                                val targetName = (entities[targetId] as? JsonObject)?.str("name")?.ifBlank { targetId } ?: targetId
+                                val relLabel = rel.str("label").ifBlank { rel.str("type") }
+                                Surface(
+                                    shape = CircleShape,
+                                    color = MaterialTheme.colorScheme.secondaryContainer,
+                                    modifier = Modifier
+                                        .clip(CircleShape)
+                                        .clickable { if (targetId.isNotBlank()) board.activeEntityId = targetId },
+                                ) {
                                     Text(
-                                        k,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.weight(1f),
-                                    )
-                                    Text(
-                                        v,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        fontWeight = FontWeight.Medium,
+                                        text = if (relLabel.isNotBlank()) "$targetName · $relLabel" else targetName,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
                                     )
                                 }
                             }
                         }
                     }
-                }
 
-                if (relations.isNotEmpty()) {
-                    Text(
-                        stringResource(R.string.board_entity_relations),
-                        style = MaterialTheme.typography.labelLarge,
-                        modifier = Modifier.padding(horizontal = AppSpacing.xs),
-                    )
-                    FlowRow(
-                        Modifier.fillMaxWidth().padding(horizontal = AppSpacing.xs),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        relations.forEach { rel ->
-                            val from = rel.str("from")
-                            val to = rel.str("to")
-                            val targetId = if (from == entityId) to else from
-                            val targetName = (entities[targetId] as? JsonObject)?.str("name")?.ifBlank { targetId } ?: targetId
-                            val relLabel = rel.str("label").ifBlank { rel.str("type") }
-                            Surface(
-                                shape = CircleShape,
-                                color = MaterialTheme.colorScheme.secondaryContainer,
-                                modifier = Modifier
-                                    .clip(CircleShape)
-                                    .clickable { if (targetId.isNotBlank()) board.activeEntityId = targetId },
-                            ) {
+                    if (hiddenText.isNotBlank()) {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.65f),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(Modifier.padding(AppSpacing.sm), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                 Text(
-                                    text = if (relLabel.isNotBlank()) "$targetName · $relLabel" else targetName,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                    stringResource(R.string.board_entity_hidden_section),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onTertiaryContainer,
                                 )
-                            }
-                        }
-                    }
-                }
-
-                if (hiddenText.isNotBlank()) {
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.65f),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Column(Modifier.padding(AppSpacing.sm), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text(
-                                stringResource(R.string.board_entity_hidden_section),
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.SemiBold,
-                                color = MaterialTheme.colorScheme.onTertiaryContainer,
-                            )
-                            SelectionContainer {
                                 Text(
                                     hiddenText,
                                     style = MaterialTheme.typography.bodySmall,
@@ -2187,55 +2054,55 @@ fun BoardEntityDossierSheet(board: ChatBoard) {
                                 )
                             }
                         }
+                    } else if (redacted) {
+                        PreviewPill(stringResource(R.string.board_label_redacted), highlighted = false)
                     }
-                } else if (redacted) {
-                    PreviewPill(stringResource(R.string.board_label_redacted), highlighted = false)
-                }
 
-                val mapActions = remember(
-                    view.snapshot,
-                    view.blobs,
-                    filteredState,
-                    view.settings.revealHidden,
-                    entityId,
-                    entity,
-                    board.activeEntityFromPanelId,
-                ) {
-                    resolveEntityMapActions(
-                        snapshot = view.snapshot,
-                        blobs = view.blobs,
-                        fogFilteredState = filteredState,
-                        revealHidden = view.settings.revealHidden,
-                        entityId = entityId,
-                        entity = entity,
-                        fromPanelId = board.activeEntityFromPanelId,
-                    )
-                }
-                if (mapActions.showLocate || mapActions.childMapTarget != null) {
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(AppSpacing.xs, Alignment.End),
-                        verticalAlignment = Alignment.CenterVertically,
+                    val mapActions = remember(
+                        view.snapshot,
+                        view.blobs,
+                        filteredState,
+                        view.settings.revealHidden,
+                        entityId,
+                        entity,
+                        board.activeEntityFromPanelId,
                     ) {
-                        if (mapActions.showLocate) {
-                            TextButton(onClick = {
-                                board.pendingLocateEntityId = entityId
-                                board.activeEntityId = null
-                                board.activeEntityFromPanelId = null
-                                if (!board.focusOpen) board.open()
-                            }) { Text(stringResource(R.string.board_entity_locate)) }
-                        }
-                        mapActions.childMapTarget?.let { target ->
-                            TextButton(onClick = {
-                                if (board.floatPanelId != null && target.panelId != null && board.floatPanelId != target.panelId) {
-                                    board.floatPanelId = null
-                                }
-                                board.pendingMapTarget = target
-                                board.activeEntityId = null
-                                board.activeEntityFromPanelId = null
-                                if (!board.focusOpen) board.open()
-                            }) { Text(stringResource(R.string.board_entity_enter_map)) }
+                        resolveEntityMapActions(
+                            snapshot = view.snapshot,
+                            blobs = view.blobs,
+                            fogFilteredState = filteredState,
+                            revealHidden = view.settings.revealHidden,
+                            entityId = entityId,
+                            entity = entity,
+                            fromPanelId = board.activeEntityFromPanelId,
+                        )
+                    }
+                    if (mapActions.showLocate || mapActions.childMapTarget != null) {
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(AppSpacing.xs, Alignment.End),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            if (mapActions.showLocate) {
+                                TextButton(onClick = {
+                                    board.pendingLocateEntityId = entityId
+                                    board.activeEntityId = null
+                                    board.activeEntityFromPanelId = null
+                                    if (!board.focusOpen) board.open()
+                                }) { Text(stringResource(R.string.board_entity_locate)) }
+                            }
+                            mapActions.childMapTarget?.let { target ->
+                                TextButton(onClick = {
+                                    if (board.floatPanelId != null && target.panelId != null && board.floatPanelId != target.panelId) {
+                                        board.floatPanelId = null
+                                    }
+                                    board.pendingMapTarget = target
+                                    board.activeEntityId = null
+                                    board.activeEntityFromPanelId = null
+                                    if (!board.focusOpen) board.open()
+                                }) { Text(stringResource(R.string.board_entity_enter_map)) }
+                            }
                         }
                     }
                 }
@@ -2250,77 +2117,145 @@ fun BoardLightboxDialog(board: ChatBoard) {
     val req = board.activeLightbox ?: return
     val view = board.view ?: return
     val repository: BoardRepository = koinInject()
-    val model = remember(view.board.id, req.src) {
-        resolveSafeBoardImageModel(repository, view.board.id, req.src)
-    }
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val appScope: AppScope = koinInject()
+    val toaster = LocalToaster.current
+    val close = { board.activeLightbox = null }
 
     Dialog(
-        onDismissRequest = { board.activeLightbox = null },
+        onDismissRequest = close,
         properties = DialogProperties(usePlatformDefaultWidth = false),
     ) {
-        Box(
-            Modifier
-                .fillMaxSize()
-                .background(Color.Black.copy(alpha = 0.92f))
-                .systemBarsPadding()
-                .clickable { board.activeLightbox = null },
-        ) {
-            IconButton(
-                onClick = { board.activeLightbox = null },
-                modifier = Modifier.align(Alignment.TopEnd).padding(AppSpacing.sm),
-            ) {
-                Icon(
-                    HugeIcons.Cancel01,
-                    contentDescription = stringResource(R.string.board_close),
-                    tint = Color.White,
-                )
+        key(view.board.id, req) {
+            val image by produceState<ByteArray?>(null) {
+                value = withContext(Dispatchers.IO) {
+                    when (val source = resolveSafeBoardImageModel(repository, view.board.id, req.src)) {
+                        is ByteArray -> source
+                        is File -> runCatching { source.readBytes() }.getOrNull() ?: byteArrayOf()
+                        else -> byteArrayOf()
+                    }
+                }
             }
+            val bytes = image
+            val request = remember(bytes, context) {
+                val metrics = context.resources.displayMetrics
+                val maxSize = (maxOf(metrics.widthPixels, metrics.heightPixels) * 2).coerceIn(2048, 4096)
+                ImageRequest.Builder(context).data(bytes).size(maxSize, maxSize).precision(Precision.INEXACT).build()
+            }
+            val painter = rememberAsyncImagePainter(request)
+            val state by painter.state.collectAsState()
+            val rendered = (state as? AsyncImagePainter.State.Success)?.painter
+            val zoom = rememberZoomableState(contentSize = rendered?.intrinsicSize)
+            var saving by remember { mutableStateOf(false) }
+            var result by remember { mutableIntStateOf(0) }
             Column(
-                Modifier
-                    .align(Alignment.Center)
-                    .fillMaxWidth()
-                    .padding(horizontal = AppSpacing.md, vertical = AppSpacing.lg),
+                Modifier.fillMaxSize().background(Color.Black).systemBarsPadding(),
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(AppSpacing.sm),
             ) {
-                if (model != null) {
-                    AsyncImage(
-                        model = model,
-                        contentDescription = req.caption,
-                        contentScale = ContentScale.Fit,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 180.dp, max = 520.dp)
-                            .clip(RoundedCornerShape(12.dp)),
-                    )
-                } else {
-                    Text(
-                        stringResource(R.string.board_lightbox_load_failed),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = Color.White.copy(alpha = 0.8f),
-                    )
+                Box(
+                    Modifier.fillMaxWidth().weight(1f).clipToBounds(),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    when {
+                        bytes == null -> CircularProgressIndicator(color = Color.White)
+                        rendered != null -> ImageViewer(
+                            modifier = Modifier.fillMaxSize().semantics { contentDescription = req.caption },
+                            model = rendered,
+                            state = zoom,
+                            detectGesture = ZoomableGestureScope(onTap = { close() }),
+                        )
+                        state is AsyncImagePainter.State.Error -> Text(
+                            stringResource(R.string.board_media_missing),
+                            color = Color.White,
+                            modifier = Modifier.padding(AppSpacing.md),
+                        )
+                        else -> CircularProgressIndicator(color = Color.White)
+                    }
+                    IconButton(
+                        onClick = close,
+                        modifier = Modifier.align(Alignment.TopEnd).padding(AppSpacing.xs)
+                            .background(Color.Black.copy(alpha = 0.55f), CircleShape),
+                    ) {
+                        Icon(HugeIcons.Cancel01, stringResource(R.string.board_media_close), tint = Color.White)
+                    }
                 }
-                if (req.caption.isNotBlank()) {
-                    Text(
-                        req.caption,
-                        style = MaterialTheme.typography.titleSmall,
-                        color = Color.White,
-                    )
+                if (req.caption.isNotBlank() || req.meta.isNotBlank()) {
+                    SelectionContainer {
+                        Column(
+                            Modifier.fillMaxWidth().heightIn(max = 100.dp).verticalScroll(rememberScrollState())
+                                .padding(horizontal = AppSpacing.md),
+                        ) {
+                            if (req.caption.isNotBlank()) {
+                                Text(req.caption, style = MaterialTheme.typography.titleSmall, color = Color.White)
+                            }
+                            if (req.meta.isNotBlank()) {
+                                Text(req.meta, style = MaterialTheme.typography.bodySmall, color = Color.White.copy(alpha = 0.8f))
+                            }
+                        }
+                    }
                 }
-                if (req.meta.isNotBlank()) {
+                if (result != 0) {
                     Text(
-                        req.meta,
+                        stringResource(result),
                         style = MaterialTheme.typography.bodySmall,
-                        color = Color.White.copy(alpha = 0.72f),
+                        color = Color.White,
+                        modifier = Modifier.padding(horizontal = AppSpacing.sm),
                     )
                 }
-                if (req.entityId.isNotBlank()) {
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = AppSpacing.xs),
+                    horizontalArrangement = Arrangement.SpaceEvenly,
+                ) {
+                    TextButton(onClick = { scope.launch { zoom.reset() } }) {
+                        Text(stringResource(R.string.board_media_reset), color = Color.White)
+                    }
                     TextButton(onClick = {
-                        val target = req.entityId
-                        board.activeLightbox = null
-                        board.activeEntityId = target
+                        if (saving || bytes == null) return@TextButton
+                        if (rendered == null) {
+                            result = R.string.board_media_missing
+                            return@TextButton
+                        }
+                        saving = true
+                        result = 0
+                        appScope.launch {
+                            val message = try {
+                                withContext(Dispatchers.IO) {
+                                    val (mime, extension) = requireNotNull(FileUtils.sniffImageFormat(bytes))
+                                    val file = File.createTempFile("board-image-", ".$extension", context.cacheDir)
+                                    try {
+                                        file.writeBytes(bytes)
+                                        saveMediaToGallery(context, file, mime)
+                                    } finally {
+                                        file.delete()
+                                    }
+                                }
+                                R.string.image_preview_saved
+                            } catch (cancel: CancellationException) {
+                                throw cancel
+                            } catch (error: Exception) {
+                                if (error.message == context.getString(R.string.media_creation_page_storage_permission_required)) {
+                                    R.string.media_creation_page_storage_permission_required
+                                } else R.string.board_media_write_failed
+                            } finally {
+                                saving = false
+                            }
+                            if (board.activeLightbox === req) result = message
+                            else toaster.show(context.getString(message), type = if (message == R.string.image_preview_saved) ToastType.Success else ToastType.Error)
+                        }
                     }) {
-                        Text(stringResource(R.string.board_lightbox_open_entity), color = Color.White)
+                        Text(
+                            stringResource(if (saving) R.string.image_preview_saving else R.string.board_media_gallery),
+                            color = if (rendered == null) Color.Gray else Color.White,
+                        )
+                    }
+                    if (req.entityId.isNotBlank()) {
+                        TextButton(onClick = {
+                            close()
+                            board.activeEntityId = req.entityId
+                        }) {
+                            Text(stringResource(R.string.board_lightbox_open_entity), color = Color.White)
+                        }
                     }
                 }
             }

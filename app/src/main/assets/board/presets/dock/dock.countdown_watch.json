@@ -144,8 +144,8 @@
             "children": [
               {
                 "type": "text",
-                "text": "{{${params.valueBind}}}/{{${params.maxBind}}}",
-                "fallback": "0/${params.segments}",
+                "joinBinds": ["${params.valueBind}", "${params.maxBind}"],
+                "separator": "/",
                 "style": "mono small"
               },
               {
