@@ -28,9 +28,9 @@ internal class WorkArchive(private val db: AppDatabase) {
         label: String,
         text: String,
         fingerprint: Pair<String, Long>? = null,
+        id: String = Uuid.random().toString(),
     ): WorkVersion = withContext(Dispatchers.Default) {
         val (hash, size) = fingerprint ?: fingerprint(text)
-        val id = Uuid.random().toString()
         val staged = WorkVersion(
             id = id, documentId = id, version = 1, conversationId = conversationId,
             taskId = taskId, label = label, createdAt = System.currentTimeMillis(),
@@ -57,7 +57,7 @@ internal class WorkArchive(private val db: AppDatabase) {
     suspend fun publish(staged: WorkVersion, kind: String, previousId: String? = null): WorkVersion {
         val version = if (previousId == null) staged.copy(kind = kind) else {
             val previous = checkNotNull(dao.version(previousId))
-            check(previous.kind == "DOCUMENT")
+            check(previous.kind == "DOCUMENT" || previous.kind == "VAULT" && kind == "VAULT")
             check(previous.conversationId == staged.conversationId || dao.accessible(staged.conversationId, previousId))
             staged.copy(
                 kind = kind,

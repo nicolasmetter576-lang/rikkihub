@@ -186,6 +186,7 @@ A path reads: 設定 › <page> › <item>. `##` headings are the groups on the 
 - 代理人技能
 - 工具
   - 並行執行工具呼叫
+  - 預設允許任務留言中的 @ 自動啟動對話
   - 向專屬助手或總管求助
   - 協調任務與收發訊息
   - 呼叫專家

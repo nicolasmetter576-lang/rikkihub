@@ -1,6 +1,12 @@
 package me.rerere.rikkihub.ui.pages.work
 
 import android.content.Context
+import android.widget.Toast
+import me.rerere.hugeicons.HugeIcons
+import me.rerere.hugeicons.stroke.Star
+import me.rerere.rikkihub.ui.theme.AppIcon
+import me.rerere.rikkihub.ui.components.ui.AlertDialog
+import me.rerere.rikkihub.ui.components.ui.OutlinedTextField
 import android.content.SharedPreferences
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -8,7 +14,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
@@ -76,7 +82,7 @@ private data class Hit(
         Kind.TASK -> Glyphs.Work
         Kind.CHAT -> Glyphs.Companion
         Kind.POST -> Glyphs.Prompt
-        Kind.FILE -> Glyphs.File
+        Kind.FILE -> if (folder) Glyphs.File else Glyphs.Document
         Kind.CONTEXT -> Glyphs.Context
     }
 }
@@ -99,7 +105,7 @@ internal fun recordWorkVisit(context: Context, route: Screen.Work) {
 private suspend fun collectHits(
     text: String,
     kind: Kind?,
-    organize: Boolean,
+    projectScope: Boolean,
     projects: ProjectState,
     files: VaultState,
     vault: WorkVault,
@@ -108,7 +114,8 @@ private suspend fun collectHits(
     history: String,
     limit: Int,
 ): List<Hit> = buildList {
-    fun accepts(type: Kind) = kind == null || kind == type
+    fun accepts(type: Kind) = if (projectScope) type == Kind.PROJECT || type == Kind.TASK || type == Kind.POST
+        else kind == null || kind == type
     fun matches(vararg fields: String) = fields.any { it.contains(text, ignoreCase = true) }
     fun project(target: String, id: String, extra: String? = null) =
         Screen.Work("projects", target = target, id = id, extra = extra, query = text)
@@ -135,10 +142,9 @@ private suspend fun collectHits(
                 e.name, e.parentId?.let(files::path).orEmpty(), e.modifiedAt,
                 e.versions.lastOrNull()?.source?.substringBefore('/').orEmpty(), e.tags, e.pinned,
                 e.starred, e.archived, e.versions.lastOrNull()?.size ?: 0, e.createdAt, e.folder,
-                status = if (e.links.any { it.pending }) -1 else 0))
+                status = if (e.attentionLinks.isNotEmpty()) -1 else 0))
         }
     }
-    if (organize) return@buildList
     if (accepts(Kind.POST)) {
         val names = projects.tasks.associate { it.id to it.name }
         for (post in projects.posts) {
@@ -185,7 +191,9 @@ private fun Choices(items: List<String>, selection: Int, choose: (Int) -> Unit) 
 
 @Composable
 internal fun WorkCatalog(route: Screen.Work, open: (Screen.Work) -> Unit) {
-    val organize = route.tab == "organize"
+    var local by rememberSaveable { mutableStateOf(route.target == "projects" || route.target == "vault") }
+    val projectScope = local && route.target == "projects"
+    var group by rememberSaveable { mutableIntStateOf(if (route.tab == "organize") 1 else 0) }
     val nav = LocalNavController.current
     val context = LocalContext.current
     val prefs = remember { context.getSharedPreferences("work_organizer", Context.MODE_PRIVATE) }
@@ -198,7 +206,7 @@ internal fun WorkCatalog(route: Screen.Work, open: (Screen.Work) -> Unit) {
     val changes by ContextJournal.changes.collectAsStateWithLifecycle()
     var input by rememberSaveable { mutableStateOf(route.query) }
     var selected by rememberSaveable { mutableIntStateOf(0) }
-    var filter by rememberSaveable { mutableStateOf(false) }
+    var filter by rememberSaveable { mutableStateOf(route.tab == "organize") }
     var period by rememberSaveable { mutableIntStateOf(0) }
     var order by rememberSaveable { mutableIntStateOf(0) }
     var origin by rememberSaveable { mutableStateOf("") }
@@ -208,25 +216,59 @@ internal fun WorkCatalog(route: Screen.Work, open: (Screen.Work) -> Unit) {
     var editing by remember { mutableStateOf<Hit?>(null) }
     var limit by rememberSaveable { mutableIntStateOf(60) }
     var error by remember { mutableStateOf(false) }
-    var hits by remember { mutableStateOf(emptyList<Hit>()) }
     val history = stringResource(R.string.hub_history)
-    val list = rememberLazyListState()
     val query = input.trim()
-    val kind = if (organize) null else Kind.entries.getOrNull(selected - 1)
-    val journal = !organize && (kind == null || kind == Kind.CONTEXT)
-    LaunchedEffect(query, kind, state, files, if (journal) changes else 0L, limit) {
+    val kind = if (local && !projectScope) Kind.FILE else Kind.entries.getOrNull(selected - 1)
+    val list = rememberSaveable(query, kind, projectScope, group, period, order, type, origin, tag,
+        saver = LazyListState.Saver) { LazyListState() }
+    var hits by remember(query, kind, projectScope) { mutableStateOf(emptyList<Hit>()) }
+    var more by remember(query, kind, projectScope) { mutableStateOf(false) }
+    val journal = !local && (kind == null || kind == Kind.CONTEXT)
+    LaunchedEffect(query, kind, projectScope, state, files, if (journal) changes else 0L, limit) {
         loading = true
         error = false
         if (query.isNotEmpty()) delay(200)
         try {
-            hits = withContext(Dispatchers.Default) {
-                collectHits(query, kind, organize, state, files, vault, repo, conversations, history, limit)
+            val (matches, hasMore) = withContext(Dispatchers.Default) {
+                val result = collectHits(query, kind, projectScope, state, files, vault, repo, conversations, history, limit + 1)
+                var titles = 0
+                var messages = 0
+                var requests = 0
+                val shown = result.filter { hit ->
+                    when (hit.kind) {
+                        Kind.CHAT -> if (hit.route.id == null) ++titles <= limit else ++messages <= limit
+                        Kind.CONTEXT -> ++requests <= limit
+                        else -> true
+                    }
+                }
+                shown.map { hit ->
+                    if (hit.origin.isBlank()) hit else hit.copy(origin = when (hit.kind) {
+                        Kind.CONTEXT -> when (hit.origin) {
+                            "main" -> context.getString(R.string.journal_main)
+                            "companion" -> context.getString(R.string.journal_companion)
+                            "compression" -> context.getString(R.string.hub_compressed)
+                            else -> if (hit.origin.startsWith("expert:")) context.getString(R.string.tool_ui_subagent_default) else ""
+                        }
+                        Kind.FILE -> when (hit.origin) {
+                            "device" -> context.getString(R.string.hub_device)
+                            "restore", "backup" -> context.getString(R.string.hub_restored)
+                            "document", "conversation" -> context.getString(R.string.hub_chats)
+                            "workspace" -> context.getString(R.string.vault_workspace)
+                            "user" -> context.getString(R.string.wp_user)
+                            else -> ""
+                        }
+                        else -> hit.origin
+                    })
+                } to (shown.size < result.size)
             }
+            hits = matches
+            more = hasMore
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
             hits = emptyList()
             error = true
+            more = false
         }
         loading = false
     }
@@ -238,23 +280,23 @@ internal fun WorkCatalog(route: Screen.Work, open: (Screen.Work) -> Unit) {
     val origins = remember(hits) { hits.map { it.origin }.filter { it.isNotBlank() }.distinct().sorted() }
     val tags = remember(hits) { hits.flatMap { it.tags }.distinct().sorted() }
     val recent = prefs.recent()
-    val visible = remember(hits, selected, order, period, type, origin, tag, recent) {
+    val visible = remember(hits, group, order, period, type, origin, tag, recent) {
         val since = if (period == 0) 0L else LocalDate.now().minusDays(listOf(0L, 0L, 6L, 29L)[period])
             .atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli()
         val filtered = hits.filter { hit ->
             hit.time >= since && (origin.isEmpty() || origin == hit.origin) &&
                 (type.isEmpty() || hit.kind == Kind.FILE && hit.title.endsWith(".$type", true)) &&
-                (!organize || when (selected) {
+                (when (group) {
                     1 -> hit.starred
                     2 -> hit.pinned
                     3 -> if (tag.isEmpty()) hit.tags.isNotEmpty() else tag in hit.tags
                     4 -> hit.archived
                     5 -> hit.route.id in recent
-                    else -> !hit.archived
+                    else -> true
                 })
         }
         when {
-            organize && selected == 5 -> filtered.sortedBy { recent.indexOf(it.route.id) }
+            group == 5 -> filtered.sortedBy { recent.indexOf(it.route.id) }
             order == 1 -> filtered.sortedByDescending { it.created }
             order == 2 -> filtered.sortedBy { it.title.lowercase() }
             order == 3 -> filtered.sortedByDescending { it.size }
@@ -263,25 +305,53 @@ internal fun WorkCatalog(route: Screen.Work, open: (Screen.Work) -> Unit) {
             else -> filtered.sortedByDescending { it.time }
         }
     }
+    val hint = stringResource(when {
+        projectScope -> R.string.hub_search_projects
+        local -> R.string.hub_search_files
+        else -> R.string.hub_search
+    })
+    WorkHeading(hint, search = false)
+    fun expandScope() {
+        local = false
+        selected = 0
+        group = 0
+        type = ""
+        tag = ""
+        origin = ""
+        period = 0
+    }
     Column(Modifier.fillMaxSize().padding(horizontal = 12.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             OutlinedTextField(
                 input, { input = it; limit = 60 }, Modifier.weight(1f).testTag("work_query"),
-                singleLine = true, placeholder = { Text(stringResource(R.string.hub_search)) },
+                singleLine = true, placeholder = { Text(hint) },
             )
             IconButton(onClick = { filter = !filter }) {
                 GlyphIcon(Glyphs.Options, stringResource(R.string.hub_filter))
             }
         }
-        Choices((if (organize) groups else scopes).map { stringResource(it) }, selected) {
-            selected = it
-            origin = ""
-            type = ""
+        if (local) {
+            TextButton(onClick = ::expandScope) {
+                Text(if (query.isEmpty()) stringResource(R.string.hub_search) else stringResource(R.string.hub_search_all, query))
+            }
+        } else {
+            Choices(scopes.map { stringResource(it) }, selected) {
+                selected = it
+                origin = ""
+                type = ""
+                tag = ""
+            }
+        }
+        if (filter || group != 0) Choices(groups.map { stringResource(it) }, group) {
+            group = it
             tag = ""
         }
-        if (organize && selected == 3) {
-            Choices(listOf(stringResource(R.string.hub_all)) + tags, tags.indexOf(tag) + 1) {
-                tag = tags.getOrNull(it - 1).orEmpty()
+        if (group == 3) Choices(listOf(stringResource(R.string.hub_all)) + tags, tags.indexOf(tag) + 1) {
+            tag = tags.getOrNull(it - 1).orEmpty()
+        }
+        if (!filter && (period != 0 || type.isNotBlank() || origin.isNotBlank() || order != 0)) {
+            TextButton(onClick = { period = 0; type = ""; origin = ""; order = 0 }) {
+                Text(stringResource(R.string.hub_reset_filters))
             }
         }
         if (filter) {
@@ -310,7 +380,7 @@ internal fun WorkCatalog(route: Screen.Work, open: (Screen.Work) -> Unit) {
                     listOf(stringResource(hit.kind.label), hit.detail, hit.origin, Instant.ofEpochMilli(hit.time).toLocalDateTime())
                         .filter { it.isNotBlank() }.joinToString(" · "),
                     trailing = {
-                        if (organize) IconButton(onClick = { editing = hit }) {
+                        if (hit.kind == Kind.PROJECT || hit.kind == Kind.TASK || hit.kind == Kind.FILE) IconButton(onClick = { editing = hit }) {
                             GlyphIcon(Glyphs.Actions, stringResource(R.string.hub_organize))
                         }
                     },
@@ -325,12 +395,60 @@ internal fun WorkCatalog(route: Screen.Work, open: (Screen.Work) -> Unit) {
                     )
                 }
             }
-            if (!organize && hits.groupingBy { it.kind }.eachCount().any { (kind, count) ->
-                kind in listOf(Kind.CHAT, Kind.CONTEXT) && count >= limit
-            }) item { TextButton(onClick = { limit += 60 }) { Text(stringResource(R.string.hub_load)) } }
+            if (more) item { TextButton(onClick = { limit += 60 }) { Text(stringResource(R.string.hub_load)) } }
         }
     }
     editing?.let { hit -> OrganizeDialog(hit, prefs, projects, vault) { editing = null } }
+}
+
+@Composable
+internal fun WorkOrganize(route: Screen.Work, menu: @Composable (() -> Unit) -> Unit) {
+    val vault = koinInject<WorkVault>()
+    val projects = koinInject<ProjectStore>()
+    val hit = if (route.tab == "vault") {
+        val state by vault.state.collectAsStateWithLifecycle()
+        val file = state.entries.find { it.id == route.id } ?: return
+        Hit(Kind.FILE, route, file.name, "", file.modifiedAt, tags = file.tags,
+            pinned = file.pinned, starred = file.starred, archived = file.archived)
+    } else {
+        val state by projects.state.collectAsStateWithLifecycle()
+        if (route.target == "project") {
+            val project = state.projects.find { it.id == route.id } ?: return
+            Hit(Kind.PROJECT, route, project.name, "", project.updatedAt, tags = project.tags,
+                pinned = project.pinned, starred = project.starred, archived = project.archived)
+        } else {
+            val task = state.tasks.find { it.id == route.id } ?: return
+            Hit(Kind.TASK, route, task.name, "", task.updatedAt, tags = task.tags,
+                pinned = task.pinned, starred = task.starred, archived = task.archived)
+        }
+    }
+    val context = LocalContext.current
+    var editing by rememberSaveable { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+    var saving by remember { mutableStateOf(false) }
+    IconToggleButton(checked = hit.starred, enabled = !saving, onCheckedChange = { checked ->
+        saving = true
+        scope.launch {
+            try {
+                val id = checkNotNull(route.id)
+                if (hit.kind == Kind.FILE) vault.organize(id, hit.pinned, checked, hit.archived, hit.tags)
+                else projects.organize(id, hit.pinned, checked, hit.archived, hit.tags)
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                Toast.makeText(context, R.string.work_error, Toast.LENGTH_SHORT).show()
+            } finally {
+                saving = false
+            }
+        }
+    }) {
+        AppIcon(HugeIcons.Star, stringResource(R.string.hub_star), Modifier.size(20.dp),
+            if (hit.starred) MaterialTheme.colorScheme.tertiary else LocalContentColor.current.copy(alpha = .65f))
+    }
+    menu { editing = true }
+    if (editing) OrganizeDialog(hit, context.getSharedPreferences("work_organizer", Context.MODE_PRIVATE), projects, vault) {
+        editing = false
+    }
 }
 
 @Composable
@@ -397,7 +515,7 @@ private fun OrganizeDialog(hit: Hit, prefs: SharedPreferences, projects: Project
                         saving = false
                     }
                 }
-            }) { Text(stringResource(R.string.confirm)) }
+            }) { Text(stringResource(R.string.common_save)) }
         },
         dismissButton = { TextButton(enabled = !saving, onClick = close) { Text(stringResource(R.string.cancel)) } },
     )

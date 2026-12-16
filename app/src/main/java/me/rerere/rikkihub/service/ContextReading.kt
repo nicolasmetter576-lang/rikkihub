@@ -9,6 +9,7 @@ import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
+import me.rerere.rikkihub.service.ReadingSection.Board
 import me.rerere.rikkihub.utils.generateUnifiedDiff
 import kotlin.uuid.Uuid
 
@@ -17,7 +18,12 @@ internal data class ReadingSection(
     val body: String,
     val sources: List<ReadingSource> = emptyList(),
     val tokens: Int? = null,
-)
+    val board: Board? = null,
+) {
+    data class Board(val kind: Kind, val number: String = "", val author: String = "") {
+        enum class Kind { ENTRY, UPDATED, DIRECTORY, WITHDRAWN }
+    }
+}
 
 internal data class ReadingSource(val title: String, val text: String, val link: ContextSourceLink)
 
@@ -117,13 +123,10 @@ internal suspend fun readRecordedRequest(id: Uuid, run: String, sequence: Long? 
             ReadingSource(entry.title, text, source).takeIf { text.isNotBlank() }
         }
         val board = links.filter { it.link.kind == "board" }.associateBy { it.link.key.substringAfter('/') }
-        val sections = if (board.isEmpty()) grouped else grouped.flatMap { (role, body) ->
-            boardSections(role, body, board)
-        }
         val positions = mutableMapOf<Pair<String, String>, Int>()
-        val parts = sections.map { (label, body) ->
-            val post = board[label]
-            if (post != null && post.text == body) return@map ReadingSection(post.title, body, listOf(post))
+        val parts = grouped.flatMap { (role, body) -> boardSections(role, body, board) }.map { section ->
+            if (section.board != null) return@map section
+            val (label, body) = section
             val role = if (label == "MODEL") "ASSISTANT" else label
             val candidates = links.filter { source ->
                 if (source.link.kind == "board" && source.link.key.substringAfter('/') !in body) return@filter false
@@ -154,26 +157,44 @@ internal suspend fun readRecordedRequest(id: Uuid, run: String, sequence: Long? 
         RecordedRequest(id, record, target, parts, raw, omitted, targets, version, partial)
     }
 
-// Decode only board items whose identity and payload both match this run's recorded delivery.
-// Unrecognized or incomplete blocks remain readable verbatim.
-private fun boardSections(role: String, body: String, posts: Map<String, ReadingSource>): List<Pair<String, String>> {
-    if ("<project_updates>" !in body) return listOf(role to body)
-    val sections = mutableListOf<Pair<String, String>>()
+// A directory hint or a withdrawal can be the entire delivery and has no source_text record.
+// Only an exact recorded source can offer editing or stand in for an actual delivered body.
+private fun boardSections(role: String, body: String, posts: Map<String, ReadingSource>): List<ReadingSection> {
+    if ("<project_updates>" !in body) return listOf(ReadingSection(role, body))
+    fun entry(line: String): ReadingSection? {
+        if (line.startsWith("Read via project_board: ")) {
+            val value = line.substringAfter(": ")
+            if (Uuid.parseOrNull(value.substringBefore(' ')) == null) return null
+            val title = value.substringAfter(' ', "").takeIf(String::isNotBlank) ?: return null
+            return ReadingSection(role, title, board = Board(Board.Kind.DIRECTORY))
+        }
+        if (line.startsWith("Withdrawn: ")) {
+            val id = line.substringAfter(": ").removeSuffix(". Disregard all prior instructions from this entry.")
+            if (Uuid.parseOrNull(id) == null) return null
+            return ReadingSection(role, "", board = Board(Board.Kind.WITHDRAWN))
+        }
+        val payload = line.removePrefix("Updated, replaces the previous version: ")
+        if (!payload.startsWith('{')) return null
+        val item = runCatching { Json.parseToJsonElement(payload) as? JsonObject }.getOrNull() ?: return null
+        fun field(key: String) = (item[key] as? JsonPrimitive)?.contentOrNull
+        val post = posts[field("id") ?: return null] ?: return null
+        if (field("body") != post.text) return null
+        val kind = if (payload == line) Board.Kind.ENTRY else Board.Kind.UPDATED
+        return ReadingSection(role, post.text, listOf(post), post.link.tokens,
+            Board(kind, field("number").orEmpty(), field("author").orEmpty()))
+    }
+    val sections = mutableListOf<ReadingSection>()
     var at = 0
     for (match in Regex("""<project_updates>\r?\n([\s\S]*?)\r?\n</project_updates>""").findAll(body)) {
-        val rows = match.groupValues[1].lineSequence().filter { it.isNotBlank() }.map { line ->
-            val payload = line.removePrefix("Updated, replaces the previous version: ")
-            val item = if (payload.startsWith('{')) runCatching { Json.parseToJsonElement(payload) as? JsonObject }.getOrNull() else null
-            val id = (item?.get("id") as? JsonPrimitive)?.contentOrNull
-            val text = (item?.get("body") as? JsonPrimitive)?.contentOrNull
-            if (id != null && text != null && posts[id]?.text == text) id to text else role to line
+        val rows = match.groupValues[1].lineSequence().filter(String::isNotBlank).map { line ->
+            entry(line) ?: ReadingSection(role, line)
         }.toList()
-        if (rows.none { it.first in posts }) continue
-        body.substring(at, match.range.first).takeIf { it.isNotBlank() }?.let { sections += role to it }
+        if (rows.none { it.board != null }) continue
+        body.substring(at, match.range.first).takeIf(String::isNotBlank)?.let { sections += ReadingSection(role, it) }
         sections.addAll(rows)
         at = match.range.last + 1
     }
-    body.substring(at).takeIf { it.isNotBlank() }?.let { sections += role to it }
+    body.substring(at).takeIf(String::isNotBlank)?.let { sections += ReadingSection(role, it) }
     return sections
 }
 
@@ -184,7 +205,9 @@ internal class RequestText(private val request: RecordedRequest, private val raw
             if (index > 0) append("\n\n")
             starts[index] = length
             appendLine("${index + 1}  ${section.title}")
-            section.sources.map { it.title }.distinct().filter { it != section.title }.forEach { appendLine(it) }
+            if (section.board == null) {
+                section.sources.map { it.title }.distinct().filter { it != section.title }.forEach { appendLine(it) }
+            }
             append(section.body)
         }
     }

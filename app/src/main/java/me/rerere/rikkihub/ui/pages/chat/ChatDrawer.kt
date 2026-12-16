@@ -456,13 +456,10 @@ private fun ChatDrawerBody(
 
         if (selecting && !busy) {
             val canSubmit = !selection.selectingAll && selection.items.isNotEmpty()
-            Row(Modifier.fillMaxWidth()) {
-                BatchButton(HugeIcons.CheckList, R.string.hub_join, canSubmit) {
-                    val ids = selection.items.keys.joinToString(",")
-                    navController.navigate(Screen.Work("projects", target = "join", extra = ids))
-                }
-            }
-            BatchActions(enabled = canSubmit) { dialog = it }
+            BatchActions(enabled = canSubmit, onJoin = {
+                val ids = selection.items.keys.joinToString(",")
+                navController.navigate(Screen.Work("projects", target = "join", extra = ids))
+            }) { dialog = it }
         } else if (!busy) {
             if (memoryDreaming) {
                 MemoryDreamingEntry(
@@ -974,7 +971,7 @@ private fun BatchProgress(batch: DrawerBatchState) {
 }
 
 @Composable
-private fun BatchActions(enabled: Boolean, onAction: (DrawerDialog) -> Unit) {
+private fun BatchActions(enabled: Boolean, onJoin: () -> Unit, onAction: (DrawerDialog) -> Unit) {
     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         BatchButton(HugeIcons.Folder01, R.string.chat_page_move_to_folder, enabled) {
             onAction(DrawerDialog.Folder)
@@ -982,6 +979,7 @@ private fun BatchActions(enabled: Boolean, onAction: (DrawerDialog) -> Unit) {
         BatchButton(HugeIcons.Forward02, R.string.chat_page_move_to_assistant, enabled) {
             onAction(DrawerDialog.Assistant)
         }
+        BatchButton(HugeIcons.CheckList, R.string.hub_join, enabled, onJoin)
     }
     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         BatchButton(HugeIcons.Refresh01, R.string.chat_page_regenerate_title, enabled) {

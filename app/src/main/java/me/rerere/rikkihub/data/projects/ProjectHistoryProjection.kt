@@ -39,10 +39,11 @@ internal fun List<UIMessage>.withoutOldProjectCalls(
     access: ProjectAccess? = null,
     enabled: Set<String> = emptySet(),
 ): List<UIMessage> {
-    if (none { message -> message.parts.any { it.isProjectPart() } }) return this
+    if (none { message -> ProjectTurn.hasRecord(message) || message.parts.any { it.isProjectPart() } }) return this
     val latestUser = indexOfLast { it.role == MessageRole.USER && !it.isContextCheckpoint }
     var protectedHistory = false
-    return mapIndexed { index, message ->
+    return mapIndexed { index, original ->
+        val message = ProjectTurn.strip(original)
         if (message.isContextCheckpoint) {
             if (message.isClearContextCheckpoint || message.parts.any { it.metadata?.get(CLEAN_SUMMARY) == JsonPrimitive(true) }) {
                 protectedHistory = false

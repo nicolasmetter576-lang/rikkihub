@@ -4,6 +4,7 @@ import me.rerere.rikkihub.data.projects.DeliveryState
 import me.rerere.rikkihub.data.projects.ProjectMember
 import me.rerere.rikkihub.data.projects.ProjectStore
 import me.rerere.rikkihub.data.projects.projectAccess
+import me.rerere.rikkihub.data.projects.ProjectTurn
 import me.rerere.rikkihub.data.projects.withoutOldProjectCalls
 import me.rerere.rikkihub.data.projects.withoutProjectHistory
 
@@ -1032,6 +1033,7 @@ class ChatService(
                     pendingApprovalSessions.update { current ->
                         if (pending) current + targetSession else current - targetSession
                     }
+                    if (!pending && !targetSession.state.value.hasPendingApproval) projects?.toolApprovalFinished(targetSession.id)
                 },
             ).also {
                 created = true
@@ -1519,6 +1521,7 @@ class ChatService(
                 throw BadRequestException(context.getString(R.string.siwc_phone_only))
             }
             queue.resume()
+            projects?.queueResumed(conversationId)
             dispatchNextQueuedMessage(conversationId)
         }
     }
@@ -1580,7 +1583,7 @@ class ChatService(
     }
 
     internal suspend fun startProjectTurn(
-        member: ProjectMember, text: String, explicit: Boolean, authorized: () -> Boolean = { true },
+        member: ProjectMember, text: String, explicit: Boolean, turn: ProjectTurn, authorized: () -> Boolean = { true },
     ): DeliveryState {
         val id = Uuid.parse(member.conversationId)
         return withConversationSession(id) { session ->
@@ -1597,6 +1600,7 @@ class ChatService(
                 if (!explicit && queue.paused) return@synchronized DeliveryState.PAUSED
                 val running = session.getJob()
                 if (running != null) {
+                    if (explicit) return@synchronized DeliveryState.FAILED
                     running.invokeOnCompletion { store.retryWake() }
                     return@synchronized DeliveryState.QUEUED
                 }
@@ -1612,7 +1616,7 @@ class ChatService(
                 }
                 session.messageQueue.resume()
                 session.messageQueue.enqueue(QueuedMessage(
-                    parts = listOf(UIMessagePart.Text(text)), modelOverrideId = session.modelOverrideId, literalInput = true,
+                    parts = turn.attach(text), modelOverrideId = session.modelOverrideId, literalInput = true,
                 ))
                 dispatchNextQueuedMessage(id)
                 if (session.getJob() != null) DeliveryState.AWAKE else DeliveryState.QUEUED

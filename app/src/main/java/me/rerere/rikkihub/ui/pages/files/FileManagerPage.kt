@@ -1,6 +1,9 @@
 package me.rerere.rikkihub.ui.pages.files
 
 import me.rerere.rikkihub.data.vault.WorkVault
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import me.rerere.rikkihub.ui.components.ui.toast.ToastAction
 import me.rerere.rikkihub.ui.theme.GlyphIcon
 import me.rerere.rikkihub.ui.theme.Glyphs
 import me.rerere.rikkihub.ui.theme.composerSurface
@@ -271,11 +274,18 @@ fun FileManagerPage(pickRequest: String? = null, importToWorkspace: Boolean = fa
                             if (state.selectedCount > 0) {
                                 val chosen = FileManagerSide.entries.map { state.pane(it) }
                                 vault.transfer.submit(context.getString(action)) {
-                                    chosen.forEach { pane -> vault.collectSelection(files, pane.root, pane.selected) }
+                                    val failed = chosen.flatMap { pane -> vault.collectSelection(files, pane.root, pane.selected) }
+                                    withContext(Dispatchers.Main) {
+                                        val message = if (failed.isEmpty()) context.getString(R.string.vault_added)
+                                            else context.getString(R.string.vault_collect_errors, failed.joinToString())
+                                        toaster.show(message, if (failed.isEmpty()) ToastType.Success else ToastType.Warning,
+                                            action = ToastAction(context.getString(R.string.book_branch_open)) {
+                                                nav.navigate(Screen.Work("vault"))
+                                            })
+                                    }
                                 }
                                 vm.clearSelection()
-                            }
-                            nav.navigate(Screen.Work("vault"))
+                            } else nav.navigate(Screen.Work("vault"))
                         }, modifier = Modifier.testTag("file_manager_vault")) {
                             GlyphIcon(if (state.selectedCount > 0) Glyphs.AddReference else Glyphs.Work, stringResource(action))
                         }

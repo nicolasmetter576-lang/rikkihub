@@ -44,6 +44,15 @@ import me.rerere.rikkihub.ui.components.ui.ImagePreviewDialog
 import me.rerere.rikkihub.ui.components.ui.SearchableText
 import me.rerere.rikkihub.ui.components.ui.toast.ToastType
 import me.rerere.rikkihub.ui.context.LocalToaster
+import me.rerere.rikkihub.ui.context.LocalNavController
+import me.rerere.rikkihub.ui.context.LocalTablet
+import me.rerere.rikkihub.ui.context.MaterialPage
+import me.rerere.rikkihub.ui.pages.chat.TransferDocument
+import me.rerere.rikkihub.ui.pages.chat.WorkDocument
+import me.rerere.rikkihub.ui.pages.work.WorkHeading
+import me.rerere.rikkihub.ui.pages.work.WorkOrganize
+import me.rerere.rikkihub.service.ChatService
+import me.rerere.rikkihub.data.repository.ConversationRepository
 import me.rerere.rikkihub.ui.pages.extensions.workspace.WorkspaceMarkdownEditor
 import me.rerere.rikkihub.ui.pages.work.HubRow
 import me.rerere.rikkihub.ui.pages.work.LocalWorkLeaveGuard
@@ -61,14 +70,48 @@ internal fun WorkVaultPage(route: Screen.Work, open: (Screen.Work) -> Unit, onBa
     val vault = koinInject<WorkVault>()
     val state by vault.state.collectAsStateWithLifecycle()
     val failure by vault.failure.collectAsStateWithLifecycle()
-    if (failure) {
+    if (failure && route.target !in setOf("ledger", "documents", "local", "private")) {
         Text(stringResource(R.string.work_error), Modifier.padding(12.dp))
         return
     }
     val progress by vault.transfer.progress.collectAsStateWithLifecycle()
-    val entry = state.entries.find { it.id == route.id && route.target == "entry" }
-    val project = route.id.takeIf { route.target == "project" }
-    val task = route.id.takeIf { route.target == "task" }
+    val work = koinInject<ChatService>().work ?: return
+    val nav = LocalNavController.current
+    val tablet = LocalTablet.current
+    val owner = tablet?.takeIf { it.enabled }?.workChat
+    val entry = state.entries.find { it.id == route.id && route.target in setOf(
+        "entry", "connections", "conflict", "version", "versions", "transfer", "permissions", "place", "backup", "import"
+    ) }
+    val projects by vault.projects.state.collectAsStateWithLifecycle()
+    val folder = entry?.folder == true
+    val version = entry?.takeUnless { it.folder }?.let { e ->
+        if (route.extra == null) e.version() else e.versions.firstOrNull { it.id == route.extra }
+    }
+    val files = route.target in setOf("local", "documents", "private")
+    var all by rememberSaveable(route) { mutableStateOf(route.target == "documents" || route.conversationId == null) }
+    val conversation = route.conversationId?.takeIf { files && !all }
+    val repository = koinInject<ConversationRepository>()
+    val chatTitle by produceState<String?>(null, conversation) {
+        value = conversation?.let { repository.getActiveConversationSummaries(listOf(it))[it]?.title }
+    }
+    val canSend by produceState(false, version) { value = version != null && vault.canSend(version) }
+    val source by produceState<String?>(null, version) {
+        value = version?.let { v ->
+            v.workId?.let { work.ledger.version(it) }
+                ?.takeIf { it.kind == "DOCUMENT" && it.sha256 == v.hash && it.bytes == v.size }?.id
+        }
+    }
+    val listing = route.target in setOf(null, "project", "task") || route.target == "entry" && folder
+    val project = when (route.target) {
+        "project" -> route.id
+        "import", "backup" -> route.extra
+        else -> null
+    }
+    val task = when (route.target) {
+        "task" -> route.id
+        "import" -> route.query.ifBlank { null }
+        else -> null
+    }
     val trash = route.target == "trash"
     val context = LocalContext.current
     val toaster = LocalToaster.current
@@ -76,7 +119,7 @@ internal fun WorkVaultPage(route: Screen.Work, open: (Screen.Work) -> Unit, onBa
     var dialog by rememberSaveable(route) { mutableStateOf<Int?>(null) }
     var busy by remember { mutableStateOf(false) }
     var menu by remember { mutableStateOf(false) }
-    var selection by remember(route) { mutableStateOf<Set<String>?>(null) }
+    var selection by rememberSaveable(route) { mutableStateOf<Set<String>?>(null) }
     val selected = selection?.let { ids -> state.entries.filter { it.id in ids } } ?: listOfNotNull(entry)
     val parent = entry?.takeIf { it.folder }?.id
     fun show(id: String?, version: String? = null) =
@@ -113,7 +156,8 @@ internal fun WorkVaultPage(route: Screen.Work, open: (Screen.Work) -> Unit, onBa
                     }
                 }
             }
-            toaster.show(context.getString(R.string.work_saved), ToastType.Success)
+            toaster.show(context.getString(R.string.vault_added), ToastType.Success)
+            if (route.target == "import") onBack()
         }
     }
     val exporter = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("*/*")) { uri ->
@@ -127,7 +171,8 @@ internal fun WorkVaultPage(route: Screen.Work, open: (Screen.Work) -> Unit, onBa
         }
     }
 
-    if (route.target == "entry" && (entry == null || !state.visible(entry))) {
+    if (route.target in setOf("entry", "connections", "conflict", "version", "versions", "permissions", "transfer", "place") &&
+        (entry == null || !state.visible(entry))) {
         TextButton(onClick = onBack) { Text(stringResource(R.string.work_empty)) }
         return
     }
@@ -136,20 +181,38 @@ internal fun WorkVaultPage(route: Screen.Work, open: (Screen.Work) -> Unit, onBa
         DropdownMenuItem(text = { Text(stringResource(label)) }, onClick = { menu = false; click() })
     }
 
-    @Composable fun more() {
+    @Composable fun more(organize: (() -> Unit)? = null) {
         Box {
             IconButton(onClick = { menu = true }, modifier = Modifier.testTag("vault_more")) {
                 GlyphIcon(Glyphs.Actions, stringResource(R.string.more_options))
             }
             DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                 if (entry != null) {
+                    organize?.let { action(R.string.hub_organize, it) }
                     if (route.extra == null) {
                         action(R.string.vault_projects)
-                        action(R.string.vault_links)
-                        action(R.string.vault_permissions)
+                        action(R.string.vault_links) { open(route.copy(target = "connections")) }
+                        action(R.string.vault_permissions) { open(route.copy(target = "permissions")) }
                         action(R.string.workspace_device_files_move_rename)
                     }
                     if (!entry.folder) {
+                        if (version != null && canSend && owner != null) {
+                            action(R.string.vault_material) {
+                                run {
+                                    val snapshot = vault.snapshot(entry.id, version.id)
+                                    nav.navigate(owner) {
+                                        popUpTo(owner)
+                                        launchSingleTop = true
+                                    }
+                                    tablet.open(MaterialPage.Document(snapshot.id, snapshot.conversationId, snapshot.sha256))
+                                }
+                            }
+                        }
+                        source?.let { workId ->
+                            action(R.string.vault_legacy) {
+                                open(Screen.Work("vault", route.conversationId, "ledger", workId))
+                            }
+                        }
                         action(R.string.common_export) { exporter.launch(entry.name) }
                         action(R.string.common_share) { run { share(vault, entry, route.extra, true) } }
                         action(R.string.file_manager_open_with) { run { share(vault, entry, route.extra, false) } }
@@ -158,19 +221,73 @@ internal fun WorkVaultPage(route: Screen.Work, open: (Screen.Work) -> Unit, onBa
                 }
                 if (entry?.folder != false) {
                     action(R.string.vault_select) { selection = emptySet() }
-                    action(R.string.file_manager_import_files) { importer.launch(arrayOf("*/*")) }
                     action(R.string.vault_sync) {
                         vault.transfer.submit(context.getString(R.string.vault_sync)) { vault.transfer.refresh() }
                     }
-                    action(R.string.vault_legacy) { open(Screen.Work("runs", route.conversationId, target = "documents")) }
                     action(R.string.vault_trash) { open(Screen.Work("vault", target = "trash")) }
                     action(R.string.vault_space)
-                    action(R.string.vault_backup)
+                    action(R.string.vault_backup) { open(Screen.Work("vault", target = "backup", id = parent, extra = project)) }
                 }
             }
         }
     }
 
+    val title = when (route.target) {
+        "connections" -> stringResource(R.string.vault_links)
+        "conflict" -> stringResource(R.string.vault_conflict)
+        "permissions" -> stringResource(R.string.vault_permissions)
+        "versions" -> stringResource(R.string.vault_versions)
+        "version" -> version?.versionLabel() ?: stringResource(R.string.vault_missing)
+        "transfer" -> stringResource(R.string.work_transfer)
+        "place" -> stringResource(R.string.vault_project)
+        "import" -> stringResource(R.string.vault_collect)
+        "backup" -> stringResource(R.string.vault_backup)
+        "trash" -> stringResource(R.string.vault_trash)
+        "private" -> stringResource(R.string.vault_chat_only)
+        "ledger" -> stringResource(R.string.vault_legacy)
+        "local", "documents" -> chatTitle?.takeIf { !all && it.isNotBlank() }?.let {
+            stringResource(R.string.vault_files_local, it)
+        } ?: stringResource(R.string.vault_legacy)
+        else -> entry?.name ?: projects.projects.find { it.id == project }?.name ?:
+            projects.tasks.find { it.id == task }?.name ?: stringResource(R.string.work_documents)
+    }
+    val subtitle = when {
+        route.target == "entry" && entry != null -> listOfNotNull(entry.parentId?.let(state::path), version?.versionLabel())
+            .joinToString(" · ").ifBlank { null }
+        route.target == "transfer" -> listOfNotNull(entry?.name, version?.versionLabel()).joinToString(" · ")
+        else -> entry?.name
+    }
+    WorkHeading(title, subtitle, onBack = if (selection != null) ({ selection = null }) else null) {
+        if (selection != null) {
+            TextButton(onClick = { selection = null }) { Text(stringResource(R.string.cancel)) }
+        } else if (listing || route.target == "entry") {
+            if (listing) Box {
+                var create by remember { mutableStateOf(false) }
+                IconButton(onClick = { create = true }, modifier = Modifier.testTag("vault_create")) {
+                    GlyphIcon(Glyphs.AddReference, stringResource(R.string.file_manager_new))
+                }
+                DropdownMenu(expanded = create, onDismissRequest = { create = false }) {
+                    DropdownMenuItem(text = { Text(stringResource(R.string.file_manager_new)) }, onClick = {
+                        create = false
+                        dialog = R.string.file_manager_new
+                    })
+                    DropdownMenuItem(text = { Text(stringResource(R.string.vault_collect)) }, onClick = {
+                        create = false
+                        open(Screen.Work("vault", target = "import", id = parent, extra = project, query = task.orEmpty()))
+                    })
+                }
+            }
+            if (entry != null && route.target == "entry") WorkOrganize(route) { organize -> more(organize) }
+            else more()
+        }
+    }
+    fun send() {
+        if (entry != null && version != null) open(route.copy(target = "transfer", extra = version.id, query = ""))
+    }
+    fun place(entries: List<VaultEntry>) {
+        open(Screen.Work("vault", target = "place", id = entries.first().id, extra = route.extra,
+            query = entries.drop(1).joinToString(",") { it.id }))
+    }
     BackHandler(selection != null) { selection = null }
     Column(Modifier.fillMaxSize().padding(horizontal = 12.dp).testTag("work_vault")) {
         if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
@@ -187,40 +304,61 @@ internal fun WorkVaultPage(route: Screen.Work, open: (Screen.Work) -> Unit, onBa
             }
         }
         when {
+            files -> {
+                if (route.conversationId != null) Row {
+                    TextButton(enabled = all, onClick = { all = false }) { Text(stringResource(R.string.work_local)) }
+                    TextButton(enabled = !all, onClick = { all = true }) { Text(stringResource(R.string.work_all)) }
+                }
+                val index = remember(state) { state.documentsByVersion() }
+                VaultDocuments(work.ledger, conversation, privateOnly = route.target == "private") { document ->
+                    val match = document.matchingFile(index)
+                    if (match != null) show(match.first.id, match.second.id)
+                    else open(Screen.Work("vault", conversation, "ledger", document.id))
+                }
+            }
+            route.target == "ledger" -> WorkDocument(work, checkNotNull(route.id), route.conversationId.orEmpty(), onDismiss = onBack)
+            route.target == "backup" -> BackupDialog(vault, parent, project, ::run, onBack, open)
+            route.target == "import" -> WorkspacePicker(vault, parent, emptyList(), null, project, task, onBack,
+                device = { importer.launch(arrayOf("*/*")) })
+            route.target == "place" -> {
+                val ids = route.query.split(',').filter(String::isNotEmpty) + checkNotNull(route.id)
+                val items = state.entries.filter { it.id in ids && state.visible(it) }
+                if (items.size == ids.size) WorkspacePicker(vault, null, items, route.extra, null, null, onBack)
+                else Text(stringResource(R.string.vault_missing))
+            }
+            route.target == "permissions" && entry != null -> Permissions(vault, entry, ::run, onBack)
+            route.target == "connections" && entry != null -> VaultConnections(vault, entry, route.extra, ::run, open)
+            route.target == "conflict" && entry != null -> VaultConflict(vault, entry, route.extra, open)
+            route.target == "versions" && entry != null -> Versions(entry, open)
+            route.target == "version" && entry != null && version != null ->
+                VersionDetails(vault, entry, version, ::run, open, if (canSend) ::send else null)
+            route.target == "transfer" && entry != null && version != null -> TransferDocument(
+                work, version.versionLabel(), resolve = { vault.snapshot(entry.id, version.id) }, file = entry,
+                open = { nav.navigate(it) }, onDone = onBack,
+            )
             trash -> VaultTrash(vault, state, ::run)
             entry != null && !entry.folder -> {
-                val version = if (route.extra == null) entry.version() else entry.versions.firstOrNull { it.id == route.extra }
                 if (version == null) TextButton(onClick = { show(entry.id) }) { Text(stringResource(R.string.vault_missing)) }
                 else VaultDocument(vault, entry, version, route.extra != null, route.query, ::run,
-                    onProject = { dialog = R.string.vault_project },
-                    onLinks = { dialog = R.string.vault_links },
-                    onHistory = { dialog = R.string.vault_versions },
+                    onProject = { place(listOf(entry)) },
+                    onLinks = {
+                        val target = entry.attentionLinks.singleOrNull()
+                        val page = if (target?.status == LinkStatus.CONFLICT && target.incoming != null) "conflict" else "connections"
+                        open(Screen.Work("vault", target = page, id = entry.id, extra = target?.id))
+                    },
+                    onHistory = { open(Screen.Work("vault", target = "versions", id = entry.id)) },
                     external = { run { share(vault, entry, version.id, false) } },
-                    more = { more() },
+                    onSend = if (canSend) ::send else null,
+                    onCurrent = { show(entry.id) },
                 )
             }
             else -> {
-                val projects by vault.projects.state.collectAsStateWithLifecycle()
                 val linked = remember(state, project, task, projects.tasks) {
                     if (project == null && task == null) emptyList() else {
                         val ids = projects.tasks.filter { it.projectId == project }.mapTo(hashSetOf()) { it.id }
                         state.entries.filter { e -> state.visible(e) && state.ancestors(e.id).any { a ->
                             project in a.projectIds || task in a.taskIds || a.taskIds.any { it in ids }
                         } }
-                    }
-                }
-                val title = entry?.let { state.path(it.id) } ?: projects.projects.find { it.id == project }?.name ?:
-                    projects.tasks.find { it.id == task }?.name ?: stringResource(R.string.work_documents)
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(title, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                    if (selection != null) {
-                        TextButton(onClick = { selection = null }) { Text(stringResource(R.string.cancel)) }
-                    } else {
-                        IconButton(onClick = { dialog = R.string.file_manager_new }, modifier = Modifier.testTag("vault_create")) {
-                            GlyphIcon(Glyphs.AddReference, stringResource(R.string.file_manager_new))
-                        }
-                        TextButton(onClick = { dialog = R.string.vault_collect }) { Text(stringResource(R.string.vault_collect)) }
-                        more()
                     }
                 }
                 val entries = remember(state, linked, project, task, parent) {
@@ -234,23 +372,36 @@ internal fun WorkVaultPage(route: Screen.Work, open: (Screen.Work) -> Unit, onBa
                         selection = if (selection?.size == entries.size) emptySet() else entries.mapTo(hashSetOf()) { it.id }
                     }) { Text(stringResource(R.string.file_manager_select_all)) }
                     if (!selection.isNullOrEmpty()) {
-                        TextButton(onClick = { dialog = R.string.vault_project }) { Text(stringResource(R.string.vault_project)) }
+                        TextButton(onClick = { place(selected) }) { Text(stringResource(R.string.vault_project)) }
                         TextButton(onClick = { dialog = R.string.vault_projects }) { Text(stringResource(R.string.vault_projects)) }
                         TextButton(onClick = { dialog = R.string.common_delete }) { Text(stringResource(R.string.common_delete)) }
                     }
                 }
                 if (parent != null) Row {
-                    TextButton(onClick = { dialog = R.string.vault_project }) { Text(stringResource(R.string.vault_project)) }
-                    TextButton(onClick = { dialog = R.string.vault_links }) { Text(stringResource(R.string.vault_links)) }
+                    TextButton(onClick = { place(selected) }) { Text(stringResource(R.string.vault_project)) }
+                    TextButton(onClick = { open(route.copy(target = "connections")) }) { Text(stringResource(R.string.vault_links)) }
                 }
                 LazyColumn(Modifier.fillMaxWidth().weight(1f)) {
+                    if (parent == null && task == null && project == null && selection == null) item {
+                        val docs by remember(work) { work.ledger.observeVersions() }
+                            .collectAsStateWithLifecycle(emptyList())
+                        val index = remember(state) { state.documentsByVersion() }
+                        val count = remember(docs, index) { docs.count { it.matchingFile(index) == null } }
+                        if (count > 0) HubRow(Glyphs.Notes, stringResource(R.string.vault_chat_only),
+                            stringResource(R.string.vault_version_count, count)) {
+                            open(Screen.Work("vault", target = "private"))
+                        }
+                    }
                     items(entries, key = { it.id }) { e ->
                         val version = e.versions.lastOrNull()
-                        val subtitle = e.links.firstOrNull { it.pending }?.let { statusLabel(it) }
-                            ?: version?.let { "v${e.versions.size} · ${it.size.fileSizeToString()} · " +
+                        val subtitle = (e.attentionLinks.firstOrNull() ?: e.links.firstOrNull { it.pending })?.let {
+                            if (it.status == LinkStatus.MISSING && it in e.attentionLinks) stringResource(R.string.hub_unwritten)
+                            else statusLabel(it)
+                        }
+                            ?: version?.let { it.size.fileSizeToString() + " · " +
                                 Instant.ofEpochMilli(e.modifiedAt).toLocalDateTime() }
                             ?: "${state.entries.count { it.parentId == e.id && !it.trashed }} " + stringResource(R.string.vault_files)
-                        HubRow(if (e.folder) Glyphs.Extensions else Glyphs.File, e.name, subtitle,
+                        HubRow(if (e.folder) Glyphs.File else Glyphs.Document, e.name, subtitle,
                             trailing = {
                                 if (selection != null) Checkbox(e.id in selection.orEmpty(), null)
                                 else GlyphIcon(Glyphs.Forward, null, size = 16.dp)
@@ -264,11 +415,6 @@ internal fun WorkVaultPage(route: Screen.Work, open: (Screen.Work) -> Unit, onBa
                     if (entries.isEmpty()) item {
                         Text(stringResource(R.string.file_manager_empty), Modifier.padding(vertical = 12.dp),
                             color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        if (entry == null && project == null && task == null) {
-                            HubRow(Glyphs.Notes, stringResource(R.string.vault_legacy)) {
-                                open(Screen.Work("runs", route.conversationId, target = "documents"))
-                            }
-                        }
                     }
                 }
             }
@@ -296,25 +442,22 @@ internal fun WorkVaultPage(route: Screen.Work, open: (Screen.Work) -> Unit, onBa
             }) {
                 VaultCheck(stringResource(R.string.workspace_device_files_new_folder), folder) { folder = it }
                 VaultField(R.string.workspace_page_name, name) { name = it }
-                if (!folder) VaultField(R.string.work_result, content, lines = 5) { content = it }
+                if (!folder) VaultField(R.string.vault_body, content, lines = 5) { content = it }
             }
         }
-        R.string.vault_collect -> WorkspacePicker(vault, parent, emptyList(), null, project, task, ::close, device = {
-            close()
-            importer.launch(arrayOf("*/*"))
-        })
-        R.string.vault_project -> WorkspacePicker(vault, parent, selected, route.extra, project, task, ::close)
-        R.string.vault_links -> VaultConnections(vault, entry!!, ::run, ::close)
         R.string.vault_projects -> Association(vault, selected, ::run, ::close)
-        R.string.vault_permissions -> Permissions(vault, entry!!, ::run, ::close)
-        R.string.vault_versions -> Versions(vault, entry!!, ::run, ::close) { id -> close(); show(entry.id, id) }
         R.string.vault_space -> SpaceDialog(vault, ::run, ::close)
-        R.string.vault_backup -> BackupDialog(vault, parent, project, ::run, ::close)
         R.string.workspace_device_files_move_rename -> {
             val item = checkNotNull(entry)
             var name by remember { mutableStateOf(item.name) }
             var destination by remember { mutableStateOf(item.parentId) }
-            VaultDialog(modal, ::close, confirm = { run { vault.move(item.id, destination, name.trim()) } }) {
+            val expanded = state.containsChatFolder(item.id) && !state.chatScope.containsAll(state.scopeAt(destination))
+            var future by remember(destination) { mutableStateOf(false) }
+            VaultDialog(modal, ::close, confirm = { run { vault.move(item.id, destination, name.trim(), expanded && future) } }) {
+                if (expanded) {
+                    Text(stringResource(R.string.vault_future_hint))
+                    VaultCheck(stringResource(R.string.vault_future), future) { future = it }
+                }
                 VaultField(R.string.workspace_page_name, name) { name = it }
                 VaultChoice(stringResource(R.string.work_documents), destination == null) { destination = null }
                 state.entries.filter { it.folder && state.visible(it) && state.ancestors(it.id).none { e -> e.id == item.id } }.forEach {
@@ -322,12 +465,13 @@ internal fun WorkVaultPage(route: Screen.Work, open: (Screen.Work) -> Unit, onBa
                 }
             }
         }
-        R.string.common_delete -> VaultDialog(modal, ::close, confirm = {
+        R.string.common_delete -> VaultDialog(modal, ::close, confirmText = stringResource(R.string.vault_delete_count, selected.size), confirm = {
             run {
                 selected.forEach { vault.trash(it.id, true) }
                 if (selection == null) onBack()
             }
         }) {
+            Text(stringResource(R.string.vault_delete_hint))
             selected.forEach { e ->
                 Text(e.name)
                 e.links.filter { it.propagateDelete }.forEach {
@@ -361,6 +505,7 @@ internal fun VaultDialog(
     title: Int,
     close: () -> Unit,
     confirm: (() -> Unit)? = null,
+    confirmText: String = stringResource(R.string.common_confirm),
     body: @Composable ColumnScope.() -> Unit,
 ) {
     AlertDialog(
@@ -372,7 +517,7 @@ internal fun VaultDialog(
             }
         },
         confirmButton = {
-            TextButton(onClick = confirm ?: close) { Text(stringResource(R.string.common_confirm)) }
+            TextButton(onClick = confirm ?: close) { Text(if (confirm == null) stringResource(R.string.back) else confirmText) }
         },
         dismissButton = if (confirm == null) null else {
             { TextButton(onClick = close) { Text(stringResource(R.string.common_cancel)) } }
@@ -434,7 +579,7 @@ private class Draft(val versionId: String, val start: Long, val end: Long, val t
 private fun ColumnScope.VaultDocument(
     vault: WorkVault, entry: VaultEntry, version: VaultVersion, fixed: Boolean, initialQuery: String,
     run: VaultAction, onProject: () -> Unit, onLinks: () -> Unit, onHistory: () -> Unit, external: () -> Unit,
-    more: @Composable () -> Unit,
+    onSend: (() -> Unit)?, onCurrent: () -> Unit,
 ) {
     val sourceOffset = if (fixed && initialQuery.startsWith("@byte:")) {
         initialQuery.removePrefix("@byte:").toLongOrNull()?.takeIf { it in 0L..version.size }
@@ -454,9 +599,11 @@ private fun ColumnScope.VaultDocument(
         try {
             if (offset == -1L) {
                 val match = vault.findText(version, initialQuery)
-                offset = ((match ?: 0L) - 8192L).coerceAtLeast(0)
+                offset = match ?: 0L
             } else {
-                page = vault.slice(version, offset.coerceAtMost(version.size))
+                page = withContext(Dispatchers.IO) {
+                    vault.blocks.page(version, offset.coerceAtMost((version.size - 1).coerceAtLeast(0)) / PAGE_SIZE)
+                }
             }
         } catch (e: CancellationException) {
             throw e
@@ -464,14 +611,8 @@ private fun ColumnScope.VaultDocument(
             unavailable = true
         }
     }
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Text(entry.name, Modifier.weight(1f), maxLines = 2, overflow = TextOverflow.Ellipsis,
-            style = MaterialTheme.typography.titleMedium)
-        TextButton(onClick = onHistory, enabled = editing == null) {
-            Text("v${entry.versions.indexOf(version) + 1} · " + stringResource(R.string.vault_versions))
-        }
-        if (editing == null) more()
-    }
+    val segment = offset.coerceIn(0, (version.size - 1).coerceAtLeast(0)) / PAGE_SIZE + 1
+    val total = ((version.size - 1).coerceAtLeast(0) / PAGE_SIZE) + 1
     val draft = editing
     val editor = draft?.text
     val loaded = page
@@ -500,10 +641,11 @@ private fun ColumnScope.VaultDocument(
     }
     val location = entry.links.firstOrNull { !fixed && it.mode == VaultMode.ORIGINAL }
     val description = if (location != null) stringResource(R.string.vault_original) + " · " + location.path
-        else stringResource(R.string.vault_local)
+        else Instant.ofEpochMilli(version.createdAt).toLocalDateTime().toString()
     Text(description + " · " + version.size.fileSizeToString(), style = MaterialTheme.typography.bodySmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant)
     if (editor != null) {
+        if (total > 1) Text(stringResource(R.string.vault_edit_part, segment, total))
         val same = loaded != null && draft.versionId == version.id && draft.start == loaded.start && draft.end == loaded.end
         if (!same && loaded != null) Text(stringResource(R.string.work_conflict), color = MaterialTheme.colorScheme.error)
         Row {
@@ -526,22 +668,28 @@ private fun ColumnScope.VaultDocument(
                 editing = Draft(version.id, loaded.start, loaded.end, TextFieldState(loaded.text))
             }
         }, modifier = Modifier.testTag("vault_edit")) { Text(stringResource(R.string.edit)) }
+        TextButton(onClick = onHistory) { Text(stringResource(R.string.vault_versions)) }
+        if (onSend != null) TextButton(onClick = onSend) { Text(stringResource(R.string.work_transfer)) }
+        if (fixed) TextButton(onClick = onCurrent) { Text(stringResource(R.string.board_history_current)) }
         TextButton(onClick = onProject) { Text(stringResource(R.string.vault_project)) }
         if (!fixed) TextButton(onClick = onLinks) { Text(stringResource(R.string.vault_links) + " · " + entry.links.size) }
     }
-    if (!fixed) entry.links.firstOrNull { it.pending }?.let {
-        Text(statusLabel(it) + " · " + it.path, Modifier.fillMaxWidth().clickable(onClick = onLinks).padding(vertical = 6.dp),
-            color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelLarge)
+    if (!fixed) (entry.attentionLinks.firstOrNull() ?: entry.links.firstOrNull { it.pending })?.let {
+        val label = if (it.status == LinkStatus.MISSING && it in entry.attentionLinks) stringResource(R.string.hub_unwritten)
+            else statusLabel(it)
+        Text(label + " · " + it.path, Modifier.fillMaxWidth().clickable(onClick = onLinks).padding(vertical = 6.dp),
+            color = if (it in entry.attentionLinks) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+            style = MaterialTheme.typography.labelLarge)
     }
     when {
         loaded != null -> {
             if (loaded.truncated) Row(verticalAlignment = Alignment.CenterVertically) {
-                IconButton(onClick = { offset = (loaded.start - 65536).coerceAtLeast(0L) }, enabled = loaded.start != 0L) {
-                    GlyphIcon(Glyphs.Previous, stringResource(R.string.chat_find_previous))
+                IconButton(onClick = { offset = (segment - 2) * PAGE_SIZE }, enabled = segment > 1) {
+                    GlyphIcon(Glyphs.Previous, stringResource(R.string.vault_prev_part))
                 }
-                Text("${loaded.start}–${loaded.end} / ${loaded.size} B", Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
-                IconButton(onClick = { offset = loaded.end }, enabled = loaded.end < loaded.size) {
-                    GlyphIcon(Glyphs.Next, stringResource(R.string.chat_find_next))
+                Text(stringResource(R.string.vault_segment, segment, total), Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
+                IconButton(onClick = { offset = segment * PAGE_SIZE }, enabled = segment < total) {
+                    GlyphIcon(Glyphs.Next, stringResource(R.string.vault_next_part))
                 }
             }
             SearchableText(loaded.text, query, { query = it }, "vault_text", scene = ReadingScene.PREVIEW)
@@ -587,7 +735,6 @@ private fun VaultImage(vault: WorkVault, entry: VaultEntry, version: VaultVersio
 private fun VaultTrash(vault: WorkVault, state: VaultState, run: VaultAction) {
     var purging by remember { mutableStateOf<List<VaultEntry>>(emptyList()) }
     val trash = state.entries.filter { it.trashed }
-    Text(stringResource(R.string.vault_trash), Modifier.padding(vertical = 12.dp), style = MaterialTheme.typography.titleMedium)
     LazyColumn {
         if (trash.isEmpty()) item { Text(stringResource(R.string.work_empty)) }
         items(trash, key = { it.id }) { e ->
@@ -600,7 +747,7 @@ private fun VaultTrash(vault: WorkVault, state: VaultState, run: VaultAction) {
             }
         }
     }
-    if (purging.isNotEmpty()) VaultDialog(R.string.vault_purge, { purging = emptyList() }, confirm = {
+    if (purging.isNotEmpty()) VaultDialog(R.string.vault_purge, { purging = emptyList() }, confirmText = stringResource(R.string.vault_purge), confirm = {
         val id = purging.first().id
         val outstanding = purging
         run {
@@ -610,8 +757,9 @@ private fun VaultTrash(vault: WorkVault, state: VaultState, run: VaultAction) {
     }) {
         purging.forEach { entry ->
             Text(entry.name + " · " + entry.versions.size + " " + stringResource(R.string.vault_versions))
-            entry.versions.forEachIndexed { i, v ->
-                Text("v${i + 1} " + v.label + " " + v.references.joinToString(), style = MaterialTheme.typography.bodySmall)
+            entry.versions.forEach { v ->
+                val references = if (v.references.isEmpty()) "" else " · " + stringResource(R.string.vault_references) + " " + v.references.size
+                Text(v.versionLabel() + " " + v.label + references, style = MaterialTheme.typography.bodySmall)
             }
             entry.links.forEach { Text(it.path) }
         }

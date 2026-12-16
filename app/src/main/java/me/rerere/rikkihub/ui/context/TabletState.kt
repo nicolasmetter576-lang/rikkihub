@@ -201,6 +201,7 @@ internal class TabletState(
     private val scope: CoroutineScope,
 ) {
     val board = TabletBoardHost()
+    val workChat get() = navigation.dropLastWhile { it is Screen.Work }.lastOrNull() as? Screen.Chat
     val activeChatId get() = (navigation.lastOrNull() as? Screen.Chat)?.id?.let(Uuid::parseOrNull)
     val page get() = session.stack.lastOrNull()
     val pin by derivedStateOf { session.preferences.pin }

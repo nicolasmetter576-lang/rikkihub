@@ -2071,6 +2071,7 @@
   <string name="setting_page_tools_placeholders">Плейсхолдеры: %1$s</string>
   <string name="setting_page_tools_execution_title">Выполнение вызовов инструментов</string>
   <string name="setting_page_tools_parallel">Выполнять вызовы инструментов параллельно</string>
+    <string name="wp_global_auto">По умолчанию запускать чаты при упоминании в задаче</string>
   <string name="setting_page_tools_parallel_desc">Независимые вызовы только для чтения и субагенты из одного ответа выполняются одновременно; вызовы, изменяющие файлы или состояние, по-прежнему выполняются по одному и по порядку.</string>
   <string name="setting_page_tools_max_parallel">Не более одновременных вызовов: %1$d</string>
   <string name="setting_page_tools_tool_parallel">Можно выполнять параллельно</string>

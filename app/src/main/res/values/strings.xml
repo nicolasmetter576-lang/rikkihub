@@ -2332,6 +2332,7 @@
   <string name="setting_page_tools_placeholders">Placeholders: %1$s</string>
   <string name="setting_page_tools_execution_title">Tool execution</string>
   <string name="setting_page_tools_parallel">Run tool calls in parallel</string>
+    <string name="wp_global_auto">Allow task mentions to start chats automatically by default</string>
   <string name="setting_page_tools_parallel_desc">Independent read-only calls and subagents in one reply run at the same time; calls that change files or state still run one at a time, in order.</string>
   <string name="setting_page_tools_max_parallel">Max concurrent calls: %1$d</string>
   <string name="setting_page_tools_tool_parallel">Can run in parallel</string>

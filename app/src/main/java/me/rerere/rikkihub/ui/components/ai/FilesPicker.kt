@@ -111,6 +111,7 @@ import me.rerere.rikkihub.data.datastore.findProvider
 import me.rerere.rikkihub.data.db.entity.WorkspaceEntity
 import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.data.model.Conversation
+import me.rerere.rikkihub.data.projects.ProjectStore
 import me.rerere.rikkihub.data.repository.WorkspaceRepository
 import me.rerere.rikkihub.ui.components.ui.ExtensionSelector
 import me.rerere.rikkihub.ui.context.LocalNavController
@@ -260,16 +261,21 @@ internal fun FilesPicker(
                 }
             }
         }
+        val projects by koinInject<ProjectStore>().state.collectAsStateWithLifecycle()
+        val chatId = conversation.id.toString()
+        val task = projects.member(chatId)?.let { projects.task(it.taskId) }
+        val projectAction = AttachmentAction(
+            HugeIcons.CheckList, if (task == null) R.string.hub_join else R.string.wp_view_task,
+            {
+                onDismiss()
+                navController.navigate(if (task == null) Screen.Work("projects", target = "join", extra = chatId)
+                    else Screen.Work("projects", target = "task", id = task.id))
+            }, testTag = "chat_more_join_task", taskName = task?.name,
+        )
         AttachmentGrid(
             actions = buildList {
                 if (isStewardView) {
-                    add(AttachmentAction(
-                        HugeIcons.CheckList, R.string.hub_join,
-                        {
-                            onDismiss()
-                            navController.navigate(Screen.Work("projects", target = "join", extra = conversation.id.toString()))
-                        }, testTag = "chat_more_join_task",
-                    ))
+                    add(projectAction)
                     onSendMaterial?.let {
                         add(AttachmentAction(HugeIcons.File02, R.string.collab_material, it, testTag = "chat_more_material"))
                     }
@@ -348,6 +354,7 @@ internal fun FilesPicker(
                     }
                 }
                 add(AttachmentAction(HugeIcons.TextFont, R.string.reading_appearance, onOpenReading, testTag = "chat_more_reading"))
+                if (!isStewardView) add(projectAction)
             }
         )
 
@@ -705,6 +712,7 @@ private class AttachmentAction(
     val checked: Boolean? = null,
     val enabled: Boolean = true,
     val testTag: String? = null,
+    val taskName: String? = null,
 )
 
 private const val ATTACHMENT_GRID_COLUMNS = 5
@@ -819,18 +827,19 @@ private fun AttachmentTile(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(5.dp),
         ) {
-            val glyph = Glyphs.moreByLabel[action.label]
+            val glyph = if (action.label == R.string.wp_view_task || action.label == R.string.hub_join)
+                Glyphs.Work else Glyphs.moreByLabel[action.label]
             if (glyph != null) GlyphIcon(glyph, null, tint = contentColor, size = 24.dp)
             else Icon(action.icon, null, Modifier.size(24.dp), contentColor)
-            val reading = action.label == R.string.reading_appearance
+            val wrap = action.label == R.string.reading_appearance || action.label == R.string.hub_join || action.taskName != null
             Text(
-                text = stringResource(action.label),
+                text = if (action.taskName == null) stringResource(action.label) else stringResource(action.label, action.taskName),
                 color = contentColor,
                 style = MaterialTheme.typography.labelMedium.copy(lineHeight = 15.sp),
                 // 五个并排时较长的译文放不下，自动缩小字号
                 autoSize = TextAutoSize.StepBased(minFontSize = 9.5.sp, maxFontSize = 12.sp),
-                maxLines = if (reading) 2 else 1,
-                softWrap = reading,
+                maxLines = if (wrap) 2 else 1,
+                softWrap = wrap,
                 textAlign = TextAlign.Center,
                 overflow = TextOverflow.Ellipsis,
             )

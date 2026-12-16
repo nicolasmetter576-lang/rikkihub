@@ -2071,6 +2071,7 @@
   <string name="setting_page_tools_placeholders">預留位置：%1$s</string>
   <string name="setting_page_tools_execution_title">工具呼叫執行</string>
   <string name="setting_page_tools_parallel">並行執行工具呼叫</string>
+    <string name="wp_global_auto">預設允許任務留言中的 \@ 自動啟動對話</string>
   <string name="setting_page_tools_parallel_desc">一次回覆裡互不相依的唯讀呼叫和子代理同時執行；修改檔案或狀態的呼叫仍按順序逐一執行。</string>
   <string name="setting_page_tools_max_parallel">同時執行上限：%1$d</string>
   <string name="setting_page_tools_tool_parallel">可並行執行</string>

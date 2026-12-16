@@ -12,6 +12,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -21,6 +22,10 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.repeatOnLifecycle
+import kotlin.uuid.Uuid
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import me.rerere.rikkihub.R
@@ -28,7 +33,15 @@ import me.rerere.rikkihub.Screen
 import me.rerere.rikkihub.data.projects.*
 import me.rerere.rikkihub.data.repository.ConversationRepository
 import me.rerere.rikkihub.data.vault.WorkVault
+import me.rerere.rikkihub.data.vault.LinkStatus
+import me.rerere.rikkihub.service.ChatService
+import me.rerere.rikkihub.ui.components.ui.DropdownMenu
 import me.rerere.rikkihub.ui.context.LocalNavController
+import me.rerere.rikkihub.ui.pages.work.WorkHeading
+import me.rerere.rikkihub.ui.pages.work.WorkOrganize
+import me.rerere.rikkihub.ui.pages.work.LocalWorkLeaveGuard
+import me.rerere.rikkihub.ui.pages.work.LocalWorkActive
+import me.rerere.rikkihub.ui.pages.work.LocalWorkWide
 import me.rerere.rikkihub.ui.pages.work.HubHeading
 import me.rerere.rikkihub.ui.pages.work.HubRow
 import me.rerere.rikkihub.ui.theme.GlyphIcon
@@ -42,6 +55,7 @@ internal class ProjectView(
     val state: ProjectState,
     val open: (Screen.Work) -> Unit,
     val back: () -> Unit,
+    val undoEnd: (ProjectHistory) -> Unit,
     val perform: (suspend () -> Unit) -> Unit,
 ) {
     fun show(target: String, id: String? = null, extra: String? = null) =
@@ -61,7 +75,8 @@ internal fun ProjectPane(
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     var running by remember { mutableStateOf(false) }
-    val page = ProjectView(route, current, store, state, open, onBack) { action ->
+    val feedback = remember { SnackbarHostState() }
+    fun perform(action: suspend () -> Unit) {
         if (!running) scope.launch {
             running = true
             try {
@@ -75,6 +90,19 @@ internal fun ProjectPane(
             }
         }
     }
+    val page = ProjectView(route, current, store, state, open, onBack, { h ->
+        scope.launch {
+            feedback.currentSnackbarData?.dismiss()
+            val result = feedback.showSnackbar(
+                context.getString(R.string.wp_ended), context.getString(R.string.history_page_undo),
+                duration = SnackbarDuration.Short,
+            )
+            if (result == SnackbarResult.ActionPerformed) perform {
+                store.restore(h, h.post.revision + 1)
+                Toast.makeText(context, R.string.wp_restored, Toast.LENGTH_SHORT).show()
+            }
+        }
+    }, ::perform)
     val loaded by produceState(false, store) { store.ready(); value = true }
     if (!loaded) return
     if (error != null) {
@@ -88,7 +116,8 @@ internal fun ProjectPane(
     val project = state.projects.find { it.id == route.id }
     val member = state.member(route.id.orEmpty())
     val post = state.posts.find { it.id == route.id }
-    with(page) {
+    Box(Modifier.fillMaxSize()) {
+      with(page) {
         when (route.target) {
             null -> ProjectList()
             "project" -> if (project != null) ProjectDetails(project) else Missing()
@@ -103,19 +132,68 @@ internal fun ProjectPane(
             "createMember" -> if (task != null) NewChats(task) else Missing()
             "books" -> if (project != null) ProjectDirectory(project) else Missing()
             "board", "read" -> if (task != null) TaskBoard(task) else Missing()
-            "post" -> if (post != null) PostPage(post) else Missing()
+            "post" -> when {
+                post == null -> Missing()
+                LocalWorkWide.current && post.active -> PostPage(post)
+                else -> TaskBoard(state.task(post.taskId), post.id)
+            }
             "history" -> if (task != null) BoardHistory(task) else Missing()
             "write" -> if (task != null) PostForm(task, null) else Missing()
             "editPost" -> if (post != null) PostForm(state.task(post.taskId), post) else Missing()
             "settings" -> if (task != null) RulesForm(task) else Missing()
             else -> Missing()
         }
+      }
+      SnackbarHost(feedback, Modifier.align(Alignment.BottomCenter))
     }
 }
 
 @Composable
 private fun Missing() {
     Text(stringResource(R.string.wp_unavailable), Modifier.padding(16.dp))
+}
+
+@Composable
+internal fun ProjectView.FormBack(dirty: Boolean): () -> Unit {
+    val guard = LocalWorkLeaveGuard.current
+    var pending by remember { mutableStateOf<(() -> Unit)?>(null) }
+    val intercept: (() -> Unit) -> Unit = remember { { proceed -> pending = proceed } }
+    if (LocalWorkActive.current && dirty) {
+        DisposableEffect(guard) {
+            guard.beforeLeave = intercept
+            onDispose { if (guard.beforeLeave === intercept) guard.beforeLeave = null }
+        }
+    }
+    pending?.let { proceed ->
+        AlertDialog(
+            onDismissRequest = { pending = null },
+            title = { Text(stringResource(R.string.work_unsaved)) },
+            confirmButton = { SmallAction(R.string.workspace_editor_discard) { pending = null; proceed() } },
+            dismissButton = { SmallAction(R.string.cancel) { pending = null } },
+        )
+    }
+    return {
+        if (guard.beforeLeave === intercept) guard.beforeLeave = null
+        back()
+    }
+}
+
+@Composable
+internal fun ProjectMenu(vararg choices: Pair<Int, () -> Unit>?, creating: Boolean = false) {
+    var expanded by remember { mutableStateOf(false) }
+    Box {
+        IconButton({ expanded = true }) {
+            GlyphIcon(if (creating) Glyphs.More else Glyphs.Actions, stringResource(R.string.more_options))
+        }
+        DropdownMenu(expanded, { expanded = false }) {
+            choices.filterNotNull().forEach { (label, action) ->
+                DropdownMenuItem(text = { Text(stringResource(label)) }, onClick = {
+                    expanded = false
+                    action()
+                })
+            }
+        }
+    }
 }
 
 @Composable
@@ -175,7 +253,7 @@ internal fun <T> ProjectPicker(
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Text(stringResource(label), style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Text(options.find { it.first == selected }?.second.orEmpty(), Modifier.weight(1f),
+        Text(options.find { it.first == selected }?.second ?: stringResource(R.string.wp_select), Modifier.weight(1f),
             style = MaterialTheme.typography.bodyMedium, maxLines = 3, overflow = TextOverflow.Ellipsis)
         GlyphIcon(Glyphs.Expand, null, size = 16.dp)
     }
@@ -250,7 +328,15 @@ private fun ProjectView.TaskLink(task: ProjectTask) {
 @Composable
 private fun ProjectView.ProjectList() {
     var tab by rememberSaveable { mutableIntStateOf(0) }
-    val titles = listOf(R.string.hub_projects, R.string.hub_tasks, R.string.hub_archive)
+    val titles = listOf(R.string.wp_by_project, R.string.wp_all_tasks, R.string.hub_archive)
+    WorkHeading(stringResource(R.string.hub_projects)) {
+        ProjectMenu(
+            R.string.wp_new_project to { show("newProject") },
+            R.string.wp_new_task to { show("newTask") },
+            R.string.hub_join to { show("join") },
+            creating = true,
+        )
+    }
     val projects = state.projects.filter { it.archived == (tab == 2) }
         .sortedWith(compareByDescending<WorkProject> { it.pinned }.thenByDescending { it.updatedAt })
     val tasks = state.tasks.filter { it.archived == (tab == 2) }
@@ -259,11 +345,6 @@ private fun ProjectView.ProjectList() {
         item {
             Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 titles.forEachIndexed { i, text -> FilterChip(tab == i, { tab = i }, { Text(stringResource(text)) }) }
-            }
-            if (tab != 2) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                SmallAction(R.string.wp_new_project) { show("newProject") }
-                if (projects.isNotEmpty()) SmallAction(R.string.wp_new_task) { show("newTask", projects.first().id) }
-                SmallAction(R.string.hub_join) { show("join") }
             }
         }
         if (tab != 1) items(projects, key = { it.id }) { project ->
@@ -286,8 +367,8 @@ private fun ProjectView.ProjectList() {
             items(shown, key = { it.id }) { TaskLink(it) }
         }
         if (projects.isEmpty() && tasks.isEmpty()) item {
-            Text(stringResource(if (tab == 2) R.string.wp_empty_history else R.string.wp_intro),
-                Modifier.padding(vertical = 16.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (tab == 2) Text(stringResource(R.string.wp_empty_history))
+            else SmallAction(R.string.wp_new_project) { show("newProject") }
         }
     }
 }
@@ -295,11 +376,15 @@ private fun ProjectView.ProjectList() {
 @Composable
 private fun ProjectView.ProjectDetails(project: WorkProject) {
     val tasks = state.tasks.filter { it.projectId == project.id }
+    WorkHeading(project.name) {
+        WorkOrganize(route) { organize ->
+            ProjectMenu(R.string.wp_edit_project to { show("editProject", project.id) }, R.string.hub_organize to organize)
+        }
+    }
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(14.dp, 6.dp)) {
         item {
-            ProjectHeader(project.name) { SmallAction(R.string.edit) { show("editProject", project.id) } }
             if (project.description.isNotBlank()) Text(project.description)
-            HubRow(Glyphs.Notes, stringResource(R.string.wp_directory), stringResource(R.string.wp_structure)) { show("books", project.id) }
+            HubRow(Glyphs.Notes, stringResource(R.string.wp_project_directory), stringResource(R.string.wp_structure)) { show("books", project.id) }
             ProjectHeader(if (tasks.isEmpty()) stringResource(R.string.wp_no_tasks) else
                 stringResource(R.string.wp_tasks_count, tasks.count { it.status == ProjectStatus.COMPLETED }, tasks.size)) {
                 SmallAction(R.string.wp_new_task) { show("newTask", project.id) }
@@ -307,7 +392,7 @@ private fun ProjectView.ProjectDetails(project: WorkProject) {
         }
         items(tasks, key = { it.id }) { TaskLink(it) }
         item {
-            if (tasks.isNotEmpty()) SmallAction(R.string.hub_join) { show("join", tasks.first().id) }
+            SmallAction(R.string.wp_add_existing) { show("join", project.id) }
             RelatedFiles(projectId = project.id)
         }
     }
@@ -319,50 +404,150 @@ private fun ProjectView.TaskDetails(task: ProjectTask) {
     val people = state.team(task.id)
     val board = state.board(task.id)
     val count = board.count { it.kind == PostKind.HANDOFF }
+    val new = board.count(state::unread)
+    val reviewing = task.status == ProjectStatus.REVIEW || task.requestedBy != null
+    val completed = task.status == ProjectStatus.COMPLETED
+    val done = people.count { it.status == ProjectStatus.COMPLETED }
+    var changing by remember { mutableStateOf(false) }
+    var progress by rememberSaveable { mutableStateOf<String?>(null) }
+    WorkHeading(task.name, parent.name) {
+        WorkOrganize(route) { organize ->
+            ProjectMenu(
+                R.string.wp_edit_task to { show("editTask", task.id) },
+                R.string.wp_project to { show("project", parent.id) },
+                if (reviewing) null else (if (completed) R.string.wp_reopen else R.string.wp_accept) to {
+                    perform { store.accept(task.id, completed) }
+                },
+                R.string.wp_rules to { show("settings", task.id) },
+                R.string.hub_organize to organize,
+            )
+        }
+    }
+    progress?.let { draft ->
+        AlertDialog(
+            onDismissRequest = { progress = null },
+            text = { ProjectField(R.string.wp_progress, draft, 2) { progress = it } },
+            confirmButton = { SmallAction(R.string.wp_save) {
+                perform { store.saveProgress(task.id, draft.trim()); progress = null }
+            } },
+            dismissButton = { SmallAction(R.string.cancel) { progress = null } },
+        )
+    }
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(14.dp, 6.dp)) {
         item {
-            ProjectHeader(task.name) { SmallAction(R.string.edit) { show("editTask", task.id) } }
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-                TextButton({ show("project", parent.id) }) { Text(parent.name) }
-                ProgressLabel(task.status)
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Box {
+                    if (completed) ProgressLabel(task.status) else {
+                        Row(
+                            Modifier.clip(MaterialTheme.shapes.small).clickable { changing = true }.padding(vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            ProgressLabel(task.status)
+                            GlyphIcon(Glyphs.Expand, stringResource(R.string.hub_status), size = 16.dp)
+                        }
+                        DropdownMenu(changing, { changing = false }) {
+                            ProjectStatus.entries.filterNot { it == ProjectStatus.COMPLETED }.forEach { status ->
+                                DropdownMenuItem(text = { Text(status.label()) }, onClick = {
+                                    changing = false
+                                    perform { store.setStatus(task.id, status) }
+                                })
+                            }
+                        }
+                    }
+                }
+                TextButton({ progress = task.progress }, modifier = Modifier.weight(1f)) {
+                    Text(task.progress.ifBlank { stringResource(R.string.wp_progress) }, Modifier.weight(1f, fill = false))
+                    GlyphIcon(Glyphs.Manage, stringResource(R.string.edit), size = 15.dp)
+                }
             }
             if (task.description.isNotBlank()) Text(task.description, style = MaterialTheme.typography.bodyMedium)
-            if (task.progress.isNotBlank()) Text(task.progress, style = MaterialTheme.typography.bodyMedium)
-            ProgressMeter(task.done, task.total)
-            if (task.requestedBy != null) Text(stringResource(R.string.hub_review), color = MaterialTheme.colorScheme.tertiary)
-            HubRow(Glyphs.Notes, stringResource(R.string.wp_directory),
-                stringResource(R.string.wp_counts, board.count { it.kind == PostKind.GUIDE }, count)) { show("board", task.id) }
-            ProjectHeader(if (people.isEmpty()) stringResource(R.string.wp_no_chats) else
-                stringResource(R.string.wp_members_count, people.count { it.status == ProjectStatus.COMPLETED }, people.size)) {
+            if (task.done != null && task.total != null && task.progress.isBlank()) ProgressMeter(task.done, task.total)
+            if (reviewing) {
+                val requester = people.find { it.id == task.requestedBy }
+                val reason = when {
+                    requester != null -> stringResource(R.string.wp_requested, requester.signature)
+                    people.isNotEmpty() && done == people.size -> stringResource(R.string.wp_all_done, done)
+                    else -> stringResource(R.string.hub_review)
+                }
+                Text(reason, color = MaterialTheme.colorScheme.tertiary, style = MaterialTheme.typography.bodyMedium)
+                FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    SmallAction(R.string.wp_defer) { perform { store.deferReview(task) } }
+                    Button({ perform { store.accept(task.id, false) } }, shape = MaterialTheme.shapes.small) {
+                        Text(stringResource(R.string.wp_accept))
+                    }
+                }
+            }
+            HubRow(Glyphs.Notes, stringResource(R.string.wp_directory), when {
+                new > 0 -> stringResource(R.string.wp_updates, new)
+                board.isEmpty() -> ""
+                else -> stringResource(R.string.wp_counts, board.count { it.kind == PostKind.GUIDE }, count)
+            }) { show("board", task.id) }
+            FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                Text(
+                    if (people.isEmpty()) stringResource(R.string.hub_chats)
+                    else stringResource(R.string.wp_members_count, done, people.size),
+                    Modifier.padding(vertical = 13.dp), style = MaterialTheme.typography.labelLarge,
+                )
                 SmallAction(R.string.wp_new_chat) { show("createMember", task.id) }
+                SmallAction(R.string.wp_add_existing) { show("join", task.id) }
             }
         }
         items(people, key = { it.id }) { member ->
-            HubRow(Glyphs.Prompt, member.signature, member.progress.ifBlank { member.duty }, { ProgressLabel(member.status) }) {
-                show("member", member.conversationId)
-            }
+            val tool = awaitingTool(member)
+            val nav = LocalNavController.current
+            val mentions = board.filter { post -> post.mentions.any { it.memberId == member.id && it.needsApproval } }
+            HubRow(
+                Glyphs.Prompt, member.signature,
+                if (tool) stringResource(R.string.wp_busy) else member.progress.ifBlank { member.duty },
+                trailing = {
+                    when {
+                        tool -> SmallAction(R.string.wp_handle) { nav.navigate(Screen.Chat(member.conversationId)) }
+                        mentions.size == 1 -> SmallAction(R.string.wp_needs_approval) { show("post", mentions.single().id) }
+                        mentions.isNotEmpty() -> Text(stringResource(R.string.wp_needs_approval))
+                        else -> ProgressLabel(member.status)
+                    }
+                },
+            ) { show("member", member.conversationId) }
         }
-        item {
-            val completed = task.status == ProjectStatus.COMPLETED
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                SmallAction(R.string.hub_join) { show("join", task.id) }
-                SmallAction(if (completed) R.string.wp_reopen else R.string.wp_accept) { perform { store.accept(task.id, completed) } }
+        item { RelatedFiles(taskId = task.id) }
+    }
+}
+
+@Composable
+internal fun ProjectView.awaitingTool(member: ProjectMember): Boolean {
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val chat = koinInject<ChatService>()
+    val pending by produceState(false, member.id, lifecycle) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            chat.getGenerationJobStateFlow(Uuid.parse(member.conversationId)).collect {
+                value = store.awaitingTool(member)
             }
-            RelatedFiles(taskId = task.id)
         }
     }
+    return pending
 }
 
 @Composable
 private fun ProjectView.RelatedFiles(projectId: String? = null, taskId: String? = null) {
     val vault by koinInject<WorkVault>().state.collectAsStateWithLifecycle()
-    val entries = vault.related(projectId, taskId)
+    val entries = vault.related(projectId, taskId).sortedByDescending { it.attentionLinks.isNotEmpty() }
     val target = if (taskId == null) "project" else "task"
     val route = Screen.Work("vault", target = target, id = taskId ?: projectId)
     ProjectHeader(stringResource(R.string.wp_files)) { SmallAction(R.string.wp_manage) { open(route) } }
     entries.take(6).forEach { entry ->
-        HubRow(Glyphs.File, entry.name, vault.path(entry.id)) {
-            open(Screen.Work("vault", target = "entry", id = entry.id))
+        val link = entry.attentionLinks.singleOrNull()
+        val compare = link?.status == LinkStatus.CONFLICT && link.incoming != null
+        HubRow(if (entry.folder) Glyphs.File else Glyphs.Document, entry.name, vault.path(entry.id), trailing = {
+            if (entry.attentionLinks.isNotEmpty()) Text(
+                stringResource(if (compare) R.string.wp_compare else R.string.wp_handle),
+                style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.tertiary,
+            )
+        }) {
+            when {
+                compare -> open(Screen.Work("vault", target = "conflict", id = entry.id, extra = link.id))
+                entry.attentionLinks.isNotEmpty() -> open(Screen.Work("vault", target = "connections", id = entry.id))
+                else -> open(Screen.Work("vault", target = "entry", id = entry.id))
+            }
         }
     }
 }
@@ -372,24 +557,70 @@ private fun ProjectView.MemberDetails(member: ProjectMember) {
     val nav = LocalNavController.current
     val repo = koinInject<ConversationRepository>()
     val id = member.conversationId
+    val context = LocalContext.current
+    val task = state.task(member.taskId)
     val title by produceState("", id) { value = repo.getActiveConversationSummaries(listOf(id))[id]?.title.orEmpty() }
+    val message = store.initialText(member.brief, member.duty)
+    val tool = awaitingTool(member)
+    var resend by rememberSaveable { mutableStateOf(false) }
+    var leave by rememberSaveable { mutableStateOf(false) }
+    fun start() = perform {
+        val result = store.start(member)
+        Toast.makeText(context, if (result == DeliveryState.AWAKE) R.string.wp_awake else R.string.wp_queued, Toast.LENGTH_SHORT).show()
+    }
+    WorkHeading(member.signature, task.name) {
+        ProjectMenu(
+            R.string.edit to { show("editMember", id) },
+            if (member.initialSent) R.string.wp_resend to { resend = true } else null,
+            R.string.wp_move to { show("join", extra = id) },
+            R.string.wp_leave to { leave = true },
+        )
+    }
+    if (resend) AlertDialog(
+        onDismissRequest = { resend = false }, title = { Text(stringResource(R.string.wp_resend)) },
+        text = { Text(message, Modifier.verticalScroll(rememberScrollState())) },
+        confirmButton = { SmallAction(R.string.wp_resend) { resend = false; start() } },
+        dismissButton = { SmallAction(R.string.cancel) { resend = false } },
+    )
+    if (leave) AlertDialog(
+        onDismissRequest = { leave = false }, title = { Text(stringResource(R.string.wp_leave)) },
+        text = { Text(stringResource(R.string.wp_move_notice)) },
+        confirmButton = { SmallAction(R.string.wp_leave) {
+            leave = false
+            perform {
+                store.assign(null, mapOf(id to member.signature), mapOf(id to member.id),
+                    mapOf(id to (member.generation to checkNotNull(member.chatCreatedAt))))
+                back()
+            }
+        } },
+        dismissButton = { SmallAction(R.string.cancel) { leave = false } },
+    )
     ProjectForm {
-        ProjectHeader(member.signature) { SmallAction(R.string.edit) { show("editMember", id) } }
         HubRow(Glyphs.Prompt, title.ifBlank { member.signature }, stringResource(R.string.wp_open_chat)) {
             nav.navigate(Screen.Chat(id))
         }
         if (member.duty.isNotEmpty()) Text(member.duty)
-        if (member.brief.isNotEmpty()) Text(member.brief, style = MaterialTheme.typography.bodyMedium)
         ProgressLabel(member.status)
         if (member.progress.isNotEmpty()) Text(member.progress)
         ProgressMeter(member.done, member.total)
-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            Button({ perform { store.start(member) } }) { Text(stringResource(R.string.wp_start)) }
-            SmallAction(R.string.wp_move) { show("join", member.taskId, id) }
+        if (tool) HubRow(Glyphs.AssistantTools, stringResource(R.string.wp_busy), stringResource(R.string.wp_handle)) {
+            nav.navigate(Screen.Chat(id))
         }
-        HubRow(Glyphs.Work, state.task(member.taskId).name) { show("task", member.taskId) }
-        HubRow(Glyphs.Notes, stringResource(R.string.wp_directory)) { show("board", member.taskId) }
-        HubRow(Glyphs.Context, stringResource(R.string.hub_context)) { open(Screen.Work("context", id, "local")) }
+        state.board(task.id).filter { p -> p.mentions.any { it.memberId == member.id && it.needsApproval } }.forEach { post ->
+            HubRow(Glyphs.Notes, post.title, stringResource(R.string.wp_needs_approval)) { show("post", post.id) }
+        }
+        if (!member.initialSent) {
+            Text(stringResource(R.string.wp_brief), style = MaterialTheme.typography.labelMedium)
+            Text(message, style = MaterialTheme.typography.bodyMedium)
+            Button(onClick = ::start, enabled = !tool) { Text(stringResource(R.string.wp_start)) }
+        } else if (member.brief.isNotBlank()) Text(member.brief, style = MaterialTheme.typography.bodyMedium)
+        HubRow(Glyphs.Work, task.name) { show("task", task.id) }
+        HubRow(Glyphs.Notes, stringResource(R.string.wp_directory)) { show("board", task.id) }
+        HubRow(Glyphs.File, stringResource(R.string.wp_files)) { open(Screen.Work("vault", id, "local")) }
         HubRow(Glyphs.Companion, stringResource(R.string.hub_runs)) { open(Screen.Work("runs", id, "local")) }
+        HubRow(Glyphs.Context, stringResource(R.string.wp_actual)) { open(Screen.Work("context", id, "local")) }
+        HubRow(Glyphs.AssistantTools, stringResource(R.string.wp_readable, member.signature)) {
+            show("read", task.id, member.id)
+        }
     }
 }

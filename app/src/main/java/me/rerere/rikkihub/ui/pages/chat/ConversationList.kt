@@ -55,6 +55,13 @@ import androidx.compose.ui.unit.dp
 import androidx.paging.compose.LazyPagingItems
 import androidx.paging.compose.itemKey
 import me.rerere.rikkihub.R
+import me.rerere.rikkihub.Screen
+import me.rerere.rikkihub.data.projects.ProjectStore
+import me.rerere.rikkihub.ui.context.LocalNavController
+import me.rerere.rikkihub.ui.theme.GlyphIcon
+import me.rerere.rikkihub.ui.theme.Glyphs
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import org.koin.compose.koinInject
 import me.rerere.rikkihub.data.model.Conversation
 import me.rerere.rikkihub.data.datastore.ConversationSortOrder
 import me.rerere.rikkihub.ui.theme.extendColors
@@ -322,6 +329,10 @@ private fun ConversationItem(
                 expanded = showDropdownMenu,
                 onDismissRequest = { showDropdownMenu = false },
             ) {
+                val nav = LocalNavController.current
+                val projects by koinInject<ProjectStore>().state.collectAsStateWithLifecycle()
+                val id = conversation.id.toString()
+                val task = projects.member(id)?.let { projects.task(it.taskId) }
                 if (onStartSelection != null) {
                     DropdownMenuItem(
                         text = { Text(stringResource(R.string.media_creation_page_select)) },
@@ -363,6 +374,17 @@ private fun ConversationItem(
                     }
                 )
 
+                DropdownMenuItem(
+                    text = {
+                        Text(if (task == null) stringResource(R.string.hub_join) else stringResource(R.string.wp_view_task, task.name))
+                    },
+                    leadingIcon = { GlyphIcon(Glyphs.Work, null) },
+                    onClick = {
+                        showDropdownMenu = false
+                        nav.navigate(if (task == null) Screen.Work("projects", target = "join", extra = id)
+                            else Screen.Work("projects", target = "task", id = task.id))
+                    },
+                )
                 DropdownMenuItem(
                     text = {
                         Text(stringResource(R.string.chat_page_move_to_assistant))

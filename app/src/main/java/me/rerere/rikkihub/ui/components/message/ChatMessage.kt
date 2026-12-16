@@ -110,6 +110,10 @@ import me.rerere.rikkihub.data.board.StewardRecord
 import me.rerere.rikkihub.data.ai.qubagu.qubaguRecords
 import me.rerere.rikkihub.data.ai.tavern.ActivationRecord
 import me.rerere.rikkihub.Screen
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import me.rerere.rikkihub.data.projects.ProjectStore
+import me.rerere.rikkihub.data.projects.ProjectTurn
+import org.koin.compose.koinInject
 import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.data.model.MessageNode
 import me.rerere.rikkihub.data.repository.memoryId
@@ -237,6 +241,7 @@ fun ChatMessage(
     val diceResults = remember(message.parts, message.role) { DiceRecord.of(message) }
     val diceActions = LocalDiceActions.current
     var showDice by remember { mutableStateOf(false) }
+    val projectTurn = remember(message) { ProjectTurn.of(message) }
     val stewardLetters = remember(message.parts, message.role) { StewardRecord.of(message)?.letters.orEmpty() }
     var showTitleEditor by remember { mutableStateOf(false) }
     val navController = LocalNavController.current
@@ -247,7 +252,7 @@ fun ChatMessage(
         horizontalAlignment = if (message.role == MessageRole.USER) Alignment.End else Alignment.Start,
         verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
-        if (!message.parts.isEmptyUIMessage() || message.stopReason != null) {
+        if (projectTurn == null && (!message.parts.isEmptyUIMessage() || message.stopReason != null)) {
             CompositionLocalProvider(LocalContentColor provides (LocalReadingColors.current?.ink ?: LocalContentColor.current)) {
                 Row(
                     modifier = Modifier
@@ -272,7 +277,9 @@ fun ChatMessage(
             }
         }
         ProvideTextStyle(textStyle) {
-            MessagePartsBlock(
+            if (projectTurn != null) {
+                ProjectTurnCard(projectTurn, message.parts.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text })
+            } else MessagePartsBlock(
                 assistant = assistant,
                 role = message.role,
                 parts = message.parts,
@@ -528,6 +535,62 @@ private fun CollapsibleUserText(content: @Composable () -> Unit) {
                     .clickable { expanded = !expanded }
                     .padding(horizontal = 4.dp, vertical = 4.dp),
             )
+        }
+    }
+}
+
+@Composable
+private fun ProjectTurnCard(turn: ProjectTurn, text: String) {
+    val nav = LocalNavController.current
+    val state by koinInject<ProjectStore>().state.collectAsStateWithLifecycle()
+    val task = state.tasks.firstOrNull { it.id == turn.taskId }
+    var raw by rememberSaveable(turn) { mutableStateOf(false) }
+    Surface(
+        shape = MaterialTheme.shapes.medium,
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                GlyphIcon(Glyphs.Work, null)
+                val label = if (turn.posts.isEmpty()) R.string.hub_start_card else R.string.hub_board_card
+                Text(
+                    listOf(stringResource(label), turn.taskName).filter { it.isNotBlank() }.joinToString(" · "),
+                    modifier = Modifier.weight(1f).clickable(enabled = task != null) {
+                        nav.navigate(Screen.Work("projects", target = "task", id = turn.taskId))
+                    },
+                    style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary,
+                )
+                TextButton(onClick = { raw = !raw }) {
+                    Text(stringResource(if (raw) R.string.code_block_collapse else R.string.hub_original_content))
+                }
+            }
+            if (turn.posts.isEmpty() && !raw) {
+                Text(text, style = MaterialTheme.typography.bodyMedium, maxLines = 3, overflow = TextOverflow.Ellipsis)
+            }
+            for (post in turn.posts) {
+                val current = state.posts.find { it.id == post.id && it.taskId == turn.taskId }
+                val handled = current?.active == false && state.processed(turn.taskId).any { it.post.id == post.id }
+                val available = current?.active == true || handled
+                val status = when {
+                    handled -> stringResource(R.string.work_processed)
+                    current == null || !current.active -> stringResource(R.string.wp_unavailable)
+                    current.revision != post.revision -> stringResource(R.string.hub_later_edit)
+                    else -> null
+                }
+                Row(
+                    Modifier.fillMaxWidth().clickable(enabled = available) {
+                        nav.navigate(Screen.Work("projects", target = "post", id = post.id))
+                    }.padding(vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    val sender = post.author.ifBlank { stringResource(R.string.wp_user) }
+                    Text(listOfNotNull(post.number.ifBlank { null }, post.title, sender, status).joinToString(" · "), Modifier.weight(1f),
+                        style = MaterialTheme.typography.bodyMedium)
+                    if (available) GlyphIcon(Glyphs.Forward, null, size = 16.dp)
+                }
+            }
+            if (raw) SelectionContainer { Text(text, style = MaterialTheme.typography.bodySmall) }
         }
     }
 }

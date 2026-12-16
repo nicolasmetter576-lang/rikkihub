@@ -186,6 +186,7 @@ A path reads: Einstellungen › <page> › <item>. `##` headings are the groups 
 - Agent-Skills
 - Tools
   - Tool-Aufrufe parallel ausführen
+  - Chats bei Erwähnungen in Aufgaben standardmäßig automatisch starten
   - Assistenz oder Koordination um Hilfe bitten
   - Aufgaben und Nachrichten koordinieren
   - Fachkraft aufrufen

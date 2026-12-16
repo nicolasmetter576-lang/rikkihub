@@ -1627,7 +1627,11 @@ private fun ChatPageContent(
                         onCopy = boardCopy,
                         onBoundsChange = onBoardDockBoundsChange,
                     )
-                    WorkStrip(tasks, onOpen = { showWork = true }, onStop = ::stopWork, onTree = { treeRoot = it })
+                    WorkStrip(
+                        tasks, conversation.id.toString(), onOpen = { showWork = true },
+                        onStop = ::stopWork, onTree = { treeRoot = it },
+                        onPost = { navController.navigate(Screen.Work("projects", target = "post", id = it)) },
+                    )
                     SpecialistMemoryReviews(conversation.id.toString())
                     if (stewardViewActive) {
                         val activity = boardSteward.activity.collectAsStateWithLifecycle().value[stewardKey]

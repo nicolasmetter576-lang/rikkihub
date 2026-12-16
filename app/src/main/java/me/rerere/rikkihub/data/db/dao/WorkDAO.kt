@@ -148,6 +148,9 @@ interface WorkDAO {
     @Query("SELECT * FROM work_version WHERE id = :id AND kind != 'STAGING'")
     suspend fun version(id: String): WorkVersion?
 
+    @Query("SELECT * FROM work_version WHERE id = :id AND kind IN ('DOCUMENT', 'VAULT')")
+    fun observeDocument(id: String): Flow<List<WorkVersion>>
+
     @Query("SELECT MAX(version) FROM work_version WHERE document_id = :documentId")
     suspend fun latest(documentId: String): Int?
 
@@ -177,6 +180,13 @@ interface WorkDAO {
 
     @Query("SELECT EXISTS(SELECT 1 FROM work_reference WHERE conversation_id = :conversationId AND version_id = :id)")
     suspend fun accessible(conversationId: String, id: String): Boolean
+
+    @Query("SELECT DISTINCT version_id FROM work_reference")
+    suspend fun referencedVersions(): List<String>
+
+    @Query("SELECT * FROM work_version v WHERE kind = 'VAULT' AND conversation_id = '' " +
+        "AND NOT EXISTS(SELECT 1 FROM work_reference r WHERE r.version_id = v.id)")
+    suspend fun librarySnapshots(): List<WorkVersion>
 
     @Query("SELECT conversation_id FROM work_reference WHERE version_id = :id ORDER BY rowid LIMIT 1")
     suspend fun firstRecipient(id: String): String?

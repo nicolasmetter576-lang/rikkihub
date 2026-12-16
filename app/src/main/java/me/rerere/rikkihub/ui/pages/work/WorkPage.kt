@@ -1,5 +1,6 @@
 package me.rerere.rikkihub.ui.pages.work
 
+import android.content.Context
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -19,7 +20,16 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import androidx.navigation3.runtime.rememberNavBackStack
+import androidx.compose.runtime.saveable.Saver
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import kotlinx.serialization.Serializable
+import me.rerere.rikkihub.data.projects.DeliveryState
+import me.rerere.rikkihub.data.vault.LinkStatus
+import me.rerere.rikkihub.data.vault.VaultEntry
+import me.rerere.rikkihub.ui.pages.vault.statusLabel
+import me.rerere.rikkihub.utils.JsonInstant
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import me.rerere.rikkihub.R
@@ -53,6 +63,9 @@ import org.koin.compose.koinInject
 import java.time.Instant
 import kotlin.uuid.Uuid
 
+internal fun Context.workChatTitle(title: String, createdAt: Instant): String =
+    title.ifBlank { getString(R.string.favorite_page_untitled_conversation) + " · " + createdAt.toLocalDateTime() }
+
 private val WorkTask.needsAttention: Boolean
     get() = awaitingApproval || questionId != null && status == WorkStatus.SLEEPING ||
         status == WorkStatus.INTERRUPTED || status == WorkStatus.UNKNOWN
@@ -65,7 +78,7 @@ private fun hasPending(work: WorkCoordinator): Boolean {
         projects.state.map { it.pendingCount > 0 }.distinctUntilChanged()
     }.collectAsStateWithLifecycle(false)
     val transfers by remember(vault) {
-        vault.state.map { it.pendingCount > 0 }.distinctUntilChanged()
+        vault.state.map { it.attentionCount > 0 }.distinctUntilChanged()
     }.collectAsStateWithLifecycle(false)
     val active by remember(work) {
         work.ledger.observeActive().map { rows -> rows.any { it.needsAttention } }.distinctUntilChanged()
@@ -79,7 +92,9 @@ internal fun WorkShortcut() {
     Box {
         GlyphIcon(Glyphs.Work, size = 25.dp)
         if (work != null && hasPending(work)) {
-            Box(Modifier.align(Alignment.TopEnd).size(7.dp).background(MaterialTheme.colorScheme.error, CircleShape))
+            val label = stringResource(R.string.hub_attention)
+            Box(Modifier.align(Alignment.TopEnd).size(7.dp).background(MaterialTheme.colorScheme.error, CircleShape)
+                .semantics { contentDescription = label })
         }
     }
 }
@@ -95,6 +110,41 @@ internal class WorkLeaveGuard {
 
 internal val LocalWorkLeaveGuard = staticCompositionLocalOf<WorkLeaveGuard> { error("Missing work navigation") }
 
+internal val LocalWorkWide = compositionLocalOf { false }
+internal val LocalWorkActive = compositionLocalOf { true }
+
+private data class Heading(
+    val title: String,
+    val subtitle: String?,
+    val back: (() -> Unit)?,
+    val onSearch: (() -> Unit)?,
+    val search: Boolean,
+    val actions: @Composable RowScope.() -> Unit,
+)
+
+private class WorkBar {
+    var heading by mutableStateOf<State<Heading>?>(null)
+}
+
+private val LocalWorkBar = staticCompositionLocalOf<WorkBar?> { null }
+
+@Composable
+internal fun WorkHeading(
+    title: String,
+    subtitle: String? = null,
+    onBack: (() -> Unit)? = null,
+    onSearch: (() -> Unit)? = null,
+    search: Boolean = true,
+    actions: @Composable RowScope.() -> Unit = {},
+) {
+    val bar = LocalWorkBar.current ?: return
+    val latest = rememberUpdatedState(Heading(title, subtitle, onBack, onSearch, search, actions))
+    DisposableEffect(bar) {
+        bar.heading = latest
+        onDispose { if (bar.heading === latest) bar.heading = null }
+    }
+}
+
 private val tabs = listOf(
     Triple("home", R.string.hub_overview, Glyphs.AssistantBoard),
     Triple("projects", R.string.hub_projects, Glyphs.Work),
@@ -102,66 +152,138 @@ private val tabs = listOf(
     Triple("context", R.string.hub_context, Glyphs.Context),
 )
 
+private fun Screen.Work.section(origin: String) = when (tab) {
+    "projects", "vault", "context" -> tab
+    "search", "organize" -> origin
+    "runs" -> if (target == "documents") "vault" else "home"
+    else -> "home"
+}
+
+@Serializable
+private data class WorkLocation(val page: Screen.Work, val key: Int, val from: String? = null)
+
+@Serializable
+private data class WorkHistory(
+    val tab: String,
+    val paths: Map<String, List<WorkLocation>>,
+    val nextKey: Int,
+) {
+    val stack get() = paths.getValue(tab)
+
+    companion object {
+        val saver = Saver<WorkHistory, String>(
+            save = { JsonInstant.encodeToString(serializer(), it) },
+            restore = { JsonInstant.decodeFromString(serializer(), it) },
+        )
+    }
+}
+
+@Composable
+private fun WorkTitle(text: String, subtitle: String?) {
+    var truncated by remember(text) { mutableStateOf(false) }
+    var showTitle by remember { mutableStateOf(false) }
+    Column(if (truncated) Modifier.clickable { showTitle = true } else Modifier) {
+        Text(text, maxLines = 1, overflow = TextOverflow.Ellipsis, onTextLayout = { truncated = it.hasVisualOverflow })
+        if (!subtitle.isNullOrBlank()) Text(
+            subtitle, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelMedium,
+        )
+    }
+    if (showTitle) AlertDialog(
+        onDismissRequest = { showTitle = false },
+        text = { Text(listOfNotNull(text, subtitle).joinToString("\n")) },
+        confirmButton = { TextButton(onClick = { showTitle = false }) { Text(stringResource(R.string.common_confirm)) } },
+    )
+}
+
 @Composable
 internal fun WorkPage(entry: Screen.Work) {
     val nav = LocalNavController.current
     val work = koinInject<ChatService>().work ?: return
     val guard = remember { WorkLeaveGuard() }
-    val stack = rememberNavBackStack(entry)
     val holder = rememberSaveableStateHolder()
-    val current = stack.last() as Screen.Work
+    fun root(tab: String) = Screen.Work(tab, entry.conversationId)
+    var history by rememberSaveable(entry, stateSaver = WorkHistory.saver) {
+        val selected = entry.section("home")
+        val paths = tabs.mapIndexed { i, (tab) ->
+            tab to listOf(WorkLocation(if (tab == selected) entry else root(tab), i))
+        }.toMap()
+        mutableStateOf(WorkHistory(selected, paths, tabs.size))
+    }
+    val stack = history.stack
+    val current = stack.last()
+    val bar = remember(current.key) { WorkBar() }
     val context = LocalContext.current
-    LaunchedEffect(current) { recordWorkVisit(context, current) }
+    LaunchedEffect(current.key) { recordWorkVisit(context, current.page) }
     val pending = hasPending(work)
     val overrideCount by ContextJournal.overrideCount.collectAsStateWithLifecycle()
-    fun trim(size: Int) {
-        while (stack.size > size) {
-            holder.removeState(stack.lastIndex)
-            stack.removeAt(stack.lastIndex)
+
+    fun update(tab: String, paths: Map<String, List<WorkLocation>>) {
+        for ((key, path) in history.paths) {
+            val next = paths.getValue(key)
+            for (old in path) if (next.none { it.key == old.key }) holder.removeState(old.key)
         }
+        history = WorkHistory(tab, paths, history.nextKey + 1)
     }
     fun back() = guard.leave {
-        if (stack.size == 1) nav.popBackStack() else trim(stack.lastIndex)
+        val path = history.stack
+        if (path.size == 1) nav.popBackStack()
+        else update(path.last().from ?: history.tab, history.paths + (history.tab to path.dropLast(1)))
     }
-    fun open(route: Screen.Work, origin: Int = stack.lastIndex) = guard.leave {
-        val existing = stack.indexOf(route)
-        if (existing >= 0) {
-            trim(existing + 1)
-            return@leave
-        }
-        val from = stack[origin] as Screen.Work
-        trim(origin + 1)
-        if (route.tab == "projects" && from.tab == route.tab && from.target == "post" && route.target == "post") {
-            holder.removeState(origin)
-            stack[origin] = route
-        } else {
-            stack.add(route)
-        }
+    fun navigateBack() {
+        val inner = bar.heading?.value?.back
+        if (inner != null) inner() else back()
     }
-    BackHandler(stack.size > 1 || guard.beforeLeave != null) { back() }
-    val heading = when (current.tab) {
-        "search" -> R.string.hub_search
-        "organize" -> R.string.hub_organize
-        "runs" -> R.string.hub_runs
+    fun switch(key: String) = guard.leave {
+        val paths = history.paths.mapValues { (tab, path) ->
+            if (key == history.tab && tab == key) {
+                val base = root(tab)
+                listOf(path.first().takeIf { it.page == base } ?: WorkLocation(base, history.nextKey))
+            } else path.map { if (it.from == null) it else it.copy(from = null) }
+        }
+        update(key, paths)
+    }
+    fun open(route: Screen.Work, origin: WorkLocation) = guard.leave {
+        val source = history.tab
+        val end = history.stack.indexOfFirst { it.key == origin.key }
+        if (end < 0) return@leave
+        val path = history.stack.take(end + 1)
+        val target = route.section(source)
+        val paths = history.paths.toMutableMap()
+        paths[source] = path
+        val next = WorkLocation(route, history.nextKey)
+        val boundary = path.indexOfLast { it.from != null || it.page.tab in listOf("search", "organize") }
+        val existing = path.indexOfLast { it.page == route }
+        paths[target] = when {
+            target != source -> paths.getValue(target) + next.copy(from = source)
+            existing >= 0 && existing >= boundary -> path.take(existing + 1)
+            route.tab == "projects" && route.target == "post" && origin.page.target == "post" ->
+                path.dropLast(1) + next.copy(from = origin.from)
+            else -> path + next
+        }
+        update(target, paths)
+    }
+    BackHandler { navigateBack() }
+    val heading = when (current.page.tab) {
+        "search", "organize" -> R.string.hub_search
+        "runs" -> if (current.page.target == "documents") R.string.work_documents else R.string.hub_runs
         "home" -> R.string.work_access
-        else -> tabs.first { it.first == current.tab }.second
+        else -> tabs.first { it.first == history.tab }.second
     }
     Scaffold(
         topBar = {
+            val info = bar.heading?.value
             AppTopBar(
-                title = { Text(stringResource(heading), maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                navigationIcon = { BackButton(onClick = ::back) },
+                title = { WorkTitle(info?.title ?: stringResource(heading), info?.subtitle) },
+                navigationIcon = { BackButton(onClick = ::navigateBack) },
                 actions = {
-                    if (current.tab != "search") {
-                        IconButton({ open(Screen.Work("search")) }, Modifier.testTag("work_search")) {
+                    if (info?.search != false && current.page.tab !in listOf("search", "organize", "runs")) {
+                        IconButton(onClick = info?.onSearch ?: {
+                            open(Screen.Work("search", target = history.tab), current)
+                        }, modifier = Modifier.testTag("work_search")) {
                             TitleGlyph(Glyphs.Find, stringResource(R.string.hub_search))
                         }
                     }
-                    if (current.tab != "organize") {
-                        IconButton({ open(Screen.Work("organize")) }, Modifier.testTag("work_organize")) {
-                            TitleGlyph(Glyphs.Menu, stringResource(R.string.hub_organize))
-                        }
-                    }
+                    info?.actions?.invoke(this)
                 },
             )
         },
@@ -169,26 +291,22 @@ internal fun WorkPage(entry: Screen.Work) {
         BoxWithConstraints(Modifier.fillMaxSize().padding(padding).imePadding()) {
             val wide = maxWidth >= 680.dp
             val count = when {
+                current.page.tab in listOf("search", "organize") -> 1
                 maxWidth >= 1100.dp -> 3
                 wide -> 2
                 else -> 1
             }
-            fun switch(key: String) = guard.leave {
-                trim(1)
-                holder.removeState(0)
-                stack[0] = Screen.Work(key, entry.conversationId)
-            }
             val tabIcon: @Composable (String, Glyph) -> Unit = { key, glyph ->
                 BadgedBox(badge = {
                     if (key == "context" && overrideCount > 0) Badge { Text(overrideCount.toString()) }
-                    if (key == "home" && pending && current.tab != key) Badge()
+                    if (key == "home" && pending && history.tab != key) Badge(Modifier.semantics { contentDescription = context.getString(R.string.hub_attention) })
                 }) { GlyphIcon(glyph, contentDescription = null, size = 21.dp) }
             }
             Row(Modifier.fillMaxSize()) {
                 if (wide) NavigationRail(windowInsets = WindowInsets(0)) {
                     for ((key, label, glyph) in tabs) {
                         NavigationRailItem(
-                            selected = current.tab == key,
+                            selected = history.tab == key,
                             onClick = { switch(key) },
                             icon = { tabIcon(key, glyph) },
                             label = { Text(stringResource(label), maxLines = 1, overflow = TextOverflow.Ellipsis) },
@@ -198,35 +316,48 @@ internal fun WorkPage(entry: Screen.Work) {
                 }
                 Column(Modifier.weight(1f)) {
                     Row(Modifier.weight(1f).fillMaxWidth(), horizontalArrangement = Arrangement.Center) {
-                        val first = (stack.size - count).coerceAtLeast(0)
+                        val first = maxOf(0, stack.size - count, stack.indexOfLast { it.page.tab in listOf("search", "organize") } + 1)
+                            .coerceAtMost(stack.lastIndex)
                         for (index in first..stack.lastIndex) {
                             if (index > first) VerticalDivider()
-                            val route = stack[index] as Screen.Work
+                            val item = stack[index]
+                            val active = item.key == current.key
                             val width = if (first == stack.lastIndex) Modifier.widthIn(max = 880.dp).fillMaxWidth()
-                                else Modifier.weight(if (index == stack.lastIndex) 1.16f else 1f)
-                            Box(width.fillMaxHeight()) {
-                                key(route, index) {
-                                    holder.SaveableStateProvider(index) {
-                                        CompositionLocalProvider(LocalWorkLeaveGuard provides guard) {
-                                            WorkContent(work, route, current, { open(it, index) }, ::back)
+                                else Modifier.weight(if (active) 1.16f else 1f)
+                            key(item.key) {
+                                val local = if (active) bar else remember { WorkBar() }
+                                Column(width.fillMaxHeight()) {
+                                    if (!active) {
+                                        val info = local.heading?.value
+                                        if (info != null) Row(
+                                            Modifier.fillMaxWidth().padding(start = 12.dp, end = 4.dp).heightIn(min = 44.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            Box(Modifier.weight(1f)) { WorkTitle(info.title, info.subtitle) }
+                                            info.actions(this)
+                                        }
+                                    }
+                                    holder.SaveableStateProvider(item.key) {
+                                        CompositionLocalProvider(
+                                            LocalWorkLeaveGuard provides guard, LocalWorkWide provides wide,
+                                            LocalWorkActive provides active, LocalWorkBar provides local,
+                                        ) {
+                                            WorkContent(work, item.page, current.page, { open(it, item) }, ::back)
                                         }
                                     }
                                 }
                             }
                         }
                     }
-                    if (!wide) {
-                        NavigationBar(windowInsets = WindowInsets(0), tonalElevation = 0.dp) {
-                            for ((key, label, glyph) in tabs) {
-                                val selected = current.tab == key
-                                NavigationBarItem(
-                                    selected = selected,
-                                    onClick = { switch(key) },
-                                    icon = { tabIcon(key, glyph) },
-                                    label = { Text(stringResource(label), maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                                    modifier = Modifier.testTag("work_$key"),
-                                )
-                            }
+                    if (!wide) NavigationBar(windowInsets = WindowInsets(0), tonalElevation = 0.dp) {
+                        for ((key, label, glyph) in tabs) {
+                            NavigationBarItem(
+                                selected = history.tab == key,
+                                onClick = { switch(key) },
+                                icon = { tabIcon(key, glyph) },
+                                label = { Text(stringResource(label), maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                modifier = Modifier.testTag("work_$key"),
+                            )
                         }
                     }
                 }
@@ -235,9 +366,14 @@ internal fun WorkPage(entry: Screen.Work) {
     }
 }
 
+
 @Composable
 private fun WorkContent(work: WorkCoordinator, route: Screen.Work, current: Screen.Work, open: (Screen.Work) -> Unit, back: () -> Unit) {
     val nav = LocalNavController.current
+    if (route.tab == "runs" && route.target == "documents") {
+        WorkVaultPage(Screen.Work("vault", route.conversationId, if (route.conversationId == null) "documents" else "local"), open, back)
+        return
+    }
     when (route.tab) {
         "projects" -> ProjectPane(route, open, back, current)
         "vault" -> WorkVaultPage(route, open, back)
@@ -259,7 +395,7 @@ private fun WorkContent(work: WorkCoordinator, route: Screen.Work, current: Scre
             if (route.id == null || task != null) {
                 WorkPanel(
                     work, route.conversationId.orEmpty(), global = route.target != "local",
-                    initialTab = if (route.target == "documents") 2 else 0,
+                    openDocuments = { id -> open(Screen.Work("vault", id, if (id == null) "documents" else "local")) },
                     initialTask = task, onInspect = null, onDismiss = back,
                 )
             } else TextButton(onClick = back) { Text(stringResource(R.string.work_empty)) }
@@ -278,6 +414,7 @@ private fun WorkOverview(work: WorkCoordinator, conversation: String?, open: (Sc
     val names by produceState(emptyMap<String, String>(), tasks.map { it.conversationId }.distinct()) {
         value = repo.getActiveConversationSummaries(tasks.map { it.conversationId }).mapValues { it.value.title }
     }
+    val nav = LocalNavController.current
     val member = conversation?.let(projects::member)
     val owner = projects.tasks.find { it.id == member?.taskId }
     val pendingPosts = projects.posts.filter { post ->
@@ -285,18 +422,26 @@ private fun WorkOverview(work: WorkCoordinator, conversation: String?, open: (Sc
     }
     val review = projects.tasks.filter { it.status == ProjectStatus.REVIEW || it.requestedBy != null }
     val blocked = projects.tasks.filter { !it.archived && it.status == ProjectStatus.BLOCKED }
-    val active = projects.tasks.filter { !it.archived && it.status == ProjectStatus.ACTIVE }
-    val transfers = remember(vault) { vault.entries.filter { e -> vault.visible(e) && e.links.any { it.pending } } }
+    val active = projects.tasks.filter { !it.archived && it.status == ProjectStatus.ACTIVE && it.requestedBy == null }
+    val transfers = remember(vault) { vault.entries.filter { e -> vault.visible(e) && e.attentionLinks.isNotEmpty() } }
     val recent = remember(vault) {
         vault.entries.filter { !it.archived && !it.folder && vault.visible(it) }.sortedByDescending { it.modifiedAt }.take(6)
     }
+    val repeatedNames = remember(vault) {
+        vault.entries.filter { vault.visible(it) }.groupingBy { it.name }.eachCount().filterValues { it > 1 }.keys
+    }
+    fun fileDetail(file: VaultEntry, detail: String): String =
+        if (file.name !in repeatedNames || file.parentId == null) detail
+        else vault.path(file.parentId) + " · " + detail
     val (attention, running) = tasks.partition { it.needsAttention }
     fun taskLink(id: String) = Screen.Work("projects", target = "task", id = id)
     fun fileLink(id: String) = Screen.Work("vault", target = "entry", id = id)
     @Composable fun execution(task: WorkTask) {
         HubRow(Glyphs.Companion, names[task.conversationId].orEmpty().ifBlank { task.name() },
             task.name() + " · " + task.stateLabel(tasks)) {
-            open(Screen.Work("runs", task.conversationId, id = task.id))
+            if (task.awaitingApproval) {
+                nav.navigate(Screen.Chat(task.conversationId))
+            } else open(Screen.Work("runs", task.conversationId, id = task.id))
         }
     }
     LazyColumn(
@@ -306,21 +451,47 @@ private fun WorkOverview(work: WorkCoordinator, conversation: String?, open: (Sc
         if (pendingPosts.isNotEmpty() || review.isNotEmpty() || transfers.isNotEmpty() || attention.isNotEmpty()) {
             item { HubHeading(R.string.hub_attention) }
             items(pendingPosts, key = { it.id }) { post ->
-                val targets = post.mentions.filter { it.needsApproval }.joinToString { "@${it.signature}" }
-                HubRow(Glyphs.Prompt, post.title, stringResource(R.string.hub_wake, targets)) {
+                val targets = post.mentions.filter { it.needsApproval }.map {
+                    val who = projects.members.find { m -> m.id == it.memberId }?.signature ?: it.signature
+                    when (it.state) {
+                        DeliveryState.LIMITED -> "$who · " + stringResource(R.string.wp_limited)
+                        DeliveryState.FAILED -> "$who · " + stringResource(R.string.wp_failed)
+                        else -> stringResource(R.string.hub_wake, who)
+                    }
+                }
+                HubRow(Glyphs.Prompt, post.title, targets.joinToString(" · ")) {
                     open(Screen.Work("projects", target = "post", id = post.id))
                 }
             }
             items(review) { task ->
-                HubRow(Glyphs.Work, task.name, stringResource(R.string.hub_review)) { open(taskLink(task.id)) }
+                val team = projects.team(task.id)
+                val applicant = team.find { it.id == task.requestedBy }
+                val detail = listOfNotNull(
+                    if (applicant == null) stringResource(R.string.hub_review)
+                    else stringResource(R.string.hub_requested, applicant.signature),
+                    if (team.isEmpty()) null else stringResource(
+                        R.string.wp_members_count, team.count { it.status == ProjectStatus.COMPLETED }, team.size,
+                    ),
+                )
+                HubRow(Glyphs.Work, task.name, detail.joinToString(" · ")) { open(taskLink(task.id)) }
             }
             items(transfers) { file ->
-                HubRow(Glyphs.File, file.name, stringResource(R.string.hub_transfer)) { open(fileLink(file.id)) }
+                val links = file.attentionLinks
+                val only = links.singleOrNull()
+                val detail = when {
+                    only == null -> stringResource(R.string.hub_locations, links.size)
+                    only.status == LinkStatus.MISSING -> stringResource(R.string.hub_unwritten)
+                    else -> statusLabel(only) + " · " + only.path
+                }
+                HubRow(if (file.folder) Glyphs.File else Glyphs.Document, file.name, fileDetail(file, detail)) {
+                    val target = if (only?.status == LinkStatus.CONFLICT) "conflict" else "connections"
+                    open(Screen.Work("vault", target = target, id = file.id, extra = only?.id ?: "attention"))
+                }
             }
             items(attention) { execution(it) }
         }
         if (projects.projects.isEmpty()) item {
-            HubRow(Glyphs.AssistantBoard, stringResource(R.string.wp_new_project), stringResource(R.string.hub_start)) {
+            HubRow(Glyphs.AssistantBoard, stringResource(R.string.wp_new_project)) {
                 open(Screen.Work("projects", target = "newProject"))
             }
         }
@@ -351,20 +522,15 @@ private fun WorkOverview(work: WorkCoordinator, conversation: String?, open: (Sc
         if (recent.isNotEmpty()) {
             item { HubHeading(R.string.hub_recent) }
             items(recent) { file ->
-                HubRow(Glyphs.File, file.name, Instant.ofEpochMilli(file.modifiedAt).toLocalDateTime()) {
+                HubRow(Glyphs.Document, file.name, fileDetail(file, Instant.ofEpochMilli(file.modifiedAt).toLocalDateTime())) {
                     open(fileLink(file.id))
                 }
             }
         }
         item {
-            HubHeading(R.string.hub_more)
-            HubRow(Glyphs.AssistantBoard, stringResource(R.string.hub_runs), stringResource(R.string.work_model)) {
+            HubRow(Glyphs.AssistantBoard, stringResource(R.string.hub_runs)) {
                 open(Screen.Work("runs", conversation))
             }
-            HubRow(Glyphs.DrawerNotes, stringResource(R.string.hub_originals)) {
-                open(Screen.Work("runs", conversation, "documents"))
-            }
-            HubRow(Glyphs.Menu, stringResource(R.string.hub_organize)) { open(Screen.Work("organize")) }
         }
     }
 }

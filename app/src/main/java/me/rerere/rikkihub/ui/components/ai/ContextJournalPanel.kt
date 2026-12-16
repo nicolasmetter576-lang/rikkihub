@@ -436,7 +436,11 @@ internal fun Context.roleLabel(role: String): String = when (role) {
     "companion" -> getString(R.string.journal_companion)
     "expert:00000000-0000-0000-0000-000000000000" -> getString(R.string.ctx_worker)
     "compression" -> getString(R.string.journal_compression)
-    else -> if (role.startsWith("expert:")) getString(R.string.journal_expert, role.substringAfter(':')) else role
+    else -> when {
+        !role.startsWith("expert:") -> role
+        Uuid.parseOrNull(role.substringAfter(':')) != null -> getString(R.string.tool_ui_subagent_default)
+        else -> getString(R.string.journal_expert, role.substringAfter(':'))
+    }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -504,6 +508,8 @@ internal fun JournalSettings(
     onClean: () -> Unit,
     onSave: (Boolean, Boolean, Int, Boolean) -> Unit,
     global: Boolean = false,
+    onModified: ((Boolean) -> Unit)? = null,
+    footer: (@Composable () -> Unit)? = null,
 ) {
     val context = LocalContext.current
     var enabled by remember { mutableStateOf(prefs.enabled) }
@@ -512,6 +518,10 @@ internal fun JournalSettings(
     var capacity by remember { mutableStateOf(prefs.capacityMiB.toString()) }
     var confirm by remember { mutableStateOf(false) }
     val limit = capacity.toIntOrNull()?.takeIf { it in 1..32768 }
+    if (onModified != null) {
+        val modified = enabled != prefs.enabled || archive != prefs.archive || optedOut != prefs.optedOut || limit != prefs.capacityMiB
+        LaunchedEffect(modified) { onModified(modified) }
+    }
 
     Column(Modifier.fillMaxWidth().fillMaxHeight(), verticalArrangement = Arrangement.spacedBy(AppSpacing.xs)) {
         Column(
@@ -555,6 +565,7 @@ internal fun JournalSettings(
             if (!global) TextButton(onClick = onClean, enabled = !busy, contentPadding = actionPadding) {
                 Text(stringResource(R.string.journal_clean), color = MaterialTheme.colorScheme.error)
             }
+            footer?.invoke()
         }
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
             TextButton(onClick = onBack, enabled = !busy) { Text(stringResource(R.string.cancel)) }

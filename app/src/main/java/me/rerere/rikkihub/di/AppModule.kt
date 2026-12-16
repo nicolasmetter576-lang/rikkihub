@@ -304,7 +304,8 @@ val appModule = module {
     }
 
     single { me.rerere.rikkihub.data.projects.ProjectStore(get(), get(), get(), get<AppScope>()) }
-    single(createdAtStart = true) { me.rerere.rikkihub.data.vault.WorkVault(get(), get()) }
+    single { me.rerere.rikkihub.data.board.WorkLedger(get()) }
+    single(createdAtStart = true) { me.rerere.rikkihub.data.vault.WorkVault(get(), get(), get()) }
     single { get<ChatToolFactory>().approvals }
     single {
         ChatToolFactory(
@@ -564,7 +565,7 @@ val appModule = module {
             boardSteward = get(),
             agyGuardConfigStore = get(),
             agyProfileStore = get(),
-            ledger = me.rerere.rikkihub.data.board.WorkLedger(get()),
+            ledger = get(),
         )
     }
 

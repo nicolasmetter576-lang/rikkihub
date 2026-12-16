@@ -186,6 +186,7 @@ A path reads: 设置 › <page> › <item>. `##` headings are the groups on the 
 - Agent Skills
 - 工具
   - 并行执行工具调用
+  - 默认允许任务留言中的 @ 自动启动会话
   - 向专属助手或总管求助
   - 协调任务与收发消息
   - 调用专家

@@ -1,6 +1,6 @@
 <resources>
-    <string name="work_overview">Обзор</string>
-    <string name="work_model">По ролям</string>
+    <string name="work_overview">По сообщениям</string>
+    <string name="work_model">По исполнителям</string>
     <string name="work_documents">Документы</string>
     <string name="work_access">Задачи и документы</string>
     <string name="work_local">Этот чат</string>
@@ -61,9 +61,9 @@
     <string name="work_save">Сохранить как документ</string>
     <string name="work_remove">Удалить также документы этих чатов</string>
     <string name="work_remove_warning">Версии других чатов сохранятся. Отмена удаления чата не вернёт удалённые документы.</string>
-    <string name="work_transfer">Передать</string>
-    <string name="work_transfer_note">Передать эту версию выбранной роли и начать обработку.</string>
-    <string name="work_attach">Только ссылка</string>
+    <string name="work_transfer">Отправить в чат…</string>
+    <string name="work_transfer_note">Ссылка не запускает ИИ. На обработку отправится только эта версия.</string>
+    <string name="work_attach">Только сохранить ссылку</string>
     <string name="work_recipient">Помощник</string>
     <string name="work_empty">Нет записей</string>
     <string name="work_error">Не удалось прочитать или сохранить данные. Проверьте свободное место и исходную версию.</string>
@@ -80,7 +80,7 @@
     <string name="work_save_incomplete">Не удалось сохранить весь черновик. Проверьте свободное место и сохранённые фрагменты. Автоматического повтора не будет.</string>
     <string name="work_manual_wait">Результат готов, запуск не выполнен</string>
     <string name="work_scope_changed">Состав изменился. Проверьте ещё раз.</string>
-    <string name="work_new_chat">Передать в новый чат</string>
+    <string name="work_new_chat">Новый чат</string>
     <string name="work_diag_title">Подробности сбоя</string>
     <string name="work_diag_cause">Причина и признаки</string>
     <string name="work_diag_next">Что делать дальше</string>

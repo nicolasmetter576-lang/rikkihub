@@ -56,7 +56,11 @@ class WorkLedger(private val db: AppDatabase) {
     suspend fun text(versionId: String) = archive.text(versionId)
     suspend fun copyTo(versionId: String, output: OutputStream) = archive.copyTo(versionId, output)
     suspend fun version(versionId: String) = dao.version(versionId)
+    internal fun observeDocument(id: String) = dao.observeDocument(id).distinctUntilChanged()
     suspend fun versions(conversationId: String? = null) = dao.documents(conversationId)
+    internal suspend fun canContinue(conversationId: String, version: WorkVersion) =
+        conversationId == version.conversationId || dao.accessible(conversationId, version.id)
+
     suspend fun files(taskId: String) = dao.files(taskId)
     fun observeVersions(conversationId: String? = null): Flow<List<WorkVersion>> =
         dao.observeDocuments(conversationId).distinctUntilChanged()
@@ -68,6 +72,8 @@ class WorkLedger(private val db: AppDatabase) {
         previousId: String? = null,
         taskId: String? = null,
         owner: WorkTask? = null,
+        requireCurrent: Boolean = false,
+        libraryOnly: Boolean = false,
     ): WorkVersion {
         val staged = archive.stage(conversationId, owner?.id ?: taskId, label, text)
         val published = db.withTransaction {
@@ -81,9 +87,46 @@ class WorkLedger(private val db: AppDatabase) {
                     return@withTransaction null
                 }
             }
-            archive.publish(staged, "DOCUMENT", previousId)
+            if (requireCurrent && previousId != null) {
+                val previous = dao.version(previousId)
+                if (previous == null || previous.version != dao.latest(previous.documentId)) {
+                    archive.discard(staged)
+                    return@withTransaction null
+                }
+            }
+            archive.publish(staged, if (libraryOnly) "VAULT" else "DOCUMENT", previousId)
         }
         return checkNotNull(published) { "任务已结束或被替换，未关联文件版本。" }
+    }
+
+    internal suspend fun snapshot(
+        entryId: String, versionId: String, digest: String, name: String, text: String,
+    ): WorkVersion {
+        val id = java.util.UUID.nameUUIDFromBytes("vault/$entryId/$versionId/$digest".toByteArray()).toString()
+        val fingerprint = archive.fingerprint(text)
+        check(fingerprint.first == digest)
+        return db.withTransaction {
+            val existing = dao.version(id)
+            if (existing != null) {
+                check(existing.kind in setOf("DOCUMENT", "VAULT") && existing.sha256 == digest && existing.bytes == fingerprint.second)
+                existing
+            } else {
+                val staged = archive.stage("", null, name, text, fingerprint, id)
+                archive.publish(staged, "VAULT")
+            }
+        }
+    }
+
+    internal suspend fun referencedVersions() = dao.referencedVersions().toSet()
+
+    internal suspend fun pruneSnapshots(live: Map<String, Pair<String, Long>>) = db.withTransaction {
+        for (version in dao.librarySnapshots()) {
+            if (live[version.id] != (version.sha256 to version.bytes)) archive.discard(version)
+        }
+    }
+
+    internal suspend fun discardSnapshot(work: WorkVersion) = db.withTransaction {
+        if (dao.version(work.id) == work && work.kind == "VAULT") archive.discard(work)
     }
 
     @Serializable
@@ -102,10 +145,12 @@ class WorkLedger(private val db: AppDatabase) {
             ?: return@withTransaction false
         if (recipient != Recipient(chat.assistantId, chat.generation, chat.revision)) return@withTransaction false
         val version = dao.version(versionId) ?: return@withTransaction false
-        if (version.kind != "DOCUMENT") return@withTransaction false
+        if (version.kind != "DOCUMENT" && version.kind != "VAULT") return@withTransaction false
         if (dispatch != null && accept(dispatch, checkNotNull(operationId), parent = null, wait = false, start = false) == null) {
             return@withTransaction false
         }
+        // A private library snapshot only becomes a chat document when the reference actually commits.
+        if (version.kind == "VAULT") check(dao.update(version.copy(kind = "DOCUMENT")) == 1)
         if (version.conversationId != conversationId) dao.insert(WorkReference(conversationId, versionId))
         true
     }

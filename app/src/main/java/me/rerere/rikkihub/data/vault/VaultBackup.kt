@@ -19,6 +19,8 @@ import java.util.zip.ZipOutputStream
 
 internal fun VaultState.detached() = copy(
     grants = emptyList(),
+    chatFolderId = null,
+    chatScope = emptySet(),
     entries = entries.map { e ->
         e.copy(links = e.links.map { link ->
             if (link.continuous || link.pending) link.copy(
@@ -36,7 +38,7 @@ internal data class VaultSpace(
     val reclaimable: Long,
 )
 
-private fun VaultState.retained(): VaultState {
+private fun VaultState.retained(referenced: Set<String>): VaultState {
     var historyLeft = if (historyMb == 0L) Long.MAX_VALUE else historyMb * 1024 * 1024
     var cacheLeft = if (cacheMb == 0L) Long.MAX_VALUE else cacheMb * 1024 * 1024
     val minimum = if (keepDays == 0) Long.MIN_VALUE else System.currentTimeMillis() - keepDays * 86_400_000L
@@ -45,7 +47,7 @@ private fun VaultState.retained(): VaultState {
     val all = entries.flatMap { e ->
         val old = e.versions.dropLast(1)
         old.mapIndexedNotNull { index, version ->
-            if (version.protected || e.links.any { it.base == version.hash || it.versionId == version.id || it.pending }) null
+            if (version.protected || version.workId in referenced || e.links.any { it.base == version.hash || it.versionId == version.id || it.pending }) null
             else Candidate(e.id, version, old.size - index, e.links.isNotEmpty())
         }
     }
@@ -62,7 +64,7 @@ private fun VaultState.retained(): VaultState {
 
 internal suspend fun WorkVault.space() = locked {
     val stored = File(root, "chunks").listFiles().orEmpty()
-    val kept = current.retained().entries.flatMap { it.allVersions() }.flatMapTo(hashSetOf()) { it.chunks }
+    val kept = current.retained(ledger.referencedVersions()).entries.flatMap { it.allVersions() }.flatMapTo(hashSetOf()) { it.chunks }
     VaultSpace(
         stored.sumOf { it.length() },
         current.entries.sumOf { e -> e.versions.dropLast(1).sumOf { it.size } },
@@ -78,8 +80,9 @@ internal suspend fun WorkVault.retention(versions: Int, days: Int, history: Long
 }
 
 internal suspend fun WorkVault.clean() = locked {
-    commit(current.retained())
+    commit(current.retained(ledger.referencedVersions()))
     blocks.reclaim(current)
+    pruneSnapshots()
 }
 
 private suspend fun writeSelection(zip: ZipOutputStream, state: VaultState, directory: File, prefix: String): Int {
@@ -157,9 +160,12 @@ internal suspend fun WorkVault.backup(
     }
     val ids = selection.mapTo(hashSetOf()) { it.id }
     val linkKeys = selection.flatMap { it.links }.mapTo(hashSetOf()) { it.id }
-    val snapshot = current.copy(entries = selection.map { e ->
+    val snapshot = current.copy(seenDeliveries = null, deletedDocuments = emptySet(), purgedEntries = emptySet(), entries = selection.map { e ->
         e.copy(
             parentId = e.parentId?.takeIf { it in ids },
+            trashed = e.trashed || e.parentId !in ids && !current.visible(e),
+            documentId = null,
+            detachedPaths = if (links) e.detachedPaths.filterKeys { it in linkKeys } else emptyMap(),
             versions = if (history) e.versions else e.versions.filter { v ->
                 e.versions.last().id == v.id || links && e.links.any { it.versionId == v.id && it.pending }
             },
@@ -174,6 +180,97 @@ internal suspend fun WorkVault.backup(
         )
     })
     ZipOutputStream(output.buffered()).use { writeSelection(it, snapshot, root, "") }
+}
+
+internal data class VaultRestore(
+    val added: List<String>,
+    val history: List<Pair<String, String>>,
+    val review: Int,
+    val skipped: Map<Skip, List<String>>,
+) {
+    enum class Skip { DELETED, IDENTITY, SHARED, PARENT }
+}
+
+private fun WorkVault.mergeBackup(saved: VaultState): VaultRestore {
+    val entries = current.entries.associateByTo(linkedMapOf()) { it.id }
+    val added = mutableListOf<String>()
+    val history = mutableListOf<Pair<String, String>>()
+    val skipped = mutableMapOf<String, VaultRestore.Skip>()
+    val names = entries.values.filterNot { it.trashed }.mapTo(hashSetOf()) { it.parentId to it.name }
+    val linkIds = saved.entries.flatMap { it.links }.associate { it.id to newId() }
+    var review = 0
+    for (item in saved.entries.sortedBy { saved.ancestors(it.id).count() }) {
+        val local = entries[item.id]
+        val parent = item.parentId
+        val ancestors = saved.ancestors(parent)
+        val reason = when {
+            item.id in current.purgedEntries || local != null && (!current.visible(local) || !saved.visible(item)) -> VaultRestore.Skip.DELETED
+            local != null && local.folder != item.folder -> VaultRestore.Skip.IDENTITY
+            local == null && parent != null && (parent !in entries || parent in skipped) -> VaultRestore.Skip.PARENT
+            else -> null
+        }
+        if (reason != null) {
+            skipped[item.id] = reason
+            continue
+        }
+        if (local != null) {
+            val prior = local.allVersions().associateBy { it.id }
+            if (item.allVersions().any { version ->
+                    prior[version.id]?.let { it.hash != version.hash || it.size != version.size } == true
+                }) {
+                skipped[item.id] = VaultRestore.Skip.IDENTITY
+                continue
+            }
+            val missing = item.versions.filter { it.id !in prior }
+            if (missing.isEmpty()) continue
+            // Additional history is readable through any existing file or directory grant.
+            if (current.scopeAt(item.id).any { it.startsWith("grant/") }) {
+                skipped[item.id] = VaultRestore.Skip.SHARED
+                continue
+            }
+            val restored = missing.map { it.copy(backup = true, number = 0) }
+            entries[item.id] = local.copy(versions = restored + local.versions)
+            restored.forEach { history += item.id to it.id }
+        } else {
+            // Check the actual local ancestry. Existing folders may have moved since this backup.
+            if (ancestors.any { ancestor ->
+                    ancestor.id !in added && current.scopeAt(ancestor.id).isNotEmpty()
+                }) {
+                skipped[item.id] = VaultRestore.Skip.SHARED
+                continue
+            }
+            var name = item.name
+            var i = 2
+            while (!item.trashed && !names.add(parent to name)) {
+                val ext = item.name.substringAfterLast('.', "").takeIf { !item.folder && it.isNotBlank() }?.let { ".$it" }.orEmpty()
+                name = item.name.removeSuffix(ext).take(72) + " (${i++})" + ext
+                checkName(name)
+            }
+            val links = item.links.map { link ->
+                if (link.status == LinkStatus.REVIEW) review++
+                link.copy(
+                    id = linkIds.getValue(link.id),
+                    folderLink = link.folderLink?.let { linkIds[it] },
+                    identity = "", propagateDelete = false, renameTo = null,
+                )
+            }
+            entries[item.id] = item.copy(
+                name = name, links = links, documentId = null,
+                trashed = item.trashed || !saved.visible(item) && ancestors.none { entries[it.id]?.trashed == true },
+                detachedPaths = item.detachedPaths.filterKeys { it in linkIds }.mapKeys { linkIds.getValue(it.key) },
+            )
+            added += item.id
+        }
+    }
+    val included = added.flatMapTo(hashSetOf()) { id -> entries.getValue(id).links.map { it.id } }
+    for (id in added) {
+        val item = entries.getValue(id)
+        if (item.links.any { it.folderLink != null && it.folderLink !in included }) {
+            entries[id] = item.copy(links = item.links.map { it.copy(folderLink = it.folderLink?.takeIf(included::contains)) })
+        }
+    }
+    commit(current.copy(entries = entries.values.toList()).checked())
+    return VaultRestore(added, history, review, skipped.entries.groupBy({ it.value }, { saved.path(it.key) }))
 }
 
 internal suspend fun WorkVault.importBackup(input: InputStream) = withContext(Dispatchers.IO) {
@@ -194,26 +291,7 @@ internal suspend fun WorkVault.importBackup(input: InputStream) = withContext(Di
                     blocks.put(key, bytes)
                 }
                 blocks.verify(saved)
-                val linkIds = saved.entries.flatMap { it.links }.associate { it.id to newId() }
-                val ids = saved.entries.associate { it.id to newId() }
-                val rootId = newId()
-                val now = System.currentTimeMillis()
-                val container = VaultEntry(rootId, null, "Restore-$now", true, now, now)
-                val imported = saved.entries.map { e ->
-                    val versions = e.versions.associate { it.id to newId() }
-                    e.copy(
-                        id = ids.getValue(e.id), parentId = e.parentId?.let(ids::getValue) ?: rootId,
-                        versions = e.versions.map { v -> v.copy(id = versions.getValue(v.id)) },
-                        links = e.links.map { link -> link.copy(
-                            id = linkIds.getValue(link.id),
-                            folderLink = link.folderLink?.let(linkIds::getValue),
-                            versionId = link.versionId?.let(versions::getValue),
-                            incoming = link.incoming?.copy(id = newId()),
-                        ) },
-                    )
-                }
-                commit(current.copy(entries = current.entries + container + imported).checked())
-                container.id
+                mergeBackup(saved.numbered())
             }
         }
     } finally {
@@ -225,7 +303,7 @@ internal enum class VaultCloud { WEBDAV, S3 }
 
 internal suspend fun WorkVault.cloud(
     source: VaultCloud, restoreName: String?, save: Boolean, folderId: String?, projectId: String?,
-    history: Boolean, links: Boolean,
+    history: Boolean, links: Boolean, restored: ((VaultRestore) -> Unit)? = null,
 ): List<String> = withContext(Dispatchers.IO) {
     val settings = getKoin().get<SettingsStore>().settingsFlow.value
     val client = getKoin().get<HttpClient>()
@@ -246,7 +324,8 @@ internal suspend fun WorkVault.cloud(
             val key = "$folder/$restoreName"
             if (dav != null) dav.downloadToFile(key, temp).getOrThrow()
             else s3.downloadObjectToFile(key, temp).getOrThrow()
-            temp.inputStream().use { importBackup(it) }
+            val result = temp.inputStream().use { importBackup(it) }
+            withContext(Dispatchers.Main) { restored?.invoke(result) }
         } else {
             temp.outputStream().use { backup(it, folderId, projectId, history, links) }
             val key = "$folder/vault-${System.currentTimeMillis()}.zip"

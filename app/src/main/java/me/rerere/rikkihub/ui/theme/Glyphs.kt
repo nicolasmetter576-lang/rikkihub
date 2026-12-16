@@ -114,6 +114,7 @@ internal object Glyphs {
     val Photo = Glyph("tool/image", R.string.photo, R.drawable.rk_object_image, R.drawable.rk_line_image)
     val Prompt = Glyph("tool/message_circle_more", R.string.assistant_page_tab_prompt, R.drawable.rk_object_message_circle_more, R.drawable.rk_line_message_circle_more)
     val Notes = Glyph("tool/sticky_note", R.string.notes, R.drawable.rk_object_sticky_note, R.drawable.rk_line_sticky_note)
+    val Document = Glyph("work/document", R.string.work_documents, R.drawable.rk_object_scroll_text, vector = HugeIcons.File02)
     val File = Glyph("tool/file_text", R.string.upload_file, R.drawable.rk_object_file_text, R.drawable.rk_line_file_text)
     val Extensions = Glyph("tool/box", R.string.assistant_page_tab_extensions, R.drawable.rk_tool_box, R.drawable.rk_line_box)
     val More = Glyph("tool/plus", R.string.more_options, R.drawable.rk_object_plus, R.drawable.rk_line_plus)
@@ -215,7 +216,7 @@ internal object Glyphs {
     val actions = listOf(
         Send, Model, Previous, Next, Menu, Speak, Actions, Copy, Retry, Context, Output,
         Speed, Translate, Window, Cli, Options, NewChat, Find, Undo, Back, Expand, Collapse, Forward, Manage,
-        Attachment, ExportMarkdown, ExportImage, AddReference,
+        Attachment, ExportMarkdown, ExportImage, AddReference, Document,
     )
 }
 

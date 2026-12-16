@@ -2,7 +2,6 @@ package me.rerere.rikkihub.ui.components.ai
 
 import android.content.Context
 import android.widget.Toast
-import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
@@ -11,20 +10,26 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Checkbox
+import androidx.compose.material3.Button
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.listSaver
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
@@ -39,10 +44,21 @@ import me.rerere.rikkihub.data.model.CollaborationMode
 import me.rerere.rikkihub.data.repository.ConversationRepository
 import me.rerere.rikkihub.service.*
 import me.rerere.rikkihub.ui.components.ui.AlertDialog
+import me.rerere.rikkihub.ui.components.ui.Checkbox
+import me.rerere.rikkihub.ui.components.ui.ConnectedChoiceButtons
+import me.rerere.rikkihub.ui.components.ui.ConnectedChoiceLabel
+import me.rerere.rikkihub.ui.components.ui.DropdownMenu
 import me.rerere.rikkihub.ui.components.ui.MatchedText
 import me.rerere.rikkihub.ui.components.ui.textSearchField
 import me.rerere.rikkihub.ui.components.ui.OutlinedTextField
 import me.rerere.rikkihub.ui.context.LocalNavController
+import me.rerere.rikkihub.ui.pages.extensions.workspace.WorkspaceMarkdownEditor
+import me.rerere.rikkihub.ui.pages.work.HubRow
+import me.rerere.rikkihub.ui.pages.work.LocalWorkLeaveGuard
+import me.rerere.rikkihub.ui.pages.work.WorkHeading
+import me.rerere.rikkihub.ui.theme.GlyphIcon
+import me.rerere.rikkihub.ui.theme.Glyphs
+import me.rerere.rikkihub.ui.theme.TitleGlyph
 import me.rerere.rikkihub.utils.generateUnifiedDiff
 import me.rerere.rikkihub.utils.writeClipboardText
 import org.koin.compose.koinInject
@@ -52,7 +68,14 @@ import java.time.format.DateTimeFormatter
 import kotlin.uuid.Uuid
 
 private val requestTime = DateTimeFormatter.ofPattern("MM-dd HH:mm:ss").withZone(ZoneId.systemDefault())
-private data class RequestRef(val id: Uuid, val run: String, val sequence: Long? = null)
+private data class RequestRef(val id: Uuid, val run: String, val sequence: Long? = null) {
+    companion object {
+        val saver = listSaver<RequestRef?, Any>(
+            save = { ref -> if (ref == null) emptyList() else listOf(ref.id.toString(), ref.run, ref.sequence ?: -1L) },
+            restore = { RequestRef(Uuid.parse(it[0] as String), it[1] as String, (it[2] as Long).takeIf { n -> n >= 0 }) },
+        )
+    }
+}
 
 @Composable
 internal fun WorkContextPage(
@@ -73,30 +96,38 @@ internal fun WorkContextPage(
     val scope = rememberCoroutineScope()
     val changes by ContextJournal.changes.collectAsState()
     val count by ContextJournal.overrideCount.collectAsState()
-    var current by remember(conversationId, runId) {
+    var current by rememberSaveable(conversationId, runId, stateSaver = RequestRef.saver) {
         mutableStateOf(if (runId != null && conversationId != null) RequestRef(conversationId, runId) else null)
     }
-    var baseline by remember { mutableStateOf<RequestRef?>(null) }
-    var managing by remember { mutableStateOf(false) }
-    var settings by remember { mutableStateOf(false) }
+    var baseline by rememberSaveable(stateSaver = RequestRef.saver) { mutableStateOf<RequestRef?>(null) }
+    var managing by rememberSaveable { mutableStateOf(false) }
+    var settings by rememberSaveable { mutableStateOf(false) }
     var clearRecords by remember { mutableStateOf(false) }
+    var calibrate by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var editing by remember { mutableStateOf<TemporarySelection?>(null) }
-    var requestQuery by remember(query) { mutableStateOf(query) }
-    var limit by remember(requestQuery) { mutableIntStateOf(30) }
-    var problem by remember { mutableStateOf(false) }
-    var hits by remember { mutableStateOf<List<ContextRequestHit>?>(null) }
+    var modified by remember { mutableStateOf(false) }
+    var discard by remember { mutableStateOf<(() -> Unit)?>(null) }
+    val guard = LocalWorkLeaveGuard.current
+    val pages = rememberSaveableStateHolder()
+    var requestQuery by rememberSaveable(query) { mutableStateOf(query) }
+    var compareQuery by rememberSaveable { mutableStateOf("") }
+    val listQuery = if (baseline == null) requestQuery else compareQuery
+    var limit by rememberSaveable(listQuery) { mutableIntStateOf(30) }
+    var problem by remember { mutableIntStateOf(0) }
+    var hits by remember(listQuery, baseline) { mutableStateOf<List<ContextRequestHit>?>(null) }
     var titles by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
     var record by remember(current) { mutableStateOf<RecordedRequest?>(null) }
 
     fun perform(block: suspend () -> Unit) {
         if (busy) return
         busy = true
-        problem = false
+        problem = 0
         scope.launch {
             try { block() }
             catch (e: CancellationException) { throw e }
-            catch (_: Exception) { problem = true }
+            catch (_: IllegalArgumentException) { problem = R.string.settings_write_conflict }
+            catch (_: Exception) { problem = R.string.journal_storage_error }
             finally { busy = false }
         }
     }
@@ -109,6 +140,9 @@ internal fun WorkContextPage(
             "book" -> Screen.Lorebook(key)
             "library" -> Screen.Prompts(0)
             "memory" -> Screen.AssistantMemory(key)
+            "role" -> if (key.startsWith("expert:") && key != "expert:$GENERIC_EXPERT_ID") {
+                Screen.SettingSubagentPresets(key.substringAfter(':'))
+            } else null
             "board" -> Screen.Work("projects", target = "post", id = origin.substringAfterLast('/'))
             "vault" -> {
                 val path = key.split('/')
@@ -118,7 +152,8 @@ internal fun WorkContextPage(
             }
             else -> null
         }
-        if (target != null) nav.navigate(target)
+        if (target is Screen.Work && open != null) open(target)
+        else if (target != null) nav.navigate(target)
         else perform {
             val message = Uuid.parseOrNull(key)
             val node = message?.let { conversationRepo.getConversationById(id, seedBaseline = false)?.getMessageNodeByMessageId(it)?.id }
@@ -127,6 +162,7 @@ internal fun WorkContextPage(
     }
 
     fun close() {
+        problem = 0
         when {
             editing != null -> editing = null
             settings -> settings = false
@@ -134,55 +170,99 @@ internal fun WorkContextPage(
             baseline != null -> {
                 current = baseline
                 baseline = null
+                compareQuery = ""
             }
             current != null && runId != null && back != null -> back()
             current != null -> current = null
         }
     }
-    BackHandler(focused && (managing || settings || current != null || baseline != null), ::close)
-    LaunchedEffect(conversationId, anchor, runId) {
-        if (conversationId != null && !anchor.isNullOrBlank() && runId == null) {
-            ContextJournal.page(conversationId, anchor = anchor).records.firstOrNull()?.let { current = RequestRef(conversationId, it.id) }
+    fun leave(action: () -> Unit) {
+        if (busy) return
+        if (modified) discard = action else action()
+    }
+    if (focused && (editing != null || settings)) {
+        val check by rememberUpdatedState<(() -> Unit) -> Unit>(::leave)
+        DisposableEffect(guard) {
+            val action: (() -> Unit) -> Unit = { proceed -> check(proceed) }
+            guard.beforeLeave = action
+            onDispose { if (guard.beforeLeave === action) guard.beforeLeave = null }
         }
     }
-    LaunchedEffect(requestQuery, conversationId, limit, changes, current, managing, baseline) {
-        if (current != null && !managing) return@LaunchedEffect
+    discard?.let { action ->
+        AlertDialog(
+            onDismissRequest = { discard = null },
+            title = { Text(stringResource(R.string.work_unsaved)) },
+            dismissButton = { TextButton({ discard = null }) { Text(stringResource(R.string.cancel)) } },
+            confirmButton = {
+                TextButton({
+                    discard = null
+                    modified = false
+                    editing = null
+                    settings = false
+                    action()
+                }) { Text(stringResource(R.string.workspace_editor_discard), color = MaterialTheme.colorScheme.error) }
+            },
+        )
+    }
+    var anchorOpened by rememberSaveable(conversationId, anchor) { mutableStateOf(false) }
+    LaunchedEffect(conversationId, anchor, runId) {
+        if (!anchorOpened && conversationId != null && !anchor.isNullOrBlank() && runId == null) {
+            perform {
+                ContextJournal.page(conversationId, anchor = anchor).records.firstOrNull()?.let { current = RequestRef(conversationId, it.id) }
+            }
+            anchorOpened = true
+        }
+    }
+    LaunchedEffect(listQuery, conversationId, limit, changes, current, managing, baseline) {
         try {
-            if (requestQuery.isNotBlank()) delay(180)
-            val result = ContextJournal.searchRequests(requestQuery, limit + 1, if (baseline == null) conversationId else null)
-            val ids = result.map { it.conversationId } + ContextJournal.overrides().map { it.conversationId }
+            val ref = current
+            val results = if (ref == null && !managing) {
+                if (listQuery.isNotBlank()) delay(180)
+                ContextJournal.searchRequests(listQuery, limit + 1, if (baseline == null) conversationId else null)
+            } else emptyList()
+            val ids = results.map { it.conversationId } + listOfNotNull(ref?.id, conversationId) +
+                if (managing) ContextJournal.overrides().map { it.conversationId } else emptyList()
             titles = conversationRepo.getActiveConversationSummaries(ids.map(Uuid::toString)).mapValues { it.value.title }
-            hits = result.filter { it.conversationId.toString() in titles }
+            if (ref == null && !managing) hits = results.filter { it.conversationId.toString() in titles }
         } catch (e: CancellationException) { throw e }
-        catch (_: Exception) { problem = true }
+        catch (_: Exception) { problem = R.string.journal_storage_error }
     }
     LaunchedEffect(current, changes) {
         val ref = current ?: return@LaunchedEffect
         try {
-            record = readRecordedRequest(ref.id, ref.run, ref.sequence, query)
-            problem = record == null
+            record = readRecordedRequest(ref.id, ref.run, ref.sequence, listQuery)
+            if (record == null) problem = R.string.journal_missing
         } catch (e: CancellationException) { throw e }
-        catch (_: Exception) { problem = true }
+        catch (_: Exception) { problem = R.string.journal_storage_error }
+    }
+    fun allRecords() {
+        if (open != null) open(Screen.Work("context")) else close()
     }
     Column(modifier.padding(horizontal = 12.dp).testTag("context_requests")) {
-        if (problem) Text(stringResource(R.string.journal_storage_error), color = MaterialTheme.colorScheme.error)
+        if (problem != 0) Text(stringResource(problem), color = MaterialTheme.colorScheme.error)
         if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
         val ref = current
         val data = record
         val edit = editing
+        val owner = titles[conversationId?.toString()].orEmpty()
         when {
             edit != null -> key(edit) {
-                TemporaryEditor(edit, chat, conversationRepo, busy, ::close) { rule, roles ->
+                TemporaryEditor(edit, chat, conversationRepo, busy, titles[edit.conversationId.toString()].orEmpty(),
+                    onBack = { leave { editing = null } }, onModified = { modified = it }) { rule, roles, previous ->
                     perform {
-                        val previous = ContextJournal.policy(edit.conversationId, edit.role)
                         val updated = previous.copy(temporary = previous.temporary + (edit.key to rule))
                         chat.editContext(edit.conversationId, ContextEdit(edit.role, updated, previous, roles, edit.key))
+                        modified = false
                         editing = null
+                        Toast.makeText(context, if (rule.replacement == null) R.string.wc_excluded else R.string.wc_applied, Toast.LENGTH_SHORT).show()
                     }
                 }
             }
             settings -> {
-                val prefs = remember(changes, conversationId) { ContextJournal.preferences(conversationId) }
+                WorkHeading(stringResource(R.string.wc_settings), owner, onBack = { leave { settings = false } }, search = false)
+                val savedPrefs = remember(conversationId) { ContextJournal.preferences(conversationId) }
+                val prefs = remember(changes, savedPrefs) { savedPrefs.copy(usedBytes = ContextJournal.preferences(conversationId).usedBytes) }
+                var status by remember { mutableStateOf(ContextMaintenance.lastCheck) }
                 if (clearRecords && conversationId != null) AlertDialog(
                     onDismissRequest = { clearRecords = false },
                     title = { Text(stringResource(R.string.journal_clean)) },
@@ -193,34 +273,57 @@ internal fun WorkContextPage(
                         perform { ContextJournal.clearUnlocked(conversationId) }
                     }) { Text(stringResource(R.string.delete), color = MaterialTheme.colorScheme.error) } },
                 )
-                JournalSettings(prefs, busy, onBack = ::close, onClean = { clearRecords = true }, global = conversationId == null,
+                if (calibrate) AlertDialog(
+                    onDismissRequest = { calibrate = false },
+                    title = { Text(stringResource(R.string.wc_calibrate)) },
+                    text = { Text(stringResource(R.string.hub_calibration_hint)) },
+                    dismissButton = { TextButton({ calibrate = false }) { Text(stringResource(R.string.cancel)) } },
+                    confirmButton = { TextButton({
+                        calibrate = false
+                        perform {
+                            ContextMaintenance.refresh()
+                            status = ContextMaintenance.lastCheck
+                        }
+                    }) { Text(stringResource(R.string.wc_calibrate)) } },
+                )
+                JournalSettings(prefs, busy, onBack = { leave { settings = false } }, onClean = { clearRecords = true }, global = conversationId == null,
                     onSave = { enabled, optedOut, capacity, archive ->
                         perform {
                             ContextJournal.configure(conversationId, enabled, optedOut, capacity, prefs, archive)
+                            modified = false
                             settings = false
                         }
-                    })
-            }
-            managing -> TemporaryList(titles, changes, ::close, { editing = it }) { rows ->
-                perform {
-                    for ((owner, list) in rows.groupBy { it.conversationId to it.role }) {
-                        val before = ContextJournal.policy(owner.first, owner.second)
-                        val keys = list.filter { it.rule == before.temporary[it.key] }.map { it.key }
-                        val after = before.copy(temporary = before.temporary - keys.toSet())
-                        chat.editContext(owner.first, ContextEdit(owner.second, after, before))
+                    }, onModified = { modified = it }) {
+                    TextButton({ calibrate = true }, enabled = !busy) { Text(stringResource(R.string.wc_calibrate)) }
+                    status?.let { (stamp, n) ->
+                        val result = if (n < 0) stringResource(R.string.work_error) else stringResource(R.string.wc_rebuilt, n)
+                        Text(requestTime.format(Instant.ofEpochMilli(stamp)) + " · " + result, style = MaterialTheme.typography.bodySmall)
                     }
                 }
             }
-            ref != null && data != null -> key(ref) {
-                RecordedRequestView(data, baseline, query,
-                    onRecords = if (runId == null || back == null) ::close else null,
+            managing -> pages.SaveableStateProvider("manage") {
+                TemporaryList(titles, changes, busy, ::close, { editing = it }) { rows ->
+                    perform {
+                        for ((ownerKey, list) in rows.groupBy { it.conversationId to it.role }) {
+                            val before = ContextJournal.policy(ownerKey.first, ownerKey.second)
+                            require(list.all { it.rule == before.temporary[it.key] })
+                            val after = before.copy(temporary = before.temporary - list.map { it.key }.toSet())
+                            chat.editContext(ownerKey.first, ContextEdit(ownerKey.second, after, before))
+                        }
+                        Toast.makeText(context, R.string.wc_removed, Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+            ref != null && data != null -> pages.SaveableStateProvider("${ref.run}/${data.entry?.sequence}/${baseline?.run}") {
+                RecordedRequestView(data, baseline, listQuery, titles[ref.id.toString()].orEmpty(), count,
+                    onBack = if (baseline != null || runId == null || back == null) ::close else null,
+                    onRecords = ::allRecords,
+                    onManage = { managing = true },
                     onSelect = { current = ref.copy(sequence = it) },
                     onCompare = {
-                        if (baseline == null) {
-                            baseline = ref.copy(sequence = data.entry?.sequence)
-                            requestQuery = ""
-                            current = null
-                        } else close()
+                        baseline = ref.copy(sequence = data.entry?.sequence)
+                        compareQuery = ""
+                        current = null
                     },
                     onSource = ::locate,
                     onEdit = { source ->
@@ -231,45 +334,61 @@ internal fun WorkContextPage(
                     },
                     onOpenChat = { locate(ref.id, "message/${data.record.anchor}") })
             }
-            ref != null -> if (!problem) LinearProgressIndicator(Modifier.fillMaxWidth())
-                else if (baseline != null || runId == null || back == null) TextButton(onClick = ::close) {
-                    Text(stringResource(if (baseline == null) R.string.chat_page_context_records else R.string.cancel))
+            ref != null -> {
+                WorkHeading(stringResource(R.string.hub_context), owner, onBack = ::close, search = false)
+                if (problem == 0) LinearProgressIndicator(Modifier.fillMaxWidth())
+                else TextButton(::allRecords) { Text(stringResource(R.string.wc_all_records)) }
+            }
+            else -> pages.SaveableStateProvider(if (baseline != null) "compare" else "records") {
+                var searching by rememberSaveable { mutableStateOf(listQuery.isNotEmpty()) }
+                val comparing = baseline != null
+                fun filter(value: String) {
+                    if (comparing) compareQuery = value else requestQuery = value
                 }
-            else -> {
-                Row(Modifier.horizontalScroll(rememberScrollState())) {
-                    TextButton({ settings = true }, Modifier.testTag("context_settings")) { Text(stringResource(R.string.wc_settings)) }
-                    TextButton({ managing = true }) { Text(stringResource(R.string.wc_active) + if (count > 0) " · $count" else "") }
-                    TextButton({
-                        perform {
-                            val n = ContextMaintenance.refresh()
-                            val notice = if (n < 0) context.getString(R.string.work_error) else context.getString(R.string.wc_rebuilt, n)
-                            Toast.makeText(context, notice, Toast.LENGTH_LONG).show()
-                        }
-                    }) { Text(stringResource(R.string.wc_calibrate)) }
+                fun toggleSearch() {
+                    searching = !searching
+                    if (!searching) filter("")
                 }
-                if (baseline != null) TextButton(::close) { Text(stringResource(R.string.wc_base) + " ×") }
-                OutlinedTextField(requestQuery, { requestQuery = it }, Modifier.fillMaxWidth(), singleLine = true,
-                    placeholder = { Text(stringResource(R.string.journal_search)) })
                 val prefs = remember(changes, conversationId) { ContextJournal.preferences(conversationId) }
-                if (!prefs.enabled || prefs.optedOut) TextButton({ settings = true }) {
+                WorkHeading(
+                    if (comparing) stringResource(R.string.wc_base) else stringResource(R.string.hub_context),
+                    subtitle = owner.takeUnless { comparing },
+                    onBack = when {
+                        searching -> ::toggleSearch
+                        comparing -> ::close
+                        else -> null
+                    },
+                    onSearch = ::toggleSearch,
+                ) {
+                    if (!comparing) ContextMenu(buildMap {
+                        if (conversationId != null) put(R.string.wc_all_records, ::allRecords)
+                        put(R.string.wc_settings) { settings = true }
+                    })
+                }
+                if (searching) OutlinedTextField(listQuery, ::filter, Modifier.fillMaxWidth(), singleLine = true,
+                    placeholder = { Text(stringResource(R.string.journal_search)) })
+                if (!comparing && count > 0) HubRow(Glyphs.Options, stringResource(R.string.wc_active, count)) { managing = true }
+                if (!comparing && (!prefs.enabled || prefs.optedOut)) TextButton({ settings = true }) {
                     Text(stringResource(if (prefs.optedOut) R.string.journal_excluded else R.string.journal_disabled))
                 }
                 val results = hits
-                if (results == null) LinearProgressIndicator(Modifier.fillMaxWidth())
-                else LazyColumn(Modifier.fillMaxSize()) {
+                if (results == null && problem == 0) LinearProgressIndicator(Modifier.fillMaxWidth())
+                else if (results != null) LazyColumn(Modifier.fillMaxSize()) {
                     if (results.isEmpty()) item {
-                        Text(stringResource(R.string.wc_empty), modifier = Modifier.padding(vertical = 18.dp))
+                        Text(stringResource(R.string.wc_empty), modifier = Modifier.padding(vertical = 12.dp))
+                        if (listQuery.isNotBlank() && open != null) TextButton({ open(Screen.Work("search", query = listQuery)) }) {
+                            Text(stringResource(R.string.hub_search_all, listQuery))
+                        }
                     }
                     items(results.take(limit), key = { it.runId }) { hit ->
-                        Column(Modifier.fillMaxWidth().clickable {
-                            if (baseline == null && open != null) {
+                        val name = titles[hit.conversationId.toString()].orEmpty()
+                        val subtitle = listOf(name, context.roleLabel(hit.role), hit.source.uppercase(),
+                            requestTime.format(Instant.ofEpochMilli(hit.createdAt))).filter(String::isNotBlank).joinToString(" · ")
+                        HubRow(Glyphs.Context, hit.title, subtitle) {
+                            problem = 0
+                            if (!comparing && open != null) {
                                 open(Screen.Work("context", hit.conversationId.toString(), "request", hit.anchor, hit.runId, requestQuery))
                             } else current = RequestRef(hit.conversationId, hit.runId)
-                        }.padding(vertical = 10.dp)) {
-                            Text(hit.title, maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleSmall)
-                            val owner = titles[hit.conversationId.toString()].orEmpty()
-                            Text("$owner · ${context.roleLabel(hit.role)} · ${hit.source.uppercase()} · ${requestTime.format(Instant.ofEpochMilli(hit.createdAt))}",
-                                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                     }
                     if (results.size > limit) item {
@@ -280,6 +399,51 @@ internal fun WorkContextPage(
         }
     }
 }
+
+@Composable
+private fun ContextMenu(actions: Map<Int, () -> Unit>, count: Int = 0) {
+    var expanded by remember { mutableStateOf(false) }
+    Box {
+        IconButton({ expanded = true }, modifier = Modifier.testTag("context_more")) {
+            TitleGlyph(Glyphs.Actions, stringResource(R.string.more_options))
+        }
+        DropdownMenu(expanded, { expanded = false }) {
+            for ((label, action) in actions) {
+                DropdownMenuItem(
+                    text = { Text(if (label == R.string.wc_active) stringResource(label, count) else stringResource(label)) },
+                    onClick = { expanded = false; action() },
+                    modifier = if (label == R.string.wc_settings) Modifier.testTag("context_settings") else Modifier,
+                )
+            }
+        }
+    }
+}
+
+private fun Context.readingTitle(title: String) = when (title) {
+    "USER" -> getString(R.string.work_user)
+    "ASSISTANT", "MODEL" -> getString(R.string.prompt_layout_role_assistant)
+    "SYSTEM" -> getString(R.string.assistant_page_system_prompt)
+    "TOOLS", "FUNCTIONS" -> getString(R.string.journal_reconstruction_tools)
+    "TOOL" -> getString(R.string.chat_message_tool_call_title)
+    else -> title
+}
+
+private fun Context.readingView(request: RecordedRequest) = request.copy(parts = request.parts.map { part ->
+    val role = readingTitle(part.title)
+    val board = part.board ?: return@map part.copy(title = role)
+    val title = when (board.kind) {
+        ReadingSection.Board.Kind.DIRECTORY -> getString(R.string.wc_directory)
+        ReadingSection.Board.Kind.WITHDRAWN -> getString(R.string.wc_withdrawn)
+        ReadingSection.Board.Kind.ENTRY, ReadingSection.Board.Kind.UPDATED -> {
+            val source = part.sources.single()
+            val number = board.number.takeIf(String::isNotBlank)?.plus(" ").orEmpty()
+            val author = if (board.author == "user") getString(R.string.work_user) else board.author
+            val label = if (board.kind == ReadingSection.Board.Kind.UPDATED) R.string.wc_updated else R.string.hub_messages
+            listOf(getString(label), number + source.title, author).filter(String::isNotBlank).joinToString(" · ")
+        }
+    }
+    part.copy(title = "$role · $title")
+})
 
 @Composable
 private fun ReadingSource.label(): String {
@@ -293,7 +457,7 @@ private fun ReadingSource.label(): String {
         "history" -> R.string.ctx_history
         else -> R.string.ctx_sources
     })
-    return "$category · $title"
+    return "$category · ${if (link.kind == "history") LocalContext.current.readingTitle(title) else title}"
 }
 
 @Composable
@@ -301,7 +465,11 @@ private fun RecordedRequestView(
     request: RecordedRequest,
     baseline: RequestRef?,
     query: String,
-    onRecords: (() -> Unit)?,
+    owner: String,
+    count: Int,
+    onBack: (() -> Unit)?,
+    onRecords: () -> Unit,
+    onManage: () -> Unit,
     onSelect: (Long) -> Unit,
     onCompare: () -> Unit,
     onSource: (Uuid, String) -> Unit,
@@ -311,8 +479,20 @@ private fun RecordedRequestView(
     val context = LocalContext.current
     val record = request.record
     val ownerId = request.conversationId
-    var mode by remember { mutableIntStateOf(0) }
-    var search by remember { mutableStateOf(query) }
+    val view = remember(context, request) { context.readingView(request) }
+    val labels = buildList {
+        add(R.string.wc_read)
+        if (request.raw.isNotBlank()) add(R.string.wc_raw)
+        if (request.omitted.isNotEmpty()) add(R.string.wc_unused)
+        add(R.string.wc_compare)
+    }
+    var mode by rememberSaveable { mutableIntStateOf(if (baseline != null) R.string.wc_compare else R.string.wc_read) }
+    var searching by rememberSaveable { mutableStateOf(query.isNotBlank()) }
+    var search by rememberSaveable { mutableStateOf(query) }
+    fun toggleSearch() {
+        searching = !searching
+        if (!searching) search = ""
+    }
     var comparison by remember { mutableStateOf<String?>(null) }
     var changed by remember { mutableStateOf<List<ChangedSource>>(emptyList()) }
     var computing by remember { mutableStateOf(baseline != null) }
@@ -333,8 +513,8 @@ private fun RecordedRequestView(
         if (baseline != null) {
             computing = true
             try {
-                val before = readRecordedRequest(baseline.id, baseline.run, baseline.sequence)
-                comparison = before?.let { compareRequests(it, request) }
+                val before = readRecordedRequest(baseline.id, baseline.run, baseline.sequence)?.let(context::readingView)
+                comparison = before?.let { compareRequests(it, view) }
                 changed = if (before == null) emptyList() else changedSources(before, request)
             } catch (e: CancellationException) { throw e }
             catch (_: Exception) { comparison = null }
@@ -342,64 +522,67 @@ private fun RecordedRequestView(
         }
     }
     request.cliVersion?.let { AgyFirstNotice(it) }
-    Row(Modifier.horizontalScroll(rememberScrollState())) {
-        if (onRecords != null && baseline == null) TextButton(onRecords) { Text(stringResource(R.string.chat_page_context_records)) }
-        TextButton(onOpenChat) { Text(stringResource(R.string.hub_chats)) }
-        TextButton(onCompare) { Text(stringResource(if (baseline == null) R.string.wc_compare else R.string.cancel)) }
-        if (mode == 1 && request.raw.length <= 200_000) TextButton({ context.writeClipboardText(request.raw) }) {
-            Text(stringResource(R.string.copy))
-        }
-        TextButton({ exporter.launch("request-${record.createdAt}.json") }) { Text(stringResource(R.string.wc_export)) }
+    val name = record.entries.firstOrNull { it.kind == "message" }?.title.orEmpty()
+        .ifBlank { owner.ifBlank { context.getString(R.string.chat_page_context_records) } }
+    val role = remember(request, context) {
+        val fromRecord = if (record.role.startsWith("expert:")) request.parts.asSequence().flatMap { it.sources }
+            .firstOrNull { it.link.origin == "role/${record.role}" }?.title else null
+        fromRecord?.takeIf(String::isNotBlank) ?: context.roleLabel(record.role)
     }
-    Text("${context.roleLabel(record.role)} · ${record.source.uppercase()} · ${requestTime.format(Instant.ofEpochMilli(record.createdAt))}",
-        style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    val subtitle = listOf(owner.takeIf { it != name }.orEmpty(), role,
+        record.source.uppercase(), requestTime.format(Instant.ofEpochMilli(record.createdAt))).filter(String::isNotBlank).joinToString(" · ")
+    WorkHeading(name, subtitle, onBack = if (searching && query.isBlank()) ::toggleSearch else onBack, onSearch = ::toggleSearch) {
+        ContextMenu(buildMap {
+            put(R.string.wp_open_chat, onOpenChat)
+            put(R.string.wc_all_records, onRecords)
+            if (request.raw.isNotBlank() && request.raw.length <= 200_000) {
+                put(R.string.wc_copy_raw) { context.writeClipboardText(request.raw) }
+            }
+            put(R.string.wc_export) { exporter.launch("request-${record.createdAt}.json") }
+            if (count > 0) put(R.string.wc_active, onManage)
+        }, count)
+    }
+    ConnectedChoiceButtons(labels, mode, onSelect = {
+        if (it == R.string.wc_compare && baseline == null) onCompare() else mode = it
+    }, minHeight = 36.dp) { label, selected -> ConnectedChoiceLabel(stringResource(label), selected) }
     if (request.available.size > 1) Row(Modifier.horizontalScroll(rememberScrollState())) {
         request.available.forEachIndexed { i, item ->
             TextButton({ onSelect(item.sequence) }, enabled = item != request.entry) { Text("#${i + 1}  ${item.title}") }
         }
     }
-    Row(Modifier.horizontalScroll(rememberScrollState())) {
-        val labels = buildList {
-            add(0 to R.string.wc_read)
-            if (request.raw.isNotBlank()) add(1 to R.string.wc_raw)
-            if (request.omitted.isNotEmpty()) add(2 to R.string.wc_unused)
-            if (baseline != null) add(3 to R.string.wc_compare)
-        }
-        labels.forEach { (i, name) ->
-            TextButton(onClick = { mode = i }) {
-                Text(stringResource(name), color = if (i == mode) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                    fontWeight = if (i == mode) FontWeight.Bold else FontWeight.Normal)
-            }
-        }
-    }
-    LaunchedEffect(baseline) {
-        if (baseline != null) mode = 3 else if (mode == 3) mode = 0
-    }
-    if (mode == 0 || mode == 1) {
-        RequestBody(request, mode == 1, search, { search = it }, onSource, onEdit)
+    if (request.partial || record.failed) Text(
+        stringResource(if (request.entry?.kind == "acp") R.string.journal_reconstruction_acp else R.string.journal_missing),
+        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+    if (mode == R.string.wc_read || mode == R.string.wc_raw) {
+        RequestBody(view, mode == R.string.wc_raw, searching, search, { search = it }, onSource, onEdit)
         return
     }
-    OutlinedTextField(search, { search = it }, Modifier.fillMaxWidth(), singleLine = true,
+    if (searching) OutlinedTextField(search, { search = it }, Modifier.fillMaxWidth(), singleLine = true,
         placeholder = { Text(stringResource(R.string.journal_search)) })
     fun matches(value: String) = search.isBlank() || value.contains(search, ignoreCase = true)
     key(mode, search) {
         LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)) {
             when (mode) {
-                2 -> items(request.omitted.filter { matches(it.title) || matches(it.source) }) { item ->
-                    val fields = item.title.split(" · ", limit = 3)
-                    val reason = ContextSection(item.kind, item.title, "", omitted = fields.getOrNull(1)).omissionLabel()
-                    Text(fields.last(), style = MaterialTheme.typography.titleSmall)
-                    Text(reason.orEmpty(), style = MaterialTheme.typography.bodySmall)
-                    if ('/' in item.source || item.source == "library") TextButton({ onSource(ownerId, item.source) }) {
-                        Text(stringResource(R.string.wc_open))
+                R.string.wc_unused -> {
+                    val omitted = request.omitted.filter { matches(it.title) || matches(it.source) }
+                    if (omitted.isEmpty()) item { Text(stringResource(R.string.workspace_find_none)) }
+                    items(omitted) { item ->
+                        val fields = item.title.split(" · ", limit = 3)
+                        val reason = ContextSection(item.kind, item.title, "", omitted = fields.getOrNull(1)).omissionLabel()
+                        Text(fields.last(), style = MaterialTheme.typography.titleSmall)
+                        Text(reason.orEmpty(), style = MaterialTheme.typography.bodySmall)
+                        if ('/' in item.source || item.source == "library") TextButton({ onSource(ownerId, item.source) }) {
+                            Text(stringResource(R.string.ctx_source))
+                        }
                     }
                 }
                 else -> {
                     if (computing) item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
                     else {
                         val body = comparison
-                        items(changed) { change ->
+                        items(changed.filter { matches(it.source.title) || matches(it.source.text) }) { change ->
                             TextButton({ onSource(change.id, change.source.link.origin) }) {
                                 Text(change.delta + "  " + change.source.label(), maxLines = 2, overflow = TextOverflow.Ellipsis)
                             }
@@ -410,7 +593,7 @@ private fun RecordedRequestView(
                             else -> {
                                 if (body.length <= 200_000) item { TextButton({ context.writeClipboardText(body) }) { Text(stringResource(R.string.copy)) } }
                                 val blocks = body.chunked(4096).filter { matches(it) }
-                                if (blocks.isEmpty()) item { Text(stringResource(R.string.wc_empty)) }
+                                if (blocks.isEmpty()) item { Text(stringResource(R.string.workspace_find_none)) }
                                 items(blocks) { text ->
                                     if (body.length > 200_000) TextButton({ context.writeClipboardText(text) }) {
                                         Text(stringResource(R.string.copy))
@@ -427,30 +610,56 @@ private fun RecordedRequestView(
 }
 
 @Composable
+private fun SourceActions(
+    source: ReadingSource,
+    request: RecordedRequest,
+    onSource: (Uuid, String) -> Unit,
+    onEdit: (ReadingSource) -> Unit,
+    initiallyOpen: Boolean = false,
+    heading: String? = null,
+) {
+    var expanded by rememberSaveable(source.link.key) { mutableStateOf(initiallyOpen) }
+    val label = heading ?: source.label()
+    Column(Modifier.fillMaxWidth()) {
+        Row(
+            Modifier.fillMaxWidth().clickable { expanded = !expanded }.heightIn(min = 36.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(label, Modifier.weight(1f), style = if (heading == null) MaterialTheme.typography.labelMedium else MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.primary)
+            GlyphIcon(if (expanded) Glyphs.Collapse else Glyphs.Expand,
+                stringResource(if (expanded) R.string.chain_of_thought_collapse else R.string.code_block_expand), size = 16.dp)
+        }
+        if (expanded) FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            TextButton({ onSource(request.conversationId, source.link.origin) }) { Text(stringResource(R.string.ctx_source)) }
+            if (request.record.role != "compression") TextButton({ onEdit(source) }) {
+                val existing = ContextJournal.policy(request.conversationId, request.record.role).temporary[source.link.key]
+                Text(stringResource(if (existing == null) R.string.wc_replace else R.string.wc_edit_rule))
+            }
+        }
+    }
+}
+
+@Composable
 private fun RequestBody(
     request: RecordedRequest,
     raw: Boolean,
+    searching: Boolean,
     query: String,
     onQuery: (String) -> Unit,
     onSource: (Uuid, String) -> Unit,
     onEdit: (ReadingSource) -> Unit,
 ) {
     val context = LocalContext.current
-    val document = remember(request, raw) { RequestText(request, raw) }
     val tag = if (raw) "context_raw" else "context_read"
-    val hit = textSearchField(document.text, query, onQuery, tag)
-    val sourceActions: @Composable (ReadingSource) -> Unit = { source ->
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Text(source.label(), Modifier.weight(1f), style = MaterialTheme.typography.labelMedium,
-                maxLines = 2, overflow = TextOverflow.Ellipsis)
-            TextButton({ onSource(request.conversationId, source.link.origin) }) { Text(stringResource(R.string.wc_open)) }
-            if (request.record.role != "compression") TextButton({ onEdit(source) }) { Text(stringResource(R.string.wc_active)) }
-        }
-    }
-    if (raw || query.isNotBlank()) {
+    val document = if (searching || raw) remember(request, raw) { RequestText(request, raw) } else null
+    val hit = if (searching) textSearchField(document?.text, query, onQuery, tag) else null
+    if (document != null && (raw || query.isNotBlank())) {
         val related = remember(document, hit) { if (hit == null) emptyList() else document.sourcesAt(hit) }
-        if (related.isNotEmpty()) Column(Modifier.heightIn(max = 100.dp).verticalScroll(rememberScrollState())) {
-            for (source in related) sourceActions(source)
+        if (related.isNotEmpty()) Column(Modifier.heightIn(max = 124.dp).verticalScroll(rememberScrollState())) {
+            for (source in related) key(source.link.key) {
+                SourceActions(source, request, onSource, onEdit, initiallyOpen = related.size == 1)
+            }
         }
         if (hit != null || query.isBlank()) MatchedText(document.text, query, hit, tag, contextLines = 1) { _, _, block ->
             if (document.text.length > 200_000) TextButton({ context.writeClipboardText(block) }) {
@@ -462,17 +671,21 @@ private fun RequestBody(
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(vertical = 8.dp)) {
         if (request.parts.isEmpty()) item { Text(stringResource(R.string.wc_empty)) }
         request.parts.forEachIndexed { index, part ->
+            val inlineSource = if (part.board != null) part.sources.singleOrNull() else null
             item {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     val usage = part.tokens?.let { " · ≈ $it Token" }.orEmpty()
-                    Text("${index + 1}  ${part.title}$usage", Modifier.weight(1f), color = MaterialTheme.colorScheme.primary,
+                    val heading = "${index + 1}  ${part.title}$usage"
+                    if (inlineSource != null) Box(Modifier.weight(1f)) {
+                        SourceActions(inlineSource, request, onSource, onEdit, heading = heading)
+                    } else Text(heading, Modifier.weight(1f).padding(vertical = 6.dp), color = MaterialTheme.colorScheme.primary,
                         style = MaterialTheme.typography.labelLarge)
-                    if (part.body.length <= 200_000) TextButton({ context.writeClipboardText(part.body) }) {
-                        Text(stringResource(R.string.copy))
+                    if (part.body.isNotEmpty() && part.body.length <= 200_000) IconButton({ context.writeClipboardText(part.body) }) {
+                        GlyphIcon(Glyphs.Copy, stringResource(R.string.copy))
                     }
                 }
             }
-            items(part.sources) { sourceActions(it) }
+            if (inlineSource == null) items(part.sources) { SourceActions(it, request, onSource, onEdit) }
             val chunks = (part.body.length + 4095) / 4096
             items(chunks) { block ->
                 fun boundary(page: Int): Int {
@@ -510,24 +723,33 @@ internal fun AgyFirstNotice(version: String) {
 }
 
 @Composable
-private fun TemporaryEditor(
+private fun ColumnScope.TemporaryEditor(
     selection: TemporarySelection,
     chat: ChatService,
     conversations: ConversationRepository,
     busy: Boolean,
+    owner: String,
     onBack: () -> Unit,
-    onSave: (TemporaryContext, Set<String>) -> Unit,
+    onModified: (Boolean) -> Unit,
+    onSave: (TemporaryContext, Set<String>, ContextPolicy) -> Unit,
 ) {
     val context = LocalContext.current
     val rule = selection.rule
+    val previous = remember(selection) { ContextJournal.policy(selection.conversationId, selection.role) }
     val changed by ContextJournal.changedSources.collectAsState()
     val latest = changed[selection]
-    val diff by produceState<String?>(null, latest) {
-        if (latest != null) value = withContext(Dispatchers.Default) { generateUnifiedDiff(rule.original, latest, rule.title) }
-    }
-    var text by remember { mutableStateOf(rule.replacement ?: rule.original) }
-    var exclude by remember { mutableStateOf(rule.replacement == null) }
+    var showDiff by remember { mutableStateOf(false) }
+    var showOriginal by remember { mutableStateOf(false) }
+    var selectRoles by remember { mutableStateOf(false) }
+    var searching by remember { mutableStateOf(false) }
+    var query by remember { mutableStateOf("") }
+    val initial = rule.replacement ?: rule.original
+    val field = remember { TextFieldState(initial, TextRange.Zero) }
     var others by remember { mutableStateOf(emptySet<String>()) }
+    var confirm by remember { mutableStateOf<TemporaryContext?>(null) }
+    val textModified by remember { derivedStateOf { !initial.contentEquals(field.text) } }
+    val modified = textModified || others.isNotEmpty()
+    LaunchedEffect(modified) { onModified(modified) }
     val roles by produceState<Map<String, String>>(emptyMap(), selection) {
         val conversation = conversations.getConversationById(selection.conversationId, seedBaseline = false) ?: return@produceState
         val route = chat.boardSteward?.route(conversation)
@@ -538,51 +760,123 @@ private fun TemporaryEditor(
                 put("expert:$GENERIC_EXPERT_ID", context.roleLabel("expert:$GENERIC_EXPERT_ID"))
                 for (preset in route.presets) if (preset.enabled) put("expert:${preset.id}", preset.name)
             }
-        } - selection.role
-    }
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Text("${context.roleLabel(selection.role)} · ${rule.title}", style = MaterialTheme.typography.titleMedium)
-        Text(stringResource(R.string.wc_until), style = MaterialTheme.typography.bodySmall)
-        Text(stringResource(R.string.wc_origin), style = MaterialTheme.typography.labelLarge)
-        SelectionContainer { Text(rule.original, style = MaterialTheme.typography.bodyMedium) }
-        if (latest != null) {
-            Text(stringResource(R.string.wc_latest), color = MaterialTheme.colorScheme.primary)
-            SelectionContainer { Text(diff ?: latest, style = MaterialTheme.typography.bodySmall) }
-        }
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Checkbox(exclude, onCheckedChange = { exclude = it })
-            Text(stringResource(R.string.wc_exclude))
-        }
-        if (!exclude) OutlinedTextField(text, { text = it }, Modifier.fillMaxWidth().heightIn(min = 112.dp, max = 320.dp))
-        if (roles.isNotEmpty()) Text(stringResource(R.string.wc_selection), style = MaterialTheme.typography.labelLarge)
-        for ((key, label) in roles) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Checkbox(key in others, onCheckedChange = { others = if (it) others + key else others - key })
-                Text(label)
-            }
-        }
-        Row {
-            TextButton(onBack) { Text(stringResource(R.string.cancel)) }
-            TextButton({ onSave(rule.copy(replacement = if (exclude) null else text), others) },
-                enabled = !busy && (exclude || text.isNotBlank()), modifier = Modifier.testTag("temporary_save")) {
-                Text(stringResource(R.string.common_save))
-            }
         }
     }
+    val otherRoles = remember(roles) { roles - selection.role }
+    fun toggleSearch() {
+        searching = !searching
+        if (!searching) query = ""
+    }
+    fun applyRule(replacement: String?) {
+        val updated = rule.copy(replacement = replacement)
+        if (others.any { selection.key in ContextJournal.policy(selection.conversationId, it).temporary }) confirm = updated
+        else onSave(updated, others, previous)
+    }
+    WorkHeading(
+        stringResource(R.string.wc_editor),
+        subtitle = listOf(owner, roles[selection.role] ?: context.roleLabel(selection.role)).filter(String::isNotBlank).joinToString(" · "),
+        onBack = if (searching) ::toggleSearch else onBack,
+        onSearch = ::toggleSearch,
+    )
+    Column(Modifier.fillMaxWidth().heightIn(max = 150.dp).verticalScroll(rememberScrollState())) {
+        Text(context.readingTitle(rule.title), style = MaterialTheme.typography.titleSmall)
+        Text(stringResource(R.string.wc_until), style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant)
+        if (rule.replacement == null) Text(stringResource(R.string.wc_excluded), style = MaterialTheme.typography.labelMedium)
+        if (textModified || rule.replacement != rule.original || latest != null) FlowRow {
+            if (textModified || rule.replacement != rule.original) TextButton({ showOriginal = true }) {
+                Text(stringResource(R.string.tablet_original_text))
+            }
+            if (latest != null) TextButton({ showDiff = true }) { Text(stringResource(R.string.wc_latest)) }
+        }
+        if (otherRoles.isNotEmpty()) TextButton({ selectRoles = true }) {
+            Text(stringResource(R.string.wc_selection) + if (others.isEmpty()) "" else " · " + others.mapNotNull(roles::get).joinToString())
+        }
+    }
+    val hit = if (searching) textSearchField(field.text.toString(), query, { query = it }, "temporary") else null
+    WorkspaceMarkdownEditor(
+        state = field, markdown = false, readOnly = busy, showToolbar = false,
+        modifier = Modifier.fillMaxWidth().weight(1f),
+        reveal = hit?.let { TextRange(it, it + query.length) },
+    )
+    FlowRow(
+        Modifier.fillMaxWidth().padding(vertical = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+        itemVerticalAlignment = Alignment.CenterVertically,
+    ) {
+        TextButton({ applyRule(null) }, enabled = !busy) { Text(stringResource(R.string.wc_exclude)) }
+        Button({ applyRule(field.text.toString()) }, enabled = !busy && field.text.isNotBlank(), modifier = Modifier.testTag("temporary_save")) {
+            Text(stringResource(R.string.wc_apply))
+        }
+    }
+    if (selectRoles) AlertDialog(
+        onDismissRequest = { selectRoles = false },
+        title = { Text(stringResource(R.string.wc_selection)) },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                for ((key, label) in otherRoles) {
+                    Row(
+                        Modifier.fillMaxWidth().clickable { others = if (key in others) others - key else others + key },
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Checkbox(key in others, onCheckedChange = null)
+                        Text(label)
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton({ selectRoles = false }) { Text(stringResource(R.string.collab_done)) } },
+    )
+    if (showOriginal) AlertDialog(
+        onDismissRequest = { showOriginal = false },
+        title = { Text(stringResource(R.string.tuiqiao_original)) },
+        text = { MatchedText(rule.original, "", null, "temporary_original") },
+        confirmButton = { TextButton({ showOriginal = false }) { Text(stringResource(R.string.collab_done)) } },
+    )
+    if (showDiff && latest != null) OriginalChanges(rule, latest) { showDiff = false }
+    confirm?.let { updated ->
+        AlertDialog(
+            onDismissRequest = { confirm = null },
+            title = { Text(stringResource(R.string.wc_replace_rules)) },
+            text = { Text(others.mapNotNull(roles::get).joinToString()) },
+            dismissButton = { TextButton({ confirm = null }) { Text(stringResource(R.string.cancel)) } },
+            confirmButton = {
+                TextButton({ confirm = null; onSave(updated, others, previous) }) {
+                    Text(stringResource(if (updated.replacement == null) R.string.wc_exclude else R.string.wc_apply))
+                }
+            },
+        )
+    }
+}
+
+@Composable
+private fun OriginalChanges(rule: TemporaryContext, latest: String, close: () -> Unit) {
+    val diff by produceState<String?>(null, rule, latest) {
+        value = withContext(Dispatchers.Default) { generateUnifiedDiff(rule.original, latest, rule.title) ?: latest }
+    }
+    AlertDialog(
+        onDismissRequest = close,
+        title = { Text(stringResource(R.string.wc_latest)) },
+        text = { MatchedText(diff, "", null, "temporary_diff") },
+        confirmButton = { TextButton(close) { Text(stringResource(R.string.collab_done)) } },
+    )
 }
 
 @Composable
 private fun TemporaryList(
     titles: Map<String, String>,
     changes: Long,
+    busy: Boolean,
     onBack: () -> Unit,
     onEdit: (TemporarySelection) -> Unit,
     onRemove: (List<TemporarySelection>) -> Unit,
 ) {
     val context = LocalContext.current
-    var query by remember { mutableStateOf("") }
+    var query by rememberSaveable { mutableStateOf("") }
     var confirm by remember { mutableStateOf<List<TemporarySelection>?>(null) }
+    var comparing by remember { mutableStateOf<TemporarySelection?>(null) }
     val changed by ContextJournal.changedSources.collectAsState()
+    val total by ContextJournal.overrideCount.collectAsState()
     val selections = remember(changes, query, titles) {
         ContextJournal.overrides().filter {
             if (it.conversationId.toString() !in titles) return@filter false
@@ -590,35 +884,44 @@ private fun TemporaryList(
                 it.rule.title, it.rule.origin, it.key).any { text -> text.contains(query, true) }
         }
     }
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-        TextButton(onBack) { Text(stringResource(R.string.back)) }
-        TextButton({ confirm = selections }, enabled = selections.isNotEmpty()) { Text(stringResource(R.string.wc_cancel_all)) }
-    }
+    WorkHeading(stringResource(R.string.wc_active, total), onBack = onBack, search = false)
     OutlinedTextField(query, { query = it }, Modifier.fillMaxWidth(), singleLine = true,
         placeholder = { Text(stringResource(R.string.wc_filter)) })
+    if (selections.size > 1) TextButton({ confirm = selections }, enabled = !busy) {
+        Text(stringResource(R.string.wc_cancel_all, selections.size))
+    }
     LazyColumn(Modifier.fillMaxSize()) {
-        if (selections.isEmpty()) item { Text(stringResource(R.string.wc_no_rules), Modifier.padding(vertical = 18.dp)) }
+        if (selections.isEmpty()) item {
+            Text(stringResource(if (query.isNotBlank()) R.string.workspace_find_none else R.string.wc_no_rules),
+                Modifier.padding(vertical = 18.dp))
+        }
         items(selections) { item ->
             Column(Modifier.fillMaxWidth().padding(vertical = 10.dp)) {
                 Text(titles[item.conversationId.toString()].orEmpty() + " · " + context.roleLabel(item.role),
                     style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
-                Text(item.rule.title, style = MaterialTheme.typography.titleSmall)
-                if (item in changed) Text(stringResource(R.string.wc_latest), color = MaterialTheme.colorScheme.primary)
-                Text(item.rule.replacement ?: stringResource(R.string.wc_exclude), maxLines = 4, overflow = TextOverflow.Ellipsis)
-                Row {
-                    TextButton({ onEdit(item) }) { Text(stringResource(R.string.edit)) }
-                    TextButton({ onRemove(listOf(item)) }) { Text(stringResource(R.string.wc_undo)) }
+                Text(context.readingTitle(item.rule.title), style = MaterialTheme.typography.titleSmall)
+                if (item in changed) TextButton({ comparing = item }, enabled = !busy) {
+                    Text(stringResource(R.string.wc_latest))
+                }
+                Text(item.rule.replacement ?: stringResource(R.string.wc_excluded), maxLines = 4, overflow = TextOverflow.Ellipsis)
+                FlowRow {
+                    TextButton({ onEdit(item) }, enabled = !busy) { Text(stringResource(R.string.edit)) }
+                    TextButton({ confirm = listOf(item) }, enabled = !busy) { Text(stringResource(R.string.wc_undo)) }
                 }
             }
         }
     }
+    comparing?.let { item ->
+        changed[item]?.let { latest -> OriginalChanges(item.rule, latest) { comparing = null } }
+    }
     confirm?.let { selected ->
+        val label = if (selected.size == 1) stringResource(R.string.wc_undo) else stringResource(R.string.wc_cancel_all, selected.size)
         AlertDialog(
             onDismissRequest = { confirm = null },
-            title = { Text(stringResource(R.string.wc_undo)) },
-            text = { Text(stringResource(R.string.wc_cancel_all) + " · " + selected.size) },
+            title = { Text(label) },
+            text = { Text(stringResource(R.string.wc_cancel_hint)) },
             dismissButton = { TextButton({ confirm = null }) { Text(stringResource(R.string.cancel)) } },
-            confirmButton = { TextButton({ confirm = null; onRemove(selected) }) { Text(stringResource(R.string.confirm)) } },
+            confirmButton = { TextButton({ confirm = null; onRemove(selected) }) { Text(label) } },
         )
     }
 }

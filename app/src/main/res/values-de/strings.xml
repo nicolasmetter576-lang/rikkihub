@@ -3638,6 +3638,7 @@
   <string name="setting_page_tools_name">Name</string>
   <string name="setting_page_tools_not_found">Tool nicht gefunden</string>
   <string name="setting_page_tools_parallel">Tool-Aufrufe parallel ausführen</string>
+    <string name="wp_global_auto">Chats bei Erwähnungen in Aufgaben standardmäßig automatisch starten</string>
   <string name="setting_page_tools_parallel_desc">Unabhängige schreibgeschützte Aufrufe und Subagenten in einer Antwort laufen gleichzeitig; Aufrufe, die Dateien oder Zustände ändern, laufen weiterhin nacheinander in der vorgegebenen Reihenfolge.</string>
   <string name="setting_page_tools_placeholders">Platzhalter: %1$s</string>
   <string name="setting_page_tools_stable_id">Stabile ID: %1$s</string>

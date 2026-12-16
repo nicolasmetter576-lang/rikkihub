@@ -2071,6 +2071,7 @@
   <string name="setting_page_tools_placeholders">플레이스홀더: %1$s</string>
   <string name="setting_page_tools_execution_title">도구 호출 실행</string>
   <string name="setting_page_tools_parallel">도구 호출 병렬 실행</string>
+    <string name="wp_global_auto">기본적으로 작업에서 멘션하면 채팅 자동 시작</string>
   <string name="setting_page_tools_parallel_desc">한 번의 응답에서 서로 의존하지 않는 읽기 전용 호출과 서브에이전트는 동시에 실행됩니다. 파일이나 상태를 바꾸는 호출은 여전히 순서대로 하나씩 실행됩니다.</string>
   <string name="setting_page_tools_max_parallel">동시 실행 상한: %1$d</string>
   <string name="setting_page_tools_tool_parallel">병렬 실행 가능</string>

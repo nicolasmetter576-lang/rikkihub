@@ -1,6 +1,6 @@
 <resources>
-    <string name="work_overview">全域統籌</string>
-    <string name="work_model">模型視角</string>
+    <string name="work_overview">依發起訊息</string>
+    <string name="work_model">依執行者</string>
     <string name="work_documents">成果庫</string>
     <string name="work_access">任務與成果</string>
     <string name="work_local">此對話</string>
@@ -61,9 +61,9 @@
     <string name="work_save">儲存為成果</string>
     <string name="work_remove">一併刪除這些對話的成果</string>
     <string name="work_remove_warning">其他對話參照的版本會保留。復原對話無法找回已刪除的成果。</string>
-    <string name="work_transfer">轉交</string>
-    <string name="work_transfer_note">把此版本交給選定角色並開始處理。</string>
-    <string name="work_attach">僅參照</string>
+    <string name="work_transfer">傳送到對話…</string>
+    <string name="work_transfer_note">只存引用不會啟動 AI。選擇處理時只傳送目前版本。</string>
+    <string name="work_attach">只存引用</string>
     <string name="work_recipient">協作角色</string>
     <string name="work_empty">尚無記錄</string>
     <string name="work_error">無法讀取或儲存內容，請檢查可用空間與原始版本。</string>
@@ -80,7 +80,7 @@
     <string name="work_save_incomplete">完整稿未能儲存。請檢查可用空間和已儲存的片段，不會自動重新生成。</string>
     <string name="work_manual_wait">結果已到，尚未喚醒</string>
     <string name="work_scope_changed">範圍已變更，請重新確認。</string>
-    <string name="work_new_chat">交給新對話處理</string>
+    <string name="work_new_chat">新對話</string>
     <string name="work_diag_title">故障詳情</string>
     <string name="work_diag_cause">原因與線索</string>
     <string name="work_diag_next">下一步</string>

@@ -93,27 +93,50 @@ class ProjectStore(
                 val live = conversations.getActiveConversationSummaries(saved.members.map { it.conversationId })
                 val stamp = restoreGeneration(context.noBackupFilesDir)
                 val restored = saved.restoreStamp != stamp
-                val ready = saved.without(saved.members.filter { member ->
+                // Before explicit review provenance, only an incomplete team rules out an automatic review.
+                val baseline = if (saved.userSeen != null) saved else saved.copy(tasks = saved.tasks.map { task ->
+                    if (task.status != ProjectStatus.REVIEW) task else {
+                        val team = saved.team(task.id)
+                        task.copy(reviewFromCompletion = team.isNotEmpty() && team.all { it.status == ProjectStatus.COMPLETED })
+                    }
+                })
+                val ready = baseline.without(saved.members.filter { member ->
                     val row = live[member.conversationId]
                     row == null || row.generation != member.generation ||
                         (restored || member.chatCreatedAt != null) && row.createAt != member.chatCreatedAt
                 })
                 // After a backup is installed, never inherit permission to start models or edit instructions.
+                val members = ready.members.associateBy { it.id }
+                val checks = mutableMapOf<String, DeliveryState>()
                 val reconciled = ready.copy(
                     restoreStamp = stamp,
+                    userSeen = ready.userSeen ?: ready.posts.associate { it.id to it.revision },
                     defaultAuto = !restored && ready.defaultAuto,
                     tasks = if (!restored) ready.tasks else ready.tasks.map { it.copy(policy = WakePolicy.INHERIT) },
                     members = ready.members.map { member ->
                         if (restored) member.copy(
                             policy = WakePolicy.INHERIT, maintain = false, allowedSources = emptySet(), sendTo = emptySet(),
-                            chain = 0, stopped = false,
+                            chain = 0,
                         ) else member.copy(chatCreatedAt = live.getValue(member.conversationId).createAt)
                     },
                     posts = ready.posts.map { post ->
-                        post.copy(mentions = post.mentions.map {
-                            if (it.state == DeliveryState.APPROVED || it.state == DeliveryState.QUEUED) {
-                                it.copy(state = DeliveryState.PENDING, manual = false)
-                            } else it
+                        if (!post.active) post else post.copy(mentions = post.mentions.map { mention ->
+                            when (mention.state) {
+                                DeliveryState.APPROVAL, DeliveryState.PAUSED, DeliveryState.APPROVED, DeliveryState.QUEUED -> {
+                                    val status = checks.getOrPut(mention.memberId) {
+                                        val member = members[mention.memberId]
+                                        when {
+                                            member == null -> DeliveryState.LEFT
+                                            awaitingTool(member) -> DeliveryState.APPROVAL
+                                            ready.paused(member) -> DeliveryState.PAUSED
+                                            else -> DeliveryState.PENDING
+                                        }
+                                    }
+                                    mention.copy(state = status, manual = false)
+                                }
+                                DeliveryState.PENDING, DeliveryState.LEFT, DeliveryState.AWAKE, DeliveryState.DELIVERED,
+                                DeliveryState.FAILED, DeliveryState.LIMITED, DeliveryState.RESTORED -> mention
+                            }
                         })
                     },
                 )
@@ -182,22 +205,22 @@ class ProjectStore(
 
     internal suspend fun saveTask(
         id: String?, projectId: String, name: String, description: String, tags: List<String>,
-        status: ProjectStatus, progress: String, done: Long?, total: Long?,
+        progress: String, done: Long?, total: Long?, newProject: WorkProject? = null,
     ): ProjectTask {
         val key = id ?: Uuid.random().toString()
         return change { s ->
-            require(name.isNotBlank() && s.projects.any { it.id == projectId })
+            val projects = if (newProject == null) s.projects else s.projects + newProject
+            require(name.isNotBlank() && projects.any { it.id == projectId })
             checkProgress(done, total)
             val task = if (id == null) ProjectTask(key, projectId, name) else s.task(id)
             val target = task.copy(
-                projectId = projectId, name = name, description = description, tags = tags, status = status,
+                projectId = projectId, name = name, description = description, tags = tags,
                 progress = progress, done = done, total = total, updatedAt = System.currentTimeMillis(),
-                requestedBy = if (status == ProjectStatus.COMPLETED) null else task.requestedBy,
             )
             val members = if (task.projectId == projectId) s.members else s.members.map { m ->
                 if (m.taskId == key) m.copy(sendTo = emptySet()) else m.copy(sendTo = m.sendTo - key)
             }
-            s.copy(tasks = s.tasks.filterNot { it.id == key } + target, members = members)
+            s.copy(projects = projects, tasks = s.tasks.filterNot { it.id == key } + target, members = members)
         }.task(key)
     }
 
@@ -213,13 +236,47 @@ class ProjectStore(
         ) }
     }
 
-    internal suspend fun accept(taskId: String, reopen: Boolean) {
+    private suspend fun updateTask(taskId: String, edit: (ProjectTask) -> ProjectTask) {
         change { s -> s.copy(tasks = s.tasks.map {
-            if (it.id != taskId) it else it.copy(
-                status = if (reopen) ProjectStatus.ACTIVE else ProjectStatus.COMPLETED,
-                requestedBy = null, updatedAt = System.currentTimeMillis(),
-            )
-        }) }
+            if (it.id != taskId) it else {
+                val edited = edit(it)
+                val complete = s.team(taskId).let { team -> team.isNotEmpty() && team.all { m -> m.status == ProjectStatus.COMPLETED } }
+                edited.copy(reviewDeferred = edited.reviewDeferred && complete, updatedAt = System.currentTimeMillis())
+            }
+        }).let { next ->
+            if (s.task(taskId).status == ProjectStatus.PAUSED && next.task(taskId).status != ProjectStatus.PAUSED) {
+                next.releaseReminders(next.team(taskId), DeliveryState.PAUSED)
+            } else next
+        } }
+    }
+
+    internal suspend fun setStatus(taskId: String, status: ProjectStatus) = updateTask(taskId) {
+        it.copy(status = status, reviewDeferred = status != ProjectStatus.REVIEW, reviewFromCompletion = false)
+    }
+
+    internal suspend fun accept(taskId: String, reopen: Boolean) = updateTask(taskId) {
+        it.copy(
+            status = if (reopen) ProjectStatus.ACTIVE else ProjectStatus.COMPLETED,
+            requestedBy = null, reviewDeferred = reopen, reviewFromCompletion = false,
+        )
+    }
+
+    internal suspend fun deferReview(task: ProjectTask) = updateTask(task.id) {
+        require(it.requestedBy == task.requestedBy && it.status == task.status) { context.getString(R.string.wp_changed) }
+        it.copy(
+            status = if (it.status == ProjectStatus.REVIEW) ProjectStatus.ACTIVE else it.status,
+            requestedBy = null, reviewDeferred = true, reviewFromCompletion = false,
+        )
+    }
+
+    internal suspend fun saveProgress(taskId: String, text: String) = updateTask(taskId) {
+        it.copy(progress = text)
+    }
+
+    internal suspend fun markSeen(post: ProjectPost) {
+        change { s ->
+            if (!s.unread(post)) s else s.copy(userSeen = s.userSeen.orEmpty() + (post.id to post.revision))
+        }
     }
 
     private fun checkProgress(done: Long?, total: Long?) {
@@ -245,15 +302,19 @@ class ProjectStore(
                 members = s.members.map { if (it.id == actor) updated else it },
                 tasks = s.tasks.map { task ->
                     if (requestReview && task.id == self.taskId && task.status != ProjectStatus.COMPLETED) {
-                        task.copy(requestedBy = actor)
+                        task.copy(requestedBy = actor, reviewDeferred = false)
                     } else task
                 },
-            ).syncTasks(setOf(self.taskId))
+            ).syncTasks(setOf(self.taskId)).let { next ->
+                if (self.status == ProjectStatus.PAUSED && status != ProjectStatus.PAUSED) {
+                    next.releaseReminders(listOf(updated), DeliveryState.PAUSED)
+                } else next
+            }
         }
     }
 
     private fun ProjectState.checkSignature(taskId: String, name: String, excluding: String? = null) {
-        require(name.isNotBlank() && '@' !in name && name.none { it.isISOControl() } &&
+        require(validSignature(name) &&
             team(taskId).none { it.id != excluding && it.signature.equals(name, ignoreCase = true) }
         ) { context.getString(R.string.wp_unique) }
     }
@@ -271,8 +332,16 @@ class ProjectStore(
         ).syncTasks(leaving.map { it.taskId }.toSet())
     }
 
-    internal suspend fun assign(taskId: String?, names: Map<String, String>, previous: Map<String, String?>) {
-        change { s ->
+    internal suspend fun assign(
+        taskId: String?, names: Map<String, String>, previous: Map<String, String?>,
+        expected: Map<String, Pair<Long, Long>>, newTask: ProjectTask? = null, newProject: WorkProject? = null,
+    ) {
+        change { currentState ->
+            val s = if (newTask == null) currentState else {
+                val projects = if (newProject == null) currentState.projects else currentState.projects + newProject
+                require(projects.any { it.id == newTask.projectId }) { context.getString(R.string.wp_changed) }
+                currentState.copy(projects = projects, tasks = currentState.tasks + newTask)
+            }
             val known = conversations.getActiveConversationSummaries(names.keys)
             for (key in names.keys - known.keys) {
                 val id = Uuid.parse(key)
@@ -281,12 +350,18 @@ class ProjectStore(
             }
             val summaries = if (known.size == names.size) known else conversations.getActiveConversationSummaries(names.keys)
             require(summaries.size == names.size) { "Conversation no longer exists." }
+            require(summaries.all { (id, row) -> expected[id] == (row.generation to row.createAt) }) {
+                context.getString(R.string.wp_changed)
+            }
             if (taskId != null) s.task(taskId)
             val old = names.keys.mapNotNull { s.member(it) }
             val departing = old.filter { it.taskId != taskId }
-            require(old.all { it.generation == summaries[it.conversationId]?.generation }) { context.getString(R.string.wp_changed) }
+            require(old.all {
+                val row = summaries.getValue(it.conversationId)
+                it.generation == row.generation && it.chatCreatedAt == row.createAt
+            }) { context.getString(R.string.wp_changed) }
             require(names.keys.all { previous[it] == s.member(it)?.id }) { context.getString(R.string.wp_changed) }
-            require(departing.none { chat.drawerConversationBusy(Uuid.parse(it.conversationId)) }) {
+            require(departing.none { chat.drawerConversationBusy(Uuid.parse(it.conversationId)) || awaitingTool(it) }) {
                 context.getString(R.string.wp_move_busy)
             }
             val reduced = s.without(departing)
@@ -309,6 +384,7 @@ class ProjectStore(
         }
     }
 
+    @kotlinx.serialization.Serializable
     internal data class NewChat(
         val signature: String,
         val duty: String,
@@ -320,7 +396,7 @@ class ProjectStore(
         val start: Boolean,
     )
 
-    internal suspend fun createChats(taskId: String, drafts: List<NewChat>) {
+    internal suspend fun createChats(taskId: String, drafts: List<NewChat>): List<String> {
         val starts = mutableListOf<ProjectMember>()
         change { s ->
             s.task(taskId)
@@ -354,24 +430,26 @@ class ProjectStore(
             assignments.forEach { conversations.insertConversation(it.first) }
             next.syncTasks(setOf(taskId))
         }
+        val failed = mutableListOf<String>()
         for (m in starts) {
             try {
                 start(m)
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (_: Exception) {
+                failed.add(m.signature)
                 progress(m.id, ProjectStatus.BLOCKED, context.getString(R.string.wp_failed), null, null)
             }
         }
+        return failed
     }
 
-    internal suspend fun saveRules(task: ProjectTask, members: List<ProjectMember>, defaultAuto: Boolean) {
+    internal suspend fun saveRules(task: ProjectTask, members: List<ProjectMember>) {
         change { s ->
             val current = s.task(task.id)
             require(task.wakeLimit > 0 && (task.budget == null || task.budget > 0))
             val policies = members.associateBy { it.id }
             s.copy(
-                defaultAuto = defaultAuto,
                 tasks = s.tasks.map { if (it != current) it else it.copy(
                     policy = task.policy, pauseAuto = task.pauseAuto, wakeLimit = task.wakeLimit, budget = task.budget,
                 ) },
@@ -386,12 +464,66 @@ class ProjectStore(
         }
     }
 
+    internal suspend fun awaitingTool(member: ProjectMember): Boolean {
+        val id = Uuid.parse(member.conversationId)
+        return chat.getConversationIfLoaded(id)?.hasPendingApproval ?: conversations.hasStoredPendingApprovals(id)
+    }
+
+    private fun ProjectState.paused(member: ProjectMember) =
+        task(member.taskId).status == ProjectStatus.PAUSED || member.stopped || member.status == ProjectStatus.PAUSED ||
+            chat.getMessageQueueStateIfLoaded(Uuid.parse(member.conversationId))?.paused == true
+
+    private fun ProjectState.releaseReminders(team: List<ProjectMember>, reason: DeliveryState): ProjectState {
+        val recipients = team.associateBy { it.id }
+        return copy(posts = posts.map { post ->
+            if (!post.active || post.mentions.none { it.state == reason && it.memberId in recipients }) post
+            else post.copy(mentions = post.mentions.map { mention ->
+                val recipient = recipients[mention.memberId]
+                if (recipient == null || mention.state != reason) mention else {
+                    mention.copy(state = if (paused(recipient)) DeliveryState.PAUSED else DeliveryState.PENDING, manual = false)
+                }
+            })
+        })
+    }
+
+    internal fun toolApprovalFinished(id: Uuid) = resumeReminders(id, DeliveryState.APPROVAL)
+
+    internal fun queueResumed(id: Uuid) = resumeReminders(id, DeliveryState.PAUSED)
+
+    private fun resumeReminders(id: Uuid, reason: DeliveryState) {
+        val member = state.value.member(id.toString()) ?: return
+        scope.launch {
+            try {
+                change { s ->
+                    val live = s.member(member.conversationId)?.takeIf { it.id == member.id } ?: return@change s
+                    if (reason == DeliveryState.APPROVAL && awaitingTool(live)) return@change s
+                    s.releaseReminders(listOf(live), reason)
+                }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (ex: Exception) {
+                error.value = ex.message ?: ex.javaClass.simpleName
+            }
+        }
+    }
+
+    internal suspend fun plannedDelivery(
+        state: ProjectState, task: ProjectTask, member: ProjectMember, actorId: String,
+    ): DeliveryState = when {
+        awaitingTool(member) -> DeliveryState.APPROVAL
+        member.stopped || member.status == ProjectStatus.PAUSED || task.status == ProjectStatus.PAUSED -> DeliveryState.PAUSED
+        !state.automatic(task, member, actorId) -> DeliveryState.PENDING
+        member.chain >= task.wakeLimit -> DeliveryState.LIMITED
+        else -> DeliveryState.APPROVED
+    }
+
     private fun ProjectState.actor(id: String) = if (id == USER) null else members.first { it.id == id }
 
     internal suspend fun savePost(
         actorId: String, taskId: String, id: String?, expected: Long?, kind: PostKind,
         title: String, body: String, parentId: String?, recipients: Set<String>,
         reference: ProjectReference?, restore: ProjectPost? = null, toNames: Set<String> = emptySet(),
+        expectedNames: Map<String, String>? = null,
     ): ProjectPost {
         val key = id ?: Uuid.random().toString()
         val next = change { s ->
@@ -416,25 +548,21 @@ class ProjectStore(
                 }
             }
             val members = s.team(taskId)
-            require(recipients.all { target -> members.any { it.id == target } }) { "The recipient has left." }
+            require(recipients.all { target ->
+                members.any { it.id == target && (expectedNames == null || expectedNames[target] == it.signature) }
+            }) { if (actor == null) context.getString(R.string.wp_changed) else "The recipient has left." }
             val mentions = members.mapNotNull { member ->
+                if (restore != null) {
+                    return@mapNotNull restore.mentions.find { it.memberId == member.id }
+                        ?.copy(state = DeliveryState.RESTORED, manual = false)
+                }
                 val before = old?.mentions.orEmpty().firstOrNull { it.memberId == member.id }
-                val typed = restore == null && mentions(body, member.signature) && (old == null || !mentions(old.body, member.signature))
-                val removed = restore == null && before != null && old != null &&
+                val typed = expectedNames == null && mentions(body, member.signature) && (old == null || !mentions(old.body, member.signature))
+                val removed = expectedNames == null && before != null && old != null &&
                     mentions(old.body, before.signature) && !mentions(body, before.signature)
                 val selected = !removed && member.id in recipients || member.signature in toNames
                 if (!selected && !typed || member.id == actorId && before == null) return@mapNotNull null
-                val target = Uuid.parse(member.conversationId)
-                val pendingTool = chat.getConversationIfLoaded(target)?.hasPendingApproval
-                    ?: conversations.hasStoredPendingApprovals(target)
-                val state = when {
-                    pendingTool -> DeliveryState.APPROVAL
-                    member.stopped || member.status == ProjectStatus.PAUSED || task.status == ProjectStatus.PAUSED -> DeliveryState.PAUSED
-                    !s.automatic(task, member, actorId) -> DeliveryState.PENDING
-                    member.chain >= task.wakeLimit -> DeliveryState.LIMITED
-                    else -> DeliveryState.APPROVED
-                }
-                ProjectMention(member.id, member.signature, state)
+                ProjectMention(member.id, member.signature, plannedDelivery(s, task, member, actorId))
             } + (restore ?: old)?.mentions.orEmpty().filter {
                 members.none { member -> member.id == it.memberId } && (restore != null || mentions(body, it.signature))
             }.map { it.copy(state = DeliveryState.LEFT) }
@@ -467,23 +595,30 @@ class ProjectStore(
                 history = history,
             )
         }
-        wakes.trySend(Unit)
+        if (restore == null) wakes.trySend(Unit)
         return next.posts.first { it.id == key }
     }
 
-    private fun mentions(body: String, signature: String): Boolean {
+    internal fun mentions(body: String, signature: String): Boolean = mentionOffsets(body, signature).any()
+
+    internal fun unmention(body: String, signature: String): String {
+        val text = StringBuilder(body)
+        mentionOffsets(body, signature).toList().asReversed().forEach { text.deleteCharAt(it) }
+        return text.toString()
+    }
+
+    private fun mentionOffsets(body: String, signature: String) = sequence {
         val tag = "@$signature"
         var start = body.indexOf(tag)
         while (start >= 0) {
             val end = body.getOrNull(start + tag.length)
-            if (end == null || end.isWhitespace() || end in "，。！？：、.,!?:;；)]）】") return true
+            if (end == null || end.isWhitespace() || end in "，。！？：、.,!?:;；)]）】") yield(start)
             start = body.indexOf(tag, start + tag.length)
         }
-        return false
     }
 
-    internal suspend fun withdraw(actorId: String, postId: String, expected: Long, done: Boolean) {
-        change { s ->
+    internal suspend fun withdraw(actorId: String, postId: String, expected: Long, done: Boolean): ProjectHistory {
+        return change { s ->
             val actor = s.actor(actorId)
             val item = s.posts.first { it.id == postId && it.active && (actor == null || it.taskId == actor.taskId) }
             require(item.revision == expected) { "The item changed. Read the current version first." }
@@ -499,17 +634,25 @@ class ProjectStore(
                     post = item, action = if (done) "done" else "delete", by = removed.editor,
                 )) + s.history,
             )
-        }
+        }.history.first()
     }
 
-    internal suspend fun restore(h: ProjectHistory) {
+    internal suspend fun restore(h: ProjectHistory, expected: Long) {
         val p = h.post
+        val ref = p.reference
+        if (ref?.versionId != null) {
+            vault.locked {
+                val library = vault.current
+                require(library.entries.any { entry ->
+                    entry.id == ref.entryId && library.visible(entry) && entry.versions.any { it.id == ref.versionId }
+                }) { context.getString(R.string.wp_reference_lost) }
+            }
+        }
         val s = state.value
-        val current = s.posts.first { it.id == p.id }
         savePost(
-            USER, p.taskId, p.id, current.revision, p.kind, p.title, p.body,
+            USER, p.taskId, p.id, expected, p.kind, p.title, p.body,
             p.parentId?.takeIf { parent -> s.board(p.taskId).any { it.id == parent } },
-            p.mentions.mapNotNull { entry -> s.members.firstOrNull { it.id == entry.memberId }?.id }.toSet(),
+            emptySet(),
             p.reference, restore = p,
         )
     }
@@ -547,17 +690,28 @@ class ProjectStore(
         wakes.trySend(Unit)
     }
 
-    internal suspend fun start(member: ProjectMember) {
-        val current = ready().members.first { it.id == member.id }
+    internal fun initialText(brief: String, duty: String) =
+        brief.ifBlank { duty }.ifBlank { context.getString(R.string.wp_start_text) }
+
+    internal suspend fun start(member: ProjectMember): DeliveryState {
+        val snapshot = ready()
+        val current = snapshot.members.first { it.id == member.id }
+        require(initialText(current.brief, current.duty) == initialText(member.brief, member.duty) &&
+            current.initialSent == member.initialSent) { context.getString(R.string.wp_changed) }
         val response = chat.startProjectTurn(
-            current, current.brief.ifBlank { current.duty }.ifBlank { context.getString(R.string.wp_start_text) }, true,
+            current, initialText(current.brief, current.duty), true,
+            ProjectTurn(taskId = current.taskId, taskName = snapshot.task(current.taskId).name),
         )
-        check(response == DeliveryState.AWAKE) { context.getString(R.string.wp_start_fail) }
+        check(response == DeliveryState.AWAKE || response == DeliveryState.QUEUED) { context.getString(R.string.wp_start_fail) }
         change { s -> s.copy(members = s.members.map {
-            if (it.id != member.id || it.status != current.status) it else it.copy(
-                status = ProjectStatus.ACTIVE, chain = 0, stopped = false, updatedAt = System.currentTimeMillis(),
+            if (it.id != member.id) it else it.copy(
+                status = if (it.status == current.status && response == DeliveryState.AWAKE) ProjectStatus.ACTIVE else it.status,
+                initialSent = true, chain = 0, stopped = false, updatedAt = System.currentTimeMillis(),
             )
-        }).syncTasks(setOf(member.taskId)) }
+        }).syncTasks(setOf(member.taskId)).let { next ->
+            next.releaseReminders(next.members.filter { it.id == member.id }, DeliveryState.PAUSED)
+        } }
+        return response
     }
 
     internal suspend fun userActivity(id: Uuid, stopped: Boolean) {
@@ -590,7 +744,9 @@ class ProjectStore(
                         ) m.copy(state = DeliveryState.PAUSED) else m
                     })
                 },
-            ).syncTasks(setOf(member.taskId))
+            ).syncTasks(setOf(member.taskId)).let { updated ->
+                if (stopped) updated else updated.releaseReminders(listOf(next), DeliveryState.PAUSED)
+            }
         }
     }
 
@@ -617,7 +773,11 @@ class ProjectStore(
                 recipient.stopped || recipient.status == ProjectStatus.PAUSED || task.status == ProjectStatus.PAUSED -> DeliveryState.PAUSED
                 else -> try {
                     val ids = allowed.joinToString { it.first.id }
-                    chat.startProjectTurn(recipient, context.getString(R.string.wp_notice, ids), false) {
+                    val numbers = current.outline(task.id).associate { it.post.id to it.number }
+                    val turn = ProjectTurn(taskId = task.id, taskName = task.name, posts = allowed.map { (p, _) ->
+                        ProjectTurn.Post(p.id, p.revision, p.title, p.author, number = numbers[p.id].orEmpty())
+                    })
+                    chat.startProjectTurn(recipient, context.getString(R.string.wp_notice, ids), false, turn) {
                         val latest = state.value
                         allowed.all { (p, target) ->
                             latest.posts.any { it == p } && (target.manual || latest.automatic(task, recipient, p.editorId))

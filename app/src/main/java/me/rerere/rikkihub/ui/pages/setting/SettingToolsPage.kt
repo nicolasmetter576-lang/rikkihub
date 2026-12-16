@@ -26,6 +26,12 @@ import me.rerere.rikkihub.ui.components.ui.AppTopBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.CancellationException
+import me.rerere.rikkihub.data.projects.ProjectStore
+import me.rerere.rikkihub.ui.context.LocalToaster
+import org.koin.compose.koinInject
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
@@ -56,6 +62,11 @@ import org.koin.androidx.compose.koinViewModel
 @Composable
 fun SettingToolsPage(vm: SettingVM = koinViewModel()) {
     val settings by vm.settings.collectAsStateWithLifecycle()
+    val projects = koinInject<ProjectStore>()
+    val projectState by projects.state.collectAsStateWithLifecycle()
+    val scope = rememberCoroutineScope()
+    val toaster = LocalToaster.current
+    val failed = stringResource(R.string.wp_unavailable)
     val navController = LocalNavController.current
     val texts = remember(settings) { settings.promptTexts() }
 
@@ -113,6 +124,30 @@ fun SettingToolsPage(vm: SettingVM = koinViewModel()) {
                             },
                         )
                     }
+                }
+            }
+            item("project_auto") {
+                CardGroup(
+                    modifier = Modifier.padding(horizontal = AppSpacing.xxs),
+                    title = { Text(stringResource(R.string.work_access)) },
+                ) {
+                    switchItem(
+                        headlineContent = { Text(stringResource(R.string.wp_global_auto)) },
+                        supportingContent = { Text(stringResource(R.string.wp_rules_help)) },
+                        checked = projectState.defaultAuto,
+                        onCheckedChange = { checked ->
+                            scope.launch {
+                                try {
+                                    projects.change { it.copy(defaultAuto = checked) }
+                                } catch (cancel: CancellationException) {
+                                    throw cancel
+                                } catch (ex: Exception) {
+                                    toaster.show(ex.message ?: failed)
+                                }
+                            }
+                        },
+                        searchKey = R.string.wp_global_auto,
+                    )
                 }
             }
             BuiltinToolCatalog.grouped().forEach { (category, specs) ->

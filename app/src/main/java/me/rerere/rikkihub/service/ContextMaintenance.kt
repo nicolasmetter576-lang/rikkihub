@@ -23,6 +23,10 @@ internal object ContextMaintenance {
     private lateinit var scope: CoroutineScope
     private val preferences: SharedPreferences
         get() = app.getSharedPreferences("context_maintenance", Context.MODE_PRIVATE)
+    val lastCheck: Pair<Long, Int>?
+        get() = preferences.let { prefs ->
+            prefs.getLong("checkedAt", 0).takeIf { it > 0 }?.let { it to prefs.getInt("rebuilt", 0) }
+        }
     @Volatile private var version: String? = null
     @Volatile private var conflictAt = 0L
 

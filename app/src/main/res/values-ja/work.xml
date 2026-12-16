@@ -1,6 +1,6 @@
 <resources>
-    <string name="work_overview">全体管理</string>
-    <string name="work_model">モデル別</string>
+    <string name="work_overview">依頼別</string>
+    <string name="work_model">担当別</string>
     <string name="work_documents">成果物</string>
     <string name="work_access">タスクと成果物</string>
     <string name="work_local">このチャット</string>
@@ -61,9 +61,9 @@
     <string name="work_save">成果物として保存</string>
     <string name="work_remove">これらのチャットの成果物も削除</string>
     <string name="work_remove_warning">ほかのチャットが参照する版は残ります。チャットの削除を取り消しても削除した成果物は戻りません。</string>
-    <string name="work_transfer">転送</string>
-    <string name="work_transfer_note">選んだ役割にこの版を送り、処理を開始します。</string>
-    <string name="work_attach">参照のみ</string>
+    <string name="work_transfer">チャットに送る…</string>
+    <string name="work_transfer_note">参照を保存するだけでは AI は起動しません。処理にはこの版だけを送ります。</string>
+    <string name="work_attach">参照だけを保存</string>
     <string name="work_recipient">協力役</string>
     <string name="work_empty">記録がありません</string>
     <string name="work_error">読み込みまたは保存できません。空き容量と元の版を確認してください。</string>
@@ -80,7 +80,7 @@
     <string name="work_save_incomplete">全文を保存できませんでした。空き容量と保存済みの断片を確認してください。自動再生成はしません。</string>
     <string name="work_manual_wait">結果あり、再開待ち</string>
     <string name="work_scope_changed">対象が変わりました。もう一度確認してください。</string>
-    <string name="work_new_chat">新しいチャットに送信</string>
+    <string name="work_new_chat">新しいチャット</string>
     <string name="work_diag_title">障害の詳細</string>
     <string name="work_diag_cause">原因と手がかり</string>
     <string name="work_diag_next">次の操作</string>

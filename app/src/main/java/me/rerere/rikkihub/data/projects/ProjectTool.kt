@@ -73,7 +73,13 @@ internal class ProjectDelivery(
         try {
             store.change { s ->
                 val current = s.member(actor.conversationId)?.takeIf { it.id == actor.id } ?: return@change s
-                val stamps = delivered.associate { it.post.id to it.stamp }
+                val byId = s.posts.associateBy { it.id }
+                val stamps = delivered.filter {
+                    val seen = current.seen[it.post.id]?.substringBefore(':')?.toLongOrNull() ?: 0
+                    seen < it.post.revision || byId[it.post.id]?.stamp(store) == it.stamp
+                }
+                    .associate { it.post.id to it.stamp }
+                if (stamps.isEmpty()) return@change s
                 val marked = current.copy(seen = current.seen + stamps)
                 s.copy(
                     members = s.members.map { if (it.id == actor.id) marked else it },
@@ -385,7 +391,7 @@ class ProjectAccess internal constructor(
                     }
                 }
                 val targets = if ("mentions" in action) emptySet() else editing?.mentions.orEmpty()
-                    .filter { it.state != DeliveryState.LEFT }.map { it.memberId }.toSet()
+                    .filter { it.state != DeliveryState.LEFT && it.state != DeliveryState.RESTORED }.map { it.memberId }.toSet()
                 val saved = store.savePost(
                     me.id, dest, editing?.id, editing?.revision,
                     editing?.kind ?: arg("kind")?.uppercase()?.let(PostKind::valueOf) ?: PostKind.HANDOFF,

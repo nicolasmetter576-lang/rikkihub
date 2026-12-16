@@ -1,6 +1,6 @@
 <resources>
-    <string name="work_overview">전체 현황</string>
-    <string name="work_model">역할별</string>
+    <string name="work_overview">요청 메시지별</string>
+    <string name="work_model">담당자별</string>
     <string name="work_documents">결과물</string>
     <string name="work_access">작업 및 결과물</string>
     <string name="work_local">이 대화</string>
@@ -61,9 +61,9 @@
     <string name="work_save">결과물로 저장</string>
     <string name="work_remove">이 대화의 결과물도 삭제</string>
     <string name="work_remove_warning">다른 대화에서 참조하는 버전은 유지됩니다. 대화 삭제를 취소해도 삭제한 결과물은 복원되지 않습니다.</string>
-    <string name="work_transfer">전달</string>
-    <string name="work_transfer_note">선택한 역할에 이 버전을 보내고 처리를 시작합니다.</string>
-    <string name="work_attach">참조만</string>
+    <string name="work_transfer">채팅에 보내기…</string>
+    <string name="work_transfer_note">참조만 저장하면 AI를 실행하지 않습니다. 처리 시 이 버전만 보냅니다.</string>
+    <string name="work_attach">참조만 저장</string>
     <string name="work_recipient">협업 역할</string>
     <string name="work_empty">기록 없음</string>
     <string name="work_error">읽거나 저장할 수 없습니다. 남은 공간과 원본 버전을 확인하세요.</string>
@@ -80,7 +80,7 @@
     <string name="work_save_incomplete">전체 초안을 저장하지 못했습니다. 남은 공간과 저장된 부분을 확인하세요. 자동으로 다시 생성하지 않습니다.</string>
     <string name="work_manual_wait">결과 도착, 재개 전</string>
     <string name="work_scope_changed">범위가 변경되었습니다. 다시 확인하세요.</string>
-    <string name="work_new_chat">새 대화로 보내기</string>
+    <string name="work_new_chat">새 채팅</string>
     <string name="work_diag_title">문제 상세</string>
     <string name="work_diag_cause">원인 및 단서</string>
     <string name="work_diag_next">다음 단계</string>

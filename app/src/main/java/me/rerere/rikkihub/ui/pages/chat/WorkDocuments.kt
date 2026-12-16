@@ -6,6 +6,16 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.saveable.rememberSaveable
+import me.rerere.rikkihub.Screen
+import me.rerere.rikkihub.data.model.CollaborationMode
+import me.rerere.rikkihub.data.vault.VaultEntry
+import me.rerere.rikkihub.ui.components.ui.toast.ToastAction
+import me.rerere.rikkihub.ui.context.LocalNavController
+import me.rerere.rikkihub.ui.pages.vault.documentsByVersion
+import me.rerere.rikkihub.ui.pages.vault.matchingFile
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
@@ -95,6 +105,7 @@ import me.rerere.rikkihub.ui.context.LocalToaster
 import me.rerere.rikkihub.ui.pages.extensions.workspace.WorkspaceMarkdownEditor
 import me.rerere.rikkihub.ui.theme.compactSheetTitle
 import me.rerere.rikkihub.utils.JsonInstant
+import me.rerere.rikkihub.ui.pages.work.workChatTitle
 import me.rerere.rikkihub.utils.toLocalDateTime
 import me.rerere.rikkihub.utils.writeClipboardText
 import org.koin.compose.koinInject
@@ -116,52 +127,90 @@ internal fun SaveWorkDialog(conversationId: String, text: String, onDismiss: () 
     val context = LocalContext.current
     val toaster = LocalToaster.current
     val vault = koinInject<WorkVault>()
-    var collect by remember { mutableStateOf(true) }
+    val nav = LocalNavController.current
+    val state = vault.state.collectAsStateWithLifecycle().value
+    var collect by rememberSaveable { mutableStateOf(true) }
     val default = stringResource(R.string.work_result)
-    var label by remember { mutableStateOf(text.lineSequence().firstOrNull { it.isNotBlank() }?.take(48) ?: default) }
+    var label by rememberSaveable { mutableStateOf(text.lineSequence().firstOrNull { it.isNotBlank() }?.take(48) ?: default) }
     var busy by remember { mutableStateOf(false) }
+    var saved by remember { mutableStateOf<WorkVersion?>(null) }
+    var pending by remember { mutableStateOf<VaultEntry?>(null) }
+    val candidates = remember(label, state, collect) {
+        val name = WorkVault.documentName(label.trim())
+        state.entries.filter { !it.folder && collect && it.name == name && state.ancestors(it.parentId).none { p -> p.trashed } }
+    }
+    fun open(workId: String, file: String? = null) {
+        nav.navigate(Screen.Work("vault", conversationId, if (file == null) "ledger" else "entry", file ?: workId))
+    }
+    fun save(target: VaultEntry?) {
+        if (busy) return
+        busy = true
+        pending = target
+        scope.launch {
+            try {
+                val version = saved ?: vault.saveChat(conversationId, label.trim(), text, target).also { saved = it }
+                val file = if (collect) vault.collectDocument(version.id, state, target) else null
+                val message = if (file == null) context.getString(R.string.vault_chat_saved)
+                else context.getString(R.string.vault_added) + " · " + file.name
+                toaster.show(message, ToastType.Success, action = ToastAction(context.getString(R.string.book_branch_open)) {
+                    open(version.id, file?.id)
+                })
+                onDismiss()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                if (saved == null) toaster.show(context.getString(R.string.work_error), ToastType.Error)
+            } finally {
+                busy = false
+            }
+        }
+    }
     AlertDialog(
         onDismissRequest = { if (!busy) onDismiss() },
         title = { Text(stringResource(R.string.work_save)) },
         text = {
-            Column {
-                OutlinedTextField(
-                    label = { Text(stringResource(R.string.work_rename)) }, value = label, singleLine = true,
-                    onValueChange = { label = it }, enabled = !busy, modifier = Modifier.fillMaxWidth(),
-                )
-                VaultCheck(stringResource(R.string.vault_collect), collect) { if (!busy) collect = it }
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                val failed = saved
+                if (collect) {
+                    Hint(state.chatPath(stringResource(R.string.vault_legacy)))
+                    if (state.chatFolder?.let { state.scopeAt(it.id).isNotEmpty() } == true) {
+                        Hint(stringResource(R.string.vault_chat_shared), warning = true)
+                    }
+                }
+                if (failed != null) {
+                    if (!busy) {
+                        Hint(stringResource(R.string.vault_collect_failed), warning = true)
+                        TextButton(onClick = { onDismiss(); open(failed.id) }) { Text(stringResource(R.string.book_branch_open)) }
+                        if (pending != null) {
+                            TextButton(onClick = { save(null) }) { Text(stringResource(R.string.vault_save_copy)) }
+                        }
+                    }
+                } else {
+                    OutlinedTextField(
+                        label = { Text(stringResource(R.string.work_rename)) }, value = label, singleLine = true,
+                        onValueChange = { label = it }, enabled = !busy, modifier = Modifier.fillMaxWidth(),
+                    )
+                    VaultCheck(stringResource(R.string.vault_collect), collect) { if (!busy) collect = it }
+                    candidates.forEach { entry ->
+                        Text(state.path(entry.id), style = MaterialTheme.typography.bodyMedium)
+                        if (state.scopeAt(entry.id).isNotEmpty()) Hint(stringResource(R.string.vault_chat_shared), warning = true)
+                        TextButton(enabled = !busy, onClick = { save(entry) }) {
+                            Text(stringResource(if (entry.trashed) R.string.vault_restore_save else R.string.vault_save_version))
+                        }
+                    }
+                }
+                if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
             }
         },
         confirmButton = {
-            TextButton(enabled = label.isNotBlank() && !busy, onClick = {
-                busy = true
-                scope.launch {
-                    try {
-                        val saved = work.ledger.save(conversationId, label.trim(), text)
-                        if (collect) {
-                            try {
-                                vault.collectDocument(work.ledger, saved.id)
-                            } catch (e: CancellationException) {
-                                throw e
-                            } catch (_: Exception) {
-                                toaster.show(context.getString(R.string.vault_legacy) + " · " +
-                                    context.getString(R.string.work_saved) + "\n" + context.getString(R.string.vault_error),
-                                    ToastType.Warning)
-                                onDismiss()
-                                return@launch
-                            }
-                        }
-                        toaster.show(context.getString(R.string.work_saved), ToastType.Success)
-                        onDismiss()
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (_: Exception) {
-                        toaster.show(context.getString(R.string.work_error), ToastType.Error)
-                    } finally {
-                        busy = false
-                    }
-                }
-            }, modifier = Modifier.testTag("work_save")) { Text(stringResource(R.string.common_save)) }
+            TextButton(enabled = label.isNotBlank() && !busy, onClick = { save(pending.takeIf { saved != null }) },
+                modifier = Modifier.testTag("work_save")) {
+                Text(stringResource(when {
+                    saved != null -> R.string.book_lock_retry
+                    candidates.isNotEmpty() -> R.string.vault_save_copy
+                    else -> R.string.common_save
+                }))
+            }
         },
         dismissButton = { TextButton(enabled = !busy, onClick = onDismiss) { Text(stringResource(R.string.cancel)) } },
     )
@@ -214,17 +263,19 @@ internal fun WorkDocument(
     var discard by remember { mutableStateOf(false) }
     var transfer by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
-    val documents = if (tablet == null) null else remember(ledger, versionId) {
-        ledger.observeVersions(conversationId)
+    val library = vault.state.collectAsStateWithLifecycle().value
+    val index = remember(library) { library.documentsByVersion() }
+    val observed = if (tablet == null) null else remember(ledger, versionId) {
+        ledger.observeDocument(versionId)
     }.collectAsStateWithLifecycle(null).value
-    val revoked = tablet != null && documents != null && documents.none {
-        it.id == versionId && it.conversationId == conversationId && it.sha256 == digest
+    val revoked = observed != null && observed.none {
+        it.conversationId == conversationId && it.sha256 == digest && (it.kind != "VAULT" || it.matchingFile(index) != null)
     }
     if (revoked) SideEffect { onSource?.invoke(null) }
     LaunchedEffect(versionId) {
         try {
             val selected = checkNotNull(ledger.version(versionId))
-            if (tablet != null) check(selected.kind == "DOCUMENT" && selected.conversationId == conversationId && selected.sha256 == digest)
+            if (tablet != null) check(selected.kind in setOf("DOCUMENT", "VAULT") && selected.conversationId == conversationId && selected.sha256 == digest)
             version = selected
             body = if (selected.kind == "HISTORY") withContext(Dispatchers.Default) {
                 val anchor = selected.taskId?.let { ledger.get(it) }?.takeIf { it.role == "main" }?.anchor
@@ -245,7 +296,10 @@ internal fun WorkDocument(
         busy = true
         scope.launch {
             try {
-                if (tablet != null) check(ledger.version(versionId) == version && !revoked)
+                if (tablet != null) {
+                    val latest = checkNotNull(ledger.version(versionId))
+                    check(!revoked && latest.conversationId == conversationId && latest.sha256 == digest)
+                }
                 block()
                 toaster.show(context.getString(R.string.work_saved), ToastType.Success)
             } catch (e: CancellationException) {
@@ -307,12 +361,29 @@ internal fun WorkDocument(
                 failed -> Hint(stringResource(R.string.work_error), warning = true)
                 current == null || original == null -> LinearProgressIndicator(Modifier.fillMaxWidth())
                 current.kind == "HISTORY" -> SearchableText(original, query, { query = it }, "work_history")
-                transfer -> TransferDocument(work, current) { transfer = false }
+                transfer -> TransferDocument(work, stringResource(R.string.vault_version, current.version),
+                    resolve = { checkNotNull(ledger.version(current.id)).also {
+                        check(it.conversationId == current.conversationId && it.sha256 == current.sha256)
+                    } },
+                    onDone = { transfer = false },
+                )
                 editor != null -> {
-                    TextButton(enabled = !busy && editor.text.toString() != original, onClick = {
+                    val destination = current.matchingFile(index)?.first
+                    val exposure = library.scopeAt(destination?.id)
+                    val stale = destination != null && destination.version().workId != current.id
+                    if (destination != null) {
+                        Hint(library.path(destination.id))
+                        if (stale) Hint(stringResource(R.string.work_conflict), warning = true)
+                        if (exposure.isNotEmpty()) Hint(stringResource(R.string.vault_chat_shared), warning = true)
+                    }
+                    if (stale) TextButton(onClick = { context.writeClipboardText(editor.text.toString()) }) {
+                        Text(stringResource(R.string.copy))
+                    }
+                    TextButton(enabled = !stale && !busy && editor.text.toString() != original, onClick = {
                         val next = editor.text.toString()
                         save {
-                            val result = ledger.save(current.conversationId, current.label, next, previousId = current.id)
+                            val result = if (vault.ledger === ledger) vault.editDocument(current, next, library)
+                            else ledger.save(current.conversationId, current.label, next, previousId = current.id, requireCurrent = true)
                             edit = null
                             if (tablet == null) {
                                 version = result
@@ -323,7 +394,7 @@ internal fun WorkDocument(
                                 ))
                             }
                         }
-                    }, modifier = Modifier.testTag("work_save_version")) { Text(stringResource(R.string.common_save)) }
+                    }, modifier = Modifier.testTag("work_save_version")) { Text(stringResource(R.string.vault_save_version)) }
                     WorkspaceMarkdownEditor(
                         editor, markdown = false, scene = ReadingScene.EDIT, modifier = Modifier.weight(1f),
                         readOnly = busy, onQuote = tablet?.boundQuote(), onViewport = { readingViewport = it },
@@ -337,10 +408,17 @@ internal fun WorkDocument(
                         TextButton(enabled = !busy, onClick = { exporter.launch("${current.label}-v${current.version}.txt") }) {
                             Text(stringResource(R.string.common_export))
                         }
-                        TextButton(enabled = !busy, onClick = { save { vault.collectDocument(ledger, current.id) } }) {
-                            Text(stringResource(R.string.vault_collect))
+                        if (current.matchingFile(index) == null) {
+                            if (library.chatFolder?.let { library.scopeAt(it.id).isNotEmpty() } == true) {
+                                Hint(stringResource(R.string.vault_chat_shared), warning = true)
+                            }
+                            TextButton(enabled = !busy, onClick = {
+                                save { vault.collectDocument(current.id, library, source = ledger) }
+                            }) {
+                                Text(stringResource(R.string.vault_collect) + " · " + library.chatPath(stringResource(R.string.vault_legacy)))
+                            }
                         }
-                        if (current.kind == "DOCUMENT") {
+                        if (current.kind == "DOCUMENT" || current.kind == "VAULT") {
                             TextButton(enabled = !busy, onClick = { edit = TextFieldState(original) }) { Text(stringResource(R.string.edit)) }
                             TextButton(enabled = !busy, onClick = { transfer = true }) { Text(stringResource(R.string.work_transfer)) }
                         } else {
@@ -386,92 +464,128 @@ internal fun WorkDocument(
 }
 
 @Composable
-private fun ColumnScope.TransferDocument(work: WorkCoordinator, version: WorkVersion, onDone: () -> Unit) {
+internal fun ColumnScope.TransferDocument(
+    work: WorkCoordinator,
+    version: String,
+    resolve: suspend () -> WorkVersion,
+    file: VaultEntry? = null,
+    open: ((Screen.Work) -> Unit)? = null,
+    onDone: () -> Unit,
+) {
     val settings = LocalSettings.current
     val repository = koinInject<ConversationRepository>()
     val chatService = koinInject<ChatService>()
+    val vault = koinInject<WorkVault>()
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     val toaster = LocalToaster.current
-    var assistant by remember { mutableStateOf(settings.assistantId) }
-    val chats by remember(assistant) { repository.getConversationsOfAssistant(assistant) }.collectAsStateWithLifecycle(emptyList())
-    var filter by remember { mutableStateOf("") }
-    var target by remember(assistant) { mutableStateOf<Pair<String, WorkLedger.Recipient>?>(null) }
-    var sending by remember { mutableStateOf(false) }
     val assistants = settings.assistants.filter { it.enabled && !CreatorAssistantDefinition.isCreator(it.id) }
-    if (assistants.size > 1) {
-        Row(Modifier.horizontalScroll(rememberScrollState())) {
-            for (choice in assistants) {
-                TextButton(onClick = { assistant = choice.id }, enabled = !sending && assistant != choice.id) {
-                    Text(choice.name.ifBlank { stringResource(R.string.assistant_page_default_assistant) })
+    var assistant by remember { mutableStateOf(assistants.find { it.id == settings.assistantId }?.id ?: assistants.firstOrNull()?.id) }
+    val selectedAssistant = assistant ?: return Hint(stringResource(R.string.work_empty))
+    val chats by remember(assistant) { repository.getConversationsOfAssistant(selectedAssistant) }.collectAsStateWithLifecycle(emptyList())
+    var filter by rememberSaveable { mutableStateOf("") }
+    var target by rememberSaveable(selectedAssistant.toString()) { mutableStateOf<String?>(null) }
+    var recipientKey by rememberSaveable(selectedAssistant.toString()) { mutableStateOf<String?>(null) }
+    var sending by remember { mutableStateOf(false) }
+    var error by remember(target) { mutableStateOf<Int?>(null) }
+    val id = target
+    if (id == null) {
+        if (assistants.size > 1) {
+            Row(Modifier.horizontalScroll(rememberScrollState())) {
+                for (choice in assistants) {
+                    TextButton(onClick = { assistant = choice.id }, enabled = assistant != choice.id) {
+                        Text(choice.name.ifBlank { stringResource(R.string.assistant_page_default_assistant) })
+                    }
                 }
+            }
+        }
+        OutlinedTextField(value = filter, onValueChange = { filter = it }, singleLine = true, modifier = Modifier.fillMaxWidth(),
+            placeholder = { Text(stringResource(R.string.workspace_find_hint)) })
+        LazyColumn(Modifier.fillMaxWidth().weight(1f).heightIn(min = 125.dp)) {
+            item { TextButton(onClick = { target = "new" }) { Text(stringResource(R.string.work_new_chat)) } }
+            items(chats.filter { context.workChatTitle(it.title, it.createAt).contains(filter, ignoreCase = true) }, key = { it.id.toString() }) { chat ->
+                Text(context.workChatTitle(chat.title, chat.createAt),
+                    Modifier.fillMaxWidth().clickable {
+                        recipientKey = JsonInstant.encodeToString(WorkLedger.Recipient(chat))
+                        target = chat.id.toString()
+                    }.padding(vertical = 12.dp),
+                    style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            }
+        }
+        return
+    }
+    val fresh = id == "new"
+    val chat = chats.find { it.id.toString() == id }
+    val name = if (fresh) stringResource(R.string.work_new_chat) else chat?.let { context.workChatTitle(it.title, it.createAt) }.orEmpty()
+    val mode by produceState<CollaborationMode?>(null, chat?.id, chat?.revision, settings) {
+        value = if (chat == null) assistants.find { it.id == assistant }?.collaboration?.mode
+        else chatService.boardSteward?.route(chat, settings)?.mode
+    }
+    val allowed by produceState(true, file, id) {
+        value = fresh || file == null || vault.readable(id, file.id)
+    }
+    val operation = rememberSaveable(id) { Uuid.random().toString() }
+    val newId = rememberSaveable(id) { Uuid.random().toString() }
+    fun send(companion: Boolean?) {
+        if (sending) return
+        sending = true
+        error = null
+        scope.launch {
+            try {
+                val doc = resolve()
+                val receiver = if (fresh) {
+                    val next = Uuid.parse(newId)
+                    chatService.materializeConversation(next, preferredAssistantId = selectedAssistant)
+                    chatService.getConversationIfLoaded(next)
+                } else chat
+                check(receiver != null && receiver.assistantId == selectedAssistant)
+                val recipient = WorkLedger.Recipient(receiver)
+                val key = receiver.id.toString()
+                val ok = if (companion == null) work.ledger.reference(key, doc.id, recipient)
+                    else work.transfer(doc.id, key, recipient, companion, operation)
+                if (!ok) {
+                    error = R.string.work_conflict
+                    return@launch
+                }
+                val queued = companion != null
+                val receipt = if (queued) context.getString(R.string.work_queued)
+                    else context.getString(R.string.vault_link_saved, version, name)
+                val action = open?.let { navigate ->
+                    ToastAction(context.getString(if (queued) R.string.vault_progress else R.string.book_branch_open)) {
+                        navigate(if (queued) Screen.Work("runs", key, "local") else Screen.Work("vault", key, "local"))
+                    }
+                }
+                onDone()
+                toaster.show(receipt, ToastType.Success, action = action)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                error = R.string.work_error
+            } finally {
+                sending = false
             }
         }
     }
-    OutlinedTextField(value = filter, onValueChange = { filter = it }, singleLine = true, modifier = Modifier.fillMaxWidth(),
-        placeholder = { Text(stringResource(R.string.workspace_find_hint)) })
-    LazyColumn(Modifier.fillMaxWidth().weight(1f).heightIn(min = 125.dp)) {
-        item {
-            TextButton(enabled = !sending, onClick = {
-                sending = true
-                val id = Uuid.random()
-                scope.launch {
-                    try {
-                        chatService.materializeConversation(id, preferredAssistantId = assistant)
-                        val created = chatService.getConversationIfLoaded(id)
-                        if (created != null && created.assistantId == assistant &&
-                            work.transfer(version.id, id.toString(), WorkLedger.Recipient(created), false, Uuid.random().toString())
-                        ) {
-                            toaster.show(context.getString(R.string.work_queued), ToastType.Success)
-                            onDone()
-                        } else toaster.show(context.getString(R.string.work_conflict), ToastType.Warning)
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (_: Exception) {
-                        toaster.show(context.getString(R.string.work_error), ToastType.Error)
-                    } finally {
-                        sending = false
-                    }
-                }
-            }) { Text(stringResource(R.string.work_new_chat)) }
+    Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())) {
+        TextButton(enabled = !sending, onClick = { target = null }) { Text(stringResource(R.string.vault_recipient)) }
+        Text("$name · $version", style = MaterialTheme.typography.titleMedium)
+        if (!fresh && (chat == null || JsonInstant.encodeToString(WorkLedger.Recipient(chat)) != recipientKey)) {
+            Hint(stringResource(R.string.work_conflict), warning = true)
+            return@Column
         }
-        items(chats.filter { it.title.contains(filter, ignoreCase = true) }, key = { it.id.toString() }) { chat ->
-            val id = chat.id.toString()
-            val recipient = WorkLedger.Recipient(chat)
-            val selected = target == (id to recipient)
-            Column(Modifier.fillMaxWidth().clickable(enabled = !sending) { target = id to recipient }.padding(vertical = 7.dp)) {
-                Text(chat.title.ifBlank { id.take(8) }, style = MaterialTheme.typography.bodyMedium,
-                    maxLines = 2, overflow = TextOverflow.Ellipsis,
-                    color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface)
-                if (selected) {
-                    Hint(stringResource(R.string.work_transfer_note))
-                    FlowRow {
-                        for ((label, companion) in listOf(
-                            R.string.work_attach to null, R.string.journal_main to false, R.string.work_recipient to true,
-                        )) {
-                            TextButton(enabled = !sending, onClick = {
-                                sending = true
-                                scope.launch {
-                                    try {
-                                        val ok = if (companion == null) work.ledger.reference(id, version.id, recipient)
-                                            else work.transfer(version.id, id, recipient, companion, Uuid.random().toString())
-                                        if (ok) {
-                                            toaster.show(context.getString(if (companion == null) R.string.work_saved else R.string.work_queued), ToastType.Success)
-                                            onDone()
-                                        } else toaster.show(context.getString(R.string.work_conflict), ToastType.Warning)
-                                    } catch (e: CancellationException) {
-                                        throw e
-                                    } catch (_: Exception) {
-                                        toaster.show(context.getString(R.string.work_error), ToastType.Error)
-                                    } finally {
-                                        sending = false
-                                    }
-                                }
-                            }) { Text(stringResource(label)) }
-                        }
-                    }
-                }
+        Hint(stringResource(R.string.work_transfer_note))
+        if (!allowed && open != null && file != null) {
+            Hint(stringResource(R.string.vault_no_read))
+            TextButton(enabled = !sending, onClick = { open(Screen.Work("vault", id, "permissions", file.id)) }) {
+                Text(stringResource(R.string.vault_permissions))
             }
+        }
+        error?.let { Hint(stringResource(it), warning = true) }
+        if (sending) LinearProgressIndicator(Modifier.fillMaxWidth())
+        TextButton(enabled = !sending, onClick = { send(null) }) { Text(stringResource(R.string.work_attach)) }
+        TextButton(enabled = !sending, onClick = { send(false) }) { Text(stringResource(R.string.vault_send_main)) }
+        if (mode != null && mode != CollaborationMode.SOLO) {
+            TextButton(enabled = !sending, onClick = { send(true) }) { Text(stringResource(R.string.vault_send_companion)) }
         }
     }
 }

@@ -186,6 +186,7 @@ A path reads: Settings › <page> › <item>. `##` headings are the groups on th
 - Agent Skills
 - Tools
   - Run tool calls in parallel
+  - Allow task mentions to start chats automatically by default
   - Ask the assistant or steward
   - Coordinate tasks and messages
   - Call a specialist

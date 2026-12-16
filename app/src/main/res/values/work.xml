@@ -1,6 +1,6 @@
 <resources>
-    <string name="work_overview">Overview</string>
-    <string name="work_model">By role</string>
+    <string name="work_overview">By message</string>
+    <string name="work_model">By assignee</string>
     <string name="work_documents">Documents</string>
     <string name="work_access">Tasks and documents</string>
     <string name="work_local">This chat</string>
@@ -61,9 +61,9 @@
     <string name="work_save">Save as document</string>
     <string name="work_remove">Also delete these chats’ documents</string>
     <string name="work_remove_warning">Versions used by other chats stay available. Undoing chat deletion cannot recover deleted documents.</string>
-    <string name="work_transfer">Forward</string>
-    <string name="work_transfer_note">Send this version to the selected role and start processing.</string>
-    <string name="work_attach">Link only</string>
+    <string name="work_transfer">Send to chat…</string>
+    <string name="work_transfer_note">Linking a copy does not start AI. Processing sends only this version.</string>
+    <string name="work_attach">Save reference only</string>
     <string name="work_recipient">Companion</string>
     <string name="work_empty">No records yet</string>
     <string name="work_error">Cannot read or save content. Check free space and the original version.</string>
@@ -80,7 +80,7 @@
     <string name="work_save_incomplete">The full draft could not be saved. Check free space and any saved fragments. No automatic retry.</string>
     <string name="work_manual_wait">Results ready, not yet awake</string>
     <string name="work_scope_changed">The scope changed. Review it again.</string>
-    <string name="work_new_chat">Send to a new chat</string>
+    <string name="work_new_chat">New chat</string>
     <string name="work_diag_title">Failure details</string>
     <string name="work_diag_cause">Cause and clues</string>
     <string name="work_diag_next">Next step</string>

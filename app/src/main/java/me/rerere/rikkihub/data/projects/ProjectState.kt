@@ -5,6 +5,8 @@ import kotlin.uuid.Uuid
 
 internal const val USER = "user"
 
+internal fun validSignature(name: String) = name.isNotBlank() && '@' !in name && name.none { it.isISOControl() }
+
 @Serializable
 enum class ProjectStatus { PENDING, ACTIVE, WAITING, BLOCKED, REVIEW, COMPLETED, PAUSED }
 
@@ -15,7 +17,7 @@ enum class PostKind { BRIEF, GUIDE, HANDOFF }
 enum class WakePolicy { INHERIT, MANUAL, AUTO, ALLOW_LIST }
 
 @Serializable
-enum class DeliveryState { PENDING, APPROVED, QUEUED, AWAKE, DELIVERED, LEFT, PAUSED, APPROVAL, LIMITED, FAILED }
+enum class DeliveryState { PENDING, APPROVED, QUEUED, AWAKE, DELIVERED, LEFT, PAUSED, APPROVAL, LIMITED, FAILED, RESTORED }
 
 @Serializable
 data class WorkProject(
@@ -49,6 +51,8 @@ data class ProjectTask(
     val wakeLimit: Int = 3,
     val budget: Int? = null,
     val updatedAt: Long = System.currentTimeMillis(),
+    val reviewDeferred: Boolean = false,
+    val reviewFromCompletion: Boolean = false,
 )
 
 @Serializable
@@ -75,6 +79,7 @@ data class ProjectMember(
     val stopped: Boolean = false,
     val seen: Map<String, String> = emptyMap(),
     val updatedAt: Long = System.currentTimeMillis(),
+    val initialSent: Boolean = false,
 )
 
 @Serializable
@@ -128,6 +133,7 @@ data class ProjectState(
     val history: List<ProjectHistory> = emptyList(),
     val defaultAuto: Boolean = false,
     val restoreStamp: String = "",
+    val userSeen: Map<String, Long>? = null,
 ) {
     val pendingCount: Int get() = tasks.count { it.status == ProjectStatus.REVIEW || it.requestedBy != null } +
         posts.filter { it.active }.sumOf { post -> post.mentions.count { it.needsApproval } }
@@ -137,8 +143,18 @@ data class ProjectState(
     fun team(taskId: String) = members.filter { it.taskId == taskId }
     fun board(taskId: String) = posts.filter { it.taskId == taskId && it.active }
 
+    internal fun unread(post: ProjectPost) = post.active && post.editorId != USER &&
+        userSeen != null && post.revision > (userSeen[post.id] ?: 0)
+
+    internal fun processed(taskId: String): List<ProjectHistory> {
+        val inactive = posts.filter { it.taskId == taskId && !it.active && it.kind == PostKind.HANDOFF }
+            .mapTo(mutableSetOf()) { it.id }
+        return history.filter { inactive.remove(it.post.id) && it.action == "done" }
+    }
+
     internal fun automatic(task: ProjectTask, recipient: ProjectMember, author: String): Boolean {
-        if (task.pauseAuto || task.archived || task.status == ProjectStatus.PAUSED || task.status == ProjectStatus.COMPLETED ||
+        if (task.pauseAuto || task.archived || task.status in setOf(ProjectStatus.PAUSED, ProjectStatus.BLOCKED, ProjectStatus.COMPLETED) ||
+            recipient.status == ProjectStatus.BLOCKED ||
             projects.any { it.id == task.projectId && it.archived }
         ) return false
         return when (recipient.policy) {
@@ -150,16 +166,22 @@ data class ProjectState(
     }
 
     internal fun syncTasks(ids: Set<String>): ProjectState = copy(tasks = tasks.map { task ->
-        if (task.id !in ids || task.status in setOf(ProjectStatus.COMPLETED, ProjectStatus.PAUSED)) return@map task
+        if (task.id !in ids) return@map task
         val people = team(task.id)
+        val complete = people.isNotEmpty() && people.all { it.status == ProjectStatus.COMPLETED }
         val status = when {
-            people.isNotEmpty() && people.all { it.status == ProjectStatus.COMPLETED } -> ProjectStatus.REVIEW
+            task.status in setOf(ProjectStatus.COMPLETED, ProjectStatus.PAUSED, ProjectStatus.BLOCKED) -> task.status
+            task.status == ProjectStatus.REVIEW && !task.reviewFromCompletion -> ProjectStatus.REVIEW
+            complete && !task.reviewDeferred -> ProjectStatus.REVIEW
             task.status == ProjectStatus.REVIEW -> ProjectStatus.ACTIVE
             task.status == ProjectStatus.PENDING && people.any { it.status != ProjectStatus.PENDING } -> ProjectStatus.ACTIVE
             else -> task.status
         }
         task.copy(
             status = status, updatedAt = System.currentTimeMillis(),
+            reviewDeferred = task.reviewDeferred && complete,
+            reviewFromCompletion = status == ProjectStatus.REVIEW &&
+                (task.reviewFromCompletion || task.status != ProjectStatus.REVIEW),
             requestedBy = task.requestedBy?.takeIf { who -> people.any { it.id == who } },
         )
     })

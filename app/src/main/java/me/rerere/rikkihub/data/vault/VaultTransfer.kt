@@ -218,6 +218,7 @@ internal class VaultTransfer(private val vault: WorkVault) {
         for (item in listing) {
             currentCoroutineContext().ensureActive()
             if (item.name.equals(".book", true) || !accepts(root, item.path, item.isDirectory)) continue
+            if (known.any { it.detachedPaths[root.id] == item.path }) continue
             val existing = children.find { it.second.path == item.path }
             if (existing != null) {
                 if (item.isDirectory && existing.first.folder && state.visible(existing.first) &&
@@ -265,7 +266,7 @@ internal class VaultTransfer(private val vault: WorkVault) {
 
     suspend fun project(
         entryId: String, workspaceId: String, path: String, mode: VaultMode, versionId: String? = null,
-        moveSource: List<VaultEntry>? = null,
+        moveSource: List<VaultEntry>? = null, includeFuture: Boolean = false,
     ) = vault.locked {
         val entry = state.entry(entryId)
         require(state.visible(entry))
@@ -280,6 +281,7 @@ internal class VaultTransfer(private val vault: WorkVault) {
             val link = VaultLink(newId(), w.id, path, mode, identity(w), "", LinkStatus.PENDING,
                 versionId = if (!entry.folder && mode == VaultMode.ONCE) entry.version(versionId).id else null)
             install(w, entry, link)
+            if (state.containsChatFolder(entry.id)) vault.commit(state.approveChatScope(includeFuture))
             if (moveSource != null) {
                 val transferred = state.tree(entryId)
                 check(transferred.none { e -> e.links.any { it.pending } })
@@ -304,6 +306,7 @@ internal class VaultTransfer(private val vault: WorkVault) {
 
     private suspend fun projectChildren(w: WorkspaceEntity, parent: VaultEntry, link: VaultLink, rootId: String) {
         for (child in state.entries.filter { it.parentId == parent.id && !it.trashed }) {
+            if (rootId in child.detachedPaths) continue
             val existing = child.links.firstOrNull { it.folderLink == rootId }
             if (existing != null) {
                 if (child.folder && existing.status == LinkStatus.SYNCED && !existing.paused && existing.identity == link.identity) {
@@ -429,42 +432,43 @@ internal class VaultTransfer(private val vault: WorkVault) {
         }
     }
 
-    suspend fun resolve(id: String, linkId: String, expected: String, choice: Resolution, merged: String? = null) = vault.locked {
-        val entry = state.entry(id)
-        require(entry.version().id == expected && state.visible(entry))
-        val link = entry.links.first { it.id == linkId }
+    suspend fun resolve(
+        expected: VaultEntry, link: VaultLink, choice: Resolution, merged: String? = null,
+    ): VaultEntry = vault.locked {
+        val entry = state.entry(expected.id)
+        check(entry.version().id == expected.version().id && state.visible(entry) && link in entry.links)
         check(link.status == LinkStatus.CONFLICT)
         val other = requireNotNull(link.incoming)
         access(link.workspaceId) { w ->
             check(identity(w) == link.identity)
-            check(contents(w, link.path).hash == other.hash)
+            val remote = contents(w, link.path)
+            if (remote.hash != other.hash) {
+                setLink(entry, link.copy(incoming = remote))
+                error("Workspace changed during comparison")
+            }
             when (choice) {
                 Resolution.WORKSPACE -> vault.addRevision(entry, other, link.id)
                 Resolution.BOTH -> {
-                    vault.put(entry.parentId, entry.name, other, renameDuplicate = true)
-                    unlinkLocked(entry.id, link.id)
+                    val parent = entry.parentId?.takeIf { state.scopeAt(it).isEmpty() }
+                    vault.put(parent, entry.name, other, renameDuplicate = true, separate = link)
                 }
                 Resolution.LIBRARY, Resolution.MERGE -> {
-                    val selected = if (merged == null) entry.version(link.versionId) else
-                        vault.blocks.capture("merge") { it.write(merged.toByteArray()) }
-                    val archived = entry.copy(versions = entry.versions.dropLast(1) + other + entry.version())
+                    val selected = if (choice == Resolution.LIBRARY) entry.version(link.versionId) else
+                        vault.blocks.capture("merge") { it.write(checkNotNull(merged).toByteArray()) }
+                    val archived = entry.copy(versions = entry.versions.dropLast(1) +
+                        other.copy(number = entry.versions.maxOf { it.number } + 1) + entry.version())
                     publish(w, link.path, selected, other.hash, link.id)
-                    if (merged == null) vault.update(archived.copy(links = archived.links.map {
+                    if (choice == Resolution.LIBRARY) archived.copy(links = archived.links.map {
                         if (it.id != link.id) it else link.copy(base = selected.hash, incoming = null, status = LinkStatus.SYNCED)
-                    })) else vault.addRevision(archived, selected, link.id)
+                    }).also(vault::update) else vault.addRevision(archived, selected, link.id)
                 }
             }
         }
     }
 
-    private fun unlinkLocked(id: String, linkId: String) {
-        vault.commit(state.copy(entries = state.entries.map { e ->
-            if (e.id != id && e.links.none { it.folderLink == linkId }) e
-            else e.copy(links = e.links.filterNot { it.id == linkId || it.folderLink == linkId })
-        }))
+    suspend fun unlink(id: String, linkId: String) = vault.locked {
+        vault.commit(state.unlink(state.entry(id).links.first { it.id == linkId }))
     }
-
-    suspend fun unlink(id: String, linkId: String) = vault.locked { unlinkLocked(id, linkId) }
 
     suspend fun configure(expected: VaultEntry, link: VaultLink, propagate: Boolean) = vault.locked {
         val entry = state.entry(expected.id)

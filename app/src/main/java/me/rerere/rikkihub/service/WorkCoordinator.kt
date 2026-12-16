@@ -444,7 +444,7 @@ internal class WorkCoordinator(
         versionId: String, conversationId: String, recipient: WorkLedger.Recipient, companion: Boolean, operationId: String,
     ): Boolean {
         ready.await()
-        val version = ledger.version(versionId)?.takeIf { it.kind == "DOCUMENT" } ?: return false
+        val version = ledger.version(versionId)?.takeIf { it.kind == "DOCUMENT" || it.kind == "VAULT" } ?: return false
         val source = route(conversationId) ?: return false
         if (recipient != WorkLedger.Recipient(source.conversation)) return false
         if (companion && source.mode == CollaborationMode.SOLO) return false

@@ -2113,6 +2113,7 @@
   <string name="setting_page_tools_placeholders">占位符：%1$s</string>
   <string name="setting_page_tools_execution_title">工具调用执行</string>
   <string name="setting_page_tools_parallel">并行执行工具调用</string>
+    <string name="wp_global_auto">默认允许任务留言中的 \@ 自动启动会话</string>
   <string name="setting_page_tools_parallel_desc">一次回复里互不依赖的只读调用和子代理同时运行；改动文件或状态的调用仍按顺序逐个执行。</string>
   <string name="setting_page_tools_max_parallel">同时运行上限：%1$d</string>
   <string name="setting_page_tools_tool_parallel">可并行执行</string>

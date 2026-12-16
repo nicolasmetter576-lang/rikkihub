@@ -199,6 +199,7 @@ internal val settingSearchItems = listOf(
     SettingSearchItem(R.string.setting_compression_templates, Screen.SettingCompression),
     // SettingToolsPage
     SettingSearchItem(R.string.setting_page_tools_parallel, Screen.SettingTools),
+    SettingSearchItem(R.string.wp_global_auto, Screen.SettingTools),
     SettingSearchItem(R.string.setting_page_tools_companion_request, Screen.SettingTools),
     SettingSearchItem(R.string.setting_page_tools_coordinate, Screen.SettingTools),
     SettingSearchItem(R.string.setting_page_tools_invoke_specialist, Screen.SettingTools),

@@ -13,11 +13,14 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import me.rerere.ai.core.Tool
+import me.rerere.rikkihub.R
+import me.rerere.rikkihub.data.board.WorkVersion
 import me.rerere.rikkihub.data.board.WorkLedger
 import me.rerere.rikkihub.data.files.FileManagerRoot
 import me.rerere.rikkihub.data.files.FileManagerService
@@ -35,6 +38,7 @@ import java.io.OutputStream
 class WorkVault(
     internal val context: Context,
     internal val workspaces: WorkspaceRepository,
+    internal val ledger: WorkLedger,
 ) : KoinComponent {
     internal val projects by inject<ProjectStore>()
     internal val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -52,7 +56,7 @@ class WorkVault(
         val generation = restoreGeneration(context.noBackupFilesDir)
         storage.withLock {
             val saved = try {
-                JsonInstant.decodeFromString<VaultState>(index.readFully().decodeToString()).checked()
+                JsonInstant.decodeFromString<VaultState>(index.readFully().decodeToString()).checked().numbered()
             } catch (e: java.io.FileNotFoundException) {
                 if (index.baseFile.exists() || File(root, "state.json.bak").exists()) throw e
                 VaultState(generation = generation)
@@ -63,6 +67,20 @@ class WorkVault(
     }
 
     init {
+        scope.launch {
+            while (true) {
+                try {
+                    loaded.await()
+                    ledger.observeVersions().conflate().collect { versions -> reconcile(versions) }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    if (loaded.isCancelled) break
+                    Log.w("WorkVault", "Chat documents remain available in the ledger", error)
+                    delay(15_000)
+                }
+            }
+        }
         scope.launch {
             try {
                 loaded.await()
@@ -120,6 +138,8 @@ class WorkVault(
         projectId: String? = null,
         taskId: String? = null,
         renameDuplicate: Boolean = false,
+        documentId: String? = null,
+        separate: VaultLink? = null,
     ): VaultEntry {
         checkName(name)
         if (parentId != null) require(current.entry(parentId).let { it.folder && current.visible(it) })
@@ -137,9 +157,11 @@ class WorkVault(
         val entry = VaultEntry(
             newId(), parentId, actualName, version == null, now, now,
             versions = listOfNotNull(version), links = links,
-            taskIds = setOfNotNull(taskId), projectIds = setOfNotNull(projectId),
-        )
-        commit(current.copy(entries = current.entries + entry))
+            taskIds = setOfNotNull(taskId), projectIds = setOfNotNull(projectId), documentId = documentId,
+            detachedPaths = separate?.folderLink?.let { mapOf(it to separate.path) }.orEmpty(),
+        ).numbered()
+        val before = separate?.let(current::unlink) ?: current
+        commit(before.copy(entries = before.entries + entry))
         return entry
     }
 
@@ -158,9 +180,12 @@ class WorkVault(
         put(parentId, name, version, projectId = projectId, taskId = taskId, renameDuplicate = true)
     }
 
-    internal suspend fun collectSelection(service: FileManagerService, source: FileManagerRoot, paths: Set<String>) {
+    internal suspend fun collectSelection(
+        service: FileManagerService, source: FileManagerRoot, paths: Set<String>,
+    ): List<String> {
+        val failed = mutableListOf<String>()
         val seen = hashSetOf<String>()
-        suspend fun add(path: String, parentId: String?) {
+        suspend fun add(path: String, parentId: String?): Unit = try {
             currentCoroutineContext().ensureActive()
             checkPath(path)
             val file = service.file(source, path)
@@ -173,16 +198,165 @@ class WorkVault(
                 require(file.isFile)
                 file.inputStream().use { importFile(parentId, name, "device", it) }
             }
+            Unit
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            failed += path
         }
         paths.forEach { add(it, null) }
+        return failed
     }
 
-    suspend fun collectDocument(ledger: WorkLedger, versionId: String, parentId: String? = null) = locked {
-        val saved = checkNotNull(ledger.version(versionId))
-        val name = saved.label.substringAfterLast('/').replace('\\', '_').ifBlank { "document" }
-        val version = blocks.capture("document/$versionId") { ledger.copyTo(versionId, it) }
+    private suspend fun reconcile(versions: List<WorkVersion>) = locked {
+        val deliveries = versions.filter { it.taskId != null }
+        val known = current.seenDeliveries
+        if (known == null) {
+            // A pre-upgrade version without an exact match may have been deliberately kept private.
+            val byId = versions.associateBy { it.id }
+            val references = ledger.referencedVersions()
+            val primary = mutableMapOf<String, String>()
+            val linked = current.entries.sortedBy { it.createdAt }.associate { entry ->
+                val matches = entry.versions.mapNotNull { v ->
+                    byId[v.workId]?.takeIf { it.sha256 == v.hash && it.bytes == v.size }
+                }
+                val chain = matches.firstOrNull()?.documentId
+                if (chain != null) primary.putIfAbsent(chain, entry.id)
+                val referenced = matches.map { it.id }.filter { it in references }
+                entry.id to entry.copy(
+                    documentId = chain?.takeIf { primary[it] == entry.id },
+                    versions = entry.versions.map { v ->
+                        if (v.workId in referenced) v.copy(snapshotId = v.workId) else v
+                    },
+                )
+            }
+            val entries = current.entries.map { linked.getValue(it.id) }
+            commit(current.copy(entries = entries, seenDeliveries = deliveries.mapTo(mutableSetOf()) { it.id }))
+            return@locked
+        }
+        for (work in deliveries.asReversed()) {
+            if (work.id in known || work.documentId in current.deletedDocuments) continue
+            val target = current.entries.filter { it.documentId == work.documentId }.minByOrNull { it.createdAt }
+            if (target != null) {
+                if (!current.visible(target) || target.versions.any { it.workId == work.id }) continue
+                if (!current.chatScope.containsAll(current.scopeAt(target.id))) continue
+                if (target.version().workId != work.previousId) continue
+            }
+            collectLocked(work, target)
+        }
+        val seen = deliveries.mapTo(mutableSetOf()) { it.id }
+        if (seen != known) commit(current.copy(seenDeliveries = seen))
+    }
+
+    private fun chatFolder(): String {
+        current.chatFolder?.let { return it.id }
+        val created = put(null, current.chatPath(context.getString(R.string.vault_legacy)), null)
+        commit(current.copy(chatFolderId = created.id, chatScope = emptySet()))
+        return created.id
+    }
+
+    private suspend fun collectLocked(
+        saved: WorkVersion, target: VaultEntry?, source: WorkLedger = ledger,
+    ): VaultEntry {
+        val version = blocks.capture("document/${saved.id}") { source.copyTo(saved.id, it) }
+        check(version.hash == saved.sha256 && version.size == saved.bytes)
+        val primary = saved.documentId.takeUnless { chain ->
+            chain in current.deletedDocuments || current.entries.any { it.documentId == chain && it.id != target?.id }
+        }
+        if (target != null) {
+            val next = addRevision(target.copy(documentId = target.documentId ?: primary), version)
+            transfer.enqueue(next.id)
+            return next
+        }
         val member = projects.state.value.member(saved.conversationId)
-        put(parentId, if ('.' in name) name else "$name.md", version, taskId = member?.taskId, renameDuplicate = true)
+        return put(chatFolder(), documentName(saved.label), version, taskId = member?.taskId,
+            renameDuplicate = true, documentId = primary)
+    }
+
+    internal suspend fun collectDocument(
+        versionId: String, expected: VaultState, target: VaultEntry? = null, source: WorkLedger = ledger,
+    ): VaultEntry = locked {
+        val saved = checkNotNull(source.version(versionId))
+        current.entries.firstOrNull { e ->
+            current.visible(e) && e.versions.any { it.workId == saved.id && it.hash == saved.sha256 && it.size == saved.bytes }
+        }?.let { return@locked it }
+        if (target == null) {
+            val label = context.getString(R.string.vault_legacy)
+            check(current.chatFolderId == expected.chatFolderId && current.chatScope == expected.chatScope &&
+                current.chatPath(label) == expected.chatPath(label) && current.locationMatches(expected, current.chatFolderId))
+            return@locked collectLocked(saved, null, source)
+        }
+        check(current.entry(target.id) == target && current.locationMatches(expected, target.id))
+        val entry = if (!target.trashed) target else {
+            check(current.entries.none { !it.trashed && it.name == target.name && it.parentId == target.parentId })
+            check(current.ancestors(target.parentId).none { it.trashed })
+            target.copy(trashed = false)
+        }
+        collectLocked(saved, entry, source)
+    }
+
+    internal suspend fun saveChat(
+        conversation: String, label: String, text: String, target: VaultEntry?,
+    ): WorkVersion {
+        val previous = target?.version()?.let { v ->
+            v.workId?.let { ledger.version(it) }?.takeIf { prior ->
+                prior.kind == "DOCUMENT" && prior.sha256 == v.hash && prior.bytes == v.size &&
+                    ledger.canContinue(conversation, prior)
+            }
+        }
+        return ledger.save(conversation, label, text, previousId = previous?.id, requireCurrent = true)
+    }
+
+    internal suspend fun editDocument(
+        previous: WorkVersion, text: String, expected: VaultState,
+    ): WorkVersion = locked {
+        val target = current.entries.filter { e -> e.versions.any { it.workId == previous.id && it.hash == previous.sha256 } }
+            .minByOrNull { it.createdAt }
+        if (target != null) {
+            check(current.visible(target) && target.version().workId == previous.id && current.locationMatches(expected, target.id))
+        } else check(previous.kind != "VAULT")
+        val saved = ledger.save(previous.conversationId, previous.label, text, previousId = previous.id,
+            requireCurrent = true, libraryOnly = previous.conversationId.isEmpty() && target != null)
+        if (target != null) {
+            try {
+                collectLocked(saved, target)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                if (saved.kind == "VAULT") ledger.discardSnapshot(saved)
+                throw failure
+            }
+        }
+        saved
+    }
+
+    internal suspend fun canSend(v: VaultVersion) = withContext(Dispatchers.IO) {
+        if (v.workId?.let { ledger.version(it) }?.let { it.kind in setOf("DOCUMENT", "VAULT") && it.sha256 == v.hash && it.bytes == v.size } == true) {
+            true
+        } else if (v.size > FileManagerService.MAX_TEXT_BYTES) false
+        else try {
+            blocks.text(v)
+            true
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    internal suspend fun snapshot(entryId: String, versionId: String): WorkVersion = locked {
+        val entry = current.entry(entryId)
+        check(current.visible(entry))
+        val version = entry.version(versionId)
+        val match = version.workId?.let { ledger.version(it) }?.takeIf {
+            it.kind in setOf("DOCUMENT", "VAULT") && it.sha256 == version.hash && it.bytes == version.size
+        }
+        // A library-only snapshot has no chat owner. Only an explicit send creates a chat reference.
+        val work = match ?: ledger.snapshot(entryId, version.id, version.hash, entry.name, blocks.text(version))
+        update(entry.copy(versions = entry.versions.map { v ->
+            if (v.id == versionId) v.copy(snapshotId = work.id) else v
+        }))
+        work
     }
 
     suspend fun exportFile(entryId: String, versionId: String?, out: OutputStream) = locked {
@@ -260,7 +434,7 @@ class WorkVault(
     internal fun addRevision(entry: VaultEntry, version: VaultVersion, sourceLink: String? = null): VaultEntry {
         require(current.visible(entry))
         val next = entry.copy(
-            versions = entry.versions + version,
+            versions = entry.versions + version.copy(number = (entry.versions.maxOfOrNull { it.number } ?: 0) + 1),
             modifiedAt = System.currentTimeMillis(),
             links = entry.links.map { link ->
                 when {
@@ -291,13 +465,13 @@ class WorkVault(
             val old = entry.version(versionId)
             addRevision(entry, old.copy(
                 id = newId(), createdAt = System.currentTimeMillis(), source = "restore/$versionId",
-                label = "", locked = false, references = emptySet(),
+                label = "", locked = false, references = emptySet(), snapshotId = null, backup = false,
             ))
         }
         transfer.enqueue(id)
     }
 
-    internal suspend fun move(id: String, parent: String?, name: String) = locked {
+    internal suspend fun move(id: String, parent: String?, name: String, includeFuture: Boolean) = locked {
         checkName(name)
         val entry = current.entry(id)
         if (parent != null) {
@@ -314,7 +488,8 @@ class WorkVault(
                 else -> link
             }
         }
-        update(entry.copy(parentId = parent, name = name, links = links, modifiedAt = System.currentTimeMillis()))
+        val moved = entry.copy(parentId = parent, name = name, links = links, modifiedAt = System.currentTimeMillis())
+        commit(current.replace(moved).approveChatScope(includeFuture && current.containsChatFolder(id)))
         if (links.any { it.renameTo != null }) transfer.enqueue(id)
     }
 
@@ -334,14 +509,30 @@ class WorkVault(
         require(current.entry(id).trashed && expected.toSet() == tree.toSet())
         val removed = tree.mapTo(hashSetOf()) { it.id }
         val links = tree.flatMap { it.links }.mapTo(hashSetOf()) { it.id }
+        val deleted = tree.mapNotNull { it.documentId }.toSet().filter { chain ->
+            current.entries.filter { it.documentId == chain }.minBy { it.createdAt }.id in removed
+        }
         commit(current.copy(
             entries = current.entries.filterNot { it.id in removed }.map { e ->
                 if (e.links.none { it.folderLink in links }) e
                 else e.copy(links = e.links.filterNot { it.folderLink in links })
             },
             grants = current.grants.filterNot { it.entryId in removed },
+            deletedDocuments = current.deletedDocuments + deleted,
+            purgedEntries = current.purgedEntries + removed,
+            chatFolderId = current.chatFolderId?.takeUnless { it in removed },
         ))
         blocks.reclaim(current)
+        pruneSnapshots()
+    }
+
+    internal suspend fun pruneSnapshots() {
+        val live = buildMap<String, Pair<String, Long>> {
+            for (entry in current.entries) for (v in entry.versions) {
+                v.workId?.let { put(it, v.hash to v.size) }
+            }
+        }
+        ledger.pruneSnapshots(live)
     }
 
     suspend fun readable(conversationId: String, entryId: String): Boolean {
@@ -359,12 +550,13 @@ class WorkVault(
         emptyList()
     }
 
-    internal suspend fun grant(grant: VaultGrant, remove: Boolean = false) = locked {
+    internal suspend fun grant(grant: VaultGrant, remove: Boolean = false, includeFuture: Boolean = false) = locked {
         require(grant.conversationId != null || grant.projectId != null)
         val others = current.grants.filterNot {
             it.entryId == grant.entryId && it.conversationId == grant.conversationId && it.projectId == grant.projectId
         }
-        commit(current.copy(grants = if (remove) others else others + grant.copy(revision = newId())))
+        val changed = current.copy(grants = if (remove) others else others + grant.copy(revision = newId()))
+        commit(changed.approveChatScope(includeFuture && current.containsChatFolder(grant.entryId)))
     }
 
     internal fun projectionStamp(conversationId: String): String {
@@ -414,5 +606,11 @@ class WorkVault(
     internal companion object {
         const val DIRECTORY = "work-vault"
         val storage = Mutex()
+
+        fun documentName(label: String): String {
+            val name = label.substringAfterLast('/').map { if (it.isISOControl() || it == '\\') '_' else it }
+                .joinToString("").take(72).trim().takeUnless { it.isBlank() || it == "." || it == ".." } ?: "document"
+            return if ('.' in name) name else "$name.md"
+        }
     }
 }

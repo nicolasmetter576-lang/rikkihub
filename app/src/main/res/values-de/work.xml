@@ -1,6 +1,6 @@
 <resources>
-    <string name="work_overview">Übersicht</string>
-    <string name="work_model">Rollen</string>
+    <string name="work_overview">Nach Nachricht</string>
+    <string name="work_model">Nach Ausführendem</string>
     <string name="work_documents">Dokumente</string>
     <string name="work_access">Aufgaben und Dokumente</string>
     <string name="work_local">Dieser Chat</string>
@@ -61,9 +61,9 @@
     <string name="work_save">Als Dokument speichern</string>
     <string name="work_remove">Dokumente dieser Chats ebenfalls löschen</string>
     <string name="work_remove_warning">Andere Chats behalten ihre Versionen. Das Wiederherstellen des Chats stellt gelöschte Dokumente nicht wieder her.</string>
-    <string name="work_transfer">Weitergeben</string>
-    <string name="work_transfer_note">Diese Version an die ausgewählte Rolle senden und starten.</string>
-    <string name="work_attach">Nur verknüpfen</string>
+    <string name="work_transfer">An Chat senden…</string>
+    <string name="work_transfer_note">Ein Verweis startet keine KI. Zur Bearbeitung wird nur diese Version gesendet.</string>
+    <string name="work_attach">Nur Verweis speichern</string>
     <string name="work_recipient">Begleiter</string>
     <string name="work_empty">Noch keine Einträge</string>
     <string name="work_error">Lesen oder Speichern fehlgeschlagen. Prüfe Speicherplatz und Originalversion.</string>
@@ -80,7 +80,7 @@
     <string name="work_save_incomplete">Der vollständige Entwurf fehlt. Prüfe Speicherplatz und gesicherte Teile. Kein automatischer Neuversuch.</string>
     <string name="work_manual_wait">Ergebnis liegt vor, noch inaktiv</string>
     <string name="work_scope_changed">Umfang geändert. Bitte erneut prüfen.</string>
-    <string name="work_new_chat">An neuen Chat senden</string>
+    <string name="work_new_chat">Neuer Chat</string>
     <string name="work_diag_title">Fehlerdetails</string>
     <string name="work_diag_cause">Ursache und Hinweise</string>
     <string name="work_diag_next">Nächster Schritt</string>

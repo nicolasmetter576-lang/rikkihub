@@ -2071,6 +2071,7 @@
   <string name="setting_page_tools_placeholders">プレースホルダー: %1$s</string>
   <string name="setting_page_tools_execution_title">ツール呼び出しの実行</string>
   <string name="setting_page_tools_parallel">ツール呼び出しを並列実行</string>
+    <string name="wp_global_auto">タスク内のメンションで会話を自動開始する設定を既定にする</string>
   <string name="setting_page_tools_parallel_desc">1 回の返信内で互いに依存しない読み取り専用の呼び出しとサブエージェントは同時に実行されます。ファイルや状態を変更する呼び出しは引き続き順番に 1 つずつ実行されます。</string>
   <string name="setting_page_tools_max_parallel">同時実行の上限：%1$d</string>
   <string name="setting_page_tools_tool_parallel">並列実行可能</string>

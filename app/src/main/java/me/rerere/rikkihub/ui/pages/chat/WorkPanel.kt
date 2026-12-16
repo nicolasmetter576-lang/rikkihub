@@ -2,6 +2,11 @@
 
 package me.rerere.rikkihub.ui.pages.chat
 
+import androidx.activity.compose.BackHandler
+import androidx.compose.runtime.saveable.rememberSaveable
+import me.rerere.rikkihub.ui.pages.vault.VaultDocuments
+import me.rerere.rikkihub.ui.pages.work.LocalWorkActive
+import me.rerere.rikkihub.ui.pages.work.WorkHeading
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
@@ -18,6 +23,8 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
@@ -33,7 +40,6 @@ import androidx.compose.runtime.Composable
 import me.rerere.rikkihub.ui.context.LocalTablet
 import me.rerere.rikkihub.ui.context.MaterialPage
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -55,6 +61,11 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.distinctUntilChanged
+import me.rerere.rikkihub.data.projects.ProjectStore
+import me.rerere.rikkihub.ui.pages.work.HubRow
+import me.rerere.rikkihub.ui.theme.Glyphs
 import kotlinx.coroutines.launch
 import me.rerere.rikkihub.AppScope
 import me.rerere.rikkihub.R
@@ -299,23 +310,60 @@ internal fun WorkTreeConfirmation(work: WorkCoordinator, root: WorkTask, onDismi
 @Composable
 internal fun WorkStrip(
     tasks: List<WorkTask>,
+    conversationId: String,
     onOpen: () -> Unit,
     onStop: (WorkTask) -> Unit,
     onTree: (WorkTask) -> Unit,
+    onPost: (String) -> Unit,
 ) {
+    val store = koinInject<ProjectStore>()
+    val pending by remember(store, conversationId) {
+        store.state.map { state ->
+            val member = state.member(conversationId) ?: return@map emptyList()
+            state.board(member.taskId).filter { post ->
+                post.mentions.any { it.memberId == member.id && it.needsApproval }
+            }
+        }.distinctUntilChanged()
+    }.collectAsStateWithLifecycle(emptyList())
     val active = tasks.filter { !it.status.terminal }
     val focus = active.firstOrNull { it.role == "main" && it.status == WorkStatus.SLEEPING }
         ?: active.firstOrNull { it.parentId != null || it.status != WorkStatus.RUNNING }
-        ?: return
+    if (focus == null && pending.isEmpty()) return
+    var choosing by remember(conversationId) { mutableStateOf(false) }
+    val waiting = stringResource(R.string.hub_decisions, pending.size)
     Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-        Text(
-            "${focus.name()} · ${focus.stateLabel(tasks)}" + if (active.size > 1) " · ${active.size}" else "",
-            Modifier.weight(1f).clickable(role = Role.Button, onClick = onOpen).testTag("work_overview")
-                .padding(vertical = 8.dp),
-            style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary,
-            maxLines = 2, overflow = TextOverflow.Ellipsis,
-        )
-        if (focus.status != WorkStatus.STOPPING) WorkStop(focus, tasks, onStop, onTree)
+        if (focus != null) {
+            Text(
+                "${focus.name()} · ${focus.stateLabel(tasks)}" + if (active.size > 1) " · ${active.size}" else "",
+                Modifier.weight(1f).clickable(role = Role.Button, onClick = onOpen).testTag("work_overview")
+                    .padding(vertical = 8.dp),
+                style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary,
+                maxLines = 2, overflow = TextOverflow.Ellipsis,
+            )
+        }
+        if (pending.isNotEmpty()) {
+            val single = pending.singleOrNull()
+            val label = if (single != null && focus == null) single.title + " · " + waiting else waiting
+            Text(
+                label,
+                (if (focus == null) Modifier.weight(1f) else Modifier).clickable(role = Role.Button) {
+                    if (single != null) onPost(single.id) else choosing = true
+                }.padding(horizontal = 6.dp, vertical = 8.dp),
+                style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary,
+                maxLines = 2, overflow = TextOverflow.Ellipsis,
+            )
+        }
+        if (focus != null && focus.status != WorkStatus.STOPPING) WorkStop(focus, tasks, onStop, onTree)
+    }
+    if (choosing && pending.isNotEmpty()) ModalBottomSheet(onDismissRequest = { choosing = false }) {
+        LazyColumn(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp)) {
+            items(pending, key = { it.id }) { post ->
+                HubRow(Glyphs.Prompt, post.title, post.body) {
+                    choosing = false
+                    onPost(post.id)
+                }
+            }
+        }
     }
 }
 
@@ -339,25 +387,28 @@ internal fun WorkPanel(
     conversationId: String,
     global: Boolean,
     onInspect: ((String) -> Unit)?,
-    initialTab: Int = 0,
+    openDocuments: ((String?) -> Unit)? = null,
     initialTask: WorkTask? = null,
     onDismiss: () -> Unit,
 ) {
     val ledger = work.ledger
     val tablet = LocalTablet.current
-    var allChats by remember { mutableStateOf(global) }
-    var tab by remember { mutableStateOf(initialTab) }
-    var detail by remember { mutableStateOf(initialTask) }
-    var version by remember { mutableStateOf<String?>(null) }
+    var allChats by rememberSaveable { mutableStateOf(global) }
+    var tab by rememberSaveable { mutableStateOf(0) }
+    var documents by rememberSaveable { mutableStateOf(false) }
+    var selectedId by rememberSaveable { mutableStateOf(initialTask?.id) }
+    val detail by produceState(initialTask, selectedId) {
+        value = selectedId?.let { id -> ledger.get(id) }
+    }
+    val listing = rememberLazyListState()
+    val details = rememberSaveableStateHolder()
+    var version by rememberSaveable { mutableStateOf<String?>(null) }
     var tree by remember { mutableStateOf<WorkTask?>(null) }
     var segment by remember { mutableStateOf<Int?>(null) }
     val loadId = detail?.conversationId ?: conversationId
     val tasks by remember(loadId, ledger) { ledger.observe(loadId) }.collectAsStateWithLifecycle(emptyList())
-    val across by remember(ledger, allChats, tab, detail) {
-        if (allChats && tab != 2 && detail == null) ledger.observeOverview() else flowOf(emptyList())
-    }.collectAsStateWithLifecycle(emptyList())
-    val documents by remember(ledger, allChats, tab) {
-        if (tab == 2) ledger.observeVersions(if (allChats) null else conversationId) else flowOf(emptyList())
+    val across by remember(ledger, allChats, documents, detail) {
+        if (allChats && !documents && detail == null) ledger.observeOverview() else flowOf(emptyList())
     }.collectAsStateWithLifecycle(emptyList())
     val repository = koinInject<ConversationRepository>()
     val conversationIds = remember(across) { across.map { it.conversationId }.distinct() }
@@ -368,7 +419,11 @@ internal fun WorkPanel(
     fun back() {
         when {
             version != null -> version = null
-            detail != null && initialTask == null -> detail = null
+            selectedId != null && initialTask == null -> {
+                details.removeState(checkNotNull(selectedId))
+                selectedId = null
+            }
+            documents -> documents = false
             else -> onDismiss()
         }
     }
@@ -380,29 +435,34 @@ internal fun WorkPanel(
         WorkDocument(work, checkNotNull(version), loadId) { version = null }
         return
     }
-    ModalBottomSheet(
-        modifier = Modifier.semantics { testTagsAsResourceId = true },
-        onDismissRequest = ::back,
-        sheetState = rememberBottomSheetState(
-            initialValue = SheetValue.Hidden, enabledValues = setOf(SheetValue.Expanded, SheetValue.Hidden),
-        ),
-        sheetGesturesEnabled = false,
-    ) {
-        Column(Modifier.fillMaxWidth().imePadding().padding(horizontal = 12.dp).testTag("work_panel")) {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    stringResource(if (selected != null) R.string.work_details else R.string.work_access), Modifier.weight(1f),
-                    style = MaterialTheme.typography.compactSheetTitle,
-                )
-                if (selected == null) TextButton(onClick = { allChats = !allChats }) {
-                    Text(stringResource(if (allChats) R.string.work_all else R.string.work_local))
-                }
+    val title = when {
+        selected != null -> R.string.work_details
+        documents -> R.string.work_documents
+        else -> R.string.hub_runs
+    }
+    @Composable fun scopeButton() {
+        if (selected == null && conversationId.isNotEmpty()) TextButton(onClick = { allChats = !allChats }) {
+            Text(stringResource(if (allChats) R.string.work_all else R.string.work_local))
+        }
+    }
+    @Composable fun content() {
+        Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp).testTag("work_panel")) {
+            if (openDocuments == null) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text(stringResource(title), Modifier.weight(1f), style = MaterialTheme.typography.compactSheetTitle)
+                scopeButton()
                 TextButton(onClick = ::back, modifier = Modifier.testTag("work_back")) {
-                    Text(stringResource(if (selected != null) R.string.back else R.string.collab_done))
+                    Text(stringResource(if (selected != null || documents) R.string.back else R.string.collab_done))
                 }
             }
-            if (selected != null) {
-                key(selected.id) {
+            if (documents) {
+                VaultDocuments(ledger, if (allChats) null else conversationId) { document ->
+                    if (tablet?.enabled == true && tablet.activeChatId != null) {
+                        tablet.open(MaterialPage.Document(document.id, document.conversationId, document.sha256))
+                        onDismiss()
+                    } else version = document.id
+                }
+            } else if (selected != null) {
+                details.SaveableStateProvider(selected.id) {
                     WorkDetails(
                         work, selected, tasks, onTree = { tree = it }, onVersion = { version = it },
                         onSegment = { segment = it },
@@ -410,7 +470,9 @@ internal fun WorkPanel(
                     )
                 }
             } else {
-                val sections = listOf(R.string.work_overview, R.string.work_model, R.string.work_documents)
+                val rows = if (allChats) across else tasks
+                val sections = if (rows.distinctBy { it.role to it.label }.size > 1)
+                    listOf(R.string.work_overview, R.string.work_model) else emptyList()
                 Row(Modifier.horizontalScroll(rememberScrollState())) {
                     sections.forEachIndexed { index, title ->
                         TextButton(onClick = { tab = index }, contentPadding = PaddingValues(horizontal = 8.dp),
@@ -419,51 +481,57 @@ internal fun WorkPanel(
                                 color = if (tab == index) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                     }
+                    TextButton(
+                        onClick = {
+                            if (openDocuments == null) documents = true
+                            else openDocuments(if (allChats) null else conversationId)
+                        },
+                        modifier = Modifier.testTag("work_tab_2"),
+                    ) { Text(stringResource(R.string.wp_files)) }
                 }
-                val rows = if (allChats) across else tasks
-                LazyColumn(Modifier.fillMaxWidth().weight(1f, fill = false).padding(bottom = 12.dp)) {
-                    if (tab == 2) {
-                        if (documents.isEmpty()) item { Hint(stringResource(R.string.work_empty)) }
-                        items(documents, key = { it.id }) { document ->
-                            Column(Modifier.fillMaxWidth().clickable {
-                                if (tablet?.enabled == true && tablet.activeChatId != null && document.kind == "DOCUMENT") {
-                                    tablet.open(MaterialPage.Document(document.id, document.conversationId, document.sha256))
-                                    onDismiss()
-                                } else version = document.id
-                            }.testTag("work_doc_${document.id}").padding(vertical = 8.dp)) {
-                                Text("${document.label} · v${document.version}", style = MaterialTheme.typography.titleSmall)
-                                Hint(Instant.ofEpochMilli(document.createdAt).toLocalDateTime() + " · ${document.bytes} B")
-                            }
+                val byRole = tab == 1 && sections.isNotEmpty()
+                LazyColumn(Modifier.fillMaxWidth().weight(1f, fill = false).padding(bottom = 12.dp), state = listing) {
+                    if (rows.isEmpty()) item { Hint(stringResource(R.string.work_empty)) }
+                    val groups = if (byRole) rows.groupBy { it.role to it.label }
+                        else rows.groupBy { it.conversationId to it.anchor }
+                    for (group in groups.values.sortedByDescending { members -> members.maxOf { it.updatedAt } }) {
+                        if (byRole) item {
+                            Text(group.first().name(), style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
                         }
-                    } else {
-                        if (rows.isEmpty()) item { Hint(stringResource(R.string.work_empty)) }
-                        val groups = if (tab == 1) rows.groupBy { it.role to it.label }
-                            else rows.groupBy { it.conversationId to it.anchor }
-                        for (group in groups.values.sortedByDescending { members -> members.maxOf { it.updatedAt } }) {
-                            if (tab == 1) item {
-                                Text(group.first().name(), style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
-                            }
-                            items(group, key = { it.id }) { task ->
-                                val parent = rows.find { it.id == task.parentId }
-                                Column(
-                                    Modifier.fillMaxWidth().clickable { detail = task }.testTag("work_item_${task.id}")
-                                        .padding(start = if (tab == 0 && parent != null) 12.dp else 0.dp, top = 7.dp, bottom = 7.dp),
-                                ) {
-                                    if (allChats && task.parentId == null) {
-                                        Text(chatNames[task.conversationId]?.ifBlank { null } ?: task.conversationId.take(8),
-                                            style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    }
-                                    val source = if (parent != null) parent.name() + " → " else ""
-                                    Text(source + task.name() + " · " + task.id.take(8), style = MaterialTheme.typography.titleSmall,
-                                        maxLines = 2, overflow = TextOverflow.Ellipsis)
-                                    Hint(task.stateLabel(rows) + " · " + Instant.ofEpochMilli(task.updatedAt).toLocalDateTime())
+                        items(group, key = { it.id }) { task ->
+                            val parent = rows.find { it.id == task.parentId }
+                            Column(
+                                Modifier.fillMaxWidth().clickable { selectedId = task.id }.testTag("work_item_${task.id}")
+                                    .padding(start = if (!byRole && parent != null) 12.dp else 0.dp, top = 7.dp, bottom = 7.dp),
+                            ) {
+                                if (allChats && task.parentId == null) {
+                                    Text(chatNames[task.conversationId]?.ifBlank { null } ?: stringResource(R.string.hub_chats),
+                                        style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 }
+                                val source = if (parent != null) parent.name() + " → " else ""
+                                Text(source + task.name(), style = MaterialTheme.typography.titleSmall,
+                                    maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                Hint(task.stateLabel(rows) + " · " + Instant.ofEpochMilli(task.updatedAt).toLocalDateTime())
                             }
                         }
                     }
                 }
             }
         }
+    }
+    if (openDocuments == null) {
+        ModalBottomSheet(
+            modifier = Modifier.semantics { testTagsAsResourceId = true },
+            onDismissRequest = ::back,
+            sheetState = rememberBottomSheetState(
+                initialValue = SheetValue.Hidden, enabledValues = setOf(SheetValue.Expanded, SheetValue.Hidden),
+            ),
+            sheetGesturesEnabled = false,
+        ) { content() }
+    } else {
+        WorkHeading(stringResource(title), selected?.name(), onBack = ::back, search = false) { scopeButton() }
+        BackHandler(LocalWorkActive.current && selected != null, ::back)
+        content()
     }
     tree?.let { WorkTreeConfirmation(work, it) { tree = null } }
 }
@@ -561,8 +629,8 @@ private fun ColumnScope.WorkDetails(
     }
     val diagnosis = trace.diagnosis?.takeIf { it.attempt == task.attempt && it.revision == task.revision }
     var retry by remember(task.id, task.attempt, task.revision) { mutableStateOf(false) }
-    var writing by remember { mutableStateOf(false) }
-    var note by remember { mutableStateOf("") }
+    var writing by rememberSaveable { mutableStateOf(false) }
+    var note by rememberSaveable { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     fun act(block: suspend () -> Boolean) {
         if (busy) return
