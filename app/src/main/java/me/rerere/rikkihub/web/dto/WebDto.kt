@@ -27,6 +27,8 @@ data class SendMessageRequest(
     val previewToken: String? = null,
     val initialTitle: String? = null,
     val expectedAssistantId: String? = null,
+    /** Absent for older clients, empty for ordinary chat, otherwise the selected CLI agent. */
+    val expectedCliAgentId: String? = null,
 )
 
 @Serializable
@@ -256,7 +258,6 @@ data class ConversationDto(
     val workspaceCwdScoped: Boolean = true,
     val folderId: String? = null,
     val characterId: String? = null,
-    // 工作区 CLI 会话（只读；网页端界面下一轮再做）
     val cliSession: me.rerere.rikkihub.data.cli.ConversationCliSession? = null,
     /** 本会话的压缩设置（mode: off | notify | auto，templateId）；null 或缺字段 = 跟随全局 */
     val compression: me.rerere.rikkihub.data.ai.ConversationCompressionOverride? = null,

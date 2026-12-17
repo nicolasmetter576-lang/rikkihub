@@ -47,6 +47,7 @@ import {
   ConversationScrollButton,
 } from "~/components/extended/conversation";
 import { ChatInput } from "~/components/input/chat-input";
+import { CliPicker } from "~/components/cli-picker";
 import { CompressDialog, CompressReviewDialog, compressErrorKey, formatCompressResultMeta } from "~/components/compress-dialog";
 import { ContextRecordsDialog } from "~/components/context-records-dialog";
 import { ContextUsageDialog } from "~/components/context-usage-dialog";
@@ -94,6 +95,7 @@ import {
   cliCompactInput,
   parseCliInput,
   cliOptionGroups,
+  fetchCliChoices,
   fetchCliRuntime,
   requestCliCompact,
   type CliPanelSection,
@@ -471,6 +473,7 @@ function useConversationDetail(
 
   return {
     detail,
+    stream,
     detailLoading: !detail && state.status === "connecting",
     detailError: !detail && syncing && state.status !== "connecting" ? syncError : null,
     selectedNodeMessages,
@@ -491,8 +494,10 @@ function useConversationDetail(
 
 function useDraftInputController({
   activeId,
-  isHomeRoute,
+  routeId,
   currentAssistantId,
+  expectedCliAgentId,
+  onCliConflict,
   homeDraftId,
   editKey,
   setHomeDraftId,
@@ -502,8 +507,10 @@ function useDraftInputController({
   refreshList,
 }: {
   activeId: string | null;
-  isHomeRoute: boolean;
+  routeId?: string;
   currentAssistantId: string | null;
+  expectedCliAgentId: string;
+  onCliConflict: () => void;
   homeDraftId: string;
   editKey?: string;
   setHomeDraftId: (key: string) => void;
@@ -513,7 +520,7 @@ function useDraftInputController({
   navigate: ReturnType<typeof useNavigate>;
   refreshList: () => void;
 }) {
-  const draftKey = editKey ?? activeId ?? (isHomeRoute && currentAssistantId ? homeDraftId : null);
+  const draftKey = editKey ?? activeId ?? (!routeId && currentAssistantId ? homeDraftId : null);
   const draft = useChatInputStore(
     React.useCallback((state) => (draftKey ? state.drafts[draftKey] : undefined), [draftKey]),
   );
@@ -523,13 +530,15 @@ function useDraftInputController({
   const removeDraftPart = useChatInputStore((state) => state.removePartAt);
   const getSubmitParts = useChatInputStore((state) => state.getSubmitParts);
 
-
-  const activeHome = React.useRef<{ key: string; assistantId: string | null; sends: number } | null>(null);
+  const [inputBusy, setInputBusy] = React.useState(false);
+  const [changing, setChanging] = React.useState(false);
+  const visit = React.useRef<{ sends: number; changing: boolean } | null>(null);
   React.useLayoutEffect(() => {
-    if (!isHomeRoute || activeId) return;
-    activeHome.current = { key: homeDraftId, assistantId: currentAssistantId, sends: 0 };
-    return () => { activeHome.current = null; };
-  }, [activeId, currentAssistantId, homeDraftId, isHomeRoute]);
+    setChanging(false);
+    if ((routeId ?? null) !== activeId) return;
+    visit.current = { sends: 0, changing: false };
+    return () => { visit.current = null; };
+  }, [activeId, routeId, currentAssistantId, draftKey, folderId]);
 
   const inputText = draft?.text ?? "";
   const inputAttachments = draft?.parts ?? EMPTY_INPUT_ATTACHMENTS;
@@ -567,6 +576,8 @@ function useDraftInputController({
   const handleSubmit = React.useCallback(
     async (answer = true, previewToken?: string) => {
       if (!draftKey || editKey || (!activeId && !currentAssistantId)) return;
+      const source = visit.current;
+      if (!source || source.changing) throw new Error(i18n.t("page:conversations.cli.picker_changed"));
 
       const store = useChatInputStore.getState();
       const parts = store.getSubmitParts(draftKey);
@@ -575,12 +586,12 @@ function useDraftInputController({
       const submitted = store.drafts[draftKey];
       const conversationId = activeId ?? uuidv4();
       protectSubmittedUploads(parts);
-      const submittingHome = activeHome.current;
-      if (submittingHome) submittingHome.sends++;
+      source.sends++;
       await api.post<{ status: string }>(`conversations/${conversationId}/messages`, {
         parts,
         answer,
         previewToken,
+        expectedCliAgentId,
         ...(!activeId && currentAssistantId ? { expectedAssistantId: currentAssistantId } : {}),
         ...(!activeId && submitted.title ? { initialTitle: submitted.title } : {}),
         ...(!activeId && folderId ? { folderId } : {}),
@@ -591,9 +602,13 @@ function useDraftInputController({
         if (error instanceof ApiError && error.errorCode === "ASSISTANT_CHANGED") {
           throw new Error(i18n.t("page:conversations.assistant_changed"));
         }
+        if (error instanceof ApiError && error.errorCode === "CLI_CHANGED") {
+          if (source === visit.current) onCliConflict();
+          throw new Error(i18n.t("input:chat.cli_send_changed"));
+        }
         throw error;
       }).finally(() => {
-        if (submittingHome) submittingHome.sends--;
+        source.sends--;
       });
 
       if (activeId) {
@@ -601,9 +616,8 @@ function useDraftInputController({
         return;
       }
 
-      const home = activeHome.current;
       if (!currentAssistantId) return;
-      const sameHome = home?.key === draftKey && home.assistantId === currentAssistantId;
+      const sameHome = visit.current === source;
       const { drafts, firstSends } = useChatInputStore.getState();
       const current = drafts[draftKey];
       if (!current) return;
@@ -630,6 +644,8 @@ function useDraftInputController({
       currentAssistantId,
       draftKey,
       editKey,
+      expectedCliAgentId,
+      onCliConflict,
       folderId,
       navigate,
       refreshList,
@@ -638,38 +654,56 @@ function useDraftInputController({
     ],
   );
 
-  const startBoard = async (choice: object, signal: AbortSignal) => {
-    const home = activeHome.current;
-    if (!home || home.sends || home.assistantId !== currentAssistantId || home.key !== homeDraftId) {
+  // Boards and explicit CLI choices can save a new conversation before its first message.
+  // Only the original home visit may move the unsent draft to that new conversation.
+  const changeConversation = async (
+    change: (draft: object) => Promise<{ conversationId: string; boardId?: string; configureCli?: string }>,
+    signal?: AbortSignal,
+  ) => {
+    const source = visit.current;
+    if (!source || source.sends || source.changing || editKey || inputBusy) {
       throw new Error(i18n.t("board:toast.inputUnavailable"));
     }
     const store = useChatInputStore.getState();
     const submitted = store.drafts[homeDraftId];
-    const result = await api.post<{ conversationId: string; boardId: string }>("board/library/manage", {
-      ...choice,
-      draft: {
-        expectedAssistantId: currentAssistantId,
+    source.changing = true;
+    setChanging(true);
+    try {
+      const { conversationId: id, boardId, configureCli } = await change(activeId ? {} : {
         folderId,
         initialTitle: submitted?.title,
         ...(useConversationPromptInjection ? store.getPromptInjectionIds(homeDraftId) : {}),
-      },
-    }, { retry: 0, signal });
-    refreshList();
-    const { drafts, settings } = useAppStore.getState();
-    const id = result.conversationId;
-    if (signal.aborted || activeHome.current !== home || home.sends ||
-      settings?.assistantId !== currentAssistantId || drafts[homeDraftId] !== submitted || drafts[id]) {
-      if (!signal.aborted) toast.info(i18n.t("input:chat.draft_conflict"));
-      return;
+      });
+      if (id === activeId) return;
+      refreshList();
+      if (signal?.aborted || visit.current !== source) return;
+      const { drafts, settings } = useAppStore.getState();
+      if (settings?.assistantId !== currentAssistantId ||
+        (!activeId && (drafts[homeDraftId] !== submitted || drafts[id]))) {
+        toast.info(i18n.t("input:chat.cli_draft_kept"));
+        return;
+      }
+      if (!activeId) {
+        if (submitted) {
+          const next = { ...drafts, [id]: submitted };
+          delete next[homeDraftId];
+          useChatInputStore.setState({ drafts: next });
+        }
+        setHomeDraftId(createHomeDraftId());
+      }
+      navigate(`/c/${id}`, { state: { openBoard: boardId, configureCli } });
+    } finally {
+      source.changing = false;
+      if (visit.current === source) setChanging(false);
     }
-    if (submitted) {
-      const next = { ...drafts, [id]: submitted };
-      delete next[homeDraftId];
-      useChatInputStore.setState({ drafts: next });
-    }
-    setHomeDraftId(createHomeDraftId());
-    navigate(`/c/${id}`, { state: { openBoard: result.boardId } });
   };
+
+  const startBoard = (choice: object, signal: AbortSignal) => changeConversation(
+    draft => api.post("board/library/manage", {
+      ...choice, draft: { expectedAssistantId: currentAssistantId, ...draft },
+    }, { retry: 0, signal }),
+    signal,
+  );
 
   const getCurrentSubmitParts = React.useCallback(() => {
     if (!draftKey) return [];
@@ -678,6 +712,10 @@ function useDraftInputController({
 
   return {
     draftKey,
+    changing,
+    changeConversation,
+    inputBusy,
+    setInputBusy,
     hasDraft: hasHomeDraft(draft),
     inputText,
     inputAttachments,
@@ -694,6 +732,8 @@ export function CliSessionBadge({
   cliSession,
   customCliAgents,
   conversationId,
+  picker,
+  onExit,
   busy = false,
   onControlError,
   snapshot,
@@ -710,6 +750,8 @@ export function CliSessionBadge({
   cliSession: ConversationCliSession;
   customCliAgents?: ReadonlyArray<CustomCliAgentConfig> | null;
   conversationId?: string | null;
+  picker?: React.ComponentProps<typeof CliPicker>;
+  onExit?: () => Promise<void>;
   busy?: boolean;
   onControlError?: (message: string | null) => void;
 }) {
@@ -816,19 +858,21 @@ export function CliSessionBadge({
   }, [conversationId, runControl, t]);
 
   const handleExitCli = React.useCallback(() => {
-    if (!conversationId) return;
+    if (!onExit) return;
     void runControl("exit", async () => {
-      await updateConversationCli(conversationId, { agentId: null, expectedRevision: snapshot?.revision ?? undefined });
+      await onExit();
       setOpen(false);
       toast.success(t("conversations.cli.exited"));
     });
-  }, [conversationId, runControl, snapshot?.revision, t]);
+  }, [onExit, runControl, t]);
 
   const groups = snapshot?.optionControl ? cliOptionGroups(snapshot) : [];
   const visibleGroups = focus === "status" ? groups : groups.filter((group) => group.section === focus);
   const controlsDisabled = pendingAction !== null || busy;
+  // A paused queue can still need a different model on the same agent.
+  const switchDisabled = controlsDisabled || !!picker?.disabled;
   return (
-    <div className="flex min-w-0 items-center gap-1.5">
+    <div className="flex min-w-8 items-center gap-1.5">
       <Popover open={open} onOpenChange={(next) => {
         setOpen(next);
         if (!next) setFocus("status");
@@ -841,7 +885,7 @@ export function CliSessionBadge({
             aria-label={titleText}
             className={cn(
               badgeVariants({ variant: "secondary" }),
-              "max-w-[min(100%,18rem)] cursor-pointer gap-1 font-normal",
+              "h-7 min-w-8 max-w-[min(100%,18rem)] shrink cursor-pointer gap-1 font-normal",
             )}
           >
             {busy ? (
@@ -849,7 +893,7 @@ export function CliSessionBadge({
             ) : (
               <Terminal className="size-3 shrink-0" />
             )}
-            <span className="truncate">{summary}</span>
+            <span className="truncate @max-[6rem]/heading:hidden">{summary}</span>
           </button>
         </PopoverTrigger>
         <PopoverContent align="start" className="max-h-[min(78dvh,var(--radix-popover-content-available-height))] w-80 max-w-[94vw] space-y-2.5 overflow-y-auto p-3 text-xs">
@@ -866,7 +910,8 @@ export function CliSessionBadge({
               </span>
             ) : null}
           </div>
-          <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1">
+          {picker && focus === "status" && <CliPicker {...picker} disabled={switchDisabled} />}
+          <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1">
             <dt className="text-muted-foreground">{t("conversations.cli.agent")}</dt>
             <dd className="truncate font-medium text-foreground">{agentName}</dd>
             {modelId ? (
@@ -978,7 +1023,7 @@ export function CliSessionBadge({
                     type="button"
                     size="xs"
                     variant={permissionMode === "ASK" ? "secondary" : "ghost"}
-                    disabled={pendingAction !== null}
+                    disabled={controlsDisabled}
                     data-testid="cli-permission-ask"
                     onClick={() => handlePermissionChange("ask")}
                     className="h-6 px-2 text-[11px]"
@@ -989,7 +1034,7 @@ export function CliSessionBadge({
                     type="button"
                     size="xs"
                     variant={permissionMode === "AUTO" ? "secondary" : "ghost"}
-                    disabled={pendingAction !== null}
+                    disabled={controlsDisabled}
                     data-testid="cli-permission-auto"
                     onClick={() => handlePermissionChange("auto")}
                     className="h-6 px-2 text-[11px]"
@@ -1018,7 +1063,7 @@ export function CliSessionBadge({
                             type="button"
                             size="xs"
                             variant={effectiveProfileMode === modeKey ? "secondary" : "ghost"}
-                            disabled={pendingAction !== null}
+                            disabled={controlsDisabled}
                             data-testid={`cli-profile-${modeKey}`}
                             onClick={() => handleProfileModeChange(modeKey)}
                             className="h-6 px-1.5 text-[11px]"
@@ -1104,12 +1149,12 @@ export function CliSessionBadge({
                   ) : null}
                 </div>
               ) : null}
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <Button
                   type="button"
                   size="xs"
                   variant="outline"
-                  disabled={pendingAction !== null}
+                  disabled={controlsDisabled}
                   data-testid="cli-restart-button"
                   onClick={handleRestart}
                   className="h-7 flex-1 gap-1 text-[11px]"
@@ -1123,7 +1168,7 @@ export function CliSessionBadge({
                   type="button"
                   size="xs"
                   variant="outline"
-                  disabled={pendingAction !== null}
+                  disabled={switchDisabled || !onExit}
                   data-testid="cli-exit-button"
                   onClick={handleExitCli}
                   className="h-7 flex-1 gap-1 text-[11px] text-destructive hover:text-destructive"
@@ -1630,6 +1675,7 @@ function ConversationsPageInner() {
 
   const {
     detail,
+    stream,
     detailLoading,
     detailError,
     selectedNodeMessages,
@@ -1679,13 +1725,30 @@ function ConversationsPageInner() {
     [assistants, detail?.assistantId],
   );
   const isCliSession = Boolean(detail?.cliSession);
+  const isNewChat = isHomeRoute && !activeId;
+  const homeDefault = isNewChat && !isCreatorConversation(currentAssistantId) ? currentAssistant?.defaultCliAgentId : null;
+  const homeCli = useQuery({
+    queryKey: ["cli-choices-home", currentAssistantId, homeDefault, currentAssistant?.workspaceId, settings?.sharedCliWorkspaceId],
+    queryFn: ({ signal }) => fetchCliChoices(currentAssistantId!, undefined, false, signal),
+    enabled: !!homeDefault && !!currentAssistantId,
+    gcTime: 0,
+    retry: false,
+  });
+  const homeCliAgent = homeDefault ? homeCli.data?.effectiveAgentId : null;
+  const resolvingCli = !!homeDefault && !homeCli.data;
+  const effectiveAgent = detail?.cliSession?.agentId ?? homeCliAgent ?? null;
+  const handleCliConflict = React.useCallback(() => {
+    if (activeId) stream.reconnect();
+    else void homeCli.refetch();
+  }, [activeId, stream, homeCli.refetch]);
   const [cliRuntime, setCliRuntime] = React.useState<CliRuntimeEvent | null>(null);
   const [cliControlError, setCliControlError] = React.useState<string | null>(null);
   const [cliShortcut, setCliShortcut] = React.useState<{ section: CliPanelSection } | null>(null);
   const cliAgent = detail?.cliSession?.agentId;
   const runtimeQuery = useQuery({
     queryKey: ["cli-runtime", activeId, cliAgent, cliRuntime?.active, cliRuntime?.commandRevision,
-      detail?.cliSession?.profileMode, detail?.cliSession?.acpSessionId, detail?.cliSession?.lastActiveAtMillis],
+      detail?.cliSession?.permissionMode, detail?.cliSession?.profileMode,
+      detail?.cliSession?.acpSessionId, detail?.cliSession?.lastActiveAtMillis],
     queryFn: ({ signal }) => fetchCliRuntime(activeId!, signal),
     enabled: Boolean(activeId && cliAgent),
     gcTime: 0,
@@ -1737,6 +1800,8 @@ function ConversationsPageInner() {
   React.useEffect(() => {
     setCliControlError(null);
     setCliShortcut(null);
+  }, [activeId, cliAgent]);
+  React.useEffect(() => {
     if (!activeId) {
       setCliRuntime(null);
       return;
@@ -1857,6 +1922,10 @@ function ConversationsPageInner() {
 
   const {
     draftKey,
+    changing,
+    changeConversation,
+    inputBusy,
+    setInputBusy,
     hasDraft,
     inputText,
     inputAttachments,
@@ -1868,8 +1937,10 @@ function ConversationsPageInner() {
     getCurrentSubmitParts,
   } = useDraftInputController({
     activeId,
-    isHomeRoute,
+    routeId,
     currentAssistantId,
+    expectedCliAgentId: effectiveAgent ?? "",
+    onCliConflict: handleCliConflict,
     homeDraftId,
     editKey: editingSession?.key,
     setHomeDraftId,
@@ -1889,7 +1960,6 @@ function ConversationsPageInner() {
       document.title = base;
     };
   }, [activeConversation?.title, t]);
-  const isNewChat = isHomeRoute && !activeId;
   const showSuggestions =
     Boolean(activeId) && !detailLoading && !detailError && chatSuggestions.length > 0;
   const displaySuggestions = showSuggestions ? chatSuggestions : EMPTY_SUGGESTIONS;
@@ -2454,7 +2524,7 @@ function ConversationsPageInner() {
         return false;
       }
       if (
-        syncing ||
+        syncing || changing ||
         detail?.isGenerating ||
         compressRunning ||
         compressState?.status === "awaiting_review"
@@ -2470,13 +2540,17 @@ function ConversationsPageInner() {
             parts: [{ type: "text", text }],
             answer: true,
             expectedAssistantId: detail?.assistantId,
+            expectedCliAgentId: effectiveAgent ?? "",
           } satisfies SendMessageRequest,
           { retry: 0 },
         );
         return false;
       } catch (err) {
         handleBoardFill(text);
-        if (err instanceof ApiError && err.code === 409) {
+        if (err instanceof ApiError && err.errorCode === "CLI_CHANGED") {
+          handleCliConflict();
+          toast.info(i18n.t("input:chat.cli_send_changed"));
+        } else if (err instanceof ApiError && err.code === 409) {
           toast.info(i18n.t("board:toast.sendBusyFallback"));
         } else if (isCliControlForbiddenError(err)) {
           toast.info(i18n.t("board:toast.sendForbiddenFallback"));
@@ -2488,12 +2562,15 @@ function ConversationsPageInner() {
     },
     [
       boardConversationId,
+      changing,
       compressRunning,
       compressState?.status,
       detail?.isGenerating,
       detail?.assistantId,
       editingSession,
+      effectiveAgent,
       handleBoardFill,
+      handleCliConflict,
       syncing,
     ],
   );
@@ -2526,6 +2603,13 @@ function ConversationsPageInner() {
   });
 
   const location = useLocation();
+  const openedCli = React.useRef<string | null>(null);
+  React.useEffect(() => {
+    if (cliAgent && activeId === routeId && location.state?.configureCli === cliAgent && openedCli.current !== location.key) {
+      openedCli.current = location.key;
+      setCliShortcut({ section: "status" });
+    }
+  }, [activeId, cliAgent, routeId, location.key, location.state]);
   const openedBoard = React.useRef<string | null>(null);
   React.useEffect(() => {
     if (board.board && location.state?.openBoard === board.board.id && openedBoard.current !== location.key) {
@@ -2689,7 +2773,8 @@ function ConversationsPageInner() {
 
   const activeCharacter = useActiveCharacter(detail?.characterId);
   const isCliAction = isCliSession && (parseCliInput(inputText).kind !== "prompt" || cliCompactInput(inputText) === "");
-  const contextBusy = syncing || !!detail?.isGenerating || !!detail?.queueSize || compressRunning || compressState?.status === "awaiting_review";
+  const contextBusy = syncing || changing || !!detail?.isGenerating || !!(queue?.messages.length ?? detail?.queueSize) ||
+    compressRunning || compressState?.status === "awaiting_review";
   const companion = useCompanion(
     activeId && detail?.id === activeId && !isCreatorConversation(detail.assistantId) ? activeId : undefined,
     selectedNodeMessages.at(-1)?.message.id,
@@ -2830,10 +2915,23 @@ function ConversationsPageInner() {
           </DialogContent>
         </Dialog>
         <BoardDock controller={board} />
+        {resolvingCli && (
+          <div role="status" className="flex items-center justify-center gap-2 px-3 text-xs text-muted-foreground">
+            {homeCli.isError ? <>
+              {t("input:chat.cli_check_failed")}
+              <Button type="button" size="xs" variant="outline" onClick={() => void homeCli.refetch()}>
+                {t("conversations.compress.retry")}
+              </Button>
+            </> : t("input:chat.cli_checking")}
+          </div>
+        )}
         <ChatInput
           value={inputText}
           attachments={inputAttachments}
           conversation={detail}
+          homeCliAgentId={homeCliAgent}
+          resolvingCli={resolvingCli}
+          onBusyChange={setInputBusy}
           cliSnapshot={cliSnapshot}
           onOpenCliSection={(section) => setCliShortcut({ section })}
           onCliCompact={compactCli}
@@ -2841,7 +2939,7 @@ function ConversationsPageInner() {
           ready={draftKey !== null}
           isGenerating={detail?.isGenerating ?? false}
           cacheWarm={cacheWarm}
-          disabled={syncing || (Boolean(editingSession) && staleActionBusy)}
+          disabled={syncing || changing || (Boolean(editingSession) && staleActionBusy)}
           onValueChange={handleInputTextChange}
           onAddParts={handleAddInputParts}
           suggestions={editingSession ? EMPTY_SUGGESTIONS : displaySuggestions}
@@ -3160,11 +3258,39 @@ function ConversationsPageInner() {
   );
   const cliSession = cliDisplay?.session ?? null;
   const cliBusy = cliDisplay?.busy ?? false;
+  const pickerAssistantId = isNewChat ? currentAssistantId : detail?.id === routeId ? detail?.assistantId : null;
+  const hasHistory = !!detail?.messages.length;
+  const picker: React.ComponentProps<typeof CliPicker> | undefined =
+    pickerAssistantId && !isCreatorConversation(pickerAssistantId) ? {
+      assistantId: pickerAssistantId,
+      conversationId: activeId ?? undefined,
+      agentId: effectiveAgent,
+      hasHistory,
+      disabled: resolvingCli || contextBusy || inputBusy || !!editingSession || cliBusy,
+      permissionMode: cliSession?.permissionMode,
+      revision: cliSnapshot?.revision ?? undefined,
+      onSelect: (agentId, choices) => changeConversation(async draft => {
+        const result = await api.post<{ conversationId: string }>("conversations/cli/select", {
+          assistantId: pickerAssistantId,
+          conversationId: activeId ?? undefined,
+          expectedAgentId: effectiveAgent ?? "",
+          expectedRevision: choices.revision,
+          expectedGeneration: choices.generation,
+          newChat: !activeId || hasHistory,
+          agentId: agentId ?? "",
+          ...draft,
+        }, { retry: 0 });
+        if (result.conversationId === activeId && (stream.getSnapshot().detail?.cliSession?.agentId ?? null) !== agentId) {
+          stream.reconnect();
+        }
+        return !activeId && agentId && agentId === effectiveAgent ? { ...result, configureCli: agentId } : result;
+      }),
+    } : undefined;
   const cliSummary = cliSession
     ? formatCliSessionSummary(cliSession, settings?.customCliAgents)
-    : null;
+    : homeCliAgent ? resolveCliAgentName(homeCliAgent, settings?.customCliAgents) : null;
   const modelLabel =
-    !isCliSession && currentModel && currentProvider
+    !effectiveAgent && !resolvingCli && currentModel && currentProvider
       ? `${getAssistantDisplayName(currentAssistant?.name)} / ${getModelDisplayName(currentModel.displayName, currentModel.modelId)} (${currentProvider.name})`
       : null;
   const headerSubtitle = cliSummary ?? modelLabel;
@@ -3177,18 +3303,29 @@ function ConversationsPageInner() {
       <div className="flex h-[45px] shrink-0 items-center gap-1 border-b px-1.5" data-testid="chat-header">
         <SidebarTrigger className="size-7" />
         <div
-          className="flex min-w-0 flex-1 items-center gap-2 text-xs"
+          className="rk-chat-heading @container/heading flex min-w-0 flex-1 items-center gap-2 text-xs"
           title={headerSubtitle ? `${chatTitle}\n${headerSubtitle}` : chatTitle}
         >
-          <ChatTitle key={activeId ?? homeDraftId} title={title ?? ""} fallback={fallback} cli={isCliSession}
-            disabled={!activeId && !currentAssistantId}
+          <ChatTitle key={activeId ?? homeDraftId} title={title ?? ""} fallback={fallback} cli={!!picker || !!effectiveAgent}
+            disabled={changing || (!activeId && !currentAssistantId)}
             onSave={async next => {
               if (activeId) await handleUpdateConversationTitle(activeId, next);
               else useChatInputStore.getState().setDraftTitle(homeDraftId, next);
             }} />
-          {cliSession ? (
+          {cliSession && activeId ? (
             <CliSessionBadge
-              key={activeId}
+              key={`${activeId}:${cliSession.agentId}`}
+              picker={picker}
+              onExit={() => changeConversation(async () => {
+                const latest = cliSnapshot ?? await fetchCliRuntime(activeId);
+                if (latest.agentId && latest.agentId !== cliSession.agentId) {
+                  stream.reconnect();
+                  throw new Error(t("conversations.cli.picker_changed"));
+                }
+                await updateConversationCli(activeId, { agentId: null, expectedRevision: latest.revision ?? undefined });
+                if (stream.getSnapshot().detail?.cliSession) stream.reconnect();
+                return { conversationId: activeId };
+              })}
               snapshot={cliSnapshot}
               shortcut={cliShortcut}
               onRefresh={() => void runtimeQuery.refetch()}
@@ -3197,12 +3334,34 @@ function ConversationsPageInner() {
               cliSession={cliSession}
               customCliAgents={settings?.customCliAgents}
               conversationId={activeId}
-              busy={cliBusy || compressRunning || compressState?.status === "awaiting_review"}
+              busy={changing || cliBusy || compressRunning || compressState?.status === "awaiting_review"}
               onControlError={setCliControlError}
             />
-          ) : modelLabel ? (
-            <span className="min-w-0 truncate text-muted-foreground/70">{modelLabel}</span>
-          ) : null}
+          ) : <>
+            {modelLabel && <span className="min-w-0 truncate text-muted-foreground/70 @max-[14rem]/heading:hidden">{modelLabel}</span>}
+            {picker && (
+              <Popover key={activeId ?? homeDraftId}>
+                <PopoverTrigger asChild>
+                  <Button
+                    type="button" size="xs" variant={homeCliAgent ? "secondary" : "ghost"}
+                    data-testid="cli-picker-trigger"
+                    className="h-7 min-w-8 max-w-52 shrink gap-1 px-1.5"
+                    title={t("conversations.cli.picker_trigger")}
+                    aria-label={[t("conversations.cli.picker_trigger"), cliSummary].filter(Boolean).join(" · ")}
+                  >
+                    {changing || (resolvingCli && homeCli.isFetching)
+                      ? <Loader2 className="size-3.5 animate-spin" />
+                      : <Terminal className={cn("size-3.5", !homeCliAgent && "@max-[6rem]/heading:hidden")} />}
+                    <span className="truncate">{cliSummary ?? "CLI"}</span>
+                  </Button>
+                </PopoverTrigger>
+                <PopoverContent align="start" className="max-h-[min(78dvh,var(--radix-popover-content-available-height))] w-80 max-w-[94vw] space-y-2 overflow-y-auto p-3">
+                  <div className="text-sm font-medium">{t("conversations.cli.picker_title")}</div>
+                  <CliPicker {...picker} />
+                </PopoverContent>
+              </Popover>
+            )}
+          </>}
         </div>
         <WorkToggle work={work} />
         <BoardToggle controller={board} />

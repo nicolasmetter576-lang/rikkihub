@@ -1685,10 +1685,17 @@ class ChatService(
     fun sendMessage(
         conversationId: Uuid, content: List<UIMessagePart>, answer: Boolean = true, siwcPermit: SiwcPermit? = null,
         containsQuote: Boolean = false,
+        expectedCliAgentId: String? = null,
     ) {
         if (content.isEmptyInputMessage()) return
         val session = getOrCreateSession(conversationId)
-        synchronized(session) { enqueueMessage(session, content, answer, null, siwcPermit, containsQuote) }
+        synchronized(session) {
+            // A pending choice can change the recipient before the queue dispatches this message.
+            if (expectedCliAgentId != null &&
+                (session.pendingCliChoices > 0 || session.state.value.cliSession?.agentId.orEmpty() != expectedCliAgentId)
+            ) throw MutationConflictException("CLI selection changed")
+            enqueueMessage(session, content, answer, null, siwcPermit, containsQuote)
+        }
     }
 
     private fun enqueueMessage(
@@ -3990,9 +3997,22 @@ class ChatService(
     }
 
     /** Turns the CLI of an (empty) conversation on, off, or to another agent. */
-    suspend fun setConversationCli(conversationId: Uuid, agentId: String?) = configureCli(conversationId) { conversation ->
+    suspend fun setConversationCli(
+        conversationId: Uuid,
+        agentId: String?,
+        expected: Conversation? = null,
+    ) = configureCli(conversationId, expected?.revision) { conversation ->
         val settings = settingsStore.settingsFlow.first()
         val assistant = settings.getAssistantById(conversation.assistantId)
+        if (expected != null) {
+            if (expected.generation != conversation.generation || expected.assistantId != conversation.assistantId ||
+                expected.cliSession != conversation.cliSession || conversation.messageNodes.isNotEmpty() ||
+                assistant?.enabled != true || agentId != null && CliAgent.find(settings, agentId) == null
+            ) throw MutationConflictException("CLI selection changed")
+            if (getMessageQueueStateIfLoaded(conversationId)?.messages?.isNotEmpty() == true) {
+                throw ConversationBusyException(conversationId.toString(), listOf("QUEUED_MESSAGES"))
+            }
+        }
         val usesShared = agentId != null && resolveCliWorkspace(assistant, settings).second
         val current = conversation.cliSession
         if (current?.agentId == agentId && current?.usesSharedWorkspace == usesShared) return@configureCli current

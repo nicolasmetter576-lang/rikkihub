@@ -169,7 +169,6 @@ export interface ConversationDto {
   folderId?: string | null;
   /** The character this conversation is with (a SillyTavern character card), if any. */
   characterId?: string | null;
-  /** Workspace CLI session (read-only on Web). */
   cliSession?: ConversationCliSession | null;
   compression?: ConversationCompressionDto | null;
   createAt: number;
@@ -187,6 +186,8 @@ export interface ConversationDto {
 export interface SendMessageRequest {
   initialTitle?: string;
   expectedAssistantId?: string;
+  /** Empty string selects ordinary chat. Omitted by clients that do not check the route. */
+  expectedCliAgentId?: string;
   folderId?: string;
   previewToken?: string;
   parts: UIMessagePart[];

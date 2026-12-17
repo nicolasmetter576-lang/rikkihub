@@ -612,18 +612,6 @@ internal fun CliChoiceChip(
     }
 }
 
-/** Which installed programs the workspace has, looked up in the login shell PATH plus ~/.local/bin. */
-private suspend fun WorkspaceRepository.installedExecutables(workspaceId: String, executables: List<String>): Set<String> {
-    if (executables.isEmpty()) return emptySet()
-    val names = executables.joinToString(" ") { "'" + it.replace("'", "'\\''") + "'" }
-    val result = executeCommand(
-        workspaceId,
-        "export PATH=\"\$HOME/.local/bin:\$PATH\"; for e in $names; do command -v -- \"\$e\" >/dev/null 2>&1 && printf '%s\\n' \"\$e\"; done",
-        timeoutMillis = 30_000,
-    )
-    return result.stdout.lines().filter { it.isNotBlank() }.toSet()
-}
-
 @Composable
 private fun selectedSoftContainerColor(): Color {
     val face = LocalFinishes.current

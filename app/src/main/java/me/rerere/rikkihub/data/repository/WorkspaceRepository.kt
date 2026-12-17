@@ -1982,6 +1982,19 @@ class WorkspaceRepository(
             if (lease != null) LeasedWorkspaceSubprocess(rawProc, lease) else rawProc
         }
 
+    /** Which installed programs the workspace has, looked up in the login shell PATH plus ~/.local/bin. */
+    internal suspend fun installedExecutables(workspaceId: String, executables: List<String>): Set<String> {
+        if (executables.isEmpty()) return emptySet()
+        val names = executables.joinToString(" ") { "'" + it.replace("'", "'\\''") + "'" }
+        val result = executeLocalCommand(
+            workspaceId,
+            "export PATH=\"\$HOME/.local/bin:\$PATH\"; for e in $names; do command -v -- \"\$e\" >/dev/null 2>&1 && printf '%s\\n' \"\$e\"; done; :",
+            timeoutMillis = 30_000,
+        )
+        check(result.exitCode == 0 && !result.timedOut && !result.stdoutTruncated)
+        return result.stdout.lines().filter { it.isNotBlank() }.toSet()
+    }
+
     /** Fast host-side check whether built-in `agy` binary is installed in this local workspace/shared runtime rootfs. */
     suspend fun hasInstalledAgy(workspaceId: String): Boolean = withContext(Dispatchers.IO) {
         if (workspaceId == me.rerere.rikkihub.data.workspace.WorkspaceRuntimeIds.SHARED_CLI_HOST_ID) {

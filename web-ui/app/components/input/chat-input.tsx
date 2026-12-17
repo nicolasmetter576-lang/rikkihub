@@ -88,6 +88,9 @@ export interface ChatInputProps {
   attachments: UIMessagePart[];
   suggestions?: string[];
   conversation?: ConversationDto | null;
+  homeCliAgentId?: string | null;
+  resolvingCli?: boolean;
+  onBusyChange?: (busy: boolean) => void;
   cliSnapshot?: CliRuntimeSnapshot | null;
   onOpenCliSection?: (section: CliPanelSection) => void;
   onCliCompact?: (review: boolean, followUp: string, fileIds: number[]) => Promise<boolean>;
@@ -367,6 +370,9 @@ function ChatInputInner({
   attachments,
   suggestions = [],
   conversation = null,
+  homeCliAgentId,
+  resolvingCli = false,
+  onBusyChange,
   cliSnapshot,
   onOpenCliSection,
   onCliCompact,
@@ -405,12 +411,13 @@ function ChatInputInner({
     (state) => state.settings?.displaySetting.pasteLongTextThreshold ?? 1000,
   );
   const { currentAssistant, settings } = useCurrentAssistant();
-  const isCliSession = Boolean(conversation?.cliSession);
+  const cliAgentId = conversation ? conversation.cliSession?.agentId : homeCliAgentId;
+  const isCliSession = Boolean(cliAgentId);
   const { currentProvider } = useCurrentModel();
   const { t: settingsText } = useTranslation("settings");
-  const phoneOnly = !isCliSession && currentProvider?.type === "siwc";
+  const phoneOnly = !isCliSession && !resolvingCli && currentProvider?.type === "siwc";
   const codex = useCodexControls(conversation?.id, isCliSession);
-  const agy = !isEditing && conversation?.cliSession?.agentId === "builtin:agy";
+  const agy = !isEditing && cliAgentId === "builtin:agy";
   const compact = agy ? cliCompactInput(value) : null;
   const appFollowUp = !!compact && cliSnapshot?.compactSupported && cliSnapshot.effectiveProfileMode !== "raw_agy";
   const [dismissedCommand, setDismissedCommand] = React.useState<string | null>(null);
@@ -418,7 +425,7 @@ function ChatInputInner({
   React.useEffect(() => {
     setPickedCommand(null);
     setDismissedCommand(null);
-  }, [conversation?.id, conversation?.cliSession?.agentId]);
+  }, [conversation?.id, cliAgentId]);
 
   const imageInputRef = React.useRef<HTMLInputElement | null>(null);
   const fileInputRef = React.useRef<HTMLInputElement | null>(null);
@@ -430,6 +437,7 @@ function ChatInputInner({
   const [fileManagerOpen, setFileManagerOpen] = React.useState(false);
   const [promptSwitchesOpen, setPromptSwitchesOpen] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
+  React.useEffect(() => { setError(null); }, [draftKey]);
   const [dragActive, setDragActive] = React.useState(false);
   const dragDepthRef = React.useRef(0);
   const [composing, setComposing] = React.useState(false);
@@ -440,6 +448,10 @@ function ChatInputInner({
   // 润色：一按即用设置里的润色模型改写输入框（流式覆盖），可撤销（按钮 ↶ 或 Ctrl+Z）
   const [polishState, setPolishState] = React.useState<PromptPolishState>({ phase: "idle" });
   const polishing = polishState.phase === "running";
+  const busy = submitting || uploading || !!removingPart || polishing;
+  React.useLayoutEffect(() => {
+    onBusyChange?.(busy);
+  }, [busy, onBusyChange]);
   const polishLatest = React.useRef({ value, onValueChange, conversationId: conversation?.id ?? null, t });
   polishLatest.current = { value, onValueChange, conversationId: conversation?.id ?? null, t };
   const polisher = React.useMemo(
@@ -537,7 +549,7 @@ function ChatInputInner({
 
   // 与 App 一致：生成中有输入 → 发送（消息进入队列）；生成中无输入 → 停止
   const canStop = ready && Boolean(onStop) && isGenerating && isEmpty && !disabled;
-  const canSend = ready && !disabled && !removingPart && !isEmpty && (!phoneOnly || isEditing);
+  const canSend = ready && !disabled && !resolvingCli && !removingPart && !isEmpty && (!phoneOnly || isEditing);
   const canUpload = ready && !disabled && !isGenerating && !uploading && !submitting;
   const canSwitchModel = ready && !disabled && !isGenerating && !uploading && !submitting;
   const canUseQuickMessage = ready && !disabled && !uploading && !submitting && !polishing;
@@ -649,6 +661,11 @@ function ChatInputInner({
     const parsed = parseCliInput(value);
     const section = parsed.kind === "local" ? cliPanelSection(parsed.command) : null;
     const bareCompact = compact === "" && onCliCompact;
+    if (!conversation?.id) {
+      if (parsed.kind === "prompt" && compact === null) return false;
+      setError(t("chat.cli_create_first"));
+      return true;
+    }
     if (parsed.kind === "prompt" && !bareCompact && !continueAfter) return false;
     if (attachments.length && !continueAfter) {
       setError(t("chat.cli_remove_files"));
@@ -666,10 +683,6 @@ function ChatInputInner({
     }
     if (parsed.kind === "shell" && isGenerating) {
       setError(t("chat.cli_shell_busy"));
-      return true;
-    }
-    if (!conversation?.id) {
-      setError(t("chat.send_failed"));
       return true;
     }
     if (bareCompact && cliSnapshot && cliSnapshot.compactSupported === undefined) return false;

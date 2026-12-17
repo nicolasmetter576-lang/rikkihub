@@ -146,6 +146,9 @@ fun Route.conversationRoutes(
     route("/conversations") {
         conversationErrorDismissRoute(chatService::dismissConversationError)
         contextRoutes(chatService, conversationRepo, filesManager, workspaceRepository, ::requireContextAccess)
+        if (workspaceRepository != null) {
+            cliSelectionRoutes(chatService, conversationRepo, settingsStore, workspaceRepository, ::resolveAuthConfig)
+        }
 
         // GET /api/conversations - List conversations of current assistant
         get {
@@ -483,7 +486,11 @@ fun Route.conversationRoutes(
             request.initialTitle?.trim()?.takeIf { it.isNotEmpty() }?.let { title ->
                 chatService.updateDraftConversationTitle(uuid, title)
             }
-            chatService.sendMessage(uuid, request.parts, answer = request.answer)
+            try {
+                chatService.sendMessage(uuid, request.parts, answer = request.answer, expectedCliAgentId = request.expectedCliAgentId)
+            } catch (_: MutationConflictException) {
+                throw CodedApiException(HttpStatusCode.Conflict, "CLI_CHANGED", "CLI selection changed")
+            }
 
             call.respond(HttpStatusCode.Accepted, mapOf("status" to "accepted"))
         }

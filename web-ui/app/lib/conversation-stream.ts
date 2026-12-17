@@ -270,6 +270,7 @@ export function createConversationStream(id: string | null, deps: StreamDependen
 
   return {
     getSnapshot: () => state,
+    reconnect: connect,
     subscribe: (listener: () => void) => {
       listeners.add(listener);
       return () => {

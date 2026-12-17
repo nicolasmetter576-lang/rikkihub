@@ -170,6 +170,31 @@ export function fetchCliRuntime(id: string, signal?: AbortSignal) {
   return api.get<CliRuntimeSnapshot>(`conversations/${id}/cli/runtime`, { signal, retry: 0, cache: "no-store" });
 }
 
+export interface CliChoices {
+  agents: Array<{ id: string; name: string; builtIn: boolean; installed?: boolean | null }>;
+  available: boolean;
+  reason?: "remote" | "missing" | "forbidden" | null;
+  shared: boolean;
+  defaultAgentId?: string | null;
+  effectiveAgentId?: string | null;
+  permissionMode?: CliPermissionMode | null;
+  revision?: number | null;
+  generation?: number | null;
+  hasHistory: boolean;
+}
+
+export function fetchCliChoices(
+  assistantId: string,
+  conversationId?: string,
+  probe = false,
+  signal?: AbortSignal,
+) {
+  const searchParams = new URLSearchParams({ assistantId });
+  if (conversationId) searchParams.set("conversationId", conversationId);
+  if (probe) searchParams.set("probe", "true");
+  return api.get<CliChoices>("conversations/cli/choices", { searchParams, signal, retry: 0, cache: "no-store" });
+}
+
 export interface CliCompactRequest {
   operationId: string;
   expectedRevision: number;
