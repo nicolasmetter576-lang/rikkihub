@@ -138,6 +138,7 @@ A path reads: 設定 › <page> › <item>. `##` headings are the groups on the 
   - 核對 CLI 規則
   - 預設審批方式
   - 共享 CLI 執行環境（未綁工作區純聊用）
+  - Antigravity 自動壓縮門檻
   - 新工作階段附帶先前的聊天
   - 歷史引導語
   - 預設模型與選項

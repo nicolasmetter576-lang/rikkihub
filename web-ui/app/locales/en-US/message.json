@@ -68,7 +68,12 @@
     "stop_reason_max_tokens": "Output token limit reached; reply may be incomplete",
     "stop_reason_content_filter": "Output stopped by content filter",
     "stop_reason_step_limit": "Maximum tool-call steps reached; task may be incomplete",
-    "stop_reason_incomplete": "Response ended early and may be incomplete"
+    "stop_reason_incomplete": "Response ended early and may be incomplete",
+    "cli_history_restored": "Included earlier messages in the new CLI session.",
+    "cli_history_partial": "Only part of the earlier conversation was included. Quote any missing details in your next message.",
+    "cli_history_disabled": "Earlier messages were left out of the new CLI session by your settings.",
+    "cli_history_uncertain": "The result is unconfirmed. Check for changes before trying again.",
+    "cli_history_compressed": "The CLI summarized earlier messages. Some details may be missing."
   },
   "translation": {
     "translate": "Translate",

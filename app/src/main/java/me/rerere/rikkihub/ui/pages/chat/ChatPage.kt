@@ -822,6 +822,15 @@ private fun ChatPageContent(
     val cliRuntime = cliProcess?.takeIf {
         it.conversationId == conversation.id && it.agentId == conversation.cliSession?.agentId
     }?.runtime?.collectAsStateWithLifecycle()?.value
+    val thoughtLevel = conversation.cliSession?.configValues?.get("thought_level")
+    var previousLevel by remember(conversation.id) { mutableStateOf(thoughtLevel) }
+    LaunchedEffect(conversation.id, thoughtLevel) {
+        val old = previousLevel
+        if (old != null && thoughtLevel != null && old != thoughtLevel && conversation.cliSession?.inheritedThoughtLevel == true) {
+            toaster.show(context.getString(R.string.cli_choice_level_adjusted, old, thoughtLevel), type = ToastType.Info)
+        }
+        previousLevel = thoughtLevel
+    }
     val cliCatalogStore: me.rerere.rikkihub.data.cli.CliCatalogStore = koinInject()
     LaunchedEffect(cliCatalogStore) { cliCatalogStore.ensureLoaded() }
     val cliCatalogs by cliCatalogStore.catalogs.collectAsStateWithLifecycle()

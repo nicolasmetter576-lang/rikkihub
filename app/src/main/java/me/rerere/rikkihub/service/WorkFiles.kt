@@ -29,6 +29,7 @@ import me.rerere.rikkihub.data.cli.AcpLocalBridge
 import me.rerere.rikkihub.data.cli.AcpParts
 import me.rerere.rikkihub.data.cli.AgyGuardConfigStore
 import me.rerere.rikkihub.data.cli.AgyGuardEvalContext
+import me.rerere.rikkihub.data.cli.AgyGuardEvaluator
 import me.rerere.rikkihub.data.cli.AgyProfileMode
 import me.rerere.rikkihub.data.cli.AgyProfileStore
 import me.rerere.rikkihub.data.cli.CliAgent
@@ -58,9 +59,7 @@ internal class WorkFiles(
     )
 
     private val writes = Channel<Pair<String, String>>(Channel.UNLIMITED)
-    private val receipts = mutableMapOf<String, JsonObject>()
-    private val completed = mutableSetOf<String>()
-    private var latest: UIMessage? = null
+    private val receipts = NativeReceipts { writes.trySend(it) }
 
     fun written(id: String, path: String, text: String, scope: String?, entry: WorkspaceFileEntry) {
         if (workspaceId != id || entry.path != path || entry.isDirectory || !deliverable(path, scope)) return
@@ -68,7 +67,6 @@ internal class WorkFiles(
         writes.trySend(path to text)
     }
 
-    @Synchronized
     fun nativeResult(ctx: AgyGuardEvalContext, payload: JsonObject) {
         if (task.role != "main" || ctx.usesSharedWorkspace || ctx.workspaceId != workspaceId || ctx.hostFilesDir == null) return
         val session = payload.str("conversationId") ?: return
@@ -76,23 +74,51 @@ internal class WorkFiles(
         val call = payload.obj("toolCall") ?: return
         val name = call.str("name") ?: return
         if (name !in ctx.allowedBuiltinTools || name != "write_file" && name != "edit_file") return
-        val id = call.str("id") ?: return
         val path = call.obj("args")?.str("Path") ?: return
-        if (id in completed || !deliverable(path, ctx.filesScope)) return
-        receipts[id] = call
-        latest?.let { observe(it) }
+        if (deliverable(path, ctx.filesScope)) receipts.record(call)
     }
 
-    @Synchronized
     fun observe(message: UIMessage) {
         if (workspaceId == null || task.role != "main") return
-        latest = message
-        if (receipts.isEmpty()) return
-        for (part in message.parts) {
-            if (part !is UIMessagePart.Tool || !part.isExecuted) continue
-            val call = receipts.remove(part.toolCallId) ?: continue
-            completed += part.toolCallId
-            confirmedWrite(call, part)?.let { writes.trySend(it) }
+        receipts.observe(message)
+    }
+
+    internal class NativeReceipts(private val onWrite: (Pair<String, String>) -> Unit) {
+        private val pending = mutableMapOf<String, JsonObject>()
+        private val seen = mutableSetOf<String>()
+        private val lastWrite = mutableMapOf<String, Int>()
+        private var latest: UIMessage? = null
+
+        @Synchronized
+        fun record(call: JsonObject) {
+            val id = call.str("id")?.takeIf { it.isNotBlank() } ?: return
+            if (!seen.add(id)) return
+            pending[id] = call
+            latest?.let { observe(it) }
+        }
+
+        @Synchronized
+        fun observe(message: UIMessage) {
+            latest = message
+            if (pending.isEmpty()) return
+            for ((index, part) in message.parts.withIndex()) {
+                if (part !is UIMessagePart.Tool || !part.isExecuted) continue
+                val call = pending[part.toolCallId] ?: continue
+                // ACP can complete a card before the update containing the file diff.
+                if (AcpParts.status(part) == "completed" && part.approvalState !is ToolApprovalState.Denied) {
+                    val changes = part.metadata?.obj(AcpParts.META_KEY)?.arr("content").orEmpty()
+                    if (changes.none {
+                            it is JsonObject && it.str("type") == "diff" && it.str("newText") != null &&
+                                (call.str("name") != "edit_file" || it.str("oldText") != null)
+                        }) continue
+                }
+                pending.remove(part.toolCallId)
+                val write = confirmedWrite(call, part) ?: continue
+                // A late update must not replace a newer version of the same file.
+                if (index <= (lastWrite[write.first] ?: -1)) continue
+                lastWrite[write.first] = index
+                onWrite(write)
+            }
         }
     }
 
@@ -156,9 +182,17 @@ internal class WorkFiles(
                 val expected = if (args["Append"] == JsonPrimitive(true)) before + content else content
                 if (expected != after) return null
             } else if (name == "edit_file") {
-                val target = args.str("Target")?.takeIf { it.isNotEmpty() } ?: return null
-                val replacement = args.str("Replacement") ?: return null
-                if (target !in before || before.replaceFirst(target, replacement) != after) return null
+                if ("Edits" in args) {
+                    if ("Target" in args || "Replacement" in args) return null
+                    val edits = args["Edits"] as? JsonArray ?: return null
+                    if (edits.any { it !is JsonObject || it.str("Target") == null || it.str("Replacement") == null }) return null
+                } else {
+                    val target = args.str("Target")?.takeIf { it.isNotEmpty() } ?: return null
+                    val replacement = args.str("Replacement") ?: return null
+                    if (target in before && before.replaceFirst(target, replacement) == after) return path to after
+                }
+                val edit = AgyGuardEvaluator.simulateEditFile(before, args) as? AgyGuardEvaluator.EditSimulation.Simulated
+                if (edit?.proposedText != after) return null
             } else return null
             return path to after
         }

@@ -265,7 +265,7 @@ internal class WorkCoordinator(
         val destination = target(source, anchor.id.toString(), model?.toString()) ?: return block()
         val spec = WorkLedger.Spec(
             conversation.id.toString(), anchor.id.toString(), "main", anchor.toRawText(),
-            backend = conversation.cliSession?.let { "AGY ${it.modelId.orEmpty()}" } ?: model.toString(),
+            backend = conversation.cliSession?.let { "AGY ${it.modelId ?: it.configValues["model"].orEmpty()}" } ?: model.toString(),
             contextKey = destination.branch, autoWake = source.config.autoWake, label = source.assistant.name.ifBlank { "主聊" },
             payload = JsonInstant.encodeToString(destination),
         )

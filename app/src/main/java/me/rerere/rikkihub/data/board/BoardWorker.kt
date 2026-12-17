@@ -465,7 +465,8 @@ class BoardWorker(
             val tools = AcpLocalBridge.withManagedTools(AcpLocalBridge.buildExposedTools(nativeTools = bridgeTools), policy.disabledTools)
             val session = lease.open(null, "rikkihub-board-${job.runId.take(8)}", system, tools) { emptyList() }
             try {
-                applyCliChoices(session.channel, target.cli)
+                val failed = applyCliChoices(session.channel, target.cli)
+                check(failed.isEmpty()) { collaborationStatus.agyOptions(failed.joinToString()) }
                 check(current(job)) { collaborationStatus.boardStale }
                 val lock = Any()
                 val reply = AcpParts.Transcript()
@@ -474,7 +475,7 @@ class BoardWorker(
                     usageRecorder?.recordCliUsage(
                         agentId = target.agent.id,
                         agentName = target.agent.name,
-                        modelName = session.channel.runtime.value.currentModelId ?: target.cli.modelId,
+                        modelName = session.channel.runtime.value.effectiveModelId ?: target.cli.modelId,
                         conversationId = Uuid.parse(job.conversationId),
                         usage = usage,
                         source = UsageSource.BOARD,

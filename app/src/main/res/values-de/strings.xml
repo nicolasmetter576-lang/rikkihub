@@ -1774,6 +1774,10 @@
   <string name="cli_error_remote_workspace">Der CLI-Modus wird für direkte PC-Arbeitsbereiche (Remote-SSH) nicht unterstützt. Beende den CLI-Modus oder wechsle zu einem lokalen Arbeitsbereich.</string>
   <string name="cli_error_agent_missing">Diese CLI ist nicht mehr eingerichtet</string>
   <string name="cli_error_busy">Ein anderer CLI-Chat läuft gerade. Sende erneut, wenn er fertig ist.</string>
+  <string name="cli_choice_failed">Die CLI hat die Auswahl nicht bestätigt. Prüfe Modell und Denkstufe und versuche es erneut.</string>
+  <string name="cli_choice_level_adjusted">Das neue Modell unterstützt %1$s nicht. Die Denkstufe ist jetzt %2$s.</string>
+  <string name="cli_choice_busy">Ändere die CLI-Optionen nach Abschluss der Aufgabe.</string>
+  <string name="cli_choice_catalog_busy">Eine andere CLI-Sitzung ist noch offen. Aktualisiere die Modellliste später oder wähle dort ein Modell.</string>
   <string name="cli_error_message_too_long">Diese Nachricht ist zu lang für %1$s: etwa %2$d Token, eine Nachricht fasst etwa %3$d (gezählt als UTF-8-Bytes ÷ 3: ein chinesisches Zeichen ist etwa ein Token, drei lateinische Buchstaben etwa einer). Der Rest würde ohne Hinweis abgeschnitten, deshalb wurde nichts gesendet. Kürze sie oder speichere den langen Teil als Datei im Arbeitsbereich und lass die Datei lesen.</string>
   <string name="cli_error_turn_too_long">%1$s kann diese Runde nicht annehmen: Systemprompt und diese Nachricht ergeben etwa %2$d Token, möglich sind etwa %3$d (gezählt als UTF-8-Bytes ÷ 3). Die ganze Runde würde fehlschlagen, deshalb wurde nichts gesendet. Kürze den Systemprompt des Assistenten oder die Einträge der Prompt-Bibliothek, oder diese Nachricht.</string>
   <string name="cli_error_internal">%1$s ist intern fehlgeschlagen und hat diese Runde nicht beendet (die Zeile mit ⚠ in der Antwort ist seine eigene Meldung). Häufige Ursachen: Systemprompt oder diese Nachricht über dem Limit, abgelaufene Anmeldung, Fehler bei Netzwerk oder Modelldienst. Versuch es erneut; wenn es so bleibt, sieh dir das Log im Terminal des Arbeitsbereichs an (%2$s).</string>
@@ -1785,6 +1789,7 @@
   <string name="cli_tool_denied">Abgelehnt</string>
   <string name="cli_tool_interrupted">Die CLI-Sitzung wurde unterbrochen. Sende deine Nachricht erneut.</string>
   <string name="cli_session_rebuilt">Die eigene Sitzung der CLI war verloren; eine neue wurde mit den bisherigen Nachrichten gestartet.</string>
+  <string name="cli_continuity_no_room">Kein Platz für den bisherigen Austausch. Nachricht kürzen oder benötigten Text auswählen.</string>
   <string name="cli_compress_unsupported">Diese Aktion ist für diese CLI nicht verfügbar. Verfügbare Aktionen stehen unter Arbeitsbereich-CLI.</string>
   <string name="cli_compact_multiple">Die Zusammenfassung in Abschnitten benötigt etwa %1$d agy-Anfragen und verbraucht Modellkontingent. Fortfahren?</string>
   <string name="cli_compact_history_off">Aktiviere unter Einstellungen → Arbeitsbereich-CLI den bisherigen Chatverlauf für neue Sitzungen, damit die Zusammenfassung gelesen werden kann.</string>
@@ -1807,6 +1812,10 @@
   <string name="cli_mcp_http_hint">MCP-Tools werden an CLI-Agenten mit HTTP-MCP-Unterstützung durchgereicht</string>
   <string name="cli_error_curl_missing">curl wurde im Workspace-Container nicht gefunden und wird für den Antigravity-Guard benötigt. Installiere curl im Terminal oder wechsle im CLI-Panel auf „Roh-agy“.</string>
   <string name="cli_shared_env_title">Geteilte CLI-Laufzeit (Nur Chat)</string>
+  <string name="cli_agy_compact_title">Antigravity · Schwelle für automatische Komprimierung</string>
+  <string name="cli_agy_compact_hint">Tokenanzahl oder Prozentwert eingeben, z. B. %1$s. Erfordert agy ACP ab 1.5.32. Gilt für neue Prozesse innerhalb des tatsächlichen Kontextfensters des Modells. Leer lassen für den Standardwert.</string>
+  <string name="cli_agy_compact_invalid">Gib eine positive Tokenanzahl, einen K/M-Wert oder einen Prozentsatz innerhalb des Kontextfensters ein.</string>
+  <string name="cli_agy_compact_existing">Bisheriger Wert beibehalten</string>
   <string name="cli_shared_env_desc">Reine Chat-Sitzungen nutzen nur die agy-Laufzeit; Arbeitsbereich-Dateien bleiben vollständig isoliert.</string>
   <string name="cli_history_title">Neuen Sitzungen den bisherigen Chat geben</string>
   <string name="cli_history_desc">Wenn eine CLI-Sitzung neu beginnt (erste Runde, Neustart, Bearbeiten, Neu generieren), soll der Agent die bisherigen Nachrichten aus /.antihistory lesen oder bekommt kurze Chats direkt mit. Aus: Der Agent sieht nur die neue Nachricht; der Verlaufsordner bleibt erhalten.</string>
@@ -1939,7 +1948,7 @@
   <string name="cli_agy_rebuild_reason_host">Workspace-Host gewechselt</string>
   <string name="cli_agy_rebuild_reason_gen">Linux-Laufzeitgeneration geändert</string>
   <string name="cli_agy_rebuild_reason_history">Nachrichtenverlauf geändert</string>
-  <string name="cli_agy_rebuild_reason_mcp_cold">Kaltstart erfordert erneute MCP-Bindung</string>
+  <string name="cli_agy_alignment_restore_pending">Beim nächsten Senden wird versucht, die Sitzung fortzusetzen</string>
   <string name="cli_agy_alignment_worldinfo_dedup">Dynamische WorldInfo: %1$d Treffer · %2$d in Sitzung übersprungen</string>
   <string name="cli_agy_preview_frontmatter">Agent-Frontmatter (YAML)</string>
   <string name="cli_agy_preview_stable_chain">Stabile Prompt-Kette (%1$d Abschnitte · %2$d Zeichen)</string>
@@ -3079,6 +3088,11 @@
   <string name="chat_message_stop_reason_content_filter">Ausgabe durch Inhaltsfilter gestoppt</string>
   <string name="chat_message_stop_reason_step_limit">Maximale Werkzeugschritte erreicht – Aufgabe möglicherweise unvollständig</string>
   <string name="chat_message_stop_reason_incomplete">Antwort wurde vorzeitig beendet und ist möglicherweise unvollständig</string>
+  <string name="cli_history_status_restored">Frühere Nachrichten wurden in die neue CLI-Sitzung übernommen.</string>
+  <string name="cli_history_status_partial">Nur ein Teil des bisherigen Chats wurde übernommen. Zitiere fehlende Stellen in der nächsten Nachricht.</string>
+  <string name="cli_history_status_disabled">Gemäß deinen Einstellungen wurden frühere Nachrichten nicht in die neue CLI-Sitzung übernommen.</string>
+  <string name="cli_history_status_uncertain">Ergebnis unbestätigt. Prüfe vor dem erneuten Versuch, was bereits ausgeführt wurde.</string>
+  <string name="cli_history_status_compressed">Die CLI hat den bisherigen Chat zusammengefasst. Einzelheiten können fehlen.</string>
   <string name="floating_chat_status_idle">Inaktiv</string>
   <string name="floating_chat_open_blocked">Das System hat das Öffnen der App aus dem schwebenden Fenster blockiert. Erlaube der App in den Systemeinstellungen, im Hintergrund Fenster zu öffnen</string>
   <string name="floating_chat_cli_cmd_busy">Warte, bis die aktuelle Runde abgeschlossen ist, bevor du einen Shell-Befehl ausführst</string>

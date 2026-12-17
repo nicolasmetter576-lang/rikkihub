@@ -20,7 +20,7 @@
     <string name="collab_status_paused">宛先、分岐またはボードが変わったため一時停止しました。</string>
     <string name="collab_status_failed">失敗しました。再試行してください。</string>
     <string name="collab_status_agy_unavailable">Antigravity を起動できません。CLI 設定を確認してください。</string>
-    <string name="collab_status_agy_options">メインの設定（%1$s）を適用できず、既定モデルを使用中です。</string>
+    <string name="collab_status_agy_options">メインのモデル設定（%1$s）を適用できず、送信していません。モデルとオプションを確認してください。</string>
     <string name="collab_status_agy_images">この Antigravity は画像非対応です。モデルを切り替えてください。</string>
     <string name="collab_status_agy_limit">Antigravity の入力上限を超えました。資料か指示を短くしてください。</string>
     <string name="collab_status_revision_limit">原稿と指摘が Antigravity の入力上限を超えました。</string>

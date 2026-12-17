@@ -10,6 +10,13 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonObject
 import me.rerere.rikkihub.data.board.WorkAction
 import me.rerere.rikkihub.data.board.WorkCoverage
 import me.rerere.rikkihub.data.board.WorkKind
@@ -18,9 +25,15 @@ import me.rerere.rikkihub.data.board.WorkStage
 import me.rerere.rikkihub.data.board.WorkStatus
 import me.rerere.rikkihub.data.board.WorkTask
 import me.rerere.rikkihub.data.board.actions
+import me.rerere.rikkihub.data.cli.AcpPromptResult
+import me.rerere.rikkihub.data.cli.CliAgent
 import me.rerere.rikkihub.data.db.AppDatabase
 import me.rerere.rikkihub.data.db.entity.ConversationEntity
 import me.rerere.rikkihub.data.db.SQLiteConfiguration
+import me.rerere.rikkihub.data.model.CollaborationConfig
+import me.rerere.rikkihub.service.WorkRun
+import me.rerere.rikkihub.service.WorkTarget
+import me.rerere.rikkihub.utils.JsonInstant
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -30,6 +43,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.io.ByteArrayOutputStream
+import java.nio.file.Files
 import java.security.MessageDigest
 
 @RunWith(AndroidJUnit4::class)
@@ -80,6 +94,76 @@ class WorkLedgerInstrumentedTest {
         assertEquals(WorkLedger.SendDecision.REJECTED, markSent(task, WorkCoverage.FULL))
         assertTrue(received(task))
         assertTrue(awakened(task))
+    }
+
+    @Test fun agyMixedDeliveryPreservesCurrentLettersAndVerifiesOriginalReads() = runLedgerTest {
+        val main = enqueueStarted(root, "start")!!
+        val results = mapOf(
+            "short" to "方案 1",
+            "long" to ("前".repeat(1500) + "\n末尾"),
+            "gap" to ("first\n" + "middle".repeat(1200) + "\nlast"),
+        )
+        for (id in results.keys) enqueue(worker.copy(id = id), id, main, wait = true)
+        assertTrue(park(main))
+        for ((id, result) in results) assertTrue(finish(claim(id)!!, result))
+        val task = claim(main.id)!!
+        val events = inbox(task)
+        val items = events.map { event ->
+            val version = checkNotNull(event.versionId)
+            val body = text(version)
+            buildJsonObject {
+                put("id", event.id)
+                put("version", version)
+                put("text", body)
+            }
+        }
+        val payload = buildJsonObject { put("goal", "Review"); put("events", JsonArray(items)) }.toString()
+        val profile = Files.createTempDirectory(context.cacheDir.toPath(), "agy-delivery").toFile()
+        val agent = CliAgent.BUILT_IN.single { it.id == CliAgent.AGY }
+        val direct = WorkRun(this, task, WorkTarget("branch", "auth"), CollaborationConfig(), events, payload, true) { true }
+        val mixed = WorkRun(this, task, WorkTarget("branch", "auth"), CollaborationConfig(), events, payload, true) { true }
+        try {
+            val full = direct.project(agent, profile, "history".repeat(30000), allowRead = false)
+            assertEquals(payload, full.getValue("resource").jsonObject.getValue("text").jsonPrimitive.content)
+            assertTrue(direct.historyOmitted)
+            assertTrue(direct.documentPaths.isEmpty())
+            val block = mixed.project(agent.copy(maxMessageBytes = 2500), profile, "prior instruction")
+            val wire = JsonInstant.parseToJsonElement(block.getValue("resource").jsonObject.getValue("text").jsonPrimitive.content).jsonObject
+            assertEquals("prior instruction", wire.getValue("context").jsonPrimitive.content)
+            val sent = wire.getValue("events").jsonArray.associate { it.jsonObject.getValue("id").jsonPrimitive.content to it.jsonObject }
+            fun read(sender: String, result: String) = buildJsonObject {
+                val event = events.single { it.senderId == sender }
+                val path = sent.getValue(event.id).getValue("document").jsonObject.getValue("file")
+                put("error", "")
+                put("result", result)
+                putJsonObject("toolCall") {
+                    put("name", "read_file")
+                    putJsonObject("args") { put("Path", path) }
+                }
+            }
+            mixed.beforeSend()
+            val initial = inbox(task).associateBy { it.senderId }
+            assertEquals(WorkCoverage.FULL, initial.getValue("short").coverage)
+            assertEquals(WorkCoverage.REFERENCE, initial.getValue("long").coverage)
+            assertEquals(2, mixed.documentPaths.size)
+            mixed.observeAgyRead(read("long", "Showing lines 1-2 of 2\n1: " + "前".repeat(1500) + "\n2: 末尾\n(no newline at end of file)"))
+            repeat(2) { mixed.observeAgyRead(read("gap", "Showing lines 1-1 of 3\n1: first")) }
+            mixed.observeAgyRead(read("gap", "Showing lines 2-2 of 3\n2: wrong version"))
+            mixed.observeAgyRead(read("gap", "Showing lines 3-3 of 3\n3: last\n(no newline at end of file)"))
+            mixed.acknowledgeAgy(AcpPromptResult("end_turn", null, hasExplicitStopReason = false))
+            assertTrue(inbox(task).all { it.stage == WorkStage.SENT })
+            mixed.acknowledgeAgy(AcpPromptResult("end_turn", null))
+            val ack = inbox(task).associateBy { it.senderId }
+            assertEquals(WorkCoverage.FULL, ack.getValue("long").coverage)
+            assertEquals(WorkCoverage.PARTIAL, ack.getValue("gap").coverage)
+            assertEquals(10L, ack.getValue("gap").sentBytes)
+            assertTrue(finish(task, "checked"))
+            assertTrue(inbox(task).all { it.stage == WorkStage.PROCESSED })
+        } finally {
+            mixed.releaseDocuments()
+            direct.releaseDocuments()
+            assertTrue(profile.delete())
+        }
     }
 
     @Test fun duplicateOperationKeepsOneWorkerIdenticalReviewsStillRunIndependently() = runLedgerTest {

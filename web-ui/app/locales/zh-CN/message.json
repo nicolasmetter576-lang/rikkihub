@@ -68,7 +68,12 @@
     "stop_reason_max_tokens": "已达最大输出长度，回复可能未完成",
     "stop_reason_content_filter": "输出被内容安全策略中断",
     "stop_reason_step_limit": "已达最大工具调用步数，任务可能未完成",
-    "stop_reason_incomplete": "回复提前结束，可能未完成"
+    "stop_reason_incomplete": "回复提前结束，可能未完成",
+    "cli_history_restored": "已在新 CLI 会话中附上前文。",
+    "cli_history_partial": "本次只带了部分前文。遗漏的内容可在下一条消息里引用。",
+    "cli_history_disabled": "按你的设置，新 CLI 会话未附上前文。",
+    "cli_history_uncertain": "结果尚未确认，重试前请先核对已有操作。",
+    "cli_history_compressed": "CLI 已压缩前文，摘要可能遗漏细节。"
   },
   "translation": {
     "translate": "翻译",

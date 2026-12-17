@@ -1,14 +1,18 @@
 package me.rerere.rikkihub.data.cli
 
+import kotlinx.serialization.json.JsonObject
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.ToolApprovalState
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkihub.data.ai.dice.DiceRecord
 import me.rerere.rikkihub.data.ai.prompts.buildMemoryPrompt
 import me.rerere.rikkihub.data.ai.tools.BookPromptLanguage
 import me.rerere.rikkihub.data.ai.tools.escapeSkillXmlText
 import me.rerere.rikkihub.data.ai.tools.formatAvailableSkillsXml
 import me.rerere.rikkihub.data.ai.tools.formatEffectiveSkillsXml
+import me.rerere.rikkihub.data.board.BoardRecord
+import me.rerere.rikkihub.data.board.StewardRecord
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.files.SkillMetadata
 import me.rerere.rikkihub.data.model.Assistant
@@ -21,10 +25,12 @@ import me.rerere.rikkihub.data.model.promptPreviewText
 import me.rerere.rikkihub.data.workspace.deviceDirectoryPromptLines
 import me.rerere.rikkihub.data.workspace.resolveCliGuestPath
 import me.rerere.rikkihub.data.workspace.rootfsEnvironmentPromptLines
+import me.rerere.rikkihub.data.workspace.workspacePath
 import me.rerere.rikkihub.utils.toLocalDateTime
 import me.rerere.tavern.macro.LegacyPlaceholderMigration
 import me.rerere.tavern.prompt.InjectionPosition
 import me.rerere.workspace.RootfsEnvironment
+import me.rerere.workspace.WorkspaceFilesScope
 import kotlinx.datetime.LocalDateTime
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.toInstant
@@ -32,6 +38,7 @@ import java.security.MessageDigest
 import java.time.ZoneId
 import java.time.format.TextStyle
 import java.util.Locale
+import kotlin.uuid.Uuid
 import kotlin.time.toJavaInstant
 
 /** What a CLI session gets from rikkihub: the assistant's prompt text and, when needed, the earlier chat. */
@@ -391,8 +398,128 @@ object CliPrompts {
     /** Identity of a chat history: edits, deletions, branch switches and regenerations all change it. */
     fun fingerprint(messages: List<UIMessage>): String = hash(messages.joinToString(",") { it.id.toString() })
 
+    /** Compare what AGY can keep. Display metadata and private reasoning never represent a history change. */
+    internal fun historyFingerprint(messages: List<UIMessage>): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        fun add(value: String) {
+            val bytes = value.toByteArray()
+            digest.update("${bytes.size}:".toByteArray())
+            digest.update(bytes)
+        }
+        fun content(part: UIMessagePart) {
+            when (part) {
+                is UIMessagePart.Text -> {
+                    add("text")
+                    add(part.text)
+                }
+                is UIMessagePart.Document -> {
+                    add("document")
+                    add(part.fileName)
+                    add(part.mime)
+                    add(part.url)
+                }
+                is UIMessagePart.Image -> {
+                    add("image")
+                    add(part.url)
+                    add(part.originalDetail.toString())
+                }
+                is UIMessagePart.Audio -> {
+                    add("audio")
+                    add(part.url)
+                }
+                is UIMessagePart.Video -> {
+                    add("video")
+                    add(part.url)
+                }
+                is UIMessagePart.Tool -> {
+                    add("tool")
+                    add(part.toolCallId)
+                    add(part.toolName)
+                    add(part.input)
+                    add(part.approvalState.toString())
+                    add(AcpParts.status(part).orEmpty())
+                    add(AcpParts.titleOf(part))
+                    add(part.metadata?.obj(AcpParts.META_KEY)?.get("locations")?.toString().orEmpty())
+                    for (result in part.output) content(result)
+                    add("end-tool")
+                }
+                else -> return
+            }
+            if (part !is UIMessagePart.Text && part !is UIMessagePart.Tool) add(part.workspacePath.orEmpty())
+            part.metadata?.let { metadata ->
+                for (key in listOf(DiceRecord.KEY, BoardRecord.KEY, StewardRecord.KEY)) {
+                    metadata[key]?.let {
+                        add(key)
+                        add(it.toString())
+                    }
+                }
+            }
+        }
+        for ((index, message) in messages.withIndex()) {
+            if (messages.isLocalExchange(index)) continue
+            add(message.id.toString())
+            add(if (message.isContextCheckpoint) "checkpoint" else message.role.name)
+            for (part in message.parts) content(part)
+        }
+        return digest.digest().toHexString()
+    }
+
+    private fun List<UIMessage>.isLocalExchange(index: Int): Boolean {
+        fun local(message: UIMessage?) =
+            message != null && message.parts.isNotEmpty() && message.parts.all(AcpParts::isLocalCommand)
+        return local(this[index]) || this[index].role == MessageRole.USER && local(getOrNull(index + 1))
+    }
+
     /** [number] counts from 1 within the effective context, including any prior summary. */
-    data class TranscriptEntry(val number: Int, val role: String, val createdAt: LocalDateTime, val body: String)
+    data class TranscriptEntry(
+        val number: Int,
+        val role: String,
+        val createdAt: LocalDateTime,
+        val body: String,
+        val messageId: Uuid? = null,
+    )
+
+    private val workspaceTools = setOf("read_file", "write_file", "edit_file")
+    private val privateOutput = Regex(
+        """(?i)(?:\b(?:authorization|cookie|api[-_]?key|access[-_]?token|refresh[-_]?token|password|secret|token)["']?\s*[:=]|\bbearer\s+\S+|(?:sk-|AIza)[\w-]{12,}|-----BEGIN [\w ]*PRIVATE KEY|/\.antihistory/|/\.rikkihub-agy/|rk__history_read|<earlier_conversation>)""",
+    )
+
+    /** Never replay command lines, dispatch envelopes, or a tool's copy of the earlier transcript. */
+    private fun toolReceipt(
+        part: UIMessagePart.Tool,
+        name: String,
+        title: String?,
+        status: String,
+        workspaceRoot: String,
+        exposeUpload: Boolean,
+        allowedBuiltinTools: Set<String>?,
+    ): String {
+        val outcome = "[Tool $name: $status]"
+        if (name !in workspaceTools || allowedBuiltinTools != null && name !in allowedBuiltinTools) return outcome
+        val locations = part.metadata?.obj(AcpParts.META_KEY)?.arr("locations").orEmpty()
+        val paths = buildSet {
+            (part.inputAsJson() as? JsonObject)?.let(AgyGuardEvaluator::argPath)?.let(::add)
+            for (location in locations) (location as? JsonObject)?.str("path")?.let(::add)
+        }.map { AgyGuardEvaluator.normalizeGuestPath(it, "/workspace") }
+        if (title?.let(privateOutput::containsMatchIn) == true) return outcome
+        for (path in paths) {
+            if (privateOutput.containsMatchIn(path)) return outcome
+            if (!AgyGuardEvaluator.isGuestSubpath(path, workspaceRoot) &&
+                !(exposeUpload && AgyGuardEvaluator.isGuestSubpath(path, "/upload"))
+            ) return outcome
+        }
+        if (paths.isEmpty()) return outcome
+        return buildString {
+            append(outcome)
+            if (paths.isNotEmpty()) append(" ").append(paths.joinToString())
+            if (part.approvalState is ToolApprovalState.Denied || AcpParts.hasPlaceholderOutput(part)) return@buildString
+            for (result in part.output) {
+                if (result !is UIMessagePart.Text || result.text.isBlank()) continue
+                if (privateOutput.containsMatchIn(result.text) || CliHistory.GENERATED_HEADER in result.text) continue
+                append("\n[Recorded result]\n").append(result.text)
+            }
+        }
+    }
 
     /**
      * The chat so far as text for a fresh agent session ([CliHistory] writes it as files): tool calls as
@@ -402,17 +529,18 @@ object CliPrompts {
         messages: List<UIMessage>,
         filesScope: String? = null,
         exposeUpload: Boolean = false,
+        includeToolResults: Boolean = false,
+        toolScope: String? = null,
+        allowedBuiltinTools: Set<String>? = null,
     ): List<TranscriptEntry> {
-        // `!command` exchanges (the user's `!cmd` and its local card) never reached the agent; they stay out here too.
-        fun isLocalCommand(message: UIMessage?) =
-            message != null && message.parts.isNotEmpty() && message.parts.all(AcpParts::isLocalCommand)
-        return messages.filterIndexed { index, message ->
-            !isLocalCommand(message) && !isLocalCommand(messages.getOrNull(index + 1))
-        }.mapNotNull { message ->
+        val entries = mutableListOf<TranscriptEntry>()
+        val workspaceRoot = filesScope?.let(WorkspaceFilesScope::guestPath) ?: "/workspace"
+        for ((index, message) in messages.withIndex()) {
+            if (messages.isLocalExchange(index)) continue
             val role = when (message.role) {
                 MessageRole.USER -> if (message.isContextCheckpoint) "Earlier conversation summary" else "User"
                 MessageRole.ASSISTANT -> "Assistant"
-                else -> return@mapNotNull null
+                else -> continue
             }
             val body = message.parts.mapNotNull { part ->
                 when (part) {
@@ -424,7 +552,12 @@ object CliPrompts {
                             ?.replace('\n', ' ')?.trim()?.take(TOOL_TITLE_CHARS)?.takeIf { it.isNotEmpty() }
                         val status = if (part.approvalState is ToolApprovalState.Denied) "denied"
                             else AcpParts.status(part) ?: if (part.isExecuted) "completed" else "not run"
-                        "[Tool $name${title?.let { " `$it`" }.orEmpty()}: $status]"
+                        when {
+                            includeToolResults && (toolScope == null || toolScope == message.cliToolScope) ->
+                                toolReceipt(part, name, title, status, workspaceRoot, exposeUpload, allowedBuiltinTools)
+                            allowedBuiltinTools != null || toolScope != null -> "[Tool $name: $status]"
+                            else -> "[Tool $name${title?.let { " `$it`" }.orEmpty()}: $status]"
+                        }
                     }
                     is UIMessagePart.Image -> {
                         val guestPath = resolveCliGuestPath(part, filesScope, exposeUpload)
@@ -435,11 +568,14 @@ object CliPrompts {
                         if (guestPath != null) "[File ${part.fileName} at $guestPath]" else "[File ${part.fileName}]"
                     }
                     is UIMessagePart.Video -> resolveCliGuestPath(part, filesScope, exposeUpload)?.let { "[Video at $it]" }
+                        ?: "[Video unavailable]".takeIf { includeToolResults }
                     is UIMessagePart.Audio -> resolveCliGuestPath(part, filesScope, exposeUpload)?.let { "[Audio at $it]" }
+                        ?: "[Audio unavailable]".takeIf { includeToolResults }
                     else -> null
                 }
             }.joinToString("\n")
-            if (body.isBlank()) null else Triple(role, message.createdAt, body)
-        }.mapIndexed { index, (role, createdAt, body) -> TranscriptEntry(index + 1, role, createdAt, body) }
+            if (body.isNotBlank()) entries += TranscriptEntry(entries.size + 1, role, message.createdAt, body, message.id)
+        }
+        return entries
     }
 }

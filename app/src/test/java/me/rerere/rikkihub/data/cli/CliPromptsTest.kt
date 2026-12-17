@@ -49,6 +49,53 @@ class CliPromptsTest {
     private fun seed(vararg messages: UIMessage) = transcriptText(messages.toList())
 
     @Test
+    fun agyHistoryUsesContentButIgnoresPresentationAndLocalCommands() {
+        val prompt = user("draft")
+        val reply = assistant(UIMessagePart.Text("implement"))
+        val baseline = CliPrompts.historyFingerprint(listOf(prompt, reply))
+        assertEquals(baseline, CliPrompts.historyFingerprint(listOf(
+            prompt.copy(title = "heading"), reply.copy(generationTimeMs = 32, translation = "翻译"),
+            user("!ls"), assistant(acpTool("ls", "completed", local = true)),
+        )))
+        assertFalse(baseline == CliPrompts.historyFingerprint(listOf(
+            prompt.copy(parts = listOf(UIMessagePart.Text("changed"))), reply,
+        )))
+    }
+
+    @Test
+    fun agyHistoryCarriesAuthorizedReceiptsWithoutRecursiveReadsOrCredentials() {
+        fun read(path: String, result: String) = acpTool("file", "completed").copy(
+            toolName = "acp_read_file",
+            input = buildJsonObject { put("Path", path) }.toString(),
+            output = listOf(UIMessagePart.Text(result)),
+        )
+        val reply = assistant(
+            read("/workspace/project/a.txt", "Maple73.kt"),
+            read("/workspace/other/s.txt", "wrong scope"),
+            read("/.antihistory/messages/001.md", "recursive"),
+            read("/workspace/project/b.txt", "Authorization: Bearer synthetic"),
+        )
+        val allowed = CliPrompts.transcript(
+            listOf(reply), "project", includeToolResults = true, allowedBuiltinTools = setOf("read_file"),
+        ).single().body
+        assertTrue("Maple73.kt" in allowed)
+        assertFalse("wrong scope" in allowed || "recursive" in allowed || "synthetic" in allowed)
+        val denied = CliPrompts.transcript(
+            listOf(reply), "project", includeToolResults = true, allowedBuiltinTools = emptySet(),
+        ).single().body
+        assertFalse("Maple73.kt" in denied)
+        val stamped = reply.copy(cliToolScope = "original")
+        val moved = CliPrompts.transcript(
+            listOf(stamped), "project", includeToolResults = true, toolScope = "other", allowedBuiltinTools = setOf("read_file"),
+        ).single().body
+        assertFalse("Maple73.kt" in moved)
+        val matching = CliPrompts.transcript(
+            listOf(stamped), "project", includeToolResults = true, toolScope = "original", allowedBuiltinTools = setOf("read_file"),
+        ).single().body
+        assertTrue("Maple73.kt" in matching)
+    }
+
+    @Test
     fun toolLinesCarryTheAgentTitleAndADenial() {
         val text = seed(
             user("make it"),

@@ -138,6 +138,7 @@ A path reads: Settings › <page> › <item>. `##` headings are the groups on th
   - Check CLI rules
   - Default approval mode
   - Shared CLI runtime (pure chat)
+  - Antigravity auto-compaction threshold
   - Give new sessions the earlier chat
   - History guide
   - Default models and options

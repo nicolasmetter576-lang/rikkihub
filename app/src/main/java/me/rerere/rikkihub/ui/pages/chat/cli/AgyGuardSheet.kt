@@ -1165,6 +1165,11 @@ private fun RuntimeAlignmentCard(alignment: AgyRuntimeAlignment) {
                     MaterialTheme.colorScheme.tertiaryContainer,
                     MaterialTheme.colorScheme.onTertiaryContainer,
                 )
+                "RESTORE_PENDING" -> Triple(
+                    stringResource(R.string.cli_agy_alignment_restore_pending),
+                    MaterialTheme.colorScheme.secondaryContainer,
+                    MaterialTheme.colorScheme.onSecondaryContainer,
+                )
                 "REBUILD_REQUIRED" -> Triple(
                     stringResource(R.string.cli_agy_alignment_sync_rebuild),
                     MaterialTheme.colorScheme.errorContainer,
@@ -1216,7 +1221,6 @@ private fun localizedRebuildReason(code: String): String = when (code) {
     "HOST_CHANGED" -> stringResource(R.string.cli_agy_rebuild_reason_host)
     "RUNTIME_GENERATION_CHANGED" -> stringResource(R.string.cli_agy_rebuild_reason_gen)
     "HISTORY_CHANGED" -> stringResource(R.string.cli_agy_rebuild_reason_history)
-    "MANAGED_MCP_COLD_START" -> stringResource(R.string.cli_agy_rebuild_reason_mcp_cold)
     else -> code
 }
 

@@ -11,6 +11,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import me.rerere.ai.core.Tool
@@ -29,6 +30,8 @@ import me.rerere.rikkihub.data.cli.AcpLocalBridge
 import me.rerere.rikkihub.data.cli.AcpParts
 import me.rerere.rikkihub.data.cli.AcpOpenResult
 import me.rerere.rikkihub.data.cli.BridgeTool
+import me.rerere.rikkihub.data.cli.CliHistory
+import me.rerere.rikkihub.data.cli.CliPrompts
 import me.rerere.rikkihub.data.files.FileFolders
 import me.rerere.rikkihub.service.applyCliChoices
 import me.rerere.rikkihub.service.ContextPolicy
@@ -39,6 +42,9 @@ import java.io.File
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.uuid.Uuid
+
+@Serializable
+private data class SpecialistCheckpoint(val binding: String, val messages: List<UIMessage>)
 
 /** Every worker has a new guarded session and a private bridge, even inside a steward's shared lease. */
 internal suspend fun runAgySpecialist(
@@ -59,7 +65,7 @@ internal suspend fun runAgySpecialist(
     val attempts = work?.let { it.ledger.attempts(it.task.id).filter { prior -> prior.attempt < it.task.attempt } }.orEmpty()
     val consumedSteps = attempts.sumOf { it.steps }
     work?.let { it.ledger.linkRecord(it.task, "SUBAGENT_LOG", run.runId) }
-    val previous = attempts.filter { it.sessionId != null }.maxByOrNull { it.attempt }
+    val previous = attempts.filter { it.sessionId != null && it.historyId != null }.maxByOrNull { it.attempt }
     val remaining = preset.maxSteps - consumedSteps
     val title = request.description ?: request.prompt.replace('\n', ' ').take(80)
     val preamble = run.preamble(
@@ -75,10 +81,16 @@ internal suspend fun runAgySpecialist(
         record.add("history", "任务", prompt, run.runId)
     }
     val user = UIMessage.user(prompt)
+    val checkpoint = work?.takeIf { it.resuming }?.let { it.ledger.history(it.task) }?.let { saved ->
+        if (saved.startsWith("[")) SpecialistCheckpoint("", JsonInstant.decodeFromString<List<UIMessage>>(saved))
+        else JsonInstant.decodeFromString<SpecialistCheckpoint>(saved)
+    }
+    var prior: List<UIMessage> = emptyList()
+    var sessionBinding: String? = null
     val lock = Any()
     val steps = AtomicInteger()
     val revision = AtomicInteger()
-    var model = target.cli.modelId
+    var model = target.cli.modelId ?: target.cli.configValues["model"]
     var totalTokens: Long? = null
     val reply = AcpParts.Transcript()
 
@@ -172,9 +184,23 @@ internal suspend fun runAgySpecialist(
                 )
             })
             val registered = AcpLocalBridge.withManagedTools(exposed, policy.disabledTools)
-            val session = lease.open(previous?.sessionId, "rikkihub-specialist-${run.runId}", system, registered) { emptyList() }
+            val owner = work?.let {
+                JsonInstant.encodeToString(listOf(
+                    it.task.id, it.task.role, it.target.authorization, it.target.identity,
+                    BoardAgyHost.promptHash(system, "specialist", registered), CliPrompts.hash(prompt),
+                    JsonInstant.encodeToString(policy.copy(compressionHint = null)),
+                ))
+            }
+            val resumeId = previous?.sessionId?.takeIf {
+                target.localBinding != null && owner != null && checkpoint?.binding == target.binding(owner, it)
+            }
+            if (resumeId != null) prior = checkNotNull(checkpoint).messages.drop(1)
+            val session = lease.open(resumeId, "rikkihub-specialist-${run.runId}", system, registered) { emptyList() }
             try {
-                applyCliChoices(session.channel, target.cli)
+                sessionBinding = owner?.let { target.binding(it, session.opened.sessionId) }
+                val failed = applyCliChoices(session.channel, target.cli)
+                check(failed.isEmpty()) { context.getString(R.string.collab_status_agy_options, failed.joinToString()) }
+                model = session.channel.runtime.value.effectiveModelId ?: model
                 run.requireCurrent()
                 val pending = async {
                     val limit = context.getString(R.string.collab_status_agy_limit)
@@ -183,10 +209,20 @@ internal suspend fun runAgySpecialist(
                         revision.incrementAndGet()
                     }
                     if (work?.resuming == true) {
-                        if (previous != null && session.opened is AcpOpenResult.Created) {
+                        val fresh = session.opened is AcpOpenResult.Created
+                        if (previous != null && fresh) {
                             currentCoroutineContext()[ContextRun]?.add("status", "原会话不可用", "根据任务与已保存进度重建。", run.runId)
                         }
-                        session.prompt(listOf(work.resource()), directCommand = null, limitError = limit, onUpdate = ::accept)
+                        val history = if (fresh && prior.isNotEmpty()) {
+                            val entries = CliPrompts.transcript(prior)
+                            if (entries.isEmpty()) null else CliHistory.buildInlineHistory(
+                                entries, maxBytes = work.historyRoom(target.agent, session.channel.systemAppend.orEmpty()),
+                                disabledTools = setOf("rk__history_read"),
+                            ).blockText
+                        } else null
+                        val assignment = prompt.takeIf { fresh && run.resumedFromRunId != null }
+                        val incoming = session.deliveryBlock(work, context = assignment, history = history)
+                        session.prompt(listOf(incoming), directCommand = null, limitError = limit, onUpdate = ::accept)
                     } else session.prompt(prompt, limit, ::accept)
                 }
                 var published = 0
@@ -201,7 +237,7 @@ internal suspend fun runAgySpecialist(
                 val result = pending.await()
                 work?.checkAgy(result)
                 if (work != null) work.ledger.recordSteps(work.task, steps.get() + if (work.waiting) 0 else 1)
-                model = session.channel.runtime.value.currentModelId ?: target.cli.modelId
+                model = session.channel.runtime.value.effectiveModelId ?: model
                 result.tokenUsage()?.let { usage ->
                     totalTokens = usage.totalTokens.toLong()
                     usageRecorder?.recordCliUsage(
@@ -235,7 +271,10 @@ internal suspend fun runAgySpecialist(
         val transcript = listOf(user, synchronized(lock) { reply.snapshot() })
         if (work?.waiting == true) {
             work.checkpoint(lastAssistantText(transcript))
-            check(work.ledger.storeHistory(work.task, JsonInstant.encodeToString(transcript)))
+            val messages = listOf(user) + prior + run.transcript(transcript, "waiting").drop(1)
+            check(work.ledger.storeHistory(work.task, JsonInstant.encodeToString(
+                SpecialistCheckpoint(checkNotNull(sessionBinding), messages),
+            )))
             return resultParts(record("waiting"))
         }
         val error = run.complete(transcript)

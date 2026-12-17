@@ -545,7 +545,7 @@ fun CliModelCapsule(
         ?: agentName
     ChatModelButton(
         label = label,
-        modelId = runtime?.currentModelId ?: cliSession?.modelId,
+        modelId = runtime?.effectiveModelId ?: cliSession?.modelId ?: cliSession?.configValues?.get("model"),
         onClick = onClick,
         modifier = Modifier.testTag("cli_model_capsule"),
     )

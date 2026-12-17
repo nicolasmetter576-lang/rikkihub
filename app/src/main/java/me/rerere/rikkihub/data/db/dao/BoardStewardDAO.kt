@@ -140,14 +140,17 @@ interface BoardStewardDAO {
         row: BoardStewardMessageEntity,
         completeTurn: Boolean = false,
         mail: List<BoardStewardMailEntity> = emptyList(),
+        cliSession: String? = null,
     ) {
         // A cancellation can arrive while a previous terminal save is committing in NonCancellable.
         val previous = messagesBefore(row.conversationId, row.seq + 1, 1).singleOrNull() ?: return
         if (previous.seq != row.seq || previous.turnSeq != row.turnSeq || previous.status != "RUNNING") return
         upsertMessage(row)
-        if (completeTurn) {
-            mail.forEach { upsertMail(it) }
-            getSteward(row.conversationId)?.let { upsertSteward(it.copy(turnComplete = true)) }
+        if (completeTurn || cliSession != null) {
+            if (completeTurn) mail.forEach { upsertMail(it) }
+            getSteward(row.conversationId)?.let {
+                upsertSteward(it.copy(turnComplete = completeTurn, cliSession = cliSession ?: it.cliSession))
+            }
         } else if (row.status != "DONE" && row.status != "WAITING") {
             getSteward(row.conversationId)?.takeIf { it.cliSession.isNotBlank() }?.let {
                 upsertSteward(it.copy(cliSession = ""))

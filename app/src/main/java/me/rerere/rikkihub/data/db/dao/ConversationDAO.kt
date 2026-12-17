@@ -256,6 +256,12 @@ interface ConversationDAO {
     @Query("UPDATE conversationentity SET cli_session = :cliSession, revision=revision+1 WHERE id = :id AND deleted_at IS NULL")
     suspend fun updateCliSession(id: String, cliSession: String)
 
+    @Query(
+        "UPDATE conversationentity SET cli_session=:cliSession, revision=revision+1 " +
+            "WHERE id=:id AND revision=:expectedRevision AND generation=:expectedGeneration AND deleted_at IS NULL"
+    )
+    suspend fun updateCliSessionIfCurrent(id: String, cliSession: String, expectedRevision: Long, expectedGeneration: Long): Int
+
     @Query("UPDATE conversationentity SET folder_id = '', revision=revision+1 WHERE folder_id = :folderId AND deleted_at IS NULL")
     suspend fun clearFolder(folderId: String)
 

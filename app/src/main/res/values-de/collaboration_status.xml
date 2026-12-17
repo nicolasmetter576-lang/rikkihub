@@ -20,7 +20,7 @@
     <string name="collab_status_paused">Aufgabe pausiert, da Ziel, Zweig oder Board geändert wurde.</string>
     <string name="collab_status_failed">Aufgabe fehlgeschlagen. Bitte erneut versuchen.</string>
     <string name="collab_status_agy_unavailable">Antigravity startet nicht. CLI-Einstellungen prüfen.</string>
-    <string name="collab_status_agy_options">Chat-Einstellungen (%1$s) nicht verfügbar. Standardmodell aktiv.</string>
+    <string name="collab_status_agy_options">Chat-Einstellungen (%1$s) konnten nicht angewendet werden. Nichts gesendet. Modell und Optionen prüfen.</string>
     <string name="collab_status_agy_images">Diese Antigravity-Version nimmt keine Bilder an. Modell wechseln.</string>
     <string name="collab_status_agy_limit">Antigravity-Limit überschritten. Material oder Vorgaben kürzen.</string>
     <string name="collab_status_revision_limit">Entwurf und Hinweise überschreiten das Antigravity-Limit.</string>

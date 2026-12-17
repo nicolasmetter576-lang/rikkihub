@@ -8,10 +8,15 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonArray
 import me.rerere.rikkihub.data.cli.AgyProfileStore
 import me.rerere.rikkihub.data.cli.CliAgent
+import me.rerere.rikkihub.data.cli.CliHistory
+import me.rerere.rikkihub.data.cli.obj
 import java.io.File
 import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.security.MessageDigest
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
@@ -39,6 +44,7 @@ import me.rerere.rikkihub.data.board.WorkKind
 import me.rerere.rikkihub.data.board.WorkLedger
 import me.rerere.rikkihub.data.board.WorkStage
 import me.rerere.rikkihub.data.board.WorkTask
+import me.rerere.rikkihub.data.board.WorkVersion
 import me.rerere.rikkihub.data.cli.AcpLocalBridge
 import me.rerere.rikkihub.data.cli.AcpPromptResult
 import me.rerere.rikkihub.data.cli.CliPrompts
@@ -102,12 +108,16 @@ internal class WorkRun(
         ledger.recordUsage(task, reportedTokens)
     }
 
-    private var coverage = WorkCoverage.FULL
+    var historyOmitted = false
+        private set
     private var inputAfterDelivery: List<UIMessage>? = null
     private val deliveryBodies = mutableListOf<String>()
     val replyId get() = latest?.id
-    private val documents = linkedMapOf<String, File>()
+    private val documents = linkedMapOf<String, DeliveryFile>()
     val documentPaths: List<String> get() = documents.keys.toList()
+    val awaitingOriginal: Boolean get() = target.version != null && documents.values.any {
+        it.version.id == target.version && it.receivedBytes != it.version.bytes
+    }
     val resourceUri get() = "rikkihub://work/${task.id}/${task.attempt}"
     private fun resourceBlock(content: String) = buildJsonObject {
         put("type", "resource")
@@ -123,27 +133,47 @@ internal class WorkRun(
     fun needsDocument(agent: CliAgent): Boolean =
         delivery != null && cliPromptOverCap(agent, "", listOf(resource())) != null
 
+    fun historyRoom(agent: CliAgent, systemPrompt: String): Int {
+        // If the event already needs a file, its compact projection will be sized again below.
+        if (needsDocument(agent)) return CliHistory.INLINE_HISTORY_MAX_BYTES
+        return CliHistory.historyBudget(agent, systemPrompt, listOf(resource()))
+    }
+
     /** A short manifest never counts as full coverage. Files last only for the receiving prompt. */
     suspend fun project(
         agent: CliAgent,
         profile: File,
         context: String? = null,
         allowRead: Boolean = true,
+        systemPrompt: String = "",
+        requiredContext: String? = null,
     ): JsonObject {
         val incoming = JsonInstant.parseToJsonElement(checkNotNull(delivery)).jsonObject
-        val payload = if (context.isNullOrBlank()) incoming else JsonObject(incoming + ("context" to JsonPrimitive(context)))
-        val direct = resourceBlock(payload.toString())
-        if (cliPromptOverCap(agent, "", listOf(direct)) == null) return direct
+        val payload = if (requiredContext.isNullOrBlank()) incoming else
+            JsonObject(incoming + ("context" to JsonPrimitive(requiredContext)))
+        val record = currentCoroutineContext()[ContextRun]
+        fun fits(block: JsonObject) = cliPromptOverCap(agent, systemPrompt, listOf(block)) == null
+        fun withHistory(body: JsonObject): JsonObject {
+            val base = resourceBlock(body.toString())
+            if (context.isNullOrBlank()) return base
+            val key = if ("context" in body) "history" else "context"
+            val combined = resourceBlock(JsonObject(body + (key to JsonPrimitive(context))).toString())
+            if (fits(combined) && CliHistory.historyBudget(agent, systemPrompt, listOf(combined)) > 0) return combined
+            historyOmitted = true
+            record?.add("status", "来信已优先保留", "历史补充内容超过单轮容量，未附上。", "AGY")
+            return base
+        }
+        if (fits(resourceBlock(payload.toString()))) return withHistory(payload)
         check(allowRead) { "正文超出当前输入容量，且此角色无法读取文档。原稿已保存。" }
         check(current()) { "授权或上下文已变更，未开放文档。" }
-        suspend fun reference(versionId: String): JsonObject {
+        suspend fun reference(versionId: String, eventId: String? = null): JsonObject {
             val version = checkNotNull(ledger.version(versionId))
             val name = "result-${Uuid.random()}.txt"
             val path = "${AgyProfileStore.GUEST_DIR}/$name"
             val target = File(profile, name)
             withContext(Dispatchers.IO) {
                 Files.newOutputStream(target.toPath(), java.nio.file.StandardOpenOption.CREATE_NEW).use { out ->
-                    documents[path] = target
+                    documents[path] = DeliveryFile(target, version, eventId)
                     ledger.copyTo(versionId, out)
                 }
                 check(target.setReadOnly() && target.length() == version.bytes)
@@ -156,32 +186,124 @@ internal class WorkRun(
                 put("sha256", version.sha256)
             }
         }
+        // Keep small letters inline when only a large attachment needs a reference.
         val compact = payload.toMutableMap()
-        val notices = (payload["events"] as? JsonArray).orEmpty().map { item ->
+        val notices = incoming.getValue("events").jsonArray.toMutableList()
+        val replacements = mutableListOf<Pair<Int, suspend () -> Unit>>()
+        for ((index, item) in notices.withIndex()) {
             val event = item.jsonObject
-            val version = event.str("version")
-            val notice = event.toMutableMap()
-            if (version != null) {
-                notice.remove("text")
-                notice["document"] = reference(version)
+            event.str("version")?.let { id ->
+                replacements += event.str("text").orEmpty().toByteArray().size to suspend {
+                    notices[index] = JsonObject(notices[index].jsonObject - "text" +
+                        ("document" to reference(id, event.str("id"))))
+                }
             }
             (event["files"] as? JsonArray)?.let { files ->
-                notice["files"] = JsonArray(files.map { reference(checkNotNull(it.jsonObject.str("version"))) })
+                val mutableFiles = files.toMutableList()
+                for ((fileIndex, element) in files.withIndex()) {
+                    val file = element.jsonObject
+                    replacements += file.str("text").orEmpty().toByteArray().size to suspend {
+                        mutableFiles[fileIndex] = reference(checkNotNull(file.str("version")))
+                        notices[index] = JsonObject(notices[index].jsonObject + ("files" to JsonArray(mutableFiles)))
+                    }
+                }
             }
-            JsonObject(notice)
         }
-        compact["events"] = JsonArray(notices)
-        target.version?.let { compact["document"] = reference(it) }
-        task.draftId?.let { compact["progress"] = reference(it) }
-        if (cliPromptOverCap(agent, "", listOf(resourceBlock(JsonObject(compact).toString()))) != null) {
-            compact["goal"] = reference(task.inputId)
+        for ((key, id) in listOf("document" to target.version, "progress" to task.draftId)) {
+            if (id != null) replacements += payload.str(key).orEmpty().toByteArray().size to suspend {
+                compact[key] = reference(id)
+            }
         }
-        coverage = WorkCoverage.REFERENCE
-        return resourceBlock(JsonObject(compact).toString())
+        for ((_, replace) in replacements.sortedByDescending { it.first }) {
+            replace()
+            compact["events"] = JsonArray(notices)
+            if (fits(resourceBlock(JsonObject(compact).toString()))) return withHistory(JsonObject(compact))
+        }
+        compact["goal"] = reference(task.inputId)
+        return withHistory(JsonObject(compact))
+    }
+
+    private class DeliveryFile(val file: File, val version: WorkVersion, val eventId: String?) {
+        private val ranges = mutableListOf<IntRange>()
+        private val original by lazy(LazyThreadSafetyMode.NONE) {
+            if (!Files.isRegularFile(file.toPath(), LinkOption.NOFOLLOW_LINKS) || file.length() != version.bytes) null
+            else Files.newInputStream(file.toPath(), LinkOption.NOFOLLOW_LINKS).use { it.readBytes() }.takeIf {
+                version.bytes == it.size.toLong() && MessageDigest.getInstance("SHA-256").digest(it).toHexString() == version.sha256
+            }
+        }
+        @Volatile var receivedBytes = 0L
+            private set
+
+        /** A successful read covers only the matching file bytes, excluding agy's line numbers. */
+        @Synchronized
+        fun observe(result: String) {
+            val header = READ_HEADER.matchEntire(result.substringBefore('\n')) ?: return
+            val first = header.groupValues[1].toIntOrNull() ?: return
+            val last = header.groupValues[2].toIntOrNull() ?: return
+            val offset = header.groupValues[3].let { if (it.isEmpty()) 0 else it.toIntOrNull() ?: return }
+            val response = result.substringAfter('\n', "").removeSuffix("\n(no newline at end of file)").toByteArray()
+            if (first < 1 || last < first || response.isEmpty() || offset > Int.MAX_VALUE - response.size) return
+            if (header.groupValues[4].isNotEmpty() && header.groupValues[4].toIntOrNull() != response.size + offset) return
+            val original = original ?: return
+            var start = 0
+            var line = 1
+            var wire = -offset
+            var from = -1
+            var to = -1
+            while (start <= original.size && line <= last && wire < response.size) {
+                var end = start
+                while (end < original.size && original[end] != 10.toByte()) end++
+                if (line >= first) {
+                    for (byte in "$line: ".toByteArray()) {
+                        if (wire in response.indices && response[wire] != byte) return
+                        wire++
+                    }
+                    val stop = if (line < last && end < original.size) end + 1 else end
+                    val begin = start + (-wire).coerceIn(0, stop - start)
+                    val limit = start + (response.size - wire).coerceIn(0, stop - start)
+                    for (i in begin until limit) if (response[wire + i - start] != original[i]) return
+                    if (limit > begin) {
+                        if (from < 0) from = begin
+                        to = limit
+                    }
+                    wire += stop - start
+                }
+                start = end + 1
+                line++
+            }
+            if (wire < response.size || from < 0) return
+            // read_file omits the final line break in each selected range.
+            if (line > last && wire == response.size && original.getOrNull(to) == 10.toByte()) to++
+            ranges.removeAll { range ->
+                if (range.first > to || range.last + 1 < from) false else {
+                    from = minOf(from, range.first)
+                    to = maxOf(to, range.last + 1)
+                    true
+                }
+            }
+            ranges += from until to
+            receivedBytes = ranges.sumOf { it.last.toLong() + 1 - it.first }
+        }
+    }
+
+    suspend fun observeAgyRead(payload: JsonObject) {
+        if (documents.isEmpty() || payload.str("error") != "") return
+        val tool = payload.obj("toolCall") ?: return
+        if (tool.str("name") != "read_file") return
+        val item = documents[tool.obj("args")?.str("Path")] ?: return
+        if (item.eventId == null && item.version.id != target.version) return
+        val result = payload.str("result") ?: return
+        withContext(Dispatchers.IO) {
+            try {
+                item.observe(result)
+            } catch (_: java.io.IOException) {
+                // The temporary file disappeared before the result could be verified.
+            }
+        }
     }
 
     fun releaseDocuments() {
-        documents.values.forEach { it.delete() }
+        documents.values.forEach { it.file.delete() }
         documents.clear()
     }
 
@@ -269,7 +391,8 @@ internal class WorkRun(
         }
         if (sent) return
         check(current()) { "目标分支、上下文或授权已经改变，未发送成果。" }
-        when (ledger.markSent(task, coverage)) {
+        val omitted = documents.values.mapNotNull { document -> document.eventId?.let { it to 0L } }.toMap()
+        when (ledger.markSent(task, WorkCoverage.FULL, omitted)) {
             WorkLedger.SendDecision.SENT -> Unit
             WorkLedger.SendDecision.REQUEUED -> throw kotlinx.coroutines.CancellationException("交付前有新来信，已重新排队。")
             WorkLedger.SendDecision.REJECTED -> error("任务已变更，交付未开始。")
@@ -288,7 +411,17 @@ internal class WorkRun(
         }
     }
 
+    suspend fun acknowledgeAgy(result: AcpPromptResult) {
+        if (!result.hasExplicitStopReason || result.stopReason != "end_turn" || !sent || received) return
+        for (item in documents.values) {
+            val event = item.eventId ?: continue
+            if (item.receivedBytes > 0) check(ledger.confirmRead(task, event, item.version, item.receivedBytes))
+        }
+        if (!awaitingOriginal) acknowledged()
+    }
+
     fun checkAgy(result: AcpPromptResult) {
+        check(!awaitingOriginal) { "尚未核实原文已完整读取。已保留原稿，未确认本次交付。" }
         if (waiting && !result.parked || result.handoffUncertain) {
             uncertain = true
             error("已受理下游任务，但未核实本轮停止信号。请核对原会话与任务进度，勿重复派发。")
@@ -381,6 +514,7 @@ internal class WorkRun(
 
     companion object Key : CoroutineContext.Key<WorkRun> {
         internal const val RECEIPT = "rikkihub.work.receipt"
+        private val READ_HEADER = Regex("""(?:Showing lines |Partial read \(lines )([0-9]+)-([0-9]+) of [0-9]+(?:\)\. Showing bytes ([0-9]+)-([0-9]+) .*)?""")
 
         /** The chat shows a dispatch receipt. Only the private history contains the delivered body. */
         internal fun applyApproval(history: List<UIMessage>, approved: UIMessage): List<UIMessage> {

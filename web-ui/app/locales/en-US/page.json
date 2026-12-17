@@ -902,6 +902,9 @@
     },
     "cli": {
       "cached": "Cached model options",
+      "level_adjusted": "The new model does not support {{previous}}. Thinking level changed to {{level}}.",
+      "restore_pending": "The next message will try to resume this CLI session.",
+      "rebuild_required": "The next message will start a new CLI session.",
       "options": "Model and options",
       "all_options": "All options",
       "options_empty": "This option is unavailable. Refresh to check again.",

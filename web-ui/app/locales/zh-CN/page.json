@@ -902,6 +902,9 @@
     },
     "cli": {
       "cached": "模型与选项（缓存）",
+      "level_adjusted": "新模型不支持 {{previous}}，思考深度已调整为 {{level}}。",
+      "restore_pending": "下次发送时会尝试恢复原 CLI 会话。",
+      "rebuild_required": "下次发送时将新建 CLI 会话。",
       "options": "当前模型与选项",
       "all_options": "全部选项",
       "options_empty": "当前会话未提供该选项，可刷新列表。",

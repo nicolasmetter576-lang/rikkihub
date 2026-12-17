@@ -124,9 +124,13 @@ internal class SpecialistRuntime(
         val names: List<String> = emptyList(),
         val codes: Map<String, String> = emptyMap(),
         private val selector: String = "agent",
+        channelIdentities: Map<String, String> = identities,
     ) {
-        val catalogueIdentity: String = MessageDigest.getInstance("SHA-256")
-            .digest(identities.toSortedMap().toString().toByteArray()).toHexString()
+        val catalogueIdentity = catalogueHash(identities)
+        val channelIdentity = if (channelIdentities == identities) catalogueIdentity else catalogueHash(channelIdentities)
+
+        private fun catalogueHash(values: Map<String, String>) = MessageDigest.getInstance("SHA-256")
+            .digest(values.toSortedMap().toString().toByteArray()).toHexString()
 
         fun identity(args: JsonElement): String? {
             val key = (args as? JsonObject)?.get(selector) as? JsonPrimitive ?: return null
@@ -357,6 +361,7 @@ internal class SpecialistRuntime(
         } else emptyList()
         val boardKeys = mutableSetOf<String>()
         val entries = linkedMapOf<String, Entry>()
+        val channelIdentities = linkedMapOf<String, String>()
         val settings = settingsStore.settingsFlow.value
         for (source in selected + locals + listOfNotNull(textAgent.takeIf { wantsGeneric })) {
             val key = source.key
@@ -417,8 +422,8 @@ internal class SpecialistRuntime(
                     }
                     resolved
                 }
-                val stable = signature(
-                    route.identity, local, WorkspaceSubagentPresets.executionFingerprint(listOfNotNull(source, projection)),
+                val material = arrayOf(
+                    local, WorkspaceSubagentPresets.executionFingerprint(listOfNotNull(source, projection)),
                     row?.id, row?.let { workspaceToolViewFingerprint(it, workspaces.runtimeGate.currentViewEpoch(it.id)) },
                     ids.sorted(), row?.let { ws -> (ids + BuiltinToolIds.SUBAGENT).sorted().map {
                         workspaces.runtimeGate.currentToolEpoch(ws.id, it)
@@ -428,6 +433,9 @@ internal class SpecialistRuntime(
                 )
                 if (canWorkOnBoard) boardKeys += key
                 val controller = if (ids.isEmpty()) null else issued.controlled(route, source, files)
+                val stable = signature(route.identity, *material)
+                channelIdentities[key] = if (route.channelIdentity == route.identity) stable
+                    else signature(route.channelIdentity, *material)
                 entries[key] = Entry(source, projection, controller, allowContext, model, target, access, ids, stable)
             } catch (failure: IllegalArgumentException) {
                 unavailable[key] = failure.message ?: collaborationStatus.directoryUnavailable
@@ -543,7 +551,10 @@ internal class SpecialistRuntime(
         }
 
         val identities = entries.mapValuesTo(linkedMapOf()) { it.value.identity }
-        if (maintainer != null) identities[maintainer.key] = signature(route.identity, maintainer.id, maintainer.executionRevision)
+        if (maintainer != null) {
+            identities[maintainer.key] = signature(route.identity, maintainer.id, maintainer.executionRevision)
+            channelIdentities[maintainer.key] = signature(route.channelIdentity, maintainer.id, maintainer.executionRevision)
+        }
         fun Entry.toolNames() = ids.sorted() + access.values.flatten().map { it.name } +
             if (source.key in boardKeys) listOf("board_*") else emptyList()
         val tool = Tool(
@@ -576,7 +587,7 @@ internal class SpecialistRuntime(
                     SpecialistCapability.WORKSPACE_WRITE !in role.capabilities,
             )
         }
-        return Directory(tool, unavailable, identities, preview, boardKeys, entries.values.map { it.source.name }, codes, field)
+        return Directory(tool, unavailable, identities, preview, boardKeys, entries.values.map { it.source.name }, codes, field, channelIdentities)
     }
 
     private fun parameters(dispatch: Boolean, keys: Set<String>, context: Boolean): InputSchema.Obj {

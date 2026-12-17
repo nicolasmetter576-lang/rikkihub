@@ -8,6 +8,8 @@ export type MessageStopReason =
   | "step_limit"
   | "incomplete";
 
+export type CliHistoryStatus = "restored" | "partial" | "disabled" | "uncertain" | "compressed";
+
 /**
  * UI Message
  * @see ai/src/main/java/me/rerere/ai/ui/Message.kt - UIMessage
@@ -26,6 +28,7 @@ export interface UIMessage {
   /** true = complete successful usage; false = partial/in progress; null/absent = legacy unknown */
   usageComplete?: boolean | null;
   stopReason?: MessageStopReason | null;
+  cliHistoryStatus?: CliHistoryStatus | null;
   generationTimeMs?: number | null;
   lastUsage?: TokenUsage | null;
   stepCount?: number | null;

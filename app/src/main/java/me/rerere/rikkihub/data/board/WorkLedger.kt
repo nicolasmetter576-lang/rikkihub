@@ -638,6 +638,20 @@ class WorkLedger(private val db: AppDatabase) {
         SendDecision.SENT
     }
 
+    internal suspend fun confirmRead(task: WorkTask, eventId: String, version: WorkVersion, bytes: Long): Boolean =
+        db.withTransaction {
+            val active = running(task) ?: return@withTransaction false
+            val event = dao.delivery(eventId) ?: return@withTransaction false
+            if (event.targetId != active.id || event.attempt != active.attempt || event.stage != WorkStage.SENT ||
+                event.versionId != version.id || dao.version(version.id)?.sha256 != version.sha256
+            ) return@withTransaction false
+            dao.update(event.copy(
+                coverage = if (bytes == version.bytes) WorkCoverage.FULL else WorkCoverage.PARTIAL,
+                sentBytes = bytes,
+            ))
+            true
+        }
+
     suspend fun received(task: WorkTask): Boolean = db.withTransaction { advanceDelivery(task, WorkStage.RECEIVED) }
     suspend fun awakened(task: WorkTask): Boolean = db.withTransaction { advanceDelivery(task, WorkStage.AWAKE) }
     suspend fun processed(task: WorkTask): Boolean = db.withTransaction { advanceDelivery(task, WorkStage.PROCESSED) }

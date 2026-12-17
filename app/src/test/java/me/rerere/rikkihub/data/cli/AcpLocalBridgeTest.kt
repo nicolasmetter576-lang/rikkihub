@@ -14,6 +14,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonObject
 import me.rerere.ai.core.InputSchema
+import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkihub.data.ai.mcp.McpTool
 import me.rerere.rikkihub.data.book.history.BookHistory
@@ -281,6 +282,53 @@ class AcpLocalBridgeTest {
         put("name", name)
         putJsonObject("arguments") {}
     })
+
+    @Test
+    fun rebuiltHistoryUsesTheAuthorizedRangeAcrossMcpPages() = runBlocking {
+        val dialogue = listOf(
+            UIMessage.user("Offer two plans"),
+            UIMessage.assistant("方案一：" + "字🙂".repeat(450) + " Maple73.kt"),
+            UIMessage.user("continue"),
+        )
+        fun context() = ActiveTurnContext(
+            exposedTools = AcpLocalBridge.buildExposedTools(
+                listOf(AcpLocalBridge.buildHistoryReadTool(CliPrompts.transcript(dialogue))),
+            ),
+        )
+        val bridge = AcpLocalBridge(context()).start()
+        try {
+            val auth = bridge.toAcpMcpServerJson().bearer()
+            fun read(cursor: String?): String {
+                val body = rpc("tools/call", buildJsonObject {
+                    put("name", "rk__history_read")
+                    putJsonObject("arguments") {
+                        put("fromIndex", 2)
+                        put("toIndex", 2)
+                        put("maxChars", 600)
+                        if (cursor != null) put("cursor", cursor)
+                    }
+                })
+                val (status, response) = post(bridge.mcpEndpointUrl, body, auth)
+                assertEquals(200, status)
+                val result = Json.parseToJsonElement(response).jsonObject.getValue("result").jsonObject
+                return result.getValue("content").jsonArray.single().jsonObject.str("text")!!
+            }
+            var page = read(null)
+            assertTrue("方案一" in page && "Maple73.kt" !in page)
+            val cursors = mutableSetOf<String>()
+            while ("cursor=" in page) {
+                val cursor = page.substringAfterLast("cursor=").substringBefore(']')
+                assertTrue(cursors.add(cursor) && cursors.size < 12)
+                page = read(cursor)
+                assertFalse("Offer two plans" in page || "\ncontinue\n" in page)
+            }
+            assertTrue("Maple73.kt" in page)
+            bridge.updateTurnContext(context())
+            assertTrue("expired" in read(cursors.first()))
+        } finally {
+            bridge.close()
+        }
+    }
 
     @Test
     fun `session routes keep their own tools, tokens and server names`() = runBlocking {

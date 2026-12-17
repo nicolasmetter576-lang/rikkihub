@@ -181,6 +181,17 @@ internal data class ContextEdit(
     val selectedTemporaryKey: String? = null,
 )
 
+internal fun agyCompressionPoint(model: String): Int? {
+    val normalized = model.lowercase().filter { it.isLetterOrDigit() }
+    return when {
+        "gemini4neon" in normalized || "gemini4carbon" in normalized -> 512_000
+        "gemini4hydrogen" in normalized || "gemini4argon" in normalized ||
+            "gemini31pro" in normalized || "gemini38flash" in normalized ||
+            "gemini37flash" in normalized || "gemini36flash" in normalized -> 256_000
+        else -> null
+    }
+}
+
 internal fun contextMeter(
     conversation: Conversation,
     settings: Settings,
@@ -199,19 +210,14 @@ internal fun contextMeter(
         val cli = conversation.cliSession
         val reply = lastReply.takeUnless { companion }
         val stale = cli?.needsHistorySeed == true || cli != null && cli.acpSessionId == null
-        val name = cli?.configValues?.get("model") ?: cli?.modelId ?: latest?.model?.takeIf { it.isNotBlank() }
+        val name = cli?.modelId ?: cli?.configValues?.get("model") ?: latest?.model?.takeIf { it.isNotBlank() }
             ?: reply?.modelSnapshot?.modelId.orEmpty()
-        val normalized = name.lowercase().replace(Regex("[^a-z0-9]"), "")
-        val observed = latest?.threshold?.takeIf { !stale && name == latest.model }
-        val point = observed ?: when {
-            "gemini31pro" in normalized || "gemini38flash" in normalized -> 256000
-            "gemini4neon" in normalized -> 512000
-            else -> null
-        }
+        val point = latest?.threshold?.takeIf { !stale && name == latest.model } ?: agyCompressionPoint(name)
         return ContextMeter(
             used = when {
                 stale -> null
-                latest != null -> latest.used
+                latest != null && name == latest.model -> latest.used
+                cli?.lastPromptModel != null && cli.lastPromptModel != name -> null
                 else -> reported
             },
             window = latest?.window ?: reply?.contextLength,

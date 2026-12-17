@@ -112,7 +112,7 @@ data class AgyRuntimeAlignment(
     val activeSessionId: String? = null,
     /** `"READY"`, `"NOT_WRITTEN"`, or `"NOT_APPLICABLE"`. */
     val diskProfileStatus: String = "NOT_WRITTEN",
-    /** `"NO_SESSION"`, `"SYNCED"`, `"REBUILD_REQUIRED"`, or `"BODY_UNVERIFIED"`. */
+    /** `"NO_SESSION"`, `"SYNCED"`, `"RESTORE_PENDING"`, `"REBUILD_REQUIRED"`, or `"BODY_UNVERIFIED"`. */
     val configSyncStatus: String = "NO_SESSION",
     val rebuildReasons: List<String> = emptyList(),
     val workspaceAgentBodyUnverified: Boolean = false,
@@ -659,7 +659,8 @@ class AgyProfileStore(private val root: File) {
             appendLine("workspace=${workspace?.id}:$filesScope")
             appendLine("permissions=${cliSession.permissionMode}:${workspace?.toolApprovals}")
             appendLine("profile=${Json.encodeToString(guardConfig)}")
-            appendLine("model=${cliSession.modelId}:${cliSession.modeId}:${Json.encodeToString<Map<String, String>>(cliSession.configValues.toSortedMap())}")
+            val fixed = cliSession.forChannelReuse()
+            appendLine("model=${fixed.modelId}:${fixed.modeId}:${Json.encodeToString<Map<String, String>>(fixed.configValues.toSortedMap())}")
             appendLine("catalogue=$catalogueIdentity:${Json.encodeToString(bridgedMcpTools.sorted())}")
             appendLine("assets=${skillDelivery?.via}:${Json.encodeToString(skillHashes)}")
             appendLine("start=$sessionStartText")
@@ -1298,14 +1299,14 @@ class AgyProfileStore(private val root: File) {
                         )
                     }
 
-                    "GENERIC" -> {
+                    "CHECKPOINT", "GENERIC" -> {
                         val fullText = extractTranscriptText(obj)
                         val errorText = obj.str("error") ?: obj.obj("error")?.str("message")
                         val display = errorText?.takeIf { it.isNotBlank() } ?: fullText
                         timelineAll += AgyTranscriptEntry(
                             index = timelineAll.size + 1,
                             sourceStepIndex = sourceStepIndex,
-                            type = "GENERIC",
+                            type = normalizedType,
                             source = source,
                             status = status,
                             timestamp = timestamp,
@@ -1781,6 +1782,7 @@ class AgyProfileStore(private val root: File) {
             "USER_INPUT", "CORTEX_STEP_TYPE_USER_INPUT" -> "USER_INPUT"
             "PLANNER_RESPONSE", "CORTEX_STEP_TYPE_PLANNER_RESPONSE" -> "PLANNER_RESPONSE"
             "SYSTEM_MESSAGE", "CORTEX_STEP_TYPE_SYSTEM_MESSAGE" -> "SYSTEM_MESSAGE"
+            "CHECKPOINT", "CORTEX_STEP_TYPE_CHECKPOINT" -> "CHECKPOINT"
             "GENERIC", "CORTEX_STEP_TYPE_GENERIC" -> "GENERIC"
             "ERROR_MESSAGE", "CORTEX_STEP_TYPE_ERROR_MESSAGE", "ERROR" -> "ERROR_MESSAGE"
             else -> raw

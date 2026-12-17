@@ -79,6 +79,42 @@ class AgyBatch2Test {
     }
 
     @Test
+    fun inlineHistoryKeepsBothEndsOfLongRepliesAndMarksTheirGaps() {
+        for (opening in 0..1) {
+            val entries = buildList {
+                if (opening == 1) add(entry(1, body = "Which file?"))
+                add(entry(opening + 1, "Assistant", "START " + "跨🙂".repeat(10_000) + " END"))
+            }
+            val history = CliHistory.buildInlineHistory(entries, maxBytes = 2_048)
+            assertTrue(history.truncated)
+            assertTrue(history.blockText.contains("START ") && history.blockText.contains(" END"))
+            assertFalse(history.blockText.contains('�'))
+            assertTrue(history.blockText.toByteArray().size <= 2_048)
+        }
+    }
+
+    @Test
+    fun notesNeverCrowdOutTheLastTwoTurnsOrOverflowTheAvailableRoom() {
+        val entries = listOf(
+            entry(1, body = "question"), entry(2, body = "proposal Maple73.kt"),
+            entry(3, body = "confirm"), entry(4, body = "start " + "z".repeat(4_000) + " tail"),
+        )
+        val history = CliHistory.buildInlineHistory(entries, userNotes = "长".repeat(4_000), maxBytes = 2_400)
+        assertTrue(history.blockText.toByteArray().size <= 2_400)
+        assertTrue("proposal Maple73.kt" in history.blockText && " tail" in history.blockText)
+        assertTrue(CliHistory.buildInlineHistory(entries, maxBytes = 0).blockText.isEmpty())
+    }
+
+    @Test
+    fun aSingleOversizedHistoryMessageHasAContinuation() {
+        val entries = listOf(entry(1, body = "开🙂".repeat(10_000) + "TARGET"))
+        val page = CliHistory.readTranscriptRange(entries, 1, 1, 600)
+        assertTrue("cursor=" in page)
+        assertTrue(page.length <= 600)
+        assertFalse("TARGET" in page)
+    }
+
+    @Test
     fun `projectWorkspaceSubagentPresets excludes invoke_subagent and respects workspace agent collisions`() {
         val presetsJson = WorkspaceSubagentPresets.encode(
             listOf(

@@ -9,6 +9,7 @@ import me.rerere.ai.core.Tool
 import me.rerere.rikkihub.data.ai.tools.SpecialistBuiltinKind
 import me.rerere.rikkihub.data.ai.tools.WorkspaceSubagentPreset
 import me.rerere.rikkihub.data.cli.CliAgent
+import me.rerere.rikkihub.data.cli.ConversationCliSession
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.datastore.findModelById
 import me.rerere.rikkihub.data.datastore.findProvider
@@ -225,8 +226,13 @@ internal class CompanionRoute(
         }
     }
 
-    val identity: String by lazy {
+    val identity: String by lazy { identityOf(conversation.cliSession) }
+    val channelIdentity: String by lazy {
         val cli = conversation.cliSession
+        if (cli?.agentId == CliAgent.AGY) identityOf(cli.forChannelReuse()) else identity
+    }
+
+    private fun identityOf(cli: ConversationCliSession?): String =
         digest(listOf(
             key, assistant.id, conversation.generation, automatic, board?.id, assistant.workspaceId, conversation.workspaceCwd,
             assistant.subagents, conversation.subagents,
@@ -237,7 +243,6 @@ internal class CompanionRoute(
             cli?.configValues?.toSortedMap(), cli?.profileMode, cli?.permissionMode, specialist?.executionRevision,
             boardRole?.executionRevision.takeIf { board != null }, JsonInstant.encodeToString(CollaborationConfig.serializer(), config),
         ).joinToString("") { it?.toString()?.let { value -> "${value.length}:$value" } ?: "-" })
-    }
 
     fun isContinuationOf(earlier: CompanionRoute): Boolean =
         identity == earlier.identity && board?.locked == earlier.board?.locked &&

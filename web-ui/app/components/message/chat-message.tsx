@@ -767,7 +767,8 @@ export const ChatMessage = React.memo(
     const { t } = useTranslation("message");
     const isUser = message.role === "USER";
     const diceResults = React.useMemo(() => (isUser ? diceResultsOfParts(message.parts) : null), [isUser, message.parts]);
-    const hasMessageContent = message.parts.some(hasRenderablePart) || Boolean(message.stopReason);
+    const historyStatus = message.cliHistoryStatus;
+    const hasMessageContent = message.parts.some(hasRenderablePart) || Boolean(message.stopReason || historyStatus);
     const showActions = isLastMessage ? !loading : hasMessageContent;
     const citationUrlMap = React.useMemo(() => buildCitationUrlMap(message.parts), [message.parts]);
     const handleClickCitation = React.useCallback(
@@ -832,7 +833,28 @@ export const ChatMessage = React.memo(
                 onClickCitation={handleClickCitation}
               />
 
-              {!loading && !isUser && message.stopReason ? (
+              {!loading && message.role === "ASSISTANT" && historyStatus && (
+                <div
+                  role="status"
+                  data-cli-history={historyStatus}
+                  className={cn("flex flex-wrap items-center gap-x-2 text-xs",
+                    historyStatus === "uncertain" ? "text-destructive" : "text-muted-foreground")}
+                >
+                  <span>{t(`chat_message.cli_history_${historyStatus}`)}</span>
+                  {onOpenContextUsage && (
+                    <button
+                      type="button"
+                      className="inline-flex items-center py-1 underline-offset-2 hover:text-foreground hover:underline"
+                      onClick={() => onOpenContextUsage(message.id)}
+                    >
+                      {t("chat_message.usage_open_breakdown")}
+                      <ChevronRight className="size-3" />
+                    </button>
+                  )}
+                </div>
+              )}
+              {!loading && !isUser && message.stopReason &&
+                !(historyStatus === "uncertain" && message.stopReason === "incomplete") ? (
                 <div
                   role="status"
                   data-stop-reason={message.stopReason}

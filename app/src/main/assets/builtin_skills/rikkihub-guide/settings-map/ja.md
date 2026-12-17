@@ -138,6 +138,7 @@ A path reads: 設定 › <page> › <item>. `##` headings are the groups on the 
   - CLI 規則を確認
   - 既定の承認方式
   - 共有 CLI ランタイム（純チャット用）
+  - Antigravity の自動圧縮しきい値
   - 新しいセッションにこれまでの会話を渡す
   - 履歴の案内文
   - 既定のモデルとオプション

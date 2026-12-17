@@ -20,7 +20,7 @@
     <string name="collab_status_paused">原任务已暂停，接收者、分支或看板发生了变化</string>
     <string name="collab_status_failed">任务失败，请重试</string>
     <string name="collab_status_agy_unavailable">内置 Antigravity 暂时无法启动，请检查 CLI 设置</string>
-    <string name="collab_status_agy_options">未能应用主会话的模型配置（%1$s），当前使用默认模型。</string>
+    <string name="collab_status_agy_options">未能应用主会话的模型配置（%1$s）。本次未发送，请检查模型和选项。</string>
     <string name="collab_status_agy_images">当前 Antigravity 版本不接收图片，请切换支持图片的模型</string>
     <string name="collab_status_agy_limit">消息超过 Antigravity 单轮限制，请缩短资料或额外要求</string>
     <string name="collab_status_revision_limit">原稿和审阅意见超过了 Antigravity 单轮限制</string>

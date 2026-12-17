@@ -48,6 +48,7 @@ import me.rerere.rikkihub.data.cli.CliAgent
 import me.rerere.rikkihub.data.cli.CliHistory
 import me.rerere.rikkihub.data.cli.CliInput
 import me.rerere.rikkihub.data.cli.CliLaunch
+import me.rerere.rikkihub.data.cli.CliPrompts
 import me.rerere.rikkihub.data.cli.ConversationCliSession
 import me.rerere.rikkihub.data.cli.arr
 import me.rerere.rikkihub.data.cli.obj
@@ -114,9 +115,15 @@ class BoardAgyHost internal constructor(
         val generation: String?,
         val agent: CliAgent,
         val cli: ConversationCliSession,
+        val localBinding: String? = null,
     ) {
         /** Identifies the host a saved session was opened on: a session is resumed only on the same one. */
         val hostKey: String get() = "$workspaceId#${generation.orEmpty()}"
+
+        internal fun binding(owner: String, sessionId: String): String =
+            CliPrompts.hash(JsonInstant.encodeToString(listOf(localBinding, hostKey, agent.id, owner, sessionId)))
+
+        internal fun sameRuntime(other: Target) = hostKey == other.hostKey && localBinding == other.localBinding && agent == other.agent
 
         internal fun launch(profile: File, workspace: File) = CliLaunch(
             conversationId = PROCESS_ID,
@@ -163,6 +170,10 @@ class BoardAgyHost internal constructor(
         val serverName: String,
         val hostKey: String,
         val access: String? = null,
+        val binding: String? = null,
+        val lastPromptTokens: Long? = null,
+        val lastPromptModel: String? = null,
+        val lastProtection: String? = null,
     )
 
     internal class Running(val process: Process, val target: Target) {
@@ -183,14 +194,15 @@ class BoardAgyHost internal constructor(
 
     /** Only take the process lock to borrow or retire it. Never keep it over model IO. */
     suspend fun <T> lease(target: Target, block: suspend (Lease) -> T): T {
-        currentCoroutineContext()[Held]?.takeIf { it.host === this }?.let { return block(it.lease) }
+        currentCoroutineContext()[Held]?.takeIf { it.host === this }?.let {
+            check(it.lease.target.sameRuntime(target)) { "协作运行环境已改变，请重新发起任务。" }
+            return block(it.lease)
+        }
         while (true) {
             var wait: CompletableDeferred<Unit>? = null
             val current = leases.withLock {
                 val previous = running
-                if (previous != null && previous.users > 0 && (!previous.process.isAlive ||
-                        previous.target.hostKey != target.hostKey || previous.target.agent != target.agent)
-                ) {
+                if (previous != null && previous.users > 0 && (!previous.process.isAlive || !previous.target.sameRuntime(target))) {
                     wait = previous.drained
                     null
                 } else {
@@ -239,13 +251,11 @@ class BoardAgyHost internal constructor(
             try {
                 check(applyCliChoices(session.channel, target.cli).isEmpty()) { optionsError }
                 val runtime = session.channel.runtime.value
-                val modelId = runtime.configOptions.firstOrNull { it.category == "model" }?.currentValue
-                    ?: runtime.currentModelId ?: target.cli.modelId ?: target.agent.id
+                val modelId = runtime.effectiveModelId ?: target.cli.modelId ?: target.agent.id
                 beforePrompt(modelId)
                 val result = session.prompt(blocks, directCommand = null, limitError = limitError, onPermission = onPermission, onUpdate = onUpdate)
                 val finalRuntime = session.channel.runtime.value
-                val finalId = finalRuntime.configOptions.firstOrNull { it.category == "model" }?.currentValue
-                    ?: finalRuntime.currentModelId ?: modelId
+                val finalId = finalRuntime.effectiveModelId ?: modelId
                 result to ModelSnapshot(finalId, finalRuntime.currentModelName ?: finalRuntime.currentModeName ?: target.agent.name)
             } finally {
                 withContext(NonCancellable) { withTimeoutOrNull(5_000L) { session.close() } }
@@ -297,13 +307,18 @@ class BoardAgyHost internal constructor(
     }
 
     private suspend fun ensure(target: Target): Running {
-        running?.takeIf { it.process.isAlive && it.target.hostKey == target.hostKey && it.target.agent == target.agent }
+        running?.takeIf { it.process.isAlive && it.target.sameRuntime(target) }
             ?.let { return it }
         retire()
         val profile = withContext(Dispatchers.IO) {
             prepare()
-            val referenced = stewards.getStewards().mapNotNull { decodeSaved(it.cliSession)?.acpSessionId }.toSet()
-            sweep(profileDir, referenced + protectedSessions(), stewards.getStewards().map { it.conversationId }.toSet())
+            val records = stewards.getStewards()
+            val saved = records.mapNotNull { it.cliSession.takeIf(String::isNotBlank) }
+            val referenced = saved.mapNotNull { decodeSaved(it)?.acpSessionId }
+            // An undecodable record could be from a newer version and still own a live history.
+            if (referenced.size == saved.size) {
+                sweep(profileDir, referenced.toSet() + protectedSessions(), records.map { it.conversationId }.toSet())
+            }
             profileDir.canonicalFile
         }
         val process = start(target, profile)
@@ -338,11 +353,13 @@ class BoardAgyHost internal constructor(
 
     /** One lease of the board process. */
     inner class Lease internal constructor(private val current: Running, val target: Target) {
+        internal val compactThreshold get() = current.process.session.agent.compactThreshold()
 
-        /** The steward session of [conversationId] open in this process with [promptHash]; one with another prompt is closed. */
-        suspend fun keptSteward(conversationId: String, promptHash: String): Session? {
+        suspend fun keptSteward(conversationId: String, saved: SavedSession?): Session? {
             val kept = current.stewards[conversationId] ?: return null
-            if (kept.promptHash == promptHash && kept.channel.isOpen) return kept
+            if (saved != null && kept.opened.sessionId == saved.acpSessionId &&
+                kept.promptHash == saved.promptHash && kept.channel.isOpen
+            ) return kept
             current.stewards.remove(conversationId)
             kept.close()
             return null
@@ -372,6 +389,7 @@ class BoardAgyHost internal constructor(
             val record = AgyTurnRecord(currentCoroutineContext()[ContextRun])
             val route = bridge.openRoute(serverName, ActiveTurnContext(
                 tools, isolatedGuard(target, serverName, tools.keys, emptyList()), onMcpResponse = record.onMcpResponse,
+                allowExecution = false,
             ))
             val meta = buildJsonObject { putJsonObject("antigravity") { putJsonObject("systemPrompt") { put("append", fullSystem(system, serverName, tools)) } } }
             val opened = try {
@@ -408,11 +426,15 @@ class BoardAgyHost internal constructor(
             route.context = ActiveTurnContext(
                 tools, isolatedGuard(target, serverName, tools.keys, readable),
                 onPreToolUse = onPreToolUse, nativeCall = nativeCall,
+                allowExecution = false,
             )
         }
 
-        internal suspend fun deliveryBlock(work: WorkRun, context: String? = null): JsonObject =
-            work.project(target.agent, checkNotNull(dataDir.parentFile), context)
+        internal suspend fun deliveryBlock(work: WorkRun, context: String? = null, history: String? = null): JsonObject =
+            work.project(
+                target.agent, checkNotNull(dataDir.parentFile), context = history,
+                systemPrompt = channel.systemAppend.orEmpty(), requiredContext = context,
+            )
 
         /** Sends [text] as one prompt; permission requests are answered by the session's guard rules, never by the user. */
         suspend fun prompt(text: String, limitError: String, onUpdate: (JsonObject) -> Unit): AcpPromptResult =
@@ -434,29 +456,18 @@ class BoardAgyHost internal constructor(
             }
             // An idle, kept route must not leave a SupervisorJob attached to the completed prompt.
             val work = currentCoroutineContext()[WorkRun]
+            val wire = if (directCommand != null) blocks else CliInput.neutralizeAgyContext(blocks)
+            check(cliPromptOverCap(target.agent, channel.systemAppend.orEmpty(), wire) == null) { limitError }
             route.context = route.context.copy(
                 guardContext = route.context.guardContext?.copy(readablePaths = readable + work?.documentPaths.orEmpty()),
                 historySource = me.rerere.rikkihub.data.book.history.BookHistory.currentSource(),
                 owner = currentCoroutineContext()[Job],
                 sessionId = { channel.sessionId },
+                allowExecution = true,
                 onMcpResponse = record.onMcpResponse,
                 recordContext = (run ?: kotlin.coroutines.EmptyCoroutineContext) +
                     (currentCoroutineContext()[WorkRun] ?: kotlin.coroutines.EmptyCoroutineContext),
             )
-            // agy scans the first text block for commands, including words inside archived messages.
-            val wire = when {
-                directCommand != null -> blocks
-                work != null && blocks.singleOrNull()?.obj("resource")?.str("uri") == work.resourceUri &&
-                    work.documentPaths.isEmpty() && work.needsDocument(target.agent) -> {
-                    val block = deliveryBlock(work)
-                    route.context = route.context.copy(guardContext = route.context.guardContext?.copy(
-                        readablePaths = readable + work.documentPaths,
-                    ))
-                    listOf(block)
-                }
-                else -> CliInput.neutralizeAgyContext(blocks)
-            }
-            check(cliPromptOverCap(target.agent, channel.systemAppend.orEmpty(), wire) == null) { limitError }
             record.withTranscript(dataDir, channel, profile = {
                 AgyReconstruction.Profile(
                     agentBody = AGENT_MARKDOWN.substringAfter("\n---\n"),

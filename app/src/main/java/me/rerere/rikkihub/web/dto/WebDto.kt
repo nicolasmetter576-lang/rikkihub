@@ -330,6 +330,7 @@ data class MessageDto(
     val display: Map<Int, String>? = null,
     val companionRevision: me.rerere.rikkihub.data.board.CompanionRevision? = null,
     val hasCodexDetails: Boolean = false,
+    val cliHistoryStatus: String? = null,
 )
 
 @Serializable
@@ -499,7 +500,15 @@ fun Conversation.toDto(
     workspaceCwdScoped = workspaceCwdScoped,
     folderId = folderId?.toString(),
     characterId = characterId?.toString(),
-    cliSession = cliSession,
+    cliSession = cliSession?.copy(
+        inheritedThoughtLevel = false,
+        localBinding = null,
+        historyLookup = false,
+        lastPromptTokens = null,
+        lastPromptModel = null,
+        lastProtection = null,
+        injectedWorldInfo = emptyMap(),
+    ),
     compression = compression,
     createAt = createAt.toEpochMilli(),
     updateAt = updateAt.toEpochMilli(),
@@ -571,4 +580,5 @@ fun UIMessage.toDto() = MessageDto(
     charts = WebChartProjection.chartsOf(this),
     companionRevision = me.rerere.rikkihub.data.board.CompanionRevision.of(this),
     hasCodexDetails = codex != null,
+    cliHistoryStatus = cliHistoryStatus,
 )

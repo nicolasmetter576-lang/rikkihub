@@ -70,8 +70,8 @@ internal class ContextRun(
     fun bind(messageId: String) = ContextJournal.bind(this, messageId)
     fun finish() = ContextJournal.finish(this)
 
-    fun usage(used: Long?, window: Long?, model: String?) =
-        ContextJournal.usage(conversationId, role, used, window, model, started)
+    fun usage(used: Long?, window: Long?, model: String?, threshold: Int? = null) =
+        ContextJournal.usage(conversationId, role, used, window, model, started, threshold)
 
     fun recordInput(message: UIMessage, draft: List<UIMessagePart>?) {
         val finalText = message.toRawText()
@@ -409,12 +409,14 @@ internal object ContextJournal {
         window: Long?,
         model: String?,
         started: Long = System.nanoTime(),
+        threshold: Int? = null,
     ) {
         if (!::root.isInitialized || role != "main" && role != "companion") return
         val key = "$conversationId/$role"
         val value = ContextMeter(
             used = used?.takeIf { it in 0..Int.MAX_VALUE }?.toInt(),
             window = window?.takeIf { it in 1..Int.MAX_VALUE }?.toInt(),
+            threshold = threshold,
             basis = "agy",
             model = model.orEmpty(),
         )

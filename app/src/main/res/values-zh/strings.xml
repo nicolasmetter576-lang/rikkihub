@@ -967,6 +967,10 @@
   <string name="cli_error_remote_workspace">直连电脑（远程 SSH）工作区不支持 CLI 模式，请退出 CLI 模式或切换为本地工作区。</string>
   <string name="cli_error_agent_missing">找不到这个 CLI 的配置</string>
   <string name="cli_error_busy">另一个 CLI 对话正在运行，等它结束再发送</string>
+  <string name="cli_choice_failed">CLI 未确认所选配置。请检查模型和思考档位后重试。</string>
+  <string name="cli_choice_level_adjusted">新模型不支持 %1$s，思考深度已调整为 %2$s。</string>
+  <string name="cli_choice_busy">请在当前任务结束后更改 CLI 选项。</string>
+  <string name="cli_choice_catalog_busy">另一条 CLI 会话仍在保留。请稍后刷新模型列表，或直接在当前会话中选择。</string>
   <string name="cli_error_message_too_long">这条消息太长，%1$s 收不下：约 %2$d token，单条上限约 %3$d（按 UTF-8 字节数 ÷ 3 估算，一个汉字约 1 个，三个英文字母约 1 个）。超出的部分会被它悄悄截掉，所以这次没有发送。请缩短，或者把长内容存成工作区里的文件，让它去读。</string>
   <string name="cli_error_turn_too_long">%1$s 收不下这一轮：系统提示加上这条消息约 %2$d token，上限约 %3$d（按 UTF-8 字节数 ÷ 3 估算）。发出去整轮都会失败，所以这次没有发送。请缩短助手的系统提示或提示词库条目，或者缩短这条消息。</string>
   <string name="cli_error_internal">%1$s 内部出错，这一轮没有完成（回复里以 ⚠ 开头的那一行是它的原话）。常见原因：系统提示或这条消息超过了它的上限、登录过期、网络或模型服务出错。可以重试；一直这样的话，在工作区终端里看它的日志（%2$s）。</string>
@@ -978,6 +982,7 @@
   <string name="cli_tool_denied">已拒绝</string>
   <string name="cli_tool_interrupted">CLI 会话已中断，请重新发送</string>
   <string name="cli_session_rebuilt">原 CLI 会话已丢失，已带上前文重新开始</string>
+  <string name="cli_continuity_no_room">无法同时放下本轮消息和此前对话。请缩短消息或选取需要的前文后再发送。</string>
   <string name="cli_compress_unsupported">当前 CLI 无法使用这项操作。请在工作区 CLI 面板查看支持的操作。</string>
   <string name="cli_compact_multiple">按当前长度预计需要 %1$d 次 agy 请求，会使用模型额度。继续生成分段摘要吗？</string>
   <string name="cli_compact_history_off">新会话需要读取摘要。请在设置 → 工作区 CLI 中开启“新会话附带之前的聊天”。</string>
@@ -1000,6 +1005,10 @@
   <string name="cli_mcp_http_hint">MCP 工具会桥接给支持 HTTP MCP 的 CLI 智能体</string>
   <string name="cli_error_curl_missing">工作区容器内未检测到 curl，无法启用 Antigravity 净化与安全守卫。请先打开终端安装 curl，或在 CLI 面板切换为「原始 agy」。</string>
   <string name="cli_shared_env_title">共享 CLI 运行环境（未绑工作区纯聊用）</string>
+  <string name="cli_agy_compact_title">Antigravity 自动压缩阈值</string>
+  <string name="cli_agy_compact_hint">设置达到多少词元时压缩前文，例如 %1$s。需 agy 1.5.32 或更高版本的 ACP，新进程生效，受模型实际窗口限制。留空使用默认值。</string>
+  <string name="cli_agy_compact_invalid">请填写有效的正整数、K/M 简写或百分比，不能超过上下文窗口。</string>
+  <string name="cli_agy_compact_existing">已保留原有自定义值</string>
   <string name="cli_shared_env_desc">纯聊会话仅借用 agy 运行环境，原工作区文件完全隔离不可见。</string>
   <string name="cli_history_title">新会话附带之前的聊天</string>
   <string name="cli_history_desc">CLI 会话重新开始时（首轮、重启、编辑、重新生成），让智能体去 /.antihistory 读之前的消息，短聊天直接附上。关掉后智能体只看到新消息，历史文件夹照常保留。</string>
@@ -1132,7 +1141,7 @@
   <string name="cli_agy_rebuild_reason_host">运行宿主已切换</string>
   <string name="cli_agy_rebuild_reason_gen">Linux 环境代数已变化</string>
   <string name="cli_agy_rebuild_reason_history">对话历史已变化</string>
-  <string name="cli_agy_rebuild_reason_mcp_cold">进程冷启动需重挂 MCP</string>
+  <string name="cli_agy_alignment_restore_pending">下次发送时会尝试恢复原会话</string>
   <string name="cli_agy_alignment_worldinfo_dedup">世界书动态触发 %1$d 条 · 本会话已去重跳过 %2$d 条</string>
   <string name="cli_agy_preview_frontmatter">主代理声明头（YAML Frontmatter）</string>
   <string name="cli_agy_preview_stable_chain">系统稳定提示词拼接链（%1$d 段 · %2$d 字）</string>
@@ -1856,6 +1865,11 @@
   <string name="chat_message_stop_reason_content_filter">输出被内容安全策略中断</string>
   <string name="chat_message_stop_reason_step_limit">已达最大工具调用步数，任务可能未完成</string>
   <string name="chat_message_stop_reason_incomplete">回复提前结束，可能未完成</string>
+  <string name="cli_history_status_restored">已在新 CLI 会话中附上前文。</string>
+  <string name="cli_history_status_partial">本次只带了部分前文。遗漏的内容可在下一条消息里引用。</string>
+  <string name="cli_history_status_disabled">按你的设置，新 CLI 会话未附上前文。</string>
+  <string name="cli_history_status_uncertain">结果尚未确认，重试前请先核对已有操作。</string>
+  <string name="cli_history_status_compressed">CLI 已压缩前文，摘要可能遗漏细节。</string>
   <string name="floating_chat_status_idle">空闲</string>
   <string name="floating_chat_open_blocked">系统拦截了从悬浮窗打开应用，请在系统设置中允许本应用「后台弹出界面」</string>
   <string name="floating_chat_cli_cmd_busy">请等待当前轮次完成后再执行 Shell 命令</string>

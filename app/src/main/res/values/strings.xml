@@ -967,6 +967,10 @@
   <string name="cli_error_remote_workspace">CLI mode is not supported for direct PC (remote SSH) workspaces. Exit CLI mode or switch to a local workspace.</string>
   <string name="cli_error_agent_missing">This CLI is no longer configured</string>
   <string name="cli_error_busy">Another CLI chat is running. Send again when it has finished.</string>
+  <string name="cli_choice_failed">The CLI did not confirm your selection. Check the model and thinking level and try again.</string>
+  <string name="cli_choice_level_adjusted">The new model does not support %1$s. Thinking level changed to %2$s.</string>
+  <string name="cli_choice_busy">Wait for this task to finish before changing CLI options.</string>
+  <string name="cli_choice_catalog_busy">Another CLI session is still open. Refresh the model list later or select a model in that session.</string>
   <string name="cli_error_message_too_long">This message is too long for %1$s: about %2$d tokens, and one message holds about %3$d (counted as UTF-8 bytes ÷ 3, so a Chinese character is about one token and three English letters are about one). It would cut off the rest without saying so, so nothing was sent. Shorten it, or save the long part as a file in the workspace and ask it to read the file.</string>
   <string name="cli_error_turn_too_long">%1$s cannot take this turn: its system prompt and this message come to about %2$d tokens, and it holds about %3$d (counted as UTF-8 bytes ÷ 3). It would fail the whole turn, so nothing was sent. Shorten the assistant\'s system prompt or prompt library entries, or this message.</string>
   <string name="cli_error_internal">%1$s failed inside and did not finish this turn (the line starting with ⚠ in the reply is its own message). Common causes: its system prompt or this message is over its limit, its sign-in has expired, or the network or model service had an error. Try again; if it keeps happening, check its log in the workspace terminal (%2$s).</string>
@@ -978,6 +982,7 @@
   <string name="cli_tool_denied">Denied</string>
   <string name="cli_tool_interrupted">The CLI session was interrupted. Send your message again.</string>
   <string name="cli_session_rebuilt">The CLI\'s own session was lost; a new one started with the earlier messages.</string>
+  <string name="cli_continuity_no_room">Not enough room for the previous exchange. Shorten the message or choose earlier text before sending.</string>
   <string name="cli_compress_unsupported">This action is unavailable for this CLI. Check Workspace CLI for supported actions.</string>
   <string name="cli_compact_multiple">Summarizing in sections will use model quota. Estimated agy requests: %1$d. Continue?</string>
   <string name="cli_compact_history_off">Enable previous chat history for new sessions in Settings → Workspace CLI so the next session can read the summary.</string>
@@ -1000,6 +1005,10 @@
   <string name="cli_mcp_http_hint">MCP tools are bridged to CLI agents that support HTTP MCP</string>
   <string name="cli_error_curl_missing">curl is not installed in this workspace container, which is required for the Antigravity guard bridge. Open the terminal to install curl, or switch to Raw agy in the CLI panel.</string>
   <string name="cli_shared_env_title">Shared CLI runtime (pure chat)</string>
+  <string name="cli_agy_compact_title">Antigravity auto-compaction threshold</string>
+  <string name="cli_agy_compact_hint">Enter a token count or percentage, e.g. %1$s. Requires agy ACP 1.5.32 or later. Applies to new processes within the model’s actual context window. Leave blank for the default.</string>
+  <string name="cli_agy_compact_invalid">Enter a positive token count, K/M value or percentage within the context window.</string>
+  <string name="cli_agy_compact_existing">Previous custom value retained</string>
   <string name="cli_shared_env_desc">Pure-chat sessions borrow only the agy runtime; workspace files stay completely isolated and invisible.</string>
   <string name="cli_history_title">Give new sessions the earlier chat</string>
   <string name="cli_history_desc">When a CLI session starts over (first turn, restart, edit, regenerate), the agent is told to read the earlier messages from /.antihistory, or gets short chats inline. Off: the agent sees only the new message; the history folder is still kept.</string>
@@ -1132,7 +1141,7 @@
   <string name="cli_agy_rebuild_reason_host">Workspace host changed</string>
   <string name="cli_agy_rebuild_reason_gen">Linux runtime generation changed</string>
   <string name="cli_agy_rebuild_reason_history">Message history changed</string>
-  <string name="cli_agy_rebuild_reason_mcp_cold">Cold process requires MCP re-bind</string>
+  <string name="cli_agy_alignment_restore_pending">The next message will try to resume this session</string>
   <string name="cli_agy_alignment_worldinfo_dedup">Dynamic WorldInfo: %1$d matched · %2$d deduplicated in session</string>
   <string name="cli_agy_preview_frontmatter">Agent frontmatter (YAML)</string>
   <string name="cli_agy_preview_stable_chain">Stable prompt chain (%1$d segments · %2$d chars)</string>
@@ -1865,6 +1874,11 @@
   <string name="chat_message_stop_reason_content_filter">Output stopped by content filter</string>
   <string name="chat_message_stop_reason_step_limit">Maximum tool-call steps reached; task may be incomplete</string>
   <string name="chat_message_stop_reason_incomplete">Response ended early and may be incomplete</string>
+  <string name="cli_history_status_restored">Included earlier messages in the new CLI session.</string>
+  <string name="cli_history_status_partial">Only part of the earlier conversation was included. Quote missing details in your next message.</string>
+  <string name="cli_history_status_disabled">Earlier messages were left out of the new CLI session by your settings.</string>
+  <string name="cli_history_status_uncertain">The result is unconfirmed. Check for changes before trying again.</string>
+  <string name="cli_history_status_compressed">The CLI summarized earlier messages. Some details may be missing.</string>
   <string name="floating_chat_status_idle">Idle</string>
   <string name="floating_chat_open_blocked">The system blocked opening the app from the floating window. Allow this app to open windows while in the background in system settings</string>
   <string name="floating_chat_cli_cmd_busy">Wait for the current turn to finish before running a shell command</string>

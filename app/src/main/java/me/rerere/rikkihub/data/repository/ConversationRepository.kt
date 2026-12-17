@@ -40,7 +40,8 @@ import me.rerere.rikkihub.data.db.dao.MessageNodeDAO
 import me.rerere.rikkihub.data.db.entity.AttachmentRetentionEntity
 import me.rerere.rikkihub.data.db.entity.ConversationEntity
 import me.rerere.rikkihub.data.db.entity.MessageNodeEntity
-import me.rerere.rikkihub.data.db.entity.MessageNodeJson
+import me.rerere.rikkihub.data.db.entity.decodeStoredMessages
+import me.rerere.rikkihub.data.db.entity.encodeStoredMessages
 import me.rerere.rikkihub.data.db.entity.OperationReceiptEntity
 import me.rerere.rikkihub.data.files.FileFolders
 import me.rerere.rikkihub.data.files.FilesManager
@@ -190,7 +191,7 @@ class ConversationRepository(
     // Check all candidates, not only the selected branch. Only decode rows containing the serialized state.
     internal suspend fun hasStoredPendingApprovals(id: Uuid): Boolean =
         messageNodeDAO.findNodesContaining(id.toString(), "\"pending\"").any { node ->
-            JsonInstant.decodeFromString<List<UIMessage>>(node.messages).any { message ->
+            decodeStoredMessages(node.messages).any { message ->
                 message.parts.any { it is UIMessagePart.Tool && it.isPending }
             }
         }
@@ -205,7 +206,7 @@ class ConversationRepository(
         if (entity.deletedAt != null) return messageIds.associateWith { MessagePresence.HIDDEN }
         return messageIds.associateWith { messageId ->
             messageNodeDAO.findNodesContaining(conversationId.toString(), messageId.toString()).firstNotNullOfOrNull { node ->
-                val messages = runCatching { JsonInstant.decodeFromString<List<UIMessage>>(node.messages) }.getOrNull() ?: return@firstNotNullOfOrNull null
+                val messages = runCatching { decodeStoredMessages(node.messages) }.getOrNull() ?: return@firstNotNullOfOrNull null
                 val index = messages.indexOfFirst { it.id == messageId }
                 when {
                     index < 0 -> null
@@ -838,7 +839,7 @@ class ConversationRepository(
                         // 另一个读者仍可能持有等值副本。弱引用失效不能让未改动的旧大节点重新走写入预算。
                         val previousMessages = prev?.let { signature ->
                             signature.messages.get() ?: messageNodeDAO.getNodeById(conversationId, nodeId)
-                                ?.let { JsonInstant.decodeFromString<List<UIMessage>>(it.messages) }
+                                ?.let { decodeStoredMessages(it.messages) }
                         }
                         if (prev != null && (previousMessages === node.messages || previousMessages == node.messages)) {
                             val moved = prev.nodeIndex != index || prev.selectIndex != node.selectIndex
@@ -1373,7 +1374,7 @@ class ConversationRepository(
         val rows = messageNodeDAO.getNodesByIds(hits.map { it.nodeId }.distinct()).associateBy { it.id }
         return hits.filter { hit ->
             val row = rows[hit.nodeId]?.takeIf { it.conversationId == hit.conversationId } ?: return@filter false
-            val message = MessageNodeJson.decodeFromString<List<UIMessage>>(row.messages)
+            val message = decodeStoredMessages(row.messages)
                 .firstOrNull { it.id.toString() == hit.messageId } ?: return@filter false
             when {
                 message.parts.any { it.isProjectPart() } -> false
@@ -1732,6 +1733,18 @@ class ConversationRepository(
         )
     }
 
+    internal suspend fun updateCliSessionIfCurrent(current: Conversation, cli: me.rerere.rikkihub.data.cli.ConversationCliSession?): Long {
+        if (current.newConversation && current.revision == 0L && currentVersion(current.id) == null) return current.revision
+        val updated = conversationDAO.updateCliSessionIfCurrent(
+            id = current.id.toString(),
+            cliSession = cli?.let { JsonInstant.encodeToString(it) }.orEmpty(),
+            expectedRevision = current.revision,
+            expectedGeneration = current.generation,
+        )
+        if (updated != 1) throw MutationConflictException("Conversation ${current.id} changed or was deleted")
+        return current.revision + 1
+    }
+
     private fun conversationSummaryToConversation(entity: LightConversationEntity): Conversation {
         return Conversation(
             id = Uuid.parse(entity.id),
@@ -1900,7 +1913,7 @@ class ConversationRepository(
         val batch = NodeBatch(messageNodeDAO::insertAll)
         nodes.forEachIndexed { index, node ->
             val id = node.id.toString()
-            val json = MessageNodeJson.encodeToString(node.messages)
+            val json = encodeStoredMessages(node.messages, CodemodeRunLogStore.MAX_NODE_UTF8_BYTES)
             batch.add(MessageNodeEntity(id, conversationId, index, json, node.selectIndex))
             signatures[id] = PersistedNodeSig(index, node.selectIndex, node.messages)
         }
@@ -2271,7 +2284,7 @@ internal fun decodeNodeOrSkip(
     favoriteNodeIds: Set<Uuid>,
     onSkip: (Throwable) -> Unit,
 ): MessageNode? = try {
-    val messages = JsonInstant.decodeFromString<List<UIMessage>>(entity.messages)
+    val messages = decodeStoredMessages(entity.messages)
     val nodeId = Uuid.parse(entity.id)
     MessageNode(
         id = nodeId,

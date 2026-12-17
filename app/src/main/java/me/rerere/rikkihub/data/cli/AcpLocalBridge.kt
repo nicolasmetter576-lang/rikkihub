@@ -112,8 +112,9 @@ data class ActiveTurnContext(
     val onMcpResponse: ((String, JsonObject, JsonObject) -> Unit)? = null,
     val sessionId: (() -> String?)? = guardContext?.currentAcpSessionIdProvider,
     val recordContext: CoroutineContext = EmptyCoroutineContext,
+    val allowExecution: Boolean = true,
 ) {
-    internal fun idle() = ActiveTurnContext(guardContext = guardContext?.let { guard ->
+    internal fun idle() = ActiveTurnContext(allowExecution = false, guardContext = guardContext?.let { guard ->
         // A Map.keys view would retain the tools, their callbacks and the turn's full history.
         guard.copy(turnKey = null, allowedMcpToolNames = guard.allowedMcpToolNames.toSet())
     })
@@ -334,7 +335,7 @@ class AcpLocalBridge(
         fun matchesTurn() = source.epoch < arrival && source.job.isActive && if (route == null) {
             source === activeTurn && (bound == null || !sessionId.isNullOrBlank() && sessionId == bound())
         } else source === route.turn && hookRoutes[sessionId] === route
-        if (!matchesTurn()) {
+        if (!matchesTurn() || !source.context.allowExecution && event != "SessionStart") {
             call.respondJson(if (event == "PreToolUse") buildJsonObject {
                 put("decision", "deny")
                 put("reason", "此调用不属于当前会话。")
@@ -345,11 +346,18 @@ class AcpLocalBridge(
             call.respondJson(buildJsonObject { put("decision", "deny"); put("reason", "自动续写期间仅可接续正文。") })
             return
         }
+        if (event == "PreToolUse" && source.context.recordContext[WorkRun]?.awaitingOriginal == true &&
+            payload.obj("toolCall")?.str("name") != "read_file"
+        ) {
+            call.respondJson(buildJsonObject { put("decision", "deny"); put("reason", "请先完整读取本次转交的原文。") })
+            return
+        }
         val active = source.context.owner?.isActive == true
         if (event == "PreInvocation" || event == "PostToolUse" || event == "Stop") {
             if (active && event == "PostToolUse" && ctx != null) {
                 val work = source.context.recordContext[WorkRun]
                 work?.files?.nativeResult(ctx, payload)
+                work?.observeAgyRead(payload)
                 payload.obj("toolCall")?.str("id")?.let { id ->
                     val ok = payload.str("error") == ""
                     work?.endNative(id, if (ok) WorkStage.PROCESSED else WorkStage.UNKNOWN)
@@ -493,6 +501,8 @@ class AcpLocalBridge(
 
     private suspend fun handleToolsCall(id: JsonElement, params: JsonObject, turn: Turn): JsonObject {
         val ctx = turn.context
+        if (!ctx.allowExecution) return toolError(id, "The session is not accepting tool calls.")
+        if (ctx.recordContext[WorkRun]?.awaitingOriginal == true) return toolError(id, "Read the forwarded document in full first.")
         if (ctx.recordContext[WorkRun]?.continuingText == true) return toolError(id, "Text continuation cannot call tools.")
         val requestedName = params.str("name") ?: return jsonRpcError(id, -32602, "Missing tool name")
         val target = ctx.exposedTools[requestedName]?.takeIf { it.current() }
@@ -729,35 +739,44 @@ class AcpLocalBridge(
             )
         }
 
-        /** Read-only `rk__history_read` tool mounted ONLY when Track 2 inline history truncated middle messages. */
-        fun buildHistoryReadTool(entries: List<CliPrompts.TranscriptEntry>): BridgeTool.Native = BridgeTool.Native(
-            rawName = "history_read",
-            description = "Read omitted earlier messages of this conversation by 1-based message number range.",
-            inputSchema = InputSchema.Obj(
-                properties = buildJsonObject {
-                    putJsonObject("fromIndex") {
-                        put("type", "integer")
-                        put("description", "1-based start message number (inclusive)")
-                    }
-                    putJsonObject("toIndex") {
-                        put("type", "integer")
-                        put("description", "1-based end message number (inclusive)")
-                    }
-                    putJsonObject("maxChars") {
-                        put("type", "integer")
-                        put("description", "Optional maximum characters to return (default 24000)")
-                    }
+        /** Each registration is bound to this turn's authorized transcript. */
+        fun buildHistoryReadTool(entries: List<CliPrompts.TranscriptEntry>): BridgeTool.Native {
+            val snapshot = Uuid.random().toString()
+            return BridgeTool.Native(
+                rawName = "history_read",
+                description = "Read omitted earlier messages of this conversation by 1-based message number range.",
+                inputSchema = InputSchema.Obj(
+                    properties = buildJsonObject {
+                        putJsonObject("fromIndex") {
+                            put("type", "integer")
+                            put("description", "1-based start message number (inclusive)")
+                        }
+                        putJsonObject("toIndex") {
+                            put("type", "integer")
+                            put("description", "1-based end message number (inclusive)")
+                        }
+                        putJsonObject("maxChars") {
+                            put("type", "integer")
+                            put("description", "Optional maximum characters to return (default 24000)")
+                        }
+                        putJsonObject("cursor") {
+                            put("type", "string")
+                            put("description", "Continue the same range using the cursor returned by the previous page.")
+                        }
+                    },
+                    required = listOf("fromIndex", "toIndex"),
+                ),
+                needsApproval = false,
+                execute = { args ->
+                    val from = (args["fromIndex"] as? JsonPrimitive)?.intOrNull ?: 1
+                    val to = (args["toIndex"] as? JsonPrimitive)?.intOrNull ?: entries.size
+                    val maxChars = (args["maxChars"] as? JsonPrimitive)?.intOrNull ?: 24_000
+                    val cursor = args["cursor"]?.let { (it as? JsonPrimitive)?.content.orEmpty() }
+                    val text = CliHistory.readTranscriptRange(entries, from, to, maxChars, cursor, snapshot)
+                    listOf(UIMessagePart.Text(text))
                 },
-                required = listOf("fromIndex", "toIndex"),
-            ),
-            needsApproval = false,
-            execute = { args ->
-                val from = (args["fromIndex"] as? JsonPrimitive)?.intOrNull ?: 1
-                val to = (args["toIndex"] as? JsonPrimitive)?.intOrNull ?: entries.size
-                val maxChars = (args["maxChars"] as? JsonPrimitive)?.intOrNull ?: 24_000
-                listOf(UIMessagePart.Text(CliHistory.readTranscriptRange(entries, from, to, maxChars)))
-            },
-        )
+            )
+        }
 
         private val collaborationBriefs = mapOf(
             BuiltinToolIds.COMPANION_REQUEST to "Ask your assistant. sync waits for this reply. async (default) runs in background.",

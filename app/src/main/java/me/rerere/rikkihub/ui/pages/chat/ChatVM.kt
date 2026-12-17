@@ -613,58 +613,45 @@ class ChatVM internal constructor(
         return newId
     }
 
-    fun setCliPermissionMode(mode: me.rerere.rikkihub.data.cli.CliPermissionMode) {
-        viewModelScope.launch { chatService.setCliPermissionMode(_conversationId, mode) }
-    }
-
-    fun exitCliToOrdinaryChat() {
-        viewModelScope.launch { chatService.exitCliToOrdinaryChat(_conversationId) }
-    }
-
-    fun setCliConfigOption(configId: String, value: String) {
+    private fun changeCliOption(change: suspend (Uuid) -> Unit) {
+        val id = _conversationId
         viewModelScope.launch {
-            runCatching { chatService.setCliConfigOption(_conversationId, configId, value) }
-                .onFailure { chatService.addError(it, _conversationId) }
+            try {
+                change(id)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                val failure = when (error) {
+                    is ConversationBusyException -> IllegalStateException(context.getString(R.string.cli_choice_busy), error)
+                    is me.rerere.rikkihub.data.mutation.MutationConflictException ->
+                        IllegalStateException(context.getString(R.string.cli_choice_failed), error)
+                    else -> error
+                }
+                chatService.addError(failure, id, title = context.getString(R.string.error_title_cli), affectsReply = false)
+            }
         }
     }
 
-    fun setCliModel(modelId: String) {
-        viewModelScope.launch {
-            runCatching { chatService.setCliModel(_conversationId, modelId) }.onFailure { chatService.addError(it, _conversationId) }
-        }
-    }
+    fun setCliPermissionMode(mode: me.rerere.rikkihub.data.cli.CliPermissionMode) =
+        changeCliOption { chatService.setCliPermissionMode(it, mode) }
 
-    fun setCliMode(modeId: String) {
-        viewModelScope.launch {
-            runCatching { chatService.setCliMode(_conversationId, modeId) }.onFailure { chatService.addError(it, _conversationId) }
-        }
-    }
+    fun exitCliToOrdinaryChat() = changeCliOption { chatService.exitCliToOrdinaryChat(it) }
 
-    fun setCliProfileMode(mode: me.rerere.rikkihub.data.cli.AgyProfileMode) {
-        viewModelScope.launch {
-            runCatching { chatService.setCliProfileOptions(_conversationId, profileMode = mode) }
-                .onFailure { chatService.addError(it, _conversationId, title = context.getString(me.rerere.rikkihub.R.string.error_title_cli)) }
-        }
-    }
+    fun setCliConfigOption(configId: String, value: String) =
+        changeCliOption { chatService.setCliConfigOption(it, configId, value) }
 
-    fun setCliWorkspaceAgent(name: String?) {
-        viewModelScope.launch {
-            runCatching {
-                chatService.setCliProfileOptions(
-                    _conversationId,
-                    workspaceAgentName = name,
-                    clearWorkspaceAgentName = name == null,
-                )
-            }.onFailure { chatService.addError(it, _conversationId, title = context.getString(me.rerere.rikkihub.R.string.error_title_cli)) }
-        }
-    }
+    fun setCliModel(modelId: String) = changeCliOption { chatService.setCliModel(it, modelId) }
 
-    fun setCliReplaceWorkspaceAgentBody(replace: Boolean) {
-        viewModelScope.launch {
-            runCatching { chatService.setCliProfileOptions(_conversationId, replaceWorkspaceAgentBody = replace) }
-                .onFailure { chatService.addError(it, _conversationId, title = context.getString(me.rerere.rikkihub.R.string.error_title_cli)) }
-        }
-    }
+    fun setCliMode(modeId: String) = changeCliOption { chatService.setCliMode(it, modeId) }
+
+    fun setCliProfileMode(mode: AgyProfileMode) =
+        changeCliOption { chatService.setCliProfileOptions(it, profileMode = mode) }
+
+    fun setCliWorkspaceAgent(name: String?) =
+        changeCliOption { chatService.setCliProfileOptions(it, workspaceAgentName = name, clearWorkspaceAgentName = name == null) }
+
+    fun setCliReplaceWorkspaceAgentBody(replace: Boolean) =
+        changeCliOption { chatService.setCliProfileOptions(it, replaceWorkspaceAgentBody = replace) }
 
     suspend fun buildAgyContextPreview() = chatService.buildAgyContextPreview(_conversationId)
 

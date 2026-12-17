@@ -35,6 +35,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
 import me.rerere.ai.ui.isEmptyInputMessage
 import me.rerere.rikkihub.data.cli.AcpRuntimeInfo
 import me.rerere.rikkihub.data.cli.AcpSessionManager
@@ -896,6 +897,9 @@ fun Route.conversationRoutes(
                     hasWorkspaceAgentName = hasWorkspaceAgentName,
                     workspaceAgentName = workspaceAgentName,
                     replaceWorkspaceAgentBody = replaceWorkspaceAgentBody,
+                    expectedRevision = body["expectedRevision"]?.takeUnless { it is JsonNull }?.let {
+                        it.jsonPrimitive.longOrNull ?: throw BadRequestException("Invalid expectedRevision")
+                    },
                 )
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
@@ -934,7 +938,7 @@ fun Route.conversationRoutes(
                         workspaceMainAgents = preview.workspaceMainAgents,
                         workspaceSubagents = preview.workspaceSubagents,
                         projectedSubagentPresets = preview.projectedSubagentPresets,
-                        runtimeAlignment = preview.runtimeAlignment,
+                        runtimeAlignment = preview.runtimeAlignment.copy(acpSessionId = null, activeSessionId = null),
                         subagentProjectionIssues = preview.subagentProjectionIssues,
                         controlledSpecialists = preview.controlledSpecialists,
                         specialistUnavailable = preview.specialistUnavailable,
@@ -942,7 +946,7 @@ fun Route.conversationRoutes(
                         companionMode = preview.companionMode,
                         companionName = preview.companionName,
                     ),
-                    trace = if (full) trace else trace.copy(steps = emptyList(), timeline = emptyList()),
+                    trace = if (full) trace else trace.copy(sessionId = null, steps = emptyList(), timeline = emptyList()),
                     limited = !full,
                 ),
             )
@@ -1043,10 +1047,16 @@ fun Route.conversationRoutes(
             call.respond(cliRuntime(id))
         }
 
+        fun cliOptionsBusy(id: Uuid): Boolean = when (chatService.managementBusyReason(id)) {
+            null -> false
+            "QUEUED_MESSAGES" -> chatService.getMessageQueueStateIfLoaded(id)?.paused != true
+            else -> true
+        }
+
         post("/{id}/cli/catalog") {
             requireCliControlAllowed(resolveAuthConfig())
             val id = call.parameters["id"].toUuid("conversation id")
-            if (chatService.managementBusyReason(id) != null) throw ConflictException("Conversation is busy")
+            if (cliOptionsBusy(id)) throw ConflictException("Conversation is busy")
             val conversation = cliConversation(id)
             val cli = conversation.cliSession ?: throw ConflictException("CLI session changed")
             val host = cliHost(conversation) ?: throw ConflictException("No CLI runtime available")
@@ -1067,7 +1077,7 @@ fun Route.conversationRoutes(
             chatService.initializeConversation(id)
             val snapshot = cliRuntime(id)
             if (snapshot.agentId != request.agentId || snapshot.revision != request.expectedRevision ||
-                snapshot.busy || chatService.managementBusyReason(id) != null
+                snapshot.busy || cliOptionsBusy(id)
             ) {
                 throw ConflictException("CLI session changed or busy")
             }
@@ -1079,10 +1089,14 @@ fun Route.conversationRoutes(
                 else -> throw BadRequestException("Invalid option kind")
             }
             if (options == null || options.none { it.id == request.value }) throw ConflictException("CLI option changed")
-            when (request.kind) {
-                "config" -> chatService.setCliConfigOption(id, request.optionId, request.value)
-                "model" -> chatService.setCliModel(id, request.value)
-                "mode" -> chatService.setCliMode(id, request.value)
+            try {
+                when (request.kind) {
+                    "config" -> chatService.setCliConfigOption(id, request.optionId, request.value, request.expectedRevision, request.agentId)
+                    "model" -> chatService.setCliModel(id, request.value, request.expectedRevision, request.agentId)
+                    "mode" -> chatService.setCliMode(id, request.value, request.expectedRevision, request.agentId)
+                }
+            } catch (_: IllegalArgumentException) {
+                throw ConflictException("CLI option unavailable")
             }
             call.respond(cliRuntime(id))
         }
@@ -1706,9 +1720,9 @@ private fun AcpRuntimeInfo.toDto(): CliRuntimeInfoDto = CliRuntimeInfoDto(
         )
     },
     models = models.map { CliChoiceDto(it.id, it.name, it.description) },
-    currentModelId = currentModelId,
+    currentModelId = effectiveModelId,
     modes = modes.map { CliChoiceDto(it.id, it.name, it.description) },
-    currentModeId = currentModeId,
+    currentModeId = configOptions.firstOrNull { it.category == "mode" }?.currentValue ?: currentModeId,
     commands = commands.map { CliCommandDto(it.name, it.description, it.inputHint) },
     commandsReady = commandsReady,
     usedTokens = usedTokens,

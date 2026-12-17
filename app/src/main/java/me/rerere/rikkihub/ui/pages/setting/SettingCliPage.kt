@@ -283,6 +283,69 @@ fun SettingCliPage(vm: SettingVM = koinViewModel()) {
                         }
                     }
 
+                    formItem(
+                        headlineContent = { Text(stringResource(R.string.cli_agy_compact_title)) },
+                        supportingContent = {
+                            Text(stringResource(R.string.cli_agy_compact_hint, "700000 / 800K / 0.5M / 80%"))
+                        },
+                        searchKey = R.string.cli_agy_compact_title,
+                    ) {
+                        val stored = settings.builtInCliEnvOverrides.firstOrNull { it.id == CliAgent.AGY }
+                            ?.envVars?.lastOrNull { it.name == CliAgent.AGY_COMPACT_OVERRIDE }?.value
+                        val initial = stored?.trim()?.takeIf { CliAgent.parseAgyCompactThreshold(it) != null }.orEmpty()
+                        var text by remember(stored) { mutableStateOf(initial) }
+                        val value = text.trim()
+                        val invalid = value.isNotEmpty() && CliAgent.parseAgyCompactThreshold(value) == null
+                        fun save(threshold: String) {
+                            vm.updateSettings { latest ->
+                                latest.editBuiltInEnv(CliAgent.AGY) { env ->
+                                    val others = env.filterNot { it.name == CliAgent.AGY_COMPACT_OVERRIDE }
+                                    if (threshold.isEmpty()) others else others + CustomHeader(CliAgent.AGY_COMPACT_OVERRIDE, threshold)
+                                }
+                            }
+                        }
+                        OutlinedTextField(
+                            value = text,
+                            onValueChange = { text = it },
+                            placeholder = {
+                                Text(stringResource(if (!stored.isNullOrBlank() && initial.isEmpty()) {
+                                    R.string.cli_agy_compact_existing
+                                } else R.string.cli_option_follow_cli_default))
+                            },
+                            singleLine = true,
+                            isError = invalid,
+                            textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
+                            modifier = Modifier.fillMaxWidth().testTag("cli_agy_compact"),
+                        )
+                        if (invalid) Text(
+                            text = stringResource(R.string.cli_agy_compact_invalid),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                            if (stored != null || text.isNotEmpty()) {
+                                TextButton(
+                                    onClick = {
+                                        text = ""
+                                        if (stored != null) save("")
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                    modifier = Modifier.heightIn(min = 28.dp).testTag("cli_agy_compact_default"),
+                                ) {
+                                    Text(stringResource(R.string.tavern_note_use_default), style = MaterialTheme.typography.labelMedium)
+                                }
+                            }
+                            TextButton(
+                                enabled = !invalid && value != initial,
+                                onClick = { save(value) },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                modifier = Modifier.heightIn(min = 28.dp).testTag("cli_agy_compact_save"),
+                            ) {
+                                Text(stringResource(R.string.chat_page_save), style = MaterialTheme.typography.labelMedium)
+                            }
+                        }
+                    }
+
                     switchItem(
                         checked = settings.cliHistoryPrompt.enabled,
                         onCheckedChange = { enabled ->
@@ -561,7 +624,10 @@ fun SettingCliPage(vm: SettingVM = koinViewModel()) {
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             CliAgent.BUILT_IN.forEach { agent ->
                                 val stored = settings.builtInCliEnvOverrides.firstOrNull { it.id == agent.id }?.envVars.orEmpty()
-                                var text by remember(agent.id, stored) { mutableStateOf(cliEnvText(stored)) }
+                                val editable = if (agent.id == CliAgent.AGY) {
+                                    stored.filterNot { it.name == CliAgent.AGY_COMPACT_OVERRIDE }
+                                } else stored
+                                var text by remember(agent.id, editable) { mutableStateOf(cliEnvText(editable)) }
                                 OutlinedTextField(
                                     value = text,
                                     onValueChange = { text = it },
@@ -577,10 +643,14 @@ fun SettingCliPage(vm: SettingVM = koinViewModel()) {
                                         onClick = {
                                             val vars = parseCliEnv(text)
                                             vm.updateSettings { current ->
-                                                current.copy(
-                                                    builtInCliEnvOverrides = current.builtInCliEnvOverrides.filter { it.id != agent.id } +
-                                                        listOfNotNull(CliEnvOverride(agent.id, vars).takeIf { vars.isNotEmpty() }),
-                                                )
+                                                current.editBuiltInEnv(agent.id) { latest ->
+                                                    if (agent.id == CliAgent.AGY && vars.none { it.name == CliAgent.AGY_COMPACT_OVERRIDE }) {
+                                                        vars + latest.filter { it.name == CliAgent.AGY_COMPACT_OVERRIDE }
+                                                    } else vars
+                                                }
+                                            }
+                                            if (agent.id == CliAgent.AGY && vars.any { it.name == CliAgent.AGY_COMPACT_OVERRIDE }) {
+                                                text = cliEnvText(vars.filterNot { it.name == CliAgent.AGY_COMPACT_OVERRIDE })
                                             }
                                         },
                                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
@@ -691,6 +761,14 @@ internal fun upsertCliAgentDefault(
     val updated = transform(existing)
     val others = current.filterNot { it.id == agentId }
     return if (updated.isEmpty) others else others + updated
+}
+
+private fun Settings.editBuiltInEnv(agentId: String, edit: (List<CustomHeader>) -> List<CustomHeader>): Settings {
+    val vars = edit(builtInCliEnvOverrides.firstOrNull { it.id == agentId }?.envVars.orEmpty())
+    return copy(
+        builtInCliEnvOverrides = builtInCliEnvOverrides.filterNot { it.id == agentId } +
+            listOfNotNull(CliEnvOverride(agentId, vars).takeIf { vars.isNotEmpty() }),
+    )
 }
 
 private fun cliEnvText(vars: List<CustomHeader>): String = vars.joinToString("\n") { "${it.name}=${it.value}" }

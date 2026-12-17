@@ -965,6 +965,10 @@
   <string name="cli_error_remote_workspace">Режим CLI не поддерживается для удалённых SSH-рабочих пространств. Выйдите из режима CLI или переключитесь на локальное рабочее пространство.</string>
   <string name="cli_error_agent_missing">Этот CLI больше не настроен</string>
   <string name="cli_error_busy">Сейчас работает другой чат CLI. Отправьте снова, когда он закончит.</string>
+  <string name="cli_choice_failed">CLI не подтвердил выбор. Проверьте модель и уровень рассуждения и повторите попытку.</string>
+  <string name="cli_choice_level_adjusted">Новая модель не поддерживает %1$s. Уровень рассуждения изменён на %2$s.</string>
+  <string name="cli_choice_busy">Дождитесь завершения задачи, прежде чем менять параметры CLI.</string>
+  <string name="cli_choice_catalog_busy">Другой сеанс CLI ещё открыт. Обновите список моделей позже или выберите модель в том сеансе.</string>
   <string name="cli_error_message_too_long">Сообщение слишком длинное для %1$s: около %2$d токенов, а одно сообщение вмещает около %3$d (считается как байты UTF-8 ÷ 3: китайский иероглиф — примерно один токен, три латинские буквы — примерно один). Остальное было бы молча обрезано, поэтому ничего не отправлено. Сократите сообщение или сохраните длинную часть в файл в рабочем пространстве и попросите его прочитать.</string>
   <string name="cli_error_turn_too_long">%1$s не может принять этот ход: системный промпт и это сообщение вместе — около %2$d токенов, а вмещается около %3$d (считается как байты UTF-8 ÷ 3). Весь ход завершился бы ошибкой, поэтому ничего не отправлено. Сократите системный промпт ассистента или записи библиотеки промптов либо это сообщение.</string>
   <string name="cli_error_internal">%1$s завершился внутренней ошибкой и не закончил этот ход (строка с ⚠ в ответе — его собственное сообщение). Частые причины: системный промпт или это сообщение превышает лимит, истёк вход, ошибка сети или сервиса модели. Попробуйте ещё раз; если повторяется, посмотрите его журнал в терминале рабочего пространства (%2$s).</string>
@@ -976,6 +980,7 @@
   <string name="cli_tool_denied">Отклонено</string>
   <string name="cli_tool_interrupted">Сеанс CLI прерван. Отправьте сообщение ещё раз.</string>
   <string name="cli_session_rebuilt">Сеанс на стороне CLI потерян; начат новый с прежними сообщениями.</string>
+  <string name="cli_continuity_no_room">Не хватает места для предыдущего диалога. Сократите сообщение или выберите нужный текст.</string>
   <string name="cli_compress_unsupported">Эта операция недоступна для выбранного CLI. Доступные действия указаны на панели CLI рабочего пространства.</string>
   <string name="cli_compact_multiple">Сводка по частям потребует примерно %1$d запросов agy и расходует квоту модели. Продолжить?</string>
   <string name="cli_compact_history_off">Чтобы новый сеанс прочёл сводку, включите передачу истории в настройках CLI рабочего пространства.</string>
@@ -998,6 +1003,10 @@
   <string name="cli_mcp_http_hint">Инструменты MCP передаются через мост CLI-агентам с поддержкой HTTP MCP</string>
   <string name="cli_error_curl_missing">В контейнере рабочей области не найден curl, необходимый для защиты Antigravity. Установите curl через терминал или переключитесь на «Исходный agy» в панели CLI.</string>
   <string name="cli_shared_env_title">Общая среда CLI (чистый чат)</string>
+  <string name="cli_agy_compact_title">Порог автосжатия Antigravity</string>
+  <string name="cli_agy_compact_hint">Введите число токенов или процент, например %1$s. Требуется agy ACP 1.5.32 или новее. Действует в новых процессах в пределах фактического окна модели. Пустое поле возвращает значение по умолчанию.</string>
+  <string name="cli_agy_compact_invalid">Укажите положительное целое число, запись с K/M или процент в пределах окна контекста.</string>
+  <string name="cli_agy_compact_existing">Сохранено прежнее значение</string>
   <string name="cli_shared_env_desc">Сессии чистого чата используют только среду agy; файлы рабочей области полностью изолированы.</string>
   <string name="cli_history_title">Передавать новым сеансам прежний чат</string>
   <string name="cli_history_desc">Когда сеанс CLI начинается заново (первый ход, перезапуск, правка, повторная генерация), агенту предлагается прочитать прежние сообщения из /.antihistory, а короткий чат передаётся сразу. Выкл.: агент видит только новое сообщение; папка истории сохраняется.</string>
@@ -1130,7 +1139,7 @@
   <string name="cli_agy_rebuild_reason_host">Сменился хост рабочей области</string>
   <string name="cli_agy_rebuild_reason_gen">Изменилось поколение Linux-среды</string>
   <string name="cli_agy_rebuild_reason_history">История сообщений изменилась</string>
-  <string name="cli_agy_rebuild_reason_mcp_cold">Холодный старт требует переподключения MCP</string>
+  <string name="cli_agy_alignment_restore_pending">При следующей отправке приложение попробует возобновить сеанс</string>
   <string name="cli_agy_alignment_worldinfo_dedup">Динамическая WorldInfo: %1$d совпадений · %2$d пропущено как дубликаты</string>
   <string name="cli_agy_preview_frontmatter">Заголовок агента (YAML Frontmatter)</string>
   <string name="cli_agy_preview_stable_chain">Стабильная цепочка промпта (%1$d блоков · %2$d симв.)</string>
@@ -1819,6 +1828,11 @@
   <string name="chat_message_stop_reason_content_filter">Вывод остановлен фильтром контента</string>
   <string name="chat_message_stop_reason_step_limit">Достигнут лимит шагов вызова инструментов — задача может быть не завершена</string>
   <string name="chat_message_stop_reason_incomplete">Ответ завершился раньше времени и может быть неполным</string>
+  <string name="cli_history_status_restored">В новый сеанс CLI добавлена предыдущая переписка.</string>
+  <string name="cli_history_status_partial">Добавлена только часть переписки. Недостающее можно процитировать в следующем сообщении.</string>
+  <string name="cli_history_status_disabled">По вашим настройкам предыдущие сообщения не добавлены в новый сеанс CLI.</string>
+  <string name="cli_history_status_uncertain">Результат не подтверждён. Перед повтором проверьте выполненные действия.</string>
+  <string name="cli_history_status_compressed">CLI сократил переписку. Некоторые детали могли не попасть в сводку.</string>
   <string name="floating_chat_status_idle">Неактивно</string>
   <string name="floating_chat_open_blocked">Система заблокировала открытие приложения из плавающего окна. Разрешите приложению открывать окна в фоновом режиме в настройках системы</string>
   <string name="floating_chat_cli_cmd_busy">Дождитесь завершения текущего хода перед выполнением команды оболочки</string>

@@ -2,6 +2,7 @@ package me.rerere.rikkihub.service
 
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonObjectBuilder
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
@@ -88,6 +89,97 @@ class WorkFilesTest {
         assertNull(WorkFiles.confirmedWrite(append, card(append, "tail", before)))
         val command = call("run_command") { put("Content", before) }
         assertNull(WorkFiles.confirmedWrite(command, card(command, before)))
+    }
+
+    @Test
+    fun `batch edits are matched against the original chapter including repeated text and deletions`() {
+        val before = "潮声\r\n" + "山间🌙".repeat(2_000) + "\r\n潮声，远行。尾注"
+        val edit = call("edit_file") {
+            putJsonArray("Edits") {
+                add(buildJsonObject { put("Target", "潮声"); put("Replacement", "远行") })
+                add(buildJsonObject { put("Target", "远行"); put("Replacement", "归来") })
+                add(buildJsonObject { put("Target", "尾注"); put("Replacement", "") })
+            }
+        }
+        val after = "远行\r\n" + "山间🌙".repeat(2_000) + "\r\n远行，归来。"
+        assertEquals(after, WorkFiles.confirmedWrite(edit, card(edit, after, before))?.second)
+        assertNull(WorkFiles.confirmedWrite(edit, card(edit, after.replace("远行", "归来"), before)))
+        assertNull(WorkFiles.confirmedWrite(edit, card(edit, after, before, file = "/workspace/别章.md")))
+        val single = call("edit_file") { put("Target", "潮声"); put("Replacement", "归来") }
+        assertEquals(path to "归来，归来", WorkFiles.confirmedWrite(single, card(single, "归来，归来", "潮声，潮声")))
+    }
+
+    @Test
+    fun `invalid edit batches cannot turn a matching partial diff into a saved version`() {
+        val before = "潮声，远行"
+        for (second in listOf(
+            buildJsonObject { put("Target", "潮声，"); put("Replacement", "归来，") },
+            buildJsonObject { put("Target", "缺失"); put("Replacement", "归来") },
+            buildJsonObject { put("Target", "，") },
+        )) {
+            val edit = call("edit_file") {
+                putJsonArray("Edits") {
+                    add(buildJsonObject { put("Target", "潮声"); put("Replacement", "归来") })
+                    add(second)
+                }
+            }
+            assertNull(second.toString(), WorkFiles.confirmedWrite(edit, card(edit, "归来，远行", before)))
+            assertNull(second.toString(), WorkFiles.confirmedWrite(edit, card(edit, "归来远行", before)))
+        }
+    }
+
+    @Test
+    fun `a diff after completion pairs with the native receipt once in either order`() {
+        val call = call("edit_file") { put("Target", "夜"); put("Replacement", "晨") }
+        val completed = AcpParts.fold(UIMessage.assistant(""), buildJsonObject {
+            put("sessionUpdate", "tool_call")
+            put("name", call.getValue("name"))
+            put("toolCallId", "write")
+            put("rawInput", call.getValue("args"))
+            put("status", "completed")
+        })
+        fun withDiff(before: String?) = AcpParts.fold(completed, buildJsonObject {
+            put("sessionUpdate", "tool_call_update")
+            put("toolCallId", "write")
+            putJsonArray("content") {
+                add(buildJsonObject {
+                    put("type", "diff")
+                    put("path", path)
+                    before?.let { put("oldText", it) }
+                    put("newText", "长晨")
+                })
+            }
+        })
+        val updated = withDiff("长夜")
+        for (first in listOf(true, false)) {
+            val saved = mutableListOf<Pair<String, String>>()
+            val receipts = WorkFiles.NativeReceipts { saved += it }
+            if (first) receipts.record(call)
+            receipts.observe(completed)
+            receipts.observe(withDiff(null))
+            assertTrue(saved.isEmpty())
+            receipts.observe(updated)
+            if (!first) receipts.record(call)
+            assertEquals("hook first = $first", listOf(path to "长晨"), saved)
+            receipts.record(call)
+            receipts.observe(updated)
+            assertEquals(1, saved.size)
+        }
+    }
+
+    @Test
+    fun `late receipt of an earlier edit cannot replace the latest version of the chapter`() {
+        val earlier = call { put("Content", "原稿") }
+        val later = call("edit_file") { put("Target", "原稿"); put("Replacement", "定稿") }
+        val saved = mutableListOf<Pair<String, String>>()
+        val receipts = WorkFiles.NativeReceipts { saved += it }
+        receipts.observe(UIMessage.assistant("").copy(parts = listOf(
+            card(earlier, "原稿").copy(toolCallId = "earlier"),
+            card(later, "定稿", "原稿"),
+        )))
+        receipts.record(later)
+        receipts.record(JsonObject(earlier + ("id" to JsonPrimitive("earlier"))))
+        assertEquals(listOf(path to "定稿"), saved)
     }
 
     @Test

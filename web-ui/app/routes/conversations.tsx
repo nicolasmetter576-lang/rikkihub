@@ -679,8 +679,8 @@ export function CliSessionBadge({
   const effectiveProfileMode: AgyProfileMode =
     cliSession.usesSharedWorkspace ? "native_aligned"
       : snapshot?.effectiveProfileMode ?? cliSession.profileMode ?? (cliSession.acpSessionId ? "raw_agy" : "native_aligned");
-  const modelId = cliSession.modelId?.trim() || null;
-  const modeId = cliSession.modeId?.trim() || null;
+  const modelId = cliSession.modelId?.trim() || cliSession.configValues?.model?.trim() || null;
+  const modeId = cliSession.modeId?.trim() || cliSession.configValues?.mode?.trim() || null;
   const permissionMode = normalizeCliPermissionMode(cliSession.permissionMode);
   const summary = formatCliSessionSummary(cliSession, customCliAgents);
   const interactive = Boolean(conversationId);
@@ -721,21 +721,21 @@ export function CliSessionBadge({
       if (!conversationId) return;
       if ((nextMode === "auto" ? "AUTO" : "ASK") === permissionMode) return;
       void runControl("permission", () =>
-        updateConversationCli(conversationId, { permissionMode: nextMode }),
+        updateConversationCli(conversationId, { permissionMode: nextMode, expectedRevision: snapshot?.revision ?? undefined }),
       );
     },
-    [conversationId, permissionMode, runControl],
+    [conversationId, permissionMode, runControl, snapshot?.revision],
   );
 
   const handleProfileModeChange = React.useCallback(
     (nextMode: AgyProfileMode) => {
       if (!conversationId || nextMode === effectiveProfileMode) return;
       void runControl("profile", async () => {
-        await updateConversationCli(conversationId, { profileMode: nextMode });
+        await updateConversationCli(conversationId, { profileMode: nextMode, expectedRevision: snapshot?.revision ?? undefined });
         setPreviewData(null);
       });
     },
-    [conversationId, effectiveProfileMode, runControl],
+    [conversationId, effectiveProfileMode, runControl, snapshot?.revision],
   );
 
   const handleTogglePreview = React.useCallback(() => {
@@ -763,11 +763,11 @@ export function CliSessionBadge({
   const handleExitCli = React.useCallback(() => {
     if (!conversationId) return;
     void runControl("exit", async () => {
-      await updateConversationCli(conversationId, { agentId: null });
+      await updateConversationCli(conversationId, { agentId: null, expectedRevision: snapshot?.revision ?? undefined });
       setOpen(false);
       toast.success(t("conversations.cli.exited"));
     });
-  }, [conversationId, runControl, t]);
+  }, [conversationId, runControl, snapshot?.revision, t]);
 
   const groups = snapshot?.optionControl ? cliOptionGroups(snapshot) : [];
   const visibleGroups = focus === "status" ? groups : groups.filter((group) => group.section === focus);
@@ -866,9 +866,17 @@ export function CliSessionBadge({
                           onRefresh?.();
                           throw new Error(t("conversations.cli.unavailable"));
                         }
-                        await api.post(`conversations/${conversationId}/cli/option`, {
+                        const updated = await api.post<CliRuntimeSnapshot>(`conversations/${conversationId}/cli/option`, {
                           agentId: cliSession.agentId, expectedRevision: latest.revision, kind: group.kind, optionId: group.id, value,
                         }, { retry: 0 });
+                        if (group.section === "model" && updated.runtime && updated.conversationId === conversationId) {
+                          const previous = latest.runtime?.configOptions.find((o) => o.id === "thought_level")?.currentValue;
+                          const level = updated.runtime.configOptions.find((o) => o.id === "thought_level")?.currentValue;
+                          if (previous && level && level !== previous) {
+                            toast.info(t("conversations.cli.level_adjusted", { previous, level }));
+                          }
+                        }
+                        setPreviewData(null);
                       });
                     }}>
                     {!group.options.some((choice) => choice.id === group.currentValue) &&
@@ -988,6 +996,12 @@ export function CliSessionBadge({
                             {previewData.preview.effectiveMode} ·{" "}
                             {previewData.preview.resolvedAgentName ?? "default"}
                           </div>
+                          {previewData.preview.runtimeAlignment?.configSyncStatus === "RESTORE_PENDING" && (
+                            <p>{t("conversations.cli.restore_pending")}</p>
+                          )}
+                          {previewData.preview.runtimeAlignment?.configSyncStatus === "REBUILD_REQUIRED" && (
+                            <p>{t("conversations.cli.rebuild_required")}</p>
+                          )}
                           <div className="text-muted-foreground">
                             Prompt {previewData.preview.systemPromptChars} · Post{" "}
                             {previewData.preview.postOverrideChars} · Builtin{" "}

@@ -2,8 +2,11 @@ package me.rerere.rikkihub.data.cli
 
 import kotlinx.coroutines.runBlocking
 import kotlinx.datetime.LocalDateTime
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.add
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
@@ -11,6 +14,7 @@ import kotlinx.serialization.json.putJsonObject
 import me.rerere.rikkihub.service.cliContextBlock
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -87,6 +91,184 @@ class CliHistoryTest {
         val index = files.getValue(CliHistory.INDEX)
         assertTrue(index, index.contains("all 170000 messages in order, in "))
         assertTrue(index, index.contains("It is empty now."))
+    }
+
+    @Test
+    fun editedPagesFollowTheirSourceAcrossRepaginationWithoutOriginalCopies() {
+        val history = history()
+        val id = Uuid.random()
+        val original = entries("RETRACTED_OPENING", "plan one")
+        history.publish(id, original, original)
+        history.file(id, "messages/001.md").writeText("Edited prompt and proposal")
+        history.file(id, "notes.md").writeText("Remember the user note")
+        for (round in 1..2) {
+            val more = original + entries("what next?", "approved").map { it.copy(number = it.number + 2) }
+            val effective = history.deliveryEntries(id, more)
+            assertFalse(effective.any { "RETRACTED_OPENING" in it.body })
+            assertTrue(effective.any { "Edited prompt and proposal" in it.body })
+            history.publish(id, more, effective)
+            val mount = history.mountSource(id, id)
+            assertFalse(mount.walk().filter { it.isFile }.any { "RETRACTED_OPENING" in it.readText() })
+            assertTrue("approved" in File(mount, "recent.md").readText())
+            assertEquals("Remember the user note", File(mount, "notes.md").readText())
+        }
+        history.publish(id, emptyList(), emptyList(), isolated = true)
+        assertTrue(history.mountSource(id, id).list()!!.isEmpty())
+        assertEquals("Remember the user note", history.file(id, "notes.md").readText())
+    }
+
+    @Test
+    fun unchangedLegacyArchiveCanBeClaimedOnceAfterMoreTurns() {
+        val history = history()
+        val original = entries("question", "proposal").map { it.copy(messageId = Uuid.random()) }
+        val longer = original + CliPrompts.TranscriptEntry(3, "User", at, "continue", Uuid.random())
+        for (checkpoint in listOf(null, Uuid.random())) {
+            val id = Uuid.random()
+            val state = legacyArchive(history, id, original, checkpoint)
+            val baseline = state.readText()
+            val segment = history.file(id, "messages/001.md")
+            val page = segment.readText()
+            assertFalse(history.ownsArchive(id, "current"))
+            assertFalse(history.adoptGeneratedArchive(id, "current", longer, Uuid.random()))
+            assertFalse(history.adoptGeneratedArchive(id, "current", longer.map { it.copy(body = "other") }, checkpoint))
+            if (checkpoint != null) {
+                assertFalse(history.adoptGeneratedArchive(id, "current", longer.map { it.copy(messageId = Uuid.random()) }, checkpoint))
+            }
+            assertEquals(baseline, state.readText())
+            assertTrue(history.adoptGeneratedArchive(id, "current", longer, checkpoint))
+            assertEquals(page, segment.readText())
+            assertTrue(history.ownsArchive(id, "current"))
+            assertFalse(history.adoptGeneratedArchive(id, "other", longer, checkpoint))
+            assertFalse(history.ownsArchive(id, "other"))
+            segment.writeText("updated after upgrade")
+            val effective = history.deliveryEntries(id, longer, checkpoint)
+            assertEquals(listOf("updated after upgrade", "continue"), effective.map { it.body })
+        }
+    }
+
+    @Test
+    fun legacyArchiveNeverAdoptsUnknownOrEditedFilesEvenWithMatchingMessages() {
+        val history = history()
+        val original = entries("question", "proposal").map { it.copy(messageId = Uuid.random()) }
+        val checkpoint = Uuid.random()
+        for (change in listOf("notes.md", "index.md", "recent.md", "messages/001.md", "first-message.md",
+            "unknown.md", "messages/unknown.md", "missing", "link", "extension")) {
+            val id = Uuid.random()
+            val state = legacyArchive(history, id, original, checkpoint)
+            val recent = history.file(id, "recent.md")
+            when (change) {
+                "missing" -> Files.delete(recent.toPath())
+                "link" -> {
+                    Files.delete(recent.toPath())
+                    Files.createSymbolicLink(recent.toPath(), history.file(id, "messages/001.md").toPath())
+                }
+                "extension" -> state.writeText(state.readText().dropLast(1) + ",\"unknown\":true}")
+                else -> history.file(id, change).writeText("private text")
+            }
+            val before = state.readText()
+            assertFalse(change, history.adoptGeneratedArchive(id, "current", original, checkpoint))
+            assertFalse(change, history.ownsArchive(id, "current"))
+            assertEquals(change, before, state.readText())
+            history.publish(id, original, original, checkpoint, isolated = true, owner = "current")
+            assertFalse(change, history.mountSource(id, checkpoint).walk().filter { it.isFile }.any { "private text" in it.readText() })
+        }
+    }
+
+    private fun legacyArchive(
+        history: CliHistory,
+        id: Uuid,
+        original: List<CliPrompts.TranscriptEntry>,
+        checkpoint: Uuid?,
+    ): File {
+        history.write(id, original, checkpoint, if (checkpoint == null) emptyList() else original.map { it.messageId!! })
+        val state = File(history.filesDir(id.toString()).parentFile, "state.json")
+        val values = Json.parseToJsonElement(state.readText()).jsonObject
+        state.writeText(JsonObject(values.filterKeys { it in setOf("files", "checkpoint", "messages") }).toString())
+        return state
+    }
+
+    @Test
+    fun restoredConversationCannotAdoptEarlierOwnersNotes() {
+        val history = history()
+        val id = Uuid.random()
+        val original = entries("earlier", "reply")
+        val replacement = entries("imported", "answer")
+        history.publish(id, original, original, owner = "old")
+        val preview = history.previewStamp(id)
+        history.file(id, "notes.md").writeText("private notes")
+        assertFalse(preview == history.previewStamp(id))
+        assertTrue(history.ownsArchive(id, "old"))
+        assertFalse(history.ownsArchive(id, "restored"))
+        assertThrows(java.io.IOException::class.java) {
+            history.publish(id, replacement, replacement, owner = "restored")
+        }
+        history.publish(id, replacement, replacement, isolated = true, owner = "restored")
+        assertTrue(history.ownsArchive(id, "old"))
+        assertEquals("private notes", history.readUserNotes(id))
+        assertFalse(history.mountSource(id, id).walk().filter { it.isFile }.any { "private notes" in it.readText() })
+    }
+
+    @Test
+    fun editedArchiveCannotRaceAPreparedRequestOrChangeAnIsolatedView() {
+        val history = history()
+        val id = Uuid.random()
+        val original = entries("retained", "old")
+        history.publish(id, original, original)
+        val pending = history.deliveryEntries(id, original)
+        history.file(id, "recent.md").writeText("manually revised")
+        assertThrows(java.io.IOException::class.java) { history.publish(id, original, pending) }
+        history.file(id, "notes.md").writeText("private notes")
+        val restricted = entries("retained")
+        history.publish(id, restricted, restricted, isolated = true)
+        val text = history.mountSource(id, id).walk().filter { it.isFile }.joinToString { it.readText() }
+        assertFalse("manually revised" in text || "private notes" in text)
+        assertTrue("retained" in text)
+    }
+
+    @Test
+    fun cursorReadsEachCodePointOnceAndCannotBeReusedAcrossBindings() {
+        val body = "首🙂开端" + "日🧡".repeat(1_000) + "后记"
+        val entries = entries(body)
+        val result = StringBuilder()
+        var cursor: String? = null
+        do {
+            val page = CliHistory.readTranscriptRange(entries, 1, 1, 510, cursor, "active")
+            assertTrue(page.length <= 510)
+            assertFalse("�" in page)
+            result.append(page.substringAfter('\n').substringBeforeLast("\n\n[History"))
+            val previous = cursor
+            cursor = page.substringAfter("cursor=", "").substringBefore(']').ifEmpty { null }
+            if (cursor != null) {
+                assertFalse(previous == cursor)
+                assertTrue("expired" in CliHistory.readTranscriptRange(entries, 1, 1, 510, cursor, "next"))
+            }
+        } while (cursor != null && result.length <= body.length)
+        assertEquals(body, result.toString())
+    }
+
+    @Test
+    fun inlineHistoryHonorsTheLastAvailableByteAndKeepsReadFileHintsOptional() {
+        val data = entries("方案🙂", "修改日历文件", "confirm", "内容".repeat(7400))
+        val full = CliHistory.buildInlineHistory(data, fileGuide = "")
+        val size = full.blockText.toByteArray().size
+        assertFalse(full.truncated)
+        assertTrue("修改日历文件" in full.blockText)
+        for (maxBytes in listOf(0, 1, 218, 391, 512, size - 1, size, size + 1)) {
+            val result = CliHistory.buildInlineHistory(data, maxBytes = maxBytes, fileGuide = "")
+            assertTrue(result.blockText.toByteArray().size <= maxBytes)
+            assertEquals(maxBytes < size, result.truncated)
+            if (result.truncated && result.blockText.isNotEmpty()) {
+                assertTrue("/.antihistory/index.md" in result.blockText)
+                assertFalse("history_read" in result.blockText)
+            }
+        }
+        val agent = CliAgent.BUILT_IN.first { it.id == CliAgent.AGY }
+        val event = buildJsonObject {
+            put("type", "resource")
+            putJsonObject("resource") { put("text", "\n".repeat(88_000)) }
+        }
+        assertEquals(180_000 - event.toString().toByteArray().size - 2, CliHistory.historyBudget(agent, "", listOf(event)))
+        assertEquals(0, CliHistory.historyBudget(agent, "a".repeat(600_000), listOf(event)))
     }
 
     @Test

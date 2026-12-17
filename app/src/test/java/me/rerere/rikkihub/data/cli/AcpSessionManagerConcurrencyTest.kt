@@ -249,6 +249,32 @@ class AcpSessionManagerConcurrencyTest {
     )
 
     @Test
+    fun probingAnotherWorkspaceKeepsTheIdleAgyChannelAndUsesOnlyItsOwnCatalog() = runBlocking {
+        withTimeout(10_000L) {
+            val (manager, _, spawned) = buildFixture { FakeAcpSubprocess() }
+            val id = Uuid.random()
+            val agent = CliAgent.BUILT_IN.single { it.id == CliAgent.AGY }
+            val channel = manager.withAgent(testLaunch(id).copy(agent = agent, promptFileText = null)) { live ->
+                live.session.open(null, "/workspace", null).channel.also(live::useMainChannel)
+            }
+            try {
+                val here = manager.probeCatalog("ws-local", agent)
+                val missing = runCatching { manager.probeCatalog("ws-other", agent) }.exceptionOrNull()
+                assertTrue("A different host cannot borrow this channel's catalogue", missing is CliBusyException)
+                val other = AcpRuntimeInfo(models = listOf(AcpChoice("other-model", "Other")))
+                manager.recordRuntimeCatalog(agent.id, "ws-other", other)
+                assertEquals(other, manager.probeCatalog("ws-other", agent))
+                assertEquals(here, manager.probeCatalog("ws-local", agent))
+                manager.withCurrentChannel(id, channel.sessionId) { assertTrue(it === channel) }
+                assertEquals(1, spawned.size)
+                assertFalse(spawned.single().wasClosed)
+            } finally {
+                manager.closeConversation(id)
+            }
+        }
+    }
+
+    @Test
     fun currentChannelLeaseNeverStartsOrReplacesTheProcess() = runBlocking {
         withTimeout(10_000L) {
             val (manager, _, spawned) = buildFixture { FakeAcpSubprocess() }

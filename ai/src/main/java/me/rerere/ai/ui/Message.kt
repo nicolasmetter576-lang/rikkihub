@@ -126,6 +126,8 @@ data class UIMessage(
     val literalInput: Boolean = false,
     val chatModelOverrideId: Uuid? = null,
     val codex: CodexReceipt? = null,
+    val cliHistoryStatus: String? = null,
+    val cliToolScope: String? = null,
 ) {
     fun summaryAsText(maxLength: Int = Int.MAX_VALUE): String {
         val text = "[${role.name}]: " + parts.joinToString(separator = "\n") { part ->

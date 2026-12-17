@@ -137,8 +137,13 @@ import me.rerere.rikkihub.data.cli.obj
 import me.rerere.rikkihub.data.cli.str
 import me.rerere.rikkihub.data.cli.BridgeTool
 import me.rerere.rikkihub.data.cli.CliAgent
+import me.rerere.rikkihub.data.cli.CliHistory
 import me.rerere.rikkihub.data.cli.CliInput
+import me.rerere.rikkihub.data.cli.CliPrompts
+import me.rerere.rikkihub.data.cli.ConversationCliSession
+import me.rerere.rikkihub.service.agyCheckpointBudget
 import me.rerere.rikkihub.service.cliPromptBlocks
+import me.rerere.rikkihub.service.cliPromptBytes
 import me.rerere.rikkihub.service.cliContextBlock
 import me.rerere.rikkihub.service.cliPromptOverCap
 import me.rerere.rikkihub.service.cliTextBlock
@@ -171,14 +176,19 @@ import me.rerere.rikkihub.service.hasUnfinishedToolCalls
 import me.rerere.rikkihub.service.planCarriedOriginals
 import me.rerere.rikkihub.service.prepareChunkingInputs
 import me.rerere.rikkihub.service.projectTools
+import me.rerere.rikkihub.service.projectTemporary
 import me.rerere.rikkihub.service.revokeCheckpointNodes
 import me.rerere.rikkihub.data.projects.withoutProjectHistory
 import me.rerere.rikkihub.service.serializeForChunkedCompression
+import me.rerere.rikkihub.service.shouldProtectHistory
 import me.rerere.rikkihub.service.toolSections
 import me.rerere.rikkihub.service.usagePercent
 import me.rerere.rikkihub.utils.JsonInstant
 import me.rerere.tavern.token.TokenCounter
+import okio.utf8Size
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
@@ -427,6 +437,7 @@ class CompanionEngine(
         val tool: Tool,
         val catalogueIdentity: String,
         val preview: List<me.rerere.rikkihub.data.cli.AgySpecialistPreview> = emptyList(),
+        val channelIdentity: String = catalogueIdentity,
         private val identify: (JsonElement) -> String?,
     ) {
         fun identity(args: JsonElement): String? = identify(args)
@@ -479,7 +490,9 @@ class CompanionEngine(
                     },
                 )
             }
-            entries += MainTool(boardTool, route.identity) { "board:${route.identity}:${route.pathFingerprint}" }
+            entries += MainTool(boardTool, route.identity, channelIdentity = route.channelIdentity) {
+                "board:${route.identity}:${route.pathFingerprint}"
+            }
         }
         if (route.mode != CollaborationMode.SOLO && route.config.mainAware && !route.legacyBoard) {
             val role = if (route.mode == CollaborationMode.FUSION) "专属助手" else "总管"
@@ -524,7 +537,9 @@ class CompanionEngine(
                     listOf(UIMessagePart.Text(outcome))
                 },
             ).withBuiltinConcurrency(settings.toolExecution).applyBuiltinOverride(settings.toolOverrides, texts = texts)
-            entries += MainTool(tool, route.identity) { "companion:${route.identity}:${route.pathFingerprint}" }
+            entries += MainTool(tool, route.identity, channelIdentity = route.channelIdentity) {
+                "companion:${route.identity}:${route.pathFingerprint}"
+            }
         }
         if (route.mode != CollaborationMode.TRINE && (route.mode == CollaborationMode.SOLO || cli) && chatTools != null) {
             val unavailable = mutableMapOf<String, String>()
@@ -539,7 +554,10 @@ class CompanionEngine(
                 }
                 unavailable.putAll(directory.unavailable)
                 directory.tool?.let { tool ->
-                    entries += MainTool(tool, "${route.identity}:${directory.catalogueIdentity}", directory.preview) { args ->
+                    entries += MainTool(
+                        tool, "${route.identity}:${directory.catalogueIdentity}", directory.preview,
+                        channelIdentity = "${route.channelIdentity}:${directory.channelIdentity}",
+                    ) { args ->
                         directory.identity(args)?.let { "specialist:${route.identity}:${route.pathFingerprint}:$it" }
                     }
                 }
@@ -555,7 +573,9 @@ class CompanionEngine(
         }
         if ((generic || entries.isNotEmpty()) && !route.legacyBoard && (cli || model != null)) {
             for (tool in WorkRun.communication(route.config, "main", child = false, overrides = settings.toolOverrides, texts = texts)) {
-                entries += MainTool(tool, route.identity) { "coordinate:${route.identity}:${route.pathFingerprint}" }
+                entries += MainTool(tool, route.identity, channelIdentity = route.channelIdentity) {
+                    "coordinate:${route.identity}:${route.pathFingerprint}"
+                }
             }
         }
         return entries
@@ -1694,7 +1714,9 @@ class CompanionEngine(
         val commandCandidate: Boolean,
         val replyId: Uuid,
         val intermediate: Boolean,
-    )
+    ) {
+        val messages by lazy(LazyThreadSafetyMode.NONE) { rows.mapNotNull { decode(it.message) } }
+    }
 
     /**
      * An `agy` steward's turn in the board process: its session is the one kept in the process, else the
@@ -1714,14 +1736,18 @@ class CompanionEngine(
     ): String {
         val key = conversationId.toString()
         val lock = Any()
-        val replies = MutableList(prompts.size) { UIMessage(id = prompts[it].replyId, role = MessageRole.ASSISTANT, parts = emptyList()) }
+        val owner = "$key:${tools.route.conversation.generation}:$assistantId:${tools.route.mode}"
+        val toolScope = target.binding(owner, "${tools.route.channelIdentity}:${tools.access}")
+        val replies = MutableList(prompts.size) {
+            UIMessage(id = prompts[it].replyId, role = MessageRole.ASSISTANT, parts = emptyList(), cliToolScope = toolScope)
+        }
         var current = 0
         var cancelledCalls: Set<String>? = null
         var answer: String? = null
-        suspend fun saveTerminal(index: Int, status: String) =
+        suspend fun saveTerminal(index: Int, status: String, cliSession: String? = null) =
             tools.save(
                 replyRow(key, prompts[index].replySeq, turnSeq, status, synchronized(lock) { tools.publicReply(replies[index]) }, now),
-                synchronized(lock) { replies[index] },
+                synchronized(lock) { replies[index] }, cliSession,
             )
         suspend fun saveRunning(index: Int) {
             val encoded = JsonInstant.encodeToString(UIMessage.serializer(), synchronized(lock) { tools.publicReply(replies[index]) })
@@ -1766,9 +1792,34 @@ class CompanionEngine(
                             withContext(NonCancellable) { running.cancelAndJoin() }
                         }
                     }
-                    val saved = dao.getSteward(key)?.let { BoardAgyHost.decodeSaved(it.cliSession) }
-                        ?.takeIf { it.hostKey == target.hostKey && it.access == tools.access && it.promptHash == BoardAgyHost.promptHash(instructions, it.serverName, exposed) }
-                    val kept = lease.keptSteward(key, saved?.promptHash.orEmpty())
+                    val previous = dao.getSteward(key)?.let { BoardAgyHost.decodeSaved(it.cliSession) }
+                        ?.takeIf {
+                            target.localBinding != null && it.hostKey == target.hostKey && it.access == tools.access &&
+                                it.promptHash == BoardAgyHost.promptHash(instructions, it.serverName, exposed) &&
+                                it.binding == target.binding("$owner:${turnSeq - 1}", it.acpSessionId)
+                        }
+                    val priorUsage = previous?.let {
+                        target.cli.copy(lastPromptTokens = it.lastPromptTokens, lastPromptModel = it.lastPromptModel)
+                    }
+                    val historyEnabled = tools.route.settings.cliHistoryPrompt.enabled
+                    fun noRoom(): Nothing = throw IncompleteAgyReply(
+                        statusContext?.getString(me.rerere.rikkihub.R.string.cli_continuity_no_room) ?: collaborationStatus.agyLimit,
+                    )
+                    var checkpointHistory: List<CliPrompts.TranscriptEntry>? = null
+                    val avoidCheckpoint = priorUsage != null && needsFreshAgySession(
+                        priorUsage, prompts.map { it.messages },
+                        work?.takeIf { it.resuming }?.delivery?.utf8Size() ?: 0L,
+                        target.agent.maxMessageBytes ?: 190_000, lease.compactThreshold,
+                    ) {
+                        if (!historyEnabled || prompts.first().commandCandidate) 0L else {
+                            val entries = historyForAgy(key, turnSeq, tools.policy, toolScope)
+                            checkpointHistory = entries
+                            entries.sumOf { it.body.utf8Size() }
+                        }
+                    }
+                    if (avoidCheckpoint && !historyEnabled) noRoom()
+                    val saved = previous.takeUnless { avoidCheckpoint }
+                    val kept = lease.keptSteward(key, saved)
                     val session = kept ?: lease.open(
                         saved = saved?.acpSessionId,
                         // Names stay taken in a process even after their session closes, so a new session gets a new one.
@@ -1778,20 +1829,22 @@ class CompanionEngine(
                     ) { id -> listOf(BoardAgyHost.brainGuestPath(id), BoardAgyHost.historyGuestPath(key)) }.also { opened ->
                         if (opened.opened is AcpOpenResult.Created) ContextJournal.invalidateCompanionMeter(key)
                         lease.keepSteward(key, opened)
-                        dao.getSteward(key)?.let {
-                            val record = BoardAgyHost.SavedSession(opened.opened.sessionId, opened.promptHash, opened.serverName, target.hostKey, tools.access)
-                            dao.upsertSteward(it.copy(cliSession = JsonInstant.encodeToString(BoardAgyHost.SavedSession.serializer(), record)))
-                        }
                     }
-                    // Apply main chat's CLI model/option choices once per turn (covering both fresh and kept channels).
-                    val failedChoices = applyCliChoices(session.channel, target.cli)
-                    _modelWarnings.update { currentMap ->
-                        if (failedChoices.isEmpty()) currentMap - key
-                        else currentMap + (key to collaborationStatus.agyOptions(failedChoices.joinToString()))
-                    }
-                    val guide = if (kept == null && session.opened is AcpOpenResult.Created) historyGuide(key, turnSeq, tools.policy) else null
+                    val sessionId = session.opened.sessionId
+                    val record = BoardAgyHost.SavedSession(
+                        sessionId, session.promptHash, session.serverName, target.hostKey, tools.access,
+                        target.binding("$owner:${prompts.last().replySeq}", sessionId),
+                    )
+                    val fresh = kept == null && session.opened is AcpOpenResult.Created
+                    var protectedAt: String? = null
+                    var retain = false
                     val saver = launch { finished.collect { (index, count) -> if (count > 0) saveRunning(index) } }
                     try {
+                        val failedChoices = applyCliChoices(session.channel, target.cli)
+                        val problem = failedChoices.takeIf { it.isNotEmpty() }?.let { collaborationStatus.agyOptions(it.joinToString()) }
+                        _modelWarnings.update { if (problem == null) it - key else it + (key to problem) }
+                        if (problem != null) throw IncompleteAgyReply(problem)
+                        tools.requireCurrent()
                         prompts.forEachIndexed { index, prompt ->
                             synchronized(lock) {
                                 current = index
@@ -1805,7 +1858,7 @@ class CompanionEngine(
                                 onPreToolUse = { id, args -> links.values.forEach { it.onHook(id, args) } },
                                 nativeCall = { name, args -> links[name]?.bind(name, args) { update { it } } },
                             )
-                            val messages = prompt.rows.mapNotNull { decode(it.message) }
+                            val messages = prompt.messages
                             val directMessage = messages.singleOrNull()?.takeIf { prompt.commandCandidate }
                             val command = directMessage?.let { message ->
                                 val name = CliInput.slashName(message.toText())
@@ -1816,16 +1869,49 @@ class CompanionEngine(
                                 val part = directMessage.parts.first() as UIMessagePart.Text
                                 StewardRow.requestText(directMessage.copy(parts = listOf(part.copy(text = CliInput.arguments(part.text)))))
                             } else messages.joinToString("\n\n") { StewardRow.requestText(it) }
-                            val payload = if (index == 0 && guide != null) "$guide\n\n$text" else text
+                            val delivery = work?.takeIf { it.resuming && index == prompts.lastIndex }
+                            val required = listOfNotNull(command?.let { cliContextBlock("/$it") }, cliTextBlock(text))
+                            val before = session.channel.runtime.value
+                            val threshold = session.channel.agent.compactThreshold(before.contextTokens)
+                            val protect = !fresh && index == 0 && command == null && delivery == null && historyEnabled &&
+                                priorUsage?.shouldProtectHistory(before.effectiveModelId, text.utf8Size(), threshold) == true
+                            val earlier = if (index == 0 && (fresh || protect)) {
+                                checkpointHistory ?: historyForAgy(key, turnSeq, tools.policy, toolScope)
+                            } else emptyList()
+                            val carried = if (historyEnabled && earlier.isNotEmpty()) {
+                                val systemText = session.channel.systemAppend.orEmpty()
+                                val room = delivery?.historyRoom(target.agent, systemText)
+                                    ?: CliHistory.historyBudget(target.agent, systemText, required)
+                                val file = BoardAgyHost.historyGuestPath(key)
+                                val guide = "此前的协作记录保存在 `$file`，需要其他段落时可用 read_file 查阅。"
+                                CliHistory.buildInlineHistory(
+                                    earlier, maxBytes = if (protect) minOf(room, 4096) else room,
+                                    fileGuide = guide, fileIndex = file,
+                                )
+                            } else null
+                            val history = carried?.blockText?.takeIf { it.isNotBlank() }
+                            if (fresh && carried != null && history == null && delivery == null) noRoom()
                             val images = messages.flatMap { it.parts.filterIsInstance<UIMessagePart.Image>() }
-                            val incoming = work?.takeIf { it.resuming && index == prompts.lastIndex }
-                                ?.let { session.deliveryBlock(it, payload) }
-                            val blocks = if (incoming != null && images.isEmpty()) {
-                                listOf(incoming)
-                            } else if (images.isEmpty()) {
-                                if (command == null) listOf(cliTextBlock(payload))
-                                else listOf(cliContextBlock("/$command"), cliTextBlock(payload))
-                            } else {
+                            val incoming = delivery?.let { session.deliveryBlock(it, text, history) }
+                            val blocks = when {
+                                incoming != null -> mutableListOf(incoming)
+                                history == null -> required.toMutableList()
+                                protect -> required.toMutableList().apply {
+                                    protectedAt = CliPrompts.hash(history)
+                                    if (protectedAt != saved?.lastProtection && session.channel.agent.embeddedContext) {
+                                        add(buildJsonObject {
+                                            put("type", "resource")
+                                            putJsonObject("resource") {
+                                                put("uri", "rikkihub://history/companion/$key")
+                                                put("mimeType", "text/plain")
+                                                put("text", history)
+                                            }
+                                        })
+                                    }
+                                }
+                                else -> required.toMutableList().apply { add(if (command == null) 0 else 1, cliContextBlock(history)) }
+                            }
+                            if (images.isNotEmpty()) {
                                 check(session.channel.agent.imagePrompts) { collaborationStatus.agyImages }
                                 val encoded = withContext(Dispatchers.IO) {
                                     cliPromptBlocks(
@@ -1834,9 +1920,20 @@ class CompanionEngine(
                                     )
                                 }
                                 check(encoded.count { it["type"] == JsonPrimitive("image") } == images.size) { collaborationStatus.imageRead }
-                                listOf(incoming ?: cliTextBlock(payload)) + encoded
+                                blocks.addAll(encoded)
+                            }
+                            // The previous group may have consumed more than the preflight estimate.
+                            val latest = if (index == 0) priorUsage.takeUnless { fresh }
+                                else target.cli.copy(lastPromptTokens = session.channel.lastPromptUsed, lastPromptModel = null)
+                            if (latest != null) {
+                                val bytes = if (images.isEmpty()) cliPromptBytes(if (protect) required else blocks)
+                                    else (target.agent.maxMessageBytes ?: 190_000).toLong()
+                                if (bytes >= agyCheckpointBudget(before.effectiveModelId, threshold) &&
+                                    latest.shouldProtectHistory(before.effectiveModelId, bytes, threshold)
+                                ) noRoom()
                             }
                             val finalText = StringBuilder()
+                            tools.requireCurrent()
                             val result = session.prompt(
                                 blocks, directCommand = command, limitError = collaborationStatus.agyLimit,
                                 onCancel = { synchronized(lock) { cancelledCalls = AcpParts.openToolIds(replies[index]) } },
@@ -1855,15 +1952,28 @@ class CompanionEngine(
                                 }
                             }
                             val runtime = session.channel.runtime.value
-                            val currentModel = runtime.configOptions.firstOrNull { it.category == "model" }?.currentValue
-                                ?: runtime.currentModelId ?: target.cli.configValues["model"] ?: target.cli.modelId
+                            val currentModel = runtime.effectiveModelId ?: target.cli.modelId ?: target.cli.configValues["model"]
+                            if (session.channel.compacted) protectedAt = null
+                            val savedAfterTurn = JsonInstant.encodeToString(record.copy(
+                                lastPromptTokens = session.channel.lastPromptUsed,
+                                lastPromptModel = currentModel,
+                                lastProtection = protectedAt,
+                            ))
+                            val historyStatus = when {
+                                session.channel.compacted -> "compressed"
+                                !fresh || earlier.isEmpty() -> null
+                                !historyEnabled -> "disabled"
+                                carried?.truncated == true || delivery?.historyOmitted == true -> "partial"
+                                else -> "restored"
+                            }
+                            if (historyStatus != null) update { it.copy(cliHistoryStatus = historyStatus) }
                             ContextJournal.usage(conversationId, "companion", session.channel.lastPromptUsed,
-                                runtime.contextTokens, currentModel)
+                                runtime.contextTokens, currentModel, threshold = session.channel.agent.compactThreshold(runtime.contextTokens))
                             result.tokenUsage()?.let { usage ->
                                 usageRecorder?.recordCliUsage(
                                     agentId = target.agent.id,
                                     agentName = target.agent.name,
-                                    modelName = session.channel.runtime.value.currentModelId ?: target.cli.modelId,
+                                    modelName = currentModel,
                                     conversationId = conversationId,
                                     usage = usage,
                                     source = UsageSource.BOARD,
@@ -1874,7 +1984,9 @@ class CompanionEngine(
                             work?.checkAgy(result)
                             if (result.parked) {
                                 update { AcpParts.finishTools(it, "[${result.stopReason}]") }
-                                withContext(NonCancellable) { saveTerminal(index, STATUS_WAITING) }
+                                check(index == prompts.lastIndex) { collaborationStatus.agyIncomplete }
+                                withContext(NonCancellable) { saveTerminal(index, STATUS_WAITING, savedAfterTurn) }
+                                retain = true
                                 return@forEachIndexed
                             }
                             if (!tools.route.legacyBoard || prompt.commandCandidate) {
@@ -1906,12 +2018,15 @@ class CompanionEngine(
                             }
                             update { AcpParts.finishTools(it, "[${result.stopReason}]") }
                             if (index == prompts.lastIndex) tools.finish()
-                            withContext(NonCancellable) { saveTerminal(index, STATUS_DONE) }
+                            val last = index == prompts.lastIndex
+                            withContext(NonCancellable) { saveTerminal(index, STATUS_DONE, savedAfterTurn.takeIf { last }) }
+                            retain = last
                         }
                     } finally {
                         saver.cancel()
                         // Calls that come late (after a stop) find no tools.
                         session.bind(emptyMap())
+                        if (!retain) withContext(NonCancellable) { lease.dropSteward(key) }
                     }
                 }
             }
@@ -1987,32 +2102,47 @@ class CompanionEngine(
      * For a new `agy` session of a steward with history: writes the active history before [turnSeq] (respecting the latest
      * checkpoint so cleared content is not leaked back) to the file the session may read.
      */
-    private suspend fun historyGuide(conversationId: String, turnSeq: Long, policy: ContextPolicy): String? {
+    private suspend fun historyForAgy(
+        conversationId: String,
+        turnSeq: Long,
+        policy: ContextPolicy,
+        toolScope: String,
+    ): List<CliPrompts.TranscriptEntry> {
         val allBefore = projectRows(dao.getMessages(conversationId).filter { it.seq < turnSeq }, policy)
         val checkpoint = allBefore.lastOrNull { it.kind == KIND_CHECKPOINT }
         val kept = if (checkpoint == null) allBefore else allBefore.filter { it.kind != KIND_CHECKPOINT && it.seq >= (checkpoint.cutSeq ?: 0L) }
-        val summary = checkpoint?.let { decode(it.message) }?.takeUnless { it.isClearContextCheckpoint }?.toText()?.trim().orEmpty()
+        val summary = checkpoint?.let { decode(it.message) }?.takeUnless { it.isClearContextCheckpoint }
+        val entries = mutableListOf<CliPrompts.TranscriptEntry>()
         val body = buildString {
-            if (summary.isNotBlank()) {
+            if (summary != null && summary.toText().isNotBlank()) {
+                val text = summary.toText().trim()
+                entries += CliPrompts.TranscriptEntry(1, "Earlier conversation summary", summary.createdAt, text)
                 appendLine("## 此前历史摘要")
-                appendLine(summary)
+                appendLine(text)
                 appendLine()
             }
-            append(renderHistory(kept, checkpoint?.seq))
+            append(renderHistory(kept, checkpoint?.seq, entries, toolScope))
         }.trim()
         withContext(Dispatchers.IO) {
-            checkNotNull(agyHost).historyFile(conversationId).apply { parentFile?.mkdirs() }.writeText(body)
+            val target = checkNotNull(agyHost).historyFile(conversationId)
+            val temp = Files.createTempFile(target.toPath().parent, "history-", ".tmp")
+            try {
+                Files.write(temp, body.toByteArray())
+                Files.move(temp, target.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+            } finally {
+                Files.deleteIfExists(temp)
+            }
         }
-        if (body.isBlank()) return null
-        currentCoroutineContext()[ContextRun]?.add("history", "协作历史文件", body, "AGY · read_file")
-        val count = kept.size + if (summary.isNotBlank()) 1 else 0
-        return "（这是一个新会话。此前的 $count 条协作记录在 `${BoardAgyHost.historyGuestPath(conversationId)}`，" +
-            "需要时用 read_file 分段阅读。回复时无需引用这个内部路径。）"
+        if (body.isNotBlank()) currentCoroutineContext()[ContextRun]?.add(
+            "history", "协作历史文件", body, "AGY · read_file",
+        )
+        return entries
     }
 
     private fun historyMessage(row: BoardStewardMessageEntity, checkpointSeq: Long?, policy: ContextPolicy? = null): UIMessage? {
         val original = decode(row.message) ?: return null
-        val message = if (policy == null || original.isClearContextCheckpoint) original else original.projectTools(policy) ?: return null
+        val message = if (policy == null || original.isClearContextCheckpoint) original
+            else original.projectTemporary(policy)?.projectTools(policy) ?: return null
         if (row.kind != KIND_STEWARD) return message
         return message.historyTools(beforeCheckpoint = checkpointSeq != null && row.seq < checkpointSeq)
     }
@@ -2036,16 +2166,27 @@ class CompanionEngine(
     }
 
     /** The steward's history as plain text, for a new `agy` session to read. */
-    internal fun renderHistory(rows: List<BoardStewardMessageEntity>, checkpointSeq: Long? = null): String = buildString {
+    internal fun renderHistory(
+        rows: List<BoardStewardMessageEntity>,
+        checkpointSeq: Long? = null,
+        entries: MutableList<CliPrompts.TranscriptEntry>? = null,
+        toolScope: String? = null,
+    ): String = buildString {
         rows.forEach { row ->
-            if (row.kind == KIND_STEWARD) {
-                val message = previousReply(row, checkpointSeq) ?: return@forEach
-                if (message.parts.isEmpty()) return@forEach
-                appendLine("## 第 ${row.seq} 条 · 你")
-                message.parts.forEach { part ->
+            val assistant = row.kind == KIND_STEWARD
+            val message = (if (assistant) previousReply(row, checkpointSeq) else historyMessage(row, checkpointSeq))
+                ?.takeIf { it.parts.isNotEmpty() } ?: return@forEach
+            appendLine("## 第 ${row.seq} 条 · ${if (assistant) "你" else "收到"}")
+            val start = length
+            if (assistant) {
+                for (part in message.parts) {
                     when (part) {
                         is UIMessagePart.Text -> appendLine(part.text)
                         is UIMessagePart.Tool -> {
+                            if (toolScope != null && message.cliToolScope != toolScope) {
+                                appendLine(AgySummary.toolOutcome(part).text)
+                                continue
+                            }
                             val name = if (AcpParts.isAcpTool(part)) AcpParts.titleOf(part) else part.toolName
                             appendLine("[调用 $name] ${part.input}")
                             appendLine("[结果] ${part.output.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text }}")
@@ -2054,10 +2195,12 @@ class CompanionEngine(
                     }
                 }
             } else {
-                val message = historyMessage(row, checkpointSeq) ?: return@forEach
-                if (message.parts.isEmpty()) return@forEach
-                appendLine("## 第 ${row.seq} 条 · 收到")
                 appendLine(StewardRow.requestText(message, historical = true))
+            }
+            if (entries != null && length > start) {
+                entries += CliPrompts.TranscriptEntry(
+                    entries.size + 1, if (assistant) "Assistant" else "User", message.createdAt, substring(start, length - 1),
+                )
             }
             appendLine()
         }
@@ -2085,7 +2228,9 @@ class CompanionEngine(
         private var extraTools: List<Tool> = emptyList()
         private var directoryAccess: String? = null
         val access: String? get() {
-            if (policy.excluded.isEmpty() && policy.invalidated.isEmpty() && policy.corrections.isEmpty()) return directoryAccess
+            if (policy.excluded.isEmpty() && policy.invalidated.isEmpty() && policy.corrections.isEmpty() &&
+                policy.temporary.isEmpty() && policy.disabledTools.isEmpty()
+            ) return directoryAccess
             val projection = JsonInstant.encodeToString(ContextPolicy.serializer(), policy.copy(compressionHint = null))
             return "${directoryAccess.orEmpty()}:${UUID.nameUUIDFromBytes(projection.toByteArray())}"
         }
@@ -2135,7 +2280,7 @@ class CompanionEngine(
                     stillCurrent = ::isCurrent,
                 )
             } else null
-            directoryAccess = "${route.identity}:${directory?.catalogueIdentity.orEmpty()}"
+            directoryAccess = "${route.channelIdentity}:${directory?.channelIdentity.orEmpty()}"
             if (!preview) setDirectoryProblems(route.key, directory?.unavailable.orEmpty())
             return runtime.withCompanionTools(route, ::isCurrent) { tools ->
                 val dispatchTool = directory?.tool?.let { tool ->
@@ -2277,15 +2422,15 @@ class CompanionEngine(
         ).withBuiltinConcurrency(settingsStore.settingsFlow.value.toolExecution)
             .applyBuiltinOverride(overrides, texts = texts)
 
-        suspend fun save(row: BoardStewardMessageEntity, original: UIMessage) {
+        suspend fun save(row: BoardStewardMessageEntity, original: UIMessage, cliSession: String? = null) {
             if (row.status != STATUS_DONE || !finished) {
-                dao.settleReply(row)
+                dao.settleReply(row, cliSession = cliSession)
                 return
             }
             val report = if (!canReview || route.legacyBoard) null else report(row, original)?.let { queueAutomaticReference(it) }
             dao.settleReply(
                 row.copy(report = report?.let { JsonInstant.encodeToString(CompanionReport.serializer(), it) }),
-                completeTurn = true, mail = if (route.legacyBoard) emptyList() else pending,
+                completeTurn = true, mail = if (route.legacyBoard) emptyList() else pending, cliSession = cliSession,
             )
         }
 
@@ -3079,7 +3224,9 @@ class CompanionEngine(
     }
 
     private fun projectRows(rows: List<BoardStewardMessageEntity>, policy: ContextPolicy): List<BoardStewardMessageEntity> {
-        if (policy.excluded.isEmpty() && policy.corrections.isEmpty() && policy.invalidated.isEmpty()) return rows
+        if (policy.excluded.isEmpty() && policy.corrections.isEmpty() && policy.invalidated.isEmpty() &&
+            policy.temporary.keys.none { it.startsWith("message/") }
+        ) return rows
         return rows.mapNotNull { row ->
             // An earlier read_file tool result can itself contain the entire old history file.
             val message = historyMessage(row, Long.MAX_VALUE, policy) ?: return@mapNotNull null
@@ -3729,6 +3876,31 @@ class CompanionEngine(
                 if (result.status == BoardWorker.WorkerResult.Status.COMMITTED) "维护会话没有给出报告。" else ""
             }
             return if (report.isEmpty()) "[$status]" else "[$status]\n$report"
+        }
+
+        // A native checkpoint can truncate the current input even when the ACP message itself fits.
+        // Count all groups before opening: later groups share the same conversation and token budget.
+        internal inline fun needsFreshAgySession(
+            cli: ConversationCliSession,
+            groups: List<List<UIMessage>>,
+            deliveryBytes: Long,
+            imageBytes: Int,
+            compactThreshold: Int? = null,
+            priorBytes: () -> Long = { 0L },
+        ): Boolean {
+            if (cli.lastPromptTokens == null) return false
+            var bytes = deliveryBytes
+            for (group in groups) {
+                for ((index, message) in group.withIndex()) {
+                    if (index > 0) bytes += 2
+                    bytes += StewardRow.requestText(message).utf8Size()
+                    if (message.parts.any { it is UIMessagePart.Image }) bytes += imageBytes
+                }
+            }
+            val model = cli.modelId ?: cli.configValues["model"] ?: cli.lastPromptModel
+            if (!cli.shouldProtectHistory(model, bytes, compactThreshold)) return false
+            val budget = agyCheckpointBudget(model, compactThreshold)
+            return bytes >= budget || bytes + priorBytes() >= budget
         }
 
         /**

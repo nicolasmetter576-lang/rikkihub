@@ -48,7 +48,7 @@ internal class CollaborationStatus(private val context: Context?) {
     val agyUnavailable get() = context?.getString(R.string.collab_status_agy_unavailable)
         ?: "内置 Antigravity 暂时无法启动，请检查 CLI 设置"
     fun agyOptions(value: String) = context?.getString(R.string.collab_status_agy_options, value)
-        ?: "未能应用主会话的模型配置（$value），当前使用默认模型。"
+        ?: "未能应用主会话的模型配置（$value）。本次未发送，请检查模型和选项。"
     val agyImages get() = context?.getString(R.string.collab_status_agy_images)
         ?: "当前 Antigravity 版本不接收图片，请切换支持图片的模型"
     fun apiLimit(needed: Int, available: Int) = context?.getString(R.string.review_api_limit, needed, available)

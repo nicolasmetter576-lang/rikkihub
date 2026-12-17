@@ -349,7 +349,7 @@ class CliDefaultsAndCatalogTest {
                         val cid = params["configId"]!!.jsonPrimitive.content
                         val value = params["value"]!!.jsonPrimitive.content
                         recordedCalls += cid to value
-                        // Setting effort returns a refreshed configOptions list where model still accepts m-web.
+                        // Applying the model already selects high. The refreshed catalogue saves an effort RPC.
                         send(
                             buildJsonObject {
                                 put("jsonrpc", "2.0")
@@ -415,7 +415,7 @@ class CliDefaultsAndCatalogTest {
             )
             applyCliChoices(channel, cli)
 
-            assertEquals(listOf("effort" to "high", "model" to "m-web"), recordedCalls)
+            assertEquals(listOf("model" to "m-web"), recordedCalls)
             assertEquals("m-web", channel.runtime.value.configOptions.first { it.id == "model" }.currentValue)
             assertEquals("high", channel.runtime.value.configOptions.first { it.id == "effort" }.currentValue)
             session.close()

@@ -191,6 +191,11 @@ class AcpSessionManager internal constructor(
         private var worldInfoSessionId: String? = null
         private val injectedWorldInfoHashes = LinkedHashMap<String, String>()
 
+        internal fun resetWorldInfo() = synchronized(worldInfoLock) {
+            injectedWorldInfoHashes.clear()
+            worldInfoSessionId = null
+        }
+
         /** Snapshot of non-constant WorldInfo hashes already injected during [acpSessionId]. */
         fun worldInfoInjectedSnapshot(acpSessionId: String): Map<String, String> = synchronized(worldInfoLock) {
             if (worldInfoSessionId != acpSessionId) emptyMap() else LinkedHashMap(injectedWorldInfoHashes)
@@ -474,6 +479,7 @@ class AcpSessionManager internal constructor(
      * polluting `CliHistory` or shared pure-chat `/workspace`, and without publishing to [state].
      */
     suspend fun probeCatalog(workspaceId: String, agent: CliAgent): AcpRuntimeInfo {
+        catalogStore?.ensureLoaded()
         val probeId = Uuid.random()
         val probeDir = java.io.File(appContext.cacheDir, "cli-probe-$probeId")
         val probeLaunch = CliLaunch(
@@ -498,14 +504,23 @@ class AcpSessionManager internal constructor(
             if (existing != null) {
                 if (existing.busy) throw CliBusyException(existing.launch.conversationId)
                 val freshToken = existing.token?.let { workspaceRepository.runtimeGate.isHandleFresh(it) } == true
-                if (!existing.session.isClosed &&
-                    existing.process.isAlive &&
-                    freshToken &&
-                    existing.launch.agent == agent &&
-                    existing.launch.workspaceId == workspaceId &&
-                    existing.runtime.value.hasCatalogChoices
-                ) {
-                    return@withLock existing.runtime.value
+                if (!existing.session.isClosed && existing.process.isAlive && freshToken) {
+                    if (existing.launch.agent == agent && existing.launch.workspaceId == workspaceId &&
+                        existing.runtime.value.hasCatalogChoices
+                    ) return@withLock existing.runtime.value
+                    if (existing.launch.agent.id == CliAgent.AGY && existing.mainChannel?.isOpen == true) {
+                        // A catalogue lookup must not replace an idle conversation. Do not refresh the cache timestamp here.
+                        val cached = catalogStore?.resolve(agent.id, workspaceId)
+                            ?.takeIf { it.hostKey == workspaceId && it.hasChoices }
+                            ?: throw CliBusyException(existing.launch.conversationId)
+                        return AcpRuntimeInfo(
+                            configOptions = cached.configOptions,
+                            models = cached.models,
+                            currentModelId = cached.defaultModelId,
+                            modes = cached.modes,
+                            currentModeId = cached.defaultModeId,
+                        )
+                    }
                 }
             }
             starting?.let { active -> throw CliBusyException(active.launch.conversationId) }
@@ -877,7 +892,10 @@ class AcpSessionManager internal constructor(
         )
         val started = handle.value.also { it.token = handle.token }
         try {
-            started.session.initialize(advertiseCompaction = launch.agent.id == CliAgent.AGY)
+            started.session.initialize(
+                advertiseCompaction = launch.agent.id == CliAgent.AGY,
+                compactOverride = env[CliAgent.AGY_COMPACT_OVERRIDE],
+            )
             env.keys.firstNotNullOfOrNull { agent.apiKeyAuth[it] }
                 ?.takeIf { method -> started.session.agent.authMethods.any { it.id == method } }
                 ?.let { started.session.authenticate(it) }

@@ -50,7 +50,21 @@ data class AcpAgentInfo(
     val agySystemPromptAppend: Boolean,
     val mcpHttp: Boolean = false,
     val embeddedContext: Boolean = false,
-)
+    internal val compactOverride: String? = null,
+) {
+    internal fun compactThreshold(window: Long? = null): Int? {
+        val setting = compactOverride ?: return null
+        // Earlier agy releases accept the variable in the terminal but ignore it in ACP.
+        val parts = version.substringBefore('-').split('.').map { it.toIntOrNull() ?: return null }
+        if (parts.size != 3) return null
+        val (major, minor, patch) = parts
+        if (major < 1 || major == 1 && (minor < 5 || minor == 5 && patch < 32)) return null
+        val capacity = window?.takeIf { it in 1..Int.MAX_VALUE }?.toInt() ?: 1_048_576
+        val tokens = CliAgent.parseAgyCompactThreshold(setting, capacity) ?: return null
+        // On the 1M window, agy reserves 65,536 tokens for generation even at a 100% override.
+        return if (capacity == 1_048_576) tokens.coerceAtMost(capacity - 65_536) else tokens
+    }
+}
 
 @Serializable
 data class AcpChoice(val id: String, val name: String, val description: String? = null)
@@ -85,6 +99,17 @@ data class AcpRuntimeInfo(
 ) {
     val hasCatalogChoices: Boolean
         get() = configOptions.isNotEmpty() || models.isNotEmpty() || modes.isNotEmpty()
+
+    val effectiveModelId: String?
+        get() = configOptions.firstOrNull { it.category == "model" }?.currentValue?.takeIf { it.isNotBlank() }
+            ?: currentModelId
+
+    internal fun matchesModel(id: String): Boolean {
+        val family = configOptions.firstOrNull { it.category == "model" }?.currentValue ?: return currentModelId == id
+        val level = configOptions.firstOrNull { it.category == "thought_level" }?.currentValue
+        // AGY also advertises explicit variants in its legacy models list.
+        return id == family || level != null && models.any { it.id == id && it.id == "$family-$level" }
+    }
 
     val currentModelName: String? get() = currentName("model", models, currentModelId)
     val currentModeName: String? get() = currentName("mode", modes, currentModeId)
@@ -158,6 +183,7 @@ class AcpSession(
         val record: ContextRun?,
     ) {
         val scope = CoroutineScope(SupervisorJob())
+        @Volatile var internalError = false
     }
 
     private val client = AcpClient(
@@ -183,7 +209,7 @@ class AcpSession(
     /** The open session [id], if it has a channel. */
     fun channel(id: String): Channel? = channels[id]
 
-    suspend fun initialize(advertiseCompaction: Boolean = false): AcpAgentInfo {
+    suspend fun initialize(advertiseCompaction: Boolean = false, compactOverride: String? = null): AcpAgentInfo {
         client.start()
         val result = client.request("initialize", buildJsonObject {
             put("protocolVersion", 1)
@@ -208,6 +234,7 @@ class AcpSession(
                 AcpChoice(obj.str("id") ?: return@mapNotNull null, obj.str("name").orEmpty(), obj.str("description"))
             },
             agySystemPromptAppend = agySystemPromptAppend,
+            compactOverride = compactOverride?.takeIf { advertiseCompaction && CliAgent.parseAgyCompactThreshold(it) != null },
             // agy 1.5.24 supports HTTP mcpServers in session/new even though initialize omits mcpCapabilities.http.
             mcpHttp = capabilities?.obj("mcpCapabilities")?.get("http") == JsonPrimitive(true) ||
                 capabilities?.obj("mcp_capabilities")?.get("http") == JsonPrimitive(true) ||
@@ -290,24 +317,34 @@ class AcpSession(
         if (!agent.resume && !agent.loadSession) return null
         // Registered before the request so updates sent while reopening (a load's replay) reach it.
         val channel = Channel(id, meta, cwd, mcpServers, reopened = true)
+        val verifyMissing = agent.agySystemPromptAppend && agent.version in setOf("1.5.31", "1.5.32")
         if (channels.putIfAbsent(id, channel) != null) {
             throw AcpException(AcpException.INTERNAL_ERROR, "session already open")
         }
         try {
+            var replay = !agent.resume
             if (agent.resume) {
-                channel.applySessionState(client.request("session/resume", params) as? JsonObject)
-                return channel
+                try {
+                    client.request("session/resume", params) { channel.restoreState(it as? JsonObject) }
+                } catch (error: AcpException) {
+                    // These agy versions report an unknown id as an internal error. Only load can disambiguate it.
+                    if (!verifyMissing || !agent.loadSession ||
+                        error.code != AcpException.INTERNAL_ERROR
+                    ) throw error
+                    replay = true
+                }
             }
-            val result = client.request("session/load", params) as? JsonObject
-            if (!channel.replayHadHistory) {
+            if (replay) client.request("session/load", params) { channel.restoreState(it as? JsonObject) }
+            if (replay && !channel.replayHadHistory) {
                 channels.remove(id, channel)
                 return null
             }
-            channel.applySessionState(result)
             return channel
         } catch (error: Throwable) {
             channels.remove(id, channel)
             if (error !is AcpException || error.code == AcpException.AUTH_REQUIRED) throw error
+            if (verifyMissing && error.code != -32002 && error.code != AcpException.METHOD_NOT_FOUND
+            ) throw error
             return null
         }
     }
@@ -378,6 +415,15 @@ class AcpSession(
             private set
         @Volatile private var turn: Turn? = null
         @Volatile internal var replayHadHistory = false
+        @Volatile internal var compacted = false
+            private set
+        @Volatile private var configEpoch = 0L
+
+        internal fun restoreState(result: JsonObject?) {
+            val returned = result?.str("sessionId")
+            check(returned == null || returned == sessionId) { "Restored a different ACP session" }
+            applySessionState(result)
+        }
 
         private val _runtime = MutableStateFlow(AcpRuntimeInfo())
         val runtime: StateFlow<AcpRuntimeInfo> = _runtime.asStateFlow()
@@ -512,6 +558,7 @@ class AcpSession(
             val record = currentCoroutineContext()[ContextRun]?.takeIf { it.source == "agy" || it.source == "cli" }
             val current = Turn(onUpdate, onPermission, record?.takeIf { it.source == "agy" })
             lastPromptUsed = null
+            compacted = false
             turn = current
             try {
                 val params = buildJsonObject {
@@ -531,13 +578,13 @@ class AcpSession(
                 try {
                     val result = response.await() as? JsonObject
                     val reason = result?.str("stopReason")
-                    if (delivering && reason != null && reason != "cancelled") work?.acknowledged()
                     if (reason == "cancelled") onCancel()
                     record?.add("status", "CLI 回合结果", buildJsonObject {
                         reason?.let { put("stopReason", it) }
                         result?.obj("usage")?.let { put("usage", it) }
                     }.toString(), "session/prompt")
                     val prompt = AcpPromptResult(reason ?: "end_turn", result?.obj("usage"), hasExplicitStopReason = reason != null)
+                    if (delivering && reason == "end_turn" && !current.internalError) work?.acknowledgeAgy(prompt)
                     work?.usage(prompt.tokenUsage()?.totalTokens)
                     return prompt
                 } catch (cancel: CancellationException) {
@@ -563,26 +610,44 @@ class AcpSession(
         }
 
         suspend fun setConfigOption(configId: String, value: String) {
-            val result = client.request("session/set_config_option", buildJsonObject {
+            val previous = configEpoch
+            client.request("session/set_config_option", buildJsonObject {
                 put("sessionId", sessionId)
                 put("configId", configId)
                 put("value", value)
-            }) as? JsonObject
-            val options = result?.get("configOptions") as? JsonArray
-            if (options != null) {
-                _runtime.update { it.copy(configOptions = parseConfigOptions(options)) }
-            } else {
+            }) { result ->
+                ((result as? JsonObject)?.get("configOptions") as? JsonArray)?.let(::updateOptions)
+            }
+            if (agent.agySystemPromptAppend) {
+                if (previous == configEpoch) withTimeoutOrNull(750L) {
+                    runtime.first { configEpoch != previous }
+                }
+                check(previous != configEpoch && runtime.value.configOptions.any {
+                    it.id == configId && it.currentValue == value
+                }) { "ACP option not confirmed: $configId" }
+            } else if (previous == configEpoch) {
                 _runtime.update { info ->
                     info.copy(configOptions = info.configOptions.map { if (it.id == configId) it.copy(currentValue = value) else it })
                 }
             }
         }
 
+        private fun updateOptions(options: JsonArray) {
+            val values = parseConfigOptions(options)
+            configEpoch++
+            _runtime.update { it.copy(configOptions = values) }
+        }
+
         suspend fun setModel(modelId: String) {
+            val previous = configEpoch
             client.request("session/set_model", buildJsonObject {
                 put("sessionId", sessionId)
                 put("modelId", modelId)
             })
+            if (agent.agySystemPromptAppend && runtime.value.configOptions.any { it.category == "model" }) {
+                withTimeoutOrNull(1500L) { runtime.first { configEpoch != previous && it.matchesModel(modelId) } }
+                check(previous != configEpoch && runtime.value.matchesModel(modelId)) { "ACP model change not confirmed" }
+            }
             _runtime.update { it.copy(currentModelId = modelId) }
         }
 
@@ -606,6 +671,7 @@ class AcpSession(
             val current = turn ?: return AcpPermissionOutcome.Cancelled
             return try {
                 current.scope.async { current.onPermission(request) }.await()
+                    .takeIf { turn === current && isOpen } ?: AcpPermissionOutcome.Cancelled
             } catch (_: CancellationException) {
                 AcpPermissionOutcome.Cancelled
             }
@@ -620,7 +686,8 @@ class AcpSession(
                     "usage_update" -> {
                         val info = runtime.value
                         val model = info.configOptions.firstOrNull { it.category == "model" }?.currentValue ?: info.currentModelId
-                        record.usage(update.long("used"), update.long("size"), model)
+                        val window = update.long("size")
+                        record.usage(update.long("used"), window, model, agent.compactThreshold(window))
                         record.add("status", "CLI 上下文用量", JsonObject(update - "_meta").toString(), kind)
                     }
                     else -> Unit
@@ -641,17 +708,24 @@ class AcpSession(
                     _runtime.update { it.copy(commands = commands, commandsReady = true) }
                 }
                 "current_mode_update" -> _runtime.update { it.copy(currentModeId = update.str("currentModeId")) }
-                "config_option_update" -> _runtime.update { info ->
-                    info.copy(configOptions = parseConfigOptions(update["configOptions"] as? JsonArray ?: JsonArray(emptyList())))
+                "config_option_update" -> (update["configOptions"] as? JsonArray)?.let(::updateOptions)
+                "compaction_update" -> {
+                    if (turn != null && update.str("status") == "completed") compacted = true
+                    turn?.onUpdate?.invoke(update)
                 }
                 "usage_update" -> {
                     val used = update.long("used")
-                    if (turn != null) lastPromptUsed = used
-                    _runtime.update { it.copy(usedTokens = used, contextTokens = update.long("size")) }
+                    if (turn != null && used != null && used > 0) lastPromptUsed = used
+                    _runtime.update { it.copy(usedTokens = lastPromptUsed, contextTokens = update.long("size")) }
                 }
                 "session_info_update" -> update.str("title")?.let { title -> _runtime.update { it.copy(title = title) } }
                 "user_message_chunk" -> if (turn == null) replayHadHistory = true
-                else -> turn?.onUpdate?.invoke(update)
+                else -> turn?.let { current ->
+                    if (kind == "agent_message_chunk" && update.obj("content")?.str("text")
+                            ?.contains("⚠ agent executor error:") == true
+                    ) current.internalError = true
+                    current.onUpdate(update)
+                }
             }
         }
 

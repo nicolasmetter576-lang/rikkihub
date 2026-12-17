@@ -258,7 +258,7 @@ fun ChatMessage(
         horizontalAlignment = if (message.role == MessageRole.USER) Alignment.End else Alignment.Start,
         verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
-        if (projectTurn == null && (!message.parts.isEmptyUIMessage() || message.stopReason != null)) {
+        if (projectTurn == null && (!message.parts.isEmptyUIMessage() || message.stopReason != null || message.cliHistoryStatus != null)) {
             CompositionLocalProvider(LocalContentColor provides (LocalReadingColors.current?.ink ?: LocalContentColor.current)) {
                 Row(
                     modifier = Modifier
@@ -309,7 +309,41 @@ fun ChatMessage(
         }
 
         if (!loading && message.role == MessageRole.ASSISTANT) {
-            message.stopReason?.let { stopReason ->
+            val historyLabel = when (message.cliHistoryStatus) {
+                "restored" -> R.string.cli_history_status_restored
+                "partial" -> R.string.cli_history_status_partial
+                "disabled" -> R.string.cli_history_status_disabled
+                "uncertain" -> R.string.cli_history_status_uncertain
+                "compressed" -> R.string.cli_history_status_compressed
+                else -> null
+            }
+            if (historyLabel != null) {
+                val uncertain = message.cliHistoryStatus == "uncertain"
+                val details = stringResource(R.string.message_context_records)
+                Row(
+                    modifier = Modifier
+                        .testTag("cli_history_${message.cliHistoryStatus}")
+                        .then(if (onOpenContextBreakdown != null) Modifier.clickable(
+                            onClickLabel = details, onClick = onOpenContextBreakdown,
+                        ) else Modifier)
+                        .padding(vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        stringResource(historyLabel),
+                        modifier = Modifier.weight(1f, fill = false),
+                        color = if (uncertain) colorScheme.error else colorScheme.onSurfaceVariant,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    if (onOpenContextBreakdown != null) {
+                        GlyphIcon(Glyphs.Forward, contentDescription = null, size = 14.dp)
+                    }
+                }
+            }
+            message.stopReason?.takeUnless {
+                it == MessageStopReason.INCOMPLETE && message.cliHistoryStatus == "uncertain"
+            }?.let { stopReason ->
                 MessageStopReasonNotice(stopReason = stopReason)
             }
         }
@@ -327,7 +361,7 @@ fun ChatMessage(
         }
 
         val showActions = !loading && (
-            lastMessage || message.parts.isEmptyUIMessage().not() || message.stopReason != null
+            lastMessage || message.parts.isEmptyUIMessage().not() || message.stopReason != null || message.cliHistoryStatus != null
         )
 
         AnimatedVisibility(

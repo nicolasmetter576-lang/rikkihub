@@ -3,6 +3,7 @@ package me.rerere.rikkihub.data.cli
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -187,7 +188,8 @@ class AcpClient(
         val id = frame["id"]?.takeUnless { it is JsonNull }
         val params = frame["params"] as? JsonObject ?: JsonObject(emptyMap())
         when {
-            method != null && id != null -> scope.launch { answer(id, method, params) }
+            // Capture the permission's turn before the reader consumes a later prompt response.
+            method != null && id != null -> scope.launch(start = CoroutineStart.UNDISPATCHED) { answer(id, method, params) }
             method != null -> runCatching { onNotification(method, params) }
             id != null -> {
                 val call = (id as? JsonPrimitive)?.longOrNull?.let { pending.remove(it) } ?: return

@@ -42,6 +42,44 @@ class CliCompactionTest {
         ),
     )
 
+    @Test fun imminentCheckpointCannotClipTheCurrentRequestOrItsAttachments() {
+        val old = cli.copy(lastPromptModel = "gemini-4-hydrogen-high", lastPromptTokens = 550_000)
+        val long = UIMessage.user("资料".repeat(24_000) + "继续方案一")
+        val short = UIMessage.user("继续方案一")
+        assertTrue(old.needsFreshAgyInput(long, null, 190_000))
+        assertTrue(old.needsFreshAgyInput(short, long.toText(), 190_000))
+        assertTrue(old.needsFreshAgyInput(short.copy(parts = listOf(UIMessagePart.Image("image"))), null, 190_000))
+        assertFalse(old.needsFreshAgyInput(short, null, 190_000))
+        val crowded = CliPrompts.transcript(List(12) { UIMessage.user("x".repeat(8192)) })
+        assertTrue(old.needsFreshAgyInput(short, null, 190_000, history = crowded))
+        val medium = UIMessage.user("x".repeat(12_000))
+        assertTrue(old.needsFreshAgyInput(medium, null, 190_000))
+        val neon = old.copy(lastPromptModel = "gemini-4-neon")
+        assertFalse(neon.needsFreshAgyInput(medium, null, 190_000))
+        assertTrue(neon.needsFreshAgyInput(medium, null, 190_000, 100_000))
+        assertTrue(old.shouldProtectHistory("gemini-4-neon", 16))
+        assertFalse(cli.needsFreshAgyInput(long, null, 190_000))
+        val below = old.copy(lastPromptTokens = 225_000, lastPromptModel = "gemini-4-neon-high")
+        assertFalse(below.needsFreshAgyInput(long, null, 190_000))
+        assertTrue(below.needsFreshAgyInput(long, null, 190_000, 250_000))
+        assertFalse(old.needsFreshAgyInput(long, null, 190_000, 800_000))
+        assertTrue(below.shouldProtectHistory("gemini-4-neon", 16, 200_000))
+        assertTrue(below.copy(modelId = "gemini-3.1-pro").needsFreshAgyInput(long, null, 190_000))
+    }
+
+    @Test fun checkpointProtectionTracksTheModelEvenWithAnUnchangedReportedWindow() {
+        val previous = cli.copy(lastPromptTokens = 256_005, lastPromptModel = "gemini-4-neon-high")
+        assertFalse(previous.shouldProtectHistory("gemini-4-carbon", 16))
+        for (model in listOf("4-hydrogen-high", "4-argon", "3.1-pro-preview", "3.6-flash", "3.7-flash", "3.8-flash")) {
+            assertTrue(model, previous.shouldProtectHistory("gemini-$model", 16))
+        }
+        val hydrogen = previous.copy(lastPromptModel = "gemini-4-hydrogen")
+        assertTrue(hydrogen.shouldProtectHistory("gemini-4-neon", 16))
+        assertFalse(hydrogen.copy(lastPromptTokens = 255_005).shouldProtectHistory("gemini-4-hydrogen", 16))
+        assertFalse(previous.copy(lastPromptTokens = 511_005).shouldProtectHistory("gemini-4-neon", 16))
+        assertTrue(previous.copy(lastPromptTokens = 512_005).shouldProtectHistory("gemini-4-neon", 16))
+    }
+
     @Test fun cutKeepsWholeLastExchangeAndUndoRestoresFullConversation() {
         val cut = chat.cliSummaryRange()
         assertEquals(chat.messageNodes.take(2), cut)

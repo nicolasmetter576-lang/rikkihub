@@ -138,6 +138,7 @@ A path reads: Einstellungen › <page> › <item>. `##` headings are the groups 
   - CLI-Regeln prüfen
   - Standard-Genehmigung
   - Geteilte CLI-Laufzeit (Nur Chat)
+  - Antigravity · Schwelle für automatische Komprimierung
   - Neuen Sitzungen den bisherigen Chat geben
   - Verlaufshinweis
   - Standardmodelle und Optionen

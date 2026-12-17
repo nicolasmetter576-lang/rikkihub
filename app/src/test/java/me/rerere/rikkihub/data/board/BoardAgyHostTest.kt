@@ -195,6 +195,7 @@ class BoardAgyHostTest {
         val target = BoardAgyHost.Target(
             workspaceId = "host",
             generation = "1",
+            localBinding = "fixture",
             agent = CliAgent(
                 id = CliAgent.AGY,
                 name = "Antigravity",
@@ -295,13 +296,17 @@ class BoardAgyHostTest {
             delay(1_000)
             assertEquals(revisions, boards.resolve(boardId, key, path.map { it.id.toString() })?.id)
 
-            // Turn 6: a changed prompt opens a new session, which reads its history from the file it is pointed to.
+            // A new session must receive the earlier exchange before it chooses whether to read a file.
             boards.updateSettings(boardId) { it.copy(instructions = "多用表格") }
             steward.request(conversationId, CompanionEngine.Source.STEWARD_VIEW, "读一下以前的记录 T_S6")
             settle()
             assertTrue(decode(replies().last()).toText().contains("HISTORY_READ"))
             assertNotEquals(firstSession.acpSessionId, saved().acpSessionId)
             assertNotEquals(firstSession.serverName, saved().serverName)
+            val rebuilt = requests.readLines().first { "T_S6" in it && "flash-lite" !in it }
+            assertTrue("the first model input includes the earlier assignment", "我推开门 T_S1" in rebuilt)
+            assertTrue("the first model input includes the prior reply", "STEWARD_DONE_1" in rebuilt)
+            assertFalse("historical commands stay inert", "is a [Slash Command]" in rebuilt)
             val history = File(boardRoot, "profile/rkboard/history/$key.md").readText()
             assertTrue(history, "我推开门 T_S1" in history && "STEWARD_DONE_1" in history)
 

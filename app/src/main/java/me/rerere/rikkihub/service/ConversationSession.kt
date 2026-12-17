@@ -51,6 +51,9 @@ class ConversationSession(
     val state = MutableStateFlow(initial)
     private val initializationMutex = Mutex()
     private val persistenceMutex = Mutex()
+    internal val cliChoiceMutex = Mutex()
+    @Volatile
+    internal var pendingCliChoices = 0
     @Volatile
     private var initialized = false
     private var cleanedUp = false
@@ -394,7 +397,7 @@ class ConversationSession(
 
     @Synchronized
     internal fun tryResumeWork(job: Job): Boolean {
-        if (getJob() != null || isCompressing || state.value.hasPendingApproval) return false
+        if (getJob() != null || isCompressing || pendingCliChoices > 0 || state.value.hasPendingApproval) return false
         replyMessageId.value = null
         setJob(job)
         return true

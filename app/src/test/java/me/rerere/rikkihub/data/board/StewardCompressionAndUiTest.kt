@@ -32,6 +32,8 @@ import me.rerere.rikkihub.data.ai.testSettings
 import me.rerere.rikkihub.data.ai.textStepScript
 import me.rerere.rikkihub.data.ai.tools.BuiltinToolIds
 import me.rerere.rikkihub.data.cli.AcpParts
+import me.rerere.rikkihub.data.cli.CliAgent
+import me.rerere.rikkihub.data.cli.ConversationCliSession
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.db.entity.BoardStewardEntity
@@ -226,6 +228,30 @@ class StewardCompressionAndUiTest {
         assertFalse("compressed-away old chunk is not re-sent", longChunk in userPayload)
         val replyRow = dao.getMessages(key).last { it.kind == CompanionEngine.KIND_STEWARD }
         assertEquals(CompanionEngine.STATUS_DONE, replyRow.status)
+    }
+
+    @Test
+    fun agyProtectsLongCurrentMaterialBeforeChoosingTheCompanionSession() {
+        val high = ConversationCliSession(
+            agentId = CliAgent.AGY, lastPromptTokens = 550000, lastPromptModel = "gemini-4-neon",
+        )
+        val material = "背景".repeat(24000)
+        val chunks = CompanionEngine.buildAgyPromptGroups(listOf(CompanionEngine.StewardRow.Feed(material)), emptyList())
+        assertEquals("144 KB is still a single prompt", 1, chunks.size)
+        fun fresh(cli: ConversationCliSession, text: String) =
+            CompanionEngine.needsFreshAgySession(cli, listOf(listOf(UIMessage.user(text))), 0, 190000)
+        assertTrue(fresh(high, material))
+        assertFalse(fresh(high.copy(lastPromptTokens = 1024), material))
+        assertFalse(fresh(high, "x".repeat(65535)))
+        assertTrue(fresh(high, "x".repeat(65536)))
+        assertTrue(fresh(high.copy(lastPromptTokens = 490000), "x".repeat(84000)))
+        assertFalse(fresh(high.copy(lastPromptTokens = null), material))
+        val image = UIMessage(role = MessageRole.USER, parts = listOf(UIMessagePart.Image("file:///demo")))
+        assertTrue(CompanionEngine.needsFreshAgySession(high.copy(lastPromptTokens = 450000), listOf(listOf(image)), 0, 190000))
+        assertTrue(CompanionEngine.needsFreshAgySession(high, listOf(listOf(UIMessage.user("继续"))), 144000, 190000))
+        val groups = List(2) { listOf(UIMessage.user("x".repeat(70000))) }
+        assertTrue(CompanionEngine.needsFreshAgySession(high.copy(lastPromptTokens = 470000), groups, 0, 190000))
+        assertFalse(CompanionEngine.needsFreshAgySession(high.copy(lastPromptTokens = 470000), groups.take(1), 0, 190000))
     }
 
     @Test

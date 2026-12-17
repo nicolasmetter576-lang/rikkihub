@@ -6,8 +6,19 @@ import androidx.room.InvalidationTracker
 import androidx.sqlite.db.SupportSQLiteOpenHelper
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonArray
+import kotlinx.serialization.json.putJsonObject
+import me.rerere.ai.ui.ToolApprovalState
 import me.rerere.ai.ui.UIMessage
+import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkihub.AppScope
+import me.rerere.rikkihub.data.ai.tools.codemode.CodemodeRunLogStore
+import me.rerere.rikkihub.data.cli.AcpParts
+import me.rerere.rikkihub.data.cli.CliPrompts
 import me.rerere.rikkihub.data.db.AppDatabase
 import me.rerere.rikkihub.data.db.dao.ConversationDAO
 import me.rerere.rikkihub.data.db.dao.FavoriteDAO
@@ -16,7 +27,11 @@ import me.rerere.rikkihub.data.db.dao.MessageNodeDAO
 import me.rerere.rikkihub.data.db.entity.ConversationEntity
 import me.rerere.rikkihub.data.db.entity.ManagedFileEntity
 import me.rerere.rikkihub.data.db.entity.MessageNodeEntity
+import me.rerere.rikkihub.data.db.entity.MessageNodeJson
+import me.rerere.rikkihub.data.db.entity.decodeStoredMessages
+import me.rerere.rikkihub.data.db.entity.encodeStoredMessages
 import me.rerere.rikkihub.data.db.fts.MessageFtsManager
+import me.rerere.rikkihub.data.db.fts.extractFtsText
 import me.rerere.rikkihub.data.files.FilesManager
 import me.rerere.rikkihub.data.model.MessageNode
 import me.rerere.rikkihub.utils.JsonInstant
@@ -25,6 +40,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Rule
@@ -34,6 +50,7 @@ import java.io.File
 import java.lang.reflect.Proxy
 import java.time.Instant
 import java.util.concurrent.Executor
+import kotlin.random.Random
 import kotlin.uuid.Uuid
 
 class MessageNodePageReadTest {
@@ -103,6 +120,135 @@ class MessageNodePageReadTest {
         assertEquals(validId, decoded!!.id)
         assertEquals(0, decoded.selectIndex)
         assertTrue(decoded.isFavorite)
+    }
+
+    @Test
+    fun `fifteen full chapter writes and edits fit one node and reload without losing any receipt`() {
+        val upload = "file:///data/user/0/test/files/upload/story-cover.png"
+        val parts = buildList {
+            add(UIMessagePart.Text("全稿已修改。"))
+            add(UIMessagePart.Image(upload))
+            for (chapter in 1..15) {
+                add(chapterTool(chapter, edit = false))
+                add(chapterTool(chapter, edit = true))
+            }
+        }
+        val reply = UIMessage.assistant("").copy(parts = parts, cliToolScope = "chapter-scope")
+        val messages = listOf(UIMessage.assistant("早先的版本"), reply)
+        val original = MessageNodeJson.encodeToString(messages)
+        val size = original.toByteArray().size
+        assertTrue("Uncompressed chapter node was $size bytes", size in 1_440_000..1_550_000)
+        val (stored, raw) = CodemodeRunLogStore.enforceNodeUtf8Budget(temp.root, messages)
+        val bytes = raw.toByteArray().size
+        assertTrue("Stored chapter node was $bytes bytes", bytes <= 1_200_000)
+        assertTrue("The live cards must keep the uncompressed changes", original == MessageNodeJson.encodeToString(stored))
+        assertTrue(JsonInstant.encodeToString(upload) in raw)
+        assertTrue(reply.id.toString() in raw)
+        val id = Uuid.random()
+        val row = MessageNodeEntity(id.toString(), Uuid.random().toString(), 0, raw, 1)
+        val node = decodeNodeOrSkip(row, setOf(id)) { throw it }!!
+        assertTrue(node.isFavorite)
+        assertEquals(1, node.selectIndex)
+        assertEquals(messages.first(), node.messages.first())
+        val restored = node.currentMessage
+        assertEquals(reply.extractFtsText(), restored.extractFtsText())
+        assertEquals(CliPrompts.historyFingerprint(messages), CliPrompts.historyFingerprint(node.messages))
+        assertEquals(30, restored.getTools().size)
+        for ((expected, actual) in reply.getTools().zip(restored.getTools())) {
+            assertTrue("Tool changed: ${expected.toolCallId}", expected == actual)
+            val diff = AcpParts.unifiedDiffOf(expected)
+            assertNotNull(expected.toolCallId, diff)
+            assertEquals(expected.toolCallId, diff, AcpParts.unifiedDiffOf(actual))
+        }
+        assertTrue("The complete reply and its attachments must survive", reply == restored)
+    }
+
+    @Test
+    fun `ordinary ACP nodes keep their original encoding and both old formats remain readable`() {
+        val messages = listOf(UIMessage.assistant("").copy(parts = listOf(chapterTool(1, edit = true))))
+        val original = MessageNodeJson.encodeToString(messages)
+        assertEquals(original, encodeStoredMessages(messages, original.toByteArray().size))
+        assertEquals(messages, decodeStoredMessages(original))
+        assertEquals(messages, decodeStoredMessages(JsonInstant.encodeToString(messages)))
+    }
+
+    @Test
+    fun `a damaged packed diff preserves the assistant text and the other chapter change`() {
+        val text = UIMessagePart.Text("已处理前两章。")
+        val first = chapterTool(1, edit = true)
+        val second = chapterTool(2, edit = true)
+        val reply = UIMessage.assistant("").copy(parts = listOf(text, first, second))
+        val raw = encodeStoredMessages(listOf(reply), 80_000)
+        val marker = "\"rikkihub.file_diff.v1\":["
+        val start = raw.indexOf(marker)
+        assertTrue("Both chapter diffs should be packed", start >= 0 && start != raw.lastIndexOf(marker))
+        val data = raw.indexOf('"', start + marker.length) + 1
+        val broken = raw.replaceRange(data, data + 1, "!")
+        val row = MessageNodeEntity(Uuid.random().toString(), Uuid.random().toString(), 0, broken, 0)
+        val restored = decodeNodeOrSkip(row, emptySet()) { throw it }!!.currentMessage
+        assertEquals(text, restored.parts.first())
+        val tools = restored.getTools()
+        assertEquals(2, tools.size)
+        assertEquals(first.input, tools.first().input)
+        assertEquals(first.output, tools.first().output)
+        assertNull(AcpParts.unifiedDiffOf(tools.first()))
+        assertEquals(second, tools.last())
+    }
+
+    @Test
+    fun `oversized content that is not a completed ACP change still fails the storage budget`() {
+        val tool = chapterTool(1, edit = true)
+        val limit = 40_000
+        val valid = listOf(UIMessage.assistant("").copy(parts = listOf(tool)))
+        assertTrue(encodeStoredMessages(valid, limit).toByteArray().size <= limit)
+        val rejected = tool.copy(approvalState = ToolApprovalState.Denied("no"))
+        val pending = tool.copy(approvalState = ToolApprovalState.Pending, output = emptyList())
+        val failed = chapterTool(1, edit = true, status = "failed")
+        for (part in listOf(rejected, pending, failed, UIMessagePart.Text("保留正文".repeat(4_000)))) {
+            val messages = listOf(UIMessage.assistant("").copy(parts = listOf(part)))
+            val label = if (part is UIMessagePart.Tool) "${part.approvalState} ${AcpParts.status(part)}" else "text"
+            assertThrows(label, IllegalStateException::class.java) {
+                CodemodeRunLogStore.enforceNodeUtf8Budget(temp.root, messages, maxBytes = limit)
+            }
+        }
+    }
+
+    private fun chapterTool(chapter: Int, edit: Boolean, status: String = "completed"): UIMessagePart.Tool {
+        val path = "/workspace/小说/第${chapter}章.md"
+        val name = if (edit) "edit_file" else "write_file"
+        val random = Random(chapter)
+        val original = buildString {
+            append("第${chapter}章\r\n")
+            repeat(8_000) { append('一' + random.nextInt(3_500)) }
+            append("\n结尾🌙")
+        }
+        val updated = if (edit) original.replace("结尾🌙", "归航🍀") else original
+        val message = AcpParts.fold(UIMessage.assistant(""), buildJsonObject {
+            put("sessionUpdate", "tool_call")
+            put("toolCallId", "$chapter-$name")
+            put("name", name)
+            put("title", "修改第${chapter}章")
+            put("status", status)
+            putJsonObject("rawInput") {
+                put("Path", path)
+                if (edit) {
+                    put("Target", "结尾🌙")
+                    put("Replacement", "归航🍀")
+                } else put("Content", original)
+            }
+            putJsonArray("locations") { add(buildJsonObject { put("path", path) }) }
+            putJsonArray("content") {
+                add(buildJsonObject {
+                    put("type", "diff")
+                    put("path", path)
+                    if (edit) put("oldText", original)
+                    put("newText", updated)
+                })
+            }
+            putJsonObject("rawOutput") { put("output", "已保存第${chapter}章") }
+        })
+        val part = message.getTools().single()
+        return part.copy(metadata = JsonObject(part.metadata.orEmpty() + ("vendor" to JsonPrimitive(chapter))))
     }
 
     @Test

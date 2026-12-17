@@ -203,6 +203,7 @@ export async function requestCliCompact(
 
 export interface UpdateConversationCliRequest {
   agentId?: string | null;
+  expectedRevision?: number;
   permissionMode?: "ask" | "auto";
   modelId?: string | null;
   modeId?: string | null;
@@ -490,6 +491,7 @@ export function resolveCliSessionDisplay(
   const matchesActive =
     Boolean(runtime?.active) &&
     Boolean(conversationId) &&
+    (!runtime?.agentId || runtime.agentId === cliSession.agentId) &&
     runtime?.conversationId === conversationId;
   if (!matchesActive || !runtime) {
     return {
@@ -543,7 +545,7 @@ export function formatCliSessionSummary(
   customCliAgents?: ReadonlyArray<CustomCliAgentConfig> | null,
 ): string {
   const agentName = resolveCliAgentName(cliSession.agentId, customCliAgents);
-  const modelId = cliSession.modelId?.trim() || null;
+  const modelId = cliSession.modelId?.trim() || cliSession.configValues?.model?.trim() || null;
   const permissionMode = normalizeCliPermissionMode(cliSession.permissionMode);
   return [agentName, modelId, permissionMode].filter(Boolean).join(" · ");
 }

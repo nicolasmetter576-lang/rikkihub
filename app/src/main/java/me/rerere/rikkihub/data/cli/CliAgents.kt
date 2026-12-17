@@ -77,7 +77,29 @@ data class ConversationCliSession(
     val hostKey: String? = null,
     /** Shared runtime generation UUID when [acpSessionId] was created; reinstall/uninstall bumps it to invalidate resume. */
     val runtimeGeneration: String? = null,
+    /** The level came from the preceding model. An explicit selection must never silently fall back. */
+    val inheritedThoughtLevel: Boolean = false,
+    val localBinding: String? = null,
+    val historyLookup: Boolean = false,
+    val lastPromptTokens: Long? = null,
+    val lastPromptModel: String? = null,
+    val lastProtection: String? = null,
+    val injectedWorldInfo: Map<String, String> = emptyMap(),
 ) {
+    /** Only for checking reuse of a channel. Tasks and approvals retain the complete execution identity. */
+    internal fun forChannelReuse(): ConversationCliSession = if (agentId == CliAgent.AGY) copy(
+        modelId = null,
+        configValues = configValues - "model" - "thought_level",
+        inheritedThoughtLevel = false,
+    ) else this
+
+    internal fun withConfirmedThoughtLevel(runtime: AcpRuntimeInfo): ConversationCliSession {
+        if (agentId != CliAgent.AGY || !inheritedThoughtLevel) return this
+        val level = runtime.configOptions.firstOrNull { it.id == "thought_level" }
+            ?.currentValue?.takeIf { it.isNotBlank() } ?: return this
+        return copy(configValues = configValues + ("thought_level" to level))
+    }
+
     /** Forget the agent-side session; the next turn opens a new one seeded with the history. */
     fun reset(): ConversationCliSession = copy(
         acpSessionId = null,
@@ -85,6 +107,12 @@ data class ConversationCliSession(
         agentProfileHash = null,
         hostKey = null,
         runtimeGeneration = null,
+        localBinding = null,
+        historyLookup = false,
+        lastPromptTokens = null,
+        lastPromptModel = null,
+        lastProtection = null,
+        injectedWorldInfo = emptyMap(),
         needsHistorySeed = true,
     )
 }
@@ -116,6 +144,21 @@ data class CliAgent(
         const val PROMPT_FILE_PLACEHOLDER = "{system_prompt_file}"
         const val AGY = "builtin:agy"
         const val DROID = "builtin:droid"
+        const val AGY_COMPACT_OVERRIDE = "AGY_CLI_AUTO_COMPACT_OVERRIDE"
+
+        private val compactValue = Regex("""([0-9]+(?:[.][0-9]+)?)([KkMm%]?)""")
+
+        internal fun parseAgyCompactThreshold(value: String, window: Int = 1_048_576): Int? {
+            val (number, unit) = compactValue.matchEntire(value.trim())?.destructured ?: return null
+            val amount = number.toDoubleOrNull() ?: return null
+            val tokens = when (unit.uppercase()) {
+                "K" -> amount * 1000
+                "M" -> amount * 1_000_000
+                "%" -> amount * window / 100
+                else -> return number.toIntOrNull()?.takeIf { it in 1..window }
+            }
+            return tokens.takeIf { it >= 1 && it <= window }?.toInt()
+        }
 
         /** Ubuntu Base has no curl; both official installers and the RikkiHub guard hook rely on it. */
         const val INSTALL_CURL_COMMAND =
