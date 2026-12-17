@@ -60,7 +60,9 @@ class CreatorProviderTester(
     }
 
     /** The app's providers, as the connection test on the provider page calls them. */
-    class ManagerClient(private val manager: ProviderManager) : Client {
+    class ManagerClient(private val manager: ProviderManager, private val sensitive: Boolean = false) : Client {
+        internal fun privateProbe() = ManagerClient(manager, sensitive = true)
+
         override suspend fun generate(provider: ProviderSetting, model: Model, message: String): String {
             val result = manager.getProviderByType(provider).generateText(
                 providerSetting = provider,
@@ -70,6 +72,7 @@ class CreatorProviderTester(
                     customHeaders = model.customHeaders,
                     customBody = model.customBodies,
                     reasoningLevel = ReasoningLevel.AUTO,
+                    sensitiveContent = sensitive,
                 ),
             )
             return result.message.parts.filterIsInstance<UIMessagePart.Text>().joinToString("") { it.text }
@@ -79,7 +82,10 @@ class CreatorProviderTester(
             manager.getProviderByType(provider).listModels(provider)
     }
 
-    suspend fun test(args: JsonElement): String {
+    suspend fun test(
+        args: JsonElement,
+        confirm: (suspend (ProviderSetting, Model?, String) -> Boolean)? = null,
+    ): String {
         val input = runCatching { JsonInstant.decodeFromJsonElement<CreatorTestProviderInput>(args) }.getOrNull()
             ?: return CreatorToolSurface.unavailableJson("BAD_INPUT", "expected {providerId, model?, message?, listModels?}")
         val provider = settingsProvider().providers.firstOrNull { it.id.toString() == input.providerId.trim() }
@@ -96,6 +102,9 @@ class CreatorProviderTester(
         var remoteCount: Int? = null
         var remoteError: String? = null
         if (input.listModels) {
+            if (confirm != null && !confirm(provider, null, "")) {
+                return CreatorToolSurface.unavailableJson("DENIED", "Model lookup was not authorized.")
+            }
             try {
                 val models = withTimeout(listTimeoutMillis) { client.listModels(provider) }.map { it.modelId }.distinct()
                 remote = models.take(MAX_REMOTE_MODELS)
@@ -107,6 +116,11 @@ class CreatorProviderTester(
             } catch (e: Throwable) {
                 remoteError = describe(e, secrets)
             }
+            // In the skill, looking up model names never implicitly sends a billable message.
+            if (confirm != null) return encode(CreatorTestProviderOutput(
+                provider.id.toString(), provider.name, remoteModels = remote,
+                remoteModelCount = remoteCount, remoteModelsError = remoteError,
+            ))
         }
 
         val model = resolveModel(provider, input.model)
@@ -121,9 +135,13 @@ class CreatorProviderTester(
             "'${model.modelId}' is a ${model.type.name} model; only chat models can be sent a test message")
         if (provider.models.none { it.id == model.id }) notes += "'${model.modelId}' is not in this provider's model list yet."
 
+        if (confirm != null && !confirm(provider, model, message)) {
+            return CreatorToolSurface.unavailableJson("DENIED", "Test message was not authorized.")
+        }
+        val sender = if (confirm != null && client is ManagerClient) client.privateProbe() else client
         val started = System.currentTimeMillis()
         val (ok, reply, error) = try {
-            val text = withTimeout(messageTimeoutMillis) { client.generate(provider, model, message) }
+            val text = withTimeout(messageTimeoutMillis) { sender.generate(provider, model, message) }
             Triple(true, mask(text, secrets).let { if (it.length > MAX_REPLY_CHARS) it.take(MAX_REPLY_CHARS) + "…[cut]" else it }, null)
         } catch (e: TimeoutCancellationException) {
             Triple(false, null, "Timed out after ${messageTimeoutMillis / 1000}s")

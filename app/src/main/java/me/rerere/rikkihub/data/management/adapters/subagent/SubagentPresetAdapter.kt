@@ -143,7 +143,7 @@ class SubagentPresetAdapter : ManagementDomainAdapter {
         ))
         return PlannedMutation(
             readSet = readSet, steps = ops,
-            diffSummary = listOf(DiffLine("subagentPresets.library['${draft.key}']", null, summarize(after))) +
+            diffSummary = listOf(DiffLine("subagentPresets.library['${draft.key}']", null, summarize(ctx, after))) +
                 cmd.workspaceIds.map { DiffLine("workspaces[$it].subagentPresets[]", null, "linked '${draft.key}'") },
             risk = cmd.risk(),
             retention = RetentionNote(),
@@ -176,7 +176,7 @@ class SubagentPresetAdapter : ManagementDomainAdapter {
             steps = listOf(SubagentPresetStoreOp.LibraryPatch(
                 preset = next, expectedVersion = old.version,
                 objectRefs = listOf(ObjectRef(domain, "library:${old.id}")))),
-            diffSummary = diffPreset(old, next, "subagentPresets.library['${old.key}']"),
+            diffSummary = diffPreset(ctx, old, next, "subagentPresets.library['${old.key}']"),
             risk = if (highRisk) RiskLevel.HIGH else RiskLevel.MEDIUM,
             retention = RetentionNote(),
             cascadeTargets = linked.map { ObjectRef(domain, "workspace:$it") },
@@ -203,7 +203,7 @@ class SubagentPresetAdapter : ManagementDomainAdapter {
             steps = listOf(SubagentPresetStoreOp.LibraryDelete(
                 presetId = old.id, linkedWorkspaceIds = linked,
                 objectRefs = listOf(ObjectRef(domain, "library:${old.id}")))),
-            diffSummary = listOf(DiffLine("subagentPresets.library['${old.key}']", summarize(old), null)) +
+            diffSummary = listOf(DiffLine("subagentPresets.library['${old.key}']", summarize(ctx, old), null)) +
                 linked.map { DiffLine("workspaces[$it].subagentPresets[]", "linked '${old.key}'", null) },
             risk = RiskLevel.HIGH,
             retention = RetentionNote(recycleDays = 30),
@@ -237,7 +237,7 @@ class SubagentPresetAdapter : ManagementDomainAdapter {
             steps = listOf(SubagentPresetStoreOp.LibraryRestore(
                 preset = restored, workspaceIds = rebound,
                 objectRefs = listOf(ObjectRef(domain, "library:${restored.id}")))),
-            diffSummary = listOf(DiffLine("subagentPresets.library['${restored.key}']", null, summarize(restored))) +
+            diffSummary = listOf(DiffLine("subagentPresets.library['${restored.key}']", null, summarize(ctx, restored))) +
                 rebound.map { DiffLine("workspaces[$it].subagentPresets[]", null, "linked '${restored.key}'") },
             risk = RiskLevel.HIGH, retention = RetentionNote(),
             cascadeTargets = rebound.map { ObjectRef(domain, "workspace:$it") },
@@ -295,7 +295,7 @@ class SubagentPresetAdapter : ManagementDomainAdapter {
             steps = listOf(SubagentPresetStoreOp.LibrarySetScope(
                 presetId = old.id, attachWorkspaceIds = attached, detachWorkspaceIds = detached,
                 objectRefs = listOf(ObjectRef(domain, "library:${old.id}")))),
-            diffSummary = attached.map { DiffLine("workspaces[$it].subagentPresets[]", null, summarize(old)) } +
+            diffSummary = attached.map { DiffLine("workspaces[$it].subagentPresets[]", null, summarize(ctx, old)) } +
                 detached.map { DiffLine("workspaces[$it].subagentPresets[]", "linked '${old.key}'", null) },
             risk = RiskLevel.HIGH,
             retention = RetentionNote(),
@@ -332,7 +332,7 @@ class SubagentPresetAdapter : ManagementDomainAdapter {
                 workspaceId = cmd.workspaceId, preset = after,
                 objectRefs = listOf(ObjectRef(domain, "workspace:${cmd.workspaceId}")))),
             diffSummary = listOf(DiffLine("workspaces[${cmd.workspaceId}].presets['${draft.key}']",
-                null, summarize(after))),
+                null, summarize(ctx, after))),
             risk = cmd.risk(), retention = RetentionNote(),
             cascadeTargets = emptyList(), requiresEnhancedConfirm = cmd.risk() == RiskLevel.HIGH,
             hostAssignedIds = mapOf("\$new0" to draft.id),
@@ -364,7 +364,7 @@ class SubagentPresetAdapter : ManagementDomainAdapter {
                 workspaceId = cmd.workspaceId,
                 preset = next.copy(version = old.version + 1),
                 objectRefs = listOf(ObjectRef(domain, "workspace:${cmd.workspaceId}:${old.id}")))),
-            diffSummary = diffPreset(old, next, "workspaces[${cmd.workspaceId}].presets['${old.key}']"),
+            diffSummary = diffPreset(ctx, old, next, "workspaces[${cmd.workspaceId}].presets['${old.key}']"),
             risk = if (highRisk) RiskLevel.HIGH else RiskLevel.MEDIUM,
             retention = RetentionNote(), cascadeTargets = emptyList(),
             requiresEnhancedConfirm = highRisk,
@@ -392,7 +392,7 @@ class SubagentPresetAdapter : ManagementDomainAdapter {
                 workspaceId = cmd.workspaceId, presetId = old.id,
                 objectRefs = listOf(ObjectRef(domain, "workspace:${cmd.workspaceId}:${old.id}")))),
             diffSummary = listOf(DiffLine("workspaces[${cmd.workspaceId}].presets['${old.key}']",
-                summarize(old), null)),
+                summarize(ctx, old), null)),
             risk = RiskLevel.HIGH, retention = RetentionNote(recycleDays = 30),
             cascadeTargets = emptyList(),
             requiresEnhancedConfirm = old.enabled,
@@ -421,7 +421,7 @@ class SubagentPresetAdapter : ManagementDomainAdapter {
                 workspaceId = cmd.workspaceId, preset = restored,
                 objectRefs = listOf(ObjectRef(domain, "workspace:${cmd.workspaceId}:${restored.id}")))),
             diffSummary = listOf(DiffLine("workspaces[${cmd.workspaceId}].presets['${restored.key}']",
-                null, summarize(restored))),
+                null, summarize(ctx, restored))),
             risk = RiskLevel.HIGH, retention = RetentionNote(),
             cascadeTargets = emptyList(), requiresEnhancedConfirm = true,
             hostAssignedIds = emptyMap(),
@@ -500,7 +500,7 @@ class SubagentPresetAdapter : ManagementDomainAdapter {
         return normalized
     }
 
-    private fun diffPreset(old: WorkspaceSubagentPreset, next: WorkspaceSubagentPreset, target: String): List<DiffLine> {
+    private fun diffPreset(ctx: PlanContext, old: WorkspaceSubagentPreset, next: WorkspaceSubagentPreset, target: String): List<DiffLine> {
         val out = ArrayList<DiffLine>()
         fun d(field: String, a: Any?, b: Any?) {
             if (a != b) out += DiffLine("$target.$field", a?.toString(), b?.toString())
@@ -514,16 +514,18 @@ class SubagentPresetAdapter : ManagementDomainAdapter {
         d("maxSteps", old.maxSteps, next.maxSteps)
         d("category", old.category, next.category)
         if (!old.enabled && next.enabled) {
-            out += DiffLine("$target.access", null, summarize(next))
+            out += DiffLine("$target.access", null, summarize(ctx, next))
         } else {
             d("capabilities", old.capabilities, next.capabilities)
         }
         if (old.systemPrompt != next.systemPrompt)
-            out += DiffLine("$target.systemPrompt", "<${old.systemPrompt.length} chars>", "<${next.systemPrompt.length} chars>")
+            out += if (ctx.skillReview) DiffLine("$target.systemPrompt", old.systemPrompt, next.systemPrompt)
+                else DiffLine("$target.systemPrompt", "<${old.systemPrompt.length} chars>", "<${next.systemPrompt.length} chars>")
         return out
     }
 
-    private fun summarize(p: WorkspaceSubagentPreset): String =
+    private fun summarize(ctx: PlanContext, p: WorkspaceSubagentPreset): String =
+        if (ctx.skillReview) JsonInstant.encodeToString(p) else
         "key='${p.key}' name='${p.name}' enabled=${p.enabled} steps=${p.maxSteps} " +
             "category=${p.category} capabilities=${p.capabilities} acceptContext=${p.acceptContext}" +
             if (p.legacyWorkspaceAccess) " legacyWorkspaceAccess=true" else ""

@@ -279,7 +279,7 @@ class ManagementRuntime(
 
     /** Plan + freeze a proposal. Pure read on the stores; nothing is written outside the Vault/management store. */
     suspend fun preview(command: ManagementCommand, source: Provenance): Proposal =
-        freeze(plan(command), source)
+        freeze(plan(command, source), source)
 
     /** A planned, not yet stored proposal: lets a caller plan several commands and store all or none. */
     class PlannedCommand internal constructor(
@@ -289,9 +289,9 @@ class ManagementRuntime(
     )
 
     /** Plans [command] on the current state. Pure read; nothing is stored. */
-    suspend fun plan(command: ManagementCommand): PlannedCommand {
+    suspend fun plan(command: ManagementCommand, source: Provenance? = null): PlannedCommand {
         ensureStarted()
-        val ctx = PlanContext(readPort, nowMillis(), refreshEpoch(), hostIds)
+        val ctx = PlanContext(readPort, nowMillis(), refreshEpoch(), hostIds, source)
         if (command is SubagentPresetCommand) {
             val (plan, inverse) = (adapter(command.domain) as SubagentPresetAdapter).planWithInverse(ctx, command)
             val retention = plan.retention.copy(recycleDays = 30, recoveryMaterialsIncomplete = !cipher.available)
@@ -325,7 +325,7 @@ class ManagementRuntime(
                 throw error
             }
         }
-        announce(proposal.sessionId)
+        announce(proposal)
         return proposal
     }
 
@@ -378,7 +378,7 @@ class ManagementRuntime(
             val encoded = image.getValue("inverse").jsonPrimitive.content
             val inverse = if (collaboration) adapter(applied.commandDomain).decodeCommand(encoded)
                 else Json.decodeFromString(SubagentPresetCommand.serializer(), encoded)
-            plan(inverse)
+            plan(inverse, source)
         } else null
         for (receipt in receipts) for (token in receipt.afterTokens) {
             val gateway = gateways[receipt.store] ?: return null
@@ -389,7 +389,7 @@ class ManagementRuntime(
                 "The changed objects were modified after this proposal was applied")
         }
         if (privateUndo != null) return freeze(privateUndo, source)
-        val ctx = PlanContext(readPort, nowMillis(), refreshEpoch(), hostIds)
+        val ctx = PlanContext(readPort, nowMillis(), refreshEpoch(), hostIds, source)
         val settingsSteps = applied.steps.filter { StoreOperationCodec.decode(it.opJson).store == StoreKind.SETTINGS_DATASTORE }
         if (settingsSteps.size == applied.steps.size) {
             val gateway = gateways.getValue(StoreKind.SETTINGS_DATASTORE) as SettingsStoreGateway
@@ -405,7 +405,9 @@ class ManagementRuntime(
                     else me.rerere.rikkihub.data.management.common.ReadSetEntry.Object(t.ref, t.token)
                 }
             }.distinct())
-            val diff = restoreOps.flatMap { op ->
+            val diff = if (applied.runId?.startsWith("skill:") == true) {
+                applied.diffSummary.asReversed().map { it.copy(before = it.after, after = it.before) }
+            } else restoreOps.flatMap { op ->
                 val snapshot = gateway.loadSnapshot(op.payloadRef)
                 undoDiff(settingsPort.settingsSnapshot(), snapshot)
             }
@@ -435,7 +437,7 @@ class ManagementRuntime(
                 put("undoOf", kotlinx.serialization.json.JsonPrimitive(applied.proposalId))
             }.toString()
             return proposals.previewPlan(applied.commandDomain, command, plan, source)
-                .also { announce(it.sessionId) }
+                .also { announce(it) }
         }
         val adapter = adapter(applied.commandDomain)
         val original = runCatching { adapter.decodeCommand(applied.commandJson) }.getOrNull() ?: return null
@@ -495,7 +497,13 @@ class ManagementRuntime(
     /** Session ids (a creator conversation id) whose proposals were created, approved, applied, rejected or cancelled. */
     val proposalChanges: kotlinx.coroutines.flow.Flow<String> get() = proposalChangeSignals
 
-    private fun announce(sessionId: String) { proposalChangeSignals.tryEmit(sessionId) }
+    private fun announce(proposal: Proposal) {
+        if (proposal.runId?.startsWith("skill:") != true) proposalChangeSignals.tryEmit(proposal.sessionId)
+    }
+
+    internal suspend fun requiresIndividualReview(proposal: Proposal): Boolean =
+        proposal.requiresEnhancedConfirm || requiresIndividualScriptReview(proposal) ||
+            requiresIndividualCollaborationReview(proposal)
 
     // ---------------------------------------------------------------- native approval
 
@@ -515,7 +523,7 @@ class ManagementRuntime(
         try {
             return coordinator.applyClaimed(claimed.proposalId, adapter(claimed.commandDomain))
         } finally {
-            announce(claimed.sessionId)
+            announce(claimed)
         }
     }
 
@@ -528,7 +536,7 @@ class ManagementRuntime(
      */
     suspend fun approveAllAndApply(sessionId: String): List<Result<Proposal>> {
         val pending = list()
-            .filter { it.sessionId == sessionId && it.status == ProposalStatus.PENDING_APPROVAL }
+            .filter { it.sessionId == sessionId && it.runId?.startsWith("skill:") != true && it.status == ProposalStatus.PENDING_APPROVAL }
             .sortedBy { it.createdAtMillis }
         return pending.map { proposal ->
             runCatching {
@@ -611,12 +619,12 @@ class ManagementRuntime(
 
     suspend fun reject(proposalId: String): Proposal {
         val proposal = proposals.get(proposalId)
-        return proposals.rejectNative(proposalId, proposal.canonicalDigest).also { announce(it.sessionId) }
+        return proposals.rejectNative(proposalId, proposal.canonicalDigest).also { announce(it) }
     }
 
     suspend fun cancel(proposalId: String): Proposal {
         val proposal = proposals.get(proposalId)
-        return proposals.cancel(proposalId, proposal.sessionId).also { announce(it.sessionId) }
+        return proposals.cancel(proposalId, proposal.sessionId).also { announce(it) }
     }
 
     suspend fun list(): List<Proposal> {

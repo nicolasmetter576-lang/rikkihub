@@ -1,4 +1,5 @@
 import * as React from "react";
+import { CreatorSkillProvider, CreatorSkillRow } from "~/components/creator-skill";
 
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "react-router";
@@ -270,6 +271,10 @@ export default function SettingsSkillsPage() {
         </Button>
       </div>
 
+      {["rikkihub-creator", t("common:creator_skill.name"), t("common:creator_skill.alias")].some(label =>
+        label.toLowerCase().includes(query.trim().toLowerCase())) && (
+        <CreatorSkillProvider><CreatorSkillRow /></CreatorSkillProvider>
+      )}
       {skills.isPending ? (
         <p className="text-sm text-muted-foreground">{t("common.loading")}</p>
       ) : null}

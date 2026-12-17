@@ -54,6 +54,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.creator.definition.CreatorAssistantDefinition
+import me.rerere.rikkihub.ui.components.creator.visibleAssistants
 import me.rerere.rikkihub.Screen
 import me.rerere.rikkihub.data.datastore.DEFAULT_ASSISTANTS_IDS
 import me.rerere.rikkihub.data.datastore.Settings
@@ -120,8 +121,9 @@ fun AssistantPage(vm: AssistantVM = koinViewModel()) {
     var configSlot by remember { mutableStateOf<Pair<Uuid, Boolean>?>(null) }
 
     // 根据搜索关键词和选中的标签过滤助手
-    val filteredAssistants = remember(settings.assistants, selectedTagIds, searchQuery) {
-        settings.assistants.filter { assistant ->
+    val assistants = settings.visibleAssistants()
+    val filteredAssistants = remember(assistants, selectedTagIds, searchQuery) {
+        assistants.filter { assistant ->
             val matchesSearch = searchQuery.isBlank() ||
                 assistant.name.contains(searchQuery, ignoreCase = true) ||
                 assistant.cardNote.contains(searchQuery, ignoreCase = true)

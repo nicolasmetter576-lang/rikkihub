@@ -2420,6 +2420,7 @@ class GenerationLoop(
             topA = assistant.topA,
             seed = assistant.seed,
             tools = snapshot.tools,
+            sensitiveContent = snapshot.sensitiveContent,
             reasoningLevel = assistant.reasoningLevel,
             customHeaders = buildList {
                 addAll(assistant.customHeaders)

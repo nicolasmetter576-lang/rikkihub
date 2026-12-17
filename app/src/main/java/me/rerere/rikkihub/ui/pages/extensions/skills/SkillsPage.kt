@@ -67,6 +67,11 @@ import me.rerere.rikkihub.data.files.SkillMetadata
 import me.rerere.rikkihub.Screen
 import me.rerere.rikkihub.ui.components.nav.BackButton
 import me.rerere.rikkihub.ui.components.ui.RikkaConfirmDialog
+import me.rerere.rikkihub.data.creator.definition.CreatorAssistantDefinition
+import me.rerere.rikkihub.data.datastore.getCurrentAssistant
+import me.rerere.rikkihub.ui.components.creator.CreatorSkillRow
+import me.rerere.rikkihub.ui.components.creator.rememberCreatorSkill
+import me.rerere.rikkihub.ui.context.LocalSettings
 import me.rerere.rikkihub.ui.context.LocalNavController
 import me.rerere.rikkihub.ui.context.LocalToaster
 import me.rerere.rikkihub.ui.theme.CustomColors
@@ -95,6 +100,12 @@ fun SkillsPage() {
     var invalidDeleteTarget by remember { mutableStateOf<InvalidSkillDir?>(null) }
     var searchQuery by rememberSaveable { mutableStateOf("") }
     val filteredSkills = remember(skills, searchQuery) { filterSkills(skills, searchQuery) }
+    val creator = rememberCreatorSkill(LocalSettings.current.getCurrentAssistant())
+    val showCreator = listOf(
+        stringResource(R.string.creator_skill_title),
+        CreatorAssistantDefinition.defaultName(),
+        "rikkihub-creator",
+    ).any { it.contains(searchQuery.trim(), ignoreCase = true) }
     val filteredInvalidDirs = remember(invalidSkillDirs, searchQuery) {
         invalidSkillDirs.filter { it.dirName.contains(searchQuery.trim(), ignoreCase = true) }
     }
@@ -135,35 +146,16 @@ fun SkillsPage() {
             ),
         ) {
             if (skills.isEmpty()) {
-                item {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 48.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        Icon(
-                            imageVector = HugeIcons.Puzzle,
-                            contentDescription = null,
-                            modifier = Modifier.size(48.dp),
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        Text(
-                            text = stringResource(R.string.skills_page_empty_title),
-                            style = MaterialTheme.typography.bodyLarge,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        Text(
-                            text = stringResource(R.string.skills_page_empty_hint),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
+                item(key = "skills-import-hint") {
+                    Text(
+                        text = stringResource(R.string.skills_page_empty_hint),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(vertical = AppSpacing.sm),
+                    )
                 }
             }
-
-            if (skills.isNotEmpty()) {
+            if (skills.isNotEmpty() || searchQuery.isNotEmpty()) {
                 item(key = "skills-search") {
                     OutlinedTextField(
                         value = searchQuery,
@@ -186,7 +178,9 @@ fun SkillsPage() {
                 }
             }
 
-            if (skills.isNotEmpty() && filteredSkills.isEmpty()) {
+            if (showCreator) {
+                item(key = "creator-skill") { CreatorSkillRow(creator) }
+            } else if (skills.isNotEmpty() && filteredSkills.isEmpty()) {
                 item(key = "skills-search-empty") {
                     Text(
                         text = stringResource(R.string.skills_page_search_no_result),

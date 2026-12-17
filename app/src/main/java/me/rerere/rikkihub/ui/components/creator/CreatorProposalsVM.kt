@@ -59,7 +59,7 @@ class CreatorProposalsVM(
         val conversationId = _state.value.conversationId ?: return
         viewModelScope.launch {
             val list = runCatching { management.list() }.getOrDefault(emptyList())
-                .filter { it.sessionId == conversationId }
+                .filter { it.sessionId == conversationId && it.runId?.startsWith("skill:") != true }
             val gate = runCatching { management.writeGateStatus() }.getOrNull()
             _state.update {
                 if (it.conversationId == conversationId) it.copy(proposals = list, writeGate = gate) else it

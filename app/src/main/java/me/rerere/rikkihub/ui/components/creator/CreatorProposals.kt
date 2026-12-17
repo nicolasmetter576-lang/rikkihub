@@ -239,7 +239,7 @@ private fun resultText(result: Proposal): String = stringResource(
 )
 
 @Composable
-private fun statusLabel(status: ProposalStatus): String = stringResource(
+internal fun statusLabel(status: ProposalStatus): String = stringResource(
     when (status) {
         ProposalStatus.DRAFT -> R.string.creator_status_draft
         ProposalStatus.PENDING_APPROVAL -> R.string.creator_status_pending
@@ -256,7 +256,7 @@ private fun statusLabel(status: ProposalStatus): String = stringResource(
 )
 
 @Composable
-private fun statusColor(status: ProposalStatus) = when (status) {
+internal fun statusColor(status: ProposalStatus) = when (status) {
     ProposalStatus.APPLIED -> MaterialTheme.colorScheme.primary
     ProposalStatus.CONFLICT, ProposalStatus.FAILED, ProposalStatus.NEEDS_RECOVERY -> MaterialTheme.colorScheme.error
     else -> MaterialTheme.colorScheme.onSurfaceVariant

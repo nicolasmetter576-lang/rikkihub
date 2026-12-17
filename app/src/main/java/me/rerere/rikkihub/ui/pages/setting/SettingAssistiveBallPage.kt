@@ -71,6 +71,7 @@ import me.rerere.hugeicons.stroke.ArrowUp02
 import me.rerere.hugeicons.stroke.Cancel01
 import me.rerere.hugeicons.stroke.Folder01
 import me.rerere.rikkihub.R
+import me.rerere.rikkihub.ui.components.creator.visibleAssistants
 import me.rerere.rikkihub.Screen
 import me.rerere.rikkihub.data.assistive.AssistiveActionRef
 import me.rerere.rikkihub.data.assistive.AssistiveAutoHidePage
@@ -969,7 +970,7 @@ private fun AssistiveQuickSendDialog(
     onDismiss: () -> Unit,
     onGenerate: (assistantId: Uuid, modelId: Uuid?) -> Unit,
 ) {
-    val enabledAssistants = settings.assistants.filter { it.enabled }
+    val enabledAssistants = settings.visibleAssistants().filter { it.enabled }
     val initialAssistant = enabledAssistants.firstOrNull { it.id == settings.assistantId } ?: enabledAssistants.firstOrNull()
     var assistantId by remember { mutableStateOf(initialAssistant?.id) }
     var modelId by remember { mutableStateOf<Uuid?>(null) }
@@ -1113,7 +1114,7 @@ private fun AssistiveInstructionEditor(
                             text = { Text(stringResource(R.string.assistive_instruction_current_assistant)) },
                             onClick = { assistantId = null; pickAssistant = false },
                         )
-                        settings.assistants.filter { it.enabled }.forEach { assistant ->
+                        settings.visibleAssistants().filter { it.enabled }.forEach { assistant ->
                             DropdownMenuItem(
                                 text = { Text(assistant.name.ifBlank { defaultAssistant }) },
                                 onClick = { assistantId = assistant.id.toString(); pickAssistant = false },

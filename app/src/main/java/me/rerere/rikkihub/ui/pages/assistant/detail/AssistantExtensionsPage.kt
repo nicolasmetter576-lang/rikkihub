@@ -27,6 +27,8 @@ import me.rerere.rikkihub.ui.components.ai.LorebooksContent
 import me.rerere.rikkihub.ui.components.ai.PromptLibraryContent
 import me.rerere.rikkihub.ui.components.ai.QuickMessagesContent
 import me.rerere.rikkihub.ui.components.ai.SkillsContent
+import me.rerere.rikkihub.ui.components.creator.CreatorSkillRow
+import me.rerere.rikkihub.ui.components.creator.rememberCreatorSkill
 import me.rerere.rikkihub.ui.components.nav.BackButton
 import me.rerere.rikkihub.ui.context.LocalNavController
 import org.koin.androidx.compose.koinViewModel
@@ -41,6 +43,7 @@ fun AssistantExtensionsPage(id: String) {
     val navController = LocalNavController.current
     val scope = rememberCoroutineScope()
     val pagerState = rememberPagerState { 5 }
+    val creator = rememberCreatorSkill(assistant)
 
     Scaffold(
         topBar = {
@@ -190,7 +193,8 @@ fun AssistantExtensionsPage(id: String) {
                         }
                     }
 
-                    4 -> {
+                    4 -> Column(Modifier.fillMaxSize()) {
+                        CreatorSkillRow(creator)
                         if (skills.isEmpty()) {
                             ExtensionEmptyState(
                                 message = stringResource(R.string.assistant_extensions_page_empty_skills),

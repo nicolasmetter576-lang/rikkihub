@@ -821,6 +821,21 @@ class ChatService(
     /** 与 [CacheWarmStatus.Scheduled.nextWarmAtMs] 同一单调时钟的当前毫秒值。 */
     fun cacheWarmNowMs(): Long = claudeLifeManager.nowMs()
 
+    internal fun stopCreatorSessions() {
+        sessions.values.forEach { session ->
+            if (!CreatorAssistantDefinition.isCreator(session.state.value.assistantId)) return@forEach
+            session.cacheWarmer?.stop("creator skill disabled", blockGeneration = true)
+            session.cancelTitleJob()
+            synchronized(session) {
+                if (session.getJob()?.isActive == true) {
+                    session.messageQueue.pause()
+                    session.discardMessageRun()
+                    session.cancelJobs()
+                }
+            }
+        }
+    }
+
     /** 会话被删除等使旧基线失效的操作：立即停止该会话的保活任务。 */
     fun stopCacheWarm(conversationId: Uuid, reason: String) {
         sessions[conversationId]?.cacheWarmer?.stop(reason, blockGeneration = true)
@@ -876,6 +891,9 @@ class ChatService(
         val session = sessions[conversationId] ?: return@check "session released"
         val conversation = session.state.value
         if (conversation.assistantId != assistantId) return@check "assistant changed"
+        if (CreatorAssistantDefinition.isCreator(assistantId) && !chatToolFactory.creatorEnabled) {
+            return@check "creator skill disabled"
+        }
         if (conversation.customSystemPrompt != systemPrompt) return@check "conversation system prompt changed"
         val settings = settingsStore.settingsFlow.value
         val assistant = settings.getAssistantById(conversation.assistantId)
@@ -2957,6 +2975,7 @@ class ChatService(
         val conversationAssistant = settings.getAssistantById(initialConversation.assistantId)
         val policy = ContextJournal.policy(conversationId)
         val baseAssistant = policy.assistant(conversationAssistant ?: settings.getCurrentAssistant().copy(workspaceId = null))
+        chatToolFactory.requireCreatorEnabled(baseAssistant)
         val previous = if (draft == null && generationType != GenerationType.REGENERATE) {
             codex?.sessions?.get(conversationId.toString())?.turn?.takeIf {
                 it.paused || it.awaitingApproval || dryRunTurnPreparation && session.codexTurn?.id == it.id
@@ -4730,6 +4749,7 @@ class ChatService(
         val cli = conversation.cliSession ?: return
         val assistant = settings.getAssistantById(conversation.assistantId)?.let(policy::assistant)
             ?: throw IllegalStateException(context.getString(R.string.cli_error_no_workspace))
+        chatToolFactory.requireCreatorEnabled(assistant)
         val (workspaceId, usesSharedWorkspace) = resolveCliWorkspace(assistant, settings)
         val workspace = workspaceRepository.getById(workspaceId)
         if (workspace?.remoteEnabled == true) {
@@ -7301,6 +7321,7 @@ class ChatService(
         val settings = settingsStore.settingsFlow.first()
         val conversationAssistant = settings.getAssistantById(snapshot.assistantId)
         val assistant = ContextJournal.policy(snapshot.id).assistant(conversationAssistant ?: settings.getCurrentAssistant().copy(workspaceId = null))
+        chatToolFactory.requireCreatorEnabled(assistant)
         val config = settings.compression.resolvedFor(snapshot.compression)
         val chatModel = modelOverrideId?.let { requireOverrideModel(settings, it) }
             ?: settings.findModelById(assistant.chatModelId ?: settings.chatModelId)

@@ -143,6 +143,7 @@ class CharacterDomainAdapter : ManagementDomainAdapter {
 
     override suspend fun plan(ctx: PlanContext, command: ManagementCommand): PlannedMutation {
         require(command is CharacterManagementCommand)
+        fun display(value: JsonElement?) = if (ctx.skillReview) value?.toString() else short(value)
         val books = command.extraBookIds
         if (books != null) {
             if (books.size > CharacterNative.MAX_BOOKS) rejectInvalid("At most ${CharacterNative.MAX_BOOKS} world books per character")
@@ -164,7 +165,7 @@ class CharacterDomainAdapter : ManagementDomainAdapter {
             if (command.detachCardBook) rejectInvalid("A new character has no card book to untie")
             val id = ctx.hostIds.newObjectId().also { assigned["character"] = it }
             val ref = ObjectRef(domain, id)
-            command.fields.forEach { (key, value) -> diff += DiffLine("character[$id].$key", null, short(value)) }
+            command.fields.forEach { (key, value) -> diff += DiffLine("character[$id].$key", null, display(value)) }
             books?.let { diff += DiffLine("character[$id].extraBookIds", null, it.toString()) }
             val op = CharacterStoreOp.Create(id, command.fields, books.orEmpty(), listOf(ref))
             return PlannedMutation(ReadSet(emptyList()), listOf(op), diff, RiskLevel.MEDIUM, RetentionNote(),
@@ -180,8 +181,8 @@ class CharacterDomainAdapter : ManagementDomainAdapter {
             val before = view[key]
             // depth_prompt names only the keys to change
             if (key == "depth_prompt" && value is JsonObject && before is JsonObject) {
-                value.forEach { (k, v) -> if (before[k] != v) diff += DiffLine("character[$id].depth_prompt.$k", short(before[k]), short(v)) }
-            } else if (before != value) diff += DiffLine("character[$id].$key", short(before), short(value))
+                value.forEach { (k, v) -> if (before[k] != v) diff += DiffLine("character[$id].depth_prompt.$k", display(before[k]), display(v)) }
+            } else if (before != value) diff += DiffLine("character[$id].$key", display(before), display(value))
         }
         books?.let {
             val now = (view["extraBookIds"] as? JsonArray)?.map { e -> e.jsonPrimitive.content }.orEmpty()

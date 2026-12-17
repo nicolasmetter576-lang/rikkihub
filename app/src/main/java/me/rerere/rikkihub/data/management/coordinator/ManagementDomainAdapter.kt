@@ -17,7 +17,10 @@ data class PlanContext(
     val nowMillis: Long,
     val storageEpoch: Long,
     val hostIds: HostIdAllocator,
-)
+    val source: me.rerere.rikkihub.data.management.proposal.Provenance? = null,
+) {
+    val skillReview: Boolean get() = source?.runId?.startsWith("skill:") == true
+}
 
 /** 计划结果：read-set + 步骤 + diff + 风险 + 级联说明（不写任何存储）。 */
 data class PlannedMutation(

@@ -30,10 +30,10 @@ import kotlin.uuid.Uuid
  * 提案归属当前会话（`sessionId` = 会话 ID），批准只在原生提案面板。
  */
 class CreatorToolSurface(
-    private val readDomain: CreatorReadDomain,
-    private val bridge: CreatorManagementBridge,
+    internal val readDomain: CreatorReadDomain,
+    internal val bridge: CreatorManagementBridge,
     /** null（测试）时 `creator_test_provider` 报不可用。 */
-    private val providerTester: CreatorProviderTester? = null,
+    internal val providerTester: CreatorProviderTester? = null,
 ) {
     /** 一次请求构建的工具；同一次构建内的调用共享一个 runId（提案来源记录）。 */
     fun tools(conversationId: Uuid): List<Tool> {

@@ -21,6 +21,7 @@ import io.ktor.server.routing.routing
 import me.rerere.ai.provider.ProviderManager
 import me.rerere.rikkihub.data.ai.ModelsDevUpdater
 import me.rerere.rikkihub.data.ai.TranslationHandler
+import me.rerere.rikkihub.data.creator.CreatorSkillService
 import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.files.FilesManager
 import me.rerere.rikkihub.data.repository.ConversationRepository
@@ -37,6 +38,7 @@ import me.rerere.rikkihub.utils.JsonInstant
 import me.rerere.rikkihub.web.routes.aiIconRoutes
 import me.rerere.rikkihub.web.routes.assetsRoutes
 import me.rerere.rikkihub.web.routes.conversationRoutes
+import me.rerere.rikkihub.web.routes.creatorSkillRoutes
 import me.rerere.rikkihub.web.routes.eventsRoutes
 import me.rerere.rikkihub.web.routes.filesRoutes
 import me.rerere.rikkihub.web.routes.folderRoutes
@@ -99,6 +101,7 @@ fun Application.configureWebApi(
     localhostOnly: Boolean = false,
     modelsDevUpdater: ModelsDevUpdater? = null,
     codexOAuth: me.rerere.rikkihub.data.codex.CodexOAuthManager? = null,
+    creatorSkill: CreatorSkillService? = null,
 ) {
     install(ContentNegotiation) {
         json(JsonInstant)
@@ -206,6 +209,7 @@ fun Application.configureWebApi(
                     lanSync = lanSync,
                     modelsDevUpdater = modelsDevUpdater,
                     authConfigProvider = currentAuthConfig,
+                    creatorSkill = creatorSkill,
                 )
             }
 
@@ -260,6 +264,7 @@ private fun Route.installApiRoutes(
     lanSync: me.rerere.rikkihub.data.lansync.LanSyncManager? = null,
     authConfigProvider: (() -> WebAuthConfig)? = null,
     modelsDevUpdater: ModelsDevUpdater? = null,
+    creatorSkill: CreatorSkillService? = null,
 ) {
     if (modelsDevUpdater != null) {
         get("/providers/models-dev") { call.respond(modelsDevUpdater.status.value) }
@@ -284,8 +289,10 @@ private fun Route.installApiRoutes(
         authConfigProvider = authConfigProvider,
     )
     folderRoutes(chatService, folderRepo, settingsStore)
+    if (creatorSkill != null && authConfigProvider != null) creatorSkillRoutes(creatorSkill, conversationRepo, authConfigProvider)
     eventsRoutes(chatService, conversationRepo, folderRepo, settingsStore, workspaceRepository, subagentPresetRepository = subagentPresetRepository,
         creatorProposalChanges = managementRuntime?.proposalChanges,
+        creatorSkill = creatorSkill,
         acpSessionManager = acpSessionManager, authConfigProvider = authConfigProvider)
     settingsRoutes(settingsStore, workspaceRepository = workspaceRepository, authConfigProvider = authConfigProvider)
     installWebSettingsRoutes(

@@ -137,6 +137,7 @@ import me.rerere.rikkihub.data.codex.CodexDialog
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.datastore.findProvider
 import me.rerere.rikkihub.data.datastore.getQuickMessagesOfAssistant
+import me.rerere.rikkihub.ui.components.creator.CreatorSkillIndicator
 import me.rerere.rikkihub.data.files.FilesManager
 import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.service.MessageQueueState
@@ -839,6 +840,7 @@ private fun RowScope.ToolbarIconButton(
             ),
     ) {
         GlyphIcon(icon, size = composerToolIconSize)
+        if (icon == Glyphs.Extensions) CreatorSkillIndicator(Modifier.align(Alignment.BottomEnd))
     }
 }
 

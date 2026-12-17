@@ -720,6 +720,9 @@ class SettingsStore private constructor(
         return ledger.seed(normalized) != ledger
     }
 
+    internal var hadCreatorAssistant: Boolean = false
+        private set
+
     /** Normalization and legacy baseline publication happen before any consumer. */
     private suspend fun ensureInitialized() {
         if (initialized) { mutationRuntime.ensureReady(); return }
@@ -727,6 +730,7 @@ class SettingsStore private constructor(
             if (initialized) return@withLock
             mutationRuntime.ensureReady()
             val prefs = dataStore.data.withSettingsReadRetry().first()
+            hadCreatorAssistant = prefs[ASSISTANTS]?.contains(CreatorAssistantDefinition.ID.toString()) == true
             launchCounter.ensureSeeded { prefs[LAUNCH_COUNT] }
             if (needsBootstrapWrite(prefs)) {
                 updateMutex.withLock {

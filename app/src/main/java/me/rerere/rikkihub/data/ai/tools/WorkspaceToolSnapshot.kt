@@ -96,6 +96,7 @@ data class ChatToolSnapshot(
     val collaborationIdentities: Map<String, (JsonElement) -> String?> = emptyMap(),
     val workerRoles: Map<String, String> = emptyMap(),
     val projectAccess: me.rerere.rikkihub.data.projects.ProjectAccess? = null,
+    val sensitiveContent: Boolean = false,
 )
 
 /**

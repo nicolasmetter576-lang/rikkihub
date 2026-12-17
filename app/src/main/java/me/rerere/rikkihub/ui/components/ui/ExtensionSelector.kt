@@ -34,6 +34,8 @@ import me.rerere.rikkihub.ui.components.ai.LorebooksContent
 import me.rerere.rikkihub.ui.components.ai.PromptLibraryContent
 import me.rerere.rikkihub.ui.components.ai.DiceContent
 import me.rerere.rikkihub.ui.components.ai.SkillsContent
+import me.rerere.rikkihub.ui.components.creator.CreatorSkillRow
+import me.rerere.rikkihub.ui.components.creator.LocalCreatorSkill
 import org.koin.compose.koinInject
 
 
@@ -54,6 +56,7 @@ fun ExtensionSelector(
     onUpdateConversation: ((Conversation) -> Unit)? = null,
     onNavigateToPrompts: (tab: Int) -> Unit = {},
     onNavigateToSkills: () -> Unit = {},
+    onOpenCreator: () -> Unit = {},
 ) {
     val skillManager: SkillManager = koinInject()
     var skills by remember { mutableStateOf<List<SkillMetadata>>(emptyList()) }
@@ -200,6 +203,7 @@ fun ExtensionSelector(
 
                 ExtensionTab.SKILLS -> {
                     Column(modifier = Modifier.fillMaxSize()) {
+                        LocalCreatorSkill.current?.let { CreatorSkillRow(it, onOpenCreator) }
                         if (skills.isNotEmpty()) {
                             SkillsContent(
                                 skills = skills,

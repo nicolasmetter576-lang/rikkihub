@@ -323,6 +323,7 @@ val appModule = module {
             persistentBashSessionManager = get(),
             qubagu = Qubagu(get<TavernRuntime>().regexFactory),
             creatorToolSurface = get(),
+            creatorSkill = get(),
             bookStore = get(),
             filesManager = get(),
             agyHost = get(),
@@ -336,6 +337,14 @@ val appModule = module {
     // ---- 创造域 ----
 
     single { AssistantRegistry() }
+    single { me.rerere.rikkihub.data.creator.runtime.CreatorSkillEngine(get(), get(), get(), get()) }
+    single {
+        me.rerere.rikkihub.data.creator.CreatorSkillService(
+            context = get(), scope = get(), settings = get(), conversations = get(),
+            engine = get(), management = lazy { get() },
+            onDisabled = { get<ChatService>().stopCreatorSessions() },
+        )
+    }
 
     single<CreatorDatabase> { CreatorDatabaseFactory.create(get()) }
 
@@ -608,6 +617,7 @@ val appModule = module {
             memoryScheduler = get(),
             tavernRuntime = get(),
             managementRuntime = get(),
+            creatorSkill = get(),
             characterRepository = get(),
             characterService = get(),
             usageStats = me.rerere.rikkihub.web.routes.WebUsageStats(

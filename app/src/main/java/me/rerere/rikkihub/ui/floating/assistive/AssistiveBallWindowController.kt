@@ -205,6 +205,7 @@ import me.rerere.rikkihub.service.CompressStatus
 import me.rerere.rikkihub.service.CompressOrigin
 import me.rerere.rikkihub.service.CompressErrorCodes
 import me.rerere.rikkihub.service.CompressRejectedException
+import me.rerere.rikkihub.ui.components.creator.visibleAssistants
 import me.rerere.rikkihub.ui.context.LocalSettings
 import me.rerere.rikkihub.ui.floating.ChatFloatingPanel
 import me.rerere.rikkihub.ui.floating.ChatFloatingStrip
@@ -2178,7 +2179,7 @@ internal class AssistiveBallWindowController(
                 is Overlay.Models -> ModelPicker(showing, bounds)
                 is Overlay.CodemodeReview -> CodemodeReviewOverlay(showing, bounds)
                 is Overlay.Assistants -> {
-                    val settings = LocalSettings.current
+                    val assistants = LocalSettings.current.visibleAssistants()
                     val shape = RoundedCornerShape(18.dp)
                     val width = minOf(320f, bounds.width)
                     Surface(
@@ -2187,7 +2188,7 @@ internal class AssistiveBallWindowController(
                         shape = shape, shadowElevation = 8.dp, onClick = {},
                     ) {
                         LazyColumn(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            items(settings.assistants.filter { it.enabled }, key = { it.id.toString() }) { assistant ->
+                            items(assistants.filter { it.enabled }, key = { it.id.toString() }) { assistant ->
                                 TextButton(
                                     enabled = !showing.committing,
                                     onClick = {

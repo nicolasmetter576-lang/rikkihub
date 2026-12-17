@@ -19,6 +19,7 @@ import me.rerere.rikkihub.data.management.recovery.RecyclePayloadMeta
 import me.rerere.rikkihub.data.management.recovery.RecycleStore
 import me.rerere.rikkihub.utils.JsonInstant
 import java.io.File
+import kotlin.io.encoding.Base64
 
 /**
  * `filesDir/creator_management/` 聚合后端。
@@ -62,19 +63,40 @@ class FileBackedManagementStore(
         return File(proposalsDir, "$proposalId.json")
     }
 
+    // The new panel retains full review text. Keep legacy JSON readable without rewriting older proposals.
+    private suspend fun writeProposal(proposal: Proposal) {
+        val file = proposalFile(proposal.proposalId)
+        if (proposal.runId?.startsWith("skill:") != true) {
+            io.writeAtomic(file, Proposal.serializer(), proposal)
+            return
+        }
+        check(cipher.available) { "Encrypted review storage unavailable" }
+        val bytes = cipher.encrypt(JsonInstant.encodeToString(proposal).encodeToByteArray())
+        io.writeAtomicText(file, "skill:1:" + Base64.encode(bytes))
+    }
+
+    private suspend fun readProposal(file: File): Proposal? = withContext(Dispatchers.IO) {
+        if (!file.isFile) return@withContext null
+        val text = file.readText()
+        val decoded = if (text.startsWith("skill:1:")) {
+            cipher.decrypt(Base64.decode(text.removePrefix("skill:1:"))).decodeToString()
+        } else text
+        JsonInstant.decodeFromString<Proposal>(decoded).also { require(it.proposalId == file.nameWithoutExtension) }
+    }
+
     override suspend fun get(proposalId: String): Proposal? = proposalMutex.withLock {
-        io.readJson(proposalFile(proposalId), Proposal.serializer())
+        readProposal(proposalFile(proposalId))
     }
 
     override suspend fun put(proposal: Proposal) {
         proposalMutex.withLock {
-            io.writeAtomic(proposalFile(proposal.proposalId), Proposal.serializer(), proposal)
+            writeProposal(proposal)
         }
     }
 
     override suspend fun listAll(): List<Proposal> = proposalMutex.withLock {
         proposalsDir.listFiles { f -> f.extension == "json" }
-            ?.mapNotNull { io.readJson(it, Proposal.serializer()) }
+            ?.mapNotNull { readProposal(it) }
             ?: emptyList()
     }
 
@@ -87,9 +109,9 @@ class FileBackedManagementStore(
         proposalId: String,
         block: (Proposal?) -> Proposal,
     ): Proposal = proposalMutex.withLock {
-        val current = io.readJson(proposalFile(proposalId), Proposal.serializer())
+        val current = readProposal(proposalFile(proposalId))
         val next = block(current)
-        io.writeAtomic(proposalFile(proposalId), Proposal.serializer(), next)
+        writeProposal(next)
         next
     }
 

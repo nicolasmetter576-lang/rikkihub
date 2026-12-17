@@ -49,6 +49,7 @@ import {
   revokeContextRecord,
 } from "@overlay/lib/compression";
 import { CreatorProposalsButton } from "~/components/creator-proposals";
+import { CreatorSkillProvider } from "~/components/creator-skill";
 import { ConversationNotices } from "~/components/conversation-notices";
 import { conversationSizeInfo, lastContextTokens } from "~/lib/conversation-size";
 import { isCreatorConversation } from "~/lib/creator-proposals";
@@ -3016,6 +3017,7 @@ function ConversationsPageInner() {
   );
 
   return (
+    <CreatorSkillProvider conversation={activeId && detail?.id === activeId ? detail : null} onLegacy={handleAssistantChange}>
     <SidebarProvider
       open={sidebarOpen}
       onOpenChange={handleSidebarOpenChange}
@@ -3187,5 +3189,6 @@ function ConversationsPageInner() {
         ) : null}
       </SidebarInset>
     </SidebarProvider>
+    </CreatorSkillProvider>
   );
 }

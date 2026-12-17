@@ -153,7 +153,7 @@ class CreatorManagementBridge(
             val command: ManagementCommand = if (settings.size == 1) settings.values.single()
                 else SettingsBatchCommand(settings.values.toList(), indexes.map { "\$$it" })
             try {
-                planned += indexes to rt.plan(command)
+                planned += indexes to rt.plan(command, source.provenance)
             } catch (e: SettingsBatchStepException) {
                 val index = e.label.removePrefix("\$").toIntOrNull() ?: indexes.first()
                 rejected += rejection(index, e.cause, operations[index])
@@ -164,7 +164,7 @@ class CreatorManagementBridge(
         }
         others.forEach { (index, command) ->
             try {
-                planned += listOf(index) to rt.plan(command)
+                planned += listOf(index) to rt.plan(command, source.provenance)
             } catch (e: Exception) {
                 if (e is kotlinx.coroutines.CancellationException) throw e
                 rejected += rejection(index, e, operations[index])

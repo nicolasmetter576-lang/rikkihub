@@ -7,6 +7,8 @@ import { useTranslation } from "react-i18next";
 import { Link } from "react-router";
 
 import { useCurrentAssistant } from "~/hooks/use-current-assistant";
+import { CreatorSkillContext } from "~/hooks/use-creator-skill";
+import { CreatorSkillRow } from "~/components/creator-skill";
 import { usePickerPopover } from "~/hooks/use-picker-popover";
 import { getDisplayName } from "~/lib/display";
 import { extractErrorMessage } from "~/lib/error";
@@ -127,6 +129,8 @@ export function ExtensionPickerButton({
 }: ExtensionPickerButtonProps) {
   const { t } = useTranslation("input");
   const { settings, currentAssistant: fallback } = useCurrentAssistant();
+  const creator = React.useContext(CreatorSkillContext);
+  const activity = creator?.status?.enabled ? creator.activity : null;
   const currentAssistant = conversationId ? settings?.assistants.find(item => item.id === assistantId) : fallback;
   const draftModeInjectionIds = useChatInputStore(
     React.useCallback(
@@ -396,18 +400,18 @@ export function ExtensionPickerButton({
       <PopoverTrigger asChild>
         <Button
           type="button"
-          aria-label={t("injection.title")}
+          aria-label={activity ? `${t("injection.title")} · ${t(`common:creator_skill.state.${activity}`)}` : t("injection.title")}
           title={t("injection.title")}
           variant="ghost"
           size="sm"
           disabled={!canUse || isUpdating}
           className={cn(
             "group/extensions h-8 rounded-full px-2 text-muted-foreground hover:text-foreground motion-reduce:transition-none",
-            selectedCount > 0 && "text-primary hover:bg-primary/10",
+            (selectedCount > 0 || activity) && "text-primary hover:bg-primary/10",
             className,
           )}
         >
-          {isUpdating ? (
+          {isUpdating || activity === "running" ? (
             <LoaderCircle className="size-4 animate-spin motion-reduce:animate-none" />
           ) : (
             <AppearanceIcon slot="tool/box" fallback={PackageIcon}
@@ -467,6 +471,7 @@ export function ExtensionPickerButton({
           </div>
 
           <div ref={tabContent} className="max-h-64 overflow-y-auto">
+            {currentTab === "skills" && <CreatorSkillRow onOpen={() => popoverProps.onOpenChange(false)} />}
             {currentTab === "skills" ? (
               skills.length > 0 ? (
                 <div className="space-y-2">

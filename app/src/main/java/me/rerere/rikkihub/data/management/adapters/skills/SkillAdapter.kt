@@ -39,7 +39,7 @@ class SkillAdapter : ManagementDomainAdapter {
         require(command is SkillCommand) { "SkillAdapter only handles SkillCommand" }
         val snap = SkillReadModel(ctx.read, ctx.storageEpoch).snapshot()
         val reader = SkillReadModel(ctx.read, ctx.storageEpoch)
-        return when (command) {
+        val plan = when (command) {
             is SkillCommand.CreateSkill -> planCreateSkill(ctx, command, snap)
             is SkillCommand.CreateBuiltinOverride -> planCreateOverride(command, snap)
             is SkillCommand.PatchTextFile -> planPatchFile(command, snap)
@@ -53,6 +53,38 @@ class SkillAdapter : ManagementDomainAdapter {
             is SkillCommand.DeleteSkill -> planDeleteSkill(command, snap)
             is SkillCommand.RestoreSkill -> planRestoreSkill(command, snap)
         }
+        if (!ctx.skillReview) return plan
+        suspend fun original(entry: SkillCatalogEntry, path: String): String? {
+            val file = entry.file(path) ?: return null
+            val text = reader.fileContent(entry.dirName, path) ?: rejectConflict("File unavailable: $path")
+            val digest = java.security.MessageDigest.getInstance("SHA-256").digest(text.encodeToByteArray()).toHexString()
+            if (file.digest != digest) rejectConflict("File changed or cannot be shown as text: $path")
+            return text
+        }
+        val details = buildList {
+            for (op in plan.steps) when (op) {
+                is SkillStoreOp.PublishTree -> {
+                    val builtin = snap.builtinEntry(op.dirName)
+                    for ((path, text) in op.files) add(DiffLine("${op.dirName}/$path", builtin?.let { original(it, path) }, text))
+                }
+                is SkillStoreOp.PutFile -> {
+                    val entry = snap.entries.single { it.dirName == op.dirName }
+                    add(DiffLine("${op.dirName}/${op.path}", original(entry, op.path), op.content))
+                }
+                is SkillStoreOp.DeleteFile -> {
+                    val entry = snap.entries.single { it.dirName == op.dirName }
+                    add(DiffLine("${op.dirName}/${op.path}", original(entry, op.path), null))
+                }
+                is SkillStoreOp.DeleteTree -> {
+                    val entry = snap.entries.single { it.dirName == op.dirName }
+                    entry.files.filterNot { it.isDirectory }.forEach {
+                        add(DiffLine("${op.dirName}/${it.path}", original(entry, it.path), null))
+                    }
+                }
+                else -> Unit
+            }
+        }
+        return plan.copy(diffSummary = plan.diffSummary + details)
     }
 
     override suspend fun inverse(ctx: PlanContext, command: ManagementCommand): ManagementCommand? =

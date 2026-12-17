@@ -24,9 +24,10 @@ class RequestLoggingInterceptor : Interceptor {
 
         val request = chain.request()
         val startTime = System.currentTimeMillis()
-        val sensitive = request.tag(SensitiveBodyLogTag::class.java) != null
+        val sensitive = request.tag(SensitiveBodyLogTag::class.java) != null ||
+            (request.method == "GET" && request.url.encodedPath.trimEnd('/').endsWith("/models"))
 
-        val requestHeaders = request.headers.toRedactedMap()
+        val requestHeaders = if (sensitive) emptyMap() else request.headers.toRedactedMap()
         val requestBody = when {
             sensitive -> "[sensitive content not captured]"
             request.url.host == "oauth2.googleapis.com" && request.url.encodedPath == "/token" -> {
@@ -35,7 +36,7 @@ class RequestLoggingInterceptor : Interceptor {
             else -> request.body?.let { body -> loggedRequestBody(body, MAX_LOGGED_BODY_BYTES) }
         }
 
-        val loggedUrl = redactLoggedUrl(request.url.toString())
+        val loggedUrl = if (sensitive) request.url.redact() else redactLoggedUrl(request.url.toString())
         val credentialLabel = request.tag(CredentialLogTag::class.java)?.label?.takeIf { it.isNotBlank() }
 
         val response: Response
@@ -60,7 +61,7 @@ class RequestLoggingInterceptor : Interceptor {
         }
 
         val durationMs = System.currentTimeMillis() - startTime
-        val responseHeaders = response.headers.toRedactedMap()
+        val responseHeaders = if (sensitive) emptyMap() else response.headers.toRedactedMap()
 
         Logging.logRequest(
             LogEntry.RequestLog(

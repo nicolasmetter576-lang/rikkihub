@@ -89,6 +89,8 @@ import { ConversationRail } from "~/components/conversation-rail";
 import { AppearanceDialog } from "~/components/appearance-dialog";
 import { CustomThemeDialog } from "~/components/custom-theme-dialog";
 import { getAssistantDisplayName } from "~/lib/display";
+import { CreatorSkillContext } from "~/hooks/use-creator-skill";
+import { isCreatorConversation } from "~/lib/creator-proposals";
 import { cn } from "~/lib/utils";
 import { logoutWebAuth } from "~/services/api";
 import type {
@@ -967,18 +969,22 @@ export const ConversationSidebar = React.memo(
     );
 
     const keyword = assistantQuery.trim().toLocaleLowerCase();
+    const creator = React.useContext(CreatorSkillContext);
+    const legacyVisible = !creator || creator.status?.legacyVisible;
     // Disabled assistants are not offered (the current one stays listed), then the tag filter applies
     const filteredAssistants = React.useMemo(
       () =>
         assistants.filter(
           (assistant) =>
             (assistant.enabled !== false || assistant.id === currentAssistantId) &&
+            (!isCreatorConversation(assistant.id) || legacyVisible || assistant.id === currentAssistantId) &&
             (!keyword || getAssistantDisplayName(assistant.name).toLocaleLowerCase().includes(keyword) ||
+              (isCreatorConversation(assistant.id) && t("creator_skill.name").toLocaleLowerCase().includes(keyword)) ||
               assistant.cardNote?.toLocaleLowerCase().includes(keyword)) &&
             (selectedTagIds.length === 0 ||
               assistant.tags.some((tagId) => selectedTagIds.includes(tagId))),
         ),
-      [assistants, currentAssistantId, selectedTagIds, keyword],
+      [assistants, currentAssistantId, selectedTagIds, keyword, legacyVisible, t],
     );
 
     const toggleTag = React.useCallback((tagId: string) => {
@@ -1281,12 +1287,21 @@ export const ConversationSidebar = React.memo(
                           type="button"
                           aria-pressed={selected}
                           className="flex w-full items-center gap-3 rounded-md px-2 py-1.5 text-left transition hover:bg-muted"
-                          onClick={() => void handleAssistantSelect(assistant.id)}
+                          onClick={() => {
+                            if (isCreatorConversation(assistant.id) && creator?.status?.access) {
+                              setPickerOpen(false);
+                              if (isMobile) setOpenMobile(false);
+                              creator.open();
+                            } else void handleAssistantSelect(assistant.id);
+                          }}
                           disabled={switchingAssistantId !== null}
                         >
                           <UIAvatar size="sm" name={displayName} avatar={assistant.avatar} />
                           <span className="min-w-0 flex-1 text-sm">
                             <span className="block truncate">{displayName}</span>
+                            {isCreatorConversation(assistant.id) && creator?.status?.access && (
+                              <span className="block text-xs text-primary">{t("creator_skill.name")} · Skill</span>
+                            )}
                             {assistant.cardNote && <span className="block truncate text-xs text-muted-foreground">{assistant.cardNote}</span>}
                           </span>
                           {selected && !switching && (

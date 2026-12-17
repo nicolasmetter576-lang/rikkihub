@@ -15,12 +15,14 @@ import {
   Layers,
   RefreshCw,
   Repeat,
+  SlidersHorizontal,
   Star,
   Trash2,
   Zap,
 } from "lucide-react";
 
 import { useSettingsStore } from "~/stores";
+import { CreatorQuoteContext } from "~/hooks/use-creator-skill";
 import type {
   AssistantProfile,
   MessageDto,
@@ -348,6 +350,23 @@ const ChatMessageActionsRow = React.memo(
     const [confirmRelated, setConfirmRelated] = React.useState(false);
     const [forking, setForking] = React.useState(false);
     const [favoriting, setFavoriting] = React.useState(false);
+    const configureQuote = React.useContext(CreatorQuoteContext);
+    const [citation, setCitation] = React.useState<{ text: string; selected: boolean } | null>(null);
+
+    const captureSelection = (event: React.SyntheticEvent<HTMLButtonElement>) => {
+      if (!configureQuote) return;
+      const selection = window.getSelection();
+      const bubble = event.currentTarget.closest("[data-message-role]")?.querySelector("[data-message-bubble]");
+      const parts = Array.from(bubble?.querySelectorAll<HTMLElement>(':scope > [data-part="text"]') ?? []);
+      if (selection && !selection.isCollapsed && parts.some(part =>
+        part.contains(selection.anchorNode) && part.contains(selection.focusNode))) {
+        const text = selection.toString();
+        setCitation(text.trim() ? { text, selected: true } : null);
+        return;
+      }
+      const text = parts.map(part => part.innerText).join("\n");
+      setCitation(text.trim() ? { text, selected: false } : null);
+    };
 
     const handleCopy = React.useCallback(async () => {
       const text = buildCopyText(stripTitleFromParts(message.parts, message.role), t);
@@ -581,6 +600,8 @@ const ChatMessageActionsRow = React.memo(
           <DropdownMenuTrigger asChild>
             <Button
               aria-label={t("chat_message.more_actions")}
+              onPointerDownCapture={captureSelection}
+              onKeyDownCapture={captureSelection}
               disabled={actionDisabled}
               size="icon-xs"
               title={t("chat_message.more_actions")}
@@ -591,6 +612,12 @@ const ChatMessageActionsRow = React.memo(
             </Button>
           </DropdownMenuTrigger>
           <DropdownMenuContent align={alignRight ? "end" : "start"}>
+            {configureQuote && citation && (
+              <DropdownMenuItem onSelect={() => configureQuote(citation.text)}>
+                <SlidersHorizontal className="size-3.5" />
+                {t(citation.selected ? "common:creator_skill.selection" : "common:creator_skill.message")}
+              </DropdownMenuItem>
+            )}
             {onOpenContextUsage && <DropdownMenuItem onSelect={() => onOpenContextUsage(message.id)}>
               <AppearanceIcon slot="action/layers" fallback={Layers} className="size-3.5" />
               {t("chat_message.usage_open_breakdown")}

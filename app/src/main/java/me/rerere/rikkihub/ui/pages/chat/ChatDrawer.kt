@@ -94,6 +94,7 @@ import me.rerere.hugeicons.stroke.PencilEdit01
 import me.rerere.rikkihub.ui.pages.search.MessageSearchContent
 import me.rerere.rikkihub.ui.pages.search.SearchVM
 import me.rerere.rikkihub.R
+import me.rerere.rikkihub.ui.components.creator.visibleAssistants
 import me.rerere.rikkihub.Screen
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.datastore.getCurrentAssistant
@@ -830,6 +831,7 @@ private fun ChatDrawerBody(
 
     // 移动到助手 Bottom Sheet
     if (dialog == DrawerDialog.Assistant) {
+        val assistants = settings.visibleAssistants()
         val bottomSheetState = rememberBottomSheetState(initialValue = SheetValue.Hidden)
         ModalBottomSheet(
             onDismissRequest = {
@@ -854,7 +856,7 @@ private fun ChatDrawerBody(
                 LazyColumn(
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    val targets = settings.assistants.filter {
+                    val targets = assistants.filter {
                         if (selecting) it.enabled && it.id != settings.assistantId
                         else it.enabled || it.id == conversationToMove?.assistantId
                     }

@@ -133,6 +133,8 @@ import me.rerere.rikkihub.data.creator.definition.CreatorAssistantDefinition
 import me.rerere.rikkihub.data.creator.definition.CreatorToolNamespace
 import me.rerere.rikkihub.ui.components.richtext.LocalChatWorkspaceId
 import me.rerere.rikkihub.ui.components.creator.CreatorProposalsButton
+import me.rerere.rikkihub.ui.components.creator.LocalCreatorSkill
+import me.rerere.rikkihub.ui.components.creator.rememberCreatorSkill
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.datastore.getAssistantById
 import me.rerere.ai.provider.ProviderSetting
@@ -482,11 +484,15 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, ch
         val handlePreviewFile = remember(previewFilePathState) { { path: String? -> previewFilePathState.value = path } }
         val handleDismissError = remember(vm) { { id: Uuid -> vm.dismissError(id) } }
         val handleClearAllErrors = remember(vm) { { vm.clearAllErrors() } }
+        val creatorSkill = rememberCreatorSkill(assistant, conversation, currentChatModel) {
+            drawerOpen = false
+        }
         CompositionLocalProvider(
             LocalChatWorkspaceId provides workspaceId,
             LocalActiveCharacter provides activeCharacter,
             LocalQubaguActions provides qubaguActions,
             LocalDiceActions provides diceActions,
+            LocalCreatorSkill provides creatorSkill,
         ) {
             Box(Modifier.fillMaxSize()) {
                 Box(Modifier.fillMaxSize().absolutePadding(left = if (rail) 58.dp else 0.dp)) {

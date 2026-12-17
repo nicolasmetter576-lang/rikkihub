@@ -266,6 +266,7 @@ data class ConversationDto(
     val queueSize: Int = 0,
     val queuePaused: Boolean = false,
     val replyMessageId: String? = null,
+    val generation: Long = 0,
 )
 
 @Serializable
@@ -484,6 +485,7 @@ fun Conversation.toDto(
     queuePaused: Boolean = false,
 ) = ConversationDto(
     id = id.toString(),
+    generation = generation,
     assistantId = assistantId.toString(),
     title = title,
     messages = messageNodes.map { it.toDto() },

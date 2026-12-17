@@ -100,7 +100,7 @@ class SettingsDomainAdapter(override val domain: ManagementDomain) : ManagementD
             else DiffLine(path, before, after)
         // a whole SillyTavern preset is far too long for a diff line; say what it is instead
         fun diffValue(field: String, value: JsonElement): String =
-            if (field == "fromPreset" && value is JsonObject) "SillyTavern preset (${(value["prompts"] as? JsonArray)?.size ?: 0} prompts)" else value.toString()
+            if (!ctx.skillReview && field == "fromPreset" && value is JsonObject) "SillyTavern preset (${(value["prompts"] as? JsonArray)?.size ?: 0} prompts)" else value.toString()
         fun objectBaseline(id: String): JsonObject {
             if (commandDomain == ManagementDomain.ASSISTANT && collection == "settings.assistants") {
                 val uuid = runCatching { Uuid.parse(id) }.getOrNull() ?: rejectNotFound("Assistant id '$id' is not a valid id")
@@ -168,7 +168,7 @@ class SettingsDomainAdapter(override val domain: ManagementDomain) : ManagementD
                 acc.operations += SettingsCollectionOp(collection, CollectionPatch.Batch(patches), ids.map(::ref), "create-objects")
                 ids.forEachIndexed { i, id -> acc.assigned["$label[$i]"] = id }
                 acc.refs += ids.map(::ref)
-                acc.diff += ids.mapIndexed { i, id -> DiffLine("$collection[$id]", null, action.items[i].toString().take(300)) }
+                acc.diff += ids.mapIndexed { i, id -> DiffLine("$collection[$id]", null, action.items[i].toString().let { if (ctx.skillReview) it else it.take(300) }) }
             }
             is SettingsAction.PatchMany -> {
                 requireBulk(collection, action.patches.size)
@@ -189,7 +189,7 @@ class SettingsDomainAdapter(override val domain: ManagementDomain) : ManagementD
                 requireBulk(collection, action.ids.size)
                 val olds = action.ids.map { it to objectBaseline(it) }
                 acc.operations += SettingsCollectionOp(collection, CollectionPatch.Remove(action.ids), action.ids.map(::ref), "delete-objects")
-                acc.diff += olds.map { (id, old) -> DiffLine("$collection[$id]", old.toString().take(300), null) }
+                acc.diff += olds.map { (id, old) -> DiffLine("$collection[$id]", old.toString().let { if (ctx.skillReview) it else it.take(300) }, null) }
             }
             is SettingsAction.Clone -> {
                 val old = objectBaseline(action.id)
@@ -280,6 +280,9 @@ class SettingsDomainAdapter(override val domain: ManagementDomain) : ManagementD
                     ids.forEach { id ->
                         val target = ObjectRef(ManagementDomain.CONVERSATION, id); acc.refs += target
                         ctx.read.objectToken("room.conversations", id)?.let { acc.entries += ReadSetEntry.Object(target, it) }
+                    }
+                    if (ctx.skillReview) ids.forEach { id ->
+                        acc.diff += DiffLine("conversation[$id].${field.name}", action.id, null)
                     }
                     if (ids.isNotEmpty()) acc.operations += ConversationRefStripOp(field, action.id, RefScope.ByIds(ids),
                         ids.map { ObjectRef(ManagementDomain.CONVERSATION, it) })

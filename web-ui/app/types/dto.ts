@@ -151,6 +151,7 @@ export interface MessageNodeDto {
 
 export interface ConversationDto {
   id: string;
+  generation?: number;
   assistantId: string;
   title: string;
   messages: MessageNodeDto[];

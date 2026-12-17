@@ -56,6 +56,7 @@ fun Route.eventsRoutes(
     creatorProposalChanges: kotlinx.coroutines.flow.Flow<String>? = null,
     acpSessionManager: AcpSessionManager? = null,
     authConfigProvider: (() -> WebAuthConfig)? = null,
+    creatorSkill: me.rerere.rikkihub.data.creator.CreatorSkillService? = null,
 ) {
     sse("/events") {
         heartbeat {
@@ -148,6 +149,13 @@ fun Route.eventsRoutes(
         val creatorEvents = creatorProposalChanges?.map { conversationId ->
             EventPayload(event = "creator_proposals", json = buildString { append("{\"conversationId\":\""); append(conversationId); append("\"}") })
         } ?: emptyFlow()
+        val skillEvents = creatorSkill?.state?.transform { state ->
+            val config = authConfigProvider?.invoke() ?: return@transform
+            if (state.revision > 0 && call.canAccessConversationDetails(config)) {
+                emit(EventPayload("creator_skill_changed", "{}"))
+                delay(200)
+            }
+        } ?: emptyFlow()
         val cliRuntimeEvents = acpSessionManager?.state
             ?.flatMapLatest { processState ->
                 if (processState == null) {
@@ -221,6 +229,7 @@ fun Route.eventsRoutes(
             workspaceEvents,
             presetEvents,
             creatorEvents,
+            skillEvents,
             cliRuntimeEvents ?: emptyFlow(),
             sharedRuntimeEvents,
         ).collect { payload ->

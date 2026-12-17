@@ -12,6 +12,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.contextmenu.builder.item
+import androidx.compose.foundation.text.contextmenu.modifier.appendTextContextMenuComponents
+import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import me.rerere.rikkihub.ui.theme.AppIcon as Icon
@@ -25,6 +29,7 @@ import androidx.compose.material3.SheetValue
 import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -42,7 +47,10 @@ import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Cancel01
 import me.rerere.hugeicons.stroke.Copy01
 import me.rerere.rikkihub.R
+import me.rerere.rikkihub.ui.components.creator.LocalCreatorSkill
 import me.rerere.rikkihub.utils.copyMessageToClipboard
+
+private object ConfigureSelectionKey
 
 @Composable
 fun ChatMessageCopySheet(
@@ -109,6 +117,7 @@ fun ChatMessageCopySheet(
             val textParts =
                 message.parts.filterIsInstance<UIMessagePart.Text>().map { it.copy(text = message.displayTextOf(it)) }.filter { it.text.isNotBlank() }
 
+            val creator = LocalCreatorSkill.current
             if (textParts.isEmpty()) {
                 // No text content available
                 Column(
@@ -125,6 +134,27 @@ fun ChatMessageCopySheet(
                         textAlign = TextAlign.Center
                     )
                 }
+            } else if (creator != null) {
+                val text = remember(textParts) { textParts.joinToString("\n\n") { it.text } }
+                val field = remember(text) { TextFieldState(text) }
+                val label = stringResource(R.string.creator_skill_use_selection)
+                BasicTextField(
+                    state = field,
+                    readOnly = true,
+                    textStyle = MaterialTheme.typography.bodyMedium.copy(color = MaterialTheme.colorScheme.onSurface),
+                    modifier = Modifier.weight(1f).fillMaxWidth().appendTextContextMenuComponents {
+                        val range = field.selection
+                        selectedReplyText(text, range.start, range.end)?.takeIf { it.isNotBlank() }?.let { selected ->
+                            item(key = ConfigureSelectionKey, label = label) {
+                                if (field.selection == range) {
+                                    onDismissRequest()
+                                    creator.open(quote = selected)
+                                }
+                                close()
+                            }
+                        }
+                    },
+                )
             } else {
                 SelectionContainer {
                     Column(

@@ -92,11 +92,23 @@ private fun Throwable.toApiError(): CodedApiException = when (this) {
  * Approving quotes the digest of the diff the page showed; if the proposal changed since, nothing is applied (409).
  */
 fun Route.creatorProposalRoutes(runtime: ManagementRuntime) {
+    suspend fun legacyProposal(id: String): Proposal {
+        val proposal = try {
+            runtime.proposals.get(id)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            throw NotFoundException("Proposal not found")
+        }
+        if (proposal.runId?.startsWith("skill:") == true) throw NotFoundException("Proposal not found")
+        return proposal
+    }
+
     route("/creator/proposals") {
         get {
             val conversationId = call.request.queryParameters["conversationId"]?.takeIf { it.isNotBlank() }
                 ?: throw BadRequestException("Missing conversationId")
-            val proposals = runtime.list().filter { it.sessionId == conversationId }
+            val proposals = runtime.list().filter { it.sessionId == conversationId && it.runId?.startsWith("skill:") != true }
                 .sortedByDescending { it.createdAtMillis }.take(MAX_LISTED)
             val gate = runtime.writeGateStatus()
             call.respond(CreatorProposalListResponse(
@@ -121,12 +133,12 @@ fun Route.creatorProposalRoutes(runtime: ManagementRuntime) {
         route("/{id}") {
             get {
                 val id = call.parameters["id"].orEmpty()
-                val proposal = runCatching { runtime.proposals.get(id) }.getOrNull() ?: throw NotFoundException("Proposal not found")
-                call.respond(proposal.toCreatorDto())
+                call.respond(legacyProposal(id).toCreatorDto())
             }
 
             post("/approve") {
                 val id = call.parameters["id"].orEmpty()
+                legacyProposal(id)
                 val request = call.receive<CreatorApproveRequest>()
                 val applied = try {
                     val (proposal, review) = runtime.review(id)
@@ -145,12 +157,14 @@ fun Route.creatorProposalRoutes(runtime: ManagementRuntime) {
 
             post("/reject") {
                 val id = call.parameters["id"].orEmpty()
+                legacyProposal(id)
                 val rejected = try { runtime.reject(id) } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) { throw e.toApiError() }
                 call.respond(rejected.toCreatorDto())
             }
 
             post("/cancel") {
                 val id = call.parameters["id"].orEmpty()
+                legacyProposal(id)
                 val cancelled = try { runtime.cancel(id) } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) { throw e.toApiError() }
                 call.respond(cancelled.toCreatorDto())
             }

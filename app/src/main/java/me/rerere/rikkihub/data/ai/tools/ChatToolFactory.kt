@@ -117,6 +117,7 @@ class ChatToolFactory(
     private val boardWorker: BoardWorker? = null,
     private val projects: ProjectStore? = null,
     private val workVault: WorkVault? = null,
+    private val creatorSkill: me.rerere.rikkihub.data.creator.CreatorSkillService? = null,
 ) {
     private val workspaceReminderTransformer = WorkspaceReminderTransformer(workspaceRepository)
     internal val approvals = SpecialistApprovals()
@@ -160,13 +161,19 @@ class ChatToolFactory(
      * applyBuiltinOverrides（Override 名恰为另一 builtin ID 时会按别人 spec
      * 重写 name/schema/prompt，身份与 wire 名错位）。
      */
+    internal val creatorEnabled: Boolean get() = creatorSkill?.state?.value?.enabled != false
+
+    suspend fun requireCreatorEnabled(assistant: Assistant) {
+        if (CreatorAssistantDefinition.isCreator(assistant.id)) creatorSkill?.requireEnabled()
+    }
+
     /** Extra input transformers of a creator conversation (proposal status notes); empty otherwise. */
     fun creatorInputTransformers(
         assistant: Assistant,
         conversationId: kotlin.uuid.Uuid,
     ): List<me.rerere.rikkihub.data.ai.transformers.InputMessageTransformer> =
         creatorToolSurface
-            ?.takeIf { CreatorAssistantDefinition.isCreator(assistant.id) }
+            ?.takeIf { CreatorAssistantDefinition.isCreator(assistant.id) && creatorEnabled }
             ?.let { listOf(it.proposalReminder(conversationId)) }
             .orEmpty()
 
@@ -193,6 +200,8 @@ class ChatToolFactory(
         disabledTools: Set<String> = emptySet(),
         dispatchCurrent: () -> Boolean = { true },
     ): ChatToolSnapshot {
+        val legacyCreator = CreatorAssistantDefinition.isCreator(assistant.id)
+        requireCreatorEnabled(assistant)
         // 技能与 workspace 元数据每轮只取一次（调用方可在构造工具前预取复用）
         val allSkills = if (readOnly) skillManager.listSkillsReadOnly() else skillManager.listSkills()
         // 绑定归属权威：assistant.workspaceId。传入的 workspace 实体不参与授权，
@@ -501,6 +510,20 @@ class ChatToolFactory(
         val creatorTools = creatorToolSurface
             ?.takeIf { conversationId != null && CreatorAssistantDefinition.isCreator(assistant.id) }
             ?.tools(conversationId!!)
+            ?.map { tool ->
+                tool.copy(
+                    execute = { args ->
+                        creatorSkill?.requireEnabled()
+                        tool.execute(args)
+                    },
+                    executeWithContext = tool.executeWithContext?.let { execute ->
+                        { args, ctx ->
+                            creatorSkill?.requireEnabled()
+                            execute(args, ctx)
+                        }
+                    },
+                )
+            }
             ?.applyBuiltinConcurrency(settings.toolExecution)
             ?.applyBuiltinOverrides(overrides, nonWorkspacePlaceholders + CreatorToolSurface.placeholders(), texts = toolTexts)
             .orEmpty()
@@ -546,7 +569,7 @@ class ChatToolFactory(
                     availableToolNames = finalWorkspaceToolNames,
                 ),
                 isCurrent = {
-                    dispatchCurrent() && project?.current() != false && (workspaceSlice?.isCurrent?.invoke() ?: true) &&
+                    (!legacyCreator || creatorEnabled) && dispatchCurrent() && project?.current() != false && (workspaceSlice?.isCurrent?.invoke() ?: true) &&
                         settingsStore.settingsFlow.value.toolOverrides == overrides &&
                         mcpManager.getLiveTools(assistant) == mcpRawEntries
                 },
@@ -803,7 +826,7 @@ class ChatToolFactory(
             ),
             workspaceCapabilities = updatedCaps,
             isCurrent = {
-                dispatchCurrent() && project?.current() != false && workspaceSlice.isCurrent() &&
+                (!legacyCreator || creatorEnabled) && dispatchCurrent() && project?.current() != false && workspaceSlice.isCurrent() &&
                     settingsStore.settingsFlow.value.toolOverrides == overrides &&
                     mcpManager.getLiveTools(assistant) == mcpRawEntries
             },
