@@ -127,6 +127,7 @@ A path reads: Einstellungen › <page> › <item>. `##` headings are the groups 
 - Medien
 - Netzwerk
   - Automatische Wiederholung [switch]
+  - Modellverbindung aktiv halten [switch]
   - Bei Drosselung erneut versuchen [switch]
   - Proxy
   - Verbindung testen

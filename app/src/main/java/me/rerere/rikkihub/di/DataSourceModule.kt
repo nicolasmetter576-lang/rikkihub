@@ -13,7 +13,12 @@ import io.ktor.client.HttpClient
 import io.ktor.client.engine.okhttp.OkHttp
 import io.ktor.http.HttpHeaders
 import io.pebbletemplates.pebble.PebbleEngine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import me.rerere.ai.provider.GenerationTrace
+import me.rerere.ai.provider.GenerationTrace.Companion.generationCalls
 import me.rerere.ai.provider.ProviderManager
 import me.rerere.ai.provider.TextRequestCapture
 import me.rerere.common.http.AcceptLanguageBuilder
@@ -77,6 +82,7 @@ import me.rerere.rikkihub.data.sync.webdav.WebDavSync
 import me.rerere.rikkihub.data.workspace.WorkspaceRuntimeGate
 import me.rerere.search.SearchService
 import me.rerere.rikkihub.data.sync.S3Sync
+import okhttp3.ConnectionPool
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.logging.HttpLoggingInterceptor
@@ -349,7 +355,10 @@ val dataSourceModule = module {
         )
     }
 
+    single(named("generation")) { GenerationTrace.newPool() }
+
     single<OkHttpClient> {
+        val generationPool = get<ConnectionPool>(named("generation"))
         val settingsStore: SettingsStore = get()
         val acceptLang = AcceptLanguageBuilder.fromAndroid(get())
             .build()
@@ -381,6 +390,7 @@ val dataSourceModule = module {
                 )
                 if (appliedProxySetting.getAndSet(currentProxySetting) != currentProxySetting) {
                     client.connectionPool.evictAll()
+                    generationPool.evictAll()
                 }
 
                 val originalRequest = chain.request()
@@ -437,6 +447,14 @@ val dataSourceModule = module {
         val accounts = get<CodexAccountRepository>()
         val sockets = CodexSockets(get<OkHttpClient>(named("codex")).newBuilder()
             .followRedirects(false).retryOnConnectionFailure(false).build(), scope)
+        val settings = get<SettingsStore>()
+        val generationPool = get<ConnectionPool>(named("generation"))
+        scope.launch(kotlinx.coroutines.Dispatchers.Default) {
+            settings.settingsFlow.map { it.networkSetting.enableModelHeartbeat }.distinctUntilChanged().drop(1).collect {
+                sockets.clearIdle()
+                generationPool.evictAll()
+            }
+        }
         scope.launch(kotlinx.coroutines.Dispatchers.Default) {
             accounts.accounts.collect { sockets.accountsChanged(it) }
         }
@@ -471,7 +489,7 @@ val dataSourceModule = module {
     }
 
     single {
-        DevinChatApi(get(named("devin")))
+        DevinChatApi(get(named("devin")), generationPool = get(named("generation")))
     }
 
     single {
@@ -501,7 +519,7 @@ val dataSourceModule = module {
     }
 
     single {
-        AntigravityChatApi(get(named("antigravity")))
+        AntigravityChatApi(get(named("antigravity")), generationPool = get(named("generation")))
     }
 
     single {
@@ -525,8 +543,11 @@ val dataSourceModule = module {
         val devinChatApi: DevinChatApi = get()
         val devinRepository: DevinAccountRepository = get()
         val settingsStore: me.rerere.rikkihub.data.datastore.SettingsStore = get()
+        val client = get<OkHttpClient>()
+        val generationPool = get<ConnectionPool>(named("generation"))
         ProviderManager(
-            client = get(),
+            client = client,
+            generationCalls = client.generationCalls(generationPool),
             context = get(),
             ccDisguiseConfigProvider = { settingsStore.settingsFlow.value.ccDisguiseConfig },
         ).also { pm ->
@@ -536,6 +557,7 @@ val dataSourceModule = module {
                 CodexProvider(
                     client = get(named("codex")),
                     repository = codexRepository,
+                    generationPool = generationPool,
                     sessions = get(),
                     sockets = get(),
                     json = get(),

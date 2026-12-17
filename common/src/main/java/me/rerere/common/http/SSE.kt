@@ -4,7 +4,7 @@ import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.channels.trySendBlocking
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
-import okhttp3.OkHttpClient
+import okhttp3.Call
 import okhttp3.Request
 import okhttp3.Response
 import okhttp3.sse.EventSource
@@ -43,7 +43,7 @@ sealed class SseEvent {
 
 
 /**
- * 为 OkHttpClient 创建 SSE (Server-Sent Events) 连接的扩展函数
+ * 为 OkHttp Call.Factory 创建 SSE (Server-Sent Events) 连接的扩展函数
  * 
  * 将 OkHttp 的 EventSource 封装成 Kotlin Flow，提供响应式的 SSE 事件流
  * 
@@ -51,7 +51,7 @@ sealed class SseEvent {
  * @param httpError 在响应关闭前解析 HTTP 错误，避免丢失服务端返回的具体原因。
  * @return Flow<SseEvent> 包含 SSE 事件的响应式流
  */
-fun OkHttpClient.sseFlow(
+fun Call.Factory.sseFlow(
     request: Request,
     httpError: ((Response) -> Throwable)? = null,
 ): Flow<SseEvent> {
@@ -89,7 +89,6 @@ fun OkHttpClient.sseFlow(
         }
 
         // 2. 创建 EventSource
-        // 使用当前 OkHttpClient 创建 EventSource 工厂
         val factory = EventSources.createFactory(this@sseFlow)
         val eventSource = factory.newEventSource(request, listener)
 

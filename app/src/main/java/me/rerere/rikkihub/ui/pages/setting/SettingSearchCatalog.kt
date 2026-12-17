@@ -137,6 +137,7 @@ internal val settingSearchItems = listOf(
     SettingSearchItem(R.string.setting_workspace_editor_toolbar_size, Screen.SettingPreferencesWorkspace),
     // SettingPreferencesNetworkPage
     SettingSearchItem(R.string.setting_page_preferences_network_auto_retry, Screen.SettingPreferencesNetwork, SettingToggle({ it.networkSetting.enableAutoRetry }) { s, v -> s.copy(networkSetting = s.networkSetting.copy(enableAutoRetry = v)) }),
+    SettingSearchItem(R.string.setting_page_preferences_network_model_heartbeat, Screen.SettingPreferencesNetwork, SettingToggle({ it.networkSetting.enableModelHeartbeat }) { s, v -> s.copy(networkSetting = s.networkSetting.copy(enableModelHeartbeat = v)) }),
     SettingSearchItem(R.string.setting_page_preferences_network_rate_limit_retry, Screen.SettingPreferencesNetwork, SettingToggle({ it.networkSetting.enableRateLimitRetry }) { s, v -> s.copy(networkSetting = s.networkSetting.copy(enableRateLimitRetry = v)) }),
     SettingSearchItem(R.string.setting_page_preferences_network_proxy, Screen.SettingPreferencesNetwork),
     SettingSearchItem(R.string.setting_provider_page_test_connection, Screen.SettingPreferencesNetwork),

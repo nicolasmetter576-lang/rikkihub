@@ -2,6 +2,7 @@ package me.rerere.ai.provider.providers.openai
 
 import me.rerere.ai.util.httpFailure
 import android.util.Log
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.awaitClose
@@ -31,6 +32,7 @@ import me.rerere.ai.core.InputSchema
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.core.ReasoningLevel
 import me.rerere.ai.provider.accumulateUsage
+import me.rerere.ai.provider.GenerationTrace
 import me.rerere.ai.provider.Modality
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ModelAbility
@@ -77,9 +79,9 @@ import me.rerere.common.http.await
 import me.rerere.common.http.jsonArrayOrNull
 import me.rerere.common.http.jsonObjectOrNull
 import me.rerere.common.http.jsonPrimitiveOrNull
+import okhttp3.Call
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
@@ -91,7 +93,7 @@ import kotlin.time.Clock
 private const val TAG = "ChatCompletionsAPI"
 
 class ChatCompletionsAPI(
-    private val client: OkHttpClient,
+    private val client: Call.Factory,
     private val credentialPool: CredentialPool = CredentialPool(),
 ) : OpenAIImpl {
     override suspend fun generateText(
@@ -137,6 +139,7 @@ class ChatCompletionsAPI(
                     }
                 }
                 .tagSensitiveIf(params.sensitiveContent)
+                .tag(GenerationTrace::class.java, currentCoroutineContext()[GenerationTrace])
                 .captureTextRequest(params.requestCapture, "Chat Completions")
                 .configureReferHeaders(providerSetting.baseUrl)
                 .configureSessionHeaders(providerSetting.baseUrl, params.resolvedSessionId(providerSetting))
@@ -231,6 +234,7 @@ class ChatCompletionsAPI(
                 }
             }
             .tagSensitiveIf(params.sensitiveContent)
+            .tag(GenerationTrace::class.java, currentCoroutineContext()[GenerationTrace])
             .captureTextRequest(params.requestCapture, "Chat Completions")
             .configureReferHeaders(providerSetting.baseUrl)
             .configureSessionHeaders(providerSetting.baseUrl, params.resolvedSessionId(providerSetting))

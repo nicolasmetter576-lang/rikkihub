@@ -1681,6 +1681,7 @@ data class NetworkSetting(
     val proxyPassword: String = "",
     val enableAutoRetry: Boolean = true,
     val enableRateLimitRetry: Boolean = true,
+    val enableModelHeartbeat: Boolean = true,
 )
 
 const val DEFAULT_TRANSLATE_TARGET_LANGUAGE = "zh-CN"

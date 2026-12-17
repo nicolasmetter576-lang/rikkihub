@@ -11,6 +11,7 @@ import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import me.rerere.ai.provider.GenerationTrace
 import me.rerere.ai.provider.stream.DecodeResult
 import me.rerere.ai.provider.stream.SseEvent
 import me.rerere.ai.provider.stream.StreamChunkDecoder
@@ -166,7 +167,7 @@ internal class GoogleStreamDecoder(
             // Seen in production when an upstream cuts a stream short. Tools only
             // run after a finish reason, so retrying as a network failure cannot repeat side effects.
             val provider = if (vertexAI) "Vertex" else "Google"
-            throw IOException("$provider stream ended without a finish reason")
+            throw GenerationTrace.IncompleteStream("$provider stream ended without a finish reason")
         }
         return streamState.finish(recovery.finish(finishReason), responseId, model, vertexAI, sawNonStopFinishReason)
     }
@@ -636,7 +637,7 @@ private fun upstreamStreamError(error: JsonElement?, vertexAI: Boolean, recovere
                 statusCode = code ?: if (status == "RESOURCE_EXHAUSTED") 429 else 503,
             )
         code in TRANSIENT_UPSTREAM_CODES || status in TRANSIENT_UPSTREAM_STATUSES ->
-            IOException("$provider stream error ($label)")
+            GenerationTrace.UpstreamFailure("$provider stream error ($label)", code, safeStatus)
         else ->
             ToolStreamProtocolException("google_stream_upstream_error", "$provider reported a stream error ($label)")
     }

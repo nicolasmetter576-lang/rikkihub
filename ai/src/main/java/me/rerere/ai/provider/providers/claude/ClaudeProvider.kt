@@ -3,11 +3,13 @@ package me.rerere.ai.provider.providers.claude
 import me.rerere.ai.util.httpFailure
 import me.rerere.ai.util.releaseOnFirstChunk
 import me.rerere.ai.util.streamingJsonObjectBody
+import me.rerere.ai.provider.GenerationTrace
 import me.rerere.ai.provider.TextRequestCapture.Companion.captureTextRequest
 import me.rerere.ai.util.tagSensitiveIf
 import okhttp3.RequestBody
 import android.content.Context
 import android.util.Log
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.awaitClose
@@ -92,6 +94,7 @@ import me.rerere.ai.util.stringSafe
 import me.rerere.ai.util.mergeCustomHeaders
 import me.rerere.common.http.await
 import me.rerere.common.http.jsonPrimitiveOrNull
+import okhttp3.Call
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -281,6 +284,7 @@ class ClaudeProvider(
     context: Context? = null,
     private val configProvider: () -> ClaudeCodeDisguiseConfig = { ClaudeCodeDisguiseConfig() },
     private val credentialPool: CredentialPool = CredentialPool(),
+    private val generationCalls: Call.Factory = client,
 ) : Provider<ProviderSetting.Claude> {
     val identity = ClaudeCodeIdentity(context)
 
@@ -390,13 +394,14 @@ class ClaudeProvider(
                     }
                 }
                 .tagSensitiveIf(params.sensitiveContent)
+                .tag(GenerationTrace::class.java, currentCoroutineContext()[GenerationTrace])
                 .captureTextRequest(params.requestCapture, "Claude Messages")
                 .configureReferHeaders(providerSetting.baseUrl)
                 .applyClaudeCodeDisguise(params)
                 .configureSessionHeaders(providerSetting.baseUrl, params.resolvedSessionId(providerSetting))
                 .build()
 
-            client.newCall(request).await().use { response ->
+            generationCalls.newCall(request).await().use { response ->
                 if (!response.isSuccessful) {
                     throw HttpException(
                         "Failed to get response: ${response.code} ${response.body?.string()}",
@@ -485,6 +490,7 @@ class ClaudeProvider(
                 }
             }
             .tagSensitiveIf(params.sensitiveContent)
+            .tag(GenerationTrace::class.java, currentCoroutineContext()[GenerationTrace])
             .captureTextRequest(params.requestCapture, "Claude Messages")
             .configureReferHeaders(providerSetting.baseUrl)
             .applyClaudeCodeDisguise(params)
@@ -566,7 +572,7 @@ class ClaudeProvider(
             }
         }
 
-        val eventSource = EventSources.createFactory(client)
+        val eventSource = EventSources.createFactory(generationCalls)
             .newEventSource(request, listener)
 
         awaitClose {

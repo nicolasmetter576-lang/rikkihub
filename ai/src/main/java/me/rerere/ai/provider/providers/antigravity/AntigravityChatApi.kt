@@ -1,6 +1,7 @@
 package me.rerere.ai.provider.providers.antigravity
 
 import android.util.Log
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.awaitClose
@@ -22,6 +23,8 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
+import me.rerere.ai.provider.GenerationTrace
+import me.rerere.ai.provider.GenerationTrace.Companion.generationCalls
 import me.rerere.ai.provider.ModelAbility
 import me.rerere.ai.provider.TextGenerationParams
 import me.rerere.ai.provider.providers.google.GoogleProvider
@@ -35,6 +38,7 @@ import me.rerere.ai.util.json
 import me.rerere.ai.util.parseRetryAfterMillis
 import me.rerere.ai.util.tagSensitiveIf
 import me.rerere.common.http.await
+import okhttp3.ConnectionPool
 import okhttp3.FormBody
 import okhttp3.Headers
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -81,7 +85,9 @@ class AntigravityChatApi(
     private val oauthTokenUrl: String = TOKEN_URL,
     private val userInfoUrl: String = USER_INFO_URL,
     val version: AntigravityVersion = AntigravityVersion(),
+    generationPool: ConnectionPool = GenerationTrace.newPool(),
 ) {
+    private val generationCalls = client.generationCalls(generationPool)
     private val google by lazy { GoogleProvider(client) }
 
     /**
@@ -294,6 +300,7 @@ class AntigravityChatApi(
             .header("User-Agent", userAgent(request.userAgentVersion))
             .header("Accept", "text/event-stream")
             .post(request.body.toString().toRequestBody(JSON_MEDIA_TYPE))
+            .tag(GenerationTrace::class.java, currentCoroutineContext()[GenerationTrace])
             .tagSensitiveIf(request.sensitiveContent)
             .build()
 
@@ -359,7 +366,7 @@ class AntigravityChatApi(
             }
         }
 
-        val eventSource = EventSources.createFactory(client).newEventSource(httpRequest, listener)
+        val eventSource = EventSources.createFactory(generationCalls).newEventSource(httpRequest, listener)
         awaitClose { eventSource.cancel() }
     }.buffer(Channel.UNLIMITED).flowOn(Dispatchers.IO)
 

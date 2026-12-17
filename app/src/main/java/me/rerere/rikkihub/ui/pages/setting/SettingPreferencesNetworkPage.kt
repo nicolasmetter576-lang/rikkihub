@@ -44,6 +44,7 @@ import me.rerere.rikkihub.ui.components.ui.toast.ToastType
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import me.rerere.ai.provider.GenerationTrace
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.ArrowRight01
 import me.rerere.hugeicons.stroke.View
@@ -290,6 +291,26 @@ fun SettingPreferencesNetworkPage(vm: SettingVM = koinViewModel()) {
                                 ) }
                         },
                         searchKey = R.string.setting_page_preferences_network_auto_retry,
+                    )
+                    switchItem(
+                        headlineContent = {
+                            Text(stringResource(R.string.setting_page_preferences_network_model_heartbeat))
+                        },
+                        supportingContent = {
+                            Text(
+                                stringResource(
+                                    R.string.setting_page_preferences_network_model_heartbeat_desc,
+                                    GenerationTrace.PING_SECONDS,
+                                )
+                            )
+                        },
+                        checked = settings.networkSetting.enableModelHeartbeat,
+                        onCheckedChange = { enabled ->
+                            vm.updateSettings { latest ->
+                                latest.copy(networkSetting = latest.networkSetting.copy(enableModelHeartbeat = enabled))
+                            }
+                        },
+                        searchKey = R.string.setting_page_preferences_network_model_heartbeat,
                     )
                     switchItem(
                         headlineContent = {

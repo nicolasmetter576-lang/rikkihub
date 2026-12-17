@@ -18,6 +18,8 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
 import me.rerere.ai.core.ReasoningLevel
 import me.rerere.ai.provider.BuiltInTools
+import me.rerere.ai.provider.GenerationTrace
+import me.rerere.ai.provider.GenerationTrace.Companion.generationCalls
 import me.rerere.ai.provider.Provider
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.provider.TextGenerationParams
@@ -39,6 +41,7 @@ import okhttp3.Request
 
 internal class SiwcProvider(val accounts: SiwcAccounts) : Provider<ProviderSetting.Siwc> {
     private val responses = ResponseAPI(accounts.protocol.client)
+    private val generationCalls = accounts.protocol.client.generationCalls(GenerationTrace.newPool())
 
     // Remote settings and generic provider probes must never cause an account request.
     override suspend fun listModels(providerSetting: ProviderSetting.Siwc) = providerSetting.models
@@ -126,10 +129,11 @@ internal class SiwcProvider(val accounts: SiwcAccounts) : Provider<ProviderSetti
             val payload = body(messages, params, account)
             val request = Request.Builder().url("$SIWC_RESOURCE/responses")
                 .header("Authorization", "Bearer $access").header("Accept", "text/event-stream")
+                .tag(GenerationTrace::class.java, currentCoroutineContext()[GenerationTrace])
                 .post(Json.streamingJsonObjectBody(payload).once()).build()
             val decoder = SiwcEvents()
             var completed = false
-            accounts.protocol.client.sseFlow(request, ::siwcHttpError).takeWhile { event ->
+            generationCalls.sseFlow(request, ::siwcHttpError).takeWhile { event ->
                 when (event) {
                     SseEvent.Open -> true
                     SseEvent.Closed -> false

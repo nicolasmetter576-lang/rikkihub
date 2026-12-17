@@ -5,9 +5,11 @@ import me.rerere.ai.util.httpFailure
 import me.rerere.ai.util.parseRetryAfterMillis
 import me.rerere.ai.util.releaseOnFirstChunk
 import me.rerere.ai.util.streamingJsonObjectBody
+import me.rerere.ai.provider.GenerationTrace
 import me.rerere.ai.provider.TextRequestCapture.Companion.captureTextRequest
 import me.rerere.ai.util.tagSensitiveIf
 import android.util.Log
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.awaitClose
@@ -85,6 +87,7 @@ import me.rerere.ai.util.vertexServiceAccountCandidates
 import me.rerere.common.http.await
 import java.util.concurrent.ConcurrentHashMap
 import java.io.IOException
+import okhttp3.Call
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
@@ -155,8 +158,9 @@ private fun JsonElement.withoutPropertyNamesKeyword(): JsonElement = when (this)
 class GoogleProvider(
     private val client: OkHttpClient,
     private val credentialPool: CredentialPool = CredentialPool(),
+    private val generationCalls: Call.Factory = client,
 ) : Provider<ProviderSetting.Google> {
-    private val interactionsApi by lazy { InteractionsAPI(client, credentialPool) }
+    private val interactionsApi by lazy { InteractionsAPI(generationCalls, credentialPool) }
     private val serviceAccountTokenProvider by lazy {
         ServiceAccountTokenProvider(client)
     }
@@ -343,6 +347,7 @@ class GoogleProvider(
             candidates = candidates,
             strategy = providerSetting.rotationStrategyOrDefault(),
         ) { cred ->
+            val trace = currentCoroutineContext()[GenerationTrace]
             val request = buildSignedRequest(
                 providerSetting = providerSetting,
                 credential = cred.value,
@@ -351,12 +356,13 @@ class GoogleProvider(
                 headers(providerSetting.mergeCustomHeaders(params.customHeaders))
                 configureSessionHeaders(url.toString(), params.resolvedSessionId(providerSetting))
                 tagSensitiveIf(params.sensitiveContent)
+                tag(GenerationTrace::class.java, trace)
                 captureTextRequest(params.requestCapture, "Gemini generateContent")
                 post(requestBody)
                 configureReferHeaders(providerSetting.baseUrl)
             }
 
-            client.newCall(request).await().use { response ->
+            generationCalls.newCall(request).await().use { response ->
                 if (!response.isSuccessful) {
                     // Do not read error bodies: upstream errors may echo credentials.
                     throw HttpException(
@@ -432,6 +438,7 @@ class GoogleProvider(
             candidates = candidates,
             strategy = providerSetting.rotationStrategyOrDefault(),
         ) { cred ->
+            val trace = currentCoroutineContext()[GenerationTrace]
             val request = buildSignedRequest(
                 providerSetting = providerSetting,
                 credential = cred.value,
@@ -441,6 +448,7 @@ class GoogleProvider(
                 headers(providerSetting.mergeCustomHeaders(params.customHeaders))
                 configureSessionHeaders(url.toString(), params.resolvedSessionId(providerSetting))
                 tagSensitiveIf(params.sensitiveContent)
+                tag(GenerationTrace::class.java, trace)
                 captureTextRequest(params.requestCapture, "Gemini generateContent")
                 post(requestBody)
                 configureReferHeaders(providerSetting.baseUrl)
@@ -545,7 +553,7 @@ class GoogleProvider(
             }
         }
 
-        val eventSource = EventSources.createFactory(client)
+        val eventSource = EventSources.createFactory(generationCalls)
                 .newEventSource(request, listener)
 
         awaitClose {

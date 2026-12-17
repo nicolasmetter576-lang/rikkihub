@@ -19,6 +19,8 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.core.ReasoningLevel
+import me.rerere.ai.provider.GenerationTrace
+import me.rerere.ai.provider.GenerationTrace.Companion.generationCalls
 import me.rerere.ai.provider.ImageGenerationParams
 import me.rerere.ai.provider.Modality
 import me.rerere.ai.provider.Model
@@ -52,6 +54,7 @@ import me.rerere.rikkihub.data.ai.UsageSource
 import me.rerere.rikkihub.data.ai.quotaReadings
 import me.rerere.rikkihub.data.ai.reportUsageAccount
 import okhttp3.Call
+import okhttp3.ConnectionPool
 import okhttp3.EventListener
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -65,6 +68,7 @@ class CodexProvider internal constructor(
     private val scope: AppScope,
     internal val sessions: CodexSessions? = null,
     internal val sockets: CodexSockets = CodexSockets(client, scope),
+    generationPool: ConnectionPool = GenerationTrace.newPool(),
 ) : Provider<ProviderSetting.Codex> {
 
     private val directoryLock = kotlinx.coroutines.sync.Mutex()
@@ -239,7 +243,7 @@ class CodexProvider internal constructor(
                         .body(body.source().asResponseBody("text/event-stream".toMediaType(), body.contentLength()))
                         .build()
                 } else response
-            }.build()
+            }.build().generationCalls(generationPool)
     }
 
     override suspend fun streamText(
@@ -276,6 +280,7 @@ class CodexProvider internal constructor(
                 .header("Accept", "text/event-stream")
                 .configureSessionHeaders(CODEX_API_BASE, params.resolvedSessionId(providerSetting))
                 .tag(Delivery::class.java, delivery)
+                .tag(GenerationTrace::class.java, currentCoroutineContext()[GenerationTrace])
                 .tagSensitiveIf(params.sensitiveContent)
                 .captureTextRequest(params.requestCapture, "Codex")
                 .post(json.streamingJsonObjectBody(body))
@@ -362,8 +367,10 @@ class CodexProvider internal constructor(
             parseRetryAfterMillis(response.header("Retry-After")))
     }
 
-    internal class DeliveryUncertain(cause: IOException) :
-        IllegalStateException("Codex delivery unconfirmed. Retrying may consume additional usage.", cause)
+    internal class DeliveryUncertain(
+        cause: IOException? = null,
+        message: String = "Codex delivery unconfirmed. Retrying may consume additional usage.",
+    ) : IllegalStateException(message, cause)
 
     internal fun buildCodexBody(
         providerSetting: ProviderSetting.Codex,

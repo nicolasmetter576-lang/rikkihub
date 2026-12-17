@@ -45,6 +45,7 @@ import me.rerere.ai.util.mergeCustomHeaders
 import me.rerere.ai.util.parseRetryAfterMillis
 import me.rerere.common.http.await
 import me.rerere.common.http.getByKey
+import okhttp3.Call
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MultipartBody
 import okhttp3.MediaType.Companion.toMediaType
@@ -60,9 +61,10 @@ private const val TAG = "OpenAIProvider"
 class OpenAIProvider(
     private val client: OkHttpClient,
     private val credentialPool: CredentialPool = CredentialPool(),
+    generationCalls: Call.Factory = client,
 ) : Provider<ProviderSetting.OpenAI> {
-    private val chatCompletionsAPI = ChatCompletionsAPI(client = client, credentialPool = credentialPool)
-    private val responseAPI = ResponseAPI(client = client, credentialPool = credentialPool)
+    private val chatCompletionsAPI = ChatCompletionsAPI(client = generationCalls, credentialPool = credentialPool)
+    private val responseAPI = ResponseAPI(client = generationCalls, credentialPool = credentialPool)
 
 
     override suspend fun listModels(providerSetting: ProviderSetting.OpenAI): List<Model> =

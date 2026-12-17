@@ -37,8 +37,13 @@ private const val SCOPES = "openid profile email offline_access resource.invoke 
 
 internal fun JsonObject.field(key: String) = (get(key) as? JsonPrimitive)?.contentOrNull
 
-internal class SiwcFailure(val code: String, status: Int? = null, param: String? = null, requestId: String? = null) :
-    IllegalStateException(listOfNotNull("ChatGPT", status, code, param, requestId).joinToString(" · ")) {
+internal class SiwcFailure(
+    val code: String,
+    status: Int? = null,
+    param: String? = null,
+    requestId: String? = null,
+    message: String = listOfNotNull("ChatGPT", status, code, param, requestId).joinToString(" · "),
+) : IllegalStateException(message) {
     val limited get() = code == "subscription_sharing_usage_limit_exceeded"
     val terminalRefresh get() = code in setOf(
         "invalid_grant", "invalid_refresh_token", "token_expired", "refresh_token_expired",

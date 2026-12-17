@@ -127,6 +127,7 @@ A path reads: Settings › <page> › <item>. `##` headings are the groups on th
 - Media
 - Network
   - Automatic retry [switch]
+  - Model connection heartbeat [switch]
   - Retry when rate limited [switch]
   - Proxy
   - Test Connection

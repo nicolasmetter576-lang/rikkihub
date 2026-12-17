@@ -9,6 +9,7 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import me.rerere.ai.provider.GenerationTrace
 import me.rerere.ai.provider.providers.deepseek.extractJsonTitleString
 import me.rerere.ai.provider.stream.DecodeResult
 import me.rerere.ai.provider.stream.SseEvent
@@ -68,7 +69,7 @@ class ResponseApiStreamDecoder(
 
     private fun failMissingTerminal(): Nothing {
         state.abort()
-        throw streamFailure(IOException("Responses stream ended without a terminal event"))
+        throw streamFailure(GenerationTrace.IncompleteStream("Responses stream ended without a terminal event"))
     }
 
     fun streamFailure(error: IOException): Exception = finalAnswer?.failure(error) ?: error

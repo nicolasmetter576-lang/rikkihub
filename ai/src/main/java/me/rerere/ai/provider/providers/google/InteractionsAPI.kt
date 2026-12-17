@@ -2,6 +2,7 @@ package me.rerere.ai.provider.providers.google
 
 import me.rerere.ai.util.httpFailure
 import android.util.Log
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.awaitClose
@@ -27,6 +28,7 @@ import me.rerere.ai.core.MessageRole
 import me.rerere.ai.core.ReasoningLevel
 import me.rerere.ai.core.UsageUpdate
 import me.rerere.ai.provider.BuiltInTools
+import me.rerere.ai.provider.GenerationTrace
 import me.rerere.ai.provider.Modality
 import me.rerere.ai.provider.ModelAbility
 import me.rerere.ai.provider.ProviderSetting
@@ -71,8 +73,8 @@ import okhttp3.RequestBody
 import me.rerere.common.http.jsonArrayOrNull
 import me.rerere.common.http.jsonObjectOrNull
 import me.rerere.common.http.jsonPrimitiveOrNull
+import okhttp3.Call
 import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
@@ -89,7 +91,7 @@ private const val TAG = "InteractionsAPI"
  * 每次请求在 `input` 中回传完整的 step 列表，而不是依赖 `previous_interaction_id`。
  */
 internal class InteractionsAPI(
-    private val client: OkHttpClient,
+    private val client: Call.Factory,
     private val credentialPool: CredentialPool = CredentialPool(),
 ) {
     suspend fun generateText(
@@ -233,7 +235,7 @@ internal class InteractionsAPI(
         // than dropping fragments or growing an unbounded transport queue.
     }.buffer(Channel.BUFFERED).flowOn(Dispatchers.IO)
 
-    private fun buildRequest(
+    private suspend fun buildRequest(
         providerSetting: ProviderSetting.Google,
         params: TextGenerationParams,
         requestBody: RequestBody,
@@ -252,6 +254,7 @@ internal class InteractionsAPI(
                 }
             }
             .tagSensitiveIf(params.sensitiveContent)
+            .tag(GenerationTrace::class.java, currentCoroutineContext()[GenerationTrace])
             .captureTextRequest(params.requestCapture, "Gemini Interactions")
             .configureReferHeaders(providerSetting.baseUrl)
             .build()

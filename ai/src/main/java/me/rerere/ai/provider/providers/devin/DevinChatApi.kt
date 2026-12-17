@@ -4,6 +4,8 @@ import me.rerere.ai.provider.providers.devin.ProtoWire.ProtoWireException
 import me.rerere.ai.provider.providers.devin.ProtoWire.appendBytes
 import me.rerere.ai.provider.providers.devin.ProtoWire.appendTag
 import me.rerere.ai.util.tagSensitiveIf
+import me.rerere.ai.provider.GenerationTrace
+import me.rerere.ai.provider.GenerationTrace.Companion.generationCalls
 import me.rerere.ai.provider.TextRequestCapture
 import me.rerere.ai.provider.TextRequestCapture.Companion.captureTextRequest
 import me.rerere.ai.provider.writeRedacted
@@ -14,6 +16,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
+import okhttp3.ConnectionPool
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -108,6 +111,7 @@ sealed class DevinStreamEvent {
 class DevinChatApi(
     client: OkHttpClient,
     private val baseUrl: String = DEVIN_DEFAULT_BASE_URL,
+    generationPool: ConnectionPool = GenerationTrace.newPool(),
 ) {
     private val client: OkHttpClient = client.newBuilder()
         .addNetworkInterceptor { chain ->
@@ -119,6 +123,7 @@ class DevinChatApi(
             }
         }
         .build()
+    private val generationCalls = this.client.generationCalls(generationPool)
 
     private fun endpoint(path: String): String = baseUrl.trimEnd('/') + path
 
@@ -145,6 +150,7 @@ class DevinChatApi(
             // 空 UA: 触发 network interceptor 真正移除该头
             .header("User-Agent", "")
             .header("Sentry-Trace", generateDevinSentryTrace())
+            .tag(GenerationTrace::class.java, currentCoroutineContext()[GenerationTrace])
             .tagSensitiveIf(request.sensitiveContent)
             .captureTextRequest(request.requestCapture, "Devin GetChatMessage · Protobuf → JSON") { sink ->
                 writeRedacted(devinRequestContext(frame), sink)
@@ -153,7 +159,7 @@ class DevinChatApi(
 
         // invokeOnCompletion 在协程取消/正常结束时都会触发; call.cancel() 会中断正在阻塞的
         // execute()/流读取, 让取消即时生效而不是等下一个 ensureActive 检查点
-        val call = client.newCall(httpRequest)
+        val call = generationCalls.newCall(httpRequest)
         currentCoroutineContext()[Job]?.invokeOnCompletion { call.cancel() }
         call.execute().use { response ->
             if (!response.isSuccessful) {

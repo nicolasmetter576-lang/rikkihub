@@ -3507,8 +3507,10 @@ class ChatService(
                 }
             }
             if (failure != null) scheduleOverflowRetry(session, failure)
-            Logging.log(TAG, "handleMessageComplete: $it")
-            Logging.log(TAG, it.stackTraceToString())
+            if (Logging.isRequestLoggingEnabled()) {
+                Logging.log(TAG, "handleMessageComplete: $it")
+                Logging.log(TAG, it.stackTraceToString())
+            }
         }.onSuccess {
             if (workRun?.waiting == true) {
                 runId?.let(session::discardMessageRun)

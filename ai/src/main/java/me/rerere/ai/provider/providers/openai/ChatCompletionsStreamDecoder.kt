@@ -10,6 +10,7 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import me.rerere.ai.core.MessageRole
+import me.rerere.ai.provider.GenerationTrace
 import me.rerere.ai.provider.providers.deepseek.extractJsonTitleString
 import me.rerere.ai.provider.stream.DecodeResult
 import me.rerere.ai.provider.stream.SseEvent
@@ -27,7 +28,6 @@ import me.rerere.ai.util.parseErrorDetail
 import me.rerere.common.http.jsonArrayOrNull
 import me.rerere.common.http.jsonObjectOrNull
 import me.rerere.common.http.jsonPrimitiveOrNull
-import java.io.IOException
 import kotlin.time.Clock
 
 /**
@@ -193,7 +193,7 @@ internal class ChatCompletionsStreamDecoder(
         finished = true
         toolLedger.markClosed()
         if (finishReason == null) {
-            throw IOException("ChatCompletions stream ended without a finish reason")
+            throw GenerationTrace.IncompleteStream("ChatCompletions stream ended without a finish reason")
         }
         return buildList {
             // 工具调用生命周期与显示分段解耦：只在逻辑 Finish 才统一收尾

@@ -8,6 +8,7 @@ import me.rerere.ai.provider.providers.google.GoogleProvider
 import me.rerere.ai.provider.providers.openai.OpenAIProvider
 import me.rerere.ai.util.CredentialPool
 import me.rerere.ai.util.ImageEncodeCache
+import okhttp3.Call
 import okhttp3.OkHttpClient
 
 /**
@@ -16,6 +17,7 @@ import okhttp3.OkHttpClient
 class ProviderManager(
     client: OkHttpClient,
     context: Context,
+    generationCalls: Call.Factory = client,
     ccDisguiseConfigProvider: () -> ClaudeCodeDisguiseConfig = { ClaudeCodeDisguiseConfig() },
 ) {
     val credentialPool: CredentialPool = CredentialPool()
@@ -27,9 +29,9 @@ class ProviderManager(
     init {
         ImageEncodeCache.init(context.cacheDir)
         // 注册默认Provider
-        registerProvider("openai", OpenAIProvider(client, credentialPool))
-        registerProvider("google", GoogleProvider(client, credentialPool))
-        registerProvider("claude", ClaudeProvider(client, context, ccDisguiseConfigProvider, credentialPool))
+        registerProvider("openai", OpenAIProvider(client, credentialPool, generationCalls))
+        registerProvider("google", GoogleProvider(client, credentialPool, generationCalls))
+        registerProvider("claude", ClaudeProvider(client, context, ccDisguiseConfigProvider, credentialPool, generationCalls))
     }
 
     /**

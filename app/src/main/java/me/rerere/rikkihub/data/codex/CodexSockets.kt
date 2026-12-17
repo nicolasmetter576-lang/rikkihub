@@ -16,21 +16,27 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.put
+import me.rerere.ai.provider.GenerationTrace
 import me.rerere.ai.provider.providers.openai.CodexEvents
 import me.rerere.ai.util.HttpException
 import okhttp3.Headers
+import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okio.ByteString
 import java.io.IOException
+import java.util.concurrent.TimeUnit
 
 internal class CodexSockets(
-    private val factory: WebSocket.Factory,
+    private val client: OkHttpClient,
     private val scope: CoroutineScope,
     private val idleMillis: Long = 300_000,
 ) {
+    private val heartbeatClient = client.newBuilder()
+        .pingInterval(GenerationTrace.PING_SECONDS, TimeUnit.SECONDS)
+        .build()
     private val idle = mutableMapOf<String, Connection>()
     private val active = mutableSetOf<Connection>()
     private var foreground = true
@@ -62,7 +68,12 @@ internal class CodexSockets(
         }
     }
 
-    private class Connection(val session: String, val account: String, val headers: Headers) : WebSocketListener() {
+    private class Connection(
+        val session: String,
+        val account: String,
+        val headers: Headers,
+        val heartbeat: Boolean,
+    ) : WebSocketListener() {
         val opened = CompletableDeferred<Int>()
         val incoming = Channel<String>(64)
         var next: Continuation? = null
@@ -105,13 +116,15 @@ internal class CodexSockets(
 
     @Synchronized
     private fun acquire(session: String, account: String, request: Request): Connection {
+        val heartbeat = request.tag(GenerationTrace::class.java)?.withoutPings == false
         val previous = idle.remove(session)
         previous?.timer?.cancel()
         val connection = if (previous != null && previous.account == account && previous.headers == request.headers &&
-            !previous.closed
+            previous.heartbeat == heartbeat && !previous.closed
         ) previous else {
             previous?.dispose()
-            Connection(session, account, request.headers).apply { socket = factory.newWebSocket(request, this) }
+            val factory = if (heartbeat) heartbeatClient else client
+            Connection(session, account, request.headers, heartbeat).apply { socket = factory.newWebSocket(request, this) }
         }
         active += connection
         return connection
@@ -143,6 +156,7 @@ internal class CodexSockets(
         receive: suspend (String) -> Boolean,
     ): String? {
         if ((request.body?.contentLength() ?: 0) > 12 * 1024 * 1024) return "payload"
+        val trace = request.tag(GenerationTrace::class.java)?.startWebSocket()
         val upgrade = request.newBuilder().get()
             .removeHeader("Accept")
             .header("OpenAI-Beta", "responses_websockets=2026-02-06")
@@ -153,12 +167,15 @@ internal class CodexSockets(
             val status = withTimeoutOrNull(20_000) { connection.opened.await() } ?: 0
             if (status in setOf(401, 403, 429)) throw HttpException("Codex HTTP $status", status)
             if (status != 101) return if (status == 0) "handshake" else "HTTP $status"
+            trace?.webSocketOpen()
             val create = frame(body, connection.next)
             if (!connection.socket.send(create.toString())) return "closed"
             try {
                 while (true) {
-                    val raw = withTimeoutOrNull(600_000) { connection.incoming.receiveCatching().getOrNull() }
-                        ?: throw IOException("WebSocket closed before response.completed")
+                    val message = withTimeoutOrNull(600_000) { connection.incoming.receiveCatching() }
+                    if (message == null) trace?.timedOut()
+                    val raw = message?.getOrNull() ?: throw IOException("WebSocket closed before response.completed")
+                    trace?.received()
                     if (!receive(raw)) break
                 }
             } catch (error: IOException) {

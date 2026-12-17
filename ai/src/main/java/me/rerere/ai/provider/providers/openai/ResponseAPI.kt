@@ -2,6 +2,7 @@ package me.rerere.ai.provider.providers.openai
 
 import me.rerere.ai.util.httpFailure
 import android.util.Log
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.awaitClose
@@ -32,6 +33,7 @@ import me.rerere.ai.core.MessageRole
 import me.rerere.ai.core.ReasoningLevel
 import me.rerere.ai.provider.accumulateUsage
 import me.rerere.ai.provider.BuiltInTools
+import me.rerere.ai.provider.GenerationTrace
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ModelAbility
 import me.rerere.ai.provider.ProviderSetting
@@ -81,9 +83,9 @@ import me.rerere.ai.util.parseRetryAfterMillis
 import me.rerere.ai.util.stringSafe
 import me.rerere.ai.util.mergeCustomHeaders
 import me.rerere.common.http.await
+import okhttp3.Call
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
@@ -99,7 +101,7 @@ private const val RESPONSES_MIN_OUTPUT_TOKENS = 16
 private const val TAG = "ResponseAPI"
 
 class ResponseAPI(
-    private val client: OkHttpClient,
+    private val client: Call.Factory,
     private val credentialPool: CredentialPool = CredentialPool(),
     private val interruptedFinalAnswer: ((IOException) -> Exception)? = null,
     private val codexAccount: String? = null,
@@ -145,6 +147,7 @@ class ResponseAPI(
                     }
                 }
                 .tagSensitiveIf(params.sensitiveContent)
+                .tag(GenerationTrace::class.java, currentCoroutineContext()[GenerationTrace])
                 .captureTextRequest(params.requestCapture, "Responses")
                 .url("${providerSetting.baseUrl}${providerSetting.responsesPath}")
                 .headers(providerSetting.mergeCustomHeaders(params.customHeaders))
@@ -215,6 +218,7 @@ class ResponseAPI(
                 }
             }
             .tagSensitiveIf(params.sensitiveContent)
+            .tag(GenerationTrace::class.java, currentCoroutineContext()[GenerationTrace])
             .captureTextRequest(params.requestCapture, "Responses")
             .url("${providerSetting.baseUrl}${providerSetting.responsesPath}")
             .headers(providerSetting.mergeCustomHeaders(params.customHeaders))

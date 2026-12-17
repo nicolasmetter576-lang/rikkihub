@@ -127,6 +127,7 @@ A path reads: 설정 › <page> › <item>. `##` headings are the groups on the 
 - 미디어
 - 네트워크
   - 자동 재시도 [switch]
+  - 모델 연결 하트비트 [switch]
   - 요청 제한 시 재시도 [switch]
   - 프록시
   - 연결 테스트

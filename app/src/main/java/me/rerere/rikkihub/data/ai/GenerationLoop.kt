@@ -29,6 +29,7 @@ import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import kotlin.coroutines.EmptyCoroutineContext
 import me.rerere.rikkihub.data.book.history.BookHistory
@@ -56,6 +57,7 @@ import me.rerere.ai.core.ToolProgressException
 import me.rerere.ai.core.mayRunInParallel
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.Provider
+import me.rerere.ai.provider.GenerationTrace
 import me.rerere.ai.provider.ProviderManager
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.provider.TextGenerationParams
@@ -1685,13 +1687,15 @@ class GenerationLoop(
             exposeUpload = exposeUpload,
         )
         val reply = executeProviderRequestWithRetry(
+            provider = provider,
             processingStatus = inputs.processingStatus,
             network = settings.networkSetting,
-        ) {
+        ) { trace ->
             val attempt = buildCurrentProviderRequest(inputs, messages)
             var switched = false
             val result = withOptionalTimeout(timeoutSeconds) {
-                withCredentialSwitchObserver(
+                withProviderObservers(
+                    trace = trace,
                     processingStatus = inputs.processingStatus,
                     onSwitched = { switched = true },
                 ) {
@@ -1792,12 +1796,14 @@ class GenerationLoop(
             attempts++
             try {
                 val result = executeProviderRequestWithRetry(
+                    provider = provider,
                     processingStatus = processingStatus,
                     network = settings.networkSetting,
-                ) {
+                ) { trace ->
                     var switched = false
                     withOptionalTimeout(timeoutSeconds) {
-                        withCredentialSwitchObserver(
+                        withProviderObservers(
+                            trace = trace,
                             processingStatus = processingStatus,
                             onSwitched = { switched = true },
                         ) {
@@ -2003,6 +2009,7 @@ class GenerationLoop(
                 var transientMalformedHint: String? = null
                 var credentialSwitched = false
                 var disableStreamedToolArgumentsForStep = false
+                val diagnostics = GenerationDiagnostics(provider, settings.networkSetting, statusStrings)
 
                 while (true) {
                     // 每个 attempt（含重试）重新取完整快照 + 重建 prompt/params；
@@ -2019,6 +2026,7 @@ class GenerationLoop(
                         )
                     } ?: attempt.internalMessages
                     val params = attempt.params
+                    val trace = diagnostics.begin()
                     val streamChunkHandler = StreamChunkHandler(model)
                     var attemptMessages = listOf(responseBase)
                     var attemptFinishReason: String? = null
@@ -2064,7 +2072,8 @@ class GenerationLoop(
                     try {
                         attempt.projectDelivery?.record(currentCoroutineContext()[ContextRun])
                         notifyRequestObserver(requestObserver, provider, internalMessages, params, messages)
-                        withCredentialSwitchObserver(
+                        withProviderObservers(
+                            trace = trace,
                             processingStatus = processingStatus,
                             onSwitched = { credentialSwitched = true },
                         ) {
@@ -2180,6 +2189,9 @@ class GenerationLoop(
                                 Log.w(TAG, "generateInternal: Vertex MALFORMED_FUNCTION_CALL on stream; retrying once with formatting hint")
                                 continue
                             }
+                            val interrupted = if (protocolError.code == "interactions_unexpected_eof" && currentCoroutineContext().isActive) {
+                                diagnostics.report(protocolError, retrying = false)
+                            } else null
                             // 回滚到这一步开始前的消息（含之前步骤的统计）
                             val baseMessage = stepBase ?: responseBase
                             Log.w(
@@ -2190,7 +2202,8 @@ class GenerationLoop(
                                     "failing attempt closed",
                             )
                             throw GenerationAttemptProtocolException(
-                                protocolError = protocolError,
+                                protocolError = interrupted?.let { ToolStreamProtocolException(protocolError.code, it.detail) }
+                                    ?: protocolError,
                                 conversationId = conversationId,
                                 assistantMessageId = baseMessage.id,
                                 attemptIndex = retryCount,
@@ -2231,6 +2244,7 @@ class GenerationLoop(
                             rateLimitRetries++
                         } else {
                             retryCount = awaitNetworkRetryOrThrow(
+                                diagnostics = diagnostics,
                                 error = effectiveError,
                                 retryCount = retryCount,
                                 processingStatus = processingStatus,
@@ -2267,9 +2281,10 @@ class GenerationLoop(
                 var result: me.rerere.ai.provider.TextGenerationResult
                 while (true) {
                     result = executeProviderRequestWithRetry(
+                        provider = provider,
                         processingStatus = processingStatus,
                         network = settings.networkSetting,
-                    ) {
+                    ) { trace ->
                         // 非流式同样每 attempt 重建（快照/提示/能力/策略一致），
                         // 且构建后复查时效——发送面不落半更新快照。
                         val attempt = buildCurrentAttempt()
@@ -2290,7 +2305,8 @@ class GenerationLoop(
                         )
                         requestMark = generationTimeSource.markNow()
                         var switched = false
-                        withCredentialSwitchObserver(
+                        withProviderObservers(
+                            trace = trace,
                             processingStatus = processingStatus,
                             onSwitched = { switched = true },
                         ) {
@@ -2473,15 +2489,17 @@ class GenerationLoop(
 
 
     private suspend fun <T> executeProviderRequestWithRetry(
+        provider: ProviderSetting,
         processingStatus: MutableStateFlow<String?>,
         network: NetworkSetting,
-        block: suspend () -> T,
+        block: suspend (GenerationTrace) -> T,
     ): T {
+        val diagnostics = GenerationDiagnostics(provider, network, statusStrings)
         var retryCount = 0
         var rateLimitRetries = 0
         while (true) {
             try {
-                return block()
+                return block(diagnostics.begin())
             } catch (error: Throwable) {
                 if (error is CancellationException) throw error
                 if (awaitRateLimitRetry(error, rateLimitRetries, network.enableRateLimitRetry, processingStatus)) {
@@ -2489,6 +2507,7 @@ class GenerationLoop(
                     continue
                 }
                 retryCount = awaitNetworkRetryOrThrow(
+                    diagnostics = diagnostics,
                     error = error,
                     retryCount = retryCount,
                     processingStatus = processingStatus,
@@ -2498,7 +2517,8 @@ class GenerationLoop(
         }
     }
 
-    private suspend inline fun <T> withCredentialSwitchObserver(
+    private suspend inline fun <T> withProviderObservers(
+        trace: GenerationTrace,
         processingStatus: MutableStateFlow<String?>,
         crossinline onSwitched: () -> Unit = {},
         crossinline block: suspend () -> T,
@@ -2515,7 +2535,7 @@ class GenerationLoop(
                 event.total,
             )
         }
-        return withContext(observer) {
+        return withContext(observer + trace) {
             block()
         }
     }
@@ -2554,6 +2574,7 @@ class GenerationLoop(
     }
 
     private suspend fun awaitNetworkRetryOrThrow(
+        diagnostics: GenerationDiagnostics,
         error: Throwable,
         retryCount: Int,
         processingStatus: MutableStateFlow<String?>,
@@ -2562,18 +2583,20 @@ class GenerationLoop(
         // 用户主动停止生成时，底层连接也可能以 IOException("canceled") 收尾；
         // 先检查协程状态，确保取消不会被当作网络波动重新拉起。
         currentCoroutineContext().ensureActive()
+        val retrying = enabled && error is IOException && retryCount < MAX_PROVIDER_NETWORK_RETRIES
+        val report = diagnostics.report(error, retrying)
         if (error is CodexProvider.FinalAnswerInterruptedException) {
-            throw IllegalStateException(statusStrings.resolve(R.string.chat_generation_codex_interrupted), error)
+            val warning = statusStrings.resolve(R.string.chat_generation_codex_interrupted)
+            if (report != null) throw IllegalStateException("$warning\n${report.detail}")
+            throw IllegalStateException(warning, error)
         }
-        if (!enabled || error !is IOException || retryCount >= MAX_PROVIDER_NETWORK_RETRIES) {
-            throw error
-        }
+        if (!retrying) throw report?.terminalError(error) ?: error
 
         val nextRetryCount = retryCount + 1
         val retryDelay = INITIAL_PROVIDER_RETRY_DELAY_MS shl retryCount
         processingStatus.value = statusStrings.resolve(
             R.string.chat_generation_network_retrying,
-            getNetworkErrorMessage(error),
+            report?.reason ?: getNetworkErrorMessage(error),
             nextRetryCount,
             MAX_PROVIDER_NETWORK_RETRIES,
         )
@@ -2581,7 +2604,6 @@ class GenerationLoop(
             TAG,
             "Provider connection failed, retrying in ${retryDelay}ms " +
                     "($nextRetryCount/$MAX_PROVIDER_NETWORK_RETRIES)",
-            error,
         )
         delay(retryDelay)
         return nextRetryCount
@@ -2589,6 +2611,7 @@ class GenerationLoop(
 
     private fun getNetworkErrorMessage(error: IOException): String {
         val messageRes = when (error) {
+            is StreamedArgumentsFallbackException -> R.string.chat_generation_network_tool_fallback
             is UnknownHostException -> R.string.chat_generation_network_unknown_host
             is SocketTimeoutException -> R.string.chat_generation_network_timeout
             is ConnectException, is NoRouteToHostException -> R.string.chat_generation_network_unreachable

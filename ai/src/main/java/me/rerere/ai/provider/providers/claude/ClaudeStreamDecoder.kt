@@ -5,6 +5,7 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import me.rerere.ai.provider.GenerationTrace
 import me.rerere.ai.provider.providers.deepseek.extractJsonTitleString
 import me.rerere.ai.provider.stream.DecodeResult
 import me.rerere.ai.provider.stream.SseEvent
@@ -19,7 +20,6 @@ import me.rerere.ai.util.json
 import me.rerere.ai.util.parseErrorDetail
 import me.rerere.common.http.jsonObjectOrNull
 import me.rerere.common.http.jsonPrimitiveOrNull
-import java.io.IOException
 
 internal class ClaudeStreamDecoder : StreamChunkDecoder {
     private val usageNormalizer = ClaudeUsageNormalizer()
@@ -196,7 +196,7 @@ internal class ClaudeStreamDecoder : StreamChunkDecoder {
         if (finished) return emptyList()
         if (finishReason != null && blocks.isEmpty()) return finish()
         finished = true
-        throw IOException("Claude stream ended without message_stop")
+        throw GenerationTrace.IncompleteStream("Claude stream ended without message_stop")
     }
 
     private fun finish(): List<StreamChunk> {

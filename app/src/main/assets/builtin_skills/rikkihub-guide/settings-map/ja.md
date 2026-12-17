@@ -127,6 +127,7 @@ A path reads: 設定 › <page> › <item>. `##` headings are the groups on the 
 - メディア
 - ネットワーク
   - 自動再試行 [switch]
+  - モデル接続のハートビート [switch]
   - レート制限時に再試行 [switch]
   - プロキシ
   - 接続テスト

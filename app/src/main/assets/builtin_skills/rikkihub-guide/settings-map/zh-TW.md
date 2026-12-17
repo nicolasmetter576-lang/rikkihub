@@ -127,6 +127,7 @@ A path reads: 設定 › <page> › <item>. `##` headings are the groups on the 
 - 媒體
 - 網路
   - 自動重試 [switch]
+  - 模型連線心跳 [switch]
   - 限流自動重試 [switch]
   - 代理
   - 測試連接

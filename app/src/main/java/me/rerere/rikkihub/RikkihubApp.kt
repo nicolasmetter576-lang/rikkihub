@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.Intent
 import android.os.Build
 import me.rerere.ai.registry.ModelRegistry
+import me.rerere.rikkihub.data.ai.GenerationDiagnostics
 import me.rerere.rikkihub.data.ai.ModelsDevUpdater
 import me.rerere.workspace.WorkspaceManager
 import me.rerere.workspace.ssh.SyncedBookSshBackend
@@ -537,8 +538,18 @@ class RikkihubApp : Application(), SingletonImageLoader.Factory {
         val codexSockets = get<me.rerere.rikkihub.data.codex.CodexSockets>()
         val connectivity = getSystemService(android.net.ConnectivityManager::class.java)
         connectivity.registerDefaultNetworkCallback(object : android.net.ConnectivityManager.NetworkCallback() {
-            override fun onAvailable(network: android.net.Network) = codexSockets.clearIdle()
-            override fun onLost(network: android.net.Network) = codexSockets.clearIdle()
+            private var hadDefault = false
+
+            override fun onAvailable(network: android.net.Network) {
+                if (hadDefault) GenerationDiagnostics.defaultNetworkChanged()
+                hadDefault = true
+                codexSockets.clearIdle()
+            }
+
+            override fun onLost(network: android.net.Network) {
+                GenerationDiagnostics.defaultNetworkChanged()
+                codexSockets.clearIdle()
+            }
         })
         var idleWalCheckpointJob: Job? = null
         // 应用被切走后进程随时可能被冻结，等不到空闲计时结束，这时直接开始整理
