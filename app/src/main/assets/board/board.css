@@ -254,6 +254,12 @@ body.mode-background iframe.rk-frame, body.mode-background .rk-bg-image { positi
 .rk-scroll-x { display: flex; flex-wrap: nowrap; align-items: center; gap: var(--gap, 6px); overflow-x: auto; scrollbar-width: none; max-width: 100%; }
 .rk-scroll-x::-webkit-scrollbar { display: none; }
 .rk-scroll-x > * { flex-shrink: 0; }
+@media (pointer: fine) {
+  .rk-scroll-x { scrollbar-width: thin; scrollbar-color: color-mix(in srgb, var(--rk-fg) 22%, transparent) transparent; padding-bottom: 2px; }
+  .rk-scroll-x::-webkit-scrollbar { display: block; height: 5px; }
+  .rk-scroll-x::-webkit-scrollbar-track { background: transparent; }
+  .rk-scroll-x::-webkit-scrollbar-thumb { background: color-mix(in srgb, var(--rk-fg) 22%, transparent); border-radius: 999px; }
+}
 
 .rk-card {
   background: var(--rk-surface-2);

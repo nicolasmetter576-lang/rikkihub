@@ -127,7 +127,13 @@ class BoardPackCodec(private val registry: BoardPresetRegistry) {
                     }
                 }
             }
-            if (bp.assets.isNotEmpty()) validateEmbeddedAssets(bp.assets)
+            if (bp.assets.isNotEmpty()) {
+                for ((name, uri) in envelope.assets) {
+                    val existing = bp.assets[name] ?: continue
+                    if (existing.trim() != uri.trim()) throw BoardPackException("Conflicting embedded asset: $name")
+                }
+                validateEmbeddedAssets(bp.assets + envelope.assets)
+            }
         }
 
         validateEmbeddedAssets(envelope.assets)
@@ -167,7 +173,7 @@ class BoardPackCodec(private val registry: BoardPresetRegistry) {
             skinCount = normalizedEnvelope.skins.size,
             iconPackCount = normalizedEnvelope.iconPacks.size,
             blueprintCount = normalizedEnvelope.blueprints.size,
-            assetCount = normalizedEnvelope.assets.size,
+            assetCount = normalizedEnvelope.assets.size + normalizedEnvelope.blueprints.sumOf { it.assets.size },
         )
     }
 
@@ -342,8 +348,7 @@ class BoardPackCodec(private val registry: BoardPresetRegistry) {
             val match = SAFE_DATA_IMAGE_URI.matchEntire(uri.trim())
                 ?: throw BoardPackException("embedded asset \"$name\" must be base64 png/jpeg/webp/gif data URI")
             val b64 = match.groupValues[2].replace(Regex("\\s+"), "")
-            val estimated = (b64.length.toLong() * 3L) / 4L
-            if (estimated > MAX_SINGLE_ASSET_BYTES) {
+            if (b64.length > (MAX_SINGLE_ASSET_BYTES + 2) / 3 * 4) {
                 throw BoardPackException("embedded asset \"$name\" exceeds ${MAX_SINGLE_ASSET_BYTES / 1024} KB")
             }
             val decoded = runCatching { Base64.getDecoder().decode(b64) }.getOrNull()
@@ -691,6 +696,7 @@ class BoardPackCodec(private val registry: BoardPresetRegistry) {
                         if (panel.bare) put("bare", true)
                         if (panel.dockOnly) put("dockOnly", true)
                         if (panel.tray) put("tray", true)
+                        if (panel.userLocked) put("userLocked", true)
                         panel.presetId?.let { put("presetId", it) }
                     })
                 }
@@ -740,8 +746,8 @@ class BoardPackCodec(private val registry: BoardPresetRegistry) {
                 total == 1 && blueprints.size == 1 -> "blueprint"
                 else -> "pack"
             }
-            val combinedAssets = linkedMapOf<String, String>()
-            blueprints.forEach { bp -> combinedAssets.putAll(bp.assets) }
+            // Two blueprints may use the same filename for different pictures.
+            val singleBoard = blueprints.singleOrNull()
             val minVersion = requiredRuntimeVersion(presets = presets, blueprints = blueprints)
             val rawEnvelope = BoardPackEnvelope(
                 id = "pack.user_${Uuid.random().toString().take(8)}",
@@ -752,8 +758,8 @@ class BoardPackCodec(private val registry: BoardPresetRegistry) {
                 skins = skins,
                 iconPacks = iconPacks,
                 presets = presets,
-                blueprints = blueprints.map { it.copy(assets = emptyMap()) },
-                assets = combinedAssets,
+                blueprints = if (singleBoard == null) blueprints else listOf(singleBoard.copy(assets = emptyMap())),
+                assets = singleBoard?.assets.orEmpty(),
             )
             val hasScript = BoardPresetCompiler.scanScripts(rawEnvelope).isNotEmpty()
             val finalEnvelope = rawEnvelope.copy(security = BoardSecurityMeta(containsCustomScript = hasScript))

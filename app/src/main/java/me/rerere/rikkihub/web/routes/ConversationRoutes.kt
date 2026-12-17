@@ -1585,7 +1585,7 @@ private fun validateConversationInjectionIds(
     )
 }
 
-private suspend fun applyInitialConversationInjections(
+internal suspend fun applyInitialConversationInjections(
     chatService: ChatService,
     settingsStore: SettingsStore,
     conversationId: Uuid,

@@ -17,6 +17,8 @@ import me.rerere.rikkihub.data.board.BoardAssetOrigin
 import me.rerere.rikkihub.data.board.BoardKind
 import me.rerere.rikkihub.data.board.BoardLayout
 import me.rerere.rikkihub.data.board.BoardMap
+import me.rerere.rikkihub.data.board.BoardMapTarget
+import me.rerere.rikkihub.data.board.BoardMode
 import me.rerere.rikkihub.data.board.BoardModules
 import me.rerere.rikkihub.data.board.BoardOp
 import me.rerere.rikkihub.data.board.BoardOpException
@@ -27,9 +29,13 @@ import me.rerere.rikkihub.data.board.BoardRevisionSource
 import me.rerere.rikkihub.data.board.BoardSettings
 import me.rerere.rikkihub.data.board.BoardSnapshot
 import me.rerere.rikkihub.data.board.BoardStateFilter
+import me.rerere.rikkihub.data.board.EntityMapActions
 import me.rerere.rikkihub.data.board.FileBoardAssetSource
 import me.rerere.rikkihub.data.board.MapEditSaveRequest
 import me.rerere.rikkihub.data.board.apply
+import me.rerere.rikkihub.data.board.boardPayload
+import me.rerere.rikkihub.data.board.expandUserOpsWithOrphanCleanup
+import me.rerere.rikkihub.data.board.resolveEntityMapActions
 import me.rerere.rikkihub.data.db.dao.BoardBindingRow
 import me.rerere.rikkihub.data.db.dao.BoardDAO
 import me.rerere.rikkihub.data.db.dao.BoardHistoryRow

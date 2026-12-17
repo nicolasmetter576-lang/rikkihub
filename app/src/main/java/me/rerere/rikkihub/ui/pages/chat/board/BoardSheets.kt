@@ -116,6 +116,8 @@ import me.rerere.rikkihub.data.board.BoardDiceBridge
 import me.rerere.rikkihub.data.board.BoardKind
 import me.rerere.rikkihub.data.board.BoardLogEntry
 import me.rerere.rikkihub.data.board.BoardMap
+import me.rerere.rikkihub.data.board.BoardMapTarget
+import me.rerere.rikkihub.data.board.BoardMode
 import me.rerere.rikkihub.data.board.BoardOfflineHtmlExporter
 import me.rerere.rikkihub.data.board.BoardPackCodec
 import me.rerere.rikkihub.data.board.BoardPanelType
@@ -128,7 +130,13 @@ import me.rerere.rikkihub.data.board.BoardSnapshotRenderer
 import me.rerere.rikkihub.data.board.BoardStateFilter
 import me.rerere.rikkihub.data.board.BoardTemplates
 import me.rerere.rikkihub.data.board.BoardWorker
+import me.rerere.rikkihub.data.board.EntityMapActions
+import me.rerere.rikkihub.data.board.boardPayload
+import me.rerere.rikkihub.data.board.displayPanels
+import me.rerere.rikkihub.data.board.dockEligiblePanels
+import me.rerere.rikkihub.data.board.hasCustomDockContent
 import me.rerere.rikkihub.data.board.listAvailableBoardImageGenModels
+import me.rerere.rikkihub.data.board.resolveEntityMapActions
 import me.rerere.rikkihub.data.datastore.findModelById
 import me.rerere.rikkihub.data.datastore.getAssistantById
 import me.rerere.rikkihub.data.files.FileUtils
@@ -1667,91 +1675,6 @@ private fun PreviewPill(text: String, highlighted: Boolean) {
             modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
         )
     }
-}
-
-internal data class EntityMapActions(
-    val showLocate: Boolean,
-    val childMapTarget: BoardMapTarget?,
-)
-
-internal fun resolveEntityMapActions(
-    snapshot: BoardSnapshot,
-    blobs: Map<String, String>,
-    fogFilteredState: JsonObject,
-    revealHidden: Boolean,
-    entityId: String,
-    entity: JsonObject,
-    fromPanelId: String?,
-): EntityMapActions {
-    var hasRawV2Marker = false
-    var hasVisibleV2Marker = false
-    val bodyMapLayersByPanel = linkedMapOf<String, LinkedHashSet<String>>()
-
-    for (panel in snapshot.panels) {
-        if (panel.type != BoardPanelType.COMPONENT) continue
-        for (loc in BoardMap.walkPanelV2Maps(panel, blobs::get)) {
-            if (!hasRawV2Marker) {
-                hasRawV2Marker = BoardMap.markers(loc.node, panel.id, snapshot.state).any { m ->
-                    m.str("entityId") == entityId || m.str("id") == entityId
-                }
-            }
-            if (!hasVisibleV2Marker) {
-                hasVisibleV2Marker = BoardMap.markers(loc.node, panel.id, fogFilteredState).any { m ->
-                    m.str("entityId") == entityId || m.str("id") == entityId
-                }
-            }
-            if (!loc.inDock) {
-                val ids = bodyMapLayersByPanel.getOrPut(panel.id) { linkedSetOf() }
-                BoardMap.layers(loc.node).mapNotNullTo(ids) { layer ->
-                    (layer["id"] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
-                }
-            }
-        }
-    }
-
-    val allMarkersFogged = !revealHidden && hasRawV2Marker && !hasVisibleV2Marker
-    val showLocate = !allMarkersFogged
-
-    var childTarget: BoardMapTarget? = null
-    if (!allMarkersFogged) {
-        val rawChild = entity["childMap"]
-        val declaredPanelId: String?
-        val declaredLayerId: String?
-        when (rawChild) {
-            is JsonPrimitive -> {
-                declaredPanelId = null
-                declaredLayerId = rawChild.takeIf { it.isString }?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
-            }
-            is JsonObject -> {
-                declaredPanelId = (rawChild["panelId"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
-                declaredLayerId = (rawChild["layerId"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
-            }
-            else -> {
-                declaredPanelId = null
-                declaredLayerId = null
-            }
-        }
-        if (declaredPanelId != null) {
-            val panelLayers = bodyMapLayersByPanel[declaredPanelId]
-            if (panelLayers != null && panelLayers.isNotEmpty()) {
-                val resolvedLayer = when {
-                    declaredLayerId == null -> panelLayers.first()
-                    declaredLayerId in panelLayers -> declaredLayerId
-                    else -> null
-                }
-                if (resolvedLayer != null) {
-                    childTarget = BoardMapTarget(declaredPanelId, resolvedLayer)
-                }
-            }
-        } else if (declaredLayerId != null) {
-            val preferred = fromPanelId?.takeIf { bodyMapLayersByPanel[it]?.contains(declaredLayerId) == true }
-            val resolvedPanel = preferred ?: bodyMapLayersByPanel.entries.firstOrNull { declaredLayerId in it.value }?.key
-            if (resolvedPanel != null) {
-                childTarget = BoardMapTarget(resolvedPanel, declaredLayerId)
-            }
-        }
-    }
-    return EntityMapActions(showLocate = showLocate, childMapTarget = childTarget)
 }
 
 /** Native Compose entity dossier overlay, immune to 54dp dock clipping and respecting anti-spoiler filtering. */

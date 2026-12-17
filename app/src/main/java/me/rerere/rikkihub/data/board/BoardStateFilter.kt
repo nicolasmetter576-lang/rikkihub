@@ -28,6 +28,15 @@ object BoardStateFilter {
 
     internal fun isSecretKey(key: String): Boolean = key in SECRET_KEYS
 
+    internal fun isHiddenObject(obj: JsonObject): Boolean {
+        if ((obj["hiddenEntity"] as? JsonPrimitive)?.booleanOrNull == true) return true
+        if ((obj["hiddenItem"] as? JsonPrimitive)?.booleanOrNull == true) return true
+        if ((obj["hiddenOnly"] as? JsonPrimitive)?.booleanOrNull == true) return true
+        val hidden = obj["hidden"] as? JsonPrimitive
+        if (hidden != null && !hidden.isString && hidden.booleanOrNull == true) return true
+        return false
+    }
+
     fun filterForViewer(
         state: JsonObject,
         revealHidden: Boolean,
@@ -52,14 +61,7 @@ object BoardStateFilter {
             is JsonObject -> value.isNotEmpty()
         }
 
-        fun shouldDropObject(obj: JsonObject): Boolean {
-            if ((obj["hiddenEntity"] as? JsonPrimitive)?.booleanOrNull == true) return true
-            if ((obj["hiddenItem"] as? JsonPrimitive)?.booleanOrNull == true) return true
-            if ((obj["hiddenOnly"] as? JsonPrimitive)?.booleanOrNull == true) return true
-            val hidden = obj["hidden"] as? JsonPrimitive
-            if (hidden != null && !hidden.isString && hidden.booleanOrNull == true) return true
-            return false
-        }
+        fun shouldDropObject(obj: JsonObject): Boolean = isHiddenObject(obj)
 
         fun pass1(element: JsonElement, parentKey: String?, scope: List<String>, isRoot: Boolean): JsonElement? = when (element) {
             is JsonPrimitive, JsonNull -> element

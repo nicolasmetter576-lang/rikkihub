@@ -2239,17 +2239,18 @@
       }
     }
 
+    var webEditor = typeof window !== "undefined" && !!(window.RkBoardHost && window.RkBoardHost.web);
     function beginEditForLayer(targetLayerId) {
       if (!editorMod || n.editable === false) return false;
       var tgt = layer;
       if (targetLayerId) {
         layers.forEach(function (l) { if (l.id === targetLayerId) tgt = l; });
       }
-      if (mode === "tray" && typeof api.requestEditInFocus === "function") {
+      if ((mode === "tray" || (mode === "float" && webEditor)) && typeof api.requestEditInFocus === "function") {
         api.requestEditInFocus({ panelId: ctx.panelId, nodePath: path, layerId: tgt.id });
         return true;
       }
-      if (tgt.fog && tgt.fog.enabled === true && !api.isRevealHidden()) {
+      if (!api.isRevealHidden() && (webEditor || (tgt.fog && tgt.fog.enabled === true))) {
         v.fogGuard = true;
         api.uiSet("view", v, true);
         return false;
@@ -2479,7 +2480,7 @@
           live: liveStage
         });
       } else {
-        if (v.fogGuard && !reveal && layer.fog && layer.fog.enabled === true) {
+        if (v.fogGuard && !reveal && (webEditor || (layer.fog && layer.fog.enabled === true))) {
           var guard = api.el("div", "rk-map2-ed-guard");
           guard.appendChild(api.el("span", "rk-grow", api.label("mapFogEditGuard", "迷雾地图需开启 GM 视角后编辑")));
           var gmBtn = api.el("button", "rk-btn", api.label("mapEnableGm", "开启 GM 视角"));
@@ -3051,23 +3052,10 @@
 
     // Mouse / CDP desktop pointer support (strictly skipped right after touch events)
     var mouseDown = false;
-    vp.addEventListener("mousedown", function (e) {
-      if (Date.now() - lastTouchAt < 500 || e.button !== 0 || ignoreTarget(e.target)) return;
-      vp._gestured = false;
-      if (editingNow() && opts.editor && !opts.editor.panning()) {
-        mouseDown = true;
-        var wp = clientToWorld(vp, v, opts.W, opts.H, e.clientX, e.clientY);
-        g = { mode: "edit", lastWp: wp, moved: false };
-        if (typeof opts.editor.onPointerDown === "function") opts.editor.onPointerDown(wp, e);
-      } else if (v.zoom > 1.02 || editingNow()) {
-        mouseDown = true;
-        g = { mode: "pan", p0: pt(e), tx0: v.tx, ty0: v.ty, z0: v.zoom, w: vp.clientWidth, h: vp.clientHeight };
-      }
-    });
-    vp.addEventListener("mousemove", function (e) {
+    var onMouseMove = function (e) {
       if (!mouseDown || !g) return;
+      if (!e.buttons) { mouseDown = false; abortActive(); return; }
       if (g.mode === "pan") {
-        if (!e.buttons) { mouseDown = false; abortActive(); return; }
         panTo(pt(e), e);
         return;
       }
@@ -3075,8 +3063,8 @@
       var wp = clientToWorld(vp, v, opts.W, opts.H, e.clientX, e.clientY);
       g.moved = true; g.lastWp = wp;
       if (typeof opts.editor.onPointerMove === "function") opts.editor.onPointerMove(wp, e);
-    });
-    vp.addEventListener("mouseup", function (e) {
+    };
+    var onMouseUp = function (e) {
       if (!mouseDown) return;
       mouseDown = false;
       if (g && g.mode === "pan") {
@@ -3091,7 +3079,44 @@
       }
       g = null;
       markGestured();
+    };
+    vp.addEventListener("mousedown", function (e) {
+      if (Date.now() - lastTouchAt < 500 || e.button !== 0 || ignoreTarget(e.target)) return;
+      vp._gestured = false;
+      if (editingNow() && opts.editor && !opts.editor.panning()) {
+        mouseDown = true;
+        var wp = clientToWorld(vp, v, opts.W, opts.H, e.clientX, e.clientY);
+        g = { mode: "edit", lastWp: wp, moved: false };
+        if (typeof opts.editor.onPointerDown === "function") opts.editor.onPointerDown(wp, e);
+      } else if (v.zoom > 1.02 || editingNow() || !measuringNow()) {
+        mouseDown = true;
+        g = { mode: "pan", p0: pt(e), tx0: v.tx, ty0: v.ty, z0: v.zoom, w: vp.clientWidth, h: vp.clientHeight };
+      }
     });
+    vp.addEventListener("wheel", function (e) {
+      if (!e.ctrlKey && !e.metaKey) return;
+      e.preventDefault();
+      var point = pt(e);
+      var factor = e.deltaY < 0 ? 1.15 : (1 / 1.15);
+      var prevZoom = v.zoom || 1;
+      var nextZoom = clamp(prevZoom * factor, MIN_ZOOM, MAX_ZOOM);
+      if (Math.abs(nextZoom - prevZoom) < 0.001) return;
+      var wx = (point[0] - v.tx) / prevZoom;
+      var wy = (point[1] - v.ty) / prevZoom;
+      v.zoom = nextZoom;
+      v.tx = point[0] - wx * nextZoom;
+      v.ty = point[1] - wy * nextZoom;
+      clampView(v, vp.clientWidth, vp.clientHeight);
+      applyView(vp, stage, v, editingNow());
+      api.uiSet("view", v, false);
+    }, { passive: false });
+    if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+      window.addEventListener("mousemove", onMouseMove);
+      window.addEventListener("mouseup", onMouseUp);
+    } else {
+      vp.addEventListener("mousemove", onMouseMove);
+      vp.addEventListener("mouseup", onMouseUp);
+    }
     vp.addEventListener("click", function (e) {
       if (vp._gestured && e.detail) { e.preventDefault(); e.stopPropagation(); return; }
       if (editingNow() || ignoreTarget(e.target) || e.target.closest("button, .rk-map-pop")) return;
@@ -3113,6 +3138,8 @@
       }
       vp._cleanupGestures = function () {
         if (observer) observer.disconnect();
+        window.removeEventListener("mousemove", onMouseMove);
+        window.removeEventListener("mouseup", onMouseUp);
         window.removeEventListener("blur", abortActive);
         if (typeof document !== "undefined" && typeof document.removeEventListener === "function") {
           document.removeEventListener("visibilitychange", onVis);

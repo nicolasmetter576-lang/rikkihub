@@ -92,8 +92,8 @@ export function CompanionDraftProvider({ children }: React.PropsWithChildren) {
   return <DraftContext.Provider value={state}>{children}</DraftContext.Provider>;
 }
 
-export function CompanionFrame({ controller: c, assistantId, children }: React.PropsWithChildren<{
-  controller: CompanionController; assistantId?: string;
+export function CompanionFrame({ controller: c, assistantId, onOpenBoard, children }: React.PropsWithChildren<{
+  controller: CompanionController; assistantId?: string; onOpenBoard?: () => void;
 }>) {
   const { t } = useTranslation("page");
   const frame = React.useRef<HTMLDivElement>(null);
@@ -109,8 +109,14 @@ export function CompanionFrame({ controller: c, assistantId, children }: React.P
   const narrow = width < 620;
   const drawer = width >= 620 && width < 940;
   const id = c.id;
+  const handleOpenBoard = onOpenBoard
+    ? () => {
+        if (narrow || drawer) c.setOpen(false);
+        onOpenBoard();
+      }
+    : undefined;
   const content = c.open && id ? (
-    <CompanionPanel key={id} c={c} assistantId={assistantId} draft={drafts[id] ?? emptyDraft}
+    <CompanionPanel key={id} c={c} assistantId={assistantId} onOpenBoard={handleOpenBoard} draft={drafts[id] ?? emptyDraft}
       update={(value, expected = drafts[id]) => setDrafts((all) => {
         // An upload or file read can finish after the user has resumed editing this chat.
         if (all[id] !== expected) return all;
@@ -462,8 +468,13 @@ function HistoryRow({ message: m, c, inspect }: { message: Message; c: Companion
   );
 }
 
-function BoardControl({ c, board }: { c: CompanionController; board: CompanionSnapshot["board"] }) {
+function BoardControl({ c, board, onOpenBoard }: {
+  c: CompanionController;
+  board: CompanionSnapshot["board"];
+  onOpenBoard?: () => void;
+}) {
   const { t } = useTranslation("page");
+  const { t: tBoard } = useTranslation("board");
   const [task, setTask] = React.useState("");
   const [title, setTitle] = React.useState("");
   const [expanded, setExpanded] = React.useState(c.data?.mode === "SOLO");
@@ -472,12 +483,19 @@ function BoardControl({ c, board }: { c: CompanionController; board: CompanionSn
   const followBoard = !!chooseMode && !keepSolo;
   return (
     <section className="rounded-xl border p-3 text-sm">
-      <button type="button" className="flex w-full items-center gap-2 text-left" aria-expanded={expanded}
-        onClick={() => setExpanded(!expanded)}>
-        <FolderKanban className="size-4 shrink-0 text-primary" />
-        <span className="min-w-0 flex-1 truncate font-medium">{board?.name || t("companion.createBoard")}</span>
-        <span className="text-xs text-muted-foreground">{t(`companion.boardOwner.${followBoard ? "TRINE" : c.data?.mode}`)}</span>
-      </button>
+      <div className="flex items-center gap-2">
+        <button type="button" className="flex min-w-0 flex-1 items-center gap-2 text-left" aria-expanded={expanded}
+          onClick={() => setExpanded(!expanded)}>
+          <FolderKanban className="size-4 shrink-0 text-primary" />
+          <span className="min-w-0 flex-1 truncate font-medium">{board?.name || t("companion.createBoard")}</span>
+          <span className="shrink-0 text-xs text-muted-foreground">{t(`companion.boardOwner.${followBoard ? "TRINE" : c.data?.mode}`)}</span>
+        </button>
+        {board && onOpenBoard ? (
+          <Button type="button" variant="outline" size="sm" className="h-7 shrink-0 px-2 text-xs" onClick={onOpenBoard}>
+            {tBoard("openBoard")}
+          </Button>
+        ) : null}
+      </div>
       {expanded && (
         <div className="mt-2 space-y-2">
           {board?.panels?.length ? <div className="flex flex-wrap gap-1">{board.panels.map((panel, i) =>
@@ -744,8 +762,9 @@ function CompanionHistory({ c, data, visible, scroller, follow, inspect }: {
   </>;
 }
 
-function CompanionPanel({ c, assistantId, draft, update }: {
+function CompanionPanel({ c, assistantId, onOpenBoard, draft, update }: {
   assistantId?: string;
+  onOpenBoard?: () => void;
   c: CompanionController; draft: CompanionDraft; update: (draft: CompanionDraft, expected?: CompanionDraft) => void;
 }) {
   const { t } = useTranslation("page");
@@ -808,7 +827,7 @@ function CompanionPanel({ c, assistantId, draft, update }: {
         {c.error && <Button variant="outline" onClick={() => void c.retry()}>{t("companion.reload")}</Button>}
         {!c.error && !data && <LoaderCircle aria-label={t("companion.state.RUNNING")} className="mx-auto size-5 animate-spin text-primary" />}
         {data && <>
-          <BoardControl c={c} board={data.board} />
+          <BoardControl c={c} board={data.board} onOpenBoard={onOpenBoard} />
           <Inbox c={c} />
           {(data.problem || data.warning) && (
             <p role="status" className="rounded-md border border-amber-500/40 bg-amber-500/10 p-2 text-sm">

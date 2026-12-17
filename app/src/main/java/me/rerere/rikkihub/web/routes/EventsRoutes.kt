@@ -56,6 +56,7 @@ fun Route.eventsRoutes(
     creatorProposalChanges: kotlinx.coroutines.flow.Flow<String>? = null,
     acpSessionManager: AcpSessionManager? = null,
     authConfigProvider: (() -> WebAuthConfig)? = null,
+    boardChanges: kotlinx.coroutines.flow.Flow<Unit>? = null,
     creatorSkill: me.rerere.rikkihub.data.creator.CreatorSkillService? = null,
 ) {
     sse("/events") {
@@ -221,8 +222,22 @@ fun Route.eventsRoutes(
                 delay(250)
             }
         } ?: emptyFlow()
+        val boardSignalFlows = buildList {
+            if (boardChanges != null) add(boardChanges)
+            chatService.boardSteward?.running?.let { flow -> add(flow.map { }) }
+            chatService.boardSteward?.activity?.let { flow -> add(flow.map { }) }
+        }
+        val boardEvents = if (boardSignalFlows.isEmpty()) {
+            emptyFlow()
+        } else {
+            merge(*boardSignalFlows.toTypedArray()).conflate().transform {
+                emit(EventPayload("board_changed", """{"revision":${System.currentTimeMillis()}}"""))
+                delay(250)
+            }
+        }
         merge(
             workEvents,
+            boardEvents,
             settingsEvents,
             conversationListEvents,
             folderEvents,

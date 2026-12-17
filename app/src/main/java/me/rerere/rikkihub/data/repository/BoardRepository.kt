@@ -179,6 +179,44 @@ class BoardRepository(private val dao: BoardDAO, private val assetRoot: File) {
         }
     }
 
+    /**
+     * Read-only point-in-time snapshot of one conversation's effective board.
+     * Never writes to `board_session` or opens Room Flow subscriptions.
+     */
+    suspend fun getView(
+        conversationId: String,
+        assistantId: String,
+        pathMessageIds: List<String>,
+    ): BoardView? {
+        val own = dao.getConversationBinding(conversationId)?.boardId
+        val boardId = own ?: dao.getAssistantBinding(assistantId)?.boardId ?: return null
+        val inherited = own == null
+        val board = dao.getBoard(boardId) ?: return null
+        val session = dao.getSession(boardId, conversationId)
+        val refs = dao.getRevisionRefs(boardId, conversationId)
+        val revisionId = resolveBoardRevision(
+            revisions = refs.map { BoardRevisionRef(it.id, it.conversationId, it.anchorMessageId, it.createdAt) },
+            conversationId = conversationId,
+            pathMessageIds = pathMessageIds,
+            baseRevisionId = if (session != null) session.baseRevisionId else board.headRevisionId,
+        )
+        val revision = revisionId?.let { dao.getRevision(it) }
+        val snapshot = revision?.toSnapshot() ?: BoardSnapshot()
+        val head = board.headRevisionId
+        return BoardView(
+            board = board,
+            settings = board.decodeSettings(),
+            layout = board.decodeLayout(),
+            revision = revision,
+            snapshot = snapshot,
+            blobs = loadBlobs(boardId, snapshot.panels),
+            resolvedPath = pathMessageIds,
+            inherited = inherited,
+            updatedElsewhere = head != null && head != revisionId && head != session?.seenHeadRevisionId &&
+                refs.none { it.id == head },
+        )
+    }
+
     /** The revision a conversation's [pathMessageIds] resolves to, for writers that build on it. */
     suspend fun resolve(boardId: String, conversationId: String, pathMessageIds: List<String>): BoardRevisionEntity? =
         resolveLocked(boardId, conversationId, pathMessageIds)
@@ -728,11 +766,14 @@ class BoardRepository(private val dao: BoardDAO, private val assetRoot: File) {
 
     internal suspend fun boardBindings(boardId: String) = dao.boardBindings(boardId)
 
-    suspend fun templateUsers(id: String): List<String> = withContext(Dispatchers.IO) {
+    internal suspend fun templateUsage(): Map<String, List<String>> = withContext(Dispatchers.IO) {
         dao.getBoardIds().mapNotNull { boardId ->
-            dao.getBoard(boardId)?.takeIf { it.decodeSettings().templateId == id }?.name
-        }
+            val board = dao.getBoard(boardId) ?: return@mapNotNull null
+            board.decodeSettings().templateId?.let { it to board.name }
+        }.groupBy({ it.first }, { it.second })
     }
+
+    suspend fun templateUsers(id: String): List<String> = templateUsage()[id].orEmpty()
 
     /** How many assistants and conversations are bound to [boardId]. */
     fun observeUsage(boardId: String): Flow<Pair<Int, Int>> = combine(
@@ -793,7 +834,14 @@ class BoardRepository(private val dao: BoardDAO, private val assetRoot: File) {
         ),
     )
 
-    suspend fun keepAndUnbind(conversationId: String, boardId: String, name: String?, instructions: String?): Unit = writeLock.withLock {
+    suspend fun keepAndUnbind(
+        conversationId: String,
+        boardId: String,
+        name: String?,
+        instructions: String?,
+        beforeUnbind: suspend () -> Unit = {},
+    ): Unit = writeLock.withLock {
+        beforeUnbind()
         if (dao.getConversationBinding(conversationId)?.boardId != boardId) return@withLock
         val board = dao.getBoard(boardId) ?: return@withLock
         val saved = board.asPersistent(name, instructions)
@@ -840,19 +888,29 @@ class BoardRepository(private val dao: BoardDAO, private val assetRoot: File) {
     suspend fun rename(boardId: String, name: String) = update(boardId) { it.copy(name = name) }
     suspend fun setLocked(boardId: String, locked: Boolean) = update(boardId) { it.copy(locked = locked) }
     suspend fun updateSettings(boardId: String, change: (BoardSettings) -> BoardSettings) {
-        var mainAwareChanged = false
-        var nextMainAware: Boolean? = null
-        update(boardId) { entity ->
-            val oldSettings = entity.decodeSettings()
-            val newSettings = change(oldSettings)
-            mainAwareChanged = oldSettings.mainAware != newSettings.mainAware
-            nextMainAware = newSettings.mainAware
-            entity.copy(settings = JsonInstant.encodeToString(BoardSettings.serializer(), newSettings))
-        }
-        nextMainAware?.let { aware ->
-            synchronized(awarenessLock) { boardMainAwareCache[boardId] = aware }
-            if (mainAwareChanged) _awarenessUpdates.tryEmit(Unit)
-        }
+        configureBoard(boardId) { change(it) }
+    }
+
+    internal suspend fun configureBoard(
+        boardId: String,
+        name: String? = null,
+        locked: Boolean? = null,
+        persistent: Boolean = false,
+        change: suspend (BoardSettings) -> BoardSettings,
+    ): Boolean = writeLock.withLock {
+        val board = dao.getBoard(boardId) ?: return@withLock false
+        val previous = board.decodeSettings()
+        val next = change(previous)
+        val updated = if (persistent) board.asPersistent(name, null) else board
+        dao.upsertBoard(updated.copy(
+            name = name ?: updated.name,
+            locked = locked ?: updated.locked,
+            settings = JsonInstant.encodeToString(BoardSettings.serializer(), next),
+            updatedAt = System.currentTimeMillis(),
+        ))
+        synchronized(awarenessLock) { boardMainAwareCache[boardId] = next.mainAware }
+        if (previous.mainAware != next.mainAware) _awarenessUpdates.tryEmit(Unit)
+        true
     }
 
     suspend fun updateLayout(boardId: String, change: (BoardLayout) -> BoardLayout) =

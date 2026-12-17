@@ -268,6 +268,10 @@
       return current.inlineAssets[key];
     }
     if (current && current.offline) return "";
+    if (current && typeof current.assetBase === "string" && current.assetBase) {
+      var q = typeof current.assetQuery === "string" ? current.assetQuery : "";
+      return current.assetBase + encodeURIComponent(key) + q;
+    }
     return ASSET_BASE + encodeURIComponent((current && current.boardId) || "") + "/" + encodeURIComponent(key);
   }
 
@@ -1012,7 +1016,7 @@
       var color = nextBarColor(ctx, explicitColor);
       var changed = (n.bind != null && isPathChanged(ctx, n.bind)) || (n.maxBind != null && isPathChanged(ctx, n.maxBind)) || hasChangedTemplate(n.value, ctx);
       var fieldLabel = interp(n.label, ctx);
-      var editable = n.editField === true && current.mode === "focus" && !current.preview && !!token && fieldLabel.trim();
+      var editable = n.editField === true && current.mode === "focus" && !current.preview && current.canEditField !== false && !!token && fieldLabel.trim();
       var box = el(editable ? "button" : "div", "rk-bar" + (n.compact ? " compact" : "") + (changed ? " rk-changed" : ""));
       if (editable) {
         box.type = "button";
@@ -1786,6 +1790,8 @@
         }
       });
     }
+    var isWebHost = !!(current && current.webHost);
+    var frameNoNet = isOffline || isWebHost;
     var init = {
       action: interaction,
       state: (current && current.state) || {},
@@ -1798,16 +1804,19 @@
       revealHidden: !!(current && current.revealHidden),
       dockInteractive: isDockInteractive(),
       offline: isOffline,
+      webHost: isWebHost,
       inlineAssets: frameInlineAssets,
-      assetBase: isOffline ? "" : (ASSET_BASE + encodeURIComponent((current && current.boardId) || "") + "/")
+      assetBase: frameNoNet ? "" : (ASSET_BASE + encodeURIComponent((current && current.boardId) || "") + "/")
     };
     var vars = Object.keys(cleanVars).map(function (k) { return k + ":" + cleanVars[k]; }).join(";");
     var body = String(content).replace(/(["'(])asset:([\w.\-]+)/g, function (_, q, name) {
-      var resolved = assetUrl(name);
+      var resolved = frameNoNet
+        ? ((frameInlineAssets && hasOwn(frameInlineAssets, name)) ? frameInlineAssets[name] : "")
+        : assetUrl(name);
       return q + (resolved || "");
     });
     var dockReset = effectiveMode === "dock" ? "p,h1,h2,h3,h4,h5,h6,ul,ol,figure{margin:0}" : "";
-    var frameCsp = isOffline
+    var frameCsp = frameNoNet
       ? "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; media-src data:; font-src data:"
       : "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob: https://rikkihub.local; media-src data: https://rikkihub.local; font-src data:";
     return "<!DOCTYPE html><html><head><meta charset=\"utf-8\">" +
@@ -1854,7 +1863,7 @@
             Object.prototype.hasOwnProperty.call(init.inlineAssets, key)) {
           return init.inlineAssets[key];
         }
-        if (init.offline) return "";
+        if (init.offline || !init.assetBase) return "";
         return init.assetBase + encodeURIComponent(key);
       }
     };
@@ -1966,7 +1975,12 @@
     f.setAttribute("sandbox", "allow-scripts");
     f.setAttribute("referrerpolicy", "no-referrer");
     if (opts && opts.height) f.style.height = num(opts.height, 120) + "px";
-    f.srcdoc = frameDoc(content, panelId, mode);
+    if (current && current.webHost) {
+      f._boardDocument = frameDoc(content, panelId, mode);
+      f.src = "panel.html";
+    } else {
+      f.srcdoc = frameDoc(content, panelId, mode);
+    }
     f._panelId = panelId;
     f._mode = mode;
     f._fixedHeight = !!(opts && opts.height);
@@ -1998,6 +2012,11 @@
     if (!entry || !e.source || entry.generation !== frameGeneration || !e.data || typeof e.data !== "object") return;
     var frame = entry.iframe;
     var d = e.data, panelId = frame._panelId;
+    if (d.type === "boardDocumentReady" && frame._boardDocument) {
+      e.source.postMessage({ boardDocument: frame._boardDocument }, "*");
+      frame._boardDocument = null;
+      return;
+    }
     if (current.frameOwner && d.action !== interaction) {
       // An update can race the first load of srcdoc. Resend the channel, never the action.
       if (d.type !== "height") return;
@@ -2133,11 +2152,26 @@
     return box;
   }
 
-  /** Free panels keep their frame while doc, vars, revealHidden, and interaction mode are unchanged (P0-4). */
+  function inlineAssetsSig() {
+    var map = current && current.inlineAssets;
+    if (!map || typeof map !== "object") return "";
+    var keys = Object.keys(map).sort();
+    var parts = [];
+    for (var i = 0; i < keys.length; i++) {
+      var k = keys[i];
+      if (!hasOwn(map, k)) continue;
+      var v = map[k];
+      parts.push(k + ":" + (typeof v === "string" ? v.length + ":" + v.slice(-16) : "0"));
+    }
+    return parts.join("|");
+  }
+
+  /** Free panels keep their frame while doc, vars, revealHidden, inlineAssets, and interaction mode are unchanged (P0-4). */
   function frameSig(content, panel, mode) {
     return "f" + frameGeneration + "\u0000" + (mode || "") + "\u0000" + content + "\u0000" +
       JSON.stringify(current.vars || {}) + "\u0000" + panel.bare + "\u0000" +
-      isDockInteractive() + "\u0000" + !!(current && current.revealHidden);
+      isDockInteractive() + "\u0000" + !!(current && current.revealHidden) + "\u0000" +
+      inlineAssetsSig();
   }
 
   function reconcile(container, items) {

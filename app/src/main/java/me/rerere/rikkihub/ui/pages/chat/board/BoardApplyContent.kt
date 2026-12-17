@@ -60,7 +60,9 @@ import me.rerere.rikkihub.data.board.PackScriptPreview
 import me.rerere.rikkihub.data.board.BoardAssetOrigin
 import me.rerere.rikkihub.data.board.BoardDockLayout
 import me.rerere.rikkihub.data.board.BoardLimits
+import me.rerere.rikkihub.data.board.BoardMode
 import me.rerere.rikkihub.data.board.BoardOp
+import me.rerere.rikkihub.data.board.boardPayload
 import me.rerere.rikkihub.data.board.BoardPackCodec
 import me.rerere.rikkihub.data.board.BoardPackEnvelope
 import me.rerere.rikkihub.data.board.BoardPanelType

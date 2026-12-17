@@ -1,9 +1,26 @@
+import { diceResultsOfParts } from "@overlay/lib/dice";
 import { requestWorkspaceEditorLeave } from "@overlay/components/workspace/use-workspace-editor-session";
 import * as React from "react";
 import { useQuery } from "@tanstack/react-query";
 
-import { useNavigate, useParams } from "react-router";
+import { useLocation, useNavigate, useParams } from "react-router";
 import { useStickToBottomContext } from "use-stick-to-bottom";
+
+import { BoardTools } from "~/components/board/board-tools";
+import { BoardBackgroundLayer } from "~/components/board/board-background-layer";
+import { BoardDock } from "~/components/board/board-dock";
+import { BoardEntityDossier } from "~/components/board/board-entity-dossier";
+import { BoardFloatWindow } from "~/components/board/board-float-window";
+import { BoardLightbox } from "~/components/board/board-lightbox";
+import { BoardLinkDialog } from "~/components/board/board-link-dialog";
+import {
+  BoardFullscreenOverlay,
+  BoardPaneContent,
+  BoardPaneSheet,
+  BoardToggle,
+} from "~/components/board/board-pane";
+import { useBoard } from "~/hooks/use-board";
+import { copyTextToClipboard } from "~/lib/clipboard";
 
 import {
   ConversationQuickJump,
@@ -507,10 +524,10 @@ function useDraftInputController({
   const getSubmitParts = useChatInputStore((state) => state.getSubmitParts);
 
 
-  const activeHome = React.useRef<{ key: string; assistantId: string | null } | null>(null);
+  const activeHome = React.useRef<{ key: string; assistantId: string | null; sends: number } | null>(null);
   React.useLayoutEffect(() => {
     if (!isHomeRoute || activeId) return;
-    activeHome.current = { key: homeDraftId, assistantId: currentAssistantId };
+    activeHome.current = { key: homeDraftId, assistantId: currentAssistantId, sends: 0 };
     return () => { activeHome.current = null; };
   }, [activeId, currentAssistantId, homeDraftId, isHomeRoute]);
 
@@ -558,6 +575,8 @@ function useDraftInputController({
       const submitted = store.drafts[draftKey];
       const conversationId = activeId ?? uuidv4();
       protectSubmittedUploads(parts);
+      const submittingHome = activeHome.current;
+      if (submittingHome) submittingHome.sends++;
       await api.post<{ status: string }>(`conversations/${conversationId}/messages`, {
         parts,
         answer,
@@ -573,6 +592,8 @@ function useDraftInputController({
           throw new Error(i18n.t("page:conversations.assistant_changed"));
         }
         throw error;
+      }).finally(() => {
+        if (submittingHome) submittingHome.sends--;
       });
 
       if (activeId) {
@@ -617,6 +638,39 @@ function useDraftInputController({
     ],
   );
 
+  const startBoard = async (choice: object, signal: AbortSignal) => {
+    const home = activeHome.current;
+    if (!home || home.sends || home.assistantId !== currentAssistantId || home.key !== homeDraftId) {
+      throw new Error(i18n.t("board:toast.inputUnavailable"));
+    }
+    const store = useChatInputStore.getState();
+    const submitted = store.drafts[homeDraftId];
+    const result = await api.post<{ conversationId: string; boardId: string }>("board/library/manage", {
+      ...choice,
+      draft: {
+        expectedAssistantId: currentAssistantId,
+        folderId,
+        initialTitle: submitted?.title,
+        ...(useConversationPromptInjection ? store.getPromptInjectionIds(homeDraftId) : {}),
+      },
+    }, { retry: 0, signal });
+    refreshList();
+    const { drafts, settings } = useAppStore.getState();
+    const id = result.conversationId;
+    if (signal.aborted || activeHome.current !== home || home.sends ||
+      settings?.assistantId !== currentAssistantId || drafts[homeDraftId] !== submitted || drafts[id]) {
+      if (!signal.aborted) toast.info(i18n.t("input:chat.draft_conflict"));
+      return;
+    }
+    if (submitted) {
+      const next = { ...drafts, [id]: submitted };
+      delete next[homeDraftId];
+      useChatInputStore.setState({ drafts: next });
+    }
+    setHomeDraftId(createHomeDraftId());
+    navigate(`/c/${id}`, { state: { openBoard: result.boardId } });
+  };
+
   const getCurrentSubmitParts = React.useCallback(() => {
     if (!draftKey) return [];
     return getSubmitParts(draftKey);
@@ -631,6 +685,7 @@ function useDraftInputController({
     handleAddInputParts,
     handleRemoveInputPart,
     handleSubmit,
+    startBoard,
     getCurrentSubmitParts,
   };
 }
@@ -1161,6 +1216,7 @@ const ConversationTimeline = React.memo(
     onClearTranslation,
     onToolApproval,
     onOpenContextUsage,
+    ambientBackground,
   }: {
     activeId: string | null;
     isHomeRoute: boolean;
@@ -1195,6 +1251,7 @@ const ConversationTimeline = React.memo(
       options?: { messageId?: string; partIndex?: number; expectedScriptSha256?: string },
     ) => Promise<void>;
     onOpenContextUsage?: (messageId: string) => void;
+    ambientBackground?: (state: { showImage: boolean; pureBlack: boolean }) => React.ReactNode;
   }) => {
     const { t } = useTranslation("page");
     const visible = Boolean(activeId) && !detailLoading && !detailError;
@@ -1245,8 +1302,8 @@ const ConversationTimeline = React.memo(
     );
 
     return (
-      <ReadingSurface scene="chat" className="flex min-h-0 flex-1 flex-col">
-      <Conversation className="flex-1 min-h-0">
+      <ReadingSurface scene="chat" className="flex min-h-0 flex-1 flex-col" ambient={ambientBackground}>
+      <Conversation className="relative z-10 flex-1 min-h-0">
         <ConversationContent
           className={cn("mx-auto w-full max-w-3xl gap-4 px-4 py-6", contentClassName)}
         >
@@ -1807,6 +1864,7 @@ function ConversationsPageInner() {
     handleAddInputParts,
     handleRemoveInputPart,
     handleSubmit,
+    startBoard,
     getCurrentSubmitParts,
   } = useDraftInputController({
     activeId,
@@ -2343,6 +2401,159 @@ function ConversationsPageInner() {
   // 工作台只在打开时挂载（连同它左边的分隔条）：没打开时聊天与工作区之间只有一条分隔条，
   // 不会再有一个宽度为 0 的面板被拖开成空白。专注期间工作台改用右侧滑层。
   const showWorkbenchPanel = hasWorkbenchPanel && !focusActive;
+  const [narrowWithWorkspace, setNarrowWithWorkspace] = React.useState(
+    () => typeof window !== "undefined" && window.innerWidth < 1200,
+  );
+  React.useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onResize = () => setNarrowWithWorkspace(window.innerWidth < 1200);
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
+  const canDesktopBoardSplit = !isMobile && !focusActive && !(workspaceId && narrowWithWorkspace);
+
+  const boardConversationId =
+    activeId && detail?.id === activeId && !isCreatorConversation(detail.assistantId)
+      ? activeId
+      : undefined;
+  const boardPathIds = React.useMemo(
+    () => selectedNodeMessages.map(({ message }) => message.id),
+    [selectedNodeMessages],
+  );
+  const boardDiceSignature = React.useMemo(() => {
+    const parts: string[] = [];
+    for (const { message } of selectedNodeMessages) {
+      if (message.role !== "USER") continue;
+      const rolls = diceResultsOfParts(message.parts);
+      if (!rolls || rolls.length === 0) continue;
+      parts.push(
+        `${message.id}:${rolls.map((r) => `${r.name}=${r.value}:${r.label ?? ""}`).join(",")}`,
+      );
+    }
+    return parts.join("|");
+  }, [selectedNodeMessages]);
+
+  const handleBoardFill = React.useCallback(
+    (text: string): boolean => {
+      if (editingSession || !draftKey) {
+        toast.info(i18n.t("board:toast.inputUnavailable"));
+        return false;
+      }
+      const current = useChatInputStore.getState().drafts[draftKey]?.text;
+      handleInputTextChange(current ? current + "\n" + text : text);
+      return true;
+    },
+    [draftKey, editingSession, handleInputTextChange],
+  );
+
+  const handleBoardSend = React.useCallback(
+    async (text: string) => {
+      const targetId = boardConversationId;
+      if (!targetId || editingSession) {
+        toast.info(i18n.t("board:toast.inputUnavailable"));
+        return false;
+      }
+      if (
+        syncing ||
+        detail?.isGenerating ||
+        compressRunning ||
+        compressState?.status === "awaiting_review"
+      ) {
+        handleBoardFill(text);
+        toast.info(i18n.t("board:toast.sendBusyFallback"));
+        return true;
+      }
+      try {
+        await api.post<{ status: string }>(
+          `conversations/${targetId}/messages`,
+          {
+            parts: [{ type: "text", text }],
+            answer: true,
+            expectedAssistantId: detail?.assistantId,
+          } satisfies SendMessageRequest,
+          { retry: 0 },
+        );
+        return false;
+      } catch (err) {
+        handleBoardFill(text);
+        if (err instanceof ApiError && err.code === 409) {
+          toast.info(i18n.t("board:toast.sendBusyFallback"));
+        } else if (isCliControlForbiddenError(err)) {
+          toast.info(i18n.t("board:toast.sendForbiddenFallback"));
+        } else {
+          toast.error(i18n.t("board:toast.sendFailed"));
+        }
+        return true;
+      }
+    },
+    [
+      boardConversationId,
+      compressRunning,
+      compressState?.status,
+      detail?.isGenerating,
+      detail?.assistantId,
+      editingSession,
+      handleBoardFill,
+      syncing,
+    ],
+  );
+
+  const handleBoardCopy = React.useCallback((text: string) => {
+    void copyTextToClipboard(text)
+      .then(() => toast.success(i18n.t("board:toast.copied")))
+      .catch(() => toast.error(i18n.t("board:toast.copyFailed")));
+  }, []);
+
+  const handleBoardOpenPane = React.useCallback(() => {
+    if (canDesktopBoardSplit && hasWorkbenchPanel) {
+      closePanel();
+    }
+  }, [canDesktopBoardSplit, closePanel, hasWorkbenchPanel]);
+
+  const board = useBoard({
+    conversationId: boardConversationId,
+    home: isNewChat && currentAssistantId && !isCreatorConversation(currentAssistantId)
+      ? { key: homeDraftId, start: startBoard }
+      : undefined,
+    pathIds: boardPathIds,
+    generating: Boolean(detail?.isGenerating),
+    diceSignature: boardDiceSignature,
+    isDesktopSplit: canDesktopBoardSplit,
+    onFill: handleBoardFill,
+    onSend: handleBoardSend,
+    onCopy: handleBoardCopy,
+    onOpenPane: handleBoardOpenPane,
+  });
+
+  const location = useLocation();
+  const openedBoard = React.useRef<string | null>(null);
+  React.useEffect(() => {
+    if (board.board && location.state?.openBoard === board.board.id && openedBoard.current !== location.key) {
+      openedBoard.current = location.key;
+      board.setPaneOpen(true);
+    }
+  }, [location.key, location.state, board.board, board.setPaneOpen]);
+
+  // Opening workbench in desktop split closes the mutually exclusive board split pane.
+  const prevShowWorkbenchRef = React.useRef(showWorkbenchPanel);
+  const setBoardPaneOpen = board.setPaneOpen;
+  React.useEffect(() => {
+    const opened = !prevShowWorkbenchRef.current && showWorkbenchPanel;
+    prevShowWorkbenchRef.current = showWorkbenchPanel;
+    if (opened && canDesktopBoardSplit) {
+      setBoardPaneOpen(false);
+    }
+  }, [showWorkbenchPanel, canDesktopBoardSplit, setBoardPaneOpen]);
+
+  const priorSplit = React.useRef(canDesktopBoardSplit);
+  if (!board.mapEditorBack) priorSplit.current = canDesktopBoardSplit;
+  const showBoardSplitPanel = Boolean(
+    board.board && board.paneOpen && !board.fullscreen && priorSplit.current && (!showWorkbenchPanel || board.mapEditorBack),
+  );
+  const showBoardSheet = Boolean(
+    board.board && board.paneOpen && !board.fullscreen && !showBoardSplitPanel,
+  );
+  const boardDefaultShare = workspaceId ? 34 : 42;
 
   // 面板挂载/卸载后分组要到下一帧才按新面板重排，过早 setLayout 会被覆盖，所以统一推迟一帧，
   // 并按那时实际存在的面板换算。
@@ -2364,10 +2575,12 @@ function ConversationsPageInner() {
   focusActiveRef.current = focusActive;
   const lastNormalLayoutRef = React.useRef<Record<string, number> | null>(null);
   const layoutBeforeWorkbenchRef = React.useRef<Record<string, number> | null>(null);
+  const layoutBeforeBoardRef = React.useRef<Record<string, number> | null>(null);
   const handlePanelLayoutChanged = React.useCallback((layout: Record<string, number>) => {
     if (focusActiveRef.current) return;
     lastNormalLayoutRef.current = layout;
     if (!("workbench" in layout)) layoutBeforeWorkbenchRef.current = layout;
+    if (!("board" in layout)) layoutBeforeBoardRef.current = layout;
   }, []);
 
   React.useEffect(() => {
@@ -2385,13 +2598,16 @@ function ConversationsPageInner() {
       const restore = focusRestoreRef.current;
       focusRestoreRef.current = null;
       setSidebarOpen(restore.sidebarOpen);
-      // 工作台可能在专注期间打开/关闭过：缺的面板按默认 36% 补上
-      const cancelLayout = applyPanelLayout({ ...restore.layout, "focus-list": 0 }, { workbench: 36 });
+      // 工作台或看板可能在专注期间打开/关闭过：缺的面板按默认比例补上
+      const cancelLayout = applyPanelLayout(
+        { ...restore.layout, "focus-list": 0 },
+        { workbench: 36, board: boardDefaultShare },
+      );
       // 两栏还开着：等布局与侧边栏都恢复后量一下，太窄照样加宽（侧边栏展开会挤窄面板，事先算不准）
       const timer = window.setTimeout(widenSplitIfNarrow, 400);
       return () => { cancelLayout(); window.clearTimeout(timer); };
     }
-  }, [focusActive, applyPanelLayout]);
+  }, [focusActive, applyPanelLayout, boardDefaultShare]);
 
   // 工作区分成两栏：专注模式换成两栏的比例；普通模式下面板太窄就加宽，退出两栏恢复加宽前的布局。
   const splitRestoreRef = React.useRef<Record<string, number> | null>(null);
@@ -2422,8 +2638,8 @@ function ConversationsPageInner() {
     }
     const restore = splitRestoreRef.current;
     splitRestoreRef.current = null;
-    if (restore) return applyPanelLayout(restore, { workbench: 36 });
-  }, [workspaceSplit, applyPanelLayout]);
+    if (restore) return applyPanelLayout(restore, { workbench: 36, board: boardDefaultShare });
+  }, [workspaceSplit, applyPanelLayout, boardDefaultShare]);
 
   const prevFocusActiveRef = React.useRef(focusActive);
   React.useEffect(() => {
@@ -2437,8 +2653,27 @@ function ConversationsPageInner() {
       showWorkbenchPanel
         ? { ...Object.fromEntries(Object.entries(before).map(([id, size]) => [id, size * 0.64])), workbench: 36 }
         : before,
+      { board: boardDefaultShare },
     );
-  }, [showWorkbenchPanel, focusActive, applyPanelLayout]);
+  }, [showWorkbenchPanel, focusActive, applyPanelLayout, boardDefaultShare]);
+
+  const prevBoardFocusActiveRef = React.useRef(focusActive);
+  React.useEffect(() => {
+    const focusChanged = prevBoardFocusActiveRef.current !== focusActive;
+    prevBoardFocusActiveRef.current = focusActive;
+    const before = layoutBeforeBoardRef.current;
+    if (focusChanged || focusActive || !before) return;
+    const keepRatio = (100 - boardDefaultShare) / 100;
+    return applyPanelLayout(
+      showBoardSplitPanel
+        ? {
+            ...Object.fromEntries(Object.entries(before).map(([id, size]) => [id, size * keepRatio])),
+            board: boardDefaultShare,
+          }
+        : before,
+      { workbench: 36 },
+    );
+  }, [showBoardSplitPanel, focusActive, applyPanelLayout, boardDefaultShare]);
 
   // 消息里写成工作区路径的图片（/workspace/out.png 等），到这个会话的工作区里取
   const workspaceImages = React.useMemo(() => {
@@ -2498,6 +2733,9 @@ function ConversationsPageInner() {
                 onClearTranslation={handleClearTranslation}
                 onToolApproval={handleToolApproval}
                 onOpenContextUsage={detail && contextAvailable ? inspectReply : undefined}
+                ambientBackground={({ showImage, pureBlack }) => (
+                  <BoardBackgroundLayer controller={board} suppressed={showImage || pureBlack} />
+                )}
               />
             </ActiveCharacterContext.Provider>
           </WorkspaceImageProvider>
@@ -2591,6 +2829,7 @@ function ConversationsPageInner() {
             </DialogFooter>
           </DialogContent>
         </Dialog>
+        <BoardDock controller={board} />
         <ChatInput
           value={inputText}
           attachments={inputAttachments}
@@ -2966,6 +3205,7 @@ function ConversationsPageInner() {
           ) : null}
         </div>
         <WorkToggle work={work} />
+        <BoardToggle controller={board} />
         <CompanionToggle controller={companion} />
         {isMobile && workspaceId ? (
           <Button
@@ -3026,7 +3266,13 @@ function ConversationsPageInner() {
           </button>
         </div>
       ) : null}
-      <CompanionFrame controller={companion} assistantId={detail?.assistantId}>{chatContent}</CompanionFrame>
+      <CompanionFrame
+        controller={companion}
+        assistantId={detail?.assistantId}
+        onOpenBoard={board.board ? () => board.setPaneOpen(true) : undefined}
+      >
+        {chatContent}
+      </CompanionFrame>
     </div>
   );
 
@@ -3099,6 +3345,37 @@ function ConversationsPageInner() {
                   <React.Suspense fallback={null}>
                     <WorkbenchHost panel={panel} onClose={closePanel} className="border-l-0" />
                   </React.Suspense>
+                </ResizablePanel>
+              </>
+            ) : null}
+            {showBoardSplitPanel ? (
+              <>
+                <ResizableHandle withHandle />
+                <ResizablePanel
+                  id="board"
+                  defaultSize={`${boardDefaultShare}%`}
+                  minSize="22%"
+                  className="flex min-h-0 flex-col border-l"
+                >
+                  <BoardPaneContent
+                    controller={board}
+                    canFullscreen
+                    onMaintain={
+                      companion.data
+                        ? () =>
+                            void companion.submit({
+                              action: "board",
+                              text: t("companion.defaultBoardTask"),
+                            })
+                        : undefined
+                    }
+                    onStopMaintain={
+                      companion.data
+                        ? () => void companion.submit({ action: "stop" })
+                        : undefined
+                    }
+                    maintainBusy={companion.busy}
+                  />
                 </ResizablePanel>
               </>
             ) : null}
@@ -3201,6 +3478,51 @@ function ConversationsPageInner() {
             </DrawerContent>
           </Drawer>
         ) : null}
+        {showBoardSheet ? (
+          <BoardPaneSheet
+            controller={board}
+            onMaintain={
+              companion.data
+                ? () =>
+                    void companion.submit({
+                      action: "board",
+                      text: t("companion.defaultBoardTask"),
+                    })
+                : undefined
+            }
+            onStopMaintain={
+              companion.data
+                ? () => void companion.submit({ action: "stop" })
+                : undefined
+            }
+            maintainBusy={companion.busy}
+          />
+        ) : null}
+
+        <BoardFullscreenOverlay
+          controller={board}
+          onMaintain={
+            companion.data
+              ? () =>
+                  void companion.submit({
+                    action: "board",
+                    text: t("companion.defaultBoardTask"),
+                  })
+              : undefined
+          }
+          onStopMaintain={
+            companion.data
+              ? () => void companion.submit({ action: "stop" })
+              : undefined
+          }
+          maintainBusy={companion.busy}
+        />
+
+        <BoardFloatWindow controller={board} isMobile={isMobile || showBoardSheet} />
+        <BoardTools controller={board} />
+        <BoardEntityDossier controller={board} />
+        <BoardLightbox controller={board} />
+        <BoardLinkDialog controller={board} />
       </SidebarInset>
     </SidebarProvider>
     </CreatorSkillProvider>

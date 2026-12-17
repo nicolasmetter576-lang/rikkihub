@@ -72,6 +72,8 @@ import me.rerere.rikkihub.data.board.BoardIdentifiers
 import me.rerere.rikkihub.data.board.BoardLayout
 import me.rerere.rikkihub.data.board.BoardLimits
 import me.rerere.rikkihub.data.board.BoardMap
+import me.rerere.rikkihub.data.board.BoardMapTarget
+import me.rerere.rikkihub.data.board.BoardMode
 import me.rerere.rikkihub.data.board.BoardMediaGenCoordinator
 import me.rerere.rikkihub.data.board.BoardMediaGenNotice
 import me.rerere.rikkihub.data.board.BoardMediaGenRequest
@@ -92,6 +94,7 @@ import me.rerere.rikkihub.data.board.BoardThemeMode
 import me.rerere.rikkihub.data.board.CompanionEngine
 import me.rerere.rikkihub.data.board.CompanionActivity
 import me.rerere.rikkihub.data.board.CompanionRoute
+import me.rerere.rikkihub.data.board.DisplayPanel
 import me.rerere.rikkihub.data.board.WorkTask
 import me.rerere.rikkihub.data.board.WorkAction
 import me.rerere.rikkihub.data.board.WorkStatus
@@ -103,6 +106,14 @@ import me.rerere.rikkihub.data.board.MapEditSaveRequest
 import me.rerere.rikkihub.data.board.ResolvedBoardThemeVars
 import me.rerere.rikkihub.data.board.SafeApplyPlan
 import me.rerere.rikkihub.data.board.apply
+import me.rerere.rikkihub.data.board.boardPayload
+import me.rerere.rikkihub.data.board.compileAdvanceTurnOp
+import me.rerere.rikkihub.data.board.compilePatchItemOp
+import me.rerere.rikkihub.data.board.displayPanels
+import me.rerere.rikkihub.data.board.dockEligiblePanels
+import me.rerere.rikkihub.data.board.expandUserOpsWithOrphanCleanup
+import me.rerere.rikkihub.data.board.filterLocalForViewer
+import me.rerere.rikkihub.data.board.hasCustomDockContent
 import me.rerere.rikkihub.data.board.mergePatch
 import me.rerere.rikkihub.data.cli.AgyProfileMode
 import me.rerere.rikkihub.data.cli.CliAgent
@@ -133,11 +144,6 @@ data class BoardLightboxRequest(
     val caption: String = "",
     val meta: String = "",
     val entityId: String = "",
-)
-
-data class BoardMapTarget(
-    val panelId: String?,
-    val layerId: String,
 )
 
 data class BoardMapEditTarget(
@@ -171,14 +177,6 @@ private const val SHEET_FLING_DP = 500f
 private const val SHEET_COMMIT_DP = 24f
 
 internal val BoardSheetSpring = spring<Float>(dampingRatio = 0.88f, stiffness = 500f)
-
-enum class BoardMode(val wire: String) {
-    FOCUS("focus"),
-    FLOAT("float"),
-    DOCK("dock"),
-    TRAY("tray"),
-    BACKGROUND("background"),
-}
 
 /**
  * The board of one open conversation: what it shows and the user's edits to it. Writes run on
@@ -1039,6 +1037,7 @@ class ChatBoard(
         val conv = conversation()
         val pathIds = conv.currentMessages.map { it.id.toString() }
         val anchor = tailAnchor()
+        val revealHidden = current.settings.revealHidden
         write {
             repository.tryCommitOnBranch(
                 boardId = current.board.id,
@@ -1054,6 +1053,7 @@ class ChatBoard(
                     rowId = msg.rowId,
                     field = msg.field,
                     value = msg.value,
+                    revealHidden = revealHidden,
                 )?.let(::listOf)
             }
         }
@@ -1718,78 +1718,6 @@ fun rememberChatBoard(
     }
 }
 
-/** A panel with the user's own arrangement applied. */
-data class DisplayPanel(
-    val id: String,
-    val title: String,
-    val type: BoardPanelType,
-    val content: String,
-    val dock: String?,
-    val pinned: Boolean,
-    val collapsed: Boolean,
-    val background: Boolean,
-    val bare: Boolean,
-    val dockOnly: Boolean = false,
-    val tray: Boolean = false,
-    val presetId: String? = null,
-    val userLocked: Boolean = false,
-)
-
-fun BoardView.displayPanels(): List<DisplayPanel> {
-    val byId = snapshot.panels.associateBy { it.id }
-    val ordered = layout.order.mapNotNull { byId[it] } + snapshot.panels.filter { it.id !in layout.order }
-    return ordered.map { panel ->
-        DisplayPanel(
-            id = panel.id,
-            title = panel.title,
-            type = panel.type,
-            content = blobs[panel.contentHash].orEmpty(),
-            dock = panel.dockHash?.let { blobs[it] }?.takeIf { it.isNotBlank() },
-            pinned = layout.pinned[panel.id] ?: (panel.pinned || panel.dockOnly),
-            collapsed = layout.collapsed[panel.id] ?: panel.collapsed,
-            background = panel.background,
-            bare = panel.bare,
-            dockOnly = panel.dockOnly,
-            tray = panel.tray,
-            presetId = panel.presetId,
-            userLocked = panel.userLocked,
-        )
-    }
-}
-
-/** Panels eligible to render in the status bar (dock). */
-fun List<DisplayPanel>.dockEligiblePanels(): List<DisplayPanel> = filter { panel ->
-    panel.pinned && (
-        panel.type == BoardPanelType.COMPONENT ||
-            !panel.dock.isNullOrBlank() ||
-            (panel.dockOnly && panel.content.isNotBlank())
-        )
-}
-
-fun List<DisplayPanel>.hasCustomDockContent(): Boolean =
-    any { !it.dock.isNullOrBlank() || it.dockOnly }
-
-/**
- * Appends explicit `_map_units` orphan cleanup ops when user-initiated [ops] delete or structurally edit a panel
- * (Ruling 10-7). Pure and safe to run inside [BoardRepository.commitOnBranch].
- */
-internal fun expandUserOpsWithOrphanCleanup(
-    snapshot: BoardSnapshot,
-    blobs: Map<String, String>,
-    ops: List<BoardOp>,
-): List<BoardOp> {
-    val mayOrphanUnits = ops.any { op ->
-        op is BoardOp.PanelRemove ||
-            op is BoardOp.PanelReplace ||
-            (op is BoardOp.PanelSet && (op.content != null || op.type != null || op.dock != null))
-    }
-    if (!mayOrphanUnits) return ops
-    val edit = snapshot.apply(ops) { hash -> blobs[hash] ?: error("missing blob $hash") }
-    val afterBlobs = blobs + edit.newBlobs
-    val cleanup = BoardMap.appendOrphanUnitCleanupOps(snapshot, edit.snapshot, blobs, afterBlobs)
-    return if (cleanup.isEmpty()) ops else ops + cleanup
-}
-
 /**
  * Compiles and atomically commits a [MapEditSaveRequest] on the conversation's branch under [BoardRepository]'s
  * write lock (Rulings 10-4, 10-5, 10-9). Skips writing a DB revision when no ops are needed, conflicted, or rejected.
@@ -1867,248 +1795,6 @@ internal suspend fun compileAndCommitMapEditSave(
             targetMode = targetMode,
         )
     }
-}
-
-private fun splitSafeStatePath(path: String): List<String>? {
-    val parts = path.trim().split('.')
-    if (parts.isEmpty() || parts.size > 8) return null
-    if (parts.any { it.isBlank() || it in BoardIdentifiers.RESERVED_JS_KEYS || BoardStateFilter.isSecretKey(it) }) return null
-    return parts
-}
-
-private fun readJsonAtPath(root: JsonObject, parts: List<String>): JsonElement? {
-    var cur: JsonElement = root
-    for (seg in parts) {
-        val obj = cur as? JsonObject ?: return null
-        cur = obj[seg] ?: return null
-    }
-    return cur
-}
-
-private fun wrapJsonPatch(parts: List<String>, leaf: JsonElement): JsonObject {
-    var cur: JsonElement = leaf
-    for (i in parts.indices.reversed()) {
-        cur = JsonObject(mapOf(parts[i] to cur))
-    }
-    return cur as JsonObject
-}
-
-private fun isHiddenStateRow(obj: JsonObject): Boolean {
-    if ((obj["hiddenEntity"] as? JsonPrimitive)?.booleanOrNull == true) return true
-    if ((obj["hiddenItem"] as? JsonPrimitive)?.booleanOrNull == true) return true
-    if ((obj["hiddenOnly"] as? JsonPrimitive)?.booleanOrNull == true) return true
-    val hidden = obj["hidden"] as? JsonPrimitive
-    if (hidden != null && !hidden.isString && hidden.booleanOrNull == true) return true
-    return false
-}
-
-/**
- * Builds a single-field patch for one row identified by unique string `id` inside an authoritative state array.
- * Rejects missing/duplicate IDs and reserved/secret keys so player-projected edits never clobber hidden rows or fields.
- */
-internal fun compilePatchItemOp(
-    state: JsonObject,
-    arrayPath: String,
-    rowId: String,
-    field: String,
-    value: JsonElement,
-): BoardOp.StateMerge? {
-    val parts = splitSafeStatePath(arrayPath) ?: return null
-    val cleanField = field.trim()
-    if (cleanField.isEmpty() || cleanField == "id" || cleanField.startsWith("_") ||
-        cleanField in BoardIdentifiers.RESERVED_JS_KEYS ||
-        BoardStateFilter.isSecretKey(cleanField) ||
-        cleanField == "hiddenEntity" || cleanField == "hiddenItem" || cleanField == "hiddenOnly"
-    ) return null
-    val arr = readJsonAtPath(state, parts) as? JsonArray ?: return null
-    val matches = arr.indices.filter { idx ->
-        val obj = arr[idx] as? JsonObject ?: return@filter false
-        (obj["id"] as? JsonPrimitive)?.takeIf { it.isString }?.content == rowId
-    }
-    if (matches.size != 1) return null
-    val targetIdx = matches[0]
-    val oldRow = arr[targetIdx] as JsonObject
-    if (oldRow[cleanField] == value) return null
-    val updatedRow = JsonObject(oldRow + (cleanField to value))
-    val updatedArr = JsonArray(arr.mapIndexed { idx, el -> if (idx == targetIdx) updatedRow else el })
-    return BoardOp.StateMerge(wrapJsonPatch(parts, updatedArr))
-}
-
-/**
- * Atomically advances an initiative active pointer (numeric index or string row ID) and optionally increments/decrements
- * a round counter on wrap-around, skipping hidden rows in non-GM view.
- */
-internal fun compileAdvanceTurnOp(
-    state: JsonObject,
-    entriesPath: String,
-    activePath: String,
-    roundPath: String?,
-    delta: Int,
-    revealHidden: Boolean,
-): BoardOp.StateMerge? {
-    if (delta == 0) return null
-    val step = if (delta > 0) 1 else -1
-    val entryParts = splitSafeStatePath(entriesPath) ?: return null
-    val activeParts = splitSafeStatePath(activePath) ?: return null
-    val roundParts = roundPath?.takeIf { it.isNotBlank() }?.let { splitSafeStatePath(it) ?: return null }
-    val entries = readJsonAtPath(state, entryParts) as? JsonArray ?: return null
-    if (entries.isEmpty()) return null
-    val visibleIndices = if (revealHidden) {
-        entries.indices.toList()
-    } else {
-        entries.indices.filter { idx ->
-            val obj = entries[idx] as? JsonObject
-            obj == null || !isHiddenStateRow(obj)
-        }
-    }
-    if (visibleIndices.isEmpty()) return null
-
-    val curActive = readJsonAtPath(state, activeParts) as? JsonPrimitive
-    val byId = curActive != null && curActive.isString && curActive.content.isNotBlank()
-    val curVisiblePos = if (byId) {
-        val wantedId = curActive!!.content
-        visibleIndices.indexOfFirst { idx ->
-            ((entries[idx] as? JsonObject)?.get("id") as? JsonPrimitive)?.contentOrNull == wantedId
-        }.let { if (it >= 0) it else 0 }
-    } else {
-        val curIndex = curActive?.intOrNull ?: 0
-        visibleIndices.indexOf(curIndex).let { if (it >= 0) it else 0 }
-    }
-    val rawNextPos = curVisiblePos + step
-    val wrappedForward = rawNextPos >= visibleIndices.size
-    val wrappedBackward = rawNextPos < 0
-    val nextPos = ((rawNextPos % visibleIndices.size) + visibleIndices.size) % visibleIndices.size
-    val nextEntryIdx = visibleIndices[nextPos]
-    val nextActiveValue: JsonPrimitive = if (byId) {
-        val nextId = ((entries[nextEntryIdx] as? JsonObject)?.get("id") as? JsonPrimitive)?.contentOrNull
-            ?: nextEntryIdx.toString()
-        JsonPrimitive(nextId)
-    } else {
-        JsonPrimitive(nextEntryIdx)
-    }
-
-    var patch = wrapJsonPatch(activeParts, nextActiveValue)
-    if (roundParts != null && (wrappedForward || wrappedBackward)) {
-        val curRound = (readJsonAtPath(state, roundParts) as? JsonPrimitive)?.intOrNull ?: 1
-        val nextRound = (curRound + if (wrappedForward) 1 else -1).coerceAtLeast(1)
-        patch = patch.mergePatch(wrapJsonPatch(roundParts, JsonPrimitive(nextRound)))
-    }
-    return BoardOp.StateMerge(patch)
-}
-
-/** Filters namespaced corkboard position keys (`cb:<path>:<noteId>`) so hidden/omitted note IDs never leak to player WebView. */
-internal fun filterLocalForViewer(
-    local: Map<String, JsonObject>,
-    viewerState: JsonObject,
-    revealHidden: Boolean,
-    omittedEntityIds: Set<String>,
-): JsonObject {
-    if (revealHidden || local.isEmpty()) return JsonObject(local)
-    val visibleIds = HashSet<String>()
-    fun collectIds(el: JsonElement) {
-        when (el) {
-            is JsonArray -> el.forEach(::collectIds)
-            is JsonObject -> {
-                (el["id"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.let(visibleIds::add)
-                (el["entityId"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.let(visibleIds::add)
-                el.forEach { (k, v) ->
-                    if (k == "_entities" && v is JsonObject) visibleIds.addAll(v.keys)
-                    collectIds(v)
-                }
-            }
-            else -> Unit
-        }
-    }
-    collectIds(viewerState)
-    val filtered = local.mapValues { (_, panelObj) ->
-        JsonObject(
-            panelObj.filterKeys { key ->
-                if (!key.startsWith("cb:")) return@filterKeys true
-                val noteId = key.removePrefix("cb:").substringAfter(':', "")
-                noteId.isNotEmpty() && noteId !in omittedEntityIds && noteId in visibleIds
-            }
-        )
-    }
-    return JsonObject(filtered)
-}
-
-fun boardPayload(
-    view: BoardView,
-    mode: BoardMode,
-    vars: Map<String, String>,
-    labels: Map<String, String>,
-    panelId: String? = null,
-    trayView: String = "auto",
-    recentDice: JsonArray = JsonArray(emptyList()),
-    powerSaveMode: Boolean = false,
-): JsonObject {
-    val revealHidden = view.settings.revealHidden
-    val filtered = BoardStateFilter.filterForViewer(
-        state = view.snapshot.state,
-        revealHidden = revealHidden,
-        emitRedactedFlags = true,
-    )
-    val viewerState = BoardMap.fogFilterState(
-        snapshot = view.snapshot,
-        blobs = view.blobs,
-        state = filtered.state,
-        revealHidden = revealHidden,
-        omittedEntityIds = filtered.omittedEntityIds,
-    )
-    val viewerLocal = filterLocalForViewer(
-        local = view.layout.local,
-        viewerState = viewerState,
-        revealHidden = revealHidden,
-        omittedEntityIds = filtered.omittedEntityIds,
-    )
-    return JsonObject(
-        mapOf(
-            "mode" to JsonPrimitive(mode.wire),
-            "boardId" to JsonPrimitive(view.board.id),
-            "panelId" to (panelId?.let(::JsonPrimitive) ?: JsonNull),
-            "revisionId" to (view.revision?.id?.let(::JsonPrimitive) ?: JsonNull),
-            "parentRevisionId" to (view.revision?.parentRevisionId?.let(::JsonPrimitive) ?: JsonNull),
-            "revisionSource" to (view.revision?.source?.let(::JsonPrimitive) ?: JsonNull),
-            "trayView" to JsonPrimitive(trayView),
-            "revealHidden" to JsonPrimitive(revealHidden),
-            "ambientEnabled" to JsonPrimitive(view.settings.ambientEnabled && !powerSaveMode),
-            "dice" to recentDice,
-            "panels" to JsonArray(view.displayPanels().map { p ->
-                val projectedContent = if (!revealHidden && p.type == BoardPanelType.COMPONENT) {
-                    BoardMap.projectMapForViewer(p.content, revealHidden = false)
-                } else {
-                    p.content
-                }
-                val projectedDock = if (!revealHidden && p.type == BoardPanelType.COMPONENT && p.dock != null) {
-                    BoardMap.projectMapForViewer(p.dock, revealHidden = false)
-                } else {
-                    p.dock
-                }
-                JsonObject(
-                    mapOf(
-                        "id" to JsonPrimitive(p.id),
-                        "title" to JsonPrimitive(p.title),
-                        "type" to JsonPrimitive(p.type.name),
-                        "content" to JsonPrimitive(projectedContent),
-                        "dock" to (projectedDock?.let(::JsonPrimitive) ?: JsonNull),
-                        "pinned" to JsonPrimitive(p.pinned),
-                        "collapsed" to JsonPrimitive(p.collapsed),
-                        "background" to JsonPrimitive(p.background),
-                        "bare" to JsonPrimitive(p.bare),
-                        "dockOnly" to JsonPrimitive(p.dockOnly),
-                        "tray" to JsonPrimitive(p.tray),
-                        "presetId" to (p.presetId?.let(::JsonPrimitive) ?: JsonNull),
-                        "userLocked" to JsonPrimitive(p.userLocked),
-                    )
-                )
-            }),
-            "state" to viewerState,
-            "theme" to view.snapshot.theme,
-            "vars" to JsonObject(vars.mapValues { JsonPrimitive(it.value) }),
-            "labels" to JsonObject(labels.mapValues { JsonPrimitive(it.value) }),
-            "local" to viewerLocal,
-        )
-    )
 }
 
 /** Resolves Material You base colors + AMOLED mode + selected skin + board theme overrides. */

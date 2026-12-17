@@ -82,6 +82,7 @@ import me.rerere.rikkihub.data.board.BoardPanelType
 import me.rerere.rikkihub.data.board.BoardSettings
 import me.rerere.rikkihub.data.board.BoardSnapshot
 import me.rerere.rikkihub.data.board.BoardTemplates
+import me.rerere.rikkihub.data.board.BoardMode
 import me.rerere.rikkihub.data.board.CompanionEngine
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.db.entity.BoardEntity
@@ -98,7 +99,6 @@ import me.rerere.rikkihub.ui.pages.chat.board.BoardMessage
 import me.rerere.rikkihub.ui.pages.chat.board.BoardSheetLayer
 import me.rerere.rikkihub.ui.pages.chat.board.BoardWebView
 import me.rerere.rikkihub.ui.pages.chat.board.ChatBoard
-import me.rerere.rikkihub.ui.pages.chat.board.BoardMode
 import me.rerere.rikkihub.ui.pages.chat.board.LocalTabletBoardHost
 import me.rerere.rikkihub.ui.pages.chat.board.TabletBoardHost
 import me.rerere.rikkihub.ui.pages.chat.board.DockGestureCallbacks

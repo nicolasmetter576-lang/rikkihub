@@ -14,6 +14,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import me.rerere.rikkihub.data.board.BoardMode
 import kotlin.uuid.Uuid
 
 internal val LocalTabletBoardHost = compositionLocalOf<TabletBoardHost?> { null }

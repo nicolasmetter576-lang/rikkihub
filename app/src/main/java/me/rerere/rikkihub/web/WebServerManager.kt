@@ -315,6 +315,9 @@ class WebServerManager(
     private val lanSync: me.rerere.rikkihub.data.lansync.LanSyncManager? = null,
     private val codexOAuth: me.rerere.rikkihub.data.codex.CodexOAuthManager? = null,
     private val modelsDevUpdater: me.rerere.rikkihub.data.ai.ModelsDevUpdater? = null,
+    private val boardServices: me.rerere.rikkihub.web.routes.WebBoardServices? = null,
+    private val boardMediaGenCoordinator: me.rerere.rikkihub.data.board.BoardMediaGenCoordinator? = null,
+    private val boardChanges: Flow<Unit>? = null,
     private val creatorSkill: me.rerere.rikkihub.data.creator.CreatorSkillService? = null,
 ) {
     companion object {
@@ -393,6 +396,9 @@ class WebServerManager(
                                 modelsDevUpdater = modelsDevUpdater,
                                 codexOAuth = codexOAuth,
                                 localhostOnly = localhostOnly,
+                                boardServices = boardServices,
+                                boardMediaGenCoordinator = boardMediaGenCoordinator,
+                                boardChanges = boardChanges,
                                 creatorSkill = creatorSkill,
                             )
                         }.start(wait = false)

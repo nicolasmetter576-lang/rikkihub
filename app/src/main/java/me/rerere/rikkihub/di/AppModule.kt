@@ -3,6 +3,8 @@ package me.rerere.rikkihub.di
 import com.google.firebase.Firebase
 import com.google.firebase.analytics.analytics
 import com.google.firebase.crashlytics.crashlytics
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.merge
 import kotlinx.serialization.json.Json
 import android.content.Context
 import me.rerere.rikkihub.AppScope
@@ -642,6 +644,21 @@ val appModule = module {
             lanSync = get(),
             modelsDevUpdater = get(),
             codexOAuth = get(),
+            boardServices = me.rerere.rikkihub.web.routes.WebBoardServices(
+                context = get(), templates = get(), registry = get(), codec = get(), renderer = get(), worker = get(),
+            ),
+            boardMediaGenCoordinator = get(),
+            boardChanges = merge(
+                get<me.rerere.rikkihub.data.db.AppDatabase>().invalidationTracker.createFlow(
+                    "board",
+                    "board_revision",
+                    "board_conversation_binding",
+                    "board_assistant_binding",
+                    "board_session",
+                    "board_steward",
+                ).map { },
+                get<me.rerere.rikkihub.data.board.BoardPresetRegistry>().catalog.map { },
+            ),
         )
     }
 }

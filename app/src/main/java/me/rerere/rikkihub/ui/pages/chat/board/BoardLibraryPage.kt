@@ -110,6 +110,7 @@ import me.rerere.rikkihub.data.board.BoardSettings
 import me.rerere.rikkihub.data.board.BoardSnapshotRenderer
 import me.rerere.rikkihub.data.board.BoardTemplate
 import me.rerere.rikkihub.data.board.BoardThemeMode
+import me.rerere.rikkihub.data.board.BoardMode
 import me.rerere.rikkihub.data.board.PackConflictStrategy
 import me.rerere.rikkihub.data.board.PackInspectResult
 import me.rerere.rikkihub.data.db.dao.BoardBindingRow

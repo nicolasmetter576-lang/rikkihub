@@ -291,6 +291,7 @@ internal fun ChatInput(
         modelId = modelId,
         providers = settings.providers,
         type = ModelType.CHAT,
+        modelFilter = { _, provider -> provider.enabled },
     )
 
     fun sendMessage() {

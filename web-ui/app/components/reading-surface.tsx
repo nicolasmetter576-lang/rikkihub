@@ -127,11 +127,12 @@ type SurfaceProps = {
   scene?: ReadingScene;
   className: string;
   children: React.ReactNode;
+  ambient?: (state: { showImage: boolean; pureBlack: boolean }) => React.ReactNode;
   sample?: Sample;
   containerRef?: React.RefObject<HTMLDivElement | null>;
 };
 
-export function ReadingSurface({ scene, className, children, sample, containerRef }: SurfaceProps) {
+export function ReadingSurface({ scene, className, children, ambient, sample, containerRef }: SurfaceProps) {
   const { library, tone, pureBlack, full, blackTheme } = useReading();
   const { t } = useTranslation("reading");
   const local = React.useRef<HTMLDivElement>(null);
@@ -242,8 +243,15 @@ export function ReadingSurface({ scene, className, children, sample, containerRe
   const variables = result && Object.fromEntries(Object.entries(result.colors).map(([key, value]) => ["--rw-" + key, value]));
   if (variables && source && size.height) variables["--rw-shape"] = String(size.width / size.height);
   return (
-    <div ref={host} className={cn(className, result && "rw-paper")} data-reading-scene={scene}
-      data-reading-shaped={source ? true : undefined} data-reading-light-ink={result?.lightText} style={variables as React.CSSProperties}>
+    <div
+      ref={host}
+      className={cn(className, result && "rw-paper", ambient && "relative overflow-hidden isolate")}
+      data-reading-scene={scene}
+      data-reading-shaped={source ? true : undefined}
+      data-reading-light-ink={result?.lightText}
+      style={variables as React.CSSProperties}
+    >
+      {ambient?.({ showImage, pureBlack })}
       {children}
       {needsPaint && <canvas ref={canvas} aria-hidden hidden={!showPaint} className="rw-backdrop"
         style={sample ? undefined : { minHeight: size.height / size.ratio }} />}

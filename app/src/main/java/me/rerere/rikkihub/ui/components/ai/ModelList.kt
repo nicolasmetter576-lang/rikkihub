@@ -537,6 +537,7 @@ private fun ColumnScope.ModelList(
                     ModelListEmptyState(
                         reason = emptyReason,
                         modelType = modelType,
+                        canEnableHere = disabledProviders.isNotEmpty(),
                         onDismiss = onDismiss,
                     )
                 }
@@ -804,6 +805,7 @@ private fun ColumnScope.ModelList(
 private fun ModelListEmptyState(
     reason: ModelListEmptyReason,
     modelType: ModelType,
+    canEnableHere: Boolean,
     onDismiss: () -> Unit,
 ) {
     val navController = LocalNavController.current
@@ -833,7 +835,7 @@ private fun ModelListEmptyState(
                 color = MaterialTheme.extendColors.gray6,
             )
         }
-        if (reason != ModelListEmptyReason.ALL_DISABLED) {
+        if (reason != ModelListEmptyReason.ALL_DISABLED || !canEnableHere) {
             TextButton(
                 onClick = {
                     onDismiss()

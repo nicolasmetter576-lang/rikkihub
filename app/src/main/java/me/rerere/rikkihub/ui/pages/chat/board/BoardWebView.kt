@@ -55,6 +55,8 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.board.BoardDetent
+import me.rerere.rikkihub.data.board.BoardMapTarget
+import me.rerere.rikkihub.data.board.BoardMode
 import me.rerere.rikkihub.data.board.BoardOp
 import me.rerere.rikkihub.data.board.BoardPackCodec
 import me.rerere.rikkihub.data.board.BoardPresetRegistry

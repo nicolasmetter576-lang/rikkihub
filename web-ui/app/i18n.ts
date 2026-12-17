@@ -1,6 +1,8 @@
 import i18n from "i18next";
 import { initReactI18next } from "react-i18next";
 
+import enUSBoard from "./locales/en-US/board.json";
+import enUSBoardManagement from "./locales/en-US/board-management.json";
 import enUSCommon from "./locales/en-US/common.json";
 import enUSInput from "./locales/en-US/input.json";
 import enUSMarkdown from "./locales/en-US/markdown.json";
@@ -14,6 +16,8 @@ import enUSStorage from "./overlay/locales/en-US/storage.json";
 import enUSTavern from "./overlay/locales/en-US/tavern.json";
 import enUSTranslator from "./overlay/locales/en-US/translator.json";
 import enUSWorkspace from "./overlay/locales/en-US/workspace.json";
+import zhCNBoard from "./locales/zh-CN/board.json";
+import zhCNBoardManagement from "./locales/zh-CN/board-management.json";
 import zhCNCommon from "./locales/zh-CN/common.json";
 import zhCNInput from "./locales/zh-CN/input.json";
 import zhCNMarkdown from "./locales/zh-CN/markdown.json";
@@ -51,6 +55,8 @@ function getInitialLanguage(): (typeof SUPPORTED_LANGUAGES)[number] {
 void i18n.use(initReactI18next).init({
   resources: {
     "zh-CN": {
+      board: zhCNBoard,
+      boardManagement: zhCNBoardManagement,
       common: zhCNCommon,
       input: zhCNInput,
       markdown: zhCNMarkdown,
@@ -65,6 +71,8 @@ void i18n.use(initReactI18next).init({
       workspace: { ...zhCNWorkspace, book: { ...zhCNWorkspace.book, branch: zhCNBookBranches } },
     },
     "en-US": {
+      board: enUSBoard,
+      boardManagement: enUSBoardManagement,
       common: enUSCommon,
       input: enUSInput,
       markdown: enUSMarkdown,
@@ -83,7 +91,7 @@ void i18n.use(initReactI18next).init({
   fallbackLng: "zh-CN",
   supportedLngs: [...SUPPORTED_LANGUAGES],
   defaultNS: "common",
-  ns: ["common", "fileManager", "input", "markdown", "message", "page", "reading", "settings", "storage", "tavern", "translator", "workspace"],
+  ns: ["board", "boardManagement", "common", "fileManager", "input", "markdown", "message", "page", "reading", "settings", "storage", "tavern", "translator", "workspace"],
   interpolation: {
     escapeValue: false,
   },

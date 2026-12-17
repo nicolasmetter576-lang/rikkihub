@@ -60,11 +60,18 @@ class WebApiPolicyTest {
         assertTrue(isPublicWebApiPath("/api/auth/token"))
         assertTrue(isPublicWebApiPath("/api/ai-icon"))
         assertTrue(isPublicWebApiPath("/api/vendor/mermaid.min.js"))
+        assertTrue(isPublicWebApiPath("/api/board/runtime/index.html"))
+        assertTrue(isPublicWebApiPath("/api/board/runtime/board.js"))
+        assertTrue(isPublicWebApiPath("/api/board/runtime/modules/clock.js"))
 
         assertFalse(isPublicWebApiPath("/api/settings"))
         assertFalse(isPublicWebApiPath("/api/conversations"))
         assertFalse(isPublicWebApiPath("/api/files/path/upload/x.png"))
         assertFalse(isPublicWebApiPath("/api/events"))
+        assertFalse(isPublicWebApiPath("/api/board/icons"))
+        assertFalse(isPublicWebApiPath("/api/board/runtime/"))
+        assertFalse(isPublicWebApiPath("/api/board/runtime-extra/board.js"))
+        assertFalse(isPublicWebApiPath("/api/board/runtime/../board.js"))
         // Lookalikes must not be treated as public.
         assertFalse(isPublicWebApiPath("/api/health/extra"))
         assertFalse(isPublicWebApiPath("/api/auth/statusx"))

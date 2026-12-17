@@ -565,6 +565,10 @@ fun isPublicWebApiPath(path: String): Boolean =
         path == "/api/auth/status" ||
         path == "/api/ai-icon" ||
         path == "/api/vendor/mermaid.min.js" ||
+        (path.startsWith("/api/board/runtime/") &&
+            path.length > "/api/board/runtime/".length &&
+            !path.contains("..") &&
+            !path.contains('\\')) ||
         path == "/api/auth/token"
 
 // ---- Origin checking ----

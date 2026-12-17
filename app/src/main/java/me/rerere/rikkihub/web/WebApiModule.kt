@@ -37,6 +37,8 @@ import me.rerere.rikkihub.service.ChatService
 import me.rerere.rikkihub.utils.JsonInstant
 import me.rerere.rikkihub.web.routes.aiIconRoutes
 import me.rerere.rikkihub.web.routes.assetsRoutes
+import me.rerere.rikkihub.web.routes.boardRoutes
+import me.rerere.rikkihub.web.routes.boardRuntimePublicRoutes
 import me.rerere.rikkihub.web.routes.conversationRoutes
 import me.rerere.rikkihub.web.routes.creatorSkillRoutes
 import me.rerere.rikkihub.web.routes.eventsRoutes
@@ -101,6 +103,9 @@ fun Application.configureWebApi(
     localhostOnly: Boolean = false,
     modelsDevUpdater: ModelsDevUpdater? = null,
     codexOAuth: me.rerere.rikkihub.data.codex.CodexOAuthManager? = null,
+    boardServices: me.rerere.rikkihub.web.routes.WebBoardServices? = null,
+    boardMediaGenCoordinator: me.rerere.rikkihub.data.board.BoardMediaGenCoordinator? = null,
+    boardChanges: kotlinx.coroutines.flow.Flow<Unit>? = null,
     creatorSkill: CreatorSkillService? = null,
 ) {
     install(ContentNegotiation) {
@@ -165,6 +170,8 @@ fun Application.configureWebApi(
                 }
             }
 
+            boardRuntimePublicRoutes(context)
+
             authenticate(WEB_OPEN_PROVIDER, WEB_JWT_PROVIDER) {
                 authenticatedWebAuthRoutes(
                     security = security,
@@ -209,6 +216,9 @@ fun Application.configureWebApi(
                     lanSync = lanSync,
                     modelsDevUpdater = modelsDevUpdater,
                     authConfigProvider = currentAuthConfig,
+                    boardServices = boardServices,
+                    boardMediaGenCoordinator = boardMediaGenCoordinator,
+                    boardChanges = boardChanges,
                     creatorSkill = creatorSkill,
                 )
             }
@@ -264,6 +274,9 @@ private fun Route.installApiRoutes(
     lanSync: me.rerere.rikkihub.data.lansync.LanSyncManager? = null,
     authConfigProvider: (() -> WebAuthConfig)? = null,
     modelsDevUpdater: ModelsDevUpdater? = null,
+    boardServices: me.rerere.rikkihub.web.routes.WebBoardServices? = null,
+    boardMediaGenCoordinator: me.rerere.rikkihub.data.board.BoardMediaGenCoordinator? = null,
+    boardChanges: kotlinx.coroutines.flow.Flow<Unit>? = null,
     creatorSkill: CreatorSkillService? = null,
 ) {
     if (modelsDevUpdater != null) {
@@ -281,6 +294,7 @@ private fun Route.installApiRoutes(
     )
     collaborationRoutes(chatService, settingsStore, conversationRepo, workspaceRepository, authConfigProvider)
     companionRoutes(chatService, settingsStore, conversationRepo, filesManager, authConfigProvider, workspaceRepository)
+    boardRoutes(chatService, conversationRepo, settingsStore, boardServices?.registry, boardMediaGenCoordinator, boardServices)
     workspaceAgyGuardRoutes(
         workspaceRepository = workspaceRepository,
         chatService = chatService,
@@ -293,7 +307,8 @@ private fun Route.installApiRoutes(
     eventsRoutes(chatService, conversationRepo, folderRepo, settingsStore, workspaceRepository, subagentPresetRepository = subagentPresetRepository,
         creatorProposalChanges = managementRuntime?.proposalChanges,
         creatorSkill = creatorSkill,
-        acpSessionManager = acpSessionManager, authConfigProvider = authConfigProvider)
+        acpSessionManager = acpSessionManager, authConfigProvider = authConfigProvider,
+        boardChanges = boardChanges)
     settingsRoutes(settingsStore, workspaceRepository = workspaceRepository, authConfigProvider = authConfigProvider)
     installWebSettingsRoutes(
         settingsStore,

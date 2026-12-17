@@ -1083,6 +1083,8 @@ class BoardMediaGenCoordinator internal constructor(
         return true
     }
 
+    fun activeRequestIds(): Set<String> = inFlight.values.mapTo(HashSet()) { it.requestId }
+
     internal fun activeJobFor(dedupeKey: BoardMediaGenDedupeKey): Job? = inFlight[dedupeKey]?.job
 
     /** Fire-and-forget entry point for UI callers such as `ChatBoard.handle`. */

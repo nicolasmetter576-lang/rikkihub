@@ -62,13 +62,10 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
-import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
-import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
-import kotlinx.serialization.json.contentOrNull
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Add01
 import me.rerere.hugeicons.stroke.ArrowDown01
@@ -82,11 +79,14 @@ import me.rerere.rikkihub.AppScope
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.board.BoardMap
 import me.rerere.rikkihub.data.board.BoardOp
+import me.rerere.rikkihub.data.board.DisplayPanel
+import me.rerere.rikkihub.data.board.displayPanels
 import me.rerere.rikkihub.data.board.BoardPackCodec
 import me.rerere.rikkihub.data.board.BoardPanelType
 import me.rerere.rikkihub.data.board.BoardPlayerView
 import me.rerere.rikkihub.data.board.BoardReachableAssets
-import me.rerere.rikkihub.data.board.boardContentHash
+import me.rerere.rikkihub.data.board.StateField
+import me.rerere.rikkihub.data.board.editableFields
 import me.rerere.rikkihub.data.repository.BoardRepository
 import me.rerere.rikkihub.data.repository.BoardView
 import me.rerere.rikkihub.ui.components.ui.AlertDialog
@@ -143,82 +143,6 @@ private data class EditorDraft(
     val expanded: Set<String> = emptySet(),
 ) {
     val dirty get() = panels.isNotEmpty() || fields.isNotEmpty() || state != null || operations != null
-}
-
-private data class StateField(
-    val id: String,
-    val path: List<String>,
-    val label: String,
-    val value: JsonPrimitive,
-    val max: String?,
-    val array: String?,
-) {
-    fun replace(state: JsonObject, newValue: JsonPrimitive): JsonObject {
-        fun at(node: JsonElement, i: Int): JsonElement {
-            if (i == path.size) return newValue
-            val key = path[i]
-            return when (node) {
-                is JsonObject -> JsonObject(node + (key to at(node.getValue(key), i + 1)))
-                is JsonArray -> JsonArray(node.toMutableList().also { it[key.toInt()] = at(node[key.toInt()], i + 1) })
-                is JsonPrimitive -> error("Not a container")
-            }
-        }
-        return at(state, 0) as JsonObject
-    }
-}
-
-private fun BoardView.editableFields(): List<StateField> {
-    val visible = if (settings.revealHidden) snapshot.state else BoardPlayerView(snapshot, blobs).snapshot.state
-    val fields = mutableListOf<StateField>()
-    fun visit(
-        full: JsonElement,
-        shown: JsonElement,
-        path: List<String>,
-        keys: List<String>,
-        label: String = "",
-        max: String? = null,
-        array: String? = null,
-    ) {
-        when (shown) {
-            is JsonPrimitive -> if (shown == full && shown !is JsonNull) {
-                val id = JsonArray(keys.map { JsonPrimitive(it) }).toString()
-                fields.add(StateField(id, path, label, shown, max, array))
-            }
-            is JsonObject -> {
-                val rowTitle = listOf("label", "name", "title").firstNotNullOfOrNull {
-                    (shown[it] as? JsonPrimitive)?.contentOrNull?.takeIf(String::isNotBlank)
-                }
-                for ((k, item) in shown) {
-                    if (k == "id") continue
-                    val original = (full as JsonObject)[k] ?: continue
-                    val value = k == "value" && rowTitle != null
-                    visit(
-                        original, item, path + k, keys + k,
-                        if (rowTitle == null) k else if (value) rowTitle else "$rowTitle · $k",
-                        if (value) (shown["max"] as? JsonPrimitive)?.contentOrNull else null, array,
-                    )
-                }
-            }
-            is JsonArray -> {
-                val rows = full as JsonArray
-                val byId = rows.withIndex().groupBy { (it.value as? JsonObject)?.get("id") as? JsonPrimitive }
-                val fingerprint by lazy { boardContentHash(rows.toString()) }
-                shown.forEachIndexed { i, row ->
-                    val rowId = ((row as? JsonObject)?.get("id") as? JsonPrimitive)?.takeIf { !it.contentOrNull.isNullOrBlank() }
-                    val stable = rowId?.let { byId[it]?.singleOrNull() }
-                    // Filtering can shift offsets. Without an unambiguous id only an unchanged array can be addressed.
-                    if (stable == null && rows.size != shown.size) return@forEachIndexed
-                    val index = stable?.index ?: i
-                    visit(
-                        rows[index], row, path + index.toString(), keys + if (stable == null) "#$index" else "@$rowId",
-                        "$label · ${i + 1}", array = if (stable != null) array else fingerprint,
-                    )
-                }
-            }
-        }
-    }
-    visit(snapshot.state, visible, emptyList(), emptyList())
-    return fields.sortedBy { if (it.path.first() == "meters" && it.path.last() == "value") 0 else 1 }
 }
 
 private fun formatted(source: String): String = runCatching {

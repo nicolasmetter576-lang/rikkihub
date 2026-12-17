@@ -147,7 +147,12 @@ import me.rerere.rikkihub.data.board.BoardDiceBridge
 import me.rerere.rikkihub.data.board.BoardDockLayout
 import me.rerere.rikkihub.data.board.BoardDockStyle
 import me.rerere.rikkihub.data.board.BoardMediaGenNotice
+import me.rerere.rikkihub.data.board.BoardMode
 import me.rerere.rikkihub.data.board.BoardKind
+import me.rerere.rikkihub.data.board.boardPayload
+import me.rerere.rikkihub.data.board.displayPanels
+import me.rerere.rikkihub.data.board.dockEligiblePanels
+import me.rerere.rikkihub.data.board.hasCustomDockContent
 import me.rerere.rikkihub.data.board.WorkStatus
 import me.rerere.rikkihub.service.ChatService
 import me.rerere.rikkihub.data.board.BoardSafeCss
