@@ -6093,4 +6093,12 @@
   <string name="workspace_editor_check_failed">ファイルと変更前の版を確認できないため、変更は反映されませんでした。</string>
   <string name="workspace_editor_verify_title">この元のファイルに下書きを保存しますか？</string>
   <string name="workspace_editor_position_needed">先に本文にカーソルを置いてください</string>
+  <string name="link_workspace_unbound">この会話にはワークスペースが紐付けられていないため、ファイルを開けません</string>
+  <string name="link_local_file_blocked">ローカルファイルパスは外部アプリで開けません</string>
+  <string name="link_scheme_unsupported">この種類のリンクは直接開けません</string>
+  <string name="link_freehand_exchange_ephemeral">コマンド実行中の一時交換パスのため、表示するにはワークスペース内に保存してください</string>
+  <string name="workspace_preview_out_of_scope">このファイルは現在の会話でアクセスが許可されているディレクトリ外にあります</string>
+  <string name="workspace_preview_not_found">ファイルが存在しないか、移動されました</string>
+  <string name="workspace_preview_too_large">ファイルが %1$d MB を超えているため直接プレビューできません。エクスポートして確認してください</string>
+  <string name="workspace_preview_binary_hint">このファイルはプレーンテキストではありません（%1$s）。他のアプリで開くかエクスポートしてください</string>
 </resources>

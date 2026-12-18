@@ -15,6 +15,34 @@ export type WorkspaceImageContext = {
 
 const WORKSPACE_ROOT = "/workspace";
 
+const ALLOWED_SCHEMELESS_GUEST_PREFIXES = [
+  "/workspace/",
+  "/skills/",
+  "/builtin_skills/",
+  "/upload/",
+  "/tool_outputs/",
+  "/subagent_runs/",
+  "/device/",
+  "/tmp/",
+  "/var/tmp/",
+] as const;
+
+const ROOT_MOUNT_DIRECTORIES: ReadonlySet<string> = new Set([
+  "/workspace",
+  "/skills",
+  "/builtin_skills",
+  "/upload",
+  "/tool_outputs",
+  "/subagent_runs",
+  "/device",
+  "/tmp",
+  "/var/tmp",
+]);
+
+const RESERVED_GUEST_PATHS = ["/.rikkihub-url-open", "/.rikkihub-ws", "/.rikkihub-agy"] as const;
+
+const WORKSPACE_LINK_HASH_PREFIX = "#rikkihub-file:";
+
 /** 相对引用必须像图片：`![](notes)` 更可能是笔误而不是文件。 */
 export const RELATIVE_IMAGE_EXTENSIONS: ReadonlySet<string> = new Set([
   "png",
@@ -30,6 +58,47 @@ export const RELATIVE_IMAGE_EXTENSIONS: ReadonlySet<string> = new Set([
 ]);
 
 const SCHEME = /^[A-Za-z][A-Za-z0-9+.-]*:/;
+const FRAGMENT_LINE_REGEX = /^[Ll]?([0-9]+)(?:[Cc][0-9]+)?(?:-[Ll]?([0-9]+)(?:[Cc][0-9]+)?)?$/;
+const QUERY_LINE_REGEX = /(?:^|&)line=([0-9]+)(?:&|$)/;
+const COLON_LINE_REGEX = /^(.+?):([0-9]+)(?::[0-9]+)?(?:-[Ll]?([0-9]+)(?::[0-9]+)?)?$/;
+
+export type WorkspaceLinkRef = {
+  guestPath: string;
+  fallbackPath?: string;
+  startLine?: number;
+  endLine?: number;
+};
+
+function hasControlOrBackslash(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code < 0x20 || code === 0x5c) return true;
+  }
+  return false;
+}
+
+export function unwrapLinkTarget(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.startsWith("<") && trimmed.endsWith(">") && trimmed.length >= 2) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
+export function stripLocalFileScheme(raw: string): string | null {
+  if (!/^file:\/\//i.test(raw)) return null;
+  const after = raw.slice("file://".length);
+  if (after.startsWith("/")) return after;
+  if (/^localhost\//i.test(after)) return after.slice("localhost".length);
+  return null;
+}
+
+function isReservedGuestPath(normalized: string): boolean {
+  if (normalized === "/.freehand" || normalized.startsWith("/.freehand/")) return true;
+  return RESERVED_GUEST_PATHS.some(
+    (reserved) => normalized === reserved || normalized.startsWith(`${reserved}/`),
+  );
+}
 
 /** 与 WorkspaceFilesScope.normalize 同规则：返回相对 FILES 的目录，根目录为 null，非法返回 undefined。 */
 function normalizeScope(raw: string | null | undefined): string | null | undefined {
@@ -78,16 +147,21 @@ export function percentDecode(value: string): string {
 
 /** 把消息里的图片地址换成模型文件工具认得的绝对 guest 路径；不是工作区文件引用则返回 null。 */
 export function workspaceImageGuestPath(reference: string, cwd: string): string | null {
-  let value = reference.trim();
-  if (value.startsWith("<") && value.endsWith(">")) value = value.slice(1, -1).trim();
-  if (value === "" || value.startsWith("//") || value.startsWith("#") || SCHEME.test(value)) {
+  let value = unwrapLinkTarget(reference);
+  if (value === "" || hasControlOrBackslash(value)) {
+    return null;
+  }
+  const localFile = stripLocalFileScheme(value);
+  if (localFile !== null) {
+    value = localFile;
+  } else if (value.startsWith("//") || value.startsWith("#") || SCHEME.test(value)) {
     return null;
   }
 
   const cut = value.search(/[?#]/);
   if (cut >= 0) value = value.slice(0, cut);
   value = percentDecode(value);
-  if (value === "" || value.includes("\u0000") || value.includes("\\")) return null;
+  if (value === "" || hasControlOrBackslash(value)) return null;
 
   const absolute = value.startsWith("/");
   if (!absolute) {
@@ -99,7 +173,9 @@ export function workspaceImageGuestPath(reference: string, cwd: string): string 
     .split("/")
     .filter((segment) => segment !== "" && segment !== ".");
   if (segments.length === 0 || segments.includes("..")) return null;
-  return `/${segments.join("/")}`;
+  const normalized = `/${segments.join("/")}`;
+  if (isReservedGuestPath(normalized)) return null;
+  return normalized;
 }
 
 export function workspaceImageUrl(context: WorkspaceImageContext, guestPath: string): string {
@@ -113,5 +189,186 @@ export function workspaceImageSrc(context: WorkspaceImageContext, src: string): 
   // 站内接口（附件、其它工作区预览）自己就是完整地址
   if (src.startsWith("/api/")) return src;
   const guestPath = workspaceImageGuestPath(src, context.cwd);
-  return guestPath ? workspaceImageUrl(context, guestPath) : src;
+  if (guestPath) return workspaceImageUrl(context, guestPath);
+  if (/^file:/i.test(unwrapLinkTarget(src))) return "";
+  return src;
+}
+
+function parsePositiveLineInt(raw: string | undefined): number | null {
+  if (!raw) return null;
+  const num = Number(raw);
+  if (!Number.isSafeInteger(num) || num < 1 || num > 1_000_000_000) return null;
+  return num;
+}
+
+function parseLinePair(startRaw: string | undefined, endRaw?: string): { startLine: number; endLine: number } | null {
+  const start = parsePositiveLineInt(startRaw);
+  if (start === null) return null;
+  if (endRaw !== undefined && endRaw !== "") {
+    const end = parsePositiveLineInt(endRaw);
+    if (end === null) return null;
+    return { startLine: start, endLine: Math.max(start, end) };
+  }
+  return { startLine: start, endLine: start };
+}
+
+function normalizeGuestFilePath(path: string, cwd: string): string | null {
+  let combined: string;
+  if (path.startsWith("/")) {
+    combined = path;
+  } else if (path.startsWith("./")) {
+    combined = `${cwd}/${path.slice(2)}`;
+  } else {
+    return null;
+  }
+  const rawSegments = combined.split("/");
+  if (rawSegments.includes("..")) return null;
+  const segments = rawSegments.filter((s) => s !== "" && s !== ".");
+  if (segments.length === 0) return null;
+  const normalized = `/${segments.join("/")}`;
+  if (ROOT_MOUNT_DIRECTORIES.has(normalized) || isReservedGuestPath(normalized)) return null;
+  return normalized;
+}
+
+export function extractFreehandExchangePath(raw: string): string | null {
+  let value = unwrapLinkTarget(raw);
+  if (value === "" || hasControlOrBackslash(value)) return null;
+  if (/^file:/i.test(value)) {
+    const stripped = stripLocalFileScheme(value);
+    if (stripped === null) return null;
+    value = stripped;
+  } else if (SCHEME.test(value)) {
+    return null;
+  }
+  const cut = value.search(/[?#]/);
+  if (cut >= 0) value = value.slice(0, cut);
+  const decoded = percentDecode(value);
+  if (hasControlOrBackslash(decoded)) return null;
+  const rawSegments = decoded.split("/");
+  if (rawSegments.includes("..")) return null;
+  const segments = rawSegments.filter((s) => s !== "" && s !== ".");
+  if (segments.length === 0) return null;
+  const normalized = `/${segments.join("/")}`;
+  return normalized === "/.freehand" || normalized.startsWith("/.freehand/") ? normalized : null;
+}
+
+export function looksLikeWorkspacePath(raw: string): boolean {
+  let value = unwrapLinkTarget(raw);
+  if (value === "" || hasControlOrBackslash(value)) return false;
+  if (/^file:/i.test(value)) {
+    const stripped = stripLocalFileScheme(value);
+    if (stripped === null) return false;
+    value = stripped;
+  } else if (SCHEME.test(value)) {
+    return false;
+  }
+  const cut = value.search(/[?#]/);
+  if (cut >= 0) value = value.slice(0, cut);
+  const decoded = percentDecode(value);
+  if (decoded === "" || hasControlOrBackslash(decoded)) return false;
+  return (
+    decoded === WORKSPACE_ROOT ||
+    decoded.startsWith("./") ||
+    ALLOWED_SCHEMELESS_GUEST_PREFIXES.some((prefix) => decoded.startsWith(prefix))
+  );
+}
+
+export function parseWorkspaceLinkRef(reference: string, cwd: string): WorkspaceLinkRef | null {
+  let value = unwrapLinkTarget(reference);
+  if (value === "" || value.startsWith("//") || value.startsWith("#") || hasControlOrBackslash(value)) {
+    return null;
+  }
+  const isFileScheme = /^file:/i.test(value);
+  if (isFileScheme) {
+    const stripped = stripLocalFileScheme(value);
+    if (stripped === null) return null;
+    value = stripped;
+  } else if (SCHEME.test(value)) {
+    return null;
+  }
+
+  const hashIdx = value.indexOf("#");
+  const fragment = hashIdx >= 0 ? value.slice(hashIdx + 1) : null;
+  if (hashIdx >= 0) value = value.slice(0, hashIdx);
+
+  const queryIdx = value.indexOf("?");
+  const query = queryIdx >= 0 ? value.slice(queryIdx + 1) : null;
+  if (queryIdx >= 0) value = value.slice(0, queryIdx);
+
+  let anchorLines: { startLine: number; endLine: number } | null = null;
+  if (fragment && fragment.trim() !== "") {
+    const match = FRAGMENT_LINE_REGEX.exec(fragment.trim());
+    if (match) anchorLines = parseLinePair(match[1], match[2]);
+  }
+  if (!anchorLines && query) {
+    const qMatch = QUERY_LINE_REGEX.exec(query);
+    if (qMatch) anchorLines = parseLinePair(qMatch[1]);
+  }
+
+  const decoded = percentDecode(value);
+  if (decoded === "" || hasControlOrBackslash(decoded)) return null;
+
+  if (!isFileScheme) {
+    const allowed =
+      decoded.startsWith("./") ||
+      ALLOWED_SCHEMELESS_GUEST_PREFIXES.some((prefix) => decoded.startsWith(prefix));
+    if (!allowed) return null;
+  }
+
+  if (!anchorLines) {
+    const colonMatch = COLON_LINE_REGEX.exec(decoded);
+    if (colonMatch) {
+      const colonLines = parseLinePair(colonMatch[2], colonMatch[3]);
+      if (colonLines) {
+        const primary = normalizeGuestFilePath(colonMatch[1]!, cwd);
+        if (primary) {
+          const literal = normalizeGuestFilePath(decoded, cwd);
+          return {
+            guestPath: primary,
+            ...(literal && literal !== primary ? { fallbackPath: literal } : {}),
+            startLine: colonLines.startLine,
+            endLine: colonLines.endLine,
+          };
+        }
+      }
+    }
+  }
+
+  const normalized = normalizeGuestFilePath(decoded, cwd);
+  if (!normalized) return null;
+  return {
+    guestPath: normalized,
+    ...(anchorLines ? { startLine: anchorLines.startLine, endLine: anchorLines.endLine } : {}),
+  };
+}
+
+export function encodeWorkspaceLinkHash(rawHref: string): string {
+  return `${WORKSPACE_LINK_HASH_PREFIX}${encodeURIComponent(rawHref)}`;
+}
+
+export function decodeWorkspaceLinkHash(href: string | undefined): string | null {
+  if (!href || !href.startsWith(WORKSPACE_LINK_HASH_PREFIX)) return null;
+  const payload = href.slice(WORKSPACE_LINK_HASH_PREFIX.length);
+  try {
+    return decodeURIComponent(payload);
+  } catch {
+    return null;
+  }
+}
+
+export function workspacePreviewApiUrl(
+  context: { workspaceId: string; scope: string | null },
+  guestPath: string,
+  options?: { fallbackPath?: string | null; raw?: boolean },
+): string {
+  const params = new URLSearchParams({ path: guestPath });
+  if (options?.fallbackPath) params.set("fallbackPath", options.fallbackPath);
+  if (context.scope) params.set("scope", context.scope);
+  if (options?.raw) params.set("raw", "1");
+  return `/api/workspaces/${encodeURIComponent(context.workspaceId)}/rootfs-preview?${params.toString()}`;
+}
+
+export function parentGuestDirectory(guestPath: string): string {
+  const idx = guestPath.lastIndexOf("/");
+  return idx > 0 ? guestPath.slice(0, idx) : WORKSPACE_ROOT;
 }

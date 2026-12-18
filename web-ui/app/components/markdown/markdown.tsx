@@ -1,5 +1,6 @@
 import * as React from "react";
 import { useTranslation } from "react-i18next";
+import { toast } from "sonner";
 import { Streamdown, type StreamdownProps, type UrlTransform } from "streamdown";
 import { cjk } from "@streamdown/cjk";
 import { cn } from "~/lib/utils";
@@ -13,7 +14,15 @@ import {
 import { getCodePreviewLanguage } from "~/components/workbench/code-preview-language";
 import { PreviewMessageContext, useOptionalWorkbench } from "~/components/workbench/workbench-context";
 import { useSettingsStore } from "~/stores";
-import { workspaceImageSrc } from "~/lib/workspace-image";
+import {
+  decodeWorkspaceLinkHash,
+  encodeWorkspaceLinkHash,
+  extractFreehandExchangePath,
+  looksLikeWorkspacePath,
+  parseWorkspaceLinkRef,
+  unwrapLinkTarget,
+  workspaceImageSrc,
+} from "~/lib/workspace-image";
 import { useWorkspaceImages } from "./workspace-image-context";
 import { CodeBlock } from "./code-block";
 import "katex/dist/katex.min.css";
@@ -136,13 +145,61 @@ export default function Markdown({
       return (url, key, node) =>
         safeMarkdownUrlTransform(resolveUrl(url, key, node) ?? url, key, node);
     }
-    // 聊天区：模型写的工作区图片地址（/workspace/out.png 等）改到工作区取图接口，其余原样
-    if (allowRawHtml && workspaceImages) {
-      return (url, key, node) =>
-        key === "src" && node.tagName === "img" ? workspaceImageSrc(workspaceImages, url) : url;
-    }
-    return markdownUrlTransform(allowRawHtml);
+    const fallbackTransform = markdownUrlTransform(allowRawHtml);
+    return (url, key, node) => {
+      if (key === "src" && node.tagName === "img" && workspaceImages) {
+        const mapped = workspaceImageSrc(workspaceImages, url);
+        return fallbackTransform ? fallbackTransform(mapped, key, node) : mapped;
+      }
+      if (key === "href" && node.tagName === "a") {
+        const unwrapped = unwrapLinkTarget(url);
+        const shouldIntercept =
+          extractFreehandExchangePath(url) !== null ||
+          (workspaceImages !== null && parseWorkspaceLinkRef(url, workspaceImages.cwd) !== null) ||
+          /^file:/i.test(unwrapped) ||
+          looksLikeWorkspacePath(url);
+        if (shouldIntercept) {
+          return encodeWorkspaceLinkHash(url);
+        }
+      }
+      return fallbackTransform ? fallbackTransform(url, key, node) : url;
+    };
   }, [allowRawHtml, resolveUrl, workspaceImages]);
+
+  const handleInterceptedFileLink = React.useCallback(
+    (rawTarget: string) => {
+      if (extractFreehandExchangePath(rawTarget) !== null) {
+        toast.info(t("markdown.link_ephemeral_exchange"));
+        return;
+      }
+      if (workspaceImages && workbench) {
+        const ref = parseWorkspaceLinkRef(rawTarget, workspaceImages.cwd);
+        if (ref) {
+          const baseName = ref.guestPath.split("/").filter(Boolean).pop() || ref.guestPath;
+          workbench.openPanel({
+            type: "workspace-file-preview",
+            title: baseName,
+            payload: {
+              workspaceId: workspaceImages.workspaceId,
+              scope: workspaceImages.scope,
+              cwd: workspaceImages.cwd,
+              guestPath: ref.guestPath,
+              fallbackPath: ref.fallbackPath ?? null,
+              startLine: ref.startLine ?? null,
+              endLine: ref.endLine ?? null,
+            },
+          });
+          return;
+        }
+      }
+      if (looksLikeWorkspacePath(rawTarget)) {
+        toast.info(t("markdown.link_workspace_unbound"));
+        return;
+      }
+      toast.info(t("markdown.link_local_file_blocked"));
+    },
+    [t, workbench, workspaceImages],
+  );
   const handlePreviewCode = React.useCallback(
     (button: HTMLButtonElement, language: string, code: string) => {
       if (!allowCodePreview || !workbench) return;
@@ -233,6 +290,26 @@ export default function Markdown({
           }
         }
 
+        const interceptedTarget = decodeWorkspaceLinkHash(href);
+        if (interceptedTarget !== null) {
+          return (
+            <a
+              href={href}
+              onClick={(event) => {
+                event.preventDefault();
+                handleInterceptedFileLink(interceptedTarget);
+              }}
+              {...props}
+            >
+              {children}
+            </a>
+          );
+        }
+
+        if (!href) {
+          return <span className="underline opacity-70">{children}</span>;
+        }
+
         return (
           <a href={href} target="_blank" rel="noopener noreferrer" {...props}>
             {children}
@@ -245,6 +322,7 @@ export default function Markdown({
       allowRawHtml,
       displaySetting?.codeBlockAutoWrap,
       displaySetting?.showLineNumbers,
+      handleInterceptedFileLink,
       handlePreviewCode,
       isAnimating,
       onClickCitation,

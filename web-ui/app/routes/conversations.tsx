@@ -2838,7 +2838,6 @@ function ConversationsPageInner() {
       ) : null}
       {!isNewChat && (
         <div className="relative flex min-h-0 flex-1">
-          <WorkspaceImageProvider value={workspaceImages}>
             <ActiveCharacterContext.Provider value={activeCharacter}>
               <ConversationTimeline
                 activeId={activeId}
@@ -2869,7 +2868,6 @@ function ConversationsPageInner() {
                 )}
               />
             </ActiveCharacterContext.Provider>
-          </WorkspaceImageProvider>
         </div>
       )}
 
@@ -3489,6 +3487,7 @@ function ConversationsPageInner() {
 
   return (
     <CreatorSkillProvider conversation={activeId && detail?.id === activeId ? detail : null} onLegacy={handleAssistantChange}>
+    <WorkspaceImageProvider value={workspaceImages}>
     <SidebarProvider
       open={sidebarOpen}
       onOpenChange={handleSidebarOpenChange}
@@ -3664,6 +3663,7 @@ function ConversationsPageInner() {
             direction="bottom"
           >
             <DrawerContent className="h-[85vh] max-h-[85vh]">
+              <DrawerTitle className="sr-only">{panel.title}</DrawerTitle>
               <React.Suspense fallback={null}>
                 <WorkbenchHost panel={panel} onClose={closePanel} className="border-l-0" />
               </React.Suspense>
@@ -3736,6 +3736,7 @@ function ConversationsPageInner() {
         <BoardLinkDialog controller={board} />
       </SidebarInset>
     </SidebarProvider>
+    </WorkspaceImageProvider>
     </CreatorSkillProvider>
   );
 }

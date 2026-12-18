@@ -4,7 +4,7 @@ description: >-
   rikkihub 使用指南：解释这个 App 本身的功能和设置——在哪里、怎么用、有什么要注意、出了问题怎么排查。
   用户问“怎么…/在哪…/为什么不…/这个开关是干什么的/能不能…”这类关于 rikkihub 的问题时使用。
   How to use and configure the rikkihub app itself: where a setting is, what a feature does, troubleshooting.
-rikkihub-version: "2.137"
+rikkihub-version: "2.138"
 ---
 
 # rikkihub 使用指南
@@ -33,12 +33,12 @@ rikkihub-version: "2.137"
 ## 参考文件
 
 - [第一次用：提供商、模型、默认模型、助手、开始对话](guide/getting-started.md)
-- [对话：平板分栏、钉选、引用和选段写入、消息操作、分支、停止本轮、上下文与轨迹（工作稿恢复）、翻译、朗读、联网搜索、快捷消息、读写外观、阅读模式、悬浮窗、通知](guide/chat.md)
+- [对话：平板分栏、钉选、引用和选段写入、工作区文件链接与图片原位预览、消息操作、分支、停止本轮、上下文与轨迹（工作稿恢复）、翻译、朗读、联网搜索、快捷消息、读写外观、阅读模式、悬浮窗、通知](guide/chat.md)
 - [任务与成果、项目、留言板、替换与排除、协作模式与专家库，Solo、Fusion、Trine、agy 工具分工、同步求助、休眠唤醒与转后台、成果库和版本、部分读取失败、停止与继续、记忆审批、看板权限、后台跟进、资料直投、收件箱和修订](guide/collaboration.md)
 - [看板、换板保留历史、添加面板和皮肤、改数值、查看更新、地图聚焦与迷雾、档案和图片、导出及角色卡](guide/board.md)
 - [助手：提示词、提示词库、世界书、骰子、正则、记忆、上下文压缩、MCP、本地工具、技能、配置 RikkiHub、子代理](guide/assistants.md)
 - [酒馆：角色卡、用户设定、酒馆预设、世界书高级字段、宏、全局正则](guide/tavern.md)
-- [工作区：四种模式（标准、作品、极简、Freehand）、工作稿整理与恢复原文、电脑目录直连（SSH / SFTP）与转为本地 / 同步回电脑、局域网同步、Linux 环境、终端、CLI 持久会话、文件管理器、编辑器、选区翻译](guide/workspace.md)
+- [工作区：四种模式（标准、作品、极简、Freehand）、工作稿整理与恢复原文、电脑目录直连（SSH / SFTP）与转为本地 / 同步回电脑、局域网同步、Linux 环境、终端、CLI 持久会话、文件管理器、文件预览与编辑器、选区翻译](guide/workspace.md)
 - [写作：推敲、再造、去八股、作品模式（目录、全书查找替换、导入导出、反向大纲、节拍写作、版本历史、定稿锁、逐处审阅、平行稿）](guide/writing.md)
 - [服务：搜索服务、语音、媒体生成、CC 伪装、缓存保活、网络](guide/services.md)
 - [数据：备份与恢复、聊天附件、请求日志、用量统计、升级须知](guide/data.md)

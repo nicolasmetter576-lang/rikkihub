@@ -156,10 +156,17 @@
   "workbench": {
     "preview": "Preview",
     "source_code": "Source",
+    "download": "Download",
+    "retry": "Retry",
     "empty_content": "(empty)",
     "type_label": "Type: {{type}}",
     "close_panel": "Close panel",
-    "mermaid_render_failed": "Diagram render failed"
+    "mermaid_render_failed": "Diagram render failed",
+    "workspace_out_of_scope": "This file is outside the directory allowed for this conversation",
+    "workspace_not_found": "File not found or has been moved",
+    "workspace_read_failed": "Failed to read workspace file",
+    "workspace_too_large": "File is too large ({{size}}) to preview inline; download it to view",
+    "workspace_binary_hint": "This file is not plain text ({{size}}); download it to view"
   },
   "custom_theme_dialog": {
     "title": "Custom theme CSS",

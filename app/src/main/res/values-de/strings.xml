@@ -6092,4 +6092,12 @@
   <string name="workspace_editor_check_failed">Datei und vorherige Version konnten nicht geprüft werden. Keine Änderungen übernommen.</string>
   <string name="workspace_editor_verify_title">Entwurf in dieser Originaldatei speichern?</string>
   <string name="workspace_editor_position_needed">Setze zuerst den Cursor in den Text</string>
+  <string name="link_workspace_unbound">Diesem Chat ist kein Arbeitsbereich zugeordnet, daher kann die Datei nicht geöffnet werden</string>
+  <string name="link_local_file_blocked">Lokale Dateipfade können nicht in externen Apps geöffnet werden</string>
+  <string name="link_scheme_unsupported">Dieser Linktyp kann nicht direkt geöffnet werden</string>
+  <string name="link_freehand_exchange_ephemeral">Das ist ein temporärer Austauschpfad während der Befehlsausführung; speichere die Datei im Arbeitsbereich, um sie anzusehen</string>
+  <string name="workspace_preview_out_of_scope">Diese Datei liegt außerhalb des für diesen Chat freigegebenen Verzeichnisses</string>
+  <string name="workspace_preview_not_found">Datei nicht gefunden oder wurde verschoben</string>
+  <string name="workspace_preview_too_large">Die Datei ist größer als %1$d MB und kann nicht direkt angezeigt werden; exportiere sie zum Ansehen</string>
+  <string name="workspace_preview_binary_hint">Diese Datei ist kein reiner Text (%1$s); öffne sie in einer anderen App oder exportiere sie</string>
 </resources>

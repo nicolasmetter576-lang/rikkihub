@@ -11,6 +11,9 @@
     "download": "Download"
   },
   "markdown": {
-    "code_preview_title": "{{language}} preview"
+    "code_preview_title": "{{language}} preview",
+    "link_workspace_unbound": "This conversation has no workspace attached to open this file",
+    "link_local_file_blocked": "Local file paths cannot be opened directly in the browser",
+    "link_ephemeral_exchange": "This is a temporary command exchange path; save the file under the workspace to view it"
   }
 }

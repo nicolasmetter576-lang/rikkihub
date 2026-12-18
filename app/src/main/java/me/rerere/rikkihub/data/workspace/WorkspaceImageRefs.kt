@@ -46,14 +46,19 @@ object WorkspaceImageRefs {
      * Percent-escapes (spaces, non-ASCII) are decoded and any query or fragment is dropped.
      */
     fun guestPath(reference: String, cwd: String): String? {
-        var value = reference.trim()
-        if (value.startsWith("<") && value.endsWith(">")) value = value.substring(1, value.length - 1).trim()
-        if (value.isEmpty() || value.startsWith("//") || value.startsWith("#") || SCHEME.containsMatchIn(value)) return null
+        var value = WorkspaceLinkRefs.unwrapLinkTarget(reference)
+        if (value.isEmpty() || value.any { it.code < 0x20 || it == '\\' }) return null
+        val localFilePath = WorkspaceLinkRefs.stripLocalFileScheme(value)
+        if (localFilePath != null) {
+            value = localFilePath
+        } else if (value.startsWith("//") || value.startsWith("#") || SCHEME.containsMatchIn(value)) {
+            return null
+        }
 
         val cut = value.indexOfFirst { it == '?' || it == '#' }
         if (cut >= 0) value = value.substring(0, cut)
         value = percentDecode(value)
-        if (value.isEmpty() || '\u0000' in value || '\\' in value) return null
+        if (value.isEmpty() || value.any { it.code < 0x20 || it == '\\' }) return null
 
         val absolute = value.startsWith("/")
         if (!absolute) {
@@ -64,7 +69,10 @@ object WorkspaceImageRefs {
             .split('/')
             .filter { it.isNotEmpty() && it != "." }
         if (segments.isEmpty() || segments.any { it == ".." }) return null
-        return "/" + segments.joinToString("/")
+        val normalized = "/" + segments.joinToString("/")
+        if (normalized == "/.freehand" || normalized.startsWith("/.freehand/")) return null
+        if (WorkspaceManager.FILE_TOOL_RESERVED_PATHS.any { normalized == it || normalized.startsWith("$it/") }) return null
+        return normalized
     }
 
     /** UTF-8 percent-decoding; a malformed escape stays as written and `+` is not a space. */

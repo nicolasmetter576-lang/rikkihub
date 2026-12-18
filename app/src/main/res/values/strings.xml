@@ -6098,4 +6098,12 @@
   <string name="workspace_editor_check_failed">Cannot verify the file and its previous version. No changes were applied.</string>
   <string name="workspace_editor_verify_title">Save the draft to this original file?</string>
   <string name="workspace_editor_position_needed">Place the cursor in the document first</string>
+  <string name="link_workspace_unbound">This conversation has no workspace attached to open this file</string>
+  <string name="link_local_file_blocked">Local file paths cannot be opened in external apps</string>
+  <string name="link_scheme_unsupported">This link type cannot be opened directly</string>
+  <string name="link_freehand_exchange_ephemeral">This is a temporary command exchange path; save the file under the workspace to view it</string>
+  <string name="workspace_preview_out_of_scope">This file is outside the directory allowed for this conversation</string>
+  <string name="workspace_preview_not_found">File not found or has been moved</string>
+  <string name="workspace_preview_too_large">File exceeds %1$d MB and cannot be previewed inline; export it to view</string>
+  <string name="workspace_preview_binary_hint">This file is not plain text (%1$s); open it in another app or export it</string>
 </resources>

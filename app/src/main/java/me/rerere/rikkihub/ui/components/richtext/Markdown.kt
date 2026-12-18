@@ -61,6 +61,7 @@ import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
@@ -649,19 +650,26 @@ private fun MarkdownNode(
 
         // 链接
         MarkdownElementTypes.INLINE_LINK -> {
+            val linkDest = node.findChildOfTypeRecursive(MarkdownElementTypes.LINK_DESTINATION)
+                ?.getTextInNode(content)
+                ?.trim()
+                ?.removeSurrounding("<", ">")
+                ?.trim()
+                .orEmpty()
             val linkText = node.findChildOfTypeRecursive(MarkdownElementTypes.LINK_TEXT)
-                ?.findChildOfTypeRecursive(GFMTokenTypes.GFM_AUTOLINK, MarkdownTokenTypes.TEXT)?.getTextInNode(content)
-                ?: ""
-            val linkDest =
-                node.findChildOfTypeRecursive(MarkdownElementTypes.LINK_DESTINATION)?.getTextInNode(content) ?: ""
-            val context = LocalContext.current
+                ?.getTextInNode(content)
+                ?.trim { it == '[' || it == ']' }
+                ?.takeIf { it.isNotEmpty() }
+                ?: linkDest
+            val uriHandler = LocalUriHandler.current
             Text(
                 text = linkText,
                 color = MaterialTheme.colorScheme.primary,
                 textDecoration = TextDecoration.Underline,
                 modifier = modifier.clickable {
-                    val intent = Intent(Intent.ACTION_VIEW, linkDest.toUri())
-                    context.startActivity(intent)
+                    if (linkDest.isNotEmpty()) {
+                        uriHandler.openUri(linkDest)
+                    }
                 })
         }
 
@@ -1314,7 +1322,10 @@ private fun AnnotatedString.Builder.appendMarkdownNodeContent(
 
         node.type == MarkdownElementTypes.INLINE_LINK -> {
             val linkDest =
-                node.findChildOfTypeRecursive(MarkdownElementTypes.LINK_DESTINATION)?.getTextInNode(content) ?: ""
+                node.findChildOfTypeRecursive(MarkdownElementTypes.LINK_DESTINATION)?.getTextInNode(content)
+                    ?.trim()
+                    ?.removeSurrounding("<", ">")
+                    ?.trim() ?: ""
             val linkText = node.findChildOfTypeRecursive(MarkdownElementTypes.LINK_TEXT)?.getTextInNode(content)
                 ?.trim { it == '[' || it == ']' } ?: linkDest
             if (linkText.startsWith("citation,")) {

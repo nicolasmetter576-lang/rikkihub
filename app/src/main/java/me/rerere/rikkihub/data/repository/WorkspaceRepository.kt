@@ -1503,6 +1503,81 @@ class WorkspaceRepository(
         manager.openRootfsFileBounded(workspace.root, path, maxBytes, agentMounts(workspace, filesScope)).use(read)
     }
 
+    data class RootfsPreviewResult(
+        val resolvedPath: String,
+        val sizeBytes: Long,
+        /** Null when [tooLarge] is true. */
+        val bytes: ByteArray?,
+        val tooLarge: Boolean = false,
+    )
+
+    suspend fun readRootfsPreview(
+        id: String,
+        path: String,
+        maxBytes: Long,
+        filesScope: String? = null,
+        fallbackPath: String? = null,
+    ): RootfsPreviewResult = runtimeGate.withOperation(
+        workspaceId = id,
+        kind = WorkspaceOperationKind.FILE_OPERATION,
+        handleClass = WorkspaceHandleClass.FILE_OPERATION,
+        waitIfSealed = true,
+        validate = { dao.getById(id) != null },
+    ) {
+        withContext(Dispatchers.IO) {
+            val workspace = requireWorkspace(id)
+            requireFilesAvailable(workspace)
+            val mounts = agentMounts(workspace, filesScope)
+            val lease = if (!workspace.remoteEnabled) runtimeCoordinator?.acquireLease(runtimeKeyOf(workspace)) else null
+            try {
+                fun statCandidate(candidate: String) = runCatching { manager.rootfsStat(workspace.root, candidate, mounts) }
+                val primaryStat = statCandidate(path)
+                val (targetPath, info) = if (
+                    fallbackPath != null && fallbackPath != path &&
+                    (primaryStat.isFailure || primaryStat.getOrNull()?.let { !it.exists || !it.isFile } == true)
+                ) {
+                    val altStat = statCandidate(fallbackPath)
+                    if (altStat.getOrNull()?.let { it.exists && it.isFile } == true) {
+                        fallbackPath to altStat.getOrThrow()
+                    } else {
+                        path to primaryStat.getOrThrow()
+                    }
+                } else {
+                    path to primaryStat.getOrThrow()
+                }
+                if (!info.exists || !info.isFile) {
+                    throw java.io.FileNotFoundException("File not found: $targetPath")
+                }
+                if (info.sizeBytes > maxBytes) {
+                    return@withContext RootfsPreviewResult(
+                        resolvedPath = targetPath,
+                        sizeBytes = info.sizeBytes,
+                        bytes = null,
+                        tooLarge = true,
+                    )
+                }
+                val bytes = try {
+                    manager.openRootfsFileBounded(workspace.root, targetPath, maxBytes, mounts).use { it.readBytes() }
+                } catch (_: me.rerere.workspace.WorkspaceFileReadLimitExceededException) {
+                    return@withContext RootfsPreviewResult(
+                        resolvedPath = targetPath,
+                        sizeBytes = maxOf(info.sizeBytes, maxBytes + 1),
+                        bytes = null,
+                        tooLarge = true,
+                    )
+                }
+                RootfsPreviewResult(
+                    resolvedPath = targetPath,
+                    sizeBytes = bytes.size.toLong(),
+                    bytes = bytes,
+                    tooLarge = false,
+                )
+            } finally {
+                lease?.close()
+            }
+        }
+    }
+
     suspend fun statRootfs(id: String, path: String, filesScope: String? = null): WorkspacePathInfo = withContext(Dispatchers.IO) {
         val workspace = requireWorkspace(id)
         manager.rootfsStat(workspace.root, path, agentMounts(workspace, filesScope))
@@ -1536,6 +1611,16 @@ class WorkspaceRepository(
      */
     suspend fun filesRelativePath(id: String, path: String, filesScope: String? = null): String? = withContext(Dispatchers.IO) {
         val workspace = requireWorkspace(id)
+        if (workspace.remoteEnabled) {
+            val remote = remoteConfigDao?.getByWorkspaceId(id) ?: return@withContext null
+            return@withContext runCatching {
+                me.rerere.workspace.ssh.SshRemotePaths.resolveRemoteRelativeFromGuestPath(
+                    remoteBase = remote.remotePath,
+                    guestPath = path,
+                    filesScope = filesScope,
+                )
+            }.getOrNull()
+        }
         val mounts = agentMounts(workspace, filesScope)
         val target = runCatching { manager.resolveRootfsFile(workspace.root, path, mounts) }.getOrNull()?.toPath()
             ?: return@withContext null

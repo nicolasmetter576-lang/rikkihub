@@ -413,4 +413,73 @@ class SharedLinuxRuntimeBatch4Test {
         assertFalse(sanitized.contains("/data/user/0"))
         assertFalse(sanitized.contains("workspace_runtimes"))
     }
+
+    @Test
+    fun `rootfs-preview serves text, image metadata, binary detection, safe raw download, and enforces scope`() {
+        val ws = WorkspaceEntity(
+            id = "wprev", name = "PreviewWs", root = "wprev",
+            shellStatus = WorkspaceShellStatus.DISABLED.name,
+            linuxRuntimeId = WorkspaceRuntimeIds.SHARED,
+            createdAt = 1, updatedAt = 1,
+        )
+        withApi(
+            initial = listOf(ws),
+            setupDisk = { manager, _, _ ->
+                val filesDir = manager.filesDir("wprev")
+                File(filesDir, "第14章").mkdirs()
+                File(filesDir, "第14章/场景4.md").writeText("# 场景4\n线索内容", Charsets.UTF_8)
+                File(filesDir, "第14章/note:12.md").writeText("含冒号文件名", Charsets.UTF_8)
+                File(filesDir, "第14章/map.png").writeBytes(byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47))
+                File(filesDir, "第14章/archive.bin").writeBytes(byteArrayOf(0x00, 0x01, 0xFF.toByte()))
+                File(filesDir, "secret.md").writeText("秘密", Charsets.UTF_8)
+            },
+        ) { _, _, _, _ ->
+            // 1. Scoped UTF-8 text preview
+            val textResp = get("/api/workspaces/wprev/rootfs-preview?path=/workspace/%E7%AC%AC14%E7%AB%A0/%E5%9C%BA%E6%99%AF4.md&scope=%E7%AC%AC14%E7%AB%A0")
+            assertEquals(HttpStatusCode.OK, textResp.status)
+            val textDto = JsonInstant.decodeFromString<WorkspaceRootfsPreviewDto>(textResp.bodyAsText())
+            assertEquals("text", textDto.kind)
+            assertEquals("场景4.md", textDto.fileName)
+            assertEquals("# 场景4\n线索内容", textDto.text)
+
+            // 2. Colon filename fallbackPath resolution
+            val fallbackResp = get("/api/workspaces/wprev/rootfs-preview?path=/workspace/%E7%AC%AC14%E7%AB%A0/note&fallbackPath=/workspace/%E7%AC%AC14%E7%AB%A0/note:12.md")
+            assertEquals(HttpStatusCode.OK, fallbackResp.status)
+            val fallbackDto = JsonInstant.decodeFromString<WorkspaceRootfsPreviewDto>(fallbackResp.bodyAsText())
+            assertEquals("/workspace/第14章/note:12.md", fallbackDto.guestPath)
+            assertEquals("含冒号文件名", fallbackDto.text)
+
+            // 3. Image metadata classification
+            val imgResp = get("/api/workspaces/wprev/rootfs-preview?path=/workspace/%E7%AC%AC14%E7%AB%A0/map.png")
+            assertEquals(HttpStatusCode.OK, imgResp.status)
+            val imgDto = JsonInstant.decodeFromString<WorkspaceRootfsPreviewDto>(imgResp.bodyAsText())
+            assertEquals("image", imgDto.kind)
+            assertNull(imgDto.text)
+
+            // 4. Binary file classification
+            val binResp = get("/api/workspaces/wprev/rootfs-preview?path=/workspace/%E7%AC%AC14%E7%AB%A0/archive.bin")
+            assertEquals(HttpStatusCode.OK, binResp.status)
+            val binDto = JsonInstant.decodeFromString<WorkspaceRootfsPreviewDto>(binResp.bodyAsText())
+            assertEquals("binary", binDto.kind)
+            assertNull(binDto.text)
+
+            // 5. Raw attachment download locks Content-Type & CSP
+            val rawResp = get("/api/workspaces/wprev/rootfs-preview?path=/workspace/%E7%AC%AC14%E7%AB%A0/%E5%9C%BA%E6%99%AF4.md&raw=1")
+            assertEquals(HttpStatusCode.OK, rawResp.status)
+            assertEquals(ContentType.Application.OctetStream, rawResp.contentType())
+            assertTrue(rawResp.headers["Content-Disposition"].orEmpty().startsWith("attachment;"))
+            assertEquals("default-src 'none'; sandbox", rawResp.headers["Content-Security-Policy"])
+            assertEquals("nosniff", rawResp.headers["X-Content-Type-Options"])
+
+            // 6. Out-of-scope returns 403 without leaking host filesystem path
+            val forbiddenResp = get("/api/workspaces/wprev/rootfs-preview?path=/workspace/secret.md&scope=%E7%AC%AC14%E7%AB%A0")
+            assertEquals(HttpStatusCode.Forbidden, forbiddenResp.status)
+            assertFalse(forbiddenResp.bodyAsText().contains(tmp.root.absolutePath))
+
+            // 7. Missing file returns 404 without leaking host filesystem path
+            val missingResp = get("/api/workspaces/wprev/rootfs-preview?path=/workspace/%E7%AC%AC14%E7%AB%A0/missing.md")
+            assertEquals(HttpStatusCode.NotFound, missingResp.status)
+            assertFalse(missingResp.bodyAsText().contains(tmp.root.absolutePath))
+        }
+    }
 }

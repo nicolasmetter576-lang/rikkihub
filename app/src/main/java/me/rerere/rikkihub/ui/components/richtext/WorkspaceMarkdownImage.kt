@@ -9,6 +9,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.ContentScale
 import me.rerere.rikkihub.data.repository.WorkspaceRepository
 import me.rerere.rikkihub.data.workspace.WorkspaceImageRefs
+import me.rerere.rikkihub.data.workspace.WorkspaceLinkRefs
 import me.rerere.rikkihub.ui.context.LocalWorkspaceImages
 import org.koin.compose.koinInject
 import java.io.File
@@ -26,16 +27,21 @@ fun WorkspaceMarkdownImage(
     contentScale: ContentScale = ContentScale.Fit,
 ) {
     val workspace = LocalWorkspaceImages.current
+    val isFileScheme = remember(url) {
+        WorkspaceLinkRefs.unwrapLinkTarget(url).startsWith("file:", ignoreCase = true)
+    }
     val guestPath = remember(url, workspace?.cwd) {
         workspace?.let { WorkspaceImageRefs.guestPath(url, it.cwd) }
     }
     if (workspace == null || guestPath == null) {
-        ZoomableAsyncImage(
-            model = url,
-            contentDescription = contentDescription,
-            modifier = modifier,
-            contentScale = contentScale,
-        )
+        if (!isFileScheme) {
+            ZoomableAsyncImage(
+                model = url,
+                contentDescription = contentDescription,
+                modifier = modifier,
+                contentScale = contentScale,
+            )
+        }
         return
     }
 
@@ -46,7 +52,7 @@ fun WorkspaceMarkdownImage(
     }
     val source = when (val current = resolution) {
         Resolution.Pending -> null
-        Resolution.Missing -> url
+        Resolution.Missing -> if (isFileScheme) null else url
         is Resolution.Found -> current.file.absolutePath
     }
     ZoomableAsyncImage(

@@ -66,10 +66,15 @@ class WorkspaceImageRefsTest {
     }
 
     @Test
-    fun `other addresses are not workspace references`() {
+    fun `local file scheme workspace images resolve while remote file hosts and other schemes do not`() {
+        assertEquals("/workspace/a.png", path("file:///workspace/a.png"))
+        assertEquals("/workspace/第14章/图 表.png", path("file:///workspace/%E7%AC%AC14%E7%AB%A0/%E5%9B%BE%20%E8%A1%A8.png#L1"))
+        assertEquals("/workspace/a.png", path("file://localhost/workspace/a.png"))
+
         assertNull(path("https://example.com/a.png"))
         assertNull(path("http://example.com/a.png"))
-        assertNull(path("file:///workspace/a.png"))
+        assertNull(path("file://remote-host/workspace/a.png"))
+        assertNull(path("file:///.freehand/a.png"))
         assertNull(path("content://media/1"))
         assertNull(path("data:image/png;base64,AAAA"))
         assertNull(path("//example.com/a.png"))

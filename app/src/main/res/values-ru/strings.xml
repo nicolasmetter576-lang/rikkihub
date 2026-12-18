@@ -6093,4 +6093,12 @@
   <string name="workspace_editor_check_failed">Не удалось проверить файл и предыдущую версию. Изменения не применены.</string>
   <string name="workspace_editor_verify_title">Сохранить черновик в этот исходный файл?</string>
   <string name="workspace_editor_position_needed">Сначала установите курсор в документе</string>
+  <string name="link_workspace_unbound">К этому чату не привязано рабочее пространство, поэтому открыть файл нельзя</string>
+  <string name="link_local_file_blocked">Локальные пути к файлам нельзя открыть во внешних приложениях</string>
+  <string name="link_scheme_unsupported">Ссылки этого типа нельзя открыть напрямую</string>
+  <string name="link_freehand_exchange_ephemeral">Это временный путь обмена во время выполнения команды; сохраните файл в рабочем пространстве, чтобы просмотреть его</string>
+  <string name="workspace_preview_out_of_scope">Этот файл находится за пределами каталога, разрешённого для этого чата</string>
+  <string name="workspace_preview_not_found">Файл не найден или был перемещён</string>
+  <string name="workspace_preview_too_large">Файл превышает %1$d МБ и не может быть показан здесь; экспортируйте его для просмотра</string>
+  <string name="workspace_preview_binary_hint">Этот файл не является обычным текстом (%1$s); откройте его в другом приложении или экспортируйте</string>
 </resources>

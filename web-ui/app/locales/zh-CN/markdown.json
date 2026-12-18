@@ -11,6 +11,9 @@
     "download": "下载"
   },
   "markdown": {
-    "code_preview_title": "{{language}} 预览"
+    "code_preview_title": "{{language}} 预览",
+    "link_workspace_unbound": "当前对话未绑定工作区，无法打开该文件",
+    "link_local_file_blocked": "本地文件路径无法在浏览器中直接打开",
+    "link_ephemeral_exchange": "这是命令运行期间的临时交换路径，请在工作区目录中保存后查看"
   }
 }

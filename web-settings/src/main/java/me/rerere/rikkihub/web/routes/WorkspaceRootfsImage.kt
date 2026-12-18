@@ -1,10 +1,14 @@
 package me.rerere.rikkihub.web.routes
 
+import kotlinx.serialization.Serializable
 import me.rerere.rikkihub.web.BadRequestException
 import me.rerere.workspace.WorkspaceFilesScope
 
 /** Largest image the chat page may pull out of a workspace. */
 internal const val MAX_ROOTFS_IMAGE_BYTES = 32L * 1024 * 1024
+
+/** Largest inline UTF-8 text payload returned by `GET /workspaces/{id}/rootfs-preview`. */
+internal const val MAX_ROOTFS_TEXT_PREVIEW_BYTES = 2L * 1024 * 1024
 
 /** Formats a browser draws in an `<img>`; the type is chosen here, never taken from the file. */
 private val ROOTFS_IMAGE_TYPES = mapOf(
@@ -57,4 +61,62 @@ internal fun rootfsImageEtagMatches(ifNoneMatch: String?, etag: String): Boolean
     return ifNoneMatch.split(',')
         .map { it.trim().removePrefix("W/") }
         .any { it == "*" || it == etag }
+}
+
+internal fun isRootfsImageExtension(extension: String): Boolean =
+    extension.lowercase() in ROOTFS_IMAGE_TYPES
+
+internal data class RootfsPreviewRequest(
+    val path: String,
+    val fallbackPath: String?,
+    val filesScope: String?,
+    val raw: Boolean,
+)
+
+@Serializable
+data class WorkspaceRootfsPreviewDto(
+    val kind: String,
+    val fileName: String,
+    val guestPath: String,
+    val sizeBytes: Long,
+    val text: String? = null,
+)
+
+private fun validateAbsoluteGuestQueryPath(raw: String): String {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty()) throw BadRequestException("Missing file path")
+    if (!trimmed.startsWith("/") || '\u0000' in trimmed || '\\' in trimmed) {
+        throw BadRequestException("The path must be an absolute workspace path")
+    }
+    val segments = trimmed.split('/')
+    if (segments.any { it == ".." }) {
+        throw BadRequestException("Invalid workspace file path")
+    }
+    val normalized = "/" + segments.filter { it.isNotEmpty() && it != "." }.joinToString("/")
+    if (normalized == "/") throw BadRequestException("Invalid workspace file path")
+    return normalized
+}
+
+internal fun parseRootfsPreviewRequest(
+    path: String?,
+    fallbackPath: String?,
+    scope: String?,
+    raw: String?,
+): RootfsPreviewRequest {
+    val normalizedPath = validateAbsoluteGuestQueryPath(path.orEmpty())
+    val normalizedFallback = fallbackPath?.takeIf { it.isNotBlank() }
+        ?.let(::validateAbsoluteGuestQueryPath)
+        ?.takeIf { it != normalizedPath }
+    val filesScope = try {
+        WorkspaceFilesScope.normalize(scope?.takeIf { it.isNotBlank() })
+    } catch (_: IllegalArgumentException) {
+        throw BadRequestException("Invalid working directory")
+    }
+    val isRaw = raw == "1" || raw.equals("true", ignoreCase = true)
+    return RootfsPreviewRequest(
+        path = normalizedPath,
+        fallbackPath = normalizedFallback,
+        filesScope = filesScope,
+        raw = isRaw,
+    )
 }

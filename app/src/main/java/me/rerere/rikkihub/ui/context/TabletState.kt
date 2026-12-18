@@ -41,6 +41,10 @@ internal sealed interface MaterialPage {
     @Serializable @SerialName("preview") data class Preview(
         val chat: String, val assistant: String, val workspace: String, val path: String,
         val cwd: String?, val scoped: Boolean, val message: String,
+        val fallbackPath: String? = null,
+        val startLine: Int? = null,
+        val endLine: Int? = null,
+        val fromLink: Boolean = false,
     ) : MaterialPage
     @Serializable @SerialName("notes") data object Notes : MaterialPage
     @Serializable @SerialName("note") data class Note(val id: String) : MaterialPage
@@ -85,6 +89,7 @@ internal class TabletSession(app: Application) : AndroidViewModel(app) {
     val directories = mutableMapOf<Pair<Uuid?, String>, Pair<WorkspaceStorageArea, String>>()
     val noteLists = mutableMapOf<Uuid, NoteListState>()
     var recovery by mutableStateOf<TabletEditorRecovery?>(null)
+    var pendingReveal: Pair<MaterialPage.File, String>? = null
     var owner by mutableStateOf<Uuid?>(null)
     var stack by mutableStateOf<List<MaterialPage>>(emptyList())
     var right by mutableStateOf(false)
@@ -101,7 +106,7 @@ internal class TabletSession(app: Application) : AndroidViewModel(app) {
                     withContext(Dispatchers.IO) {
                         val epoch = restoreGeneration(root)
                         val prior = if (storage.baseFile.exists()) {
-                            runCatching { Json.decodeFromString<TabletPreferences>(storage.readFully().decodeToString()) }
+                            runCatching { me.rerere.rikkihub.utils.JsonInstant.decodeFromString<TabletPreferences>(storage.readFully().decodeToString()) }
                                 .getOrDefault(TabletPreferences())
                         } else TabletPreferences()
                         val next = change(prior)
@@ -287,8 +292,12 @@ internal class TabletState(
 
     fun openNotes() = open(MaterialPage.Notes)
 
-    fun openFile(id: String, area: WorkspaceStorageArea, path: String) {
-        open(MaterialPage.File(id, area, path))
+    fun openFile(id: String, area: WorkspaceStorageArea, path: String, reveal: String = "") {
+        val target = MaterialPage.File(id, area, path)
+        if (reveal.isNotEmpty()) {
+            session.pendingReveal = target to reveal
+        }
+        open(target)
     }
 
     fun close(all: Boolean = false) {

@@ -156,10 +156,17 @@
   "workbench": {
     "preview": "预览",
     "source_code": "源码",
+    "download": "下载",
+    "retry": "重试",
     "empty_content": "(空内容)",
     "type_label": "类型：{{type}}",
     "close_panel": "关闭面板",
-    "mermaid_render_failed": "图表渲染失败"
+    "mermaid_render_failed": "图表渲染失败",
+    "workspace_out_of_scope": "该文件不在当前对话允许访问的目录内",
+    "workspace_not_found": "文件不存在或已被移动",
+    "workspace_read_failed": "读取工作区文件失败",
+    "workspace_too_large": "文件过大（{{size}}），无法直接内联预览，请下载查看",
+    "workspace_binary_hint": "此文件不是纯文本（{{size}}），可下载查看"
   },
   "custom_theme_dialog": {
     "title": "自定义主题 CSS",

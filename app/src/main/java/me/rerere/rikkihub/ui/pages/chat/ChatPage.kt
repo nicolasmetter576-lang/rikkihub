@@ -120,6 +120,11 @@ import me.rerere.rikkihub.ui.components.message.LocalDiceActions
 import me.rerere.rikkihub.ui.components.message.LocalQubaguActions
 import me.rerere.rikkihub.ui.components.message.QubaguActions
 import me.rerere.rikkihub.ui.components.message.EditedFilePreview
+import me.rerere.rikkihub.ui.components.message.WorkspacePreviewRequest
+import me.rerere.rikkihub.data.workspace.workspaceImageContext
+import me.rerere.rikkihub.ui.context.LocalWorkspaceImages
+import me.rerere.rikkihub.ui.context.rememberSafeUriHandler
+import androidx.compose.ui.platform.LocalUriHandler
 import me.rerere.rikkihub.Screen
 import me.rerere.rikkihub.data.board.BoardCharacterPackBridge
 import me.rerere.rikkihub.data.board.BoardPresetRegistry
@@ -285,10 +290,10 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, ch
     val workspaceId = assistant.workspaceId?.toString()
     // A new state per conversation/workspace/scope closes the preview; the callback below is keyed on
     // it, so it never keeps writing to the state of a conversation that has since loaded or changed.
-    val previewFilePathState = remember(
+    val previewRequestState = remember(
         conversation.id, workspaceId, conversation.workspaceCwd, conversation.workspaceCwdScoped,
-    ) { mutableStateOf<String?>(null) }
-    var previewFilePath by previewFilePathState
+    ) { mutableStateOf<WorkspacePreviewRequest?>(null) }
+    var previewRequest by previewRequestState
     var filesOpen by rememberSaveable { mutableStateOf(false) }
     var lastWorkspaceId by rememberSaveable { mutableStateOf(workspaceId) }
     val focusManager = LocalFocusManager.current
@@ -304,10 +309,10 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, ch
     val rail = draftHost?.split == true
     val isBigScreen = draftHost?.permanentList == true
     val coveredByMaterial = draftHost?.activeChatId == id && !draftHost.chatVisible && draftHost.rightVisible
-    // Only the phone's modal drawers own focus. Switching the tablet's list and rail leaves the IME alone.
-    LaunchedEffect(drawerOpen, drawerDragging, filesOpen, rail, isBigScreen, coveredByMaterial) {
+    // Only the phone's modal drawers/previews own focus. Switching the tablet's list and rail leaves the IME alone.
+    LaunchedEffect(drawerOpen, drawerDragging, filesOpen, previewRequest != null, rail, isBigScreen, coveredByMaterial) {
         if (coveredByMaterial) return@LaunchedEffect
-        if (filesOpen || (drawerOpen || drawerDragging) && !rail && !isBigScreen) {
+        if (previewRequest != null || filesOpen || (drawerOpen || drawerDragging) && !rail && !isBigScreen) {
             focusManager.clearFocus(force = true)
             softwareKeyboardController?.hide()
         }
@@ -450,9 +455,9 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, ch
     val filesGesturesEnabled = ChatWorkspaceSwipe.filesGesturesEnabled(
         workspaceBound = workspaceId != null,
         conversationDrawerOpen = drawerOpen || drawerDragging,
-    ) && previewFilePath == null && !boardSheetActive
+    ) && previewRequest == null && !boardSheetActive
     val canOpenConversationByGesture = ChatWorkspaceSwipe.conversationGesturesEnabled(filesOpen) &&
-        previewFilePath == null && !boardSheetActive
+        previewRequest == null && !boardSheetActive
     val openConversationDrawer = remember(drawerCoordinator) {
         {
             if (!drawerCoordinator.boardOverlayActive && drawerCoordinator.tryClaim(ChatWorkspaceSwipe.DrawerOwner.Conversation)) {
@@ -485,7 +490,9 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, ch
         val latestUserMessageId = conversation.messageNodes.lastOrNull { it.currentMessage.role == MessageRole.USER }
             ?.currentMessage?.takeUnless { it.literalInput }?.id
         val diceActions = remember(vm, latestUserMessageId) { DiceActions(latestUserMessageId, vm::rerollDice) }
-        val handlePreviewFile = remember(previewFilePathState) { { path: String? -> previewFilePathState.value = path } }
+        val handlePreviewFile = remember(previewRequestState) {
+            { request: WorkspacePreviewRequest? -> previewRequestState.value = request }
+        }
         val handleDismissError = remember(vm) { { id: Uuid -> vm.dismissError(id) } }
         val handleClearAllErrors = remember(vm) { { vm.clearAllErrors() } }
         val creatorSkill = rememberCreatorSkill(assistant, conversation, currentChatModel) {
@@ -544,7 +551,7 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, ch
                             currentChatModel = currentChatModel,
                             bigScreen = isBigScreen || rail,
                             workspaceBound = workspaceId != null,
-                            previewFilePath = previewFilePath,
+                            previewRequest = previewRequest,
                             onPreviewFile = handlePreviewFile,
                             errors = errors,
                             onDismissError = handleDismissError,
@@ -589,8 +596,8 @@ private fun ChatPageContent(
     enableWebSearch: Boolean,
     currentChatModel: Model?,
     workspaceBound: Boolean,
-    previewFilePath: String?,
-    onPreviewFile: (String?) -> Unit,
+    previewRequest: WorkspacePreviewRequest?,
+    onPreviewFile: (WorkspacePreviewRequest?) -> Unit,
     errors: List<ChatError>,
     onDismissError: (Uuid) -> Unit,
     onClearAllErrors: () -> Unit,
@@ -1302,7 +1309,8 @@ private fun ChatPageContent(
     val latestLoadingJob by rememberUpdatedState(loadingJob)
     val latestOnPreviewFile by rememberUpdatedState(onPreviewFile)
     val handleCompressAndRetry = remember(vm) { { id: Uuid -> vm.compressAndRetry(id) } }
-    val handlePreviewWorkspaceFile = remember { { path: String -> latestOnPreviewFile(path) } }
+    val handlePreviewWorkspaceFile = remember { { path: String -> latestOnPreviewFile(WorkspacePreviewRequest(path = path)) } }
+    val handlePreviewWorkspaceRequest = remember { { req: WorkspacePreviewRequest -> latestOnPreviewFile(req) } }
     val handleOpenContextBreakdown: (Uuid) -> Unit = remember(conversation.id) {
         { messageId ->
             contextAnchor = messageId.toString()
@@ -1996,7 +2004,7 @@ private fun ChatPageContent(
                             onChatAreaChange(Rect(origin.x, origin.y + top, origin.x + coords.size.width, origin.y + bottom))
                         }
                     }
-                    .boardDoubleTap(enabled = !previewMode) {
+                    .boardDoubleTap(enabled = !previewMode && previewRequest == null) {
                         when {
                             !board.viewLoaded -> toaster.show(context.getString(R.string.board_reading))
                             board.view == null -> board.sheet = BoardSheet.SWITCH
@@ -2004,7 +2012,49 @@ private fun ChatPageContent(
                         }
                     },
             ) {
-                BoardBackgroundLayer(board, Modifier.padding(innerPadding)) {
+                val chatWorkspaceId = assistant.workspaceId?.toString()
+                val chatWorkspaceImages = remember(chatWorkspaceId, conversation.workspaceCwd, conversation.workspaceCwdScoped) {
+                    workspaceImageContext(chatWorkspaceId, conversation.workspaceCwd, conversation.workspaceCwdScoped)
+                }
+                val currentTablet = LocalTablet.current
+                val chatUriHandler = rememberSafeUriHandler(
+                    workspaceContext = chatWorkspaceImages,
+                    onOpenWorkspaceLink = chatWorkspaceImages?.let { wsCtx ->
+                        { ref ->
+                            if (currentTablet?.enabled == true) {
+                                currentTablet.open(
+                                    me.rerere.rikkihub.ui.context.MaterialPage.Preview(
+                                        chat = conversation.id.toString(),
+                                        assistant = assistant.id.toString(),
+                                        workspace = wsCtx.workspaceId,
+                                        path = ref.guestPath,
+                                        cwd = conversation.workspaceCwd,
+                                        scoped = conversation.workspaceCwdScoped,
+                                        message = "",
+                                        fallbackPath = ref.fallbackPath,
+                                        startLine = ref.lines?.first,
+                                        endLine = ref.lines?.last,
+                                        fromLink = true,
+                                    )
+                                )
+                            } else {
+                                onPreviewFile(
+                                    WorkspacePreviewRequest(
+                                        path = ref.guestPath,
+                                        fallbackPath = ref.fallbackPath,
+                                        startLine = ref.lines?.first,
+                                        endLine = ref.lines?.last,
+                                    )
+                                )
+                            }
+                        }
+                    },
+                )
+                CompositionLocalProvider(
+                    LocalWorkspaceImages provides chatWorkspaceImages,
+                    LocalUriHandler provides chatUriHandler,
+                ) {
+                    BoardBackgroundLayer(board, Modifier.padding(innerPadding)) {
                     if (stewardViewActive) {
                         val bookHistory: BookHistory = koinInject()
                         val bookWorkspace = assistant.workspaceId?.toString()
@@ -2119,6 +2169,7 @@ private fun ChatPageContent(
                             onClearAllErrors = onClearAllErrors,
                             onCompressAndRetry = handleCompressAndRetry,
                             onPreviewWorkspaceFile = handlePreviewWorkspaceFile,
+                            onPreviewWorkspaceRequest = handlePreviewWorkspaceRequest,
                             onOpenContextBreakdown = handleOpenContextBreakdown,
                             onRegenerate = handleRegenerate,
                             onEdit = handleEdit,
@@ -2134,17 +2185,43 @@ private fun ChatPageContent(
                             onToggleFavorite = handleToggleFavorite,
                             onConversationSystemPromptChange = handleConversationSystemPromptChange,
                         )
-                        val workspaceId = assistant.workspaceId?.toString()
-                        if (previewFilePath != null && workspaceId != null) {
-                            EditedFilePreview(
-                                workspaceId = workspaceId,
-                                path = previewFilePath,
-                                workspaceCwd = conversation.workspaceCwd,
-                                workspaceCwdScoped = conversation.workspaceCwdScoped,
-                                onDismiss = { onPreviewFile(null) },
-                                modifier = Modifier.padding(innerPadding),
-                            )
-                        }
+                    }
+                    if (previewRequest != null && chatWorkspaceId != null) {
+                        EditedFilePreview(
+                            workspaceId = chatWorkspaceId,
+                            path = previewRequest.path,
+                            fallbackPath = previewRequest.fallbackPath,
+                            startLine = previewRequest.startLine,
+                            endLine = previewRequest.endLine,
+                            workspaceCwd = conversation.workspaceCwd,
+                            workspaceCwdScoped = conversation.workspaceCwdScoped,
+                            onDismiss = { onPreviewFile(null) },
+                            onQuote = { quoteText ->
+                                val cliQuote = if (stewardViewActive) {
+                                    stewardBackend is CompanionEngine.StewardBackend.Agy
+                                } else {
+                                    conversation.cliSession != null
+                                }
+                                if (!boardInputBusy && activeInput.insertQuote(quoteText, cliQuote)) {
+                                    onPreviewFile(null)
+                                } else {
+                                    toaster.show(context.getString(R.string.tablet_wait), type = ToastType.Info)
+                                }
+                            },
+                            onOpenEditor = { relativePath, reveal ->
+                                onPreviewFile(null)
+                                navController.navigate(
+                                    Screen.WorkspaceFileEditor(
+                                        chatWorkspaceId,
+                                        me.rerere.workspace.WorkspaceStorageArea.FILES.name,
+                                        relativePath,
+                                        reveal = reveal,
+                                    )
+                                )
+                            },
+                            modifier = Modifier.padding(innerPadding),
+                        )
+                    }
                     }
                 }
             }

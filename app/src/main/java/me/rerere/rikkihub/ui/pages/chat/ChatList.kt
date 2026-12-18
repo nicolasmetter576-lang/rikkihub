@@ -74,9 +74,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.foundation.layout.widthIn
 import me.rerere.rikkihub.ui.context.LocalTablet
 import me.rerere.rikkihub.ui.context.MaterialPage
+import me.rerere.rikkihub.ui.context.rememberSafeUriHandler
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.ui.graphics.Color
@@ -114,6 +116,7 @@ import me.rerere.rikkihub.service.ContextJournal
 import me.rerere.rikkihub.ui.components.message.ChatMessage
 import me.rerere.rikkihub.ui.components.message.LocalIsCliSession
 import me.rerere.rikkihub.ui.components.message.LocalMessageDepthFromEnd
+import me.rerere.rikkihub.ui.components.message.WorkspacePreviewRequest
 import me.rerere.rikkihub.ui.components.ui.ErrorCardsDisplay
 import me.rerere.rikkihub.ui.components.ui.AlertDialog
 import me.rerere.rikkihub.ui.components.ui.ListSelectableItem
@@ -162,6 +165,7 @@ fun ChatList(
     onToggleFavorite: ((MessageNode) -> Unit)? = null,
     onConversationSystemPromptChange: ((String?) -> Unit)? = null,
     onPreviewWorkspaceFile: ((String) -> Unit)? = null,
+    onPreviewWorkspaceRequest: ((WorkspacePreviewRequest) -> Unit)? = null,
     onOpenContextBreakdown: ((Uuid) -> Unit)? = null,
     onOpenCompanion: (() -> Unit)? = null,
     acceptsCompanionReport: ((String) -> Boolean)? = null,
@@ -247,6 +251,7 @@ fun ChatList(
                     onToggleFavorite = onToggleFavorite,
                     onConversationSystemPromptChange = onConversationSystemPromptChange,
                     onPreviewWorkspaceFile = onPreviewWorkspaceFile,
+                    onPreviewWorkspaceRequest = onPreviewWorkspaceRequest,
                     onOpenContextBreakdown = onOpenContextBreakdown,
                     onOpenCompanion = onOpenCompanion,
                     acceptsCompanionReport = acceptsCompanionReport,
@@ -307,6 +312,7 @@ private fun ChatListNormal(
     onToggleFavorite: ((MessageNode) -> Unit)? = null,
     onConversationSystemPromptChange: ((String?) -> Unit)? = null,
     onPreviewWorkspaceFile: ((String) -> Unit)? = null,
+    onPreviewWorkspaceRequest: ((WorkspacePreviewRequest) -> Unit)? = null,
     onOpenContextBreakdown: ((Uuid) -> Unit)? = null,
     onOpenCompanion: (() -> Unit)? = null,
     acceptsCompanionReport: ((String) -> Boolean)? = null,
@@ -557,6 +563,43 @@ private fun ChatListNormal(
                             part.text.contains("|") || part.text.contains("![")
                     }
                 }
+                val currentWorkspaceImages = LocalWorkspaceImages.current
+                val nodeUriHandler = rememberSafeUriHandler(
+                    workspaceContext = currentWorkspaceImages,
+                    onOpenWorkspaceLink = currentWorkspaceImages?.let {
+                        { ref ->
+                            if (tablet?.enabled == true && assistant?.workspaceId != null) {
+                                tablet.open(
+                                    MaterialPage.Preview(
+                                        chat = conversation.id.toString(),
+                                        assistant = assistant.id.toString(),
+                                        workspace = assistant.workspaceId.toString(),
+                                        path = ref.guestPath,
+                                        cwd = workspaceCwd,
+                                        scoped = workspaceCwdScoped,
+                                        message = node.currentMessage.id.toString(),
+                                        fallbackPath = ref.fallbackPath,
+                                        startLine = ref.lines?.first,
+                                        endLine = ref.lines?.last,
+                                        fromLink = true,
+                                    )
+                                )
+                            } else if (onPreviewWorkspaceRequest != null) {
+                                onPreviewWorkspaceRequest(
+                                    WorkspacePreviewRequest(
+                                        path = ref.guestPath,
+                                        fallbackPath = ref.fallbackPath,
+                                        startLine = ref.lines?.first,
+                                        endLine = ref.lines?.last,
+                                    )
+                                )
+                            } else {
+                                onPreviewWorkspaceFile?.invoke(ref.guestPath)
+                            }
+                        }
+                    },
+                )
+                CompositionLocalProvider(LocalUriHandler provides nodeUriHandler) {
                 Column(if (tablet?.permanentList == true && !roomy) Modifier.widthIn(max = 680.dp) else Modifier) {
                     ListSelectableItem(
                         key = nodeId,
@@ -620,6 +663,8 @@ private fun ChatListNormal(
                                         conversation.id.toString(), assistant.id.toString(), assistant.workspaceId.toString(),
                                         path, workspaceCwd, workspaceCwdScoped, node.currentMessage.id.toString(),
                                     )) }
+                                } else if (onPreviewWorkspaceRequest != null) {
+                                    { path -> onPreviewWorkspaceRequest(WorkspacePreviewRequest(path = path)) }
                                 } else onPreviewWorkspaceFile,
                                 onOpenContextBreakdown = onOpenContextBreakdown?.let { open -> { open(node.currentMessage.id) } },
                                 workspaceCwd = workspaceCwd,
@@ -669,6 +714,7 @@ private fun ChatListNormal(
                             me.rerere.rikkihub.ui.pages.extensions.workspace.book.TurnSiblingLine { review(sibling) }
                         }
                     }
+                }
                 }
             }
 

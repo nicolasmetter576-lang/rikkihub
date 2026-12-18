@@ -6095,4 +6095,12 @@
   <string name="workspace_editor_check_failed">无法确认文件或修改前的版本，未应用更改。</string>
   <string name="workspace_editor_verify_title">将草稿保存到这份原文件？</string>
   <string name="workspace_editor_position_needed">请先在稿件正文中定位</string>
+  <string name="link_workspace_unbound">当前对话未绑定工作区，无法打开该文件</string>
+  <string name="link_local_file_blocked">本地文件路径无法调用外部应用打开</string>
+  <string name="link_scheme_unsupported">不支持直接打开此类型的链接</string>
+  <string name="link_freehand_exchange_ephemeral">这是命令运行期间的临时交换路径，请在工作区目录中保存后查看</string>
+  <string name="workspace_preview_out_of_scope">该文件不在当前对话允许访问的目录内</string>
+  <string name="workspace_preview_not_found">文件不存在或已被移动</string>
+  <string name="workspace_preview_too_large">文件超过 %1$d MB，无法直接预览，可导出查看</string>
+  <string name="workspace_preview_binary_hint">此文件不是纯文本（%1$s），可用其他应用打开或导出</string>
 </resources>

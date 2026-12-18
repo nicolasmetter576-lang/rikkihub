@@ -14,6 +14,9 @@ import { renderToStaticMarkup } from "react-dom/server";
 import Markdown from "../app/components/markdown/markdown";
 import { WorkspaceImageProvider } from "../app/components/markdown/workspace-image-context";
 import {
+  decodeWorkspaceLinkHash,
+  extractFreehandExchangePath,
+  parseWorkspaceLinkRef,
   percentDecode,
   workspaceImageContext,
   workspaceImageGuestPath,
@@ -65,11 +68,14 @@ test("相对引用按工作目录解析，且必须像图片", () => {
   }
 });
 
-test("别的地址不是工作区引用", () => {
+test("本地 file:/// 工作区图片可解析，远程 file://host 与其它协议不解析", () => {
+  assert.equal(guest("file:///workspace/a.png"), "/workspace/a.png");
+  assert.equal(guest("file://localhost/workspace/a.png#L1"), "/workspace/a.png");
   for (const other of [
     "https://example.com/a.png",
     "http://example.com/a.png",
-    "file:///workspace/a.png",
+    "file://remote-host/workspace/a.png",
+    "file:///.freehand/a.png",
     "content://media/1",
     "data:image/png;base64,AAAA",
     "//example.com/a.png",
@@ -187,13 +193,92 @@ test("聊天里允许的原始 HTML <img> 同样改写，其它标签的 src 不
   assert.ok(html.includes('src="/workspace/v.mp4"'), html);
 });
 
-test("远程图、data: 图、链接不受影响", () => {
+test("远程图、data: 图保持原样，工作区文件链接改写为站内工作台预览锚点", () => {
   const html = render(
-    "![r](https://example.com/a.png)\n\n![d](data:image/png;base64,AAAA)\n\n[l](/workspace/out.png)",
+    "![r](https://example.com/a.png)\n\n![d](data:image/png;base64,AAAA)\n\n[l](/workspace/out.png)\n\n[ch](file:///workspace/第14章/场景4-情报汇总与脱困线索.md#L128-L136)",
     ctx,
   );
   assert.deepEqual(imgSrcs(html), ["https://example.com/a.png", "data:image/png;base64,AAAA"]);
-  assert.ok(html.includes('href="/workspace/out.png"'), "链接地址保持原样");
+  const hrefs = [...html.matchAll(/<a[^>]*\shref="([^"]*)"/g)].map((m) => m[1]);
+  assert.equal(hrefs.length, 2);
+  assert.equal(decodeWorkspaceLinkHash(hrefs[0]), "/workspace/out.png");
+  assert.deepEqual(
+    parseWorkspaceLinkRef(decodeWorkspaceLinkHash(hrefs[1])!, "/workspace"),
+    {
+      guestPath: "/workspace/第14章/场景4-情报汇总与脱困线索.md",
+      startLine: 128,
+      endLine: 136,
+    },
+  );
+});
+
+test("安全模式（allowRawHtml=false，如总管视图）下工作区图片与 file:// 链接同样可用，危险 javascript: 仍被剥离且不产生 target=_blank 空链接", () => {
+  const safeHtml = renderToStaticMarkup(
+    createElement(
+      WorkspaceImageProvider,
+      { value: scoped },
+      createElement(Markdown, {
+        content:
+          "![图](file:///workspace/a/b/plot.png)\n\n[章](file:///workspace/a/b/第14章.md#L12)\n\n[恶](javascript:alert(1))",
+        allowRawHtml: false,
+      }),
+    ),
+  );
+  assert.deepEqual(imgSrcs(safeHtml), [
+    "/api/workspaces/W1/rootfs-file?path=%2Fworkspace%2Fa%2Fb%2Fplot.png&scope=a%2Fb",
+  ]);
+  const hrefs = [...safeHtml.matchAll(/<a[^>]*\shref="([^"]*)"/g)].map((m) => m[1]);
+  assert.equal(hrefs.length, 1);
+  assert.deepEqual(
+    parseWorkspaceLinkRef(decodeWorkspaceLinkHash(hrefs[0])!, "/workspace/a/b"),
+    {
+      guestPath: "/workspace/a/b/第14章.md",
+      startLine: 12,
+      endLine: 12,
+    },
+  );
+  assert.ok(!safeHtml.includes("javascript:"), safeHtml);
+  assert.ok(!safeHtml.includes('href=""'), safeHtml);
+});
+
+test("工作区链接与行号解析兼容 #L、:行号回退并拦截越界与控制字符", () => {
+  assert.deepEqual(
+    parseWorkspaceLinkRef("file:///workspace/第14章/场景4-情报汇总与脱困线索.md#L1", "/workspace"),
+    {
+      guestPath: "/workspace/第14章/场景4-情报汇总与脱困线索.md",
+      startLine: 1,
+      endLine: 1,
+    },
+  );
+  assert.deepEqual(
+    parseWorkspaceLinkRef("/workspace/第14章/场景4.md:42:8", "/workspace"),
+    {
+      guestPath: "/workspace/第14章/场景4.md",
+      fallbackPath: "/workspace/第14章/场景4.md:42:8",
+      startLine: 42,
+      endLine: 42,
+    },
+  );
+  assert.deepEqual(
+    parseWorkspaceLinkRef("./场景4.md:42-50", "/workspace/第14章"),
+    {
+      guestPath: "/workspace/第14章/场景4.md",
+      fallbackPath: "/workspace/第14章/场景4.md:42-50",
+      startLine: 42,
+      endLine: 50,
+    },
+  );
+  assert.equal(extractFreehandExchangePath("file:///.freehand/out.txt"), "/.freehand/out.txt");
+  for (const bad of [
+    "file:///workspace/../etc/passwd",
+    "file:///workspace/a%00.md",
+    "file:///workspace/a%5cb.md",
+    "file://remote/workspace/a.md",
+    "https://example.com/a.md",
+    "www.example.com",
+  ]) {
+    assert.equal(parseWorkspaceLinkRef(bad, "/workspace"), null, bad);
+  }
 });
 
 test("没有工作区环境时渲染与原来一致", () => {

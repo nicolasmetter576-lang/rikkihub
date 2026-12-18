@@ -99,4 +99,24 @@ class WorkspaceRootfsImageTest {
         assertFalse(rootfsImageEtagMatches("", etag))
         assertFalse(rootfsImageEtagMatches(null, etag))
     }
+
+    @Test
+    fun `rootfs preview request validates absolute guest path, fallback path, scope, and raw flag`() {
+        val req = parseRootfsPreviewRequest(
+            path = "/workspace/第14章/场景4.md",
+            fallbackPath = "/workspace/第14章/场景4.md:12",
+            scope = "/workspace/第14章",
+            raw = "1",
+        )
+        assertEquals("/workspace/第14章/场景4.md", req.path)
+        assertEquals("/workspace/第14章/场景4.md:12", req.fallbackPath)
+        assertEquals("第14章", req.filesScope)
+        assertTrue(req.raw)
+
+        for (bad in listOf(null, "", "relative.md", "/", "/workspace/../etc/passwd", "/workspace/a\\b.md", "/workspace/a\u0000b.md")) {
+            assertThrows(bad, BadRequestException::class.java) {
+                parseRootfsPreviewRequest(bad, null, null, null)
+            }
+        }
+    }
 }

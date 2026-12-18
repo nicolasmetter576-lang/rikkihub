@@ -7,6 +7,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
@@ -25,8 +26,10 @@ import me.rerere.hugeicons.stroke.Refresh01
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.datastore.getAssistantById
+import me.rerere.rikkihub.data.datastore.getCurrentAssistant
 import me.rerere.rikkihub.data.db.AppDatabase
 import me.rerere.rikkihub.data.repository.WorkspaceRepository
+import me.rerere.rikkihub.data.workspace.workspaceImageContext
 import me.rerere.rikkihub.service.ChatService
 import me.rerere.rikkihub.ui.components.message.EditedFilePreview
 import me.rerere.rikkihub.ui.components.message.extractEditedFilePaths
@@ -106,7 +109,12 @@ internal fun TabletMaterial(tablet: TabletState, item: MaterialPage) = key(
         is MaterialPage.File -> listOfNotNull(workspace?.name, item.area.name, item.path.substringBeforeLast('/', "")
             .takeIf(String::isNotEmpty)).joinToString(" / ")
         is MaterialPage.Reader -> workspace?.name
-        is MaterialPage.Preview -> listOfNotNull(workspace?.name, item.path).joinToString(" / ")
+        is MaterialPage.Preview -> {
+            val lineLabel = item.startLine?.takeIf { it > 1 || (item.endLine != null && item.endLine > it) }?.let { start ->
+                if (item.endLine != null && item.endLine > start) "L$start–${item.endLine}" else "L$start"
+            }
+            listOfNotNull(workspace?.name, item.path, lineLabel).joinToString(" / ")
+        }
         is MaterialPage.Note, MaterialPage.Notes, MaterialPage.Board -> tablet.recipientName
         else -> null
     }
@@ -194,27 +202,72 @@ internal fun TabletMaterial(tablet: TabletState, item: MaterialPage) = key(
             return@Column
         }
         Header()
-        Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.TopCenter) {
-            key(retry) {
-                if (invalid) {
-                    Unavailable { retry++ }
-                } else when (item) {
-                    is MaterialPage.Folder -> TabletFiles(tablet, item)
-                    is MaterialPage.File -> Box(
-                        Modifier.widthIn(max = if (session.comparing) Dp.Unspecified else 960.dp).fillMaxSize()
-                    ) {
-                        WorkspaceFileEditorPage(item.workspace, item.area, item.path, editorHost = host)
+        val settingsState = LocalSettings.current
+        val activeAssistant = settingsState.getCurrentAssistant()
+        val materialWorkspaceContext = remember(workspaceId, item) {
+            when (item) {
+                is MaterialPage.Preview -> workspaceImageContext(item.workspace, item.cwd, item.scoped)
+                else -> workspaceId?.let { workspaceImageContext(it, null, false) }
+            }
+        }
+        val materialUriHandler = rememberSafeUriHandler(
+            workspaceContext = materialWorkspaceContext,
+            onOpenWorkspaceLink = materialWorkspaceContext?.let { wsCtx ->
+                { ref ->
+                    val chat = tablet.activeChatId?.toString()
+                    val assistantId = (item as? MaterialPage.Preview)?.assistant ?: activeAssistant.id.toString()
+                    val cwd = (item as? MaterialPage.Preview)?.cwd
+                    val scoped = (item as? MaterialPage.Preview)?.scoped ?: false
+                    if (chat != null) {
+                        tablet.open(
+                            MaterialPage.Preview(
+                                chat = chat,
+                                assistant = assistantId,
+                                workspace = wsCtx.workspaceId,
+                                path = ref.guestPath,
+                                cwd = cwd,
+                                scoped = scoped,
+                                message = "",
+                                fallbackPath = ref.fallbackPath,
+                                startLine = ref.lines?.first,
+                                endLine = ref.lines?.last,
+                                fromLink = true,
+                            )
+                        )
                     }
-                    is MaterialPage.Preview -> Preview(tablet, item, pinned, { source = it }, { retry++ })
-                    MaterialPage.Board -> tablet.board.Content()
-                    MaterialPage.Notes, is MaterialPage.Note, is MaterialPage.Reader -> Unit
-                    is MaterialPage.Attachment -> me.rerere.rikkihub.ui.components.message.TabletAttachment(
-                        tablet, item, pinned?.source, { source = it }, { retry++ },
-                    )
-                    is MaterialPage.Document -> {
-                        val work = koinInject<ChatService>().work
-                        if (work == null) Unavailable { retry++ }
-                        else WorkDocument(work, item.version, item.owner, tablet, item.digest, { source = it }) { tablet.close() }
+                }
+            },
+        )
+        CompositionLocalProvider(LocalUriHandler provides materialUriHandler) {
+            Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.TopCenter) {
+                key(retry) {
+                    if (invalid) {
+                        Unavailable { retry++ }
+                    } else when (item) {
+                        is MaterialPage.Folder -> TabletFiles(tablet, item)
+                        is MaterialPage.File -> {
+                            val initialReveal = remember(item) {
+                                session.pendingReveal?.takeIf { it.first == item }?.second.orEmpty().also {
+                                    if (session.pendingReveal?.first == item) session.pendingReveal = null
+                                }
+                            }
+                            Box(
+                                Modifier.widthIn(max = if (session.comparing) Dp.Unspecified else 960.dp).fillMaxSize()
+                            ) {
+                                WorkspaceFileEditorPage(item.workspace, item.area, item.path, reveal = initialReveal, editorHost = host)
+                            }
+                        }
+                        is MaterialPage.Preview -> Preview(tablet, item, pinned, { source = it }, { retry++ })
+                        MaterialPage.Board -> tablet.board.Content()
+                        MaterialPage.Notes, is MaterialPage.Note, is MaterialPage.Reader -> Unit
+                        is MaterialPage.Attachment -> me.rerere.rikkihub.ui.components.message.TabletAttachment(
+                            tablet, item, pinned?.source, { source = it }, { retry++ },
+                        )
+                        is MaterialPage.Document -> {
+                            val work = koinInject<ChatService>().work
+                            if (work == null) Unavailable { retry++ }
+                            else WorkDocument(work, item.version, item.owner, tablet, item.digest, { source = it }) { tablet.close() }
+                        }
                     }
                 }
             }
@@ -273,36 +326,46 @@ private fun Preview(
     val database = koinInject<AppDatabase>()
     val settings = koinInject<SettingsStore>()
     val workspace = koinInject<WorkspaceRepository>()
-    val assistantId = Uuid.parse(item.assistant)
-    val assistant = LocalSettings.current.getAssistantById(assistantId)
-    val messageId = Uuid.parse(item.message)
-    val chatId = Uuid.parse(item.chat)
-    val sameBranch = tablet.activeChatId != chatId || messageId in tablet.messagePath
+    val assistantId = remember(item.assistant) { Uuid.parseOrNull(item.assistant) }
+    val assistant = assistantId?.let { LocalSettings.current.getAssistantById(it) }
+    val chatId = remember(item.chat) { Uuid.parseOrNull(item.chat) }
+    val chatLinkOnly = item.fromLink && item.message.isEmpty()
+    val messageId = remember(item.message) { item.message.takeIf { it.isNotEmpty() }?.let(Uuid::parseOrNull) }
+    val sameBranch = chatId != null && (
+        chatLinkOnly || (messageId != null && (tablet.activeChatId != chatId || messageId in tablet.messagePath))
+    )
     val origin by remember(item) { workspace.getByIdFlow(item.workspace) }.collectAsStateWithLifecycle(null)
     val epochs by workspace.runtimeGate.epochsFlow(item.workspace).collectAsStateWithLifecycle()
     var available by remember { mutableStateOf<Boolean?>(null) }
     var readIdentity by remember { mutableStateOf(pinned?.source) }
+    var resolvedPath by remember(item) { mutableStateOf(item.path) }
     val scope = remember(item) {
         runCatching { me.rerere.workspace.WorkspaceFilesScope.normalize(item.cwd).takeIf { item.scoped } }
     }
     suspend fun owner(): String? {
+        if (assistantId == null || chatId == null || (!chatLinkOnly && messageId == null)) return null
         val previous = readIdentity?.substringBefore('/')
         val current = database.withTransaction {
             val chat = database.conversationDao().getConversationById(item.chat) ?: return@withTransaction null
             if (chat.assistantId != item.assistant || chat.workspaceCwd != item.cwd.orEmpty() ||
                 chat.workspaceCwdScoped != item.scoped
             ) return@withTransaction null
+            if (chatLinkOnly) {
+                return@withTransaction "${chat.generation}:"
+            }
             val dao = database.messageNodeDao()
             val nodes = if (previous == null) dao.findNodesContaining(item.chat, item.message)
                 else listOfNotNull(dao.getNodeById(item.chat, previous.substringAfter(':')))
             val node = nodes.firstOrNull { row ->
                 val selected = JsonInstant.decodeFromString<List<UIMessage>>(row.messages).getOrNull(row.selectIndex)
-                selected?.id == messageId && item.path in extractEditedFilePaths(selected.parts, item.cwd, item.scoped)
+                selected != null && selected.id == messageId && (
+                    item.fromLink || item.path in extractEditedFilePaths(selected.parts, item.cwd, item.scoped)
+                )
             } ?: return@withTransaction null
             "${chat.generation}:${node.id}"
         } ?: return null
         if (previous != null && previous != current || settings.settingsFlow.value.getAssistantById(assistantId)
-                ?.workspaceId?.toString() != item.workspace || tablet.activeChatId == chatId && messageId !in tablet.messagePath
+                ?.workspaceId?.toString() != item.workspace || (!chatLinkOnly && tablet.activeChatId == chatId && messageId !in tablet.messagePath)
         ) return null
         return current
     }
@@ -315,7 +378,7 @@ private fun Preview(
         try {
             val source = readIdentity?.substringAfter('/')
             if (origin == null || !sameBranch || assistant?.workspaceId?.toString() != item.workspace ||
-                source != null && !workspace.matchesPreviewSource(item.workspace, item.path, scope.getOrThrow(), source)
+                source != null && !workspace.matchesPreviewSource(item.workspace, resolvedPath, scope.getOrThrow(), source)
             ) return@LaunchedEffect unavailable()
             // Selecting a different reply may only change message_node.select_index.
             database.invalidationTracker.createFlow("conversationentity", "message_node").collect {
@@ -329,8 +392,29 @@ private fun Preview(
     suspend fun readPreview(): ByteArray {
         try {
             val before = owner() ?: throw WorkspaceRepository.EditorSourceChanged()
+            val filesScope = scope.getOrThrow()
+            var targetPath = resolvedPath
+            if (readIdentity == null) {
+                val primaryStat = runCatching { workspace.statRootfs(item.workspace, targetPath, filesScope) }
+                if (
+                    item.fallbackPath != null && targetPath == item.path &&
+                    (primaryStat.isFailure || primaryStat.getOrNull()?.let { !it.exists || !it.isFile } == true)
+                ) {
+                    val altStat = runCatching { workspace.statRootfs(item.workspace, item.fallbackPath, filesScope) }
+                    if (altStat.getOrNull()?.let { it.exists && it.isFile } == true) {
+                        targetPath = item.fallbackPath
+                        resolvedPath = targetPath
+                    } else {
+                        val info = primaryStat.getOrThrow()
+                        if (!info.exists || !info.isFile) throw java.io.FileNotFoundException("File not found: $targetPath")
+                    }
+                } else {
+                    val info = primaryStat.getOrThrow()
+                    if (!info.exists || !info.isFile) throw java.io.FileNotFoundException("File not found: $targetPath")
+                }
+            }
             val (bytes, source) = workspace.readEditorPreview(
-                item.workspace, item.path, scope.getOrThrow(), readIdentity?.substringAfter('/'),
+                item.workspace, targetPath, filesScope, readIdentity?.substringAfter('/'),
             )
             if (owner() != before || tablet.page != item || !tablet.rightVisible) throw WorkspaceRepository.EditorSourceChanged()
             readIdentity = "$before/$source"
@@ -363,9 +447,24 @@ private fun Preview(
                     Unit
                 }
             }
-            EditedFilePreview(item.workspace, item.path, item.cwd, item.scoped, { tablet.close() },
-                Modifier.navigationBarsPadding().imePadding(), backEnabled = tablet.rightBack,
-                visible = tablet.rightVisible, readPreview = ::readPreview, onQuote = checkedQuote)
+            EditedFilePreview(
+                workspaceId = item.workspace,
+                path = resolvedPath,
+                workspaceCwd = item.cwd,
+                workspaceCwdScoped = item.scoped,
+                onDismiss = { tablet.close() },
+                modifier = Modifier.navigationBarsPadding().imePadding(),
+                startLine = item.startLine,
+                endLine = item.endLine,
+                showCloseButton = false,
+                backEnabled = tablet.rightBack,
+                visible = tablet.rightVisible,
+                readPreview = ::readPreview,
+                onQuote = checkedQuote,
+                onOpenEditor = { relativePath, reveal ->
+                    tablet.openFile(item.workspace, me.rerere.workspace.WorkspaceStorageArea.FILES, relativePath, reveal)
+                },
+            )
         }
     }
 }

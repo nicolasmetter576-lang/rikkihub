@@ -1040,6 +1040,202 @@ fun Route.workspaceRoutes(
             }
         }
 
+        // 聊天里模型写的工作区文件链接（file:///workspace/...、/workspace/...）：支持只读文本/图片/二进制识别与安全附件下载
+        get("/{id}/rootfs-preview") {
+            val id = call.parameters["id"] ?: throw BadRequestException("Missing workspace id")
+            val workspace = requireWorkspace(workspaceRepository, id)
+            val request = parseRootfsPreviewRequest(
+                path = call.request.queryParameters["path"],
+                fallbackPath = call.request.queryParameters["fallbackPath"],
+                scope = call.request.queryParameters["scope"],
+                raw = call.request.queryParameters["raw"],
+            )
+
+            fun sanitizePreviewFileName(guestPath: String): String {
+                val rawName = guestPath.substringAfterLast('/').trim()
+                val cleaned = rawName.replace('/', '_').replace('\\', '_').replace("\u0000", "")
+                return if (cleaned.isEmpty() || cleaned == "." || cleaned == "..") "file" else cleaned
+            }
+
+            fun mapRootfsPreviewError(error: Throwable): ApiException {
+                if (error is ApiException) return error
+                val msg = error.message.orEmpty()
+                val outOfScope = (request.filesScope != null && msg.contains(me.rerere.workspace.WorkspaceFilesScope.outsideMessage(request.filesScope))) ||
+                    (msg.contains("outside", ignoreCase = true) && (msg.contains("scope", ignoreCase = true) || msg.contains("directory", ignoreCase = true))) ||
+                    msg.contains("not available in this", ignoreCase = true) ||
+                    msg.contains("reserved", ignoreCase = true) ||
+                    (error is SshOperationException && error.reason == SshOperationException.Reason.PERMISSION_DENIED)
+                if (outOfScope) {
+                    return CodedApiException(
+                        HttpStatusCode.Forbidden,
+                        "WORKSPACE_OUT_OF_SCOPE",
+                        "File is outside the allowed workspace directory",
+                    )
+                }
+                val notFound = error is java.io.FileNotFoundException ||
+                    error is java.nio.file.NoSuchFileException ||
+                    (error is SshOperationException && error.reason == SshOperationException.Reason.PATH_NOT_FOUND) ||
+                    msg.contains("not found", ignoreCase = true) ||
+                    msg.contains("does not exist", ignoreCase = true) ||
+                    msg.contains("No such file", ignoreCase = true) ||
+                    msg.contains("Linux environment is not installed", ignoreCase = true)
+                if (notFound) {
+                    return NotFoundException("File not found")
+                }
+                if (error is IllegalArgumentException) {
+                    return BadRequestException("Invalid workspace file path")
+                }
+                return CodedApiException(
+                    HttpStatusCode.BadGateway,
+                    "WORKSPACE_PREVIEW_IO_ERROR",
+                    "Unable to read workspace file",
+                )
+            }
+
+            try {
+                if (request.raw) {
+                    val lease = if (!workspace.remoteEnabled) {
+                        sharedRuntimeManager()?.coordinator?.acquireLease(workspaceRepository.runtimeKeyOf(workspace))
+                    } else null
+                    try {
+                        val primaryStat = runCatching { workspaceRepository.statRootfs(id, request.path, request.filesScope) }
+                        val (targetPath, info) = if (
+                            request.fallbackPath != null &&
+                            (primaryStat.isFailure || primaryStat.getOrNull()?.let { !it.exists || !it.isFile } == true)
+                        ) {
+                            val altStat = runCatching { workspaceRepository.statRootfs(id, request.fallbackPath, request.filesScope) }
+                            if (altStat.getOrNull()?.let { it.exists && it.isFile } == true) {
+                                request.fallbackPath to altStat.getOrThrow()
+                            } else {
+                                request.path to primaryStat.getOrThrow()
+                            }
+                        } else {
+                            request.path to primaryStat.getOrThrow()
+                        }
+                        if (!info.exists || !info.isFile) throw NotFoundException("File not found")
+                        val fileName = sanitizePreviewFileName(targetPath)
+                        val asciiFallback = fileName.map { ch ->
+                            if (ch.code in 0x20..0x7E && ch != '"' && ch != '\\') ch else '_'
+                        }.joinToString("").ifBlank { "file" }
+                        val encodedName = URLEncoder.encode(fileName, StandardCharsets.UTF_8).replace("+", "%20")
+                        call.response.header(
+                            HttpHeaders.ContentDisposition,
+                            "attachment; filename=\"$asciiFallback\"; filename*=UTF-8''$encodedName",
+                        )
+                        call.response.header(HttpHeaders.CacheControl, "private, no-cache")
+                        call.response.header("Content-Security-Policy", "default-src 'none'; sandbox")
+                        call.response.header("X-Content-Type-Options", "nosniff")
+                        call.respondOutputStream(ContentType.Application.OctetStream) {
+                            val sink = object : java.io.FilterOutputStream(this) {
+                                override fun write(b: ByteArray, off: Int, len: Int) = out.write(b, off, len)
+                                override fun close() = flush()
+                            }
+                            workspaceRepository.exportRootfsFile(
+                                id = id,
+                                path = targetPath,
+                                outputStream = sink,
+                                filesScope = request.filesScope,
+                            )
+                        }
+                    } finally {
+                        lease?.close()
+                    }
+                    return@get
+                }
+
+                // Image extensions do not need their payload fetched into JSON; statRootfs validates existence & scope.
+                val primaryExt = request.path.substringAfterLast('/').substringAfterLast('.', "").lowercase()
+                if (isRootfsImageExtension(primaryExt)) {
+                    val lease = if (!workspace.remoteEnabled) {
+                        sharedRuntimeManager()?.coordinator?.acquireLease(workspaceRepository.runtimeKeyOf(workspace))
+                    } else null
+                    val (targetPath, info) = try {
+                        val primaryStat = runCatching { workspaceRepository.statRootfs(id, request.path, request.filesScope) }
+                        if (
+                            request.fallbackPath != null &&
+                            (primaryStat.isFailure || primaryStat.getOrNull()?.let { !it.exists || !it.isFile } == true)
+                        ) {
+                            val altStat = runCatching { workspaceRepository.statRootfs(id, request.fallbackPath, request.filesScope) }
+                            if (altStat.getOrNull()?.let { it.exists && it.isFile } == true) {
+                                request.fallbackPath to altStat.getOrThrow()
+                            } else {
+                                request.path to primaryStat.getOrThrow()
+                            }
+                        } else {
+                            request.path to primaryStat.getOrThrow()
+                        }
+                    } finally {
+                        lease?.close()
+                    }
+                    if (!info.exists || !info.isFile) throw NotFoundException("File not found")
+                    val resolvedExt = targetPath.substringAfterLast('/').substringAfterLast('.', "").lowercase()
+                    if (isRootfsImageExtension(resolvedExt)) {
+                        call.response.header(HttpHeaders.CacheControl, "private, no-cache")
+                        call.respond(
+                            WorkspaceRootfsPreviewDto(
+                                kind = "image",
+                                fileName = sanitizePreviewFileName(targetPath),
+                                guestPath = targetPath,
+                                sizeBytes = info.sizeBytes,
+                            )
+                        )
+                        return@get
+                    }
+                }
+
+                val result = workspaceRepository.readRootfsPreview(
+                    id = id,
+                    path = request.path,
+                    maxBytes = MAX_ROOTFS_TEXT_PREVIEW_BYTES,
+                    filesScope = request.filesScope,
+                    fallbackPath = request.fallbackPath,
+                )
+                val fileName = sanitizePreviewFileName(result.resolvedPath)
+                val resolvedExt = result.resolvedPath.substringAfterLast('/').substringAfterLast('.', "").lowercase()
+                val dto = when {
+                    isRootfsImageExtension(resolvedExt) -> WorkspaceRootfsPreviewDto(
+                        kind = "image",
+                        fileName = fileName,
+                        guestPath = result.resolvedPath,
+                        sizeBytes = result.sizeBytes,
+                    )
+                    result.tooLarge || result.bytes == null -> WorkspaceRootfsPreviewDto(
+                        kind = "too_large",
+                        fileName = fileName,
+                        guestPath = result.resolvedPath,
+                        sizeBytes = result.sizeBytes,
+                    )
+                    else -> {
+                        val decodedText = runCatching {
+                            result.bytes.decodeToString(throwOnInvalidSequence = true)
+                        }.getOrNull()?.removePrefix("\uFEFF")?.takeUnless { '\u0000' in it }
+                        if (decodedText != null) {
+                            WorkspaceRootfsPreviewDto(
+                                kind = "text",
+                                fileName = fileName,
+                                guestPath = result.resolvedPath,
+                                sizeBytes = result.sizeBytes,
+                                text = decodedText,
+                            )
+                        } else {
+                            WorkspaceRootfsPreviewDto(
+                                kind = "binary",
+                                fileName = fileName,
+                                guestPath = result.resolvedPath,
+                                sizeBytes = result.sizeBytes,
+                            )
+                        }
+                    }
+                }
+                call.response.header(HttpHeaders.CacheControl, "private, no-cache")
+                call.respond(dto)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Throwable) {
+                throw mapRootfsPreviewError(error)
+            }
+        }
+
         post("/{id}/files/upload") {
             val id = call.parameters["id"] ?: throw BadRequestException("Missing workspace id")
             val workspace = requireWorkspace(workspaceRepository, id)

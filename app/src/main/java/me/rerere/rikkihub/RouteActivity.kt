@@ -63,10 +63,12 @@ import me.rerere.rikkihub.ui.context.TabletLayout
 import me.rerere.rikkihub.ui.context.TabletSession
 import me.rerere.rikkihub.ui.context.TabletState
 import me.rerere.rikkihub.ui.context.DirectoryStrategy
+import me.rerere.rikkihub.ui.context.rememberSafeUriHandler
 import me.rerere.rikkihub.ui.context.withDestinations
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.res.stringResource
@@ -668,12 +670,14 @@ class RouteActivity : ComponentActivity() {
             }
         }
 
+        val rootUriHandler = rememberSafeUriHandler(toaster = toastState)
         SharedTransitionLayout {
             CompositionLocalProvider(
                 LocalNavController provides navigator,
                 LocalSharedTransitionScope provides this,
                 LocalSettings provides settings,
                 LocalToaster provides toastState,
+                LocalUriHandler provides rootUriHandler,
                 LocalTTSState provides tts,
                 LocalASRState provides asr,
             ) {
