@@ -42,6 +42,7 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
 import me.rerere.ai.provider.ModelAbility
 import me.rerere.ai.provider.ModelType
 import me.rerere.rikkihub.data.ai.tools.BookPromptLanguage
@@ -506,6 +507,7 @@ fun Route.workspaceRoutes(
                 mode = parsedMode,
                 bookMode = request.bookMode,
                 harnessMinimal = request.harnessMinimal,
+                freehand = request.freehand,
             )
             val nextCodemode = request.codemodeMode?.let { parseCodemodeModeStrict(it) }
                 ?: workspace.resolvedCodemodeMode
@@ -530,8 +532,7 @@ fun Route.workspaceRoutes(
             // 单次原子写入: 普通字段 + expose + compatibility + mode + codemode + toolApprovals/enablement
             // 增量 JSON 全部在一个 latest.copy transform 内, 由 applyConfigPatch 统一
             // 走 Room 事务 + gate 发布 (取消受影响在途工具/关闭相关 session)。
-            // 若客户端在空闲一键切换时携带 confirmModeChange=false，则在 gate prepare 阶段原子复核，
-            // 仅当并发瞬间新增了确需确认的活跃执行或定稿锁时返回 409。
+            // 只在 gate prepare 持准入锁时核对一次。Room 再次调用 transform 时，本次发布已推进代次。
             var preflightChecked = false
             val updated = (try {
                 workspaceRepository.applyConfigPatch(id) { workspace ->
@@ -540,10 +541,16 @@ fun Route.workspaceRoutes(
                         mode = patch.mode,
                         bookMode = patch.bookMode,
                         harnessMinimal = patch.harnessMinimal,
+                        freehand = patch.freehand,
                     )
                     val nextCodemodeMode = patch.codemodeMode ?: workspace.resolvedCodemodeMode
                     val nextCodemodeApproval = patch.codemodeApproval ?: workspace.resolvedCodemodeApproval
-                    if (patch.confirmModeChange == false && !preflightChecked) {
+                    val leavingFreehand = workspace.mode == WorkspaceMode.FREEHAND && nextMode != workspace.mode
+                    val enteringFreehand = nextMode == WorkspaceMode.FREEHAND && nextMode != workspace.mode
+                    val checkImpact = leavingFreehand || enteringFreehand || patch.confirmModeChange == false
+                    val hasExpectation = patch.expectedMode != null || patch.expectedUpdatedAt != null ||
+                        patch.expectedPolicyEpoch != null
+                    if (!preflightChecked && (checkImpact || hasExpectation)) {
                         preflightChecked = true
                         val preflight = evaluateModeChangePreflight(
                             workspaceId = id,
@@ -553,11 +560,18 @@ fun Route.workspaceRoutes(
                             runtimeGate = workspaceRepository.runtimeGate,
                             bookHistory = bookHistory,
                         )
-                        if (preflight.requiresConfirmation) {
+                        if (leavingFreehand && (patch.expectedMode == null || patch.expectedUpdatedAt == null) ||
+                            patch.expectedMode != null && patch.expectedMode != workspace.mode ||
+                            patch.expectedUpdatedAt != null && patch.expectedUpdatedAt != workspace.updatedAt ||
+                            patch.expectedPolicyEpoch != null && patch.expectedPolicyEpoch != preflight.currentPolicyEpoch
+                        ) {
+                            throw ModeChangeConfirmationRequiredException(preflight, stale = true)
+                        }
+                        if (checkImpact && preflight.requiresConfirmation && patch.confirmModeChange != true) {
                             throw ModeChangeConfirmationRequiredException(preflight)
                         }
                     }
-                    workspace.copy(
+                    workspace.withMode(nextMode).copy(
                         name = if (patch.hasName) {
                             patch.name?.trim()?.ifBlank { workspace.name } ?: workspace.name
                         } else {
@@ -598,13 +612,10 @@ fun Route.workspaceRoutes(
                             )
                             else -> workspace.toolEnablement
                         },
-                        bookMode = nextMode == WorkspaceMode.BOOK,
-                        harnessMinimal = nextMode == WorkspaceMode.HARNESS_MINIMAL,
                         bookPromptLanguage = patch.bookPromptLanguage?.id ?: workspace.bookPromptLanguage,
                         codemodeMode = nextCodemodeMode.id,
                         codemodeApproval = nextCodemodeApproval.id,
                     ).also { next ->
-                        require(!(next.bookMode && next.harnessMinimal)) { "A harness workspace cannot be a book workspace" }
                         if (patch.hasName && next.name != workspace.name &&
                             workspaceRepository.isNameTaken(next.name, excludeId = id)
                         ) {
@@ -616,7 +627,10 @@ fun Route.workspaceRoutes(
                 call.respond(
                     HttpStatusCode.Conflict,
                     WorkspaceModeChangeConflictDto(
-                        error = "Mode change requires user confirmation",
+                        error = if (conflict.stale) "Refresh the workspace and confirm its current mode"
+                            else "Mode change requires user confirmation",
+                        errorCode = if (conflict.stale) "WORKSPACE_MODE_STALE_OR_UNCONFIRMED"
+                            else "MODE_CHANGE_CONFIRMATION_REQUIRED",
                         preflight = conflict.preflight,
                     )
                 )
@@ -1514,11 +1528,12 @@ internal fun isWorkspaceImageFile(name: String): Boolean {
 
 private class ModeChangeConfirmationRequiredException(
     val preflight: WorkspaceModeChangePreflightResponse,
+    val stale: Boolean = false,
 ) : RuntimeException("Mode change requires confirmation")
 
 internal fun parseWorkspaceModeStrict(raw: String): WorkspaceMode =
     WorkspaceMode.entries.firstOrNull { it.id == raw }
-        ?: throw BadRequestException("mode must be normal, book, or harness_minimal")
+        ?: throw BadRequestException("mode must be normal, book, harness_minimal, or freehand")
 
 internal fun parseCodemodeModeStrict(raw: String): CodemodeMode =
     CodemodeMode.entries.firstOrNull { it.id == raw }
@@ -1528,21 +1543,38 @@ internal fun parseCodemodeApprovalStrict(raw: String): CodemodeApprovalPolicy =
     CodemodeApprovalPolicy.entries.firstOrNull { it.id == raw }
         ?: throw BadRequestException("codemodeApproval must be follow_tools, always, or never")
 
-private fun resolveCreateWorkspaceMode(request: CreateWorkspaceRequest): WorkspaceMode {
-    if (request.mode != null) {
-        val parsed = parseWorkspaceModeStrict(request.mode)
-        if ((request.bookMode && parsed != WorkspaceMode.BOOK) ||
-            (request.harnessMinimal && parsed != WorkspaceMode.HARNESS_MINIMAL)
-        ) {
-            throw BadRequestException("Conflicting workspace mode fields")
-        }
-        return parsed
+private fun resolveCreateWorkspaceMode(request: CreateWorkspaceRequest): WorkspaceMode =
+    explicitWorkspaceMode(
+        mode = request.mode?.let(::parseWorkspaceModeStrict),
+        bookMode = request.bookMode.takeIf { it },
+        harnessMinimal = request.harnessMinimal.takeIf { it },
+        freehand = request.freehand.takeIf { it },
+    ) ?: WorkspaceMode.NORMAL
+
+private fun explicitWorkspaceMode(
+    mode: WorkspaceMode?,
+    bookMode: Boolean?,
+    harnessMinimal: Boolean?,
+    freehand: Boolean?,
+): WorkspaceMode? {
+    if (bookMode == true && harnessMinimal == true) {
+        throw BadRequestException("A harness workspace cannot be a book workspace")
+    }
+    if (freehand == true && (bookMode == true || harnessMinimal == true)) {
+        throw BadRequestException("Freehand cannot be combined with book or harness_minimal")
+    }
+    if (mode != null) {
+        if (bookMode != null && bookMode != (mode == WorkspaceMode.BOOK) ||
+            harnessMinimal != null && harnessMinimal != (mode == WorkspaceMode.HARNESS_MINIMAL) ||
+            freehand != null && freehand != (mode == WorkspaceMode.FREEHAND)
+        ) throw BadRequestException("Conflicting workspace mode fields")
+        return mode
     }
     return when {
-        request.harnessMinimal && request.bookMode -> throw BadRequestException("Choose one workspace mode")
-        request.harnessMinimal -> WorkspaceMode.HARNESS_MINIMAL
-        request.bookMode -> WorkspaceMode.BOOK
-        else -> WorkspaceMode.NORMAL
+        bookMode == true -> WorkspaceMode.BOOK
+        harnessMinimal == true -> WorkspaceMode.HARNESS_MINIMAL
+        freehand == true -> WorkspaceMode.FREEHAND
+        else -> null
     }
 }
 
@@ -1551,31 +1583,18 @@ internal fun resolveTargetWorkspaceMode(
     mode: WorkspaceMode?,
     bookMode: Boolean?,
     harnessMinimal: Boolean?,
+    freehand: Boolean? = null,
 ): WorkspaceMode {
-    if (mode != null) {
-        if ((bookMode != null && bookMode != (mode == WorkspaceMode.BOOK)) ||
-            (harnessMinimal != null && harnessMinimal != (mode == WorkspaceMode.HARNESS_MINIMAL))
-        ) {
-            throw BadRequestException("Conflicting workspace mode fields")
-        }
-        return mode
+    explicitWorkspaceMode(mode, bookMode, harnessMinimal, freehand)?.let { return it }
+    if (current.hasConflictingModeFlags) throw BadRequestException("Choose one workspace mode to repair conflicting flags")
+    // A legacy editor can only clear the mode it knows about.
+    val cleared = when (current.mode) {
+        WorkspaceMode.BOOK -> bookMode == false
+        WorkspaceMode.HARNESS_MINIMAL -> harnessMinimal == false
+        WorkspaceMode.FREEHAND -> freehand == false
+        WorkspaceMode.NORMAL -> false
     }
-    if (bookMode == true && harnessMinimal == true) {
-        throw BadRequestException("A harness workspace cannot be a book workspace")
-    }
-    if (bookMode == null && harnessMinimal == null) {
-        return current.mode
-    }
-    val nextBook = bookMode ?: if (harnessMinimal == true) false else current.bookMode
-    val nextHarness = harnessMinimal ?: if (bookMode == true) false else current.harnessMinimal
-    if (nextBook && nextHarness) {
-        throw BadRequestException("A harness workspace cannot be a book workspace")
-    }
-    return when {
-        nextBook -> WorkspaceMode.BOOK
-        nextHarness -> WorkspaceMode.HARNESS_MINIMAL
-        else -> WorkspaceMode.NORMAL
-    }
+    return if (cleared) WorkspaceMode.NORMAL else current.mode
 }
 
 internal suspend fun evaluateModeChangePreflight(
@@ -1586,8 +1605,8 @@ internal suspend fun evaluateModeChangePreflight(
     runtimeGate: WorkspaceRuntimeGate,
     bookHistory: BookHistory?,
 ): WorkspaceModeChangePreflightResponse {
-    val isStructuralModeChange = targetMode != current.mode
-    val isCodemodeDisabling = current.resolvedCodemodeMode != CodemodeMode.OFF && targetCodemodeMode == CodemodeMode.OFF
+    val isStructuralModeChange = targetMode != current.mode || current.hasConflictingModeFlags
+    val isCodemodeDisabling = current.effectiveCodemodeMode != CodemodeMode.OFF && targetCodemodeMode == CodemodeMode.OFF
     val isLeavingBook = current.bookMode && targetMode != WorkspaceMode.BOOK
     val hasActiveModel = (isStructuralModeChange || isCodemodeDisabling) &&
         runtimeGate.hasActiveModelExecution(workspaceId)
@@ -1607,6 +1626,9 @@ internal suspend fun evaluateModeChangePreflight(
         hasBookLocks = hasBookLocks,
         requiresConfirmation = reasons.isNotEmpty(),
         reasons = reasons,
+        currentMode = current.mode.id,
+        currentUpdatedAt = current.updatedAt,
+        currentPolicyEpoch = runtimeGate.currentEpoch(workspaceId),
     )
 }
 
@@ -1630,19 +1652,23 @@ internal data class WorkspaceUpdatePatch(
     // 工具启用覆盖 (稳定内建 ID -> enabled): 增量 merge, 缺键保留; 损坏配置修复走 reset 标记
     val hasToolEnablement: Boolean,
     val toolEnablement: Map<String, Boolean>,
-    // 统一三态模式 (null = 不变)
+    // 显式目标模式
     val mode: WorkspaceMode? = null,
     // null = 不变（兼容旧调用方）
     val bookMode: Boolean? = null,
     // null = 不变（已解锁创建后切换）
     val harnessMinimal: Boolean? = null,
+    val freehand: Boolean? = null,
+    val expectedMode: WorkspaceMode? = null,
+    val expectedUpdatedAt: Long? = null,
+    val expectedPolicyEpoch: Long? = null,
     // null = 不变
     val bookPromptLanguage: BookPromptLanguage? = null,
     // null = 不变
     val codemodeMode: CodemodeMode? = null,
     // null = 不变
     val codemodeApproval: CodemodeApprovalPolicy? = null,
-    // false = 客户端未弹确认框的一键切换，要求 gate prepare 原子复核；true/null = 已确认或兼容旧调用
+    // 旧三态省略时沿用原有行为，进出 Freehand 仅 true 代表已确认。
     val confirmModeChange: Boolean? = null,
     // true = 显式重置 tool_enablement 为 "{}" (全部启用); 与 toolEnablement 互斥
     val resetToolEnablement: Boolean,
@@ -1674,7 +1700,7 @@ internal fun parseWorkspaceUpdate(body: JsonObject): WorkspaceUpdatePatch {
     if ("name" !in body && "subagentModelId" !in body && "subagentAllowContext" !in body &&
         "shellCompatibilityMode" !in body && "firstMessageFileSnapshot" !in body && "firstMessageFileSnapshotDepth" !in body && "toolApprovals" !in body &&
         "toolEnablement" !in body && "resetToolEnablement" !in body &&
-        "mode" !in body && "bookMode" !in body && "harnessMinimal" !in body && "bookPromptLanguage" !in body &&
+        "mode" !in body && "bookMode" !in body && "harnessMinimal" !in body && "freehand" !in body && "bookPromptLanguage" !in body &&
         "codemodeMode" !in body && "codemodeApproval" !in body &&
         EXPOSED_MOUNT_FIELD_TARGETS.keys.none { it in body }
     ) {
@@ -1778,22 +1804,26 @@ internal fun parseWorkspaceUpdate(body: JsonObject): WorkspaceUpdatePatch {
     }
     val mode = if ("mode" in body) {
         val raw = (body["mode"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
-            ?: throw BadRequestException("mode must be normal, book, or harness_minimal")
+            ?: throw BadRequestException("mode must be normal, book, harness_minimal, or freehand")
         parseWorkspaceModeStrict(raw)
     } else {
         null
     }
     val bookMode = parseRequiredBoolean(body, "bookMode")
     val harnessMinimal = parseRequiredBoolean(body, "harnessMinimal")
-    if (bookMode == true && harnessMinimal == true) {
-        throw BadRequestException("A harness workspace cannot be a book workspace")
+    val freehand = body["freehand"]?.let { element ->
+        (element as? JsonPrimitive)?.takeUnless { it.isString }?.booleanOrNull
+            ?: throw BadRequestException("freehand must be a boolean")
     }
-    if (mode != null && (
-            (bookMode != null && bookMode != (mode == WorkspaceMode.BOOK)) ||
-                (harnessMinimal != null && harnessMinimal != (mode == WorkspaceMode.HARNESS_MINIMAL))
-            )
-    ) {
-        throw BadRequestException("Conflicting workspace mode fields")
+    explicitWorkspaceMode(mode, bookMode, harnessMinimal, freehand)
+    val expectedMode = body["expectedMode"]?.let { element ->
+        val value = (element as? JsonPrimitive)?.takeIf { it.isString }?.content
+            ?: throw BadRequestException("expectedMode must be a workspace mode")
+        parseWorkspaceModeStrict(value)
+    }
+    fun expectedLong(field: String): Long? = body[field]?.let { element ->
+        (element as? JsonPrimitive)?.takeUnless { it.isString }?.longOrNull
+            ?: throw BadRequestException("$field must be an integer")
     }
     val codemodeMode = if ("codemodeMode" in body) {
         val raw = (body["codemodeMode"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
@@ -1829,6 +1859,10 @@ internal fun parseWorkspaceUpdate(body: JsonObject): WorkspaceUpdatePatch {
         mode = mode,
         bookMode = bookMode,
         harnessMinimal = harnessMinimal,
+        freehand = freehand,
+        expectedMode = expectedMode,
+        expectedUpdatedAt = expectedLong("expectedUpdatedAt"),
+        expectedPolicyEpoch = expectedLong("expectedPolicyEpoch"),
         bookPromptLanguage = bookPromptLanguage,
         codemodeMode = codemodeMode,
         codemodeApproval = codemodeApproval,

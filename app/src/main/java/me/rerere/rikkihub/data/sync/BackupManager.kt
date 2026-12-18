@@ -12,6 +12,11 @@ import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.encodeToStream
 import me.rerere.rikkihub.BuildConfig
+import me.rerere.rikkihub.data.ai.tools.codemode.CodemodeRunLogStore
+import me.rerere.rikkihub.data.cli.AcpParts
+import me.rerere.rikkihub.data.cli.ConversationCliSession
+import me.rerere.rikkihub.data.db.entity.decodeStoredMessages
+import me.rerere.rikkihub.data.db.entity.encodeStoredMessages
 import me.rerere.rikkihub.data.board.WorkArchive
 import me.rerere.rikkihub.data.board.WorkLedger
 import me.rerere.rikkihub.data.datastore.Settings
@@ -319,7 +324,32 @@ class BackupManager(
                         try {
                             WorkArchive(room).verifyContents()
                             WorkLedger(room).freezeOnStart()
-                            DatabaseBackup.checkpoint(room.openHelper.writableDatabase)
+                            // PendingRestore rotates the local binding generation even for SNAPSHOT and UNDO.
+                            // No live ACP grant or session number can survive that change of owner.
+                            val db = room.openHelper.writableDatabase
+                            val sessions = db.query("SELECT id, cli_session FROM conversationentity WHERE cli_session <> ''").use { cursor ->
+                                buildMap {
+                                    while (cursor.moveToNext()) {
+                                        val session = runCatching {
+                                            json.decodeFromString<ConversationCliSession>(cursor.getString(1))
+                                        }.getOrNull()
+                                        if (session?.isFreehandAgy == true) put(cursor.getString(0), session.reset())
+                                    }
+                                }
+                            }
+                            for ((id, session) in sessions) {
+                                db.execSQL("UPDATE conversationentity SET cli_session = ? WHERE id = ?",
+                                    arrayOf(json.encodeToString(session), id))
+                                val nodes = room.messageNodeDao()
+                                for (node in nodes.findNodesContaining(id, "acp_run_command")) {
+                                    val messages = decodeStoredMessages(node.messages)
+                                    val detached = messages.map(AcpParts::detachFreehandCommands)
+                                    if (detached == messages) continue
+                                    val encoded = encodeStoredMessages(detached, CodemodeRunLogStore.MAX_NODE_UTF8_BYTES)
+                                    db.execSQL("UPDATE message_node SET messages = ? WHERE id = ?", arrayOf(encoded, node.id))
+                                }
+                            }
+                            DatabaseBackup.checkpoint(db)
                             tavernAssistantIds = runCatching {
                                 room.openHelper.readableDatabase.query(TAVERN_CONVERSATION_ASSISTANTS_SQL).use { cursor ->
                                     buildSet { while (cursor.moveToNext()) add(cursor.getString(0)) }
@@ -498,6 +528,8 @@ class BackupManager(
                     context,
                     json.decodeFromString<Settings>(SettingsJsonMigrator.migrate(settingsJson)),
                 )
+            }.also { restored ->
+                if (restored) me.rerere.rikkihub.data.freehand.FreehandTranscriptStore.clear(context.noBackupFilesDir)
             }
         }
     }

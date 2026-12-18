@@ -18,6 +18,7 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.*
@@ -40,6 +41,7 @@ import kotlinx.coroutines.withContext
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.Screen
 import me.rerere.rikkihub.data.ai.tools.GENERIC_EXPERT_ID
+import me.rerere.rikkihub.data.freehand.FreehandMemorySummary
 import me.rerere.rikkihub.data.model.CollaborationMode
 import me.rerere.rikkihub.data.repository.ConversationRepository
 import me.rerere.rikkihub.service.*
@@ -74,6 +76,94 @@ private data class RequestRef(val id: Uuid, val run: String, val sequence: Long?
             save = { ref -> if (ref == null) emptyList() else listOf(ref.id.toString(), ref.run, ref.sequence ?: -1L) },
             restore = { RequestRef(Uuid.parse(it[0] as String), it[1] as String, (it[2] as Long).takeIf { n -> n >= 0 }) },
         )
+    }
+}
+
+@Composable
+internal fun FreehandWorkingMemory(
+    memory: FreehandMemorySummary,
+    busy: Boolean,
+    onUndo: () -> Unit,
+    onRestore: () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    Surface(
+        modifier = Modifier.fillMaxWidth().testTag("freehand_memory"),
+        color = colors.surfaceContainerLow,
+        shape = MaterialTheme.shapes.medium,
+    ) {
+        Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(stringResource(R.string.freehand_memory), style = MaterialTheme.typography.titleSmall)
+            Text(
+                stringResource(if (memory.active) R.string.freehand_memory_active else R.string.freehand_memory_original),
+                style = MaterialTheme.typography.labelLarge,
+                color = colors.primary,
+            )
+            if (memory.active) {
+                Text(
+                    stringResource(R.string.freehand_memory_counts, memory.omittedTurnCount,
+                        memory.customBlockCount, memory.attachedImageCount),
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+            val note = when {
+                busy -> R.string.freehand_context_busy
+                memory.active && !memory.canUndo -> R.string.freehand_memory_no_undo
+                else -> R.string.freehand_memory_scope
+            }
+            Text(stringResource(note), style = MaterialTheme.typography.bodySmall)
+            FlowRow {
+                TextButton(onClick = onUndo, enabled = !busy && memory.canUndo) {
+                    Text(stringResource(R.string.freehand_memory_undo))
+                }
+                TextButton(onClick = onRestore, enabled = !busy && memory.active) {
+                    Text(stringResource(R.string.freehand_memory_restore))
+                }
+            }
+            if (memory.messages.isNotEmpty()) {
+                var expanded by rememberSaveable { mutableStateOf(false) }
+                TextButton(onClick = { expanded = !expanded }) {
+                    Text(stringResource(if (expanded) R.string.prompt_layout_collapse else R.string.freehand_memory_preview))
+                }
+                if (expanded) LazyColumn(Modifier.fillMaxWidth().heightIn(max = 280.dp)) {
+                    items(memory.messages) { message ->
+                        val role = when (message.role) {
+                            "user" -> stringResource(R.string.prompt_layout_role_user)
+                            "assistant" -> stringResource(R.string.prompt_layout_role_assistant)
+                            "system" -> stringResource(R.string.prompt_layout_role_system)
+                            "tool" -> stringResource(R.string.setting_provider_page_tool)
+                            else -> message.role
+                        }
+                        SelectionContainer {
+                            Text("$role · ${message.text.take(500)}" + if (message.text.length > 500) "…" else "",
+                                Modifier.padding(vertical = 3.dp), style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun FreehandAgyContext(
+    busy: Boolean,
+    onCompact: (() -> Unit)?,
+    onSummary: () -> Unit,
+) {
+    Column(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(stringResource(R.string.freehand_agy_context), style = MaterialTheme.typography.titleSmall)
+        SelectionContainer {
+            Text(stringResource(R.string.freehand_agy_input), style = MaterialTheme.typography.bodySmall)
+        }
+        if (busy) Text(stringResource(R.string.freehand_context_busy), style = MaterialTheme.typography.bodySmall)
+        if (onCompact == null) {
+            Text(stringResource(R.string.freehand_no_compact), style = MaterialTheme.typography.bodySmall)
+        } else {
+            TextButton(onClick = onCompact, enabled = !busy) { Text(stringResource(R.string.freehand_compact)) }
+        }
+        Text(stringResource(R.string.freehand_summary_hint), style = MaterialTheme.typography.bodySmall)
+        TextButton(onClick = onSummary, enabled = !busy) { Text(stringResource(R.string.freehand_summary)) }
     }
 }
 

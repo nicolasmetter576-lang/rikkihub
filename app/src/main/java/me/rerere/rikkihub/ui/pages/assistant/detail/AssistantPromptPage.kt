@@ -1,59 +1,47 @@
 package me.rerere.rikkihub.ui.pages.assistant.detail
 
-import me.rerere.rikkihub.ui.theme.LocalFinishes
-import me.rerere.hugeicons.HugeIcons
-import me.rerere.hugeicons.stroke.ArrowDown01
-import me.rerere.hugeicons.stroke.ArrowUp01
-import me.rerere.hugeicons.stroke.Add01
-import me.rerere.hugeicons.stroke.Delete01
-import me.rerere.hugeicons.stroke.Cancel01
-import me.rerere.hugeicons.stroke.DragDropVertical
-import me.rerere.hugeicons.stroke.Refresh03
-import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.text.input.rememberTextFieldState
-import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.foundation.verticalScroll
-import me.rerere.rikkihub.ui.components.ui.Button
-import me.rerere.rikkihub.ui.components.ui.Card
-import androidx.compose.material3.CardDefaults
-import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LocalMinimumInteractiveComponentSize
 import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
-import me.rerere.rikkihub.ui.components.ui.Switch
 import androidx.compose.material3.Text
-import me.rerere.rikkihub.ui.components.ui.AppTopBar
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.snapshotFlow
-import androidx.compose.runtime.key
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -62,504 +50,555 @@ import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.util.fastForEach
-import androidx.compose.ui.util.fastForEachIndexed
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.provider.Model
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.hugeicons.HugeIcons
+import me.rerere.hugeicons.stroke.Add01
+import me.rerere.hugeicons.stroke.ArrowDown01
+import me.rerere.hugeicons.stroke.ArrowLeft01
+import me.rerere.hugeicons.stroke.ArrowUp01
+import me.rerere.hugeicons.stroke.Cancel01
+import me.rerere.hugeicons.stroke.Refresh03
 import me.rerere.rikkihub.R
-import me.rerere.rikkihub.data.creator.definition.CreatorAssistantDefinition
 import me.rerere.rikkihub.data.ai.transformers.TemplateTransformer
 import me.rerere.rikkihub.data.ai.transformers.TransformerContext
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.datastore.findModelById
 import me.rerere.rikkihub.data.model.Assistant
-import me.rerere.rikkihub.data.model.regexScripts
 import me.rerere.rikkihub.data.model.newRegexScript
-import me.rerere.rikkihub.data.model.withRegexScripts
-import me.rerere.rikkihub.ui.components.prompt.RegexScriptCard
-import me.rerere.tavern.regex.RegexPlacement
-import me.rerere.tavern.regex.RegexScript
-import androidx.compose.runtime.rememberUpdatedState
-import me.rerere.rikkihub.data.model.Conversation
+import me.rerere.rikkihub.data.model.regexScripts
 import me.rerere.rikkihub.data.model.toMessageNode
+import me.rerere.rikkihub.data.model.withRegexScripts
 import me.rerere.rikkihub.ui.components.message.ChatMessage
 import me.rerere.rikkihub.ui.components.nav.BackButton
+import me.rerere.rikkihub.ui.components.prompt.RegexScriptCard
+import me.rerere.rikkihub.ui.components.ui.AppTopBar
+import me.rerere.rikkihub.ui.components.ui.Button
+import me.rerere.rikkihub.ui.components.ui.Card
+import me.rerere.rikkihub.ui.components.ui.CardGroup
 import me.rerere.rikkihub.ui.components.ui.CommitOnDoneTextField
-import me.rerere.rikkihub.ui.components.ui.FormItem
+import me.rerere.rikkihub.ui.components.ui.ConnectedChoiceButtons
 import me.rerere.rikkihub.ui.components.ui.Select
-import me.rerere.rikkihub.ui.components.ui.Tag
-import me.rerere.rikkihub.ui.components.ui.TextArea
+import me.rerere.rikkihub.ui.components.ui.switchItem
+import me.rerere.rikkihub.ui.theme.AppIcon as Icon
+import me.rerere.rikkihub.ui.theme.AppSpacing
 import me.rerere.rikkihub.ui.theme.ChatFontProvider
 import me.rerere.rikkihub.ui.theme.CustomColors
 import me.rerere.rikkihub.ui.theme.JetbrainsMono
+import me.rerere.rikkihub.ui.theme.LocalFinishes
 import me.rerere.rikkihub.utils.UiState
-import me.rerere.rikkihub.utils.insertAtCursor
 import me.rerere.rikkihub.utils.onError
 import me.rerere.rikkihub.utils.onSuccess
+import me.rerere.tavern.prompt.PromptEntry
+import me.rerere.tavern.regex.RegexScript
 import org.koin.androidx.compose.koinViewModel
 import org.koin.compose.koinInject
 import org.koin.core.parameter.parametersOf
 import sh.calvin.reorderable.ReorderableColumn
-import kotlin.uuid.Uuid
-import me.rerere.rikkihub.ui.theme.AppSpacing
 
 @Composable
 fun AssistantPromptPage(id: String) {
-    val vm: AssistantDetailVM = koinViewModel(
-        parameters = {
-            parametersOf(id)
-        }
-    )
+    val vm: AssistantDetailVM = koinViewModel(parameters = { parametersOf(id) })
     val assistant by vm.assistant.collectAsStateWithLifecycle()
     val settings by vm.settings.collectAsStateWithLifecycle()
 
     Scaffold(
         topBar = {
             AppTopBar(
-                title = {
-                    Text(stringResource(R.string.assistant_page_tab_prompt))
-                },
-                navigationIcon = {
-                    BackButton()
-                },
+                title = { Text(stringResource(R.string.assistant_page_tab_prompt)) },
+                navigationIcon = { BackButton() },
             )
         },
         containerColor = LocalFinishes.current.linen,
     ) { innerPadding ->
-        AssistantPromptContent(
-            innerPadding = innerPadding,
-            assistant = assistant,
-            settings = settings,
-            onUpdate = { vm.update(it) }
-        )
+        // 等真实助手到达后再按预设选择初始标签，跳过 VM 的占位助手。
+        if (assistant.id.toString().equals(id, ignoreCase = true)) {
+            key(id) {
+                AssistantPromptContent(
+                    assistant, settings, vm::updatePrompt,
+                    Modifier.fillMaxSize().padding(innerPadding).imePadding(),
+                )
+            }
+        }
     }
+}
+
+private enum class PromptTab(val label: Int) {
+    LIST(R.string.prompt_layout_list),
+    MERGED(R.string.prompt_layout_merged),
+    PREVIEW(R.string.prompt_tpl_entry_preview),
 }
 
 @Composable
 private fun AssistantPromptContent(
-    innerPadding: PaddingValues,
     assistant: Assistant,
     settings: Settings,
-    onUpdate: (Assistant) -> Unit
+    onUpdate: ((Assistant) -> Assistant) -> Unit,
+    modifier: Modifier,
 ) {
-    val context = LocalContext.current
-    val templateTransformer = koinInject<TemplateTransformer>()
+    val model = remember(settings.providers, assistant.chatModelId, settings.chatModelId) {
+        settings.findModelById(assistant.chatModelId, settings.chatModelId)
+    }
+    val drafts = remember { PromptDrafts(onUpdate) }
+    val visible = remember(assistant.promptPreset, assistant.tavernMode) { assistant.visiblePromptEntries() }
+    LaunchedEffect(assistant.promptPreset) { drafts.sync(assistant.promptPreset) }
+    val entries = drafts.overlay(visible)
+    val merged = assistant.mergedSheetEntries(entries)
+    val preview = assistant.needsPromptPreview(entries)
+    val count = entries.sumOf { if (it.enabled && it.marker != true) it.content.orEmpty().length else 0 }
+    var tab by rememberSaveable { mutableStateOf(if (merged.isEmpty()) PromptTab.LIST else PromptTab.MERGED) }
+    var singleId by rememberSaveable { mutableStateOf<String?>(null) }
+    var selectedId by rememberSaveable { mutableStateOf<String?>(null) }
+    var advancedId by rememberSaveable { mutableStateOf<String?>(null) }
+    var requestedId by remember { mutableStateOf<String?>(null) }
+    var focusId by remember { mutableStateOf<String?>(null) }
+    val single = entries.firstOrNull { it.identifier == singleId && it.marker != true }
+    LaunchedEffect(preview) {
+        if (!preview && tab == PromptTab.PREVIEW) tab = PromptTab.MERGED
+    }
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = AppSpacing.sm)
-            .padding(innerPadding)
-            .imePadding(),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
-    ) {
-        Card(
-            colors = CustomColors.cardColorsOnSurfaceContainer
-        ) {
-            FormItem(
-                modifier = Modifier.padding(8.dp),
-                label = {
-                    Text(stringResource(R.string.assistant_page_tavern_mode))
-                },
-                description = {
-                    Text(stringResource(R.string.assistant_page_tavern_mode_desc))
-                },
-                tail = {
-                    Switch(
-                        contentDescription = stringResource(R.string.assistant_page_tavern_mode),
-                        checked = assistant.tavernMode,
-                        onCheckedChange = { onUpdate(assistant.copy(tavernMode = it)) }
-                    )
+    BoxWithConstraints(modifier) {
+        val wide = maxWidth >= 640.dp
+        // 新增条目也按回传后的实际位置打开，聊天历史可能已被移到新增位置之前。
+        val requested = entries.firstOrNull { it.identifier == requestedId }
+        LaunchedEffect(requested?.identifier) {
+            if (requested != null) {
+                val id = requested.identifier
+                selectedId = id
+                if (wide && requested in merged) {
+                    tab = PromptTab.MERGED
+                    singleId = null
+                    focusId = id
+                } else {
+                    singleId = id
+                    focusId = null
                 }
-            )
-        }
-
-        Card(
-            colors = CustomColors.cardColorsOnSurfaceContainer
-        ) {
-            Column(modifier = Modifier.padding(AppSpacing.sm)) {
-                val modelContextLength = remember(settings.providers, assistant.chatModelId, settings.chatModelId) {
-                    settings.findModelById(assistant.chatModelId ?: settings.chatModelId)?.contextLength?.takeIf { it > 0 }
-                }
-                PromptLayoutEditor(assistant = assistant, modelContextLength = modelContextLength, onUpdate = onUpdate)
+                requestedId = null
             }
         }
-
-        Card(
-            colors = CustomColors.cardColorsOnSurfaceContainer
-        ) {
-            FormItem(
-                modifier = Modifier.padding(8.dp),
-                label = {
-                    Text(stringResource(R.string.assistant_page_allow_conversation_system_prompt))
-                },
-                description = {
-                    Text(stringResource(R.string.assistant_page_allow_conversation_system_prompt_desc))
-                },
-                tail = {
-                    Switch(
-                        contentDescription = stringResource(R.string.assistant_page_allow_conversation_system_prompt),
-                        checked = assistant.allowConversationSystemPrompt,
-                        onCheckedChange = {
-                            onUpdate(
-                                assistant.copy(
-                                    allowConversationSystemPrompt = it
-                                )
-                            )
-                        }
-                    )
-                }
+        val current = when {
+            wide && tab == PromptTab.LIST -> PromptTab.MERGED
+            !preview && tab == PromptTab.PREVIEW -> PromptTab.MERGED
+            else -> tab
+        }
+        val listScroll = rememberScrollState()
+        val mergedScroll = rememberScrollState()
+        val previewScroll = rememberScrollState()
+        val scroll = when (current) {
+            PromptTab.LIST -> listScroll
+            PromptTab.MERGED -> mergedScroll
+            PromptTab.PREVIEW -> previewScroll
+        }
+        val list: @Composable () -> Unit = {
+            PromptLayoutEditor(
+                assistant = assistant,
+                entries = entries,
+                modelContextLength = model?.contextLength?.takeIf { it > 0 },
+                wide = wide,
+                selectedId = if (wide) single?.identifier ?: selectedId else null,
+                onEdit = { requestedId = it },
+                onAdvanced = { advancedId = it },
+                onUpdate = onUpdate,
             )
         }
-
-        Card(
-            colors = CustomColors.cardColorsOnSurfaceContainer
-        ) {
-            FormItem(
-                modifier = Modifier.padding(8.dp),
-                label = {
-                    Text(stringResource(R.string.assistant_page_allow_conversation_prompt_injection))
-                },
-                description = {
-                    Text(stringResource(R.string.assistant_page_allow_conversation_prompt_injection_desc))
-                },
-                tail = {
-                    Switch(
-                        contentDescription = stringResource(R.string.assistant_page_allow_conversation_prompt_injection),
-                        checked = assistant.allowConversationPromptInjection,
-                        onCheckedChange = {
-                            onUpdate(
-                                assistant.copy(
-                                    allowConversationPromptInjection = it
-                                )
-                            )
-                        }
-                    )
-                }
-            )
-        }
-
-        Card(
-            colors = CustomColors.cardColorsOnSurfaceContainer
-        ) {
-            FormItem(
-                modifier = Modifier.padding(8.dp),
-                label = {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(stringResource(R.string.assistant_page_message_template))
-                        Spacer(Modifier.weight(1f))
-                        IconButton(
-                            onClick = {
-                                onUpdate(assistant.copy(messageTemplate = "{{ message }}"))
-                            },
-                            enabled = assistant.messageTemplate != "{{ message }}",
-                        ) {
-                            Icon(
-                                imageVector = HugeIcons.Refresh03,
-                                contentDescription = null,
-                            )
-                        }
-                    }
-                },
-                content = {
-                    val missingMessageTemplate = stringResource(R.string.assistant_page_message_template_missing_message)
-                    CommitOnDoneTextField(
-                        value = assistant.messageTemplate,
-                        onCommit = {
-                            onUpdate(
-                                assistant.copy(
-                                    messageTemplate = it
-                                )
-                            )
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                        minLines = 5,
-                        maxLines = 15,
-                        isError = { "{{ message }}" !in it },
-                        supportingText = { text ->
-                            if ("{{ message }}" !in text) {
-                                Text(missingMessageTemplate)
-                            }
-                        },
-                        textStyle = LocalTextStyle.current.copy(
-                            fontSize = 12.sp,
-                            fontFamily = JetbrainsMono,
-                            lineHeight = 16.sp
-                        )
-                    )
-                },
-                description = {
-                    Text(stringResource(R.string.assistant_page_message_template_desc))
-                    Text(buildAnnotatedString {
-                        append(stringResource(R.string.assistant_page_template_variables_label))
-                        append(" ")
-                        append(stringResource(R.string.assistant_page_template_variable_role))
-                        append(": ")
-                        withStyle(SpanStyle(color = MaterialTheme.colorScheme.primary)) {
-                            append("{{ role }}")
-                        }
-                        append(", ")
-                        append(stringResource(R.string.assistant_page_template_variable_message))
-                        append(": ")
-                        withStyle(SpanStyle(color = MaterialTheme.colorScheme.primary)) {
-                            append("{{ message }}")
-                        }
-                        append(", ")
-                        append(stringResource(R.string.assistant_page_template_variable_time))
-                        append(": ")
-                        withStyle(SpanStyle(color = MaterialTheme.colorScheme.primary)) {
-                            append("{{ time }}")
-                        }
-                        append(", ")
-                        append(stringResource(R.string.assistant_page_template_variable_date))
-                        append(": ")
-                        withStyle(SpanStyle(color = MaterialTheme.colorScheme.primary)) {
-                            append("{{ date }}")
-                        }
-                    })
-                }
-            )
-            Column(
-                modifier = Modifier
-                    .padding(8.dp)
-                    .clip(MaterialTheme.shapes.small)
-                    .background(MaterialTheme.colorScheme.background)
-                    .padding(8.dp)
-                    .fillMaxWidth()
-            ) {
-                Text(
-                    text = stringResource(R.string.assistant_page_template_preview),
-                    style = MaterialTheme.typography.titleSmall
-                )
-                val rawMessages = listOf(
-                    UIMessage.user(stringResource(R.string.assistant_page_template_preview_user)),
-                    UIMessage.assistant(stringResource(R.string.assistant_page_template_preview_assistant)),
-                )
-                val preview by produceState<UiState<List<UIMessage>>>(
-                    UiState.Success(rawMessages),
-                    assistant
+        Row(Modifier.fillMaxSize()) {
+            if (wide) {
+                Column(
+                    Modifier.width(288.dp).fillMaxHeight().verticalScroll(listScroll)
+                        .padding(start = 10.dp, end = 10.dp, bottom = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    value = runCatching {
-                        UiState.Success(
-                            templateTransformer.transform(
-                                ctx = TransformerContext(
-                                    context = context,
-                                    model = Model(modelId = "gpt-4o", displayName = "GPT-4o"),
-                                    assistant = assistant,
-                                    settings = settings
-                                ),
-                                messages = rawMessages
-                            )
-                        )
-                    }.getOrElse {
-                        UiState.Error(it)
-                    }
+                    list()
+                    PromptSettings(assistant, settings, model, onUpdate)
                 }
-                preview.onError {
-                    Text(
-                        text = it.message ?: it.javaClass.name,
-                        color = MaterialTheme.colorScheme.error
-                    )
-                }
-                preview.onSuccess {
-                    ChatFontProvider(displaySetting = settings.displaySetting) {
-                        it.fastForEach { message ->
-                            ChatMessage(
-                                node = message.toMessageNode(),
-                                onFork = {},
-                                onRegenerate = {},
-                                onEdit = {},
-                                onShare = {},
-                                onDelete = {},
-                                onUpdate = {},
-                                lastMessage = false,
-                            )
-                        }
-                    }
-                }
+                VerticalDivider()
             }
-        }
 
-        Card(
-            colors = CustomColors.cardColorsOnSurfaceContainer
-        ) {
-            FormItem(
-                modifier = Modifier.padding(horizontal = AppSpacing.sm, vertical = AppSpacing.xs),
-                label = {
-                    Text(stringResource(R.string.assistant_page_preset_messages))
-                },
-                description = {
-                    Text(stringResource(R.string.assistant_page_preset_messages_desc))
-                }
-            )
-            Column(
-                verticalArrangement = Arrangement.spacedBy(AppSpacing.xs),
-                modifier = Modifier.padding(horizontal = AppSpacing.sm, vertical = AppSpacing.xs)
-            ) {
-                assistant.presetMessages.fastForEachIndexed { index, presetMessage ->
+            Column(Modifier.weight(1f).fillMaxHeight().padding(horizontal = AppSpacing.sm)) {
+                PromptToolbar(
+                    wide, current, preview, single.takeIf { wide }, count,
+                    onSelect = {
+                        singleId = null
+                        tab = it
+                    },
+                )
+                if (wide && single != null) {
+                    SinglePromptEditor(
+                        single, drafts, wide = true,
+                        onAdvanced = { advancedId = single.identifier },
+                        onUpdate = onUpdate,
+                        modifier = Modifier.fillMaxSize().padding(bottom = AppSpacing.sm),
+                    )
+                } else if (wide && current == PromptTab.MERGED) {
+                    SeamlessMergedPromptEditor(
+                        merged, drafts, focusId,
+                        onFocused = { selectedId = it },
+                        onFocusHandled = { focusId = null },
+                        modifier = Modifier.fillMaxSize().padding(bottom = AppSpacing.sm),
+                    )
+                } else {
                     Column(
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                        modifier = Modifier.fillMaxSize().verticalScroll(scroll).padding(bottom = AppSpacing.sm),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Select(
-                                options = listOf(MessageRole.USER, MessageRole.ASSISTANT),
-                                selectedOption = presetMessage.role,
-                                onOptionSelected = { role ->
-                                    onUpdate(
-                                        assistant.copy(
-                                            presetMessages = assistant.presetMessages.mapIndexed { i, msg ->
-                                                if (i == index) {
-                                                    msg.copy(role = role)
-                                                } else {
-                                                    msg
-                                                }
-                                            }
-                                        )
-                                    )
-                                },
-                                modifier = Modifier.width(160.dp)
+                        when (current) {
+                            PromptTab.LIST -> list()
+                            PromptTab.MERGED -> SeamlessMergedPromptEditor(
+                                merged, drafts, null, onFocused = { selectedId = it }, modifier = Modifier.fillMaxWidth(),
                             )
-                            Spacer(modifier = Modifier.weight(1f))
-                            IconButton(
-                                onClick = {
-                                    onUpdate(
-                                        assistant.copy(
-                                            presetMessages = assistant.presetMessages.filterIndexed { i, _ ->
-                                                i != index
-                                            }
-                                        )
-                                    )
-                                }
-                            ) {
-                                Icon(HugeIcons.Cancel01, null)
-                            }
+                            PromptTab.PREVIEW -> PromptPreview(assistant, entries, settings, model)
                         }
-                        CommitOnDoneTextField(
-                            value = presetMessage.toText(),
-                            onCommit = { text ->
-                                onUpdate(
-                                    assistant.copy(
-                                        presetMessages = assistant.presetMessages.mapIndexed { i, msg ->
-                                            if (i == index) {
-                                                msg.copy(parts = listOf(UIMessagePart.Text(text)))
-                                            } else {
-                                                msg
-                                            }
-                                        }
-                                    )
-                                )
-                            },
-                            modifier = Modifier.fillMaxWidth(),
-                            maxLines = 6
-                        )
+                        if (!wide && current != PromptTab.PREVIEW) PromptSettings(assistant, settings, model, onUpdate)
                     }
-                }
-                Button(
-                    onClick = {
-                        val lastRole = assistant.presetMessages.lastOrNull()?.role ?: MessageRole.ASSISTANT
-                        val nextRole = when (lastRole) {
-                            MessageRole.USER -> MessageRole.ASSISTANT
-                            MessageRole.ASSISTANT -> MessageRole.USER
-                            else -> MessageRole.USER
-                        }
-                        onUpdate(
-                            assistant.copy(
-                                presetMessages = assistant.presetMessages + UIMessage(
-                                    role = nextRole,
-                                    parts = listOf(UIMessagePart.Text(""))
-                                )
-                            )
-                        )
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = MaterialTheme.shapes.medium,
-                ) {
-                    Icon(HugeIcons.Add01, null)
                 }
             }
         }
-
-        Card(
-            colors = CustomColors.cardColorsOnSurfaceContainer
-        ) {
-            FormItem(
-                modifier = Modifier.padding(horizontal = AppSpacing.sm, vertical = AppSpacing.xs),
-                label = {
-                    Text(stringResource(R.string.assistant_page_regex_title))
-                },
-                description = {
-                    Text(stringResource(R.string.assistant_page_regex_desc))
-                }
+        if (!wide && single != null) {
+            PromptEditSheet(
+                single, entries, drafts,
+                onSelect = { singleId = it },
+                onAdvanced = { advancedId = single.identifier },
+                onDismiss = { singleId = null },
+                onUpdate = onUpdate,
             )
-            Column(
-                verticalArrangement = Arrangement.spacedBy(AppSpacing.xs),
-                modifier = Modifier.padding(horizontal = AppSpacing.sm, vertical = AppSpacing.xs)
-            ) {
-                val haptic = LocalHapticFeedback.current
-                val scripts = assistant.promptPreset.regexScripts
-                // ReorderableColumn keeps its first onSettle until the scripts change, so build on the latest assistant
-                // rather than the one from then (that put back fields changed since).
-                val latestAssistant by rememberUpdatedState(assistant)
-                fun updateScripts(next: List<RegexScript>) =
-                    onUpdate(latestAssistant.copy(promptPreset = latestAssistant.promptPreset.withRegexScripts(next)))
-                ReorderableColumn(
-                    list = scripts,
-                    onSettle = { fromIndex, toIndex ->
-                        updateScripts(scripts.toMutableList().apply { add(toIndex, removeAt(fromIndex)) })
-                    },
-                    verticalArrangement = Arrangement.spacedBy(AppSpacing.xs),
-                ) { index, regex, isDragging ->
-                    key(regex.id.ifEmpty { index.toString() }) {
-                        ReorderableItem(
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            RegexScriptCard(
-                                script = regex,
-                                settings = settings,
-                                assistant = assistant,
-                                onChange = { changed -> updateScripts(scripts.mapIndexed { i, old -> if (i == index) changed else old }) },
-                                onDelete = { updateScripts(scripts.filterIndexed { i, _ -> i != index }) },
-                                modifier = Modifier.scale(if (isDragging) 0.95f else 1f),
-                                dragHandleModifier = Modifier
-                                    .size(48.dp)
-                                    .longPressDraggableHandle(
-                                        enabled = scripts.size > 1,
-                                        onDragStarted = {
-                                            haptic.performHapticFeedback(
-                                                HapticFeedbackType.GestureThresholdActivate
-                                            )
-                                        },
-                                        onDragStopped = {
-                                            haptic.performHapticFeedback(HapticFeedbackType.GestureEnd)
-                                        }
-                                    )
-                            )
-                        }
+        }
+        PromptEntryDialogs(entries, advancedId, assistant.tavernMode, onDismiss = { advancedId = null }, onUpdate)
+    }
+}
+
+@Composable
+private fun PromptToolbar(
+    wide: Boolean,
+    tab: PromptTab,
+    preview: Boolean,
+    single: PromptEntry?,
+    count: Int,
+    onSelect: (PromptTab) -> Unit,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth().height(44.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Box(Modifier.weight(1f)) {
+            when {
+                single != null -> Row(verticalAlignment = Alignment.CenterVertically) {
+                    TextButton(onClick = { onSelect(PromptTab.MERGED) }) {
+                        Icon(HugeIcons.ArrowLeft01, null, Modifier.size(16.dp))
+                        Text(stringResource(R.string.prompt_layout_back_to_merged), fontSize = 12.sp, maxLines = 1)
                     }
+                    Text(entryTitle(single), style = MaterialTheme.typography.titleSmall,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
-                val newScriptName = stringResource(R.string.regex_script_new)
-                Button(
-                    onClick = {
-                        updateScripts(scripts + newRegexScript(newScriptName))
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = MaterialTheme.shapes.medium,
-                ) {
-                    Icon(HugeIcons.Add01, null)
+                wide && !preview -> Text(stringResource(PromptTab.MERGED.label), style = MaterialTheme.typography.titleSmall)
+                else -> CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
+                    ConnectedChoiceButtons(
+                        options = buildList {
+                            if (!wide) add(PromptTab.LIST)
+                            add(PromptTab.MERGED)
+                            if (preview) add(PromptTab.PREVIEW)
+                        },
+                        selected = tab,
+                        onSelect = onSelect,
+                        modifier = if (wide) Modifier.widthIn(max = 240.dp) else Modifier,
+                        minHeight = 34.dp,
+                    ) { option, _ ->
+                        Text(stringResource(option.label), fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
                 }
             }
         }
+        Text(stringResource(R.string.prompt_layout_chars, count), style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
+    }
+}
+
+@Composable
+private fun PromptSettings(
+    assistant: Assistant,
+    settings: Settings,
+    model: Model?,
+    onUpdate: ((Assistant) -> Assistant) -> Unit,
+) {
+    CardGroup {
+        switchItem(
+            checked = assistant.tavernMode,
+            onCheckedChange = { enabled -> onUpdate { it.copy(tavernMode = enabled) } },
+        ) { Text(stringResource(R.string.assistant_page_tavern_mode)) }
+        switchItem(
+            checked = assistant.allowConversationSystemPrompt,
+            onCheckedChange = { enabled -> onUpdate { it.copy(allowConversationSystemPrompt = enabled) } },
+        ) { Text(stringResource(R.string.assistant_page_allow_conversation_system_prompt)) }
+        switchItem(
+            checked = assistant.allowConversationPromptInjection,
+            onCheckedChange = { enabled -> onUpdate { it.copy(allowConversationPromptInjection = enabled) } },
+        ) { Text(stringResource(R.string.assistant_page_allow_conversation_prompt_injection)) }
+    }
+    PromptSettingCard(
+        title = R.string.assistant_page_message_template,
+        summary = assistant.messageTemplate,
+        initiallyExpanded = assistant.messageTemplate != DefaultMessageTemplate,
+    ) {
+        MessageTemplateEditor(assistant, settings, model, onUpdate)
+    }
+    PromptSettingCard(
+        title = R.string.assistant_page_preset_messages,
+        summary = stringResource(R.string.prompt_layout_count, assistant.presetMessages.size),
+        initiallyExpanded = assistant.presetMessages.isNotEmpty(),
+    ) {
+        PresetMessagesEditor(assistant, onUpdate)
+    }
+    val scripts = remember(assistant.promptPreset.extra) { assistant.promptPreset.regexScripts }
+    PromptSettingCard(
+        title = R.string.assistant_page_regex_title,
+        summary = stringResource(R.string.prompt_layout_count, scripts.size),
+        initiallyExpanded = scripts.isNotEmpty(),
+    ) {
+        RegexEditor(assistant, settings, scripts, onUpdate)
+    }
+}
+
+@Composable
+private fun PromptSettingCard(
+    title: Int,
+    summary: String,
+    initiallyExpanded: Boolean,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    var expanded by rememberSaveable { mutableStateOf(initiallyExpanded) }
+    Card(Modifier.fillMaxWidth(), colors = CustomColors.cardColorsOnSurfaceContainer) {
+        Row(
+            Modifier.fillMaxWidth().height(46.dp).clickable { expanded = !expanded }
+                .padding(horizontal = AppSpacing.sm),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Text(stringResource(title), Modifier.weight(1f), style = MaterialTheme.typography.titleSmall,
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(summary, Modifier.widthIn(max = 100.dp), style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Icon(
+                if (expanded) HugeIcons.ArrowUp01 else HugeIcons.ArrowDown01,
+                stringResource(if (expanded) R.string.prompt_layout_collapse else R.string.prompt_layout_expand),
+                Modifier.size(17.dp),
+            )
+        }
+        if (expanded) {
+            Column(
+                modifier = Modifier.padding(start = AppSpacing.sm, end = AppSpacing.sm, bottom = AppSpacing.sm),
+                verticalArrangement = Arrangement.spacedBy(AppSpacing.xs),
+                content = content,
+            )
+        }
+    }
+}
+
+@Composable
+private fun MessageTemplateEditor(
+    assistant: Assistant,
+    settings: Settings,
+    model: Model?,
+    onUpdate: ((Assistant) -> Assistant) -> Unit,
+) {
+    val missing = stringResource(R.string.assistant_page_message_template_missing_message)
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text(
+            stringResource(R.string.assistant_page_message_template_desc),
+            modifier = Modifier.weight(1f),
+            style = MaterialTheme.typography.bodySmall,
+        )
+        IconButton(
+            onClick = { onUpdate { it.copy(messageTemplate = DefaultMessageTemplate) } },
+            enabled = assistant.messageTemplate != DefaultMessageTemplate,
+        ) {
+            Icon(HugeIcons.Refresh03, stringResource(R.string.assistant_page_restore_default_prompt))
+        }
+    }
+    Text(
+        buildAnnotatedString {
+            append(stringResource(R.string.assistant_page_template_variables_label))
+            append(" ")
+            val variables = listOf(
+                R.string.assistant_page_template_variable_role to "{{ role }}",
+                R.string.assistant_page_template_variable_message to DefaultMessageTemplate,
+                R.string.assistant_page_template_variable_time to "{{ time }}",
+                R.string.assistant_page_template_variable_date to "{{ date }}",
+            )
+            variables.forEachIndexed { index, (label, value) ->
+                if (index > 0) append(", ")
+                append(stringResource(label))
+                append(": ")
+                withStyle(SpanStyle(color = MaterialTheme.colorScheme.primary)) { append(value) }
+            }
+        },
+        style = MaterialTheme.typography.bodySmall,
+    )
+    CommitOnDoneTextField(
+        value = assistant.messageTemplate,
+        onCommit = { template -> onUpdate { it.copy(messageTemplate = template) } },
+        modifier = Modifier.fillMaxWidth(),
+        minLines = 5,
+        maxLines = 15,
+        isError = { DefaultMessageTemplate !in it },
+        supportingText = { if (DefaultMessageTemplate !in it) Text(missing) },
+        textStyle = LocalTextStyle.current.copy(fontSize = 12.sp, fontFamily = JetbrainsMono, lineHeight = 16.sp),
+    )
+    TemplatePreview(assistant, settings, model)
+}
+
+@Composable
+internal fun TemplatePreview(assistant: Assistant, settings: Settings, model: Model?) {
+    val context = LocalContext.current
+    val transformer = koinInject<TemplateTransformer>()
+    Column(
+        modifier = Modifier.fillMaxWidth().clip(MaterialTheme.shapes.small)
+            .background(MaterialTheme.colorScheme.surface).padding(8.dp),
+    ) {
+        Text(stringResource(R.string.assistant_page_template_preview), style = MaterialTheme.typography.titleSmall)
+        val user = stringResource(R.string.assistant_page_template_preview_user)
+        val bot = stringResource(R.string.assistant_page_template_preview_assistant)
+        val messages = remember(user, bot) { listOf(UIMessage.user(user), UIMessage.assistant(bot)) }
+        val preview by produceState<UiState<List<UIMessage>>>(
+            UiState.Success(messages), assistant.messageTemplate, messages, model,
+        ) {
+            value = runCatching {
+                UiState.Success(
+                    transformer.transform(
+                        ctx = TransformerContext(
+                            context = context,
+                            model = model ?: Model(),
+                            assistant = assistant,
+                            settings = settings,
+                        ),
+                        messages = messages,
+                    )
+                )
+            }.getOrElse { UiState.Error(it) }
+        }
+        preview.onError { Text(it.message ?: it.javaClass.name, color = MaterialTheme.colorScheme.error) }
+        preview.onSuccess { results ->
+            ChatFontProvider(displaySetting = settings.displaySetting) {
+                results.forEach { message ->
+                    ChatMessage(
+                        node = message.toMessageNode(),
+                        onFork = {},
+                        onRegenerate = {},
+                        onEdit = {},
+                        onShare = {},
+                        onDelete = {},
+                        onUpdate = {},
+                        lastMessage = false,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PresetMessagesEditor(assistant: Assistant, onUpdate: ((Assistant) -> Assistant) -> Unit) {
+    Text(stringResource(R.string.assistant_page_preset_messages_desc), style = MaterialTheme.typography.bodySmall)
+    assistant.presetMessages.forEach { message ->
+        key(message.id) {
+            fun change(transform: (UIMessage) -> UIMessage) {
+                onUpdate { latest ->
+                    latest.copy(presetMessages = latest.presetMessages.map { if (it.id == message.id) transform(it) else it })
+                }
+            }
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Select(
+                    options = listOf(MessageRole.USER, MessageRole.ASSISTANT),
+                    selectedOption = message.role,
+                    onOptionSelected = { role -> change { it.copy(role = role) } },
+                    modifier = Modifier.weight(1f),
+                )
+                IconButton(
+                    onClick = {
+                        onUpdate { latest -> latest.copy(presetMessages = latest.presetMessages.filterNot { it.id == message.id }) }
+                    },
+                ) {
+                    Icon(HugeIcons.Cancel01, stringResource(R.string.delete))
+                }
+            }
+            CommitOnDoneTextField(
+                value = message.toText(),
+                onCommit = { text -> change { it.copy(parts = listOf(UIMessagePart.Text(text))) } },
+                modifier = Modifier.fillMaxWidth(),
+                maxLines = 6,
+            )
+        }
+    }
+    Button(
+        onClick = {
+            onUpdate { latest ->
+                val nextRole = if (latest.presetMessages.lastOrNull()?.role == MessageRole.USER) {
+                    MessageRole.ASSISTANT
+                } else MessageRole.USER
+                latest.copy(presetMessages = latest.presetMessages + UIMessage(
+                    role = nextRole,
+                    parts = listOf(UIMessagePart.Text("")),
+                ))
+            }
+        },
+        modifier = Modifier.fillMaxWidth(),
+        shape = MaterialTheme.shapes.medium,
+    ) {
+        Icon(HugeIcons.Add01, stringResource(R.string.add))
+    }
+}
+
+@Composable
+private fun RegexEditor(
+    assistant: Assistant,
+    settings: Settings,
+    scripts: List<RegexScript>,
+    onUpdate: ((Assistant) -> Assistant) -> Unit,
+) {
+    Text(stringResource(R.string.assistant_page_regex_desc), style = MaterialTheme.typography.bodySmall)
+    val haptic = LocalHapticFeedback.current
+    val latestAssistant by rememberUpdatedState(assistant)
+    val latestUpdate by rememberUpdatedState(onUpdate)
+    fun updateScripts(next: List<RegexScript>) {
+        latestUpdate { it.copy(promptPreset = it.promptPreset.withRegexScripts(next)) }
+    }
+    ReorderableColumn(
+        list = scripts,
+        onSettle = { fromIndex, toIndex ->
+            val latest = latestAssistant.promptPreset.regexScripts
+            updateScripts(latest.toMutableList().apply { add(toIndex, removeAt(fromIndex)) })
+        },
+        verticalArrangement = Arrangement.spacedBy(AppSpacing.xs),
+    ) { index, regex, isDragging ->
+        key(regex.id.ifEmpty { index.toString() }) {
+            ReorderableItem(modifier = Modifier.fillMaxWidth()) {
+                RegexScriptCard(
+                    script = regex,
+                    settings = settings,
+                    assistant = assistant,
+                    onChange = { changed -> updateScripts(scripts.mapIndexed { i, old -> if (i == index) changed else old }) },
+                    onDelete = { updateScripts(scripts.filterIndexed { i, _ -> i != index }) },
+                    modifier = Modifier.scale(if (isDragging) .95f else 1f),
+                    dragHandleModifier = Modifier.size(48.dp).longPressDraggableHandle(
+                        enabled = scripts.size > 1,
+                        onDragStarted = { haptic.performHapticFeedback(HapticFeedbackType.GestureThresholdActivate) },
+                        onDragStopped = { haptic.performHapticFeedback(HapticFeedbackType.GestureEnd) },
+                    ),
+                )
+            }
+        }
+    }
+    val newScriptName = stringResource(R.string.regex_script_new)
+    Button(
+        onClick = { updateScripts(scripts + newRegexScript(newScriptName)) },
+        modifier = Modifier.fillMaxWidth(),
+        shape = MaterialTheme.shapes.medium,
+    ) {
+        Icon(HugeIcons.Add01, stringResource(R.string.add))
     }
 }

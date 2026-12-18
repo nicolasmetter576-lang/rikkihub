@@ -194,6 +194,15 @@ class AssistantDetailVM(
         settingsStore.updateAssistantCollaboration(assistantId, config, expectedSource = source)
     }
 
+    // 正文防抖、焦点切换和拖动可能连续提交。每次都在写锁内修改最新预设，避免整份 promptPreset 相互覆盖。
+    internal fun updatePrompt(change: (Assistant) -> Assistant) {
+        appScope.launch {
+            settingsStore.tryUpdate { latest ->
+                latest.copy(assistants = latest.assistants.map { if (it.id == assistantId) change(it) else it })
+            }
+        }
+    }
+
     fun update(assistant: Assistant) {
         // 写入必须活到 VM 销毁之后（CommitOnDoneTextField 在 onDispose 提交）。
         // 页面提交的是整份助手：以页面读取时的助手为基线算出这次改了哪些字段，只把这些

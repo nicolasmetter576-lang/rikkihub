@@ -535,6 +535,8 @@ class WorkspaceRemoteRoutesTest {
 
         override suspend fun setHarnessMinimal(id: String, enabled: Boolean, updatedAt: Long) =
             mutate(id) { it.copy(harnessMinimal = enabled, updatedAt = updatedAt) }
+        override suspend fun setFreehand(id: String, enabled: Boolean, updatedAt: Long) =
+            mutate(id) { it.copy(freehand = enabled, updatedAt = updatedAt) }
 
         override suspend fun setCodemodeMode(id: String, mode: String, updatedAt: Long) =
             mutate(id) { it.copy(codemodeMode = mode, updatedAt = updatedAt) }

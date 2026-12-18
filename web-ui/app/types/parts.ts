@@ -65,8 +65,7 @@ export interface WorkspaceToolIdentity {
   /** stable builtin id, e.g. "workspace_read_file" / "bash" / "subagent" (not a wire name) */
   stableId: string;
   implementationId?: string;
-  /** "normal" | "harness_minimal" */
-  mode: string;
+  mode: "normal" | "harness_minimal" | "book" | "freehand";
   viewFingerprint?: string | null;
   /** per-stableId revocation epoch captured at issue time */
   activationEpoch?: number;

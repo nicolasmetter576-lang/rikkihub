@@ -38,6 +38,8 @@ object WorkspaceToolEnablement {
         BuiltinToolIds.SUBAGENT,
     )
 
+    val freehandIds: List<String> = listOf(BuiltinToolIds.BASH)
+
     val bookToolIds: List<String> = listOf(
         BuiltinToolIds.BOOK_CONTENTS,
         BuiltinToolIds.BOOK_READ,
@@ -55,6 +57,7 @@ object WorkspaceToolEnablement {
         WorkspaceMode.NORMAL -> normalIds
         WorkspaceMode.HARNESS_MINIMAL -> minimalIds
         WorkspaceMode.BOOK -> bookIds
+        WorkspaceMode.FREEHAND -> freehandIds
     }
 
     /**
@@ -121,8 +124,15 @@ fun Map<String, Boolean>.toolEnabled(toolId: String): Boolean = this[toolId] ?: 
  * T1 执行守卫应使用此入口, 不要自行 runCatching 放行.
  */
 fun WorkspaceEntity.isToolEnabled(toolId: String): Boolean {
-    if (toolId !in WorkspaceToolEnablement.configurableIds) return false
+    if (hasConflictingModeFlags || toolId !in WorkspaceToolEnablement.configurableIds) return false
+    if (mode == WorkspaceMode.FREEHAND) return toolId == BuiltinToolIds.BASH && isFreehandCommandEnabled()
     return WorkspaceToolEnablement.tryParse(toolEnablement)?.toolEnabled(toolId) ?: false
+}
+
+fun WorkspaceEntity.isFreehandCommandEnabled(): Boolean {
+    if (hasConflictingModeFlags) return false
+    val parsed = WorkspaceToolEnablement.tryParse(toolEnablement) ?: return false
+    return parsed.toolEnabled(BuiltinToolIds.BASH) && parsed.toolEnabled(BuiltinToolIds.WORKSPACE_SHELL)
 }
 
 /** 严格解码实体上的配置; 损坏抛 [IllegalArgumentException] */

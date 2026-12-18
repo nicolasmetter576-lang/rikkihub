@@ -184,7 +184,7 @@
     "cli_draft_kept": "New chat created. Your draft stayed where it was. Open the new chat from the chat list.",
     "cli_checking": "Checking the CLI settings for this chat…",
     "cli_check_failed": "Could not check this chat’s CLI settings. Your draft is safe.",
-    "cli_send_changed": "The CLI settings changed. Your message was not sent. Check the current mode and try again.",
+    "cli_send_changed": "The selection changed elsewhere. Your draft is saved. Check who will reply before sending again.",
     "cli_agent": "Current agent",
     "cli_pending": "Check on connection",
     "cli_waiting": "Waiting for this session’s commands",
@@ -201,7 +201,11 @@
     "cli_pick_model": "Choose model",
     "cli_command_unsupported": "This / CLI command is not supported on Web; please run it in the App.",
     "cli_shell_busy": "CLI is currently generating; wait until it finishes before running a ! shell command.",
-    "cli_restarted": "CLI session restarted"
+    "cli_restarted": "CLI session restarted",
+    "running": "Running. You can stop this turn at any time.",
+    "stopping": "Stopping this turn…",
+    "stop_turn": "Stop turn",
+    "stop_failed": "Could not confirm the stop. Check the current task."
   },
   "workspace_completion": {
     "title": "Reference workspace file",

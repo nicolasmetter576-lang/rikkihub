@@ -212,6 +212,18 @@
     "cancel": "Cancel"
   },
   "layout": {
+    "tabEntries": "Entries",
+    "tabMerged": "Merged",
+    "tabPreview": "Preview",
+    "charCount": "{{p1}} chars",
+    "addShort": "Add",
+    "prevEntry": "Previous",
+    "nextEntry": "Next",
+    "backToMerged": "Back to merged",
+    "mergedEmpty": "No enabled entries in order",
+    "done": "Done",
+    "role": "Role",
+    "depthSummary": "Depth {{p1}}",
     "hint": "Entries are sent in this order. Grey rows are markers that the app fills in automatically (world info, chat history, memory and tool notes).",
     "marker": "Filled in automatically",
     "add": "Add prompt entry",

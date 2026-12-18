@@ -70,6 +70,7 @@ import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import me.rerere.rikkihub.R
+import me.rerere.rikkihub.service.ChatService
 import me.rerere.rikkihub.service.ContextEdit
 import me.rerere.rikkihub.service.ContextMeter
 import me.rerere.rikkihub.service.ContextPolicy
@@ -79,6 +80,8 @@ import me.rerere.rikkihub.service.ContextUsageBreakdown
 import me.rerere.rikkihub.ui.components.ui.ModalBottomSheet
 import me.rerere.rikkihub.ui.theme.AppSpacing
 import me.rerere.rikkihub.utils.formatNumber
+import org.koin.compose.koinInject
+import kotlin.uuid.Uuid
 
 private data class BreakdownSegment(
     val color: Color,
@@ -88,6 +91,11 @@ private data class BreakdownSegment(
 
 @Composable
 internal fun ContextUsageBreakdownSheet(
+    conversationId: Uuid,
+    turnBusy: Boolean,
+    freehandAgy: Boolean,
+    canCompact: Boolean,
+    onAgySummary: () -> Unit,
     role: String,
     roles: Map<String, String>,
     onRole: (String) -> Unit,
@@ -100,6 +108,7 @@ internal fun ContextUsageBreakdownSheet(
     onDismiss: () -> Unit,
     onOpenCompress: (() -> Unit)?,
 ) {
+    val chat = koinInject<ChatService>()
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     var refresh by remember { mutableIntStateOf(0) }
@@ -108,6 +117,22 @@ internal fun ContextUsageBreakdownSheet(
     var stats by remember(role, refresh) { mutableStateOf<ContextUsageBreakdown?>(null) }
     var fault by remember(role, refresh) { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
+    fun changeMemory(update: suspend (Uuid) -> Unit) {
+        if (busy || turnBusy) return
+        busy = true
+        scope.launch {
+            try {
+                update(conversationId)
+                refresh++
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                fault = context.getString(R.string.context_preview_stale)
+            } finally {
+                busy = false
+            }
+        }
+    }
     var picking by remember { mutableStateOf(false) }
     var search by remember(role) { mutableStateOf("") }
     var focus by remember(role) { mutableStateOf<String?>(null) }
@@ -161,6 +186,7 @@ internal fun ContextUsageBreakdownSheet(
                 if (fault == null) LinearProgressIndicator(Modifier.fillMaxWidth())
                 return@Column
             }
+            val managed = role == "main" && data.cli && freehandAgy
             val meter = data.meter
             if (!role.startsWith("expert:")) {
                 Surface(color = MaterialTheme.colorScheme.surfaceContainerHigh, shape = RoundedCornerShape(12.dp),
@@ -168,7 +194,7 @@ internal fun ContextUsageBreakdownSheet(
                     Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text(meter.preciseText(), fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
                         ContextScale(meter)
-                        Text(meter.thresholdText(), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                        Text(if (managed) stringResource(R.string.freehand_agy_context) else meter.thresholdText(), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
                         if (meter.basis == "model") Text(stringResource(R.string.ctx_estimate), style = MaterialTheme.typography.bodySmall)
                     }
                 }
@@ -234,6 +260,25 @@ internal fun ContextUsageBreakdownSheet(
                         singleLine = true, modifier = Modifier.fillMaxWidth())
                     LazyColumn(Modifier.weight(1f).fillMaxWidth(), state = list, contentPadding = PaddingValues(vertical = 8.dp),
                         verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                        if (mode == 0 && search.isBlank()) {
+                            data.freehand?.let { memory ->
+                                item {
+                                    FreehandWorkingMemory(
+                                        memory = memory,
+                                        busy = busy || turnBusy,
+                                        onUndo = { changeMemory { chat.undoFreehandMemory(it) } },
+                                        onRestore = { changeMemory { chat.restoreFreehandOriginalMemory(it) } },
+                                    )
+                                }
+                            }
+                            if (managed) item {
+                                FreehandAgyContext(
+                                    busy = busy || turnBusy,
+                                    onCompact = onOpenCompress.takeIf { canCompact },
+                                    onSummary = onAgySummary,
+                                )
+                            }
+                        }
                         item {
                             if (data.cli) {
                                 TextButton(
@@ -265,7 +310,7 @@ internal fun ContextUsageBreakdownSheet(
                         Text(stringResource(R.string.ctx_send_hint), style = MaterialTheme.typography.bodySmall)
                     }
                     Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), horizontalArrangement = Arrangement.SpaceBetween) {
-                        if (onOpenCompress != null) TextButton(onClick = onOpenCompress, modifier = Modifier.testTag("context_breakdown_open_compress")) {
+                        if (!managed && onOpenCompress != null) TextButton(onClick = onOpenCompress, enabled = !busy, modifier = Modifier.testTag("context_breakdown_open_compress")) {
                             Text(stringResource(R.string.chat_page_compress_context))
                         }
                         if (onSend != null && data.token != null) {

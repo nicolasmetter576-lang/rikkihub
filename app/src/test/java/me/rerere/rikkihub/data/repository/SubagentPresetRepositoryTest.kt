@@ -131,6 +131,8 @@ class SubagentPresetRepositoryTest {
             patch(id, updatedAt) { it.copy(remoteEnabled = enabled) }
         override suspend fun setHarnessMinimal(id: String, enabled: Boolean, updatedAt: Long) =
             patch(id, updatedAt) { it.copy(harnessMinimal = enabled) }
+        override suspend fun setFreehand(id: String, enabled: Boolean, updatedAt: Long) =
+            patch(id, updatedAt) { it.copy(freehand = enabled) }
         override suspend fun setCodemodeMode(id: String, mode: String, updatedAt: Long) =
             patch(id, updatedAt) { it.copy(codemodeMode = mode) }
         override suspend fun setCodemodeApproval(id: String, approval: String, updatedAt: Long) =

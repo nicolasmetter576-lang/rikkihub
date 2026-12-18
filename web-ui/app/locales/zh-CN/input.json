@@ -184,7 +184,7 @@
     "cli_draft_kept": "新会话已创建，原稿仍留在原处。可从会话列表打开新会话。",
     "cli_checking": "正在确认新对话的 CLI 设置…",
     "cli_check_failed": "无法确认新对话使用的 CLI。原稿已保留。",
-    "cli_send_changed": "对话的 CLI 设置已变化，消息未发送。请确认当前模式后重试。",
+    "cli_send_changed": "另一端已切换，草稿已保留。请核对回答方式后再发送。",
     "cli_agent": "当前代理",
     "cli_pending": "连接后确认",
     "cli_waiting": "等待当前会话的命令列表",
@@ -201,7 +201,11 @@
     "cli_pick_model": "打开模型选择",
     "cli_command_unsupported": "Web 端暂不支持此 / CLI 控制指令，请在 App 端使用。",
     "cli_shell_busy": "CLI 正在生成中，请等待完成后再执行 ! 命令。",
-    "cli_restarted": "CLI 会话已重启"
+    "cli_restarted": "CLI 会话已重启",
+    "running": "正在运行，可随时停止本轮",
+    "stopping": "正在停止本轮…",
+    "stop_turn": "停止本轮",
+    "stop_failed": "未能确认停止，请检查当前任务。"
   },
   "workspace_completion": {
     "title": "引用工作区文件",

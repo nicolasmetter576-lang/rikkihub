@@ -272,6 +272,39 @@ export function isPlainPromptEntry(entry: PromptEntry): boolean {
   return entry.marker !== true && !AUXILIARY_PROMPTS.has(entry.identifier);
 }
 
+export function visibleLayoutEntries(preset: PromptPreset, tavernMode: boolean): LayoutEntry[] {
+  return presetLayout(preset).filter(({ entry }) => tavernMode || isPlainPromptEntry(entry));
+}
+
+export function mergedSheetEntries(preset: PromptPreset, tavernMode: boolean): LayoutEntry[] {
+  const layout = visibleLayoutEntries(preset, tavernMode);
+  const history = tavernMode ? layout.findIndex(({ entry }) => entry.identifier === "chatHistory") : -1;
+  return layout.filter(({ entry, enabled }, index) =>
+    (history < 0 || index < history) && enabled && isPlainPromptEntry(entry) && entryPlacement(entry) === "relative",
+  );
+}
+
+export function needsPromptPreview({
+  preset,
+  tavernMode,
+  messageTemplate,
+  hasPresetMessages,
+}: {
+  preset: PromptPreset;
+  tavernMode: boolean;
+  messageTemplate?: string | null;
+  hasPresetMessages?: boolean;
+}): boolean {
+  if (tavernMode || hasPresetMessages === true || (messageTemplate ?? "{{ message }}").trim() !== "{{ message }}") return true;
+  return visibleLayoutEntries(preset, tavernMode).some(({ entry, enabled }) =>
+    enabled && entry.marker !== true && (
+      (entry.role ?? "system") !== "system" ||
+      entryPlacement(entry) === "in_chat" ||
+      /\{\{[^{}\r\n]+\}\}/.test(entry.content ?? "")
+    ),
+  );
+}
+
 /** The assistant's prompt text entries: not markers, not auxiliary, relative position — in layout order. */
 export function presetTextEntries(preset: PromptPreset): LayoutEntry[] {
   return presetLayout(preset).filter(

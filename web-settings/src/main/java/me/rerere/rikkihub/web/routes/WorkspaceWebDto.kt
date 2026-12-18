@@ -89,7 +89,7 @@ data class WorkspaceRemoteHostKeyConflictDto(
 @Serializable
 data class CreateWorkspaceRequest(
     val name: String? = null,
-    /** 统一三态工作区模式: "normal" | "book" | "harness_minimal"（优先于旧 harnessMinimal/bookMode 布尔）。 */
+    /** 显式模式须与同时开启的旧模式位一致。 */
     val mode: String? = null,
     val harnessMinimal: Boolean = false,
     val bookMode: Boolean = false,
@@ -104,6 +104,7 @@ data class CreateWorkspaceRequest(
     val setupSharedEnv: Boolean = false,
     /** Optional mirror preference ("CHINA" | "OFFICIAL") when [setupSharedEnv] is true. */
     val mirror: String? = null,
+    val freehand: Boolean = false,
 )
 
 @Serializable
@@ -112,6 +113,7 @@ data class WorkspaceModeChangePreflightRequest(
     val bookMode: Boolean? = null,
     val harnessMinimal: Boolean? = null,
     val codemodeMode: String? = null,
+    val freehand: Boolean? = null,
 )
 
 @Serializable
@@ -121,6 +123,9 @@ data class WorkspaceModeChangePreflightResponse(
     val hasBookLocks: Boolean,
     val requiresConfirmation: Boolean,
     val reasons: List<String> = emptyList(),
+    val currentMode: String = WorkspaceMode.NORMAL.id,
+    val currentUpdatedAt: Long = 0L,
+    val currentPolicyEpoch: Long = 0L,
 )
 
 @Serializable
@@ -166,6 +171,8 @@ data class WorkspaceDto(
     val shellReady: Boolean = false,
     val isolatedLinuxBytes: Long? = null,
     val hasOrphanIsolatedDir: Boolean = false,
+    val freehand: Boolean = false,
+    val modeConflict: Boolean = false,
 )
 
 @Serializable
@@ -402,6 +409,8 @@ fun WorkspaceEntity.toDto(
     toolApprovals = toolApprovalOverrides(),
     mode = mode.id,
     harnessMinimal = harnessMinimal,
+    freehand = freehand,
+    modeConflict = hasConflictingModeFlags,
     exposeUpload = exposeUpload,
     exposeSkills = exposeSkills,
     exposeToolOutputs = exposeToolOutputs,

@@ -28,6 +28,7 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -113,6 +114,8 @@ data class ActiveTurnContext(
     val sessionId: (() -> String?)? = guardContext?.currentAcpSessionIdProvider,
     val recordContext: CoroutineContext = EmptyCoroutineContext,
     val allowExecution: Boolean = true,
+    val beforeCommand: (suspend (String, JsonObject) -> Boolean)? = null,
+    val afterCommand: ((String, JsonObject) -> Unit)? = null,
 ) {
     internal fun idle() = ActiveTurnContext(allowExecution = false, guardContext = guardContext?.let { guard ->
         // A Map.keys view would retain the tools, their callbacks and the turn's full history.
@@ -172,6 +175,9 @@ class AcpLocalBridge(
 
     private val routes = java.util.concurrent.ConcurrentHashMap<String, Route>()
     private val hookRoutes = java.util.concurrent.ConcurrentHashMap<String, Route>()
+    private val startedSessions = ConcurrentHashMap.newKeySet<String>()
+
+    internal fun guardStarted(sessionId: String): Boolean = sessionId in startedSessions
 
     /** One session's own MCP endpoint and turn context in a process that runs several sessions. */
     inner class Route internal constructor(val serverName: String, context: ActiveTurnContext) {
@@ -335,6 +341,14 @@ class AcpLocalBridge(
         fun matchesTurn() = source.epoch < arrival && source.job.isActive && if (route == null) {
             source === activeTurn && (bound == null || !sessionId.isNullOrBlank() && sessionId == bound())
         } else source === route.turn && hookRoutes[sessionId] === route
+        // SessionStart can arrive before session/new returns the new id.
+        if (ctx?.freehand == true && event == "SessionStart" && !sessionId.isNullOrBlank() &&
+            source === activeTurn && source.job.isActive && source.context.owner?.isActive == true
+        ) {
+            startedSessions.add(sessionId)
+            call.respondJson(JsonObject(emptyMap()))
+            return
+        }
         if (!matchesTurn() || !source.context.allowExecution && event != "SessionStart") {
             call.respondJson(if (event == "PreToolUse") buildJsonObject {
                 put("decision", "deny")
@@ -359,6 +373,9 @@ class AcpLocalBridge(
                 work?.files?.nativeResult(ctx, payload)
                 work?.observeAgyRead(payload)
                 payload.obj("toolCall")?.str("id")?.let { id ->
+                    if (ctx.freehand && payload.obj("toolCall")?.str("name") == "run_command") {
+                        source.context.afterCommand?.invoke(id, payload)
+                    }
                     val ok = payload.str("error") == ""
                     work?.endNative(id, if (ok) WorkStage.PROCESSED else WorkStage.UNKNOWN)
                 }
@@ -388,6 +405,20 @@ class AcpLocalBridge(
             val id = tool?.str("id")
             val input = tool?.obj("args") ?: payload.obj("toolInput") ?: payload.obj("tool_input")
             val native = tool?.str("name")
+            if (ctx?.freehand == true) {
+                val authorize = source.context.beforeCommand
+                val approved = active && native == "run_command" && !id.isNullOrBlank() && input != null &&
+                    authorize != null && source.scope.async {
+                        withTimeoutOrNull(300_000L) { authorize(id, input) } == true
+                    }.await()
+                if (!approved || !matchesTurn()) {
+                    call.respondJson(buildJsonObject {
+                        put("decision", "deny")
+                        put("reason", "未获得本次命令的有效授权或无法保存执行记录，命令未执行。")
+                    })
+                    return
+                }
+            }
             val work = source.context.recordContext[WorkRun]
             if (active && work != null && native != null && native in nativeEffects) {
                 val recorded = id != null && input != null && work.beginNative(id, native, input)
@@ -972,5 +1003,36 @@ class AcpLocalBridge(
                 put("text", mcpText())
             }
         }
+    }
+}
+
+/** One gate per prompt. Only a checked PreToolUse may issue a one-use ACP decision. */
+internal class FreehandCommandGate(
+    private val current: suspend () -> Boolean,
+    private val authorize: suspend (String, JsonObject) -> Boolean,
+    private val checkpoint: suspend (String, JsonObject) -> Boolean,
+) {
+    private val seen = ConcurrentHashMap.newKeySet<String>()
+    private val decisions = ConcurrentHashMap<String, JsonObject>()
+
+    suspend fun beforeCommand(id: String, input: JsonObject): Boolean {
+        if (id.isBlank() || !seen.add(id) || !current() || !authorize(id, input) || !current()) return false
+        if (!checkpoint(id, input) || !current()) return false
+        decisions[id] = input
+        return true
+    }
+
+    suspend fun permission(request: AcpPermissionRequest): AcpPermissionOutcome {
+        val input = decisions.remove(request.toolCallId) ?: return AcpPermissionOutcome.Cancelled
+        val actual = request.toolCall.obj("rawInput") ?: request.toolCall.obj("args")
+        if (request.toolCall.str("name")?.let { it != "run_command" } == true || actual != input || !current()) {
+            return AcpPermissionOutcome.Cancelled
+        }
+        val once = request.options.firstOrNull { it.kind == "allow_once" } ?: return AcpPermissionOutcome.Cancelled
+        return AcpPermissionOutcome.Selected(once.optionId)
+    }
+
+    fun finished(id: String) {
+        decisions.remove(id)
     }
 }

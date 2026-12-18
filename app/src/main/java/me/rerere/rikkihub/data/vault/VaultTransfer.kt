@@ -13,6 +13,7 @@ import kotlinx.coroutines.sync.withLock
 import me.rerere.rikkihub.data.ai.tools.BuiltinToolIds
 import me.rerere.rikkihub.data.ai.tools.isToolEnabled
 import me.rerere.rikkihub.data.db.entity.WorkspaceEntity
+import me.rerere.rikkihub.data.db.entity.WorkspaceMode
 import me.rerere.rikkihub.data.workspace.WorkspaceHandleClass
 import me.rerere.rikkihub.data.workspace.WorkspaceOperationKind
 import me.rerere.workspace.WorkspaceConfig
@@ -254,7 +255,8 @@ internal class VaultTransfer(private val vault: WorkVault) {
         workspace: String, path: String, entry: VaultEntry, version: VaultVersion, checkRights: () -> Unit,
     ) = access(workspace) { w ->
         validate(path)
-        require(!w.harnessMinimal && w.isToolEnabled(BuiltinToolIds.WORKSPACE_WRITE_FILE))
+        require(w.mode != WorkspaceMode.HARNESS_MINIMAL && w.mode != WorkspaceMode.FREEHAND &&
+            w.isToolEnabled(BuiltinToolIds.WORKSPACE_WRITE_FILE))
         require(stat(w.id, path) == null) { "Target exists. Project from the library to resolve it." }
         checkRights()
         publish(w, path, version, null)

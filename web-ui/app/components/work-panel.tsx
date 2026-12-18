@@ -69,7 +69,7 @@ function StopButton({ task, work }: { task: WorkTask; work: WorkController }) {
     className="text-destructive"><Square className="size-3" />{t("actions.STOP")}</Button>;
 }
 
-export function WorkProgress({ work }: { work: WorkController }) {
+export function WorkProgress({ work, composerStop }: { work: WorkController; composerStop?: boolean }) {
   const { label, t } = useLabels(work.here);
   const items = work.here.filter(task => task.role !== "main" || task.status !== "RUNNING" || task.pauseRequested);
   if (!items.length) return null;
@@ -84,7 +84,7 @@ export function WorkProgress({ work }: { work: WorkController }) {
     </button>
     {task.status === "SLEEPING" && <Button size="xs" variant="outline" disabled={work.pending}
       onClick={() => void work.control(task, "WAKE")}>{t("actions.WAKE")}</Button>}
-    {task.actions.includes("STOP") && <StopButton work={work} task={task} />}
+    {task.actions.includes("STOP") && !(composerStop && task === work.main) && <StopButton work={work} task={task} />}
   </div>;
 }
 

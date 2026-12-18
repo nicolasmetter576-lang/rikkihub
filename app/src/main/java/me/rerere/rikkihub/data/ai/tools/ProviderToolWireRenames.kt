@@ -94,6 +94,7 @@ internal fun ChatToolSnapshot.withProviderWireToolRenames(
             useSkillWireName = newSkillWire,
             codemodeWireName = newCodemodeWire,
         )
+        if (wirePolicy?.allowedSingleClientTool != null) return@let renamed
         renamed.copy(
             reminderPrompt = caps.reminderPrompt?.let {
                 workspaceReminderPrompt(
@@ -117,6 +118,8 @@ internal fun ChatToolSnapshot.withProviderWireToolRenames(
         bindings = buildToolBindings(finalTools),
         workspaceCapabilities = newCapabilities,
         wireRenames = renames,
+        wirePolicy = wirePolicy?.allowedSingleClientTool?.let { wirePolicy.copy(allowedSingleClientTool = finalTools.single().name) }
+            ?: wirePolicy,
         toolCategories = toolCategories.mapKeys { (name, _) -> renames[name] ?: name },
         collaborationIdentities = collaborationIdentities.mapKeys { (name, _) -> renames[name] ?: name },
     )

@@ -5,12 +5,10 @@ import android.os.Looper
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.buildJsonObject
@@ -20,6 +18,7 @@ import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.ToolApprovalState
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkihub.withTestCleanup
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.cli.AcpParts
 import me.rerere.rikkihub.data.cli.AcpSessionManager
@@ -59,6 +58,13 @@ class ChatServiceCliMidTurnSaveInstrumentedTest {
     private val context get() = InstrumentationRegistry.getInstrumentation().targetContext
     private val args get() = InstrumentationRegistry.getArguments()
     private val koin get() = GlobalContext.get()
+    private val chat get() = koin.get<ChatService>()
+    private val conversations get() = koin.get<ConversationRepository>()
+    private val stub = CustomCliAgentConfig(
+        name = "stub",
+        executable = "bash",
+        args = listOf("/workspace/stub-acp.sh"),
+    )
 
     @Test(timeout = 20 * 60_000)
     fun finishedCliToolIsSavedWhileTheTurnIsStillRunning() = finishedToolIsSaved(busyMainThread = false)
@@ -69,38 +75,7 @@ class ChatServiceCliMidTurnSaveInstrumentedTest {
 
     @Test(timeout = 20 * 60_000)
     fun staleCliToolsAndOpenReasoningRecoverOnColdLoadAndUnblockNextTurn() = runBlocking {
-        assumeTrue(args.getString("rootfs") != "false")
-        val workspaces = koin.get<WorkspaceRepository>()
-        val settingsStore = koin.get<SettingsStore>()
-        val chat = koin.get<ChatService>()
-        val conversations = koin.get<ConversationRepository>()
-        val workspace = workspaces.create("itest-cli-stale-${System.currentTimeMillis()}")
-        val assistant = Assistant(
-            name = "itest cli stale",
-            workspaceId = Uuid.parse(workspace.id),
-            defaultCliAgentId = AGENT_ID,
-            defaultCliPermissionMode = CliPermissionMode.AUTO,
-        )
-        val conversationId = Uuid.random()
-        var previousAssistantId: Uuid? = null
-        try {
-            assertTrue(workspaces.installRootfs(workspace.id, defaultRootfsUrl()))
-            val files = File(context.filesDir.canonicalFile, "workspaces/${workspace.root}/files")
-            File(files, "stub-acp.sh").writeText(STUB_AGENT)
-            settingsStore.update {
-                previousAssistantId = it.assistantId
-                it.copy(
-                    assistants = it.assistants + assistant,
-                    assistantId = assistant.id,
-                    customCliAgents = it.customCliAgents + CustomCliAgentConfig(
-                        id = AGENT_ID,
-                        name = "stub",
-                        executable = "bash",
-                        args = listOf("/workspace/stub-acp.sh"),
-                    ),
-                )
-            }
-
+        withStub("itest cli stale") { assistant, conversationId, _ ->
             // Seed a conversation in the exact state left by a mid-turn save followed by SIGKILL:
             // completed t1, open reasoning, in-progress Auto t2, dead Pending t3, and ask_question t4.
             val killedAt = Clock.System.now() - 3.hours
@@ -178,7 +153,7 @@ class ChatServiceCliMidTurnSaveInstrumentedTest {
             val seeded = Conversation.ofId(conversationId).copy(
                 assistantId = assistant.id,
                 cliSession = ConversationCliSession(
-                    agentId = AGENT_ID,
+                    agentId = stub.id,
                     permissionMode = CliPermissionMode.AUTO,
                     acpSessionId = "dead-session",
                 ),
@@ -229,73 +204,35 @@ class ChatServiceCliMidTurnSaveInstrumentedTest {
             assertEquals("pending", AcpParts.status(recoveredQuestion))
 
             // Sending the next message must NOT stay stuck on the dead Pending card and must finish cleanly.
+            val active = chat.getConversationFlow(conversationId).value
+            assertEquals(assistant.id, active.assistantId)
+            assertEquals(stub.id, active.cliSession?.agentId)
             chat.sendMessage(conversationId, listOf(UIMessagePart.Text("finish-turn-2")))
             withTimeout(60_000) {
-                chat.getConversationFlow(conversationId).first { conv ->
-                    conv.currentMessages.lastOrNull()?.role == MessageRole.ASSISTANT &&
-                        conv.currentMessages.last().toText().contains("TURN-2-OK")
+                while (true) {
+                    val reply = chat.getConversationFlow(conversationId).value.currentMessages.lastOrNull()
+                    if (reply?.role == MessageRole.ASSISTANT && reply.toText().contains("TURN-2-OK")) break
+                    awaitCliProgress(conversationId)
                 }
             }
             // Earlier recovered turn must not have been overwritten with HTTP cancel JSON.
             val turn1Reply = chat.getConversationFlow(conversationId).value.currentMessages[1]
             assertEquals(listOf(UIMessagePart.Text(interruptedText)), (turn1Reply.parts[2] as UIMessagePart.Tool).output)
-        } finally {
-            withContext(NonCancellable) {
-                runCatching { chat.stopGeneration(conversationId) }
-                runCatching { koin.get<AcpSessionManager>().closeConversation(conversationId) }
-                conversations.getConversationById(conversationId)?.let { runCatching { conversations.deleteConversation(it) } }
-                settingsStore.update { settings ->
-                    settings.copy(
-                        assistants = settings.assistants.filter { it.id != assistant.id },
-                        assistantId = previousAssistantId ?: settings.assistantId,
-                        customCliAgents = settings.customCliAgents.filter { it.id != AGENT_ID },
-                    )
-                }
-                workspaces.delete(workspace.id)
-            }
         }
     }
 
     private fun finishedToolIsSaved(busyMainThread: Boolean) = runBlocking {
-        assumeTrue(args.getString("rootfs") != "false")
-        val workspaces = koin.get<WorkspaceRepository>()
-        val settingsStore = koin.get<SettingsStore>()
-        val chat = koin.get<ChatService>()
-        val conversations = koin.get<ConversationRepository>()
-        val workspace = workspaces.create("itest-cli-${System.currentTimeMillis()}")
-        val assistant = Assistant(
-            name = "itest cli",
-            workspaceId = Uuid.parse(workspace.id),
-            defaultCliAgentId = AGENT_ID,
-            defaultCliPermissionMode = CliPermissionMode.AUTO,
-        )
-        val conversationId = Uuid.random()
-        var previousAssistantId: Uuid? = null
-        try {
-            assertTrue(workspaces.installRootfs(workspace.id, defaultRootfsUrl()))
-            val files = File(context.filesDir.canonicalFile, "workspaces/${workspace.root}/files")
-            File(files, "stub-acp.sh").writeText(STUB_AGENT)
+        withStub("itest cli") { assistant, conversationId, files ->
             val hanging = File(files, "stub-hanging")
-            settingsStore.update {
-                previousAssistantId = it.assistantId
-                it.copy(
-                    assistants = it.assistants + assistant,
-                    assistantId = assistant.id,
-                    customCliAgents = it.customCliAgents + CustomCliAgentConfig(
-                        id = AGENT_ID,
-                        name = "stub",
-                        executable = "bash",
-                        args = listOf("/workspace/stub-acp.sh"),
-                    ),
-                )
-            }
             chat.initializeConversation(conversationId)
-            assertEquals(AGENT_ID, chat.getConversationFlow(conversationId).value.cliSession?.agentId)
+            val active = chat.getConversationFlow(conversationId).value
+            assertEquals(assistant.id, active.assistantId)
+            assertEquals(stub.id, active.cliSession?.agentId)
 
             val backlog = if (busyMainThread) launch(Dispatchers.Default) { keepMainThreadBusy() } else null
             try {
                 chat.sendMessage(conversationId, listOf(UIMessagePart.Text("run the tool")))
-                withTimeout(300_000) { while (!hanging.exists()) delay(100) }
+                withTimeout(300_000) { while (!hanging.exists()) awaitCliProgress(conversationId) }
             } finally {
                 backlog?.cancel()
             }
@@ -308,20 +245,62 @@ class ChatServiceCliMidTurnSaveInstrumentedTest {
             val stored = conversations.getConversationById(conversationId)?.currentMessages
                 ?.map { message -> message.role.name + ":" + message.parts.map { it::class.simpleName } }
             assertNotNull("finished tool card is only in memory; database has $stored", saved)
-        } finally {
-            withContext(NonCancellable) {
-                runCatching { chat.stopGeneration(conversationId) }
-                runCatching { koin.get<AcpSessionManager>().closeConversation(conversationId) }
-                conversations.getConversationById(conversationId)?.let { runCatching { conversations.deleteConversation(it) } }
-                settingsStore.update { settings ->
-                    settings.copy(
-                        assistants = settings.assistants.filter { it.id != assistant.id },
-                        assistantId = previousAssistantId ?: settings.assistantId,
-                        customCliAgents = settings.customCliAgents.filter { it.id != AGENT_ID },
+        }
+    }
+
+    private suspend fun awaitCliProgress(id: Uuid) {
+        val failure = chat.errors.value.lastOrNull { it.conversationId == id && it.affectsReply }
+        if (failure != null && chat.getGenerationJobStateFlow(id).first() == null) throw failure.error
+        delay(100)
+    }
+
+    private suspend fun withStub(name: String, block: suspend (Assistant, Uuid, File) -> Unit) {
+        assumeTrue(args.getString("rootfs") != "false")
+        val workspaces = koin.get<WorkspaceRepository>()
+        val settings = koin.get<SettingsStore>()
+        val previousAssistantId = settings.settingsSnapshot().assistantId
+        val conversationId = Uuid.random()
+        val workspace = workspaces.create("itest-cli-$conversationId")
+        val assistant = Assistant(
+            name = name,
+            workspaceId = Uuid.parse(workspace.id),
+            defaultCliAgentId = stub.id,
+            defaultCliPermissionMode = CliPermissionMode.AUTO,
+        )
+        chat.addConversationReference(conversationId)
+        withTestCleanup(
+            { chat.stopGeneration(conversationId) },
+            { koin.get<AcpSessionManager>().closeConversation(conversationId) },
+            { conversations.getConversationById(conversationId)?.let { conversations.deleteConversation(it) } },
+            { chat.clearConversationErrors(conversationId) },
+            { chat.removeConversationReference(conversationId) },
+            {
+                settings.update {
+                    it.copy(
+                        assistants = it.assistants.filterNot { entry -> entry.id == assistant.id },
+                        assistantId = previousAssistantId,
+                        customCliAgents = it.customCliAgents.filterNot { entry -> entry.id == stub.id },
                     )
                 }
-                workspaces.delete(workspace.id)
+            },
+            { workspaces.delete(workspace.id) },
+        ) {
+            assertTrue(workspaces.installRootfs(workspace.id, defaultRootfsUrl()))
+            val files = File(context.filesDir.canonicalFile, "workspaces/${workspace.root}/files")
+            File(files, "stub-acp.sh").writeText(STUB_AGENT)
+            settings.update {
+                it.copy(
+                    assistants = it.assistants + assistant,
+                    assistantId = assistant.id,
+                    customCliAgents = it.customCliAgents + stub,
+                )
             }
+            withTimeout(10_000) {
+                settings.settingsFlow.first { current ->
+                    current.assistantId == assistant.id && current.customCliAgents.any { it.id == stub.id }
+                }
+            }
+            block(assistant, conversationId, files)
         }
     }
 
@@ -349,8 +328,6 @@ class ChatServiceCliMidTurnSaveInstrumentedTest {
     }
 
     private companion object {
-        const val AGENT_ID = "itest-stub-acp"
-
         /** One tool call that completes, a text chunk, then the turn stays open until session/cancel. */
         val STUB_AGENT = """
             |#!/bin/bash

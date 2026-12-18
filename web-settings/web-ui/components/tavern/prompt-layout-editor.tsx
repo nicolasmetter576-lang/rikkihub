@@ -1,14 +1,17 @@
 import * as React from "react";
 
-import { ChevronDown, ChevronUp, GripVertical, Plus, SlidersHorizontal, Trash2 } from "lucide-react";
+import dayjs from "dayjs";
+import { ArrowLeft, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, GripVertical, Plus, SlidersHorizontal, Trash2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
 import { Button } from "~/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "~/components/ui/dialog";
+import { Sheet, SheetContent, SheetTitle } from "~/components/ui/sheet";
 import { Switch } from "~/components/ui/switch";
+import { useIsMobile } from "~/hooks/use-mobile";
 import { cn } from "~/lib/utils";
 import { ConfirmDeleteDialog } from "../settings/settings-ui";
-import { CommitInput, CommitInt, CommitTextarea } from "../settings/commit-fields";
+import { CommitInput, CommitInt } from "../settings/commit-fields";
 import { createLongPress } from "../../lib/long-press";
 import {
   contextUnlimited,
@@ -16,9 +19,14 @@ import {
   entryOrder,
   entryPlacement,
   isPlainPromptEntry,
+  mergedSheetEntries,
+  needsPromptPreview,
   newPromptTextEntry,
   optionsOf,
-  presetLayout,
+  PROMPT_ROLES,
+  type EntryPlacement,
+  type LayoutEntry,
+  visibleLayoutEntries,
   UNLIMITED_CONTEXT,
   withContextSize,
   withEntryAdded,
@@ -27,6 +35,7 @@ import {
   withEntryRemoved,
   withEntryUpdated,
   withNewChatPrompt,
+  withPlacement,
   withResponseTokens,
   withSquashSystemMessages,
   withWiFormat,
@@ -34,8 +43,8 @@ import {
   MARKER_MAIN,
   MARKER_RIKKIHUB_CONTEXT,
 } from "../../lib/tavern";
-import type { PromptEntry, PromptPreset } from "../../types/tavern";
-import { PromptEntryFields } from "./prompt-entry-fields";
+import type { PromptEntry, PromptPreset, PromptRole } from "../../types/tavern";
+import { PromptEntryFields, type EntryChange } from "./prompt-entry-fields";
 import { FieldLabel, Hint, SwitchField } from "./tavern-ui";
 
 /** Display name: built-in entries get a translated name, the rest their own name (or identifier). */
@@ -65,96 +74,249 @@ export function useEntryTitle() {
   );
 }
 
-/**
- * An assistant's prompt layout (the Prompt Manager): entries in the order they are sent, drag to reorder.
- * Clicking an entry (or its arrow) opens just a large content box; a long press (or the sliders button) opens the
- * advanced dialog — name, role, position, when to send, keep original text, move up/down and delete.
- *
- * In SillyTavern mode every entry is listed (markers are filled in by the app and can only be switched and moved) and
- * the assembly options follow. With it off only the main prompt and the user's own entries are listed; the rest stays in
- * the preset untouched and is not sent either (the app sends `plainLayout`).
- *
- * Changes go to [onChange] as a whole new preset (the page keeps them in its draft until Save).
- */
+type EditorView = "entries" | "merged" | "preview" | "single";
+
+const ROLE_KEYS = {
+  system: "layout.roleSystem",
+  user: "layout.roleUser",
+  assistant: "layout.roleAssistant",
+} as const;
+
 export function PromptLayoutEditor({
   preset,
   onChange,
   modelContextLength,
+  messageTemplate,
+  hasPresetMessages,
   tavernMode = true,
 }: {
   preset: PromptPreset;
   onChange: (preset: PromptPreset) => void;
   modelContextLength?: number | null;
+  messageTemplate?: string | null;
+  hasPresetMessages?: boolean;
   tavernMode?: boolean;
 }) {
   const { t } = useTranslation("tavern");
   const entryTitle = useEntryTitle();
-  const layout = presetLayout(preset).filter(({ entry }) => tavernMode || isPlainPromptEntry(entry));
+  const mobile = useIsMobile();
+  const layout = visibleLayoutEntries(preset, tavernMode);
+  const merged = mergedSheetEntries(preset, tavernMode);
+  const showPreview = needsPromptPreview({ preset, tavernMode, messageTemplate, hasPresetMessages });
+  const total = layout.reduce((count, { entry, enabled }) =>
+    count + (enabled && !entry.marker ? (entry.content ?? "").length : 0), 0);
+  const [view, setView] = React.useState<EditorView>(mobile && !merged.length ? "entries" : "merged");
+  const [selectedId, setSelectedId] = React.useState<string | undefined>(merged[0]?.entry.identifier);
+  const [advancedId, setAdvancedId] = React.useState<string | null>(null);
+  const [deleting, setDeleting] = React.useState<PromptEntry | null>(null);
   const [dragging, setDragging] = React.useState<string | null>(null);
   const [over, setOver] = React.useState<string | null>(null);
-  const [deleting, setDeleting] = React.useState<PromptEntry | null>(null);
+  const sheet = React.useRef<HTMLDivElement>(null);
+  const selected = layout.find(({ entry }) => entry.identifier === selectedId)?.entry;
+  const single = view === "single" ? selected : undefined;
+  const advancedIndex = layout.findIndex(({ entry }) => entry.identifier === advancedId);
+  const advanced = layout[advancedIndex]?.entry;
+  const showList = mobile && (view === "entries" || view === "single");
+  if ((view === "preview" && !showPreview) || (view === "entries" && !mobile)) setView("merged");
+  if (view === "single" && !selected) setView(mobile ? "entries" : "merged");
+
+  function selectEntry(identifier: string, entries: LayoutEntry[]) {
+    setSelectedId(identifier);
+    const index = entries.findIndex(({ entry }) => entry.identifier === identifier);
+    if (mobile || index < 0) {
+      setView("single");
+      return;
+    }
+    setView("merged");
+    // The sheet may first need to mount when leaving preview or a single entry.
+    requestAnimationFrame(() => {
+      const field = sheet.current?.querySelectorAll("textarea")[index];
+      field?.focus({ preventScroll: true });
+      field?.scrollIntoView({ block: "nearest" });
+    });
+  }
+
+  function endDrag() {
+    setDragging(null);
+    setOver(null);
+  }
+
+  const tabs = (
+    <div className="flex flex-1 rounded-md bg-muted p-0.5 md:flex-none">
+      {(["entries", "merged", "preview"] as const).map((tab) => {
+        if ((tab === "entries" && !mobile) || (tab === "preview" && !showPreview)) return null;
+        return (
+          <button
+            key={tab}
+            type="button"
+            aria-pressed={tab === "entries" ? showList : view === tab}
+            className="h-7 flex-1 rounded px-2 text-xs font-medium whitespace-nowrap text-muted-foreground hover:text-foreground aria-pressed:bg-background aria-pressed:text-foreground aria-pressed:shadow-sm"
+            onClick={() => setView(tab)}
+          >
+            {t({ entries: "layout.tabEntries", merged: "layout.tabMerged", preview: "layout.tabPreview" }[tab])}
+          </button>
+        );
+      })}
+    </div>
+  );
 
   return (
-    <div className="flex flex-col gap-2">
-      <Hint>{t(tavernMode ? "layout.hint" : "layout.hintPlain")}</Hint>
-      <Hint>{t("layout.gestureHint")}</Hint>
-      <ul className="flex flex-col gap-2">
-        {layout.map(({ entry, enabled }, index) => (
-          <li
-            key={entry.identifier}
-            data-layout-entry={entry.identifier}
-            onDragOver={(event) => {
-              if (dragging === null) return;
-              event.preventDefault();
-              setOver(entry.identifier);
-            }}
-            onDrop={(event) => {
-              event.preventDefault();
-              if (dragging !== null) onChange(withEntryMovedTo(preset, dragging, entry.identifier));
-              setDragging(null);
-              setOver(null);
-            }}
-            className={cn("rounded-lg border", over === entry.identifier && dragging !== entry.identifier && "border-primary")}
-          >
-            <LayoutEntryCard
-              entry={entry}
-              enabled={enabled}
-              tavernMode={tavernMode}
-              title={entryTitle(entry)}
-              isFirst={index === 0}
-              isLast={index === layout.length - 1}
-              onDragStart={(event) => {
-                event.dataTransfer.effectAllowed = "move";
-                event.dataTransfer.setData("text/plain", entry.identifier);
-                const card = event.currentTarget.closest("li");
-                if (card) event.dataTransfer.setDragImage(card, 16, 16);
-                setDragging(entry.identifier);
+    <div className="flex h-[min(74dvh,48rem)] min-h-80 flex-col overflow-hidden rounded-lg border bg-card md:grid md:min-h-[30rem] md:grid-cols-[15rem_minmax(0,1fr)] md:grid-rows-[minmax(0,1fr)] lg:grid-cols-[17rem_minmax(0,1fr)]">
+      {mobile ? <div className="flex shrink-0 border-b px-2 py-1.5">{tabs}</div> : null}
+      {!mobile || showList ? (
+        <aside className="flex min-h-0 min-w-0 flex-1 flex-col bg-muted/30 md:border-r">
+          <div className="flex h-10 shrink-0 items-center justify-between border-b px-3 text-sm font-medium">
+            {mobile ? <span className="text-xs text-muted-foreground">{t("layout.charCount", { p1: total })}</span> : t("layout.tabEntries")}
+            <Button
+              type="button"
+              size="xs"
+              variant="outline"
+              aria-label={t("layout.add")}
+              onClick={() => {
+                const entry = newPromptTextEntry(t("layout.newEntry"));
+                const next = withEntryAdded(preset, entry);
+                onChange(next);
+                selectEntry(entry.identifier, mergedSheetEntries(next, tavernMode));
               }}
-              onDragEnd={() => {
-                setDragging(null);
-                setOver(null);
-              }}
-              onEnabled={(on) => onChange(withEntryEnabled(preset, entry.identifier, on))}
-              // move past the visible neighbour: with SillyTavern mode off, hidden markers sit in between
-              onMove={(delta) => {
-                const target = layout[index + delta];
-                if (target) onChange(withEntryMovedTo(preset, entry.identifier, target.entry.identifier));
-              }}
-              onChange={(transform) => onChange(withEntryUpdated(preset, entry.identifier, transform))}
-              onDelete={() => setDeleting(entry)}
+            >
+              <Plus />
+              {t("layout.addShort")}
+            </Button>
+          </div>
+          <ul className="flex min-h-0 flex-1 flex-col gap-1 overflow-y-auto p-1.5">
+            {layout.map(({ entry, enabled }) => (
+              <li
+                key={entry.identifier}
+                data-layout-entry={entry.identifier}
+                className={cn(
+                  "flex shrink-0 items-center gap-1 rounded-md border border-transparent pr-1.5 hover:bg-accent/60",
+                  entry.marker && "border-dashed border-border bg-muted/60",
+                  selectedId === entry.identifier && "border-primary/30 bg-primary/10",
+                  over === entry.identifier && dragging !== entry.identifier && "border-primary",
+                )}
+                onDragOver={(event) => {
+                  if (dragging === null) return;
+                  event.preventDefault();
+                  setOver(entry.identifier);
+                }}
+                onDrop={(event) => {
+                  event.preventDefault();
+                  if (dragging !== null) onChange(withEntryMovedTo(preset, dragging, entry.identifier));
+                  endDrag();
+                }}
+              >
+                <button
+                  type="button"
+                  draggable
+                  aria-label={t("layout.drag")}
+                  className="flex w-6 shrink-0 cursor-grab items-center justify-center self-stretch text-muted-foreground"
+                  onDragStart={(event) => {
+                    event.dataTransfer.effectAllowed = "move";
+                    event.dataTransfer.setData("application/x-rikkihub-prompt-entry", entry.identifier);
+                    event.dataTransfer.setDragImage(event.currentTarget.closest("li")!, 16, 16);
+                    setDragging(entry.identifier);
+                  }}
+                  onDragEnd={endDrag}
+                >
+                  <GripVertical className="size-4" />
+                </button>
+                <EntryTitleButton
+                  entry={entry}
+                  title={entryTitle(entry)}
+                  enabled={enabled}
+                  onClick={() => entry.marker ? setAdvancedId(entry.identifier) : selectEntry(entry.identifier, merged)}
+                  onLongPress={() => setAdvancedId(entry.identifier)}
+                />
+                <Button
+                  type="button"
+                  size="icon-sm"
+                  variant="ghost"
+                  aria-label={t("layout.advanced")}
+                  title={t("layout.advanced")}
+                  onClick={() => setAdvancedId(entry.identifier)}
+                >
+                  <SlidersHorizontal className="size-3.5" />
+                </Button>
+                <Switch
+                  checked={enabled}
+                  onCheckedChange={(on) => onChange(withEntryEnabled(preset, entry.identifier, on))}
+                  aria-label={entryTitle(entry)}
+                />
+              </li>
+            ))}
+          </ul>
+          {tavernMode ? <AssemblyOptionsCard preset={preset} onChange={onChange} modelContextLength={modelContextLength} /> : null}
+        </aside>
+      ) : null}
+      {!showList ? (
+        <section className="flex min-h-0 min-w-0 flex-1 flex-col">
+          {!mobile ? (
+            <div className="flex h-10 shrink-0 items-center justify-between gap-2 border-b px-3 text-sm font-medium">
+              {single ? (
+                <div className="flex min-w-0 items-center gap-2">
+                  <Button type="button" size="xs" variant="outline" onClick={() => setView("merged")}>
+                    <ArrowLeft />
+                    {t("layout.backToMerged")}
+                  </Button>
+                  <span className="truncate">{entryTitle(single)}</span>
+                </div>
+              ) : showPreview ? tabs : <span>{t("layout.tabMerged")}</span>}
+              <span className="shrink-0 text-xs font-normal text-muted-foreground tabular-nums">
+                {t("layout.charCount", { p1: total })}
+              </span>
+            </div>
+          ) : null}
+          {single ? (
+            <SingleEntryEditor
+              key={single.identifier}
+              entry={single}
+              onChange={(transform) => onChange(withEntryUpdated(preset, single.identifier, transform))}
             />
-          </li>
-        ))}
-      </ul>
-      <Button
-        type="button"
-        variant="outline"
-        onClick={() => onChange(withEntryAdded(preset, newPromptTextEntry(t("layout.newEntry"))))}
-      >
-        <Plus className="size-4" />
-        {t("layout.add")}
-      </Button>
-      {tavernMode ? <AssemblyOptionsCard preset={preset} onChange={onChange} modelContextLength={modelContextLength} /> : null}
+          ) : view === "preview" ? (
+            <PromptPreview
+              layout={layout}
+              squash={!tavernMode || optionsOf(preset).squashSystemMessages}
+              messageTemplate={messageTemplate}
+            />
+          ) : (
+            <SeamlessMergedEditor
+              ref={sheet}
+              entries={merged}
+              preset={preset}
+              onChange={onChange}
+              onFocus={setSelectedId}
+            />
+          )}
+        </section>
+      ) : null}
+      {mobile && single ? (
+        <MobileEntrySheet
+          entry={single}
+          entries={layout.filter(({ entry }) => !entry.marker)}
+          onChange={(transform) => onChange(withEntryUpdated(preset, single.identifier, transform))}
+          onSelect={setSelectedId}
+          onAdvanced={() => setAdvancedId(single.identifier)}
+          onClose={() => setView("entries")}
+        />
+      ) : null}
+      {advanced ? (
+        <EntrySettings
+          entry={advanced}
+          tavernMode={tavernMode}
+          isFirst={advancedIndex === 0}
+          isLast={advancedIndex === layout.length - 1}
+          onMove={(delta) => {
+            const target = layout[advancedIndex + delta].entry;
+            onChange(withEntryMovedTo(preset, advanced.identifier, target.identifier));
+          }}
+          onChange={(transform) => onChange(withEntryUpdated(preset, advanced.identifier, transform))}
+          onClose={() => setAdvancedId(null)}
+          onDelete={() => {
+            setAdvancedId(null);
+            setDeleting(advanced);
+          }}
+        />
+      ) : null}
       <ConfirmDeleteDialog
         open={deleting !== null}
         onOpenChange={(open) => {
@@ -172,175 +334,418 @@ export function PromptLayoutEditor({
   );
 }
 
-function entrySummary(entry: PromptEntry, t: (key: string, options?: Record<string, unknown>) => string): string {
-  if (entry.marker === true) return t("layout.marker");
-  const role = t(`layout.role${(entry.role ?? "system")[0].toUpperCase()}${(entry.role ?? "system").slice(1)}`);
-  const where = entryPlacement(entry) === "in_chat"
-    ? t("layout.summaryInChat", { p1: role, p2: entryDepth(entry), p3: entryOrder(entry) })
-    : t("layout.summaryRelative", { p1: role });
-  const preview = (entry.content ?? "").trim().replace(/\s+/g, " ").slice(0, 60);
-  return preview === "" ? where : `${where}\n${preview}`;
-}
-
-function LayoutEntryCard({
+function EntryTitleButton({
   entry,
-  enabled,
-  tavernMode,
   title,
-  isFirst,
-  isLast,
-  onDragStart,
-  onDragEnd,
-  onEnabled,
-  onMove,
-  onChange,
-  onDelete,
+  enabled,
+  onClick,
+  onLongPress,
 }: {
   entry: PromptEntry;
-  enabled: boolean;
-  tavernMode: boolean;
   title: string;
-  isFirst: boolean;
-  isLast: boolean;
-  onDragStart: (event: React.DragEvent<HTMLButtonElement>) => void;
-  onDragEnd: () => void;
-  onEnabled: (enabled: boolean) => void;
-  onMove: (delta: number) => void;
-  onChange: (transform: (entry: PromptEntry) => PromptEntry) => void;
-  onDelete: () => void;
+  enabled: boolean;
+  onClick: () => void;
+  onLongPress: () => void;
 }) {
   const { t } = useTranslation("tavern");
-  const [expanded, setExpanded] = React.useState(false);
-  const [advanced, setAdvanced] = React.useState(false);
   const [pressing, setPressing] = React.useState(false);
-  const isMarker = entry.marker === true;
-  // click = content box (markers have none: they open the dialog), long press = advanced dialog
-  const actions = {
-    onClick: () => (isMarker ? setAdvanced(true) : setExpanded((value) => !value)),
-    onLongPress: () => setAdvanced(true),
-    onPressingChange: setPressing,
-  };
-  const latest = React.useRef(actions);
-  latest.current = actions;
+  const latest = React.useRef({ onClick, onLongPress, onPressingChange: setPressing });
+  latest.current = { onClick, onLongPress, onPressingChange: setPressing };
   const press = React.useMemo(() => createLongPress(() => latest.current), []);
   React.useEffect(() => press.cancel, [press]);
+  const content = entry.content ?? "";
+  const summary = [
+    t(ROLE_KEYS[entry.role ?? "system"]),
+    entryPlacement(entry) === "in_chat" && t("layout.depthSummary", { p1: entryDepth(entry) }),
+    content.trim().replace(/\s+/g, " ").slice(0, 30),
+  ].filter(Boolean).join(" · ");
+
   return (
-    <div className={cn(isMarker && "bg-muted/40")}>
-      <div className="flex items-center gap-1 pr-2">
-        <button
-          type="button"
-          draggable
-          onDragStart={onDragStart}
-          onDragEnd={onDragEnd}
-          aria-label={t("layout.drag")}
-          className="flex size-10 shrink-0 cursor-grab items-center justify-center text-muted-foreground"
-        >
-          <GripVertical className="size-4" />
-        </button>
-        <button
-          type="button"
-          data-entry-title={entry.identifier}
-          className={cn(
-            "min-w-0 flex-1 select-none rounded-md py-2 text-left transition-colors [-webkit-touch-callout:none]",
-            pressing && "bg-primary/5 duration-500",
-          )}
-          onPointerDown={(event) => press.down(event)}
-          onPointerMove={(event) => press.move(event)}
-          onPointerUp={() => press.up()}
-          onPointerCancel={press.cancel}
-          onPointerLeave={press.cancel}
-          onContextMenu={(event) => event.preventDefault()}
-          onKeyDown={(event) => {
-            if (event.key !== "Enter" && event.key !== " ") return;
-            event.preventDefault();
-            if (event.key === "Enter" && event.shiftKey) setAdvanced(true);
-            else latest.current.onClick();
+    <button
+      type="button"
+      data-entry-title={entry.identifier}
+      className={cn(
+        "min-w-0 flex-1 rounded-md py-1.5 text-left select-none [-webkit-touch-callout:none]",
+        pressing && "bg-primary/5 duration-500",
+        !enabled && "opacity-50",
+      )}
+      onPointerDown={(event) => press.down(event)}
+      onPointerMove={(event) => press.move(event)}
+      onPointerUp={() => press.up()}
+      onPointerCancel={press.cancel}
+      onPointerLeave={press.cancel}
+      onContextMenu={(event) => event.preventDefault()}
+      onClick={(event) => {
+        if (event.detail === 0) onClick();
+      }}
+      onKeyDown={(event) => {
+        if (event.key === "Enter" && event.shiftKey) {
+          event.preventDefault();
+          onLongPress();
+        }
+      }}
+    >
+      <span className="flex items-center gap-1">
+        <span className={cn("flex-1 truncate text-[13px] font-medium", entry.marker && "text-xs text-muted-foreground")}>{title}</span>
+        {entry.marker ? <span className="sr-only">{t("layout.marker")}</span> : (
+          <span className="shrink-0 text-[11px] text-muted-foreground tabular-nums">{content.length}</span>
+        )}
+      </span>
+      {!entry.marker ? <span className="block truncate text-[11px] text-muted-foreground">{summary}</span> : null}
+    </button>
+  );
+}
+
+// Firefox versions without field-sizing need to measure wrapped lines again when the column changes width.
+function fitField(field: HTMLTextAreaElement) {
+  const sheet = field.parentElement!;
+  const top = sheet.scrollTop;
+  field.style.height = "auto";
+  field.style.height = `${field.scrollHeight}px`;
+  sheet.scrollTop = top;
+}
+
+function watchFieldWidth(field: HTMLTextAreaElement | null) {
+  if (!field || CSS.supports("field-sizing", "content")) return;
+  let width = field.clientWidth;
+  let frame = 0;
+  fitField(field);
+  const observer = new ResizeObserver(() => {
+    if (field.clientWidth === width) return;
+    width = field.clientWidth;
+    // Changing the observed height during delivery can trigger a ResizeObserver loop.
+    cancelAnimationFrame(frame);
+    frame = requestAnimationFrame(() => fitField(field));
+  });
+  observer.observe(field);
+  return () => {
+    observer.disconnect();
+    cancelAnimationFrame(frame);
+  };
+}
+
+export function SeamlessMergedEditor({
+  ref,
+  entries,
+  preset,
+  onChange,
+  onFocus,
+}: {
+  ref?: React.Ref<HTMLDivElement>;
+  entries: LayoutEntry[];
+  preset: PromptPreset;
+  onChange: (preset: PromptPreset) => void;
+  onFocus?: (identifier: string) => void;
+}) {
+  const { t } = useTranslation("tavern");
+  const entryTitle = useEntryTitle();
+  const hostRef = React.useRef<HTMLDivElement | null>(null);
+  React.useEffect(() => {
+    if (typeof CSS !== "undefined" && CSS.supports("field-sizing", "content")) return;
+    hostRef.current?.querySelectorAll("textarea").forEach((el) => fitField(el));
+  }, [entries]);
+  if (!entries.length) return <p className="p-3 text-sm text-muted-foreground">{t("layout.mergedEmpty")}</p>;
+
+  return (
+    <div
+      ref={(node) => {
+        hostRef.current = node;
+        if (typeof ref === "function") ref(node);
+        else if (ref) (ref as React.MutableRefObject<HTMLDivElement | null>).current = node;
+      }}
+      className="min-h-0 flex-1 overflow-y-auto bg-muted/20 px-3 py-2"
+    >
+      {entries.map(({ entry }, index) => {
+        const title = entryTitle(entry);
+        const role = entry.role ?? "system";
+        return (
+          <React.Fragment key={entry.identifier}>
+            {index > 0 ? (
+              <div aria-hidden="true" className="pointer-events-none my-1 flex items-center gap-2 text-[11px] text-muted-foreground select-none">
+                <span className="min-w-6 flex-1 border-t border-dashed" />
+                <span className="truncate">{role === "system" ? title : `${title} · ${t(ROLE_KEYS[role])}`}</span>
+              </div>
+            ) : null}
+            <textarea
+              ref={watchFieldWidth}
+              data-prompt-segment={entry.identifier}
+              aria-label={title}
+              placeholder={title}
+              rows={1}
+              spellCheck={false}
+              className={cn(
+                "block min-h-7 w-full resize-none field-sizing-content overflow-hidden bg-transparent py-0.5 font-mono text-sm leading-6 outline-none",
+                entries.length > 1 && "border-l-2 border-transparent pl-1.5 focus:border-primary",
+              )}
+              value={entry.content ?? ""}
+              onFocus={() => onFocus?.(entry.identifier)}
+              onInput={(event) => {
+                if (event.currentTarget.style.height) fitField(event.currentTarget);
+              }}
+              onChange={(event) => {
+                const content = event.currentTarget.value;
+                onChange(withEntryUpdated(preset, entry.identifier, (current) => ({ ...current, content })));
+              }}
+              onKeyDown={(event) => {
+                const field = event.currentTarget;
+                if (event.nativeEvent.isComposing || field.selectionStart !== field.selectionEnd) return;
+                const up = event.key === "ArrowUp" && field.selectionStart === 0;
+                const down = event.key === "ArrowDown" && field.selectionEnd === field.value.length;
+                if (!up && !down) return;
+                const target = field.parentElement!.querySelectorAll("textarea")[index + (up ? -1 : 1)];
+                if (!target) return;
+                event.preventDefault();
+                const caret = up ? target.value.length : 0;
+                target.focus({ preventScroll: true });
+                target.setSelectionRange(caret, caret);
+                target.scrollIntoView({ block: "nearest" });
+              }}
+            />
+          </React.Fragment>
+        );
+      })}
+    </div>
+  );
+}
+
+function SingleEntryEditor({ entry, onChange, onClose }: {
+  entry: PromptEntry;
+  onChange: EntryChange;
+  onClose?: () => void;
+}) {
+  const { t } = useTranslation("tavern");
+  const entryTitle = useEntryTitle();
+  return (
+    <>
+      <div className="flex shrink-0 flex-wrap items-center gap-1.5 border-b bg-muted/30 px-3 py-2 text-xs">
+        <CommitInput
+          live
+          className="h-8 min-w-24 flex-1 px-2 text-sm"
+          aria-label={t("layout.entryName")}
+          value={entry.name ?? ""}
+          onCommit={(name) => onChange((current) => ({ ...current, name }))}
+        />
+        <select
+          aria-label={t("layout.role")}
+          className="h-8 rounded-md border bg-card px-1.5"
+          value={entry.role ?? "system"}
+          onChange={(event) => {
+            const role = event.currentTarget.value as PromptRole;
+            onChange((current) => ({ ...current, role }));
           }}
         >
-          <p className="truncate text-sm font-medium">{title}</p>
-          <p className="line-clamp-2 whitespace-pre-line text-xs text-muted-foreground">{entrySummary(entry, t)}</p>
-        </button>
-        <Switch checked={enabled} onCheckedChange={onEnabled} aria-label={title} />
-        <Button
-          type="button"
-          size="icon-sm"
-          variant="ghost"
-          aria-label={t("layout.advanced")}
-          title={t("layout.advanced")}
-          onClick={() => setAdvanced(true)}
-        >
-          <SlidersHorizontal className="size-4" />
-        </Button>
-        {!isMarker ? (
-          <Button
-            type="button"
-            size="icon-sm"
-            variant="ghost"
-            aria-label={expanded ? t("layout.collapse") : t("layout.expand")}
-            aria-expanded={expanded}
-            onClick={() => setExpanded((value) => !value)}
+          {PROMPT_ROLES.map((role) => <option key={role} value={role}>{t(ROLE_KEYS[role])}</option>)}
+        </select>
+        {onClose ? (
+          <Button type="button" size="sm" onClick={onClose}>{t("layout.done")}</Button>
+        ) : (
+          <select
+            aria-label={t("layout.position")}
+            className="h-8 rounded-md border bg-card px-1.5"
+            value={entryPlacement(entry)}
+            onChange={(event) => {
+              const placement = event.currentTarget.value as EntryPlacement;
+              onChange((current) => withPlacement(current, placement));
+            }}
           >
-            {expanded ? <ChevronUp className="size-4" /> : <ChevronDown className="size-4" />}
-          </Button>
-        ) : null}
+            <option value="relative">{t("layout.positionRelative")}</option>
+            <option value="in_chat">{t("layout.positionInChat")}</option>
+          </select>
+        )}
       </div>
-      {expanded && !isMarker ? (
-        <div className="px-3 pb-3">
-          <CommitTextarea
-            live
-            rows={12}
-            aria-label={t("layout.entryContent")}
-            placeholder={t("layout.entryContent")}
-            className="min-h-60"
-            value={entry.content ?? ""}
-            onCommit={(content) => onChange((current) => ({ ...current, content }))}
-          />
+      <textarea
+        className="min-h-0 w-full flex-1 resize-none bg-muted/20 p-3 font-mono text-sm leading-6 outline-none"
+        aria-label={t("layout.entryContent")}
+        placeholder={entryTitle(entry)}
+        spellCheck={false}
+        value={entry.content ?? ""}
+        onChange={(event) => {
+          const content = event.currentTarget.value;
+          onChange((current) => ({ ...current, content }));
+        }}
+      />
+    </>
+  );
+}
+
+function MobileEntrySheet({ entry, entries, onChange, onSelect, onAdvanced, onClose }: {
+  entry: PromptEntry;
+  entries: LayoutEntry[];
+  onChange: EntryChange;
+  onSelect: (identifier: string) => void;
+  onAdvanced: () => void;
+  onClose: () => void;
+}) {
+  const { t } = useTranslation("tavern");
+  const entryTitle = useEntryTitle();
+  const index = entries.findIndex((item) => item.entry.identifier === entry.identifier);
+  return (
+    <Sheet open onOpenChange={(open) => { if (!open) onClose(); }}>
+      <SheetContent
+        side="bottom"
+        showCloseButton={false}
+        className="h-[84dvh] gap-0 overflow-hidden rounded-t-xl"
+        aria-describedby={undefined}
+        onOpenAutoFocus={(event) => event.preventDefault()}
+      >
+        <SheetTitle className="sr-only">{entryTitle(entry)}</SheetTitle>
+        <SingleEntryEditor key={entry.identifier} entry={entry} onChange={onChange} onClose={onClose} />
+        <div className="flex shrink-0 items-center justify-between gap-1 border-t bg-muted/30 px-2 pt-1.5 pb-[max(0.375rem,env(safe-area-inset-bottom))]">
+          <Button
+            type="button" size="sm" variant="ghost" className="px-1.5 text-xs"
+            disabled={index === 0} onClick={() => onSelect(entries[index - 1].entry.identifier)}
+          >
+            <ChevronLeft />{t("layout.prevEntry")}
+          </Button>
+          <span className="text-xs text-muted-foreground tabular-nums">{index + 1} / {entries.length}</span>
+          <Button
+            type="button" size="sm" variant="ghost" className="px-1.5 text-xs"
+            disabled={index === entries.length - 1} onClick={() => onSelect(entries[index + 1].entry.identifier)}
+          >
+            {t("layout.nextEntry")}<ChevronRight />
+          </Button>
+          <Button type="button" variant="ghost" size="icon-sm" aria-label={t("layout.advanced")} onClick={onAdvanced}>
+            <SlidersHorizontal />
+          </Button>
+        </div>
+      </SheetContent>
+    </Sheet>
+  );
+}
+
+export function PromptPreview({
+  layout,
+  squash,
+  messageTemplate,
+}: {
+  layout: LayoutEntry[];
+  squash: boolean;
+  messageTemplate?: string | null;
+}) {
+  const { t } = useTranslation("tavern");
+  const entryTitle = useEntryTitle();
+  const now = dayjs();
+  const examples: Record<string, string> = {
+    date: now.format("YYYY-MM-DD"),
+    time: now.format("HH:mm"),
+    user: t("layout.roleUser"),
+    char: t("layout.roleAssistant"),
+  };
+  const active = layout.filter(({ enabled }) => enabled).map(({ entry }) => entry);
+  const inChat = active
+    .filter((entry) => !entry.marker && entryPlacement(entry) === "in_chat")
+    .sort((a, b) => entryDepth(b) - entryDepth(a) || entryOrder(a) - entryOrder(b));
+  const relative = active.filter((entry) => entry.marker === true || entryPlacement(entry) !== "in_chat");
+  const historyIndex = relative.findIndex((entry) => entry.identifier === "chatHistory");
+  const ordered: PromptEntry[] = [];
+  relative.forEach((entry, idx) => {
+    if (idx === historyIndex) ordered.push(...inChat.filter((item) => entryDepth(item) > 0));
+    ordered.push(entry);
+    if (idx === historyIndex) ordered.push(...inChat.filter((item) => entryDepth(item) === 0));
+  });
+  if (historyIndex < 0) ordered.push(...inChat);
+
+  const blocks: { entry: PromptEntry; content: string }[] = [];
+  let previousSystem = false;
+  for (const entry of ordered) {
+    const system = !entry.marker && isPlainPromptEntry(entry) &&
+      (entry.role ?? "system") === "system" && entryPlacement(entry) === "relative";
+    if (!entry.marker && (entry.role ?? "system") === "system" && !entry.content) continue;
+    const content = (entry.content ?? "").replace(/\{\{\s*(date|time|user|char)\s*\}\}/gi,
+      (_, name: string) => examples[name.toLowerCase()]);
+    if (squash && system && previousSystem) {
+      blocks[blocks.length - 1].content += "\n" + content;
+    } else {
+      blocks.push({ entry, content });
+    }
+    previousSystem = system;
+  }
+  const customTemplate = (messageTemplate ?? "{{ message }}").trim() !== "{{ message }}"
+    ? (messageTemplate ?? "")
+    : null;
+
+  return (
+    <div className="min-h-0 flex-1 space-y-2 overflow-y-auto p-3">
+      {blocks.map(({ entry, content }) => {
+        if (entry.marker) {
+          return (
+            <div key={entry.identifier} className="flex items-center justify-between gap-2 rounded-md border border-dashed px-3 py-1.5 text-xs text-muted-foreground">
+              <span className="truncate">{entryTitle(entry)}</span>
+              <span className="shrink-0">{t("layout.marker")}</span>
+            </div>
+          );
+        }
+        const role = entry.role ?? "system";
+        const label = entryPlacement(entry) === "in_chat"
+          ? t("layout.summaryInChat", { p1: t(ROLE_KEYS[role]), p2: entryDepth(entry), p3: entryOrder(entry) })
+          : role === "system" && isPlainPromptEntry(entry) ? t(ROLE_KEYS[role]) : `${t(ROLE_KEYS[role])} · ${entryTitle(entry)}`;
+        return (
+          <div key={entry.identifier} className="rounded-md border bg-muted/40 px-3 py-2">
+            <div className="mb-1 flex items-center justify-between gap-2 text-xs font-medium text-primary">
+              <span className="truncate">{label}</span>
+              <span className="shrink-0 tabular-nums">{t("layout.charCount", { p1: content.length })}</span>
+            </div>
+            <div className="font-mono text-sm leading-relaxed whitespace-pre-wrap [overflow-wrap:anywhere]">{content}</div>
+          </div>
+        );
+      })}
+      {customTemplate !== null ? (
+        <div className="rounded-md border bg-muted/40 px-3 py-2">
+          <div className="mb-1 flex items-center justify-between gap-2 text-xs font-medium text-primary">
+            <span className="truncate">{"{{ message }}"}</span>
+            <span className="shrink-0 tabular-nums">{t("layout.charCount", { p1: customTemplate.length })}</span>
+          </div>
+          <div className="font-mono text-sm leading-relaxed whitespace-pre-wrap [overflow-wrap:anywhere]">{customTemplate}</div>
         </div>
       ) : null}
-      <Dialog open={advanced} onOpenChange={setAdvanced}>
-        <DialogContent className="max-h-[85vh] overflow-y-auto">
-          <DialogHeader>
-            <DialogTitle className="truncate">{title}</DialogTitle>
-            <DialogDescription>{isMarker ? t("layout.markerDesc") : t("layout.advanced")}</DialogDescription>
-          </DialogHeader>
-          {!isMarker ? (
-            <PromptEntryFields
-              entry={entry}
-              scope="layout"
-              onChange={onChange}
-              live
-              showContent={false}
-              showForbidOverrides={tavernMode}
-            />
-          ) : null}
-          <div className="flex items-center gap-1">
-            <Button type="button" size="sm" variant="ghost" disabled={isFirst} onClick={() => onMove(-1)}>
-              <ChevronUp className="size-4" />
-              {t("layout.moveUp")}
-            </Button>
-            <Button type="button" size="sm" variant="ghost" disabled={isLast} onClick={() => onMove(1)}>
-              <ChevronDown className="size-4" />
-              {t("layout.moveDown")}
-            </Button>
-            <span className="flex-1" />
-            {!isMarker ? (
-              <Button
-                type="button"
-                size="sm"
-                variant="ghost"
-                onClick={() => {
-                  setAdvanced(false);
-                  onDelete();
-                }}
-              >
-                <Trash2 className="size-4" />
-                {t("layout.delete")}
-              </Button>
-            ) : null}
-          </div>
-        </DialogContent>
-      </Dialog>
     </div>
+  );
+}
+
+function EntrySettings({ entry, tavernMode, isFirst, isLast, onMove, onChange, onDelete, onClose }: {
+  entry: PromptEntry;
+  tavernMode: boolean;
+  isFirst: boolean;
+  isLast: boolean;
+  onMove: (delta: number) => void;
+  onChange: EntryChange;
+  onDelete: () => void;
+  onClose: () => void;
+}) {
+  const { t } = useTranslation("tavern");
+  const entryTitle = useEntryTitle();
+  return (
+    <Dialog open onOpenChange={(open) => { if (!open) onClose(); }}>
+      <DialogContent className="max-h-[85dvh] overflow-y-auto">
+        <DialogHeader className="min-w-0 pr-5">
+          <DialogTitle className="truncate">{entryTitle(entry)}</DialogTitle>
+          <DialogDescription>{entry.marker ? t("layout.markerDesc") : t("layout.advanced")}</DialogDescription>
+        </DialogHeader>
+        {!entry.marker ? (
+          <PromptEntryFields
+            entry={entry}
+            scope="layout"
+            onChange={onChange}
+            live
+            showContent={false}
+            showForbidOverrides={tavernMode}
+          />
+        ) : null}
+        <div className="flex flex-wrap items-center gap-1">
+          <Button type="button" size="sm" variant="ghost" disabled={isFirst} onClick={() => onMove(-1)}>
+            <ChevronUp />{t("layout.moveUp")}
+          </Button>
+          <Button type="button" size="sm" variant="ghost" disabled={isLast} onClick={() => onMove(1)}>
+            <ChevronDown />{t("layout.moveDown")}
+          </Button>
+          {!entry.marker ? (
+            <Button type="button" size="sm" variant="ghost" className="ml-auto text-destructive" onClick={onDelete}>
+              <Trash2 />{t("layout.delete")}
+            </Button>
+          ) : null}
+        </div>
+      </DialogContent>
+    </Dialog>
   );
 }
 
@@ -368,10 +773,10 @@ function AssemblyOptionsCard({
   const options = optionsOf(preset);
   const unlimited = contextUnlimited(preset);
   return (
-    <div className="rounded-lg border">
+    <div className="max-h-[75%] shrink-0 overflow-y-auto border-t">
       <button
         type="button"
-        className="flex w-full items-center justify-between px-4 py-3 text-left text-sm font-medium"
+        className="sticky top-0 flex h-10 w-full items-center justify-between bg-card px-3 text-left text-xs font-medium"
         aria-expanded={expanded}
         onClick={() => setExpanded((value) => !value)}
       >
@@ -379,7 +784,7 @@ function AssemblyOptionsCard({
         {expanded ? <ChevronUp className="size-4" /> : <ChevronDown className="size-4" />}
       </button>
       {expanded ? (
-        <div className="flex flex-col gap-4 px-4 pb-4">
+        <div className="flex flex-col gap-3 px-3 pb-3">
           <SwitchField
             title={t("layout.contextUnlimited")}
             description={t("layout.contextUnlimitedDesc")}

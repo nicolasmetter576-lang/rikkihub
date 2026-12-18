@@ -51,6 +51,7 @@ data class AcpAgentInfo(
     val mcpHttp: Boolean = false,
     val embeddedContext: Boolean = false,
     internal val compactOverride: String? = null,
+    val audioPrompts: Boolean = false,
 ) {
     internal fun compactThreshold(window: Long? = null): Int? {
         val setting = compactOverride ?: return null
@@ -228,6 +229,7 @@ class AcpSession(
             resume = sessionCapabilities?.containsKey("resume") == true,
             close = sessionCapabilities?.containsKey("close") == true,
             embeddedContext = capabilities?.obj("promptCapabilities")?.get("embeddedContext") == JsonPrimitive(true),
+            audioPrompts = capabilities?.obj("promptCapabilities")?.get("audio") == JsonPrimitive(true),
             imagePrompts = capabilities?.obj("promptCapabilities")?.get("image") == JsonPrimitive(true),
             authMethods = result.arr("authMethods").mapNotNull { method ->
                 val obj = method as? JsonObject ?: return@mapNotNull null
@@ -414,6 +416,7 @@ class AcpSession(
         @Volatile internal var lastPromptUsed: Long? = null
             private set
         @Volatile private var turn: Turn? = null
+        @Volatile internal var onBackgroundUpdate: ((JsonObject) -> Unit)? = null
         @Volatile internal var replayHadHistory = false
         @Volatile internal var compacted = false
             private set
@@ -679,6 +682,10 @@ class AcpSession(
 
         internal fun onUpdate(update: JsonObject) {
             val kind = update.str("sessionUpdate") ?: return
+            if (turn == null && kind in setOf("tool_call_update", "task_notification", "task_update")) {
+                onBackgroundUpdate?.invoke(update)
+                return
+            }
             turn?.record?.let { record ->
                 when (kind) {
                     "tool_call", "tool_call_update" -> record.add("tool", "CLI 工具事件", JsonObject(update - "_meta").toString(), kind)

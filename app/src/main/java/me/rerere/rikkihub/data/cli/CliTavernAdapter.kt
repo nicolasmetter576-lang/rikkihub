@@ -2,10 +2,19 @@ package me.rerere.rikkihub.data.cli
 
 import me.rerere.rikkihub.data.ai.tavern.PreparedTurn
 import me.rerere.rikkihub.data.ai.tavern.WorldInfoActivation
+import me.rerere.tavern.core.PromptRole
 import me.rerere.tavern.prompt.InjectionPosition
 import me.rerere.tavern.prompt.PromptMarkers
 import me.rerere.tavern.worldinfo.WorldInfoPosition
 import java.security.MessageDigest
+
+internal const val AGY_FREEHAND_RUNTIME_PROMPT = """你运行在 Antigravity 的工作区中。如何着手处理任务、如何使用上下文，都由你自己掌握。你的目标是尽你所能，高效、准确地完成任务。
+
+你可以通过 `run_command` 在工作区执行命令。每条命令在新的进程中运行，工作区里的文件会保留。超过等待时间的命令会转到后台，结束时由 Antigravity 通知你。
+
+Antigravity 管理当前对话的上下文。清除无关信息能让你更加专注，把工作做得更好。
+
+任务完成后，直接回复，不再调用工具。请说明你完成了什么，成果放在哪里。"""
 
 /** Dynamic per-turn context injected right before the user message in `session/prompt` (never hashed into `agentProfileHash`). */
 data class CliDynamicTavernInjection(
@@ -28,6 +37,31 @@ data class CliDynamicTavernInjection(
  *    never invalidating `agentProfileHash` or Gemini prefix cache.
  */
 object CliTavernAdapter {
+
+    fun buildFreehandStablePromptDetailed(
+        turn: PreparedTurn,
+        runtimePrompt: String = AGY_FREEHAND_RUNTIME_PROMPT,
+    ): Pair<String, List<CliPrompts.PromptSection>> {
+        val runtime = CliPrompts.PromptSection("freehand_runtime", "Antigravity · Freehand", runtimePrompt)
+        val sections = buildList {
+            for (entry in turn.base.layout.entries) {
+                if (!entry.enabled || entry.injectionPosition == InjectionPosition.ABSOLUTE) continue
+                if (entry.marker == true) {
+                    if (entry.identifier == PromptMarkers.RIKKIHUB_CONTEXT && runtime !in this) add(runtime)
+                } else {
+                    val text = turn.entryText(entry)
+                    if (text.isBlank()) continue
+                    val name = entry.name.orEmpty().ifBlank { entry.identifier }
+                    check(entry.role == null || entry.role == PromptRole.SYSTEM) {
+                        "Antigravity 无法保留「$name」的独立消息角色，请调整该条目或改用普通对话。"
+                    }
+                    add(CliPrompts.PromptSection("preset:${entry.identifier}", name, text))
+                }
+            }
+            if (runtime !in this) add(runtime)
+        }
+        return sections.joinToString("\n") { it.content } to sections
+    }
 
     fun buildStablePrompt(
         turn: PreparedTurn,
@@ -204,12 +238,13 @@ object CliTavernAdapter {
             }
             .sortedWith(compareBy<me.rerere.tavern.prompt.PromptEntry> { it.injectionDepth ?: 0 }.thenBy { it.injectionOrder ?: 0 })
             .mapNotNull { entry ->
-                turn.entryText(entry).trim().takeIf { it.isNotEmpty() }
+                turn.entryText(entry).let { if (turn.freehandMode) it else it.trim() }.takeIf { it.isNotBlank() }
             }
         if (absoluteEntries.isNotEmpty()) {
             val block = absoluteEntries.joinToString("\n\n")
             sections += block
-            sectionMeta += CliPrompts.PromptSection("absolute_entries", "Depth / absolute prompts (${absoluteEntries.size})", block)
+            val label = if (turn.freehandMode) "随本轮发送" else "Depth / absolute prompts (${absoluteEntries.size})"
+            sectionMeta += CliPrompts.PromptSection("absolute_entries", label, block)
         }
 
         val blockText = if (sections.isEmpty()) {

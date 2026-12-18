@@ -105,7 +105,8 @@ internal object DirectoryStrategy : SceneStrategy<NavKey> {
                     }
                     Box(Modifier.weight(1f).fillMaxHeight(), contentAlignment = Alignment.TopCenter) {
                         val maximum = when {
-                            top is Screen.Chat || top is Screen.WorkspaceDetail || top is Screen.ChapterOutline -> Modifier
+                            top is Screen.Chat || top is Screen.WorkspaceDetail || top is Screen.ChapterOutline ||
+                                top is Screen.AssistantPrompt -> Modifier
                             top is Screen.MemoryFile -> Modifier.widthIn(max = 760.dp)
                             isForm || top.results -> Modifier.widthIn(max = 680.dp)
                             else -> Modifier.widthIn(max = 1000.dp)

@@ -88,6 +88,7 @@ export interface ChatInputProps {
   suggestions?: string[];
   conversation?: ConversationDto | null;
   homeCliAgentId?: string | null;
+  freehandAgy?: boolean;
   resolvingCli?: boolean;
   onBusyChange?: (busy: boolean) => void;
   cliSnapshot?: CliRuntimeSnapshot | null;
@@ -370,6 +371,7 @@ function ChatInputInner({
   suggestions = [],
   conversation = null,
   homeCliAgentId,
+  freehandAgy = false,
   resolvingCli = false,
   onBusyChange,
   cliSnapshot,
@@ -418,6 +420,7 @@ function ChatInputInner({
   const codex = useCodexControls(conversation?.id, isCliSession);
   const agy = !isEditing && cliAgentId === "builtin:agy";
   const compact = agy ? cliCompactInput(value) : null;
+  const unsupportedCompact = freehandAgy && compact !== null && !cliSnapshot?.compactSupported;
   const appFollowUp = !!compact && cliSnapshot?.compactSupported && cliSnapshot.effectiveProfileMode !== "raw_agy";
   const [dismissedCommand, setDismissedCommand] = React.useState<string | null>(null);
   const [pickedCommand, setPickedCommand] = React.useState<string | null>(null);
@@ -552,7 +555,12 @@ function ChatInputInner({
   const canUpload = ready && !disabled && !isGenerating && !uploading && !submitting;
   const canSwitchModel = ready && !disabled && !isGenerating && !uploading && !submitting;
   const canUseQuickMessage = ready && !disabled && !uploading && !submitting && !polishing;
-  const actionDisabled = submitting || uploading || polishing || (!canStop && !canSend);
+  const stop = useMutation({
+    networkMode: "always",
+    mutationFn: async () => { await onStop?.(); },
+    onError: () => toast.error(t("chat.stop_failed")),
+  });
+  const actionDisabled = unsupportedCompact || stop.isPending || submitting || uploading || polishing || (!canStop && !canSend);
   const secondaryDisabled = submitting || uploading || polishing || !canSend;
   const canPolish = ready && !disabled && value.trim().length > 0;
 
@@ -730,9 +738,8 @@ function ChatInputInner({
       setError(null);
       try {
         await onStop?.();
-      } catch (submitError) {
-        const message = submitError instanceof Error ? submitError.message : t("chat.send_failed");
-        setError(message);
+      } catch {
+        setError(t("chat.stop_failed"));
       } finally {
         setSubmitting(false);
       }
@@ -759,6 +766,8 @@ function ChatInputInner({
 
   const primaryPress = useStopPress(canStop ? stopTree?.key : undefined,
     () => void handlePrimaryAction(), canStop ? stopTree?.preview : undefined);
+
+  const stopPress = useStopPress(stopTree?.key, () => stop.mutate(), stopTree?.preview);
 
   const handleSecondaryAction = React.useCallback(async (direct = false) => {
     if (secondaryDisabled || !onSendNoAnswer) {
@@ -1009,9 +1018,12 @@ function ChatInputInner({
               {!cliSnapshot?.runtime?.commandsReady && <span className="my-auto text-muted-foreground">{t("chat.cli_waiting")}</span>}
             </div>
           )}
+          {unsupportedCompact && <p role="status" className="px-1 text-xs text-muted-foreground">
+            {t("page:context.freehand.no_compact")}
+          </p>}
           {compact !== null && cliSnapshot?.compactSupported && (
             <div className="flex flex-wrap items-center gap-2 px-1 text-xs text-muted-foreground">
-              <span>{t(cliSnapshot.effectiveProfileMode === "raw_agy" ? "chat.cli_native" : "chat.cli_summary")}</span>
+              <span>{t(freehandAgy || cliSnapshot.effectiveProfileMode === "raw_agy" ? "chat.cli_native" : "chat.cli_summary")}</span>
               {appFollowUp && (
                 <>
                   <Button type="button" size="xs" disabled={actionDisabled} onClick={() => void handleWebCliInput(true)}>
@@ -1128,6 +1140,16 @@ function ChatInputInner({
             </div>
           ) : null}
 
+          {isGenerating && onStop && !isEmpty && (
+            <div className="flex min-h-8 items-center justify-between gap-2 px-1 text-xs">
+              <span role="status">{t(stop.isPending ? "chat.stopping" : "chat.running")}</span>
+              <Button type="button" size="sm" variant="ghost" className="shrink-0 text-destructive"
+                data-testid="chat-stop-current-turn" disabled={stop.isPending}
+                onMouseDown={event => event.preventDefault()} {...stopPress}>
+                <Square className="size-3" />{t("chat.stop_turn")}
+              </Button>
+            </div>
+          )}
           <div className="flex items-start gap-0.5">
           <QuickMessageButton
             key={`${draftKey ?? conversation?.id}:${conversation?.assistantId ?? currentAssistant?.id}`}
@@ -1433,7 +1455,7 @@ function ChatInputInner({
               <Button
                 data-rk-send
                 aria-label={canStop ? t("chat.stop_generating") : t("chat.send")}
-                title={sendHint}
+                title={canStop ? t("chat.stop_generating") : sendHint}
                 {...primaryPress}
                 disabled={actionDisabled}
                 size="icon"

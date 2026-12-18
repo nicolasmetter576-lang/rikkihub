@@ -52,35 +52,67 @@ jobs:
           }))
           PY
           export SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
+          tasks=(":app:assemble$VARIANT")
+          if [[ "$VARIANT" == Debug ]]; then
+            tasks+=(":app:assembleDebugAndroidTest")
+          fi
           ./gradlew --no-daemon --no-parallel --no-configuration-cache --max-workers=2 \
             -Dorg.gradle.jvmargs="-Xmx7g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8" \
-            -Pkotlin.compiler.execution.strategy=in-process ":app:assemble$VARIANT"
+            -Pkotlin.compiler.execution.strategy=in-process "${tasks[@]}"
       - name: Inspect and checksum APKs
         run: |
           mkdir out
           cp app/build/outputs/apk/"${VARIANT,,}"/*.apk out/
+          if [[ "$VARIANT" == Debug ]]; then
+            cp app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk out/
+          fi
           cd out
           python3 - <<'PY'
-          import hashlib, os, pathlib, re, zipfile
+          import hashlib, json, os, pathlib, re, subprocess, zipfile
           # Netty's public TLS capability probe is compiled into SslUtils and OpenSsl.
           probe = "67153216753676a99069a64f0986ef7015efed5eca8d545261c6c1aa9e9117c8"
+          # WorkspaceRemoteMigrationInstrumentedTest contains a literal FAKEKEY fixture.
+          migration_fixture = "956dab893f1029c2337e5f7e936fc74b3fe7e186d66ed5fa67866e390f94bda8"
           pem = re.compile(rb"-----BEGIN ((?:[A-Z0-9]+ )*PRIVATE KEY)-----\s+[A-Za-z0-9+/=\r\n]+-----END \1-----")
           apks = list(pathlib.Path(".").glob("*.apk"))
-          if len(apks) != (3 if os.environ["VARIANT"] == "Release" else 1):
+          if len(apks) != (3 if os.environ["VARIANT"] == "Release" else 2):
               raise SystemExit("Unexpected APK count")
           for apk in apks:
+              allowed = {migration_fixture} if apk.name == "app-debug-androidTest.apk" else {probe}
               with zipfile.ZipFile(apk) as z:
                   for name in z.namelist():
                       if name.endswith((".keystore", ".jks", "local.properties", "google-services.json", ".env", "mock-requests.jsonl")):
                           raise SystemExit("Unexpected private file")
                       data = z.read(name)
                       for match in pem.finditer(data):
-                          if not re.fullmatch(r"classes\d*\.dex", name) or hashlib.sha256(match[0]).hexdigest() != probe:
+                          if not re.fullmatch(r"classes\d*\.dex", name) or hashlib.sha256(match[0]).hexdigest() not in allowed:
                               raise SystemExit("Unexpected private key")
                       if re.search(rb"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----\s+[A-Za-z0-9+/=]{48}", pem.sub(b"", data)):
                           raise SystemExit("Unexpected key material")
+          if os.environ["VARIANT"] == "Debug":
+              dest = pathlib.Path("../instrumentation")
+              dest.mkdir()
+              batch = {
+                  "sourceTree": subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], text=True).strip(),
+                  "runId": os.environ["GITHUB_RUN_ID"],
+                  "attempt": int(os.environ["GITHUB_RUN_ATTEMPT"]),
+              }
+              for key, name in (("app", "app-debug.apk"), ("test", "app-debug-androidTest.apk")):
+                  with open(name, "rb") as source:
+                      path = f"../Debug-apks/{name}" if key == "app" else name
+                      batch[key] = {"path": path, "sha256": hashlib.file_digest(source, "sha256").hexdigest()}
+              (dest / "pair.json").write_text(json.dumps(batch, indent=2) + "\n")
+              pathlib.Path("app-debug-androidTest.apk").rename(dest / "app-debug-androidTest.apk")
           PY
           sha256sum *.apk > SHA256SUMS.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: matrix.variant == 'Debug'
+        with:
+          name: Debug-instrumentation
+          path: instrumentation/
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: ${{ matrix.variant }}-apks

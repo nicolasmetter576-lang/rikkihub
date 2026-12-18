@@ -9,9 +9,17 @@ import androidx.compose.foundation.clickable
 import androidx.annotation.StringRes
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.rememberTextMeasurer
+import me.rerere.rikkihub.data.ai.tools.isFreehandCommandEnabled
+import me.rerere.rikkihub.data.ai.tools.resolveFreehandBashApproval
+import me.rerere.rikkihub.ui.components.ui.ChoiceButton
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -331,6 +339,7 @@ fun WorkspacePage(vm: WorkspaceVM = koinViewModel()) {
             workspaceId = null,
             initialStatus = null,
             allowUnbind = false,
+            notice = if (mode == WorkspaceMode.FREEHAND) stringResource(R.string.freehand_ssh_upload) else null,
             onTestAndBrowse = vm::testAndBrowseRemote,
             onSave = { draft, secret ->
                 val nonNullSecret = requireNotNull(secret) { "SSH credentials are required" }
@@ -468,7 +477,7 @@ private fun WorkspaceCard(
                         overflow = TextOverflow.Ellipsis,
                     )
                     val modeBadgeRes = workspace.mode.badge()
-                    val cmBadgeRes = when (workspace.resolvedCodemodeMode) {
+                    val cmBadgeRes = when (workspace.effectiveCodemodeMode) {
                         CodemodeMode.HYBRID -> R.string.workspace_codemode_badge_hybrid
                         CodemodeMode.ONLY -> R.string.workspace_codemode_badge_only
                         CodemodeMode.OFF -> null
@@ -582,7 +591,7 @@ private fun EditWorkspaceDialog(
     var envMirror by rememberSaveable { mutableStateOf(initialEnvMirror ?: WorkspaceEnvMirror.OFFICIAL) }
     val trimmedName = name.trim()
     val isDuplicate = trimmedName.isNotEmpty() && trimmedName in existingNames
-    val selectedCodemode = if (enableCodemode) CodemodeMode.HYBRID else CodemodeMode.OFF
+    val selectedCodemode = if (enableCodemode && mode != WorkspaceMode.FREEHAND) CodemodeMode.HYBRID else CodemodeMode.OFF
     val canSetupLocalLinux = initialEnvMirror != null && !useRemote && mode != WorkspaceMode.BOOK
     androidx.compose.runtime.LaunchedEffect(canSetupLocalLinux) {
         if (!canSetupLocalLinux) setupEnvironment = false
@@ -617,21 +626,10 @@ private fun EditWorkspaceDialog(
                     )
                 }
                 if (showModeOption) {
-                    WorkspaceChoice(
-                        title = R.string.workspace_create_mode,
-                        choices = listOf(
-                            WorkspaceMode.NORMAL to R.string.workspace_mode_normal,
-                            WorkspaceMode.BOOK to R.string.workspace_mode_book,
-                            WorkspaceMode.HARNESS_MINIMAL to R.string.workspace_page_harness_minimal,
-                        ),
-                        selected = mode,
-                        description = when (mode) {
-                            WorkspaceMode.NORMAL -> R.string.workspace_mode_normal_desc
-                            WorkspaceMode.BOOK -> R.string.workspace_mode_book_desc
-                            WorkspaceMode.HARNESS_MINIMAL -> R.string.workspace_page_harness_minimal_desc
-                        },
-                        onSelect = { mode = it },
-                    )
+                    Text(stringResource(R.string.workspace_create_mode), style = MaterialTheme.typography.labelMedium)
+                    WorkspaceModeSelector(selected = mode, onSelect = { mode = it }, remote = useRemote)
+                }
+                if (showModeOption && mode != WorkspaceMode.FREEHAND) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -733,10 +731,104 @@ private fun <T> WorkspaceChoice(
     }
 }
 
+internal val workspaceModeLabels = listOf(
+    WorkspaceMode.NORMAL to R.string.workspace_mode_short_normal,
+    WorkspaceMode.BOOK to R.string.workspace_mode_short_book,
+    WorkspaceMode.HARNESS_MINIMAL to R.string.workspace_mode_short_minimal,
+    WorkspaceMode.FREEHAND to R.string.workspace_mode_short_freehand,
+)
+
+internal fun workspaceModeColumns(width: Int, buttonWidths: List<Int>, gap: Int): Int =
+    if (buttonWidths.sum() + gap * (buttonWidths.size - 1) <= width) buttonWidths.size else 2
+
+@Composable
+internal fun WorkspaceModeSelector(
+    selected: WorkspaceMode,
+    onSelect: (WorkspaceMode) -> Unit,
+    remote: Boolean,
+    workspace: WorkspaceEntity? = null,
+    host: String? = null,
+    assistantCount: Int = 0,
+) {
+    val labels = workspaceModeLabels.map { stringResource(it.second) }
+    val style = MaterialTheme.typography.labelLarge
+    val measurer = rememberTextMeasurer()
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        if (workspace?.hasConflictingModeFlags == true) {
+            Text(stringResource(R.string.workspace_mode_conflict), color = MaterialTheme.colorScheme.error)
+        }
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
+            val density = LocalDensity.current
+            val gap = with(density) { 2.dp.roundToPx() }
+            val widths = labels.map {
+                val width = measurer.measure(it, style, softWrap = false).size.width
+                with(density) { (width + 2 * 6.dp.roundToPx()).coerceAtLeast(48.dp.roundToPx()) }
+            }
+            val columns = workspaceModeColumns(constraints.maxWidth, widths, gap)
+            val extra = (constraints.maxWidth - widths.sum() - gap * (columns - 1)) / columns
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                labels.indices.chunked(columns).forEach { row ->
+                    SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+                        row.forEachIndexed { position, index ->
+                            val mode = workspaceModeLabels[index].first
+                            val weight = if (columns == labels.size) (widths[index] + extra).toFloat() else 1f
+                            ChoiceButton(
+                                selected = selected == mode && workspace?.hasConflictingModeFlags != true,
+                                onClick = { onSelect(mode) },
+                                modifier = Modifier.weight(weight).fillMaxHeight(),
+                                role = Role.RadioButton,
+                                containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                shape = segmentShape(position, columns),
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
+                            ) { Text(labels[index], style = style) }
+                        }
+                    }
+                }
+            }
+        }
+        val description = when (selected) {
+            WorkspaceMode.NORMAL -> R.string.workspace_mode_normal_desc
+            WorkspaceMode.BOOK -> R.string.workspace_mode_book_desc
+            WorkspaceMode.HARNESS_MINIMAL -> R.string.workspace_page_harness_minimal_desc
+            WorkspaceMode.FREEHAND -> R.string.workspace_mode_freehand_desc
+        }
+        Text(stringResource(description), style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant)
+        if (selected == WorkspaceMode.FREEHAND) {
+            val location = when {
+                remote -> listOfNotNull("SSH", host).joinToString(" · ")
+                workspace?.isSharedRuntime == false -> stringResource(R.string.freehand_phone_isolated)
+                else -> stringResource(R.string.freehand_phone_shared)
+            }
+            val command = when {
+                workspace?.isFreehandCommandEnabled() == false -> R.string.freehand_commands_off
+                resolveFreehandBashApproval(workspace?.toolApprovalOverrides().orEmpty(), remote) -> R.string.freehand_ask
+                else -> R.string.freehand_direct
+            }
+            Text(
+                listOfNotNull(
+                    location,
+                    stringResource(command),
+                    if (assistantCount > 0) stringResource(R.string.freehand_assistants, assistantCount) else null,
+                ).joinToString(" · "),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.primary,
+            )
+            if (remote || workspace?.shellReady == false) {
+                Text(
+                    stringResource(if (remote) R.string.freehand_ssh_upload else R.string.freehand_linux_needed),
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+        }
+    }
+}
+
 /** 列表里跟在状态后面的模式标记；标准模式不标。 */
 @StringRes
 internal fun WorkspaceMode.badge(): Int? = when (this) {
     WorkspaceMode.NORMAL -> null
+    WorkspaceMode.FREEHAND -> R.string.workspace_mode_short_freehand
     WorkspaceMode.BOOK -> R.string.workspace_mode_book
     WorkspaceMode.HARNESS_MINIMAL -> R.string.workspace_page_harness_minimal_badge
 }

@@ -33,7 +33,17 @@ interface ContextSection {
   origin: string | null;
 }
 
+interface FreehandMemorySummary {
+  active: boolean;
+  canUndo: boolean;
+  omittedTurnCount: number;
+  customBlockCount: number;
+  attachedImageCount: number;
+  messages: { role: string; text: string }[];
+}
+
 interface ContextPreview {
+  freehand?: FreehandMemorySummary | null;
   role: string;
   policy: ContextPolicy;
   meter: {
@@ -71,6 +81,9 @@ interface ManagerProps {
   onCheckpoints?: () => void;
   onUsage?: () => void;
   onCompress?: () => void;
+  freehandAgy?: boolean;
+  compactSupported?: boolean;
+  onAppSummary?: () => Promise<void>;
 }
 
 function Meter({ meter }: { meter: ContextPreview["meter"] }) {
@@ -120,7 +133,44 @@ function sourceUrl(origin: string | null) {
   }
 }
 
-function Composition({ preview, onJump, onRecords }: {
+function FreehandMemoryCard({ memory, busy, onChange }: {
+  memory: FreehandMemorySummary;
+  busy: boolean;
+  onChange: (action: "undo" | "restore-original") => void;
+}) {
+  const { t } = useTranslation("page", { keyPrefix: "context.freehand" });
+  return (
+    <section className="space-y-1.5 rounded-lg border p-2.5" data-testid="freehand-memory">
+      <h3 className="text-sm font-semibold">{t("memory")} · {t(memory.active ? "active" : "original")}</h3>
+      <p>{t("counts", {
+        omitted: memory.omittedTurnCount, blocks: memory.customBlockCount, images: memory.attachedImageCount,
+      })}</p>
+      <p className="text-muted-foreground">{t("scope")}</p>
+      <div className="flex flex-wrap gap-1.5">
+        <Button type="button" size="sm" variant="outline" disabled={busy || !memory.canUndo}
+          onClick={() => onChange("undo")}>{t("undo")}</Button>
+        <Button type="button" size="sm" variant="outline" disabled={busy || !memory.active}
+          onClick={() => onChange("restore-original")}>{t("restore")}</Button>
+      </div>
+      {memory.active && !memory.canUndo && <p className="text-muted-foreground">{t("no_undo")}</p>}
+      <details>
+        <summary className="cursor-pointer py-1.5 font-medium">{t("outgoing", { count: memory.messages.length })}</summary>
+        <ol className="divide-y">
+          {memory.messages.map(({ role, text }, index) => (
+            <li key={index} className="space-y-1 py-2">
+              <strong>{t(`roles.${role}`, { defaultValue: role })}</strong>
+              <p className="select-text whitespace-pre-wrap leading-relaxed">{text}</p>
+            </li>
+          ))}
+        </ol>
+      </details>
+    </section>
+  );
+}
+
+function Composition({ preview, onJump, onRecords, children, freehandAgy }: {
+  children?: React.ReactNode;
+  freehandAgy?: boolean;
   preview: ContextPreview;
   onJump?: (id: string) => void;
   onRecords: () => void;
@@ -133,7 +183,8 @@ function Composition({ preview, onJump, onRecords }: {
     const result = new Map<string, { section: ContextSection; index: number }[]>();
     const term = filter.trim().toLowerCase();
     preview.sections.forEach((section, index) => {
-      const source = section.source || t(`kinds.${section.kind}`, { defaultValue: section.kind });
+      const kind = t(`kinds.${section.kind}`, { defaultValue: section.kind });
+      const source = freehandAgy ? kind : section.source || kind;
       if (term && ![section.title, source, section.text].some(s => s.toLowerCase().includes(term))) return;
       const reference = ["template", "variables", "world_info"].includes(section.kind);
       const key = grouped ? source : reference ? t("sources") : section.omitted ? t("otherSections") : "";
@@ -142,7 +193,7 @@ function Composition({ preview, onJump, onRecords }: {
       result.set(key, items);
     });
     return [...result];
-  }, [filter, grouped, preview.sections, t]);
+  }, [filter, freehandAgy, grouped, preview.sections, t]);
   return (
     <>
       <div className="flex flex-wrap items-center gap-2">
@@ -155,7 +206,9 @@ function Composition({ preview, onJump, onRecords }: {
           placeholder={t("filter")} aria-label={t("filter")} />
       </div>
       <div className="min-h-0 flex-1 space-y-2 overflow-y-auto text-xs [overflow-wrap:anywhere]">
-        <p className="leading-relaxed text-muted-foreground">{t(preview.cli ? "agyPreview" : "estimate")}</p>
+        {children}
+        {freehandAgy ? <h3 className="font-medium">{t("freehand.delivered")}</h3>
+          : <p className="leading-relaxed text-muted-foreground">{t(preview.cli ? "agyPreview" : "estimate")}</p>}
         {preview.cli && <Button variant="outline" size="xs" onClick={onRecords}>
           <ArrowUpRight />{t("reconstruction.open")}
         </Button>}
@@ -172,11 +225,12 @@ function Composition({ preview, onJump, onRecords }: {
                 }}>
                   <span className="tabular-nums text-muted-foreground">{index + 1}</span>
                   <span className="min-w-0 flex-1">
-                    <span className="block font-medium">{section.title}</span>
+                    <span className="block font-medium">{freehandAgy
+                      ? t(`freehand.sections.${section.title.replaceAll(".", "_")}`, { defaultValue: section.title }) : section.title}</span>
                     <span className="block truncate text-muted-foreground">
-                      {[t(`kinds.${section.kind}`, { defaultValue: section.kind }), !grouped && section.source].filter(Boolean).join(" · ")}
+                      {[t(`kinds.${section.kind}`, { defaultValue: section.kind }), !grouped && !freehandAgy && section.source].filter(Boolean).join(" · ")}
                     </span>
-                    {section.delivery && <span className="block text-primary">
+                    {!freehandAgy && section.delivery && <span className="block text-primary">
                       {t(`delivery.${section.delivery}`, { defaultValue: section.delivery })}
                     </span>}
                     {section.omitted && <span className="block text-amber-700 dark:text-amber-300">
@@ -188,7 +242,7 @@ function Composition({ preview, onJump, onRecords }: {
                   <ChevronDown className="size-4 shrink-0 group-open/item:rotate-180" />
                 </summary>
                 {expanded.includes(index) && <>
-                  {section.source && <p className="mt-2 text-muted-foreground">{section.source}</p>}
+                  {!freehandAgy && section.source && <p className="mt-2 text-muted-foreground">{section.source}</p>}
                   <pre className="mt-2 whitespace-pre-wrap rounded-md bg-muted/40 p-2 leading-relaxed">{section.text}</pre>
                   {sourceUrl(section.origin) && <a href={sourceUrl(section.origin)} target="_blank" rel="noreferrer"
                     className="mt-1 inline-flex items-center gap-1 text-primary"><ArrowUpRight className="size-3" />{t("openSource")}</a>}
@@ -378,7 +432,10 @@ function Adjustments({ preview, labels, nodes, busy, save, markDirty }: {
   );
 }
 
-export function ContextManager({ conversationId, target, draft, nodes, busy, close, onSend, onJump, onCheckpoints, onUsage, onCompress }: ManagerProps) {
+export function ContextManager({
+  conversationId, target, draft, nodes, busy, close, onSend, onJump, onCheckpoints, onUsage, onCompress,
+  freehandAgy, compactSupported, onAppSummary,
+}: ManagerProps) {
   const { t } = useTranslation("page", { keyPrefix: "context" });
   const [tab, setTab] = React.useState<Tab>(target.tab);
   const initialRole = target.role ?? "main";
@@ -399,9 +456,10 @@ export function ContextManager({ conversationId, target, draft, nodes, busy, clo
       : key === "expert:00000000-0000-0000-0000-000000000000" ? t("generic") : t("expert", { name });
   }
 
+  const managed = !!freehandAgy && role === "main";
   const parts = role === initialRole ? draft : [];
   const preview = useQuery({
-    queryKey: ["context-preview", path, role],
+    queryKey: ["context-preview", path, role, managed],
     queryFn: ({ signal }) => api.post<ContextPreview>(`${path}/preview`, { role, parts }, { signal, cache: "no-store", retry: 0 }),
     enabled: tab !== "records",
     gcTime: 0, staleTime: Infinity, retry: false,
@@ -420,7 +478,8 @@ export function ContextManager({ conversationId, target, draft, nodes, busy, clo
       await action();
     } catch (error) {
       const changed = error instanceof ApiError && error.code === 409;
-      toast.error(t(changed ? "stale" : "writeFailed"));
+      toast.error(changed ? t("stale") : error instanceof Error && !(error instanceof ApiError)
+        ? error.message : t("writeFailed"));
     } finally {
       setPending(false);
     }
@@ -456,8 +515,35 @@ export function ContextManager({ conversationId, target, draft, nodes, busy, clo
             {preview.error ? <p role="alert" className="text-sm">{t("readFailed")}</p>
               : preview.isFetching || !data ? <p role="status">{t("loading")}</p> : <>
                 <Meter meter={data.meter} />
-                {tab === "preview" ? <Composition preview={data} onJump={role === "main" ? onJump : undefined}
-                  onRecords={() => { if (leave()) setTab("records"); }} />
+                {tab === "preview" ? <Composition preview={data} freehandAgy={managed}
+                  onJump={role === "main" ? onJump : undefined}
+                  onRecords={() => { if (leave()) setTab("records"); }}>
+                  {busy && (managed || data.freehand) && <p role="status">{t("freehand.busy")}</p>}
+                  {managed ? (
+                    <section className="space-y-1.5 rounded-lg border p-2.5" data-testid="freehand-antigravity">
+                      <h3 className="text-sm font-semibold">{t("freehand.managed")}</h3>
+                      <p>{t("freehand.auto")}</p>
+                      <p>{t("freehand.request")}</p>
+                      {!compactSupported && <p className="text-muted-foreground">{t("freehand.no_compact")}</p>}
+                      <p className="text-muted-foreground">{t("freehand.summary_hint")}</p>
+                      <div className="flex flex-wrap gap-1.5">
+                        <Button size="sm" variant="outline" disabled={!compactSupported || !onCompress || busy || pending}
+                          onClick={onCompress}>{t("freehand.compact")}</Button>
+                        <Button size="sm" variant="outline" disabled={!onAppSummary || busy || pending}
+                          onClick={() => { if (onAppSummary) void run(onAppSummary); }}>{t("freehand.summary")}</Button>
+                      </div>
+                      {!onAppSummary && <p className="text-muted-foreground">{t("freehand.summary_unavailable")}</p>}
+                    </section>
+                  ) : data.freehand && (
+                    <FreehandMemoryCard memory={data.freehand} busy={busy || pending}
+                      onChange={action => void run(async () => {
+                        await api.post<FreehandMemorySummary>(`conversations/${conversationId}/freehand/memory/${action}`,
+                          undefined, { retry: 0 });
+                        toast.success(t(action === "undo" ? "freehand.undone" : "freehand.restored"));
+                        await preview.refetch();
+                      })} />
+                  )}
+                </Composition>
                   : <Adjustments key={role} preview={data} labels={labels} nodes={nodes} busy={busy || pending}
                     markDirty={() => setDirty(true)} save={(policy, alsoApplyTo) => void run(async () => {
                       await api.put(`${path}/policy`, { role, previous: data.policy, policy, alsoApplyTo }, { retry: 0 });
@@ -472,7 +558,7 @@ export function ContextManager({ conversationId, target, draft, nodes, busy, clo
                 {current && onSend && !!parts.length && data && !data.token &&
                   <span className="w-full text-xs text-muted-foreground">{t("unavailable")}</span>}
                 {current && onUsage && <Button variant="ghost" size="sm" onClick={onUsage}><BarChart3 />{t("usage")}</Button>}
-                {current && onCompress && <Button size="sm" variant="outline" disabled={busy || pending}
+                {current && !managed && onCompress && <Button size="sm" variant="outline" disabled={busy || pending}
                   onClick={onCompress}><Shrink />{t("compress")}</Button>}
                 {current && onSend && <Button size="sm" className="ml-auto" disabled={!sendingAllowed}
                   onClick={() => void run(async () => { await onSend(data!.token!); close(); })}><Send />{t("send")}</Button>}

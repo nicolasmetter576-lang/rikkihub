@@ -46,6 +46,7 @@ import kotlinx.datetime.TimeZone
 import kotlinx.datetime.toLocalDateTime
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.JsonObject
 import me.rerere.ai.core.MessageRole
@@ -102,6 +103,10 @@ import me.rerere.rikkihub.data.mutation.MutationRuntime
 import me.rerere.rikkihub.data.ai.tools.local.PseudoIo
 import me.rerere.rikkihub.data.ai.tools.local.PseudoIoNames
 import me.rerere.ai.provider.ModelAbility
+import me.rerere.ai.ui.WorkspaceToolMode
+import me.rerere.rikkihub.data.ai.tools.WORKSPACE_TOOL_IDENTITY
+import me.rerere.rikkihub.data.ai.tools.issuedWorkspaceIdentity
+import me.rerere.rikkihub.service.closedPendingToolOutput
 import me.rerere.ai.ui.TOOL_STEP_START_KEY
 import me.rerere.ai.ui.markedAsStepStart
 import me.rerere.common.prompt.PromptTexts
@@ -128,6 +133,7 @@ import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.data.ai.prompts.buildMemoryPrompt
 import me.rerere.rikkihub.data.model.MemoryFile
 import me.rerere.rikkihub.data.ai.tavern.PreparedTurn
+import me.rerere.rikkihub.data.freehand.FreehandBashExecutor
 import me.rerere.rikkihub.data.ai.transformers.PreAssemblyTransformer
 import me.rerere.rikkihub.data.model.legacyMainPrompt
 import java.io.File
@@ -281,6 +287,7 @@ private fun ChatToolSnapshot.collaborationIdentity(tool: UIMessagePart.Tool): St
         return identify(args).orEmpty()
     }
     val local = bindings[tool.toolName]?.workspaceIdentity ?: return null
+    if (local.mode == WorkspaceToolMode.FREEHAND) return "freehand:${JsonInstant.encodeToString(local)}"
     if (local.stableId != BuiltinToolIds.SUBAGENT) return null
     val agent = (tool.inputAsJson() as? JsonObject)?.subagentString("agent") ?: return null
     if (agent == WorkspaceSubagentPresets.DEFAULT_AGENT) return null
@@ -657,6 +664,8 @@ class GenerationLoop(
             usageTag ?: UsageTag(UsageSource.CHAT, assistantId = assistant.id, conversationId = conversationId),
         )
         currentCoroutineContext()[CodexTask]?.job = currentCoroutineContext()[Job]
+        val freehand = currentCoroutineContext()[FreehandBashExecutor]
+        if (freehand != null) checkNotNull(persistToolCheckpoint) { "Freehand 需要持久化执行检查点。" }
         val contextRun = currentCoroutineContext()[ContextRun]?.takeUnless { usageTag?.source == UsageSource.MEMORY }
         // Once per collected run (not per tool step, retry, or snapshot rebuild).
         // A real conversation keeps its original identity/priority; standalone manual
@@ -709,6 +718,7 @@ class GenerationLoop(
             contextRun?.recordTool(messages[executed.messageIndex].id, executed.partIndex, executed.tool, includeInput = false)
             messagesLock.withLock {
                 messages = applyToolResultAt(messages, executed)
+                if (freehand != null) persistToolCheckpoint!!(messages)
                 send(GenerationChunk.Messages(messages))
                 lastProgressSentAt = nowMillis()
                 progressDirty = false
@@ -737,7 +747,8 @@ class GenerationLoop(
                 runtime.ensureReady()
                 val epoch = runtime.epochs.epoch(MutationDomain.ROOM_CONVERSATION)
                 val mac = Mac.getInstance("HmacSHA256").apply { init(collaborationKey) }
-                listOf(epoch, conversationId, assistant.id, messageId, index, tool.toolCallId, tool.toolName, identity)
+                val target = if (freehand == null) identity else "$identity:${freehand.stamp}"
+                listOf(epoch, conversationId, assistant.id, messageId, index, tool.toolCallId, tool.toolName, target)
                     .forEach { value ->
                         val text = value.toString()
                         mac.update("${text.length}:$text".toByteArray())
@@ -752,14 +763,24 @@ class GenerationLoop(
         }
 
         suspend fun stillAuthorized(ref: ToolPartRef, snapshot: ChatToolSnapshot?): Boolean {
+            val current = snapshot?.bindings?.get(ref.tool.toolName)?.workspaceIdentity
+            if (WORKSPACE_TOOL_IDENTITY in ref.tool.metadata.orEmpty() || current?.mode == WorkspaceToolMode.FREEHAND) {
+                val issued = ref.tool.issuedWorkspaceIdentity ?: return false
+                if (current == null || !issued.matches(current)) return false
+                if (current.mode == WorkspaceToolMode.FREEHAND && (issued != current || ref.tool.startedAt != null)) return false
+            }
             val signed = ref.tool.metadata?.get(COLLABORATION_GRANT)
             val identity = snapshot?.collaborationIdentity(ref.tool) ?: return signed == null
             val expected = grant(messages[ref.messageIndex].id, ref.partIndex, ref.tool, identity)
             return expected.isNotEmpty() && signed == JsonPrimitive(expected)
         }
 
-        fun ToolPartRef.unavailable() = copy(tool = tool.copy(
-            output = unavailableToolParts(
+        fun ToolPartRef.unavailable(snapshot: ChatToolSnapshot?) = copy(tool = tool.copy(
+            output = if (WORKSPACE_TOOL_IDENTITY in tool.metadata.orEmpty() ||
+                snapshot?.bindings?.get(tool.toolName)?.workspaceIdentity?.mode == WorkspaceToolMode.FREEHAND
+            ) {
+                closedPendingToolOutput(tool, "WORKSPACE_BINDING_INVALID")
+            } else unavailableToolParts(
                 json, "协作目标或权限已变更，或缺少有效授权。请按当前工具目录重新发起调用。", tool.toolName, fixedSnapshot.texts,
             ),
         ))
@@ -784,7 +805,7 @@ class GenerationLoop(
         var endReason: GenerationChunk.GenerationEnd.Reason? = null
         var titleStillNeeded = requestConversationTitle
         var continuation: TextContinuation? = null
-        val autoContinue = work?.config?.autoContinue ?: (assistant.collaboration?.autoContinue == true)
+        val autoContinue = freehand == null && (work?.config?.autoContinue ?: (assistant.collaboration?.autoContinue == true))
         for (stepIndex in consumedSteps until maxSteps) {
             Log.i(TAG, "streamText: start step #$stepIndex (${model.id})")
 
@@ -824,7 +845,7 @@ class GenerationLoop(
                 val gated = refs.map { ref ->
                     val tool = ref.tool
                     when {
-                        !stillAuthorized(ref, approvalSnapshot) -> ref.unavailable()
+                        !stillAuthorized(ref, approvalSnapshot) -> ref.unavailable(approvalSnapshot)
                         // 仍在等审批（同一批里还有没处理的）→ 继续等
                         tool.approvalState is ToolApprovalState.Pending -> {
                             hasPendingApproval = true
@@ -1074,8 +1095,14 @@ class GenerationLoop(
                     }
                     if (index < newPartsFrom || part !is UIMessagePart.Tool || part.isExecuted) return@mapIndexed part
                     val identity = issuedSnapshot.collaborationIdentity(part)
-                    if (identity == null && COLLABORATION_GRANT !in part.metadata.orEmpty()) return@mapIndexed part
+                    // Bash shares a wire name across modes. Only the issuing snapshot can identify its implementation.
+                    val bash = issuedSnapshot.bindings[part.toolName]?.workspaceIdentity?.takeIf { it.stableId == BuiltinToolIds.BASH }
+                    if (identity == null && bash == null && COLLABORATION_GRANT !in part.metadata.orEmpty() &&
+                        WORKSPACE_TOOL_IDENTITY !in part.metadata.orEmpty()
+                    ) return@mapIndexed part
                     val meta = part.metadata.orEmpty().toMutableMap()
+                    if (bash == null) meta.remove(WORKSPACE_TOOL_IDENTITY)
+                    else meta[WORKSPACE_TOOL_IDENTITY] = JsonInstant.encodeToJsonElement(bash)
                     if (identity == null) meta.remove(COLLABORATION_GRANT)
                     else meta[COLLABORATION_GRANT] = JsonPrimitive(grant(reply.id, index, part, identity))
                     part.copy(metadata = meta.takeIf { it.isNotEmpty() }?.let(::JsonObject))
@@ -1110,6 +1137,7 @@ class GenerationLoop(
                 )
                 notifyObserver(eventsObserver, stepFinished)
                 send(stepFinished)
+                if (freehand != null) withContext(Dispatchers.IO) { freehand.store.accept() }
                 if (toolCallRefs.isEmpty()) {
                     // 伪工具读写给模型回了提示或报错：让它看到后再答一次
                     if (settled.retry) continue
@@ -1237,7 +1265,7 @@ class GenerationLoop(
                                 return
                             }
                         if (!stillAuthorized(ref, executionSnapshot)) {
-                            executedTools += ref.unavailable()
+                            executedTools += ref.unavailable(executionSnapshot)
                             return
                         }
                         val toolDef = executionSnapshot.bindings[tool.toolName]
@@ -1359,6 +1387,7 @@ class GenerationLoop(
                                         val updatedParts = msg.parts.toMutableList().apply { set(ref.partIndex, mutated) }
                                         messages.toMutableList().apply { set(ref.messageIndex, msg.copy(parts = updatedParts)) }
                                     } else {
+                                        check(freehand == null) { "执行检查点已失效，命令未启动。" }
                                         messages
                                     }
                                 }
@@ -1376,7 +1405,7 @@ class GenerationLoop(
                         )
                         // 先把开始时间写进消息，界面才能在执行期间实时显示耗时
                         val startedAt = Clock.System.now()
-                        publishProgress { current ->
+                        if (freehand == null) publishProgress { current ->
                             markToolStartedAt(
                                 messages = current,
                                 messageIndex = ref.messageIndex,
@@ -1385,7 +1414,7 @@ class GenerationLoop(
                                 startedAt = startedAt,
                             )
                         }
-                        if (provider is ProviderSetting.Codex && persistToolCheckpoint != null) {
+                        if (freehand == null && provider is ProviderSetting.Codex && persistToolCheckpoint != null) {
                             messagesLock.withLock { persistToolCheckpoint(messages) }
                             currentCoroutineContext()[CodexTask]?.executedTool = true
                         }
@@ -1448,6 +1477,14 @@ class GenerationLoop(
                         } catch (progress: ToolProgressException) {
                             throw (progress.cause ?: progress)
                         } catch (failure: Throwable) {
+                            if (freehand != null) {
+                                Log.w(TAG, "generateText: freehand tool execution failed (callId=${tool.toolCallId})", failure)
+                                val latest = messages[ref.messageIndex].parts[ref.partIndex] as UIMessagePart.Tool
+                                executedTools += ref.copy(tool = latest.timedSince(latest.startedAt).copy(
+                                    output = closedPendingToolOutput(latest, "FREEHAND_EXECUTION_FAILED"),
+                                ))
+                                return
+                            }
                             failure.printStackTrace()
                             executedTools += ref.copy(
                                 tool = tool.timedSince(startedAt).copy(
@@ -1478,6 +1515,11 @@ class GenerationLoop(
                             return
                         } finally {
                             runningTools.decrementAndGet()
+                        }
+                        if (freehand != null) {
+                            val latest = messages[ref.messageIndex].parts[ref.partIndex] as UIMessagePart.Tool
+                            executedTools += ref.copy(tool = latest.timedSince(latest.startedAt).copy(output = result))
+                            return
                         }
                         val timedTool = tool.timedSince(startedAt)
                         // 旧 hasShellAccess 口径仅作 capabilities==null（固定 caller）
@@ -1518,7 +1560,11 @@ class GenerationLoop(
 
             // 保序分段：连续的可并行调用合成一段同时执行（最多 toolLimit 个），独占调用
             // 单独成段并作为分隔点；段与段按原顺序进行。关闭并行/上限 1 = 逐个执行。
-            val toolLimit = settings.toolExecution.effectiveLimit()
+            if (freehand != null) {
+                val name = schedulingSnapshot?.wirePolicy?.allowedSingleClientTool
+                if (name != null) freehand.beginBatch(messages, name)
+            }
+            val toolLimit = if (freehand != null) 1 else settings.toolExecution.effectiveLimit()
             val scheduling = schedulingSnapshot
             fun runsInParallel(ref: ToolPartRef): Boolean {
                 if (toolLimit <= 1 || scheduling == null) return false
@@ -1591,6 +1637,13 @@ class GenerationLoop(
             // 合并时以 messages 里最新的 part metadata 为准, 避免执行前的 tool 快照覆盖它。
             // 回写严格按 part 下标定位: 空 id / 重复 id / 同 id 复用已执行 call 时,
             // 新结果只进自己的 part, 不覆盖已执行历史, 也不把两个 call 混为一个。
+            val notice = freehand?.finishBatch(toolsToProcess.size)
+            if (notice != null) {
+                val last = executedTools.last()
+                executedTools[executedTools.lastIndex] = last.copy(tool = last.tool.copy(
+                    output = last.tool.output + UIMessagePart.Text(notice),
+                ))
+            }
             val executedByIndex = executedTools.associate { it.partIndex to it.tool }
             val lastMessage = messages.last()
             val updatedParts = lastMessage.parts.mapIndexed { index, part ->
@@ -1600,6 +1653,7 @@ class GenerationLoop(
                     ?: part
             }
             messages = messages.dropLast(1) + lastMessage.copy(parts = updatedParts)
+            if (notice != null) persistToolCheckpoint!!(messages)
             send(GenerationChunk.Messages(messages))
             if (work != null) {
                 val pause = work.pauseAtBoundary()
@@ -1919,6 +1973,7 @@ class GenerationLoop(
 
         var messages: List<UIMessage> = messages
         val codexTask = currentCoroutineContext()[CodexTask].takeIf { provider is ProviderSetting.Codex }
+        val freehand = currentCoroutineContext()[FreehandBashExecutor]
         val requestInputs = ProviderRequestInputs(
             deliverProjects = continuation == null,
             assistant = assistant,
@@ -2177,6 +2232,7 @@ class GenerationLoop(
                         // baseMessage (flowOn 的在途事件可能已丢, 不能靠 emit 恢复)。
                         // 有界 cause 链遍历: StreamChunkHandlingException 只包装一层,
                         // 但不排除未来回调再套壳, 按链分类避免漏识别。
+                        if (!hasIngested && freehand?.store?.rollback(effectiveError) == true) continue
                         val protocolError = generateSequence<Throwable>(effectiveError) { it.cause }
                             .take(8)
                             .filterIsInstance<ToolStreamProtocolException>()
@@ -2281,6 +2337,7 @@ class GenerationLoop(
                 var result: me.rerere.ai.provider.TextGenerationResult
                 while (true) {
                     result = executeProviderRequestWithRetry(
+                        rollback = { freehand?.store?.rollback(it) == true },
                         provider = provider,
                         processingStatus = processingStatus,
                         network = settings.networkSetting,
@@ -2391,7 +2448,23 @@ class GenerationLoop(
         val boardDelivery = if (deliverProjects && PROJECT_BOARD in snapshot.collaborationIdentities) {
             snapshot.projectAccess?.delivery()
         } else null
-        val ownSection = requestPromptSection(assistant, memories, settings, snapshot, model, history) +
+        val freehand = currentCoroutineContext()[FreehandBashExecutor]
+        val wireName = snapshot.wirePolicy?.allowedSingleClientTool
+        check(freehand != null || wireName == null) { "Freehand 仅允许原生 API 主聊天使用命令。" }
+        if (freehand != null) {
+            check(turn?.freehandMode == true && wireName != null && snapshot.tools.singleOrNull()?.name == wireName) {
+                "Freehand 命令工具或工作区授权已变化，请重新发送。"
+            }
+            val conflict = (assistant.customBodies + model.customBodies).firstOrNull {
+                it.key.substringBefore('.').substringBefore('[').substringBefore('/') in setOf(
+                    "messages", "contents", "input", "system", "instructions", "systemInstruction", "system_instruction",
+                    "previous_response_id", "previous_interaction_id", "tools", "functions",
+                )
+            }
+            check(conflict == null) { "Freehand 请求不能覆盖 ${conflict?.key}。" }
+        }
+        val ownSection = if (freehand != null) freehand.prompt(checkNotNull(wireName)) else
+            requestPromptSection(assistant, memories, settings, snapshot, model, history) +
             boardDelivery?.let { "\n${it.text}" }.orEmpty()
         suspend fun List<UIMessage>.runTransformers(which: List<MessageTransformer>) = transforms(
             transformers = which,
@@ -2406,7 +2479,8 @@ class GenerationLoop(
             workspaceCapabilities = snapshot.workspaceCapabilities,
         )
         val (preTransformers, postTransformers) = transformers.partition { it is PreAssemblyTransformer }
-        val chat = history.limitContext(assistant.contextMessageLimit).runTransformers(preTransformers)
+        val chat = freehand?.project(history, checkNotNull(wireName))
+            ?: history.limitContext(assistant.contextMessageLimit).runTransformers(preTransformers)
         val assembled = if (turn != null) {
             // 酒馆组装：系统块、世界书、库条目、深度注入按预设布局落位，聊天消息原样保留。
             // 其余转换器在组装之后——它们要看到完整的请求消息（文档包装、OCR、消息模板……）
@@ -2423,8 +2497,9 @@ class GenerationLoop(
             }
         }
         val internalMessages = PseudoIo.toWire(assembled.runTransformers(postTransformers), snapshot.pseudoIoFor(model))
+        freehand?.recordOutbound(internalMessages)
         val params = TextGenerationParams(
-            model = model,
+            model = if (freehand != null) model.copy(tools = emptySet()) else model,
             temperature = assistant.temperature,
             topP = assistant.topP,
             maxTokens = assistant.maxTokens,
@@ -2492,6 +2567,7 @@ class GenerationLoop(
         provider: ProviderSetting,
         processingStatus: MutableStateFlow<String?>,
         network: NetworkSetting,
+        rollback: (Throwable) -> Boolean = { false },
         block: suspend (GenerationTrace) -> T,
     ): T {
         val diagnostics = GenerationDiagnostics(provider, network, statusStrings)
@@ -2502,6 +2578,7 @@ class GenerationLoop(
                 return block(diagnostics.begin())
             } catch (error: Throwable) {
                 if (error is CancellationException) throw error
+                if (rollback(error)) continue
                 if (awaitRateLimitRetry(error, rateLimitRetries, network.enableRateLimitRetry, processingStatus)) {
                     rateLimitRetries++
                     continue
@@ -3028,6 +3105,7 @@ private val PROVIDER_TOOL_METADATA_KEYS = setOf(
     TOOL_STEP_START_KEY,
     "codemode_approval_grant",
     COLLABORATION_GRANT,
+    WORKSPACE_TOOL_IDENTITY,
 )
 
 /** Progress replaces its own UI metadata, but never erases provider provenance or forges it. */

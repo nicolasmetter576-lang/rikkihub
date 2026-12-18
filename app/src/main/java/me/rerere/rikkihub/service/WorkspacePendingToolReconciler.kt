@@ -10,6 +10,12 @@ import me.rerere.rikkihub.data.ai.COLLABORATION_GRANT
 import me.rerere.rikkihub.data.ai.tools.BuiltinToolCatalog
 import me.rerere.rikkihub.data.ai.tools.BuiltinToolIds
 import me.rerere.rikkihub.data.ai.tools.ToolOverride
+import me.rerere.rikkihub.data.ai.tools.WORKSPACE_TOOL_IDENTITY
+import me.rerere.rikkihub.data.ai.tools.issuedWorkspaceIdentity
+import me.rerere.rikkihub.data.ai.tools.WorkspaceGateToolRunner
+import me.rerere.rikkihub.data.ai.tools.toolImplementationId
+import me.rerere.rikkihub.data.ai.tools.workspaceToolIdentity
+import me.rerere.rikkihub.data.ai.tools.wireName
 import me.rerere.rikkihub.data.ai.tools.WorkspaceToolEnablement
 import me.rerere.rikkihub.data.ai.tools.WorkspaceSubagentPresets
 import me.rerere.rikkihub.data.ai.tools.subagentString
@@ -18,6 +24,8 @@ import me.rerere.rikkihub.data.ai.tools.forbiddenWorkspaceToolNames
 import me.rerere.rikkihub.data.ai.tools.resolvedName
 import me.rerere.rikkihub.data.db.entity.CodemodeMode
 import me.rerere.rikkihub.data.db.entity.WorkspaceEntity
+import me.rerere.rikkihub.data.db.entity.WorkspaceMode
+import me.rerere.rikkihub.data.workspace.WorkspaceRuntimeGate
 import me.rerere.rikkihub.data.model.Conversation
 import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.data.model.specialistDispatch
@@ -208,6 +216,7 @@ internal fun buildWorkspacePendingToolJudge(
     toolOverrides: Map<String, ToolOverride>,
     conversation: Conversation? = null,
     assistant: Assistant? = null,
+    runtimeGate: WorkspaceRuntimeGate? = null,
 ): WorkspacePendingToolJudge {
     val resolvedNames: Map<String, String> =
         if (sessionWorkspace != null) {
@@ -235,12 +244,43 @@ internal fun buildWorkspacePendingToolJudge(
 
     val codemodeWireName = BuiltinToolCatalog.require(BuiltinToolIds.CODEMODE).resolvedName(toolOverrides)
     val codemodeEnabled = sessionWorkspace != null &&
-        sessionWorkspace.filesReady &&
-        sessionWorkspace.resolvedCodemodeMode != CodemodeMode.OFF
-    val codemodeOnly = codemodeEnabled && sessionWorkspace?.resolvedCodemodeMode == CodemodeMode.ONLY
+        !sessionWorkspace.hasConflictingModeFlags && sessionWorkspace.filesReady &&
+        sessionWorkspace.effectiveCodemodeMode != CodemodeMode.OFF
+    val codemodeOnly = codemodeEnabled && sessionWorkspace?.effectiveCodemodeMode == CodemodeMode.ONLY
     val dispatchName = BuiltinToolCatalog.require(BuiltinToolIds.SUBAGENT).resolvedName(toolOverrides)
+    val bashName = BuiltinToolCatalog.require(BuiltinToolIds.BASH).resolvedName(toolOverrides)
+    val currentBash = if (sessionWorkspace?.mode == WorkspaceMode.FREEHAND && runtimeGate != null) {
+        workspaceToolIdentity(sessionWorkspace, BuiltinToolIds.BASH, WorkspaceGateToolRunner(runtimeGate))
+    } else null
 
     return WorkspacePendingToolJudge { part, _ ->
+        val issued = part.issuedWorkspaceIdentity
+        if (WORKSPACE_TOOL_IDENTITY in part.metadata.orEmpty()) {
+            if (issued == null || sessionWorkspace == null || issued.workspaceId != sessionWorkspace.id ||
+                issued.mode != sessionWorkspace.mode.wireName() ||
+                issued.implementationId != sessionWorkspace.toolImplementationId(issued.stableId)
+            ) return@WorkspacePendingToolJudge WorkspacePendingToolResolution(
+                WorkspacePendingToolStatus.UNAVAILABLE, "WORKSPACE_BINDING_INVALID",
+            )
+            if (issued.stableId != BuiltinToolIds.CODEMODE && issued.stableId !in resolvedNames) {
+                return@WorkspacePendingToolJudge WorkspacePendingToolResolution(WorkspacePendingToolStatus.UNAVAILABLE, "TOOL_DISABLED")
+            }
+        }
+        if (sessionWorkspace?.mode == WorkspaceMode.FREEHAND &&
+            (part.toolName == bashName || part.toolName == BuiltinToolIds.BASH || issued?.stableId == BuiltinToolIds.BASH)
+        ) {
+            if (issued?.stableId != BuiltinToolIds.BASH) {
+                return@WorkspacePendingToolJudge WorkspacePendingToolResolution(
+                    WorkspacePendingToolStatus.UNAVAILABLE, "LEGACY_UNBOUND_IN_FREEHAND",
+                )
+            }
+            if (currentBash != null && currentBash != issued) {
+                return@WorkspacePendingToolJudge WorkspacePendingToolResolution(WorkspacePendingToolStatus.UNAVAILABLE, "EPOCH_REVOKED")
+            }
+            if (part.startedAt != null) {
+                return@WorkspacePendingToolJudge WorkspacePendingToolResolution(WorkspacePendingToolStatus.UNAVAILABLE, "ALREADY_STARTED")
+            }
+        }
         val cmMeta = part.metadataAs<CodemodeMetadata>()
         val isCodemodePart = cmMeta != null ||
             part.toolName == BuiltinToolIds.CODEMODE ||

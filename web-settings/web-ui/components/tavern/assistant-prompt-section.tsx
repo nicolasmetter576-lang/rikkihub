@@ -19,6 +19,8 @@ export function AssistantPromptSection({
   preset,
   onChange,
   modelContextLength,
+  messageTemplate,
+  hasPresetMessages,
   tavernMode,
   onTavernModeChange,
 }: {
@@ -26,6 +28,8 @@ export function AssistantPromptSection({
   preset: PromptPreset;
   onChange: (preset: PromptPreset) => void;
   modelContextLength?: number | null;
+  messageTemplate?: string | null;
+  hasPresetMessages?: boolean;
   tavernMode: boolean;
   onTavernModeChange: (tavernMode: boolean) => void;
 }) {
@@ -47,6 +51,8 @@ export function AssistantPromptSection({
           preset={preset}
           onChange={onChange}
           modelContextLength={modelContextLength}
+          messageTemplate={messageTemplate}
+          hasPresetMessages={hasPresetMessages}
           tavernMode={tavernMode}
         />
       </section>

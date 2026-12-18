@@ -134,6 +134,7 @@ fun AgyGuardSheet(
     usesSharedWorkspace: Boolean = false,
     filesScope: String? = null,
     onLoadStepDetail: suspend (String, Int) -> AgyTranscriptStepDetail? = { _, _ -> null },
+    freehand: Boolean = false,
 ) {
     val workspaceRepository: WorkspaceRepository = koinInject()
     val configStore: AgyGuardConfigStore = koinInject()
@@ -141,7 +142,7 @@ fun AgyGuardSheet(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    val pagerState = rememberPagerState(initialPage = initialTab.coerceIn(0, 3), pageCount = { 4 })
+    val pagerState = rememberPagerState(initialPage = if (freehand) 2 else initialTab.coerceIn(0, 3), pageCount = { 4 })
     val saveMutex = remember(workspaceId) { Mutex() }
     var localWorkspaceDir by remember(workspaceId) { mutableStateOf<File?>(null) }
     var config by remember(workspaceId) { mutableStateOf(AgyGuardConfig()) }
@@ -183,7 +184,8 @@ fun AgyGuardSheet(
 
     val runtimeManager: me.rerere.rikkihub.data.workspace.WorkspaceRuntimeManager = koinInject()
     val sharedRuntimeSnapshot by runtimeManager.sharedRuntimeState.collectAsState()
-    LaunchedEffect(workspaceId, usesSharedWorkspace, filesScope, sharedRuntimeSnapshot.revision) {
+    LaunchedEffect(workspaceId, usesSharedWorkspace, filesScope, sharedRuntimeSnapshot.revision, freehand) {
+        if (freehand) return@LaunchedEffect
         val wsDir = workspaceRepository.localWorkspaceDir(workspaceId, createIfMissing = false)
         val filesDir = if (usesSharedWorkspace) null else workspaceRepository.localFilesDir(workspaceId)
         localWorkspaceDir = wsDir
@@ -261,7 +263,7 @@ fun AgyGuardSheet(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        text = stringResource(R.string.cli_agy_guard_title),
+                        text = stringResource(if (freehand) R.string.cli_agy_tab_preview else R.string.cli_agy_guard_title),
                         style = MaterialTheme.typography.titleMedium.copy(
                             fontSize = 15.5.sp,
                             lineHeight = 20.sp,
@@ -293,7 +295,7 @@ fun AgyGuardSheet(
                         R.string.cli_agy_tab_logs to "agy_tab_logs",
                     )
                 }
-                ScrollablePageTabs(
+                if (!freehand) ScrollablePageTabs(
                     count = tabs.size,
                     selectedIndex = pagerState.currentPage,
                     contentPadding = PaddingValues(horizontal = 12.dp),
@@ -322,7 +324,7 @@ fun AgyGuardSheet(
                         .fillMaxWidth()
                         .weight(1f)
                         .testTag("agy_guard_pager"),
-                    userScrollEnabled = true,
+                    userScrollEnabled = !freehand,
                 ) { page ->
                     Column(
                         modifier = Modifier
@@ -879,6 +881,20 @@ private fun PreSendSplicingView(
     preview: AgyContextPreview,
     onCopy: (String, String) -> Unit,
 ) {
+    if (preview.effectiveMode == AgyProfileMode.FREEHAND) {
+        Text(stringResource(R.string.freehand_agy_context), style = MaterialTheme.typography.titleSmall)
+        SelectionContainer { Text(stringResource(R.string.freehand_agy_input), style = MaterialTheme.typography.bodySmall) }
+        (preview.stableSections + preview.dynamicSections).forEach { section ->
+            ExpandablePreviewBlock(
+                title = section.label,
+                subtitle = stringResource(R.string.prompt_layout_chars, section.chars),
+                content = section.content,
+                defaultExpanded = false,
+                onCopy = { onCopy(section.key, section.content) },
+            )
+        }
+        return
+    }
     RuntimeAlignmentCard(alignment = preview.runtimeAlignment)
 
     val mode = when (preview.companionMode) {

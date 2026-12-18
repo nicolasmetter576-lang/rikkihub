@@ -131,7 +131,8 @@ class GenerationTrace(val withoutPings: Boolean = false) : AbstractCoroutineCont
                     val exchange = request.tag(GenerationTrace::class.java)?.exchange
                     exchange?.connected(chain.connection()!!.protocol())
                     val response = chain.proceed(request)
-                    if (exchange == null || response.code == 101) return@addNetworkInterceptor response
+                    // SSE error parsing needs the original response body to recognize context overflow.
+                    if (exchange == null || !response.isSuccessful) return@addNetworkInterceptor response
 
                     // Count successful body reads, including SSE comments, without inspecting the bytes.
                     val body = response.body

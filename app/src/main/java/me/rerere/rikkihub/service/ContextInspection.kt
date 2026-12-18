@@ -128,6 +128,7 @@ internal data class ContextPreview(
     val token: String? = null,
     val cli: Boolean = false,
     val rebuild: Boolean = false,
+    val freehand: me.rerere.rikkihub.data.freehand.FreehandMemorySummary? = null,
 )
 
 @Serializable

@@ -76,7 +76,7 @@ import me.rerere.rikkihub.data.db.migrations.Migration_22_23
 import me.rerere.rikkihub.data.db.migrations.Migration_8_9
 import me.rerere.rikkihub.utils.JsonInstant
 
-internal const val APP_DATABASE_VERSION = 59
+internal const val APP_DATABASE_VERSION = 60
 
 @Database(
     entities = [
@@ -177,6 +177,7 @@ internal const val APP_DATABASE_VERSION = 59
         AutoMigration(from = 56, to = 57),
         AutoMigration(from = 57, to = 58),
         AutoMigration(from = 58, to = 59),
+        AutoMigration(from = 59, to = 60),
     ]
 )
 @TypeConverters(TokenUsageConverter::class)

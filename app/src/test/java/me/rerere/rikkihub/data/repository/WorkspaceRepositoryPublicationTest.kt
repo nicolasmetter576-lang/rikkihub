@@ -259,6 +259,13 @@ class WorkspaceRepositoryPublicationTest {
                 publish()
                 1
             }
+        override suspend fun setFreehand(id: String, enabled: Boolean, updatedAt: Long): Int =
+            statement.withLock {
+                val row = rows[id] ?: return@withLock 0
+                rows[id] = row.copy(freehand = enabled, updatedAt = updatedAt)
+                publish()
+                1
+            }
         override suspend fun setCodemodeMode(id: String, mode: String, updatedAt: Long): Int =
             statement.withLock {
                 val row = rows[id] ?: return@withLock 0

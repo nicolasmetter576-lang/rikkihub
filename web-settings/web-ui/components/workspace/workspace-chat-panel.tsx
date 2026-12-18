@@ -508,16 +508,17 @@ export function WorkspaceChatPanel({
         type="button"
         size="icon-sm"
         variant="ghost"
+        className="shrink-0"
         disabled={listBesideEditor ? !path : !main.openFile && !path}
         onClick={goBack}
         title={t("chat_panel.back")}
       >
         <ArrowLeft className="size-4" />
       </Button>
-        <nav className="flex min-w-0 flex-1 items-center gap-0.5 text-xs">
+        <nav className="flex min-w-0 flex-1 items-center gap-0.5 overflow-hidden text-xs">
           <button
             type="button"
-            className="shrink-0 rounded px-1 py-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"
+            className="min-w-0 truncate rounded px-1 py-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"
             onClick={() => goToPath("")}
           >
             {workspace?.name ?? t("chat_panel.root")}
@@ -550,7 +551,7 @@ export function WorkspaceChatPanel({
           ) : null}
         </nav>
         {actions ? (
-          <>
+          <div className="flex shrink-0 items-center gap-0.5">
             <Button
               type="button"
               size="icon-sm"
@@ -569,10 +570,12 @@ export function WorkspaceChatPanel({
             >
               <FilePlus className="size-4" />
             </Button>
-          </>
+          </div>
         ) : null}
-      {refreshButton}
-      {extra}
+      <div className="flex shrink-0 items-center gap-0.5">
+        {refreshButton}
+        {extra}
+      </div>
     </div>
   );
 
@@ -616,7 +619,7 @@ export function WorkspaceChatPanel({
             <p className="text-sm text-muted-foreground">{t("chat_panel.empty_dir")}</p>
           </div>
         ) : (
-          <ul>
+          <ul className="@container">
             {sortedEntries.map((entry) => {
               const kind = detectWorkspaceFileKind(entry.name);
               const Icon = entry.isDirectory ? Folder : kind === "image" ? ImageIcon : FileText;
@@ -639,7 +642,7 @@ export function WorkspaceChatPanel({
                     <button
                       type="button"
                       className={cn(
-                        "flex min-w-0 flex-1 items-center gap-2.5 px-2 py-2 text-left hover:bg-muted/60",
+                        "flex min-w-0 flex-1 items-center gap-2 px-1.5 py-2 text-left hover:bg-muted/60",
                         current && "bg-muted font-medium",
                         !entry.isDirectory && otherPath === entry.path && "font-medium",
                       )}
@@ -653,10 +656,12 @@ export function WorkspaceChatPanel({
                         )}
                       />
                       <span className="min-w-0 flex-1 truncate text-sm">{entry.name}</span>
-                      <span className="shrink-0 text-xs text-muted-foreground">
-                        {entry.isDirectory ? "" : formatWorkspaceBytes(entry.sizeBytes)}
-                      </span>
-                      <span className="hidden shrink-0 text-xs text-muted-foreground sm:inline">
+                      {!entry.isDirectory && (
+                        <span className="hidden shrink-0 text-xs text-muted-foreground @min-[18rem]:inline">
+                          {formatWorkspaceBytes(entry.sizeBytes)}
+                        </span>
+                      )}
+                      <span className="hidden shrink-0 text-xs text-muted-foreground @min-[26rem]:inline">
                         {formatEntryTime(entry.updatedAt)}
                       </span>
                     </button>

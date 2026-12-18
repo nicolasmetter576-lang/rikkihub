@@ -48,7 +48,7 @@ private val VisibleTriggers = listOf(
  *
  * 改动以 `(PromptEntry) -> PromptEntry` 的形式交给调用方，调用方负责写回对应位置。
  *
- * @param showContent 助手布局的高级设置面板不带内容（内容在条目卡片里展开编辑）
+ * @param showContent 助手布局的高级设置面板不带内容（正文在整篇或单条编辑器中修改）
  * @param showForbidOverrides 「保留原文」只在酒馆模式下有意义（角色卡才会替换主提示词）
  */
 @Composable

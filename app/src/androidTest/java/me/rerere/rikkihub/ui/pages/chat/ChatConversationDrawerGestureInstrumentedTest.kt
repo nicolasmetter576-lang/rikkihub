@@ -1583,16 +1583,30 @@ class ChatConversationDrawerGestureInstrumentedTest {
         assertEquals("blank double tap closes the mini canvas", BoardDetent.DOCK, detent())
 
         // A drag that catches a settle animation starts where the sheet is, without a jump.
+        val start = heightOf(BoardDetent.DOCK)
+        val end = heightOf(BoardDetent.FULL)
         instrumentation.runOnMainSync { board.open() }
-        SystemClock.sleep(70)
-        val caught = onMain {
-            board.beginSheetDrag()
-            board.sheetHeightPx.floatValue
+        val deadline = SystemClock.uptimeMillis() + 3_000
+        var caught: Float?
+        do {
+            caught = onMain {
+                val height = board.sheetHeightPx.floatValue
+                if (board.sheetAnimating && height > start + 1f && height < end - 1f) {
+                    board.beginSheetDrag()
+                    height
+                } else null
+            }
+            if (caught != null) break
+            SystemClock.sleep(8)
+        } while (SystemClock.uptimeMillis() < deadline)
+        checkNotNull(caught) {
+            "No intermediate animation frame from ${start / densityVal}dp to ${end / densityVal}dp; " +
+                "height=${heightDp()}dp, animating=${onMain { board.sheetAnimating }}"
         }
+        assertTrue("drag took over the sheet", onMain { board.sheetDragging })
         SystemClock.sleep(100)
         assertFalse("catching stops the animation", onMain { board.sheetAnimating })
         assertEquals("caught height holds", caught, onMain { board.sheetHeightPx.floatValue }, 0.5f)
-        assertTrue("caught mid-way, got ${caught / densityVal}dp", caught > heightOf(BoardDetent.DOCK) + 1f && caught < heightOf(BoardDetent.FULL) - 1f)
         instrumentation.runOnMainSync { board.endSheetDrag(0f, cancelled = false) }
         settled()
         assertTrue("released on a detent", detent() in listOf(BoardDetent.DOCK, BoardDetent.TRAY, BoardDetent.FULL))

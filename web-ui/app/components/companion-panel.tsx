@@ -29,6 +29,7 @@ type Message = CompanionSnapshot["messages"][number];
 
 export function AgySpecialistPreview({ preview }: { preview: AgyContextPreviewDto }) {
   const { t } = useTranslation("page");
+  if (preview.effectiveMode === "freehand") return null;
   const specialists = preview.controlledSpecialists ?? [];
   const issues = Object.entries(preview.specialistUnavailable ?? {});
   const mode = preview.companionMode;

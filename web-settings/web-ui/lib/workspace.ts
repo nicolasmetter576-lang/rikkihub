@@ -128,28 +128,46 @@ export const WORKSPACE_TOOL_ENABLEMENT_BOOK_IDS = [
   ...WORKSPACE_TOOL_ENABLEMENT_NORMAL_IDS,
 ] as const;
 
-export function workspaceMode(workspace: Pick<Workspace, "harnessMinimal" | "bookMode" | "mode">): WorkspaceMode {
-  if (workspace.mode === "harness_minimal" || workspace.harnessMinimal) return "minimal";
-  if (workspace.mode === "book" || workspace.bookMode) return "book";
-  return "normal";
+export const WORKSPACE_MODES = ["normal", "book", "minimal", "freehand"] as const;
+
+export function workspaceMode(
+  workspace: Pick<Workspace, "harnessMinimal" | "bookMode" | "freehand" | "mode">,
+): WorkspaceMode | null {
+  switch (workspace.mode) {
+    case "harness_minimal": return "minimal";
+    case "book":
+    case "freehand": return workspace.mode;
+    case "normal":
+    case undefined:
+      if (workspace.harnessMinimal) return "minimal";
+      if (workspace.bookMode) return "book";
+      return workspace.freehand ? "freehand" : "normal";
+    default: return null;
+  }
 }
 
 export function workspaceApiMode(mode: WorkspaceMode): WorkspaceApiMode {
-  switch (mode) {
-    case "book":
-      return "book";
-    case "minimal":
-      return "harness_minimal";
-    default:
-      return "normal";
-  }
+  return mode === "minimal" ? "harness_minimal" : mode;
 }
 
-export function workspaceCodemodeMode(workspace: Pick<Workspace, "codemodeMode">): CodemodeMode {
-  if (workspace.codemodeMode === "hybrid" || workspace.codemodeMode === "only") {
-    return workspace.codemodeMode;
-  }
-  return "off";
+export function freehandCommandPolicy(workspace: Pick<Workspace,
+  "toolEnablement" | "toolEnablementCorrupt" | "toolApprovals" | "remoteEnabled" | "modeConflict" | "hasConflictingModeFlags"
+>) {
+  const enabled = workspace.toolEnablement;
+  const approval = workspace.toolApprovals;
+  return {
+    enabled: !!enabled && !workspace.toolEnablementCorrupt && !workspace.modeConflict && !workspace.hasConflictingModeFlags &&
+      enabled.bash !== false && enabled.workspace_shell !== false,
+    needsApproval: approval?.workspace_shell === true || (approval?.bash ?? !!workspace.remoteEnabled),
+  };
+}
+
+export function workspaceCodemodeMode(
+  workspace: Pick<Workspace, "codemodeMode" | "mode" | "freehand" | "effectiveCodemodeMode">,
+): CodemodeMode {
+  if (workspaceMode(workspace) === "freehand") return "off";
+  const mode = workspace.effectiveCodemodeMode ?? workspace.codemodeMode;
+  return mode === "hybrid" || mode === "only" ? mode : "off";
 }
 
 export function workspaceCodemodeApproval(
@@ -167,12 +185,15 @@ export function parseModeChangeConflict(error: unknown): WorkspaceModeChangeConf
   if (error.errorCode !== "MODE_CHANGE_CONFIRMATION_REQUIRED") return null;
   const raw = error.details?.preflight;
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
-  const p = raw as Record<string, unknown>;
+  const p = raw as Partial<WorkspaceModeChangePreflightResponse>;
   return {
     error: error.message,
     code: error.code,
     errorCode: "MODE_CHANGE_CONFIRMATION_REQUIRED",
     preflight: {
+      currentMode: p.currentMode,
+      currentUpdatedAt: p.currentUpdatedAt,
+      currentPolicyEpoch: p.currentPolicyEpoch,
       hasActiveModelExecution: Boolean(p.hasActiveModelExecution),
       hasActiveCliGeneration: Boolean(p.hasActiveCliGeneration),
       hasBookLocks: Boolean(p.hasBookLocks),
@@ -180,6 +201,20 @@ export function parseModeChangeConflict(error: unknown): WorkspaceModeChangeConf
       reasons: Array.isArray(p.reasons) ? p.reasons.filter((r): r is string => typeof r === "string") : [],
     },
   };
+}
+
+export function workspaceModeExpectations(
+  workspace: Pick<Workspace, "mode" | "updatedAt" | "policyEpoch">,
+  preflight: WorkspaceModeChangePreflightResponse,
+  target?: WorkspaceApiMode,
+) {
+  const { currentMode, currentUpdatedAt, currentPolicyEpoch } = preflight;
+  if ((workspace.mode === "freehand" || target === "freehand") &&
+    (currentMode == null || currentUpdatedAt == null || currentPolicyEpoch == null)) return "unsupported";
+  if ((currentMode != null && currentMode !== workspace.mode) ||
+    (currentUpdatedAt != null && currentUpdatedAt !== workspace.updatedAt) ||
+    (workspace.policyEpoch != null && currentPolicyEpoch !== workspace.policyEpoch)) return "stale";
+  return { expectedMode: currentMode, expectedUpdatedAt: currentUpdatedAt, expectedPolicyEpoch: currentPolicyEpoch };
 }
 
 export function workspaceToolEnablementIds(mode: WorkspaceMode): readonly string[] {
@@ -190,6 +225,8 @@ export function workspaceToolEnablementIds(mode: WorkspaceMode): readonly string
       return WORKSPACE_TOOL_ENABLEMENT_BOOK_IDS;
     case "minimal":
       return WORKSPACE_TOOL_ENABLEMENT_MINIMAL_IDS;
+    case "freehand":
+      return ["bash"];
   }
 }
 
@@ -776,9 +813,10 @@ export const workspaceApi = {
       mode: workspaceApiMode(mode),
       harnessMinimal: mode === "minimal",
       bookMode: mode === "book",
+      ...(mode === "freehand" ? { freehand: true } : {}),
       ...(mode === "book" ? { bookPromptLanguage } : {}),
       ...(remote ? { remote } : {}),
-      ...(codemodeMode && codemodeMode !== "off" ? { codemodeMode } : {}),
+      ...(mode !== "freehand" && codemodeMode && codemodeMode !== "off" ? { codemodeMode } : {}),
       ...(options?.setupSharedEnv ? { setupSharedEnv: true } : {}),
       ...(options?.mirror ? { mirror: options.mirror } : {}),
     });
@@ -879,6 +917,9 @@ export const workspaceApi = {
       bookPromptLanguage?: BookPromptLanguage;
       codemodeMode?: CodemodeMode;
       codemodeApproval?: CodemodeApprovalPolicy;
+      expectedMode?: WorkspaceApiMode;
+      expectedUpdatedAt?: number;
+      expectedPolicyEpoch?: number;
       confirmModeChange?: boolean;
     },
   ) {

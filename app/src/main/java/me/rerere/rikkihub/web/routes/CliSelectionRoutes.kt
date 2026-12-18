@@ -9,7 +9,15 @@ import io.ktor.server.routing.Route
 import io.ktor.server.routing.get
 import io.ktor.server.routing.post
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.serialization.Serializable
+import me.rerere.rikkihub.data.ai.tools.isFreehandCommandEnabled
+import me.rerere.rikkihub.data.cli.AgyProfileMode
+import me.rerere.rikkihub.data.cli.FREEHAND_AGY_UNAVAILABLE
+import me.rerere.rikkihub.data.cli.withCliDefault
+import me.rerere.rikkihub.data.db.entity.WorkspaceEntity
+import me.rerere.rikkihub.data.db.entity.WorkspaceMode
 import me.rerere.rikkihub.data.cli.CliAgent
 import me.rerere.rikkihub.data.cli.CliPermissionMode
 import me.rerere.rikkihub.data.creator.definition.CreatorAssistantDefinition
@@ -19,6 +27,7 @@ import me.rerere.rikkihub.data.datastore.getAssistantById
 import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.data.model.Conversation
 import me.rerere.rikkihub.data.mutation.ConversationBusyException
+import me.rerere.rikkihub.data.mutation.MutationConflictException
 import me.rerere.rikkihub.data.repository.ConversationRepository
 import me.rerere.rikkihub.data.repository.WorkspaceRepository
 import me.rerere.rikkihub.service.ChatService
@@ -43,6 +52,14 @@ private data class CliChoices(
     val revision: Long?,
     val generation: Long?,
     val hasHistory: Boolean,
+    val workspaceMode: String?,
+    val workspaceId: String?,
+    val runtimeGeneration: String?,
+    val effectiveFreehand: Boolean,
+    val defaultFreehand: Boolean,
+    val currentIdentityLabel: String?,
+    val canOpenFreehandNewChat: Boolean,
+    val unavailableReason: String?,
 )
 
 @Serializable
@@ -50,6 +67,11 @@ private data class SelectCliRequest(
     val assistantId: String,
     val conversationId: String? = null,
     val expectedAgentId: String,
+    val freehand: Boolean? = null,
+    val expectedFreehand: Boolean? = null,
+    val expectedWorkspaceId: String? = null,
+    val expectedWorkspaceMode: String? = null,
+    val expectedRuntimeGeneration: String? = null,
     val expectedRevision: Long? = null,
     val expectedGeneration: Long? = null,
     val newChat: Boolean,
@@ -66,6 +88,11 @@ private data class CliDefaultRequest(
     val assistantId: String,
     val agentId: String,
     val expectedDefaultAgentId: String,
+    val expectedFreehand: Boolean? = null,
+    val expectedDefaultFreehand: Boolean? = null,
+    val expectedWorkspaceId: String? = null,
+    val expectedWorkspaceMode: String? = null,
+    val expectedRuntimeGeneration: String? = null,
     val expectedRevision: Long,
     val expectedGeneration: Long,
     val enabled: Boolean,
@@ -74,27 +101,68 @@ private data class CliDefaultRequest(
 private fun cliChanged(): Nothing =
     throw CodedApiException(HttpStatusCode.Conflict, "CLI_CHANGED", "CLI selection changed")
 
+internal fun checkCliSelectionIdentity(
+    currentFreehand: Boolean, expectedFreehand: Boolean?, target: String?, workspaceMode: WorkspaceMode?,
+) {
+    if (expectedFreehand != null && currentFreehand != expectedFreehand ||
+        expectedFreehand == null && (currentFreehand || target == CliAgent.AGY && workspaceMode == WorkspaceMode.FREEHAND)
+    ) cliChanged()
+}
+
 private data class CliSource(
     val settings: Settings,
     val assistant: Assistant,
     val conversation: Conversation?,
     val hostId: String?,
-    val remote: Boolean,
+    val workspace: WorkspaceEntity?,
+    val runtimeGeneration: String?,
+    val mode: AgyProfileMode,
 ) {
+    val remote = workspace?.remoteEnabled == true
+    val localFreehand = !remote && workspace?.mode == WorkspaceMode.FREEHAND
     val shared = assistant.workspaceId == null
     val hasHistory = conversation?.messageNodes?.isNotEmpty() == true
-    val agentId = if (conversation != null) conversation.cliSession?.agentId else resolveInitialCliSession(
+    val initial = resolveInitialCliSession(
         override = null,
         assistant = assistant,
         remoteWorkspace = remote,
         sharedCliAvailable = shared && hostId != null,
-    )?.agentId
+        workspace = workspace,
+        agyDefaultProfileMode = mode,
+        defaultPermissionMode = settings.defaultCliPermissionMode,
+        agentDefaults = settings.cliAgentDefaults,
+    )
+    val cli = if (conversation == null) initial else conversation.cliSession
+    val agentId = cli?.agentId
+    val freehand = cli?.isFreehandAgy == true
+    val defaultFreehand = initial?.isFreehandAgy == true
+
+    fun checkWorkspace(id: String?, expectedMode: String?, generation: String?) {
+        if (id != null && id != workspace?.id || expectedMode != null && expectedMode != workspace?.mode?.id ||
+            generation != null && generation != runtimeGeneration
+        ) cliChanged()
+    }
 
     fun checkSelection(expectedAgentId: String, revision: Long?, generation: Long?) {
         if (agentId.orEmpty() != expectedAgentId ||
             conversation?.revision != revision || conversation?.generation != generation
         ) cliChanged()
     }
+}
+
+internal enum class CliSwitch { KEEP, IN_PLACE, NEW_CHAT }
+
+internal fun cliSwitch(
+    previous: Conversation?, target: String?, freehand: Boolean, workspaceId: String?, newChat: Boolean,
+): CliSwitch {
+    val history = previous?.messageNodes?.isNotEmpty() == true
+    if (newChat != (previous == null || history)) cliChanged()
+    if (previous == null) return CliSwitch.NEW_CHAT
+    val current = previous.cliSession
+    if (target == current?.agentId && freehand == (current?.isFreehandAgy == true) &&
+        (!freehand || current?.freehandWorkspaceId == workspaceId)
+    ) return CliSwitch.KEEP
+    return if (history) CliSwitch.NEW_CHAT else CliSwitch.IN_PLACE
 }
 
 internal fun Route.cliSelectionRoutes(
@@ -121,7 +189,8 @@ internal fun Route.cliSelectionRoutes(
         val hostId = if (assistant.workspaceId == null) {
             workspaces.resolveSharedCliWorkspaceId(settings.sharedCliWorkspaceId)
         } else workspace?.takeUnless { it.remoteEnabled }?.id
-        return CliSource(settings, assistant, conversation, hostId, workspace?.remoteEnabled == true)
+        return CliSource(settings, assistant, conversation, hostId, workspace,
+            hostId?.let { workspaces.cliHostGeneration(it) }, chat.agyDefaultMode(workspace))
     }
 
     get("/cli/choices") {
@@ -143,6 +212,21 @@ internal fun Route.cliSelectionRoutes(
                 null
             }
         } else null
+        val identity = when {
+            current.freehand -> AgyProfileMode.FREEHAND
+            current.agentId != CliAgent.AGY -> null
+            current.conversation != null -> chat.resolveCliProfileMode(current.conversation)
+            else -> current.cli?.profileMode ?: current.mode
+        }
+        val unavailable = when {
+            current.freehand && current.cli?.matchesFreehandWorkspace(current.assistant, current.workspace) != true -> FREEHAND_AGY_UNAVAILABLE
+            current.remote -> "这台电脑不支持从这里启动 Antigravity。"
+            current.workspace == null -> "使用 Freehand 需要绑定本机工作区。"
+            !current.localFreehand -> "当前工作区未开启 Freehand。"
+            !current.workspace.isFreehandCommandEnabled() -> "工作区的命令工具已禁用。"
+            installed != null && "agy" !in installed -> "手机上尚未安装 Antigravity。"
+            else -> null
+        }
         call.respond(CliChoices(
             agents = agents.map { CliAgentChoice(it.id, it.name, it.builtIn, installed?.contains(it.executable)) },
             available = reason == null,
@@ -150,31 +234,48 @@ internal fun Route.cliSelectionRoutes(
             shared = current.shared,
             defaultAgentId = current.assistant.defaultCliAgentId,
             effectiveAgentId = current.agentId,
-            permissionMode = current.conversation?.cliSession?.permissionMode,
+            permissionMode = current.cli?.permissionMode,
+            workspaceMode = current.workspace?.mode?.id,
+            workspaceId = current.workspace?.id,
+            runtimeGeneration = current.runtimeGeneration,
+            effectiveFreehand = current.freehand,
+            defaultFreehand = current.defaultFreehand,
+            currentIdentityLabel = identity?.name?.lowercase(),
+            canOpenFreehandNewChat = current.localFreehand && current.hasHistory &&
+                (!current.freehand || current.cli?.freehandWorkspaceId != current.workspace?.id),
+            unavailableReason = unavailable,
             revision = current.conversation?.revision,
             generation = current.conversation?.generation,
             hasHistory = current.hasHistory,
         ))
     }
 
+    val creating = ConcurrentHashMap<SelectCliRequest, CompletableDeferred<Uuid>>()
     post("/cli/select") {
         val request = call.receive<SelectCliRequest>()
         val assistantId = request.assistantId.toAssistantUuid()
         val current = source(assistantId, request.conversationId?.toUuid("conversation id"))
         current.checkSelection(request.expectedAgentId, request.expectedRevision, request.expectedGeneration)
         val previous = current.conversation
-        if (request.newChat != (previous == null || current.hasHistory)) cliChanged()
         val target = request.agentId.ifEmpty { null }
+        val targetFreehand = request.freehand == true
+        current.checkWorkspace(request.expectedWorkspaceId, request.expectedWorkspaceMode, request.expectedRuntimeGeneration)
+        checkCliSelectionIdentity(current.freehand, request.expectedFreehand, target, current.workspace?.mode)
+        if (targetFreehand && (target != CliAgent.AGY || !current.localFreehand)) cliChanged()
         val settings = current.settings
         if (target != null && (current.hostId == null || CliAgent.find(settings, target) == null)) cliChanged()
+        val action = cliSwitch(previous, target, targetFreehand, current.workspace?.id, request.newChat)
         if (previous != null) {
-            if (target == current.agentId) return@post call.respond(mapOf("conversationId" to previous.id.toString()))
+            if (action == CliSwitch.KEEP) return@post call.respond(mapOf("conversationId" to previous.id.toString()))
             chat.managementBusyReason(previous.id)?.let { throw ConversationBusyException(previous.id.toString(), listOf(it)) }
-            if (!current.hasHistory) {
+            if (action == CliSwitch.IN_PLACE) {
                 try {
-                    chat.setConversationCli(previous.id, target, expected = previous)
+                    chat.setConversationCli(previous.id, target, expected = previous, freehand = targetFreehand,
+                        expectedWorkspaceId = current.workspace?.id, expectedWorkspaceMode = current.workspace?.mode)
                 } catch (e: CancellationException) {
                     throw e
+                } catch (_: MutationConflictException) {
+                    cliChanged()
                 } catch (_: IllegalStateException) {
                     cliChanged()
                 }
@@ -182,6 +283,10 @@ internal fun Route.cliSelectionRoutes(
             }
         }
 
+        val result = CompletableDeferred<Uuid>()
+        creating.putIfAbsent(request, result)?.let { pending ->
+            return@post call.respond(mapOf("conversationId" to pending.await().toString()))
+        }
         val id = Uuid.random()
         chat.addConversationReference(id)
         try {
@@ -194,11 +299,12 @@ internal fun Route.cliSelectionRoutes(
                     currentPermissionMode = previous?.cliSession?.permissionMode,
                     agentDefaults = settings.cliAgentDefaults,
                     usesSharedWorkspace = current.shared,
+                    freehandWorkspaceId = current.workspace?.id.takeIf { targetFreehand },
                 )
             })
             chat.prepareChat(id, preferredAssistantId = assistantId)
             val draft = chat.getConversationIfLoaded(id) ?: cliChanged()
-            if (draft.assistantId != assistantId || draft.cliSession?.agentId != target) cliChanged()
+            if (draft.assistantId != assistantId || draft.cliSession?.agentId != target || (draft.cliSession?.isFreehandAgy == true) != targetFreehand) cliChanged()
             if (previous == null) {
                 request.folderId?.toUuid("folder")?.let { folder ->
                     chat.updateDraftConversationFolder(id, folder)
@@ -209,12 +315,18 @@ internal fun Route.cliSelectionRoutes(
             }
             val latest = source(assistantId, previous?.id)
             latest.checkSelection(request.expectedAgentId, request.expectedRevision, request.expectedGeneration)
-            if (current.hostId != latest.hostId || current.shared != latest.shared ||
+            if (current.freehand != latest.freehand || current.workspace?.mode != latest.workspace?.mode ||
+                current.runtimeGeneration != latest.runtimeGeneration || current.hostId != latest.hostId || current.shared != latest.shared ||
                 target != null && CliAgent.find(latest.settings, target) == null
             ) cliChanged()
             chat.materializeConversation(id, preferredAssistantId = assistantId)
+            result.complete(id)
             call.respond(mapOf("conversationId" to id.toString()))
+        } catch (failure: Throwable) {
+            result.completeExceptionally(failure)
+            throw failure
         } finally {
+            creating.remove(request, result)
             chat.removeConversationReference(id)
         }
     }
@@ -226,19 +338,23 @@ internal fun Route.cliSelectionRoutes(
         val current = source(assistantId, id)
         current.checkSelection(request.agentId, request.expectedRevision, request.expectedGeneration)
         val cli = current.conversation?.cliSession ?: cliChanged()
-        if (request.enabled && current.hostId == null) cliChanged()
+        current.checkWorkspace(request.expectedWorkspaceId, request.expectedWorkspaceMode, request.expectedRuntimeGeneration)
+        checkCliSelectionIdentity(current.freehand, request.expectedFreehand, cli.agentId, current.workspace?.mode)
+        if (request.expectedDefaultFreehand != null && current.defaultFreehand != request.expectedDefaultFreehand ||
+            cli.isFreehandAgy && (!current.localFreehand || cli.freehandWorkspaceId != current.workspace?.id) ||
+            request.enabled && current.hostId == null
+        ) cliChanged()
         store.update { settings ->
             val assistant = settings.getAssistantById(assistantId) ?: cliChanged()
             if (!assistant.enabled || assistant.workspaceId != current.assistant.workspaceId ||
                 assistant.defaultCliAgentId.orEmpty() != request.expectedDefaultAgentId ||
                 assistant.defaultCliPermissionMode != current.assistant.defaultCliPermissionMode ||
                 request.enabled && CliAgent.find(settings, cli.agentId) == null ||
-                !request.enabled && assistant.defaultCliAgentId != cli.agentId
+                assistant.freehandAgyWorkspaceIds != current.assistant.freehandAgyWorkspaceIds ||
+                assistant.disabledFreehandAgyWorkspaceIds != current.assistant.disabledFreehandAgyWorkspaceIds ||
+                !request.enabled && (if (current.freehand) !current.defaultFreehand else assistant.defaultCliAgentId != cli.agentId)
             ) cliChanged()
-            val updated = assistant.copy(
-                defaultCliAgentId = cli.agentId.takeIf { request.enabled },
-                defaultCliPermissionMode = cli.permissionMode.takeIf { request.enabled && it != settings.defaultCliPermissionMode },
-            )
+            val updated = assistant.withCliDefault(cli, request.enabled, settings.defaultCliPermissionMode)
             settings.copy(assistants = settings.assistants.map { if (it.id == assistantId) updated else it })
         }
         call.respond(mapOf("status" to "ok"))

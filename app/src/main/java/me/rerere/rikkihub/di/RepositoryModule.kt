@@ -1,6 +1,7 @@
 package me.rerere.rikkihub.di
 
 import me.rerere.rikkihub.data.repository.BoardRepository
+import me.rerere.rikkihub.data.freehand.FreehandTranscriptStore
 import me.rerere.rikkihub.data.repository.NoteRepository
 import android.content.Context
 import android.os.Environment
@@ -67,7 +68,8 @@ import me.rerere.rikkihub.data.repository.MediaCreationRepository
 
 val repositoryModule = module {
     single {
-        ConversationRepository(get(), get(), get(), get(), get(), get())
+        val root = get<Context>().noBackupFilesDir
+        ConversationRepository(get(), get(), get(), get(), get(), get()) { id -> FreehandTranscriptStore.clear(root, id) }
     }
 
     single {
@@ -307,6 +309,7 @@ val repositoryModule = module {
                 me.rerere.rikkihub.data.files.BuiltinSkills.workspaceMountSource(context)
             },
             onDeleted = { id ->
+                FreehandTranscriptStore.clear(context.noBackupFilesDir, workspaceId = id)
                 koin.get<me.rerere.rikkihub.data.workspace.WorkspaceLocalConversion>().forget(id)
                 get<BookStore>().forget(id)
                 get<BookReplacer>().forget(id)

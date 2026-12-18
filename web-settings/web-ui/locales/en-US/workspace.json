@@ -100,6 +100,25 @@
     "back_to_chat": "Back to chat",
     "open": "Open workspaces"
   },
+  "freehand": {
+    "phone": "Phone Linux",
+    "ssh": "Freehand sends commands and an editable copy of the outgoing conversation (transcript.json) to the SSH computer.",
+    "terminal": "Switching modes may close connected terminals. Files already written are kept.",
+    "needs_linux": "Commands are unavailable. Check the Linux settings above.",
+    "command": "Allow the model to run commands",
+    "ask": "Ask before running commands",
+    "shared": "The stricter command settings apply. Changes here also update command permissions for Standard, Book and Minimal.",
+    "paused": "Freehand pauses script orchestration, other built-in tools, the initial file list, subagents and shared mounts. Switching back restores those settings.",
+    "create_mismatch": "The workspace was created without Freehand. Update the phone app, then switch modes in workspace settings.",
+    "unsupported": "The phone app did not confirm Freehand support. Update the app and refresh to check the current mode.",
+    "stale": "The workspace changed elsewhere. Your change was not saved. Review the latest settings before trying again.",
+    "conflict_badge": "Mode conflict",
+    "repair": "Multiple modes are active. Commands are paused. Choose one mode to repair the workspace.",
+    "unknown": "This version cannot recognize the workspace mode. Update and try again.",
+    "keep": "Keep current mode",
+    "stop_switch": "Stop and switch",
+    "switch": "Switch mode"
+  },
   "list": {
     "title": "Workspaces",
     "description": "Open the on-device sandbox workspaces, browse and upload files, and attach an interactive terminal.",
@@ -116,7 +135,7 @@
     "delete_remote_confirm": "Delete workspace \"{{name}}\"? Only the phone's connection settings, encrypted credentials, and local mirror cache will be removed; files on your computer will not be touched.",
     "open": "Open",
     "storage_source": "Storage location",
-    "storage_local": "On device",
+    "storage_local": "Phone storage",
     "storage_local_desc": "Keep workspace files inside the on-device sandbox.",
     "storage_remote": "Computer SSH",
     "storage_remote_desc": "Connect directly to a folder and shell over SSH.",
@@ -124,16 +143,19 @@
     "mode": {
       "normal": "Standard",
       "book": "Book",
-      "minimal": "DSH"
+      "minimal": "Minimal",
+      "freehand": "Freehand"
     },
     "mode_desc": {
       "normal": "Files, shell and subagent tools in a Linux environment.",
       "book": "Write chapters and track word counts without Linux.",
-      "minimal": "Use persistent Bash and str_replace_editor instead of the built-in file and shell tools."
+      "minimal": "Use persistent Bash and str_replace_editor instead of the built-in file and shell tools.",
+      "freehand": "The model can run commands, write its own tools and choose which results to read later."
     },
     "mode_badge": {
       "book": "Book",
-      "minimal": "Harness tools"
+      "minimal": "Minimal",
+      "freehand": "Freehand"
     },
     "mode_title": "Mode"
   },
@@ -388,7 +410,8 @@
     "mode_short": {
       "normal": "Standard",
       "book": "Book",
-      "minimal": "Minimal"
+      "minimal": "Minimal",
+      "freehand": "Freehand"
     },
     "first_message_snapshot_depth": "Listing depth",
     "first_message_snapshot_depth_desc": "1 lists only the working directory; more levels list subfolders indented. At most 200 entries in total; .git and node_modules are not expanded.",

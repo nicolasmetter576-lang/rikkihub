@@ -21,6 +21,7 @@ import {
   isWorkspaceShellReady,
   remoteHostBadgeText,
   workspaceApi,
+  workspaceMode,
   workspaceQueryKeys,
 } from "@overlay/lib/workspace";
 import type { Workspace } from "@overlay/types/workspace";
@@ -103,6 +104,10 @@ export function WorkspacePickerButton({
   const boundId = currentAssistant?.workspaceId ?? null;
   const bound = workspaces.find((item) => item.id === boundId) ?? null;
 
+  const location = (workspace: Workspace) => remoteHostBadgeText(workspace) ?? t("workspace:freehand.phone");
+  const freehand = bound && workspaceMode(bound) === "freehand";
+  const boundLabel = freehand ? `Freehand · ${location(bound)} · ${bound.name}` : bound?.name;
+
   const updateConversation = React.useCallback(
     async (patch: Record<string, unknown>) => {
       if (!conversation) return;
@@ -145,8 +150,8 @@ export function WorkspacePickerButton({
         <PopoverTrigger asChild>
           <Button
             type="button"
-            aria-label={t("workspace.title")}
-            title={bound ? t("workspace.bound_to", { name: bound.name }) : t("workspace.title")}
+            aria-label={boundLabel ? t("workspace.bound_to", { name: boundLabel }) : t("workspace.title")}
+            title={boundLabel ? t("workspace.bound_to", { name: boundLabel }) : t("workspace.title")}
             variant="ghost"
             size="sm"
             disabled={!canUse || busy}
@@ -154,12 +159,13 @@ export function WorkspacePickerButton({
             className={cn(
               "h-8 max-w-40 rounded-full px-2 text-muted-foreground hover:text-foreground",
               bound && "text-primary hover:bg-primary/10",
+              freehand && "max-w-52",
               className,
             )}
           >
             {busy ? <LoaderCircle className="size-4 animate-spin" /> : <AppearanceIcon slot="tool/workspace" className="size-4" />}
             {bound ? (
-              <span className={cn("hidden truncate text-xs", labelClassName)}>{bound.name}</span>
+              <span className={cn("truncate text-xs", !freehand && ["hidden", labelClassName], freehand && "max-w-36")}>{boundLabel}</span>
             ) : null}
           </Button>
         </PopoverTrigger>
@@ -171,6 +177,10 @@ export function WorkspacePickerButton({
         >
           <PopoverTitle className="text-sm">{t("workspace.title")}</PopoverTitle>
           <p className="text-xs text-muted-foreground">{t("workspace.hint")}</p>
+          {freehand && <div className="text-xs wrap-anywhere">
+            <p className="font-medium">{boundLabel}</p>
+            {bound.remoteEnabled && <p>{t("workspace:freehand.ssh")}</p>}
+          </div>}
           <PickerErrorAlert error={error} />
 
           <div className="max-h-56 space-y-1 overflow-y-auto" role="listbox" aria-label={t("workspace.title")}>
@@ -201,12 +211,14 @@ export function WorkspacePickerButton({
                       <Check className="size-4 text-primary" />
                     ) : null}
                   </span>
-                  <span className="min-w-0 flex-1 truncate">{item ? item.name : t("workspace.none")}</span>
-                  {item ? (
-                    <span className="shrink-0 text-[10px] text-muted-foreground">
-                      {remoteHostBadgeText(item) ?? t(`workspace.status.${item.shellStatus}`)}
-                    </span>
-                  ) : null}
+                  <span className="min-w-0 flex-1 wrap-anywhere">
+                    {item ? item.name : t("workspace.none")}
+                    {item && <span className="block text-xs text-muted-foreground">
+                      {workspaceMode(item) === "freehand" && "Freehand · "}
+                      {location(item)}
+                      {!item.remoteEnabled && ` · ${t(`workspace.status.${item.shellStatus}`)}`}
+                    </span>}
+                  </span>
                 </button>
               );
             })}

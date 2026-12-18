@@ -43,6 +43,9 @@ import me.rerere.rikkihub.data.cli.AcpParts
 import me.rerere.rikkihub.ui.components.richtext.DiffView
 import me.rerere.rikkihub.ui.modifier.shimmer
 
+internal val UIMessagePart.Tool.acpMetadata: JsonObject?
+    get() = metadata?.get(AcpParts.META_KEY) as? JsonObject
+
 /**
  * Tool calls of a workspace CLI (`acp_*`, see [AcpParts]): the agent's own title, an icon by ACP
  * kind, file diffs from the call's content, otherwise the output text.
@@ -52,11 +55,9 @@ object AcpToolUI : ToolUIRenderer {
 
     override val toolName: String = AcpParts.TOOL_PREFIX
 
-    private fun acp(context: ToolUIContext): JsonObject? = context.tool.metadata?.get(AcpParts.META_KEY) as? JsonObject
-
     private fun JsonObject.text(key: String): String? = (this[key] as? JsonPrimitive)?.contentOrNull
 
-    override fun icon(context: ToolUIContext): ImageVector = when (acp(context)?.text("kind")) {
+    override fun icon(context: ToolUIContext): ImageVector = when (context.tool.acpMetadata?.text("kind")) {
         "execute" -> HugeIcons.ComputerTerminal01
         "edit", "delete", "move" -> HugeIcons.FileEdit
         "read" -> HugeIcons.FileView

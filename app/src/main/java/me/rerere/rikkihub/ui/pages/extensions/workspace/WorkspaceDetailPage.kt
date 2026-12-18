@@ -91,6 +91,9 @@ import me.rerere.rikkihub.data.ai.tools.BuiltinToolCatalog
 import me.rerere.rikkihub.data.ai.tools.BuiltinToolIds
 import me.rerere.rikkihub.data.ai.tools.resolvedName
 import me.rerere.rikkihub.data.ai.tools.WorkspaceToolEnablement
+import me.rerere.rikkihub.data.ai.tools.isFreehandCommandEnabled
+import me.rerere.rikkihub.data.ai.tools.resolveFreehandBashApproval
+import org.koin.compose.koinInject
 import me.rerere.rikkihub.data.ai.tools.resolveWorkspaceToolApproval
 import me.rerere.rikkihub.data.ai.tools.workspaceToolApprovalItemsFor
 import me.rerere.rikkihub.data.ai.tools.BookPromptLanguage
@@ -158,34 +161,35 @@ fun WorkspaceDetailPage(id: String) {
         snapshotFlow { pagerState.settledPage }.collect { shownTab = tabs.getOrNull(it) }
     }
     val scope = rememberCoroutineScope()
-    var pendingBookOffMode by remember { mutableStateOf<WorkspaceMode?>(null) }
-    var pendingActiveModeSwitch by remember { mutableStateOf<WorkspaceMode?>(null) }
+    val terminals: WorkspaceTerminalSessionManager = koinInject()
+    val terminalState by remember(state.workspace?.root) { terminals.observeWorkspace(state.workspace?.root ?: id) }
+        .collectAsStateWithLifecycle(initialValue = WorkspaceTerminalTabsState())
+    val terminalCount = terminalState.tabs.size
+    var pendingSwitch by remember(id) { mutableStateOf<WorkspaceModeChange?>(null) }
     var confirmCodemodeOffActive by remember { mutableStateOf(false) }
     var showCodemodeApprovalSheet by remember { mutableStateOf(false) }
-    me.rerere.rikkihub.ui.components.ui.RikkaConfirmDialog(
-        show = pendingBookOffMode != null,
-        title = stringResource(R.string.book_lock_mode_off_title),
-        confirmText = stringResource(R.string.book_lock_mode_off_confirm),
-        dismissText = stringResource(R.string.common_cancel),
-        onConfirm = {
-            val target = pendingBookOffMode
-            pendingBookOffMode = null
-            if (target != null) vm.setMode(target)
-        },
-        onDismiss = { pendingBookOffMode = null },
-    ) { Text(stringResource(R.string.book_lock_mode_off_text)) }
-    me.rerere.rikkihub.ui.components.ui.RikkaConfirmDialog(
-        show = pendingActiveModeSwitch != null,
-        title = stringResource(R.string.workspace_mode_switch_active_title),
-        confirmText = stringResource(R.string.workspace_mode_switch_confirm),
-        dismissText = stringResource(R.string.common_cancel),
-        onConfirm = {
-            val target = pendingActiveModeSwitch
-            pendingActiveModeSwitch = null
-            if (target != null) vm.setMode(target)
-        },
-        onDismiss = { pendingActiveModeSwitch = null },
-    ) { Text(stringResource(R.string.workspace_mode_switch_active_text)) }
+    pendingSwitch?.let { change ->
+        me.rerere.rikkihub.ui.components.ui.RikkaConfirmDialog(
+            show = true,
+            title = stringResource(R.string.workspace_mode_switch_active_title),
+            confirmText = stringResource(
+                if (change.generating) R.string.workspace_stop_switch else R.string.workspace_mode_switch_confirm,
+            ),
+            dismissText = stringResource(R.string.common_cancel),
+            onConfirm = {
+                pendingSwitch = null
+                vm.setMode(change)
+            },
+            onDismiss = { pendingSwitch = null },
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (change.bookProtection) Text(stringResource(R.string.book_lock_mode_off_text))
+                if (change.generating) Text(stringResource(R.string.workspace_switch_interrupt))
+                if (change.unconfirmed) Text(stringResource(R.string.workspace_switch_unconfirmed))
+                if (terminalCount > 0) Text(stringResource(R.string.workspace_switch_terminals, terminalCount))
+            }
+        }
+    }
     me.rerere.rikkihub.ui.components.ui.RikkaConfirmDialog(
         show = confirmCodemodeOffActive,
         title = stringResource(R.string.workspace_mode_switch_active_title),
@@ -312,21 +316,19 @@ fun WorkspaceDetailPage(id: String) {
                     onSubagentModelChange = vm::setSubagentModel,
                     onSubagentAllowContextChange = vm::setSubagentAllowContext,
                     hostMountEntries = vm::hostMountEntries,
+                    terminalCount = terminalCount,
                     onModeChange = { target ->
-                        val current = state.workspace?.mode ?: return@WorkspaceBasicPage
-                        if (target == current) return@WorkspaceBasicPage
+                        val current = state.workspace ?: return@WorkspaceBasicPage
+                        if (target == current.mode && !current.hasConflictingModeFlags) return@WorkspaceBasicPage
                         scope.launch {
-                            when {
-                                current == WorkspaceMode.BOOK && vm.bookLockedOrNoticed() -> pendingBookOffMode = target
-                                vm.hasActiveModeSwitchImpact(isStructuralModeChange = true) -> pendingActiveModeSwitch = target
-                                else -> vm.setMode(target)
-                            }
+                            val change = vm.modeChange(current, target)
+                            if (change.needsConfirmation) pendingSwitch = change else vm.setMode(change)
                         }
                     },
                     onCodemodeModeChange = { target ->
                         val current = state.workspace?.resolvedCodemodeMode ?: return@WorkspaceBasicPage
                         if (target == current) return@WorkspaceBasicPage
-                        if (target == CodemodeMode.OFF && vm.hasActiveModeSwitchImpact(isStructuralModeChange = false)) {
+                        if (target == CodemodeMode.OFF && vm.hasActiveModelExecution()) {
                             confirmCodemodeOffActive = true
                         } else {
                             vm.setCodemodeMode(target)
@@ -385,7 +387,7 @@ fun WorkspaceDetailPage(id: String) {
                 },
             )
         }
-        if (showCodemodeApprovalSheet) {
+        if (showCodemodeApprovalSheet && workspace.mode != WorkspaceMode.FREEHAND) {
             CodemodeApprovalSheet(
                 selected = workspace.resolvedCodemodeApproval,
                 onSelect = { policy ->
@@ -423,7 +425,10 @@ fun WorkspaceDetailPage(id: String) {
             onTestAndBrowse = vm::testAndBrowseRemote,
             onSave = vm::saveRemote,
             onUnbind = if (ws?.remoteEnabled == true) vm::unbindRemote else null,
-            notice = if (unboundLocalFiles) stringResource(R.string.workspace_remote_local_files_notice) else null,
+            notice = listOfNotNull(
+                if (unboundLocalFiles) stringResource(R.string.workspace_remote_local_files_notice) else null,
+                if (ws?.mode == WorkspaceMode.FREEHAND) stringResource(R.string.freehand_ssh_upload) else null,
+            ).joinToString("\n").ifEmpty { null },
             extraActions = if (localTransfer == null || localTransfer?.status == WorkspaceTransferState.Status.DONE) {
                 {
                     LocalTransferPanelActions(isRemote = ws?.remoteEnabled == true, hasBaseline = hasConversionBaseline) {
@@ -516,11 +521,13 @@ private fun WorkspaceBasicPage(
     onSubagentModelChange: (String?) -> Unit,
     onSubagentAllowContextChange: (Boolean) -> Unit,
     hostMountEntries: (String) -> List<WorkspaceFileEntry>,
+    terminalCount: Int,
     onModeChange: (WorkspaceMode) -> Unit,
     onCodemodeModeChange: (CodemodeMode) -> Unit,
     onOpenCodemodeApproval: () -> Unit,
     onBookPromptLanguageChange: (BookPromptLanguage) -> Unit,
 ) {
+    val freehand = workspace?.mode == WorkspaceMode.FREEHAND
     val shellStatus = workspace?.shellStatus
     val isRemote = workspace?.remoteEnabled == true
     val installing = installProgress != null || shellStatus == WorkspaceShellStatus.INSTALLING.name
@@ -708,37 +715,43 @@ private fun WorkspaceBasicPage(
                     }
                 }
                 if (workspace != null) {
-                    val modeOptions = listOf(
-                        WorkspaceMode.NORMAL to R.string.workspace_mode_short_normal,
-                        WorkspaceMode.BOOK to R.string.workspace_mode_short_book,
-                        WorkspaceMode.HARNESS_MINIMAL to R.string.workspace_mode_short_minimal,
-                    )
                     item(
                         headlineContent = { Text(stringResource(R.string.workspace_detail_mode_title)) },
                         supportingContent = {
-                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Text(stringResource(R.string.workspace_detail_mode_desc))
-                                SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
-                                    modeOptions.forEachIndexed { index, (option, labelRes) ->
-                                        SegmentedButton(
-                                            selected = workspace.mode == option,
-                                            onClick = { onModeChange(option) },
-                                            shape = segmentShape(index, modeOptions.size),
-                                            icon = {},
-                                            contentPadding = PaddingValues(horizontal = 6.dp),
-                                        ) {
-                                            Text(
-                                                text = stringResource(labelRes),
-                                                maxLines = 1,
-                                                softWrap = false,
-                                                overflow = TextOverflow.Ellipsis,
-                                            )
-                                        }
-                                    }
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                WorkspaceModeSelector(
+                                    selected = workspace.mode,
+                                    onSelect = onModeChange,
+                                    remote = isRemote,
+                                    workspace = workspace,
+                                    host = remoteStatus?.config?.host,
+                                    assistantCount = assistants.size,
+                                )
+                                if (terminalCount > 0) Text(stringResource(R.string.workspace_switch_terminals, terminalCount))
+                                if (freehand) {
+                                    Text(
+                                        stringResource(R.string.freehand_paused),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
                                 }
                             }
                         },
                     )
+                }
+                if (workspace != null && freehand) {
+                    if (enablement != null) {
+                        switchItem(
+                            checked = workspace.isFreehandCommandEnabled(),
+                            onCheckedChange = { onToolEnablementChange(BuiltinToolIds.BASH, it) },
+                        ) { Text(stringResource(R.string.freehand_commands)) }
+                    }
+                    switchItem(
+                        checked = resolveFreehandBashApproval(workspace.toolApprovalOverrides(), isRemote),
+                        onCheckedChange = { onToolApprovalChange(BuiltinToolIds.BASH, it) },
+                    ) { Text(stringResource(R.string.freehand_ask)) }
+                }
+                if (workspace != null && !freehand) {
                     val codemodeOptions = listOf(
                         CodemodeMode.OFF to R.string.workspace_codemode_short_off,
                         CodemodeMode.HYBRID to R.string.workspace_codemode_short_hybrid,
@@ -819,37 +832,39 @@ private fun WorkspaceBasicPage(
                         },
                     )
                 }
-                item(
-                    headlineContent = { Text(stringResource(R.string.workspace_detail_first_message_snapshot)) },
-                    supportingContent = { Text(stringResource(R.string.workspace_detail_first_message_snapshot_desc)) },
-                    trailingContent = {
-                        Switch(
-                            contentDescription = stringResource(R.string.workspace_detail_first_message_snapshot),
-                            checked = workspace?.firstMessageFileSnapshot == true,
-                            onCheckedChange = onFirstMessageFileSnapshotChange,
-                            enabled = workspace != null,
-                        )
-                    },
-                )
-                if (workspace?.firstMessageFileSnapshot == true) {
-                    val depth = workspace.firstMessageFileSnapshotDepth
+                if (!freehand) {
                     item(
-                        headlineContent = { Text(stringResource(R.string.workspace_detail_first_message_snapshot_depth)) },
-                        supportingContent = { Text(stringResource(R.string.workspace_detail_first_message_snapshot_depth_desc)) },
+                        headlineContent = { Text(stringResource(R.string.workspace_detail_first_message_snapshot)) },
+                        supportingContent = { Text(stringResource(R.string.workspace_detail_first_message_snapshot_desc)) },
                         trailingContent = {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                IconButton(
-                                    onClick = { onFirstMessageFileSnapshotDepthChange(depth - 1) },
-                                    enabled = depth > 1,
-                                ) { Icon(HugeIcons.MinusSign, contentDescription = null) }
-                                Text(depth.toString(), style = MaterialTheme.typography.titleMedium)
-                                IconButton(
-                                    onClick = { onFirstMessageFileSnapshotDepthChange(depth + 1) },
-                                    enabled = depth < WORKSPACE_FILE_SNAPSHOT_MAX_DEPTH,
-                                ) { Icon(HugeIcons.PlusSign, contentDescription = null) }
-                            }
+                            Switch(
+                                contentDescription = stringResource(R.string.workspace_detail_first_message_snapshot),
+                                checked = workspace?.firstMessageFileSnapshot == true,
+                                onCheckedChange = onFirstMessageFileSnapshotChange,
+                                enabled = workspace != null,
+                            )
                         },
                     )
+                    if (workspace?.firstMessageFileSnapshot == true) {
+                        val depth = workspace.firstMessageFileSnapshotDepth
+                        item(
+                            headlineContent = { Text(stringResource(R.string.workspace_detail_first_message_snapshot_depth)) },
+                            supportingContent = { Text(stringResource(R.string.workspace_detail_first_message_snapshot_depth_desc)) },
+                            trailingContent = {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    IconButton(
+                                        onClick = { onFirstMessageFileSnapshotDepthChange(depth - 1) },
+                                        enabled = depth > 1,
+                                    ) { Icon(HugeIcons.MinusSign, contentDescription = null) }
+                                    Text(depth.toString(), style = MaterialTheme.typography.titleMedium)
+                                    IconButton(
+                                        onClick = { onFirstMessageFileSnapshotDepthChange(depth + 1) },
+                                        enabled = depth < WORKSPACE_FILE_SNAPSHOT_MAX_DEPTH,
+                                    ) { Icon(HugeIcons.PlusSign, contentDescription = null) }
+                                }
+                            },
+                        )
+                    }
                 }
                 if (!isRemote) {
                     item(
@@ -872,16 +887,18 @@ private fun WorkspaceBasicPage(
             }
         }
 
-        item {
-            WorkspaceExposedMountsGroup(
-                workspace = workspace,
-                onExposedMountChange = onExposedMountChange,
-                hostMountEntries = hostMountEntries,
-                modifier = groupModifier,
-            )
+        if (!freehand) {
+            item {
+                WorkspaceExposedMountsGroup(
+                    workspace = workspace,
+                    onExposedMountChange = onExposedMountChange,
+                    hostMountEntries = hostMountEntries,
+                    modifier = groupModifier,
+                )
+            }
         }
 
-        if (WORKSPACE_TOOL_ENABLEMENT_UI_ENABLED) {
+        if ((!freehand && WORKSPACE_TOOL_ENABLEMENT_UI_ENABLED) || (freehand && enablement == null)) {
             item {
                 WorkspaceToolEnablementGroup(
                     workspace = workspace,
@@ -893,66 +910,68 @@ private fun WorkspaceBasicPage(
             }
         }
 
-        item {
-            CardGroup(modifier = groupModifier) {
-                item(
-                    onClick = {
-                        val owner = assistants.singleOrNull()
-                        navigator.navigate(if (owner != null) Screen.AssistantBasic(owner.id.toString()) else Screen.Assistant)
-                    },
-                    headlineContent = { Text(stringResource(R.string.dispatch_title)) },
-                    supportingContent = { Text(stringResource(R.string.dispatch_moved)) },
-                    trailingContent = { Icon(HugeIcons.ArrowRight01, contentDescription = null) },
-                )
-                item(
-                    onClick = { advanced = !advanced },
-                    headlineContent = { Text(stringResource(R.string.dispatch_advanced)) },
-                    supportingContent = { Text(stringResource(R.string.dispatch_advanced_hint)) },
-                    trailingContent = {
-                        Text(stringResource(if (advanced) R.string.prompt_layout_collapse else R.string.prompt_layout_expand))
-                    },
-                )
-                if (advanced && enablement != null) {
+        if (!freehand) {
+            item {
+                CardGroup(modifier = groupModifier) {
                     item(
-                        headlineContent = { Text(stringResource(R.string.dispatch_legacy_tool)) },
-                        supportingContent = { Text(BuiltinToolIds.SUBAGENT) },
+                        onClick = {
+                            val owner = assistants.singleOrNull()
+                            navigator.navigate(if (owner != null) Screen.AssistantBasic(owner.id.toString()) else Screen.Assistant)
+                        },
+                        headlineContent = { Text(stringResource(R.string.dispatch_title)) },
+                        supportingContent = { Text(stringResource(R.string.dispatch_moved)) },
+                        trailingContent = { Icon(HugeIcons.ArrowRight01, contentDescription = null) },
+                    )
+                    item(
+                        onClick = { advanced = !advanced },
+                        headlineContent = { Text(stringResource(R.string.dispatch_advanced)) },
+                        supportingContent = { Text(stringResource(R.string.dispatch_advanced_hint)) },
                         trailingContent = {
-                            Switch(
-                                contentDescription = stringResource(R.string.dispatch_legacy_tool),
-                                checked = subagentEnabled,
-                                onCheckedChange = { onToolEnablementChange(BuiltinToolIds.SUBAGENT, it) },
-                            )
+                            Text(stringResource(if (advanced) R.string.prompt_layout_collapse else R.string.prompt_layout_expand))
                         },
                     )
+                    if (advanced && enablement != null) {
+                        item(
+                            headlineContent = { Text(stringResource(R.string.dispatch_legacy_tool)) },
+                            supportingContent = { Text(BuiltinToolIds.SUBAGENT) },
+                            trailingContent = {
+                                Switch(
+                                    contentDescription = stringResource(R.string.dispatch_legacy_tool),
+                                    checked = subagentEnabled,
+                                    onCheckedChange = { onToolEnablementChange(BuiltinToolIds.SUBAGENT, it) },
+                                )
+                            },
+                        )
+                    }
                 }
             }
-        }
-        if (advanced && subagentEnabled) {
+            if (advanced && subagentEnabled) {
+                item {
+                    WorkspaceSubagentGroup(
+                        workspace = workspace,
+                        onSubagentModelChange = onSubagentModelChange,
+                        onSubagentAllowContextChange = onSubagentAllowContextChange,
+                        modifier = groupModifier,
+                    )
+                }
+
+                item {
+                    Box(groupModifier) { WorkspaceSubagentLibraryCard(workspace = workspace, vm = presetVm) }
+                }
+
+                item {
+                    Box(groupModifier) { WorkspaceSubagentPresetCard(workspace = workspace, vm = presetVm) }
+                }
+            }
+
             item {
-                WorkspaceSubagentGroup(
+                WorkspaceToolApprovalGroup(
                     workspace = workspace,
-                    onSubagentModelChange = onSubagentModelChange,
-                    onSubagentAllowContextChange = onSubagentAllowContextChange,
+                    onToolApprovalChange = onToolApprovalChange,
+                    onOpenCodemodeApproval = onOpenCodemodeApproval,
                     modifier = groupModifier,
                 )
             }
-
-            item {
-                Box(groupModifier) { WorkspaceSubagentLibraryCard(workspace = workspace, vm = presetVm) }
-            }
-
-            item {
-                Box(groupModifier) { WorkspaceSubagentPresetCard(workspace = workspace, vm = presetVm) }
-            }
-        }
-
-        item {
-            WorkspaceToolApprovalGroup(
-                workspace = workspace,
-                onToolApprovalChange = onToolApprovalChange,
-                onOpenCodemodeApproval = onOpenCodemodeApproval,
-                modifier = groupModifier,
-            )
         }
 
         if (!isRemote) {

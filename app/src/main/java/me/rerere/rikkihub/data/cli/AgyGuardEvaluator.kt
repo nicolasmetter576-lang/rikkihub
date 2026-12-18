@@ -67,6 +67,7 @@ data class AgyGuardEvalContext(
     val isProjectionCurrent: (suspend () -> Boolean)? = null,
     val nativeDispatchAllowed: (() -> Boolean)? = null,
     val namedSubagentsOnly: Boolean = false,
+    val freehand: Boolean = false,
 )
 
 /**
@@ -196,6 +197,10 @@ object AgyGuardEvaluator {
                 put("reason", reason)
             }
         }
+
+        if (ctx.freehand && (!ctx.config.enabled || ctx.usesSharedWorkspace || toolName != "run_command" ||
+                toolName !in ctx.allowedBuiltinTools || eventName != "PreToolUse")
+        ) return deny("当前 Freehand 配置没有授权此工具。", toolName)
 
         // 会话的派发设置独立于工作区守卫规则，自定义白名单也不能恢复已撤销的派发。
         if (ctx.nativeDispatchAllowed != null &&
@@ -564,7 +569,15 @@ object AgyGuardEvaluator {
     }
 
     private fun checkRunCommand(args: JsonObject, ctx: AgyGuardEvalContext): String? {
-        val cmd = argString(args, "CommandLine", "commandLine", "command", "Command") ?: return null
+        val cmd = argString(args, "CommandLine", "commandLine", "command", "Command")
+        if (ctx.freehand) {
+            if (cmd.isNullOrBlank()) return "无法核对命令内容。"
+            val cwd = argString(args, "Cwd", "cwd", "WorkingDirectory") ?: ctx.cwd
+            val root = ctx.filesScope?.let(WorkspaceFilesScope::guestPath) ?: WorkspaceManager.ROOTFS_WORKSPACE_DIR
+            val resolved = normalizeGuestPath(cwd, ctx.cwd)
+            if (!isGuestSubpath(resolved, root)) return "命令目录不在已授权的工作区内。"
+        }
+        if (cmd == null) return null
         val normCmd = cmd.replace('\\', '/')
 
         // Unconditional protection of runtime.env / agy-profiles.
@@ -572,7 +585,7 @@ object AgyGuardEvaluator {
             return "守卫禁止通过终端命令访问 RikkiHub 内部运行时目录（$AGY_PROFILE_GUEST_DIR）。"
         }
 
-        if (ctx.isSharedRuntime) {
+        if (ctx.isSharedRuntime || ctx.freehand) {
             val lowerCmd = normCmd.lowercase()
             if (lowerCmd.contains(".gemini/antigravity/brain") ||
                 lowerCmd.contains(".gemini/antigravity/log") ||

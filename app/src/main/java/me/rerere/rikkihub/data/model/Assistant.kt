@@ -71,6 +71,8 @@ data class Assistant(
     val enableMessageTitle: Boolean = false,
     // 新对话默认开启的工作区 CLI（agentId）；null = 普通对话。更换工作区时清空
     val defaultCliAgentId: String? = null,
+    val freehandAgyWorkspaceIds: Set<String> = emptySet(),
+    val disabledFreehandAgyWorkspaceIds: Set<String> = emptySet(),
     // 助手级默认审批策略覆盖；null = 跟随全局 Settings.defaultCliPermissionMode
     val defaultCliPermissionMode: me.rerere.rikkihub.data.cli.CliPermissionMode? = null,
     // 双栏助手卡片展示偏好：手写备注（留空不显示）与手动固定整行显示

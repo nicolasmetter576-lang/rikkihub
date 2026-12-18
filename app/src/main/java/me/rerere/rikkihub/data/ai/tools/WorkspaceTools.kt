@@ -30,6 +30,7 @@ import me.rerere.rikkihub.data.book.history.LockReport
 import me.rerere.rikkihub.data.db.entity.WorkspaceEntity
 import me.rerere.rikkihub.data.db.entity.WorkspaceMode
 import me.rerere.rikkihub.data.files.FilesManager
+import me.rerere.rikkihub.data.freehand.FreehandBashExecutor
 import me.rerere.rikkihub.data.repository.WorkspaceRepository
 import me.rerere.rikkihub.data.repository.WorkspaceTextWindow
 import me.rerere.rikkihub.data.workspace.UpstreamCaptureTruncation
@@ -54,6 +55,8 @@ import me.rerere.rikkihub.data.ai.tools.codemode.CodemodeImageVaultElement
 import me.rerere.rikkihub.data.ai.tools.codemode.CodemodeSubagentGrantElement
 import me.rerere.rikkihub.data.db.entity.CodemodeMode
 import org.koin.java.KoinJavaComponent.getKoin
+
+internal const val FREEHAND_BASH_IMPLEMENTATION_ID = "freehand_bash"
 
 private const val SHELL_TIMEOUT_MAX_SECONDS = 600L
 private const val MAX_READ_FILE_BYTES = 8L * 1024 * 1024
@@ -86,6 +89,17 @@ fun resolveWorkspaceToolApproval(
             name == BuiltinToolIds.SUBAGENT
         ) -> true
     else -> WorkspaceToolDefaultApprovals[name] ?: false
+}
+
+fun resolveFreehandBashApproval(
+    overrides: Map<String, Boolean>,
+    remoteEnabled: Boolean = false,
+): Boolean {
+    val bashOverride = overrides[BuiltinToolIds.BASH]
+    val shellOverride = overrides[BuiltinToolIds.WORKSPACE_SHELL]
+    if (bashOverride == true || shellOverride == true) return true
+    if (bashOverride != null) return bashOverride
+    return resolveWorkspaceToolApproval(BuiltinToolIds.BASH, emptyMap(), remoteEnabled)
 }
 
 fun workspaceToolApprovalItemsFor(mode: WorkspaceMode): List<String> =
@@ -153,7 +167,7 @@ internal fun buildWorkspaceTools(
     allowedStableIds: Set<String>? = null,
 ): List<Tool> {
     // schema 过滤口径与守卫一致：目录损坏（!filesReady）一个工具都不声明；未装 Linux 时文件/子代理/作品/codemode 工具正常声明，命令行工具由 hasToolBackend 过滤
-    if (!workspace.filesReady) return emptyList()
+    if (!workspace.filesReady || workspace.hasConflictingModeFlags) return emptyList()
     val approvalOverrides = workspace.toolApprovalOverrides()
     fun needsApproval(name: String) = resolveWorkspaceToolApproval(name, approvalOverrides, workspace.remoteEnabled)
     val remoteContext = if (workspace.remoteEnabled) {
@@ -187,6 +201,44 @@ internal fun buildWorkspaceTools(
     fun guard(identity: WorkspaceToolIdentity) = { tool: Tool ->
         tool.copy(workspaceIdentity = identity)
             .withWorkspaceExecutionGuard(identity, loadWorkspace, toolRunner, caller)
+    }
+
+    if (workspace.mode == WorkspaceMode.FREEHAND) {
+        if (caller != WorkspaceToolCaller.PARENT || BuiltinToolIds.BASH !in enabledIds) return emptyList()
+        val identity = identityOf(BuiltinToolIds.BASH)
+        val bash = Tool(
+            name = BuiltinToolIds.BASH,
+            description = "执行 Bash 命令，返回标准输出、错误输出、退出状态和耗时。长输出只显示首尾。完整结果可回读时会附上文件路径。",
+            parameters = {
+                InputSchema.Obj(
+                    properties = buildJsonObject {
+                        put("command", buildJsonObject {
+                            put("type", "string")
+                            put("description", "要执行的命令或脚本正文。")
+                        })
+                        put("timeout_s", buildJsonObject {
+                            put("type", "integer")
+                            put("minimum", 1)
+                            put("maximum", 86_400)
+                            put("description", "本次命令的最长运行秒数，省略时为 120 秒。")
+                        })
+                    },
+                    required = listOf("command"),
+                    additionalProperties = false,
+                )
+            },
+            needsApproval = { resolveFreehandBashApproval(approvalOverrides, workspace.remoteEnabled) },
+            executeWithContext = { args, execution ->
+                val executor = checkNotNull(currentCoroutineContext()[FreehandBashExecutor]) { "Freehand 仅支持主聊天执行命令。" }
+                executor.execute(workspace.id, args, execution)
+            },
+            execute = {
+                workspaceToolUnavailableParts(
+                    identity, WorkspaceToolUnavailableException.Reason.NOT_READY, "Freehand Bash is unavailable",
+                )
+            },
+        )
+        return listOf(bash.let(guard(identity)))
     }
 
     val allowRealAbsolutePath = remoteContext?.allowRealAbsolutePathInFileTools == true
@@ -875,7 +927,7 @@ private suspend fun dispatchSubagent(
             toolRunner != null && toolRunner.currentToolEpoch(workspace.id, BuiltinToolIds.SUBAGENT) != authorization.activationEpoch ||
             !latest.isToolEnabled(BuiltinToolIds.SUBAGENT) ||
             (request.context != null && !latest.subagentAllowContext) ||
-            (grant == null && latest.resolvedCodemodeMode == CodemodeMode.ONLY) ||
+            (grant == null && latest.effectiveCodemodeMode == CodemodeMode.ONLY) ||
             (grant != null && !grant.isCurrent(latest)) ||
             (preset != null && WorkspaceSubagentPresets.tryParse(latest.subagentPresets).orEmpty().none {
                 it.id == preset.id && it.libraryPresetId == preset.libraryPresetId && it.enabled &&
@@ -1031,6 +1083,8 @@ internal fun oversizedFileReadMessage(
     val shellTool = when {
         phoneLocalOnRemote -> null // 远程 shell 运行在电脑端，无法访问手机本地 /tool_outputs 与 /subagent_runs
         parsed == null -> null // 配置损坏 fail-closed：不推荐任何工具
+        workspace.mode == WorkspaceMode.FREEHAND ->
+            BuiltinToolIds.BASH.takeIf { workspace.isFreehandCommandEnabled() && workspace.hasToolBackend(it) }
         minimal -> BuiltinToolIds.BASH.takeIf { parsed.toolEnabled(it) && workspace.hasToolBackend(it) }
         else -> BuiltinToolIds.WORKSPACE_SHELL.takeIf { parsed.toolEnabled(it) && workspace.hasToolBackend(it) }
     }
@@ -1038,7 +1092,7 @@ internal fun oversizedFileReadMessage(
     val editorEnabled = editorTool != null && parsed?.toolEnabled(editorTool) == true && workspace.hasToolBackend(editorTool)
     val remoteNonPosix = workspace.remoteEnabled &&
         me.rerere.rikkihub.data.workspace.inferRemotePathStyle(remotePath) != me.rerere.rikkihub.data.workspace.RemotePathStyle.POSIX
-    val onlyMode = workspace.resolvedCodemodeMode == CodemodeMode.ONLY
+    val onlyMode = workspace.effectiveCodemodeMode == CodemodeMode.ONLY
     return when {
         shellTool != null -> if (onlyMode) {
             "$prefix Use `codemode` with `tools.$shellTool` to inspect parts of the file."

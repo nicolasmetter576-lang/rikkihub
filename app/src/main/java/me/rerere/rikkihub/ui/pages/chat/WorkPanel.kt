@@ -307,6 +307,10 @@ internal fun WorkTreeConfirmation(work: WorkCoordinator, root: WorkTask, onDismi
     )
 }
 
+internal fun workStripFocus(tasks: List<WorkTask>): WorkTask? =
+    tasks.firstOrNull { it.role == "main" && it.status == WorkStatus.SLEEPING }
+        ?: tasks.firstOrNull { !it.status.terminal && (it.parentId != null || it.status != WorkStatus.RUNNING) }
+
 @Composable
 internal fun WorkStrip(
     tasks: List<WorkTask>,
@@ -326,8 +330,7 @@ internal fun WorkStrip(
         }.distinctUntilChanged()
     }.collectAsStateWithLifecycle(emptyList())
     val active = tasks.filter { !it.status.terminal }
-    val focus = active.firstOrNull { it.role == "main" && it.status == WorkStatus.SLEEPING }
-        ?: active.firstOrNull { it.parentId != null || it.status != WorkStatus.RUNNING }
+    val focus = workStripFocus(active)
     if (focus == null && pending.isEmpty()) return
     var choosing by remember(conversationId) { mutableStateOf(false) }
     val waiting = stringResource(R.string.hub_decisions, pending.size)

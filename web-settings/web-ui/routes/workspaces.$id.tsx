@@ -46,7 +46,9 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "~
 
 import { bookQueryKey } from "@overlay/lib/book";
 import {
+  WORKSPACE_MODES,
   WORKSPACE_TOOL_ENABLEMENT_UI_ENABLED,
+  freehandCommandPolicy,
   isWorkspaceSharedRuntime,
   isWorkspaceShellReady,
   parseModeChangeConflict,
@@ -59,6 +61,7 @@ import {
   workspaceFileBrowserKey,
   workspaceLinuxBrowserKey,
   workspaceMode,
+  workspaceModeExpectations,
   workspaceQueryKeys,
   workspaceToolEnablementIds,
   workspaceToolNeedsApproval,
@@ -69,6 +72,7 @@ import type {
   WorkspaceMode,
   WorkspaceModeChangePreflightResponse,
 } from "@overlay/types/workspace";
+import { ApiError } from "~/services/api";
 import { useSettingsStore } from "~/stores/settings";
 
 /** 首条消息文件列表层数选项（服务端范围 1..10，WORKSPACE_FILE_SNAPSHOT_MAX_DEPTH）。 */
@@ -114,6 +118,7 @@ function WorkspaceDetail({ id }: { id: string }) {
     preflight: WorkspaceModeChangePreflightResponse;
     clearDeepLink: boolean;
   } | null>(null);
+  const [modeNotice, setModeNotice] = React.useState("");
   const [modePreflighting, setModePreflighting] = React.useState(false);
   const toolOverrides = useSettingsStore((state) => state.settings?.toolOverrides);
   const providers = useSettingsStore((state) => state.settings?.providers);
@@ -166,21 +171,35 @@ function WorkspaceDetail({ id }: { id: string }) {
     else if (connectedKey !== terminalKey) setConnectedKey(null);
   }, [tab, terminalKey, connectedKey]);
 
+  const refreshConflict = () => {
+    setPendingModeConfirm(null);
+    setModeNotice(t("freehand.stale"));
+    void workspaceQuery.refetch();
+    void queryClient.invalidateQueries({ queryKey: workspaceQueryKeys.list });
+  };
+
   const updateMutation = useMutation({
     mutationFn: (patch: Parameters<typeof workspaceApi.update>[1]) =>
       workspaceApi.update(id, patch),
     onSuccess: (next) => {
+      setModeNotice("");
       // 响应即最新实体：直接回填 detail 缓存，并失效列表（名称/状态可能变化）
       queryClient.setQueryData(workspaceQueryKeys.detail(id), next);
       void queryClient.invalidateQueries({ queryKey: workspaceQueryKeys.list });
     },
     onError: (caught) => {
+      if (caught instanceof ApiError && caught.code === 409) return refreshConflict();
       reportSettingsError(caught, t("detail.save_failed"));
     },
   });
 
   const applyPatch = (patch: Parameters<typeof workspaceApi.update>[1]) => {
-    updateMutation.mutate(patch);
+    updateMutation.mutate({
+      ...patch,
+      expectedMode: workspace?.mode,
+      expectedUpdatedAt: workspace?.updatedAt,
+      expectedPolicyEpoch: workspace?.policyEpoch,
+    });
   };
 
   if (workspaceQuery.isError && !workspace) {
@@ -238,7 +257,12 @@ function WorkspaceDetail({ id }: { id: string }) {
   };
 
   const currentMode = workspaceMode(workspace);
-  const currentCodemode = workspaceCodemodeMode(workspace);
+  const modeConflict = workspace.modeConflict || workspace.hasConflictingModeFlags;
+  const freehand = currentMode === "freehand";
+  const command = freehandCommandPolicy(workspace);
+  const tools = currentMode ? workspaceToolEnablementIds(currentMode).filter(id => id !== "subagent") : [];
+  const paused = freehand || modeConflict || !currentMode;
+  const currentCodemode = paused ? "off" : workspaceCodemodeMode(workspace);
   const currentCodemodeApproval = workspaceCodemodeApproval(workspace);
 
   const commitModePatch = async (
@@ -247,13 +271,24 @@ function WorkspaceDetail({ id }: { id: string }) {
   ) => {
     try {
       const next = await workspaceApi.update(workspace.id, patch);
+      if ((freehand || patch.mode === "freehand") && patch.mode && next.mode !== patch.mode) {
+        refreshConflict();
+        setModeNotice(t("freehand.unsupported"));
+        return;
+      }
       if (clearDeepLink) clearDeepLinkFile();
       queryClient.setQueryData(workspaceQueryKeys.detail(id), next);
       void queryClient.invalidateQueries({ queryKey: workspaceQueryKeys.list });
       setPendingModeConfirm(null);
     } catch (error) {
       const conflict = parseModeChangeConflict(error);
-      if (conflict) {
+      if (error instanceof ApiError && error.code === 409) {
+        if (!conflict?.preflight.requiresConfirmation || patch.confirmModeChange) return refreshConflict();
+        const latest = workspaceModeExpectations(workspace, conflict.preflight, patch.mode);
+        if (typeof latest === "string" || latest.expectedPolicyEpoch !== patch.expectedPolicyEpoch) {
+          return refreshConflict();
+        }
+        void workspaceQuery.refetch();
         setPendingModeConfirm({
           patch: { ...patch, confirmModeChange: true },
           preflight: conflict.preflight,
@@ -261,28 +296,41 @@ function WorkspaceDetail({ id }: { id: string }) {
         });
         return;
       }
+      setPendingModeConfirm(null);
       reportSettingsError(error, t("detail.save_failed"));
     }
   };
 
   const runModePreflightAndSubmit = async (
-    preflightPayload: Parameters<typeof workspaceApi.modeChangePreflight>[1],
-    patch: Parameters<typeof workspaceApi.update>[1],
+    patch: Parameters<typeof workspaceApi.modeChangePreflight>[1],
     clearDeepLink: boolean,
   ) => {
     setModePreflighting(true);
+    setModeNotice("");
     try {
-      const preflight = await workspaceApi.modeChangePreflight(workspace.id, preflightPayload);
+      const preflight = await workspaceApi.modeChangePreflight(workspace.id, patch);
+      const expectations = workspaceModeExpectations(workspace, preflight, patch.mode);
+      if (expectations === "stale") return refreshConflict();
+      if (expectations === "unsupported") {
+        setModeNotice(t("freehand.unsupported"));
+        return;
+      }
+      const checkedPatch = { ...patch, ...expectations };
       if (preflight.requiresConfirmation) {
         setPendingModeConfirm({
-          patch: { ...patch, confirmModeChange: true },
+          patch: { ...checkedPatch, confirmModeChange: true },
           preflight,
           clearDeepLink,
         });
         return;
       }
-      await commitModePatch({ ...patch, confirmModeChange: false }, clearDeepLink);
+      await commitModePatch({ ...checkedPatch, confirmModeChange: false }, clearDeepLink);
     } catch (error) {
+      if (error instanceof ApiError && error.code === 409) return refreshConflict();
+      if (patch.mode === "freehand" && error instanceof ApiError && error.code === 400) {
+        setModeNotice(t("freehand.unsupported"));
+        return;
+      }
       reportSettingsError(error, t("detail.save_failed"));
     } finally {
       setModePreflighting(false);
@@ -290,26 +338,41 @@ function WorkspaceDetail({ id }: { id: string }) {
   };
 
   const handleWorkspaceModeSelect = (nextMode: WorkspaceMode) => {
-    if (nextMode === currentMode || modePreflighting) return;
-    const apiMode = workspaceApiMode(nextMode);
-    const execute = () => {
-      void runModePreflightAndSubmit(
-        { mode: apiMode },
-        { mode: apiMode },
-        true,
-      );
-    };
-    requestWorkspaceEditorLeave(execute);
+    if ((!modeConflict && nextMode === currentMode) || modePreflighting) return;
+    requestWorkspaceEditorLeave(() => {
+      void runModePreflightAndSubmit({ mode: workspaceApiMode(nextMode) }, true);
+    });
   };
 
   const handleCodemodeSelect = (nextCodemode: CodemodeMode) => {
     if (nextCodemode === currentCodemode || modePreflighting) return;
-    void runModePreflightAndSubmit(
-      { codemodeMode: nextCodemode },
-      { codemodeMode: nextCodemode },
-      false,
-    );
+    void runModePreflightAndSubmit({ codemodeMode: nextCodemode }, false);
   };
+
+  const modeSelector = (
+    <div className="@container space-y-2" aria-busy={modePreflighting}>
+      <h2 className="text-sm font-medium">{t("detail.workspace_mode")}</h2>
+      {modeConflict && <p role="alert" className="text-sm text-destructive">{t("freehand.repair")}</p>}
+      {currentMode ? (
+        <div role="group" aria-label={t("detail.workspace_mode")}
+          className="rk-segments grid grid-cols-2 gap-0.5 p-0.5 @min-[23rem]:grid-cols-4">
+          {WORKSPACE_MODES.map(mode => (
+            <button key={mode} type="button" aria-pressed={!modeConflict && mode === currentMode}
+              aria-describedby={mode === "freehand" && remoteEnabled ? "freehand-ssh" : undefined}
+              className="min-h-9 rounded px-1 py-1.5 text-sm text-muted-foreground aria-pressed:bg-background aria-pressed:text-foreground aria-pressed:shadow-sm focus-visible:ring-2 focus-visible:ring-ring"
+              disabled={modePreflighting || updateMutation.isPending}
+              onClick={() => handleWorkspaceModeSelect(mode)}>
+              {t(`detail.mode_short.${mode}`)}
+            </button>
+          ))}
+        </div>
+      ) : <p role="alert" className="text-sm text-destructive">{t("freehand.unknown")}</p>}
+      {currentMode && !modeConflict && <p className="text-xs text-muted-foreground" aria-live="polite">{t(`list.mode_desc.${currentMode}`)}</p>}
+      {remoteEnabled && <p id="freehand-ssh" className="text-xs">{t("freehand.ssh")}</p>}
+      {currentMode && <p className="text-xs text-muted-foreground">{t("freehand.terminal")}</p>}
+      {modeNotice && <p role="alert" className="text-sm text-destructive">{modeNotice}</p>}
+    </div>
+  );
 
   return (
     <div className="space-y-3">
@@ -329,7 +392,7 @@ function WorkspaceDetail({ id }: { id: string }) {
             <Badge variant={sshBadge || workspace.shellStatus === "READY" ? "default" : "secondary"}>
               {sshBadge ?? t(`status.${workspace.shellStatus}`)}
             </Badge>
-            {currentMode === "normal" ? null : (
+            {!currentMode || modeConflict || currentMode === "normal" ? null : (
               <Badge variant="outline">{t(`list.mode_badge.${currentMode}`)}</Badge>
             )}
             {currentCodemode !== "off" ? (
@@ -354,6 +417,7 @@ function WorkspaceDetail({ id }: { id: string }) {
         />
       </div>
 
+      {(modeConflict || !currentMode) && modeSelector}
       {tab === "book" ? (
         <WorkspaceBook
           workspaceId={workspace.id}
@@ -444,23 +508,35 @@ function WorkspaceDetail({ id }: { id: string }) {
             ) : null}
 
             <div className="space-y-4 rounded-xl border p-3" data-testid="workspace-mode-card">
-              <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-                <div className="space-y-0.5">
-                  <h2 className="text-sm font-medium">{t("detail.workspace_mode")}</h2>
-                  <p className="text-xs text-muted-foreground">{t(`list.mode_desc.${currentMode}`)}</p>
+              {!modeConflict && currentMode && modeSelector}
+              {freehand && !modeConflict && (
+                <div className="space-y-1 border-t pt-2">
+                  <p className="text-sm font-medium wrap-anywhere">
+                    {sshBadge ?? t("freehand.phone")}
+                  </p>
+                  {!isWorkspaceShellReady(workspace) && !remoteEnabled &&
+                    <p className="text-xs">{t("freehand.needs_linux")}</p>}
+                  {enablementCorrupt ? (
+                    <div className="space-y-2">
+                      <p className="text-xs text-destructive">{t("detail.tool_enablement_corrupt")}</p>
+                      <Button type="button" variant="outline" size="sm" onClick={() => setResetEnablementOpen(true)}>
+                        {t("detail.tool_enablement_reset")}
+                      </Button>
+                    </div>
+                  ) : (
+                    <SettingsSwitchRow label={t("freehand.command")} checked={command.enabled}
+                      disabled={updateMutation.isPending || modePreflighting}
+                      onCheckedChange={checked => applyPatch({ toolEnablement: { bash: checked, workspace_shell: checked } })} />
+                  )}
+                  <SettingsSwitchRow label={t("freehand.ask")} checked={command.needsApproval}
+                    disabled={updateMutation.isPending || modePreflighting}
+                    onCheckedChange={checked => applyPatch({ toolApprovals: { bash: checked, workspace_shell: checked } })} />
+                  <p className="text-xs text-muted-foreground">{t("freehand.shared")}</p>
+                  <p className="text-xs text-muted-foreground">{t("freehand.paused")}</p>
                 </div>
-                <SettingsSegmented
-                  value={currentMode}
-                  onChange={(next) => handleWorkspaceModeSelect(next as WorkspaceMode)}
-                  options={[
-                    { value: "normal", label: t("detail.mode_short.normal") },
-                    { value: "book", label: t("detail.mode_short.book") },
-                    { value: "minimal", label: t("detail.mode_short.minimal") },
-                  ]}
-                />
-              </div>
+              )}
 
-              {workspace.bookMode ? (
+              {workspace.bookMode && !paused ? (
                 <div className="flex items-center justify-between gap-3 border-t pt-3" data-testid="book-mode">
                   <div className="space-y-0.5">
                     <h3 className="text-sm">{t("book.prompts")}</h3>
@@ -477,90 +553,93 @@ function WorkspaceDetail({ id }: { id: string }) {
                 </div>
               ) : null}
 
-              <div className="space-y-3 border-t pt-3" data-testid="workspace-codemode-section">
-                <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-                  <div className="space-y-0.5">
-                    <h2 className="text-sm font-medium">{t("codemode.title")}</h2>
-                    <p className="text-xs text-muted-foreground">{t(`codemode.mode_desc.${currentCodemode}`)}</p>
+              {!paused && (
+                <div className="space-y-3 border-t pt-3" data-testid="workspace-codemode-section">
+                  <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+                    <div className="space-y-0.5">
+                      <h2 className="text-sm font-medium">{t("codemode.title")}</h2>
+                      <p className="text-xs text-muted-foreground">{t(`codemode.mode_desc.${currentCodemode}`)}</p>
+                    </div>
+                    <SettingsSegmented
+                      value={currentCodemode}
+                      onChange={(next) => handleCodemodeSelect(next as CodemodeMode)}
+                      options={[
+                        { value: "off", label: t("codemode.mode_short.off") },
+                        { value: "hybrid", label: t("codemode.mode_short.hybrid") },
+                        { value: "only", label: t("codemode.mode_short.only") },
+                      ]}
+                    />
                   </div>
-                  <SettingsSegmented
-                    value={currentCodemode}
-                    onChange={(next) => handleCodemodeSelect(next as CodemodeMode)}
-                    options={[
-                      { value: "off", label: t("codemode.mode_short.off") },
-                      { value: "hybrid", label: t("codemode.mode_short.hybrid") },
-                      { value: "only", label: t("codemode.mode_short.only") },
-                    ]}
+
+                  {workspace.bookMode && currentCodemode === "only" ? (
+                    <p className="rounded-lg bg-muted/50 px-3 py-2 text-xs text-muted-foreground">
+                      {t("codemode.book_only_tip")}
+                    </p>
+                  ) : null}
+
+                  {currentCodemode !== "off" ? (
+                    <button
+                      type="button"
+                      onClick={() => setCodemodeApprovalOpen(true)}
+                      data-testid="codemode-approval-row"
+                      className="flex w-full items-center justify-between gap-3 rounded-lg border px-3 py-2 text-left transition-colors hover:bg-muted/40"
+                    >
+                      <div className="min-w-0 space-y-0.5">
+                        <p className="text-sm font-medium">{t("codemode.approval_title")}</p>
+                        <p className="text-xs text-muted-foreground">
+                          {t(`codemode.approval_desc.${currentCodemodeApproval}`)}
+                        </p>
+                      </div>
+                      <Badge variant="outline" className="shrink-0">
+                        {t(`codemode.approval_label.${currentCodemodeApproval}`)}
+                      </Badge>
+                    </button>
+                  ) : null}
+                </div>
+              )}
+            </div>
+
+            {!paused && (
+              <div className="space-y-3 rounded-xl border p-3">
+                <div className="flex items-center justify-between gap-3">
+                  <div className="space-y-1">
+                    <h2 className="text-sm font-medium">{t("detail.first_message_snapshot")}</h2>
+                    <p className="text-xs text-muted-foreground">{t("detail.first_message_snapshot_desc")}</p>
+                  </div>
+                  <Switch
+                    checked={workspace.firstMessageFileSnapshot === true}
+                    onCheckedChange={(checked) => {
+                      applyPatch({ firstMessageFileSnapshot: checked });
+                    }}
                   />
                 </div>
-
-                {workspace.bookMode && currentCodemode === "only" ? (
-                  <p className="rounded-lg bg-muted/50 px-3 py-2 text-xs text-muted-foreground">
-                    {t("codemode.book_only_tip")}
-                  </p>
-                ) : null}
-
-                {currentCodemode !== "off" ? (
-                  <button
-                    type="button"
-                    onClick={() => setCodemodeApprovalOpen(true)}
-                    data-testid="codemode-approval-row"
-                    className="flex w-full items-center justify-between gap-3 rounded-lg border px-3 py-2 text-left transition-colors hover:bg-muted/40"
-                  >
-                    <div className="min-w-0 space-y-0.5">
-                      <p className="text-sm font-medium">{t("codemode.approval_title")}</p>
-                      <p className="text-xs text-muted-foreground">
-                        {t(`codemode.approval_desc.${currentCodemodeApproval}`)}
-                      </p>
+                {workspace.firstMessageFileSnapshot === true ? (
+                  <div className="flex items-center justify-between gap-3" data-testid="snapshot-depth">
+                    <div className="space-y-1">
+                      <h3 className="text-sm">{t("detail.first_message_snapshot_depth")}</h3>
+                      <p className="text-xs text-muted-foreground">{t("detail.first_message_snapshot_depth_desc")}</p>
                     </div>
-                    <Badge variant="outline" className="shrink-0">
-                      {t(`codemode.approval_label.${currentCodemodeApproval}`)}
-                    </Badge>
-                  </button>
+                    <Select
+                      value={String(workspace.firstMessageFileSnapshotDepth ?? 1)}
+                      onValueChange={(value) => {
+                        applyPatch({ firstMessageFileSnapshotDepth: Number(value) });
+                      }}
+                    >
+                      <SelectTrigger className="w-28 shrink-0" aria-label={t("detail.first_message_snapshot_depth")}>
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {WORKSPACE_SNAPSHOT_DEPTHS.map((depth) => (
+                          <SelectItem key={depth} value={String(depth)}>
+                            {t("detail.first_message_snapshot_depth_value", { count: depth })}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </div>
                 ) : null}
               </div>
-            </div>
-
-            <div className="space-y-3 rounded-xl border p-3">
-              <div className="flex items-center justify-between gap-3">
-                <div className="space-y-1">
-                  <h2 className="text-sm font-medium">{t("detail.first_message_snapshot")}</h2>
-                  <p className="text-xs text-muted-foreground">{t("detail.first_message_snapshot_desc")}</p>
-                </div>
-                <Switch
-                  checked={workspace.firstMessageFileSnapshot === true}
-                  onCheckedChange={(checked) => {
-                    applyPatch({ firstMessageFileSnapshot: checked });
-                  }}
-                />
-              </div>
-              {workspace.firstMessageFileSnapshot === true ? (
-                <div className="flex items-center justify-between gap-3" data-testid="snapshot-depth">
-                  <div className="space-y-1">
-                    <h3 className="text-sm">{t("detail.first_message_snapshot_depth")}</h3>
-                    <p className="text-xs text-muted-foreground">{t("detail.first_message_snapshot_depth_desc")}</p>
-                  </div>
-                  <Select
-                    value={String(workspace.firstMessageFileSnapshotDepth ?? 1)}
-                    onValueChange={(value) => {
-                      applyPatch({ firstMessageFileSnapshotDepth: Number(value) });
-                    }}
-                  >
-                    <SelectTrigger className="w-28 shrink-0" aria-label={t("detail.first_message_snapshot_depth")}>
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {WORKSPACE_SNAPSHOT_DEPTHS.map((depth) => (
-                        <SelectItem key={depth} value={String(depth)}>
-                          {t("detail.first_message_snapshot_depth_value", { count: depth })}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                </div>
-              ) : null}
-            </div>
-
+            )}
             {remoteEnabled ? null : (
               <div className="space-y-3 rounded-xl border p-3">
                 <div className="flex items-center justify-between gap-3">
@@ -578,188 +657,190 @@ function WorkspaceDetail({ id }: { id: string }) {
               </div>
             )}
 
-            <details className="space-y-3 rounded-xl border p-3">
-              <summary className="cursor-pointer text-sm font-medium">{t("detail.subagent")}</summary>
-              <p className="text-xs text-muted-foreground">{t("detail.subagent_desc")}</p>
-              <Button asChild variant="outline" size="sm">
-                <Link to="/settings/assistants">{t("dispatch.manage")}</Link>
-              </Button>
-              <div className="space-y-3">
-                <div className="space-y-3 rounded-xl border p-3">
-                  {WORKSPACE_TOOL_ENABLEMENT_UI_ENABLED && !enablementCorrupt ?
-                    <SettingsSwitchRow label={t("detail.tool_names.subagent")}
-                      checked={workspace.toolEnablement?.subagent !== false}
+            <React.Activity mode={paused ? "hidden" : "visible"}>
+              <details className="space-y-3 rounded-xl border p-3">
+                <summary className="cursor-pointer text-sm font-medium">{t("detail.subagent")}</summary>
+                <p className="text-xs text-muted-foreground">{t("detail.subagent_desc")}</p>
+                <Button asChild variant="outline" size="sm">
+                  <Link to="/settings/assistants">{t("dispatch.manage")}</Link>
+                </Button>
+                <div className="space-y-3">
+                  <div className="space-y-3 rounded-xl border p-3">
+                    {WORKSPACE_TOOL_ENABLEMENT_UI_ENABLED && !enablementCorrupt ?
+                      <SettingsSwitchRow label={t("detail.tool_names.subagent")}
+                        checked={workspace.toolEnablement?.subagent !== false}
+                        onCheckedChange={(checked) => {
+                          if (!checked || window.confirm(t("dispatch.shared_resource_confirm"))) {
+                            applyPatch({ toolEnablement: { subagent: checked } });
+                          }
+                        }}
+                      /> : null}
+                    <SettingsSwitchRow label={t("dispatch.resource_approval")}
+                      checked={workspaceToolNeedsApproval("subagent", workspace.toolApprovals, remoteEnabled)}
                       onCheckedChange={(checked) => {
-                        if (!checked || window.confirm(t("dispatch.shared_resource_confirm"))) {
-                          applyPatch({ toolEnablement: { subagent: checked } });
+                        if (checked || window.confirm(t("dispatch.approval_confirm"))) {
+                          applyPatch({ toolApprovals: { subagent: checked } });
                         }
                       }}
-                    /> : null}
-                  <SettingsSwitchRow label={t("dispatch.resource_approval")}
-                    checked={workspaceToolNeedsApproval("subagent", workspace.toolApprovals, remoteEnabled)}
-                    onCheckedChange={(checked) => {
-                      if (checked || window.confirm(t("dispatch.approval_confirm"))) {
-                        applyPatch({ toolApprovals: { subagent: checked } });
-                      }
-                    }}
-                  />
-                  <SettingsSelectField
-                    label={t("detail.subagent_model")}
-                    value={workspace.subagentModelId ?? "parent"}
-                    onValueChange={(value) => {
-                      applyPatch({
-                        subagentModelId: value === "parent" ? null : value,
-                      });
-                    }}
-                    options={[
-                      { value: "parent", label: t("detail.subagent_parent_model") },
-                      ...toolModels,
-                    ]}
-                  />
-                  <p className="text-xs text-muted-foreground">{t("detail.subagent_model_desc")}</p>
-                  <SettingsSwitchRow
-                    label={t("detail.subagent_allow_context")}
-                    checked={workspace.subagentAllowContext === true}
-                    onCheckedChange={(checked) => {
-                      applyPatch({ subagentAllowContext: checked });
-                    }}
-                  />
-                  <p className="text-xs text-muted-foreground">{t("detail.subagent_allow_context_desc")}</p>
-                </div>
-
-                <WorkspaceSubagentLibrary key={`library-${workspace.id}`} workspaceId={workspace.id} />
-                <WorkspaceSubagentPresets
-                  key={workspace.id}
-                  workspaceId={workspace.id}
-                  workspaceAllowsContext={workspace.subagentAllowContext === true}
-                  workspaceModelId={workspace.subagentModelId}
-                />
-              </div>
-            </details>
-
-            <div className="space-y-3 rounded-xl border p-3">
-              <div>
-                <h2 className="text-sm font-medium">{t("detail.mounts")}</h2>
-                <p className="text-xs text-muted-foreground">{t("detail.mounts_desc")}</p>
-              </div>
-              <div className="divide-y overflow-hidden rounded-xl border">
-                {exposedMountRows.map(({ field, target, toPatch }) => (
-                  <div
-                    key={target}
-                    className="flex items-center justify-between gap-3 px-3 py-2"
-                  >
-                    <div className="min-w-0 space-y-0.5">
-                      <p className="font-mono text-sm">{target}</p>
-                      <p className="text-xs text-muted-foreground">{t(`detail.mount_desc.${field}`)}</p>
-                    </div>
-                    <Switch
-                      checked={workspace[field] === true}
+                    />
+                    <SettingsSelectField
+                      label={t("detail.subagent_model")}
+                      value={workspace.subagentModelId ?? "parent"}
+                      onValueChange={(value) => {
+                        applyPatch({
+                          subagentModelId: value === "parent" ? null : value,
+                        });
+                      }}
+                      options={[
+                        { value: "parent", label: t("detail.subagent_parent_model") },
+                        ...toolModels,
+                      ]}
+                    />
+                    <p className="text-xs text-muted-foreground">{t("detail.subagent_model_desc")}</p>
+                    <SettingsSwitchRow
+                      label={t("detail.subagent_allow_context")}
+                      checked={workspace.subagentAllowContext === true}
                       onCheckedChange={(checked) => {
-                        applyPatch(toPatch(checked));
+                        applyPatch({ subagentAllowContext: checked });
                       }}
                     />
+                    <p className="text-xs text-muted-foreground">{t("detail.subagent_allow_context_desc")}</p>
                   </div>
-                ))}
-              </div>
-            </div>
 
-            {WORKSPACE_TOOL_ENABLEMENT_UI_ENABLED ? (
+                  <WorkspaceSubagentLibrary key={`library-${workspace.id}`} workspaceId={workspace.id} />
+                  <WorkspaceSubagentPresets
+                    key={workspace.id}
+                    workspaceId={workspace.id}
+                    workspaceAllowsContext={workspace.subagentAllowContext === true}
+                    workspaceModelId={workspace.subagentModelId}
+                  />
+                </div>
+              </details>
+
               <div className="space-y-3 rounded-xl border p-3">
                 <div>
-                  <h2 className="text-sm font-medium">{t("detail.tool_enablement")}</h2>
-                  <p className="text-xs text-muted-foreground">{t("detail.tool_enablement_desc")}</p>
+                  <h2 className="text-sm font-medium">{t("detail.mounts")}</h2>
+                  <p className="text-xs text-muted-foreground">{t("detail.mounts_desc")}</p>
                 </div>
-                {enablementCorrupt ? (
-                  <div className="space-y-3">
-                    <p className="text-xs text-destructive">
-                      {t("detail.tool_enablement_corrupt")}
-                    </p>
-                    <Button
-                      type="button"
-                      variant="outline"
-                      size="sm"
-                      onClick={() => setResetEnablementOpen(true)}
-                    >
-                      {t("detail.tool_enablement_reset")}
-                    </Button>
-                  </div>
-                ) : (
-                  <div className="divide-y overflow-hidden rounded-xl border">
-                    {workspaceToolEnablementIds(workspaceMode(workspace)).filter((id) => id !== "subagent").map((toolId) => {
-                      const enabled = workspace.toolEnablement?.[toolId] ?? true;
-                      // 显示 Override 后的当前 wire 名（未 Override 时 = 稳定 ID 本身）
-                      const wireName = resolveWorkspaceToolWireName(toolId, toolOverrides);
-                      return (
-                        <div
-                          key={toolId}
-                          className="flex items-center justify-between gap-3 px-3 py-2"
-                        >
-                          <div className="min-w-0 space-y-0.5">
-                            <p className="text-sm">{t(`detail.tool_names.${toolId}`)}</p>
-                            <p className="truncate font-mono text-xs text-muted-foreground">
-                              {wireName}
-                            </p>
-                          </div>
-                          <Switch
-                            checked={enabled}
-                            onCheckedChange={(next) => {
-                              applyPatch({ toolEnablement: { [toolId]: next } });
-                            }}
-                          />
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
-            ) : null}
-
-            <div className="space-y-3 rounded-xl border p-3">
-              <div>
-                <h2 className="text-sm font-medium">{t("detail.tool_approval")}</h2>
-                <p className="text-xs text-muted-foreground">{t("detail.tool_approval_desc")}</p>
-                {remoteEnabled ? (
-                  <p className="mt-1 text-xs text-muted-foreground">{t("remote.shell_approval_hint")}</p>
-                ) : null}
-              </div>
-              {currentCodemode !== "off" ? (
-                <button
-                  type="button"
-                  onClick={() => setCodemodeApprovalOpen(true)}
-                  data-testid="codemode-approval-banner"
-                  className="flex w-full items-center justify-between gap-2 rounded-lg border bg-muted/40 px-3 py-2 text-left text-xs transition-colors hover:bg-muted/70"
-                >
-                  <span className="text-muted-foreground">
-                    {t(`codemode.approval_banner.${currentCodemodeApproval}`)}
-                  </span>
-                  <span className="shrink-0 font-medium text-primary">
-                    {t("codemode.approval_configure")}
-                  </span>
-                </button>
-              ) : null}
-              <div className="divide-y overflow-hidden rounded-xl border">
-                {workspaceToolEnablementIds(currentMode).filter((id) => id !== "subagent").map((toolName) => {
-                  const checked = workspaceToolNeedsApproval(toolName, workspace.toolApprovals, remoteEnabled);
-                  return (
+                <div className="divide-y overflow-hidden rounded-xl border">
+                  {exposedMountRows.map(({ field, target, toPatch }) => (
                     <div
-                      key={toolName}
+                      key={target}
                       className="flex items-center justify-between gap-3 px-3 py-2"
                     >
                       <div className="min-w-0 space-y-0.5">
-                        <p className="text-sm">{t(`detail.tool_names.${toolName}`)}</p>
-                        <p className="truncate font-mono text-xs text-muted-foreground">{toolName}</p>
+                        <p className="font-mono text-sm">{target}</p>
+                        <p className="text-xs text-muted-foreground">{t(`detail.mount_desc.${field}`)}</p>
                       </div>
                       <Switch
-                        checked={checked}
-                        onCheckedChange={(next) => {
-                          applyPatch({ toolApprovals: { [toolName]: next } });
+                        checked={workspace[field] === true}
+                        onCheckedChange={(checked) => {
+                          applyPatch(toPatch(checked));
                         }}
                       />
                     </div>
-                  );
-                })}
+                  ))}
+                </div>
               </div>
-            </div>
+
+              {WORKSPACE_TOOL_ENABLEMENT_UI_ENABLED ? (
+                <div className="space-y-3 rounded-xl border p-3">
+                  <div>
+                    <h2 className="text-sm font-medium">{t("detail.tool_enablement")}</h2>
+                    <p className="text-xs text-muted-foreground">{t("detail.tool_enablement_desc")}</p>
+                  </div>
+                  {enablementCorrupt ? (
+                    <div className="space-y-3">
+                      <p className="text-xs text-destructive">
+                        {t("detail.tool_enablement_corrupt")}
+                      </p>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        onClick={() => setResetEnablementOpen(true)}
+                      >
+                        {t("detail.tool_enablement_reset")}
+                      </Button>
+                    </div>
+                  ) : (
+                    <div className="divide-y overflow-hidden rounded-xl border">
+                      {tools.map((toolId) => {
+                        const enabled = workspace.toolEnablement?.[toolId] ?? true;
+                        // 显示 Override 后的当前 wire 名（未 Override 时 = 稳定 ID 本身）
+                        const wireName = resolveWorkspaceToolWireName(toolId, toolOverrides);
+                        return (
+                          <div
+                            key={toolId}
+                            className="flex items-center justify-between gap-3 px-3 py-2"
+                          >
+                            <div className="min-w-0 space-y-0.5">
+                              <p className="text-sm">{t(`detail.tool_names.${toolId}`)}</p>
+                              <p className="truncate font-mono text-xs text-muted-foreground">
+                                {wireName}
+                              </p>
+                            </div>
+                            <Switch
+                              checked={enabled}
+                              onCheckedChange={(next) => {
+                                applyPatch({ toolEnablement: { [toolId]: next } });
+                              }}
+                            />
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              ) : null}
+
+              <div className="space-y-3 rounded-xl border p-3">
+                <div>
+                  <h2 className="text-sm font-medium">{t("detail.tool_approval")}</h2>
+                  <p className="text-xs text-muted-foreground">{t("detail.tool_approval_desc")}</p>
+                  {remoteEnabled ? (
+                    <p className="mt-1 text-xs text-muted-foreground">{t("remote.shell_approval_hint")}</p>
+                  ) : null}
+                </div>
+                {currentCodemode !== "off" ? (
+                  <button
+                    type="button"
+                    onClick={() => setCodemodeApprovalOpen(true)}
+                    data-testid="codemode-approval-banner"
+                    className="flex w-full items-center justify-between gap-2 rounded-lg border bg-muted/40 px-3 py-2 text-left text-xs transition-colors hover:bg-muted/70"
+                  >
+                    <span className="text-muted-foreground">
+                      {t(`codemode.approval_banner.${currentCodemodeApproval}`)}
+                    </span>
+                    <span className="shrink-0 font-medium text-primary">
+                      {t("codemode.approval_configure")}
+                    </span>
+                  </button>
+                ) : null}
+                <div className="divide-y overflow-hidden rounded-xl border">
+                  {tools.map((toolName) => {
+                    const checked = workspaceToolNeedsApproval(toolName, workspace.toolApprovals, remoteEnabled);
+                    return (
+                      <div
+                        key={toolName}
+                        className="flex items-center justify-between gap-3 px-3 py-2"
+                      >
+                        <div className="min-w-0 space-y-0.5">
+                          <p className="text-sm">{t(`detail.tool_names.${toolName}`)}</p>
+                          <p className="truncate font-mono text-xs text-muted-foreground">{toolName}</p>
+                        </div>
+                        <Switch
+                          checked={checked}
+                          onCheckedChange={(next) => {
+                            applyPatch({ toolApprovals: { [toolName]: next } });
+                          }}
+                        />
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            </React.Activity>
           </div>
         </React.Activity>
       )}
@@ -835,7 +916,10 @@ function WorkspaceDetail({ id }: { id: string }) {
         workspaceId={workspace.id}
         initialRemote={workspace.remote}
         remoteEnabled={remoteEnabled}
-        notice={!remoteEnabled && remoteStatus.data?.localFiles ? t("local_transfer.local_files_notice") : undefined}
+        notice={[
+          !remoteEnabled && remoteStatus.data?.localFiles && t("local_transfer.local_files_notice"),
+          freehand && t("freehand.ssh"),
+        ].filter(Boolean).join(" ")}
         onSubmit={async (payload) => {
           await workspaceApi.saveWorkspaceRemote(workspace.id, payload);
           toast.success(t("remote.saved"));
@@ -844,7 +928,7 @@ function WorkspaceDetail({ id }: { id: string }) {
         onUnbind={handleUnbindRemote}
       />
 
-      <Dialog open={codemodeApprovalOpen} onOpenChange={setCodemodeApprovalOpen}>
+      <Dialog open={codemodeApprovalOpen && !paused} onOpenChange={setCodemodeApprovalOpen}>
         <DialogContent>
           <DialogHeader>
             <DialogTitle>{t("codemode.approval_title")}</DialogTitle>
@@ -894,6 +978,12 @@ function WorkspaceDetail({ id }: { id: string }) {
             <DialogTitle>{t("codemode.mode_confirm_title")}</DialogTitle>
             <DialogDescription>
               <span className="block space-y-1">
+                {pendingModeConfirm?.patch.mode && (
+                  <span className="block">{t("freehand.terminal")}</span>
+                )}
+                {pendingModeConfirm?.patch.mode === "freehand" && remoteEnabled && (
+                  <span className="block">{t("freehand.ssh")}</span>
+                )}
                 {pendingModeConfirm?.preflight.hasActiveModelExecution ? (
                   <span className="block">{t("codemode.mode_confirm_active_model")}</span>
                 ) : null}
@@ -908,16 +998,20 @@ function WorkspaceDetail({ id }: { id: string }) {
           </DialogHeader>
           <DialogFooter>
             <Button type="button" variant="outline" onClick={() => setPendingModeConfirm(null)}>
-              {t("files.cancel")}
+              {t("freehand.keep")}
             </Button>
             <Button
               type="button"
+              disabled={modePreflighting}
               onClick={() => {
                 if (!pendingModeConfirm) return;
-                void commitModePatch(pendingModeConfirm.patch, pendingModeConfirm.clearDeepLink);
+                setModePreflighting(true);
+                void commitModePatch(pendingModeConfirm.patch, pendingModeConfirm.clearDeepLink)
+                  .finally(() => setModePreflighting(false));
               }}
             >
-              {t("files.confirm")}
+              {t(pendingModeConfirm?.preflight.hasActiveModelExecution || pendingModeConfirm?.preflight.hasActiveCliGeneration
+                ? "freehand.stop_switch" : "freehand.switch")}
             </Button>
           </DialogFooter>
         </DialogContent>

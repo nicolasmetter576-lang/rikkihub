@@ -2,11 +2,11 @@ export type { WorkspaceSubagentPreset, SubagentPresetDraft, SubagentPresetsRespo
 
 export type WorkspaceShellStatus = "DISABLED" | "INSTALLING" | "READY" | "BROKEN";
 
-/** 三种工作区模式（前端本地值） */
-export type WorkspaceMode = "normal" | "book" | "minimal";
+/** 工作区模式（前端本地值） */
+export type WorkspaceMode = "normal" | "book" | "minimal" | "freehand";
 
 /** 服务端统一工作区模式枚举 */
-export type WorkspaceApiMode = "normal" | "book" | "harness_minimal";
+export type WorkspaceApiMode = "normal" | "book" | "harness_minimal" | "freehand";
 
 export type CodemodeMode = "off" | "hybrid" | "only";
 
@@ -17,6 +17,7 @@ export type BookPromptLanguage = "zh" | "en";
 export type WorkspaceStorageArea = "FILES" | "LINUX";
 
 export interface WorkspaceModeChangePreflightRequest {
+  freehand?: boolean;
   mode?: WorkspaceApiMode;
   bookMode?: boolean;
   harnessMinimal?: boolean;
@@ -29,6 +30,9 @@ export interface WorkspaceModeChangePreflightResponse {
   hasBookLocks: boolean;
   requiresConfirmation: boolean;
   reasons: string[];
+  currentMode?: WorkspaceApiMode;
+  currentUpdatedAt?: number;
+  currentPolicyEpoch?: number;
 }
 
 export interface WorkspaceModeChangeConflict {
@@ -48,6 +52,11 @@ export interface Workspace {
   lastAccessAt?: number | null;
   toolApprovals?: Record<string, boolean>;
   mode?: WorkspaceApiMode;
+  freehand?: boolean;
+  modeConflict?: boolean;
+  hasConflictingModeFlags?: boolean;
+  policyEpoch?: number;
+  effectiveCodemodeMode?: CodemodeMode;
   harnessMinimal?: boolean;
   /** 作品模式：标准工具面 + 作品工具，写作向提示词；不装 Rootfs 也能用 */
   bookMode?: boolean;

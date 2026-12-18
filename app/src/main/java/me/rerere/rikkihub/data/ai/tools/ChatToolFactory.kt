@@ -46,6 +46,7 @@ import me.rerere.rikkihub.data.datastore.getAssistantById
 import me.rerere.rikkihub.data.db.entity.CodemodeMode
 import me.rerere.rikkihub.data.db.entity.CodemodeApprovalPolicy
 import me.rerere.rikkihub.data.db.entity.WorkspaceEntity
+import me.rerere.rikkihub.data.db.entity.WorkspaceMode
 import me.rerere.rikkihub.data.files.FilesManager
 import me.rerere.rikkihub.data.files.SkillManager
 import me.rerere.rikkihub.data.files.SkillMetadata
@@ -198,13 +199,44 @@ class ChatToolFactory(
         disabledTools: Set<String> = emptySet(),
         dispatchCurrent: () -> Boolean = { true },
     ): ChatToolSnapshot {
+        val boundWorkspaceId = assistant.workspaceId?.toString()
+        if (boundWorkspaceId != null && workspaceRepository.getById(boundWorkspaceId)?.mode == WorkspaceMode.FREEHAND) {
+            return workspaceRuntimeGate.withSnapshot(boundWorkspaceId) { epochs ->
+                val entity = checkNotNull(workspaceRepository.getById(boundWorkspaceId))
+                check(entity.mode == WorkspaceMode.FREEHAND) { "工作区模式已变化，请重新发送。" }
+                val scope = if (workspaceCwdScoped) me.rerere.workspace.WorkspaceFilesScope.normalize(workspaceCwd) else null
+                val slice = createWorkspaceToolSnapshot(
+                    workspace = entity,
+                    workspaceRepository = workspaceRepository,
+                    cwd = workspaceCwd,
+                    includeSubagent = false,
+                    toolRunner = workspaceToolRunner,
+                    loadWorkspace = workspaceRepository::getById,
+                    overrides = settings.toolOverrides,
+                    snapshotEpochs = epochs,
+                    exposedTargets = emptySet(),
+                    filesScope = scope,
+                    disabledTools = disabledTools,
+                )
+                checkForbiddenNameConflicts(slice.tools, slice.forbidden)
+                ChatToolSnapshot(
+                    tools = slice.tools,
+                    bindings = buildToolBindings(slice.tools),
+                    forbiddenWorkspaceToolNames = slice.forbidden.keys,
+                    wirePolicy = slice.wirePolicy.copy(toolOverridesFingerprint = toolOverridesFingerprint(settings.toolOverrides)),
+                    workspaceCapabilities = slice.capabilities,
+                    toolCategories = slice.tools.associate { it.name to ToolCategory.WORKSPACE },
+                    isCurrent = { slice.isCurrent() && settingsStore.settingsFlow.value.toolOverrides == settings.toolOverrides },
+                    texts = texts, globalTexts = globalTexts,
+                )
+            }
+        }
         val legacyCreator = CreatorAssistantDefinition.isCreator(assistant.id)
         requireCreatorEnabled(assistant)
         // 技能与 workspace 元数据每轮只取一次（调用方可在构造工具前预取复用）
         val allSkills = if (readOnly) skillManager.listSkillsReadOnly() else skillManager.listSkills()
         // 绑定归属权威：assistant.workspaceId。传入的 workspace 实体不参与授权，
         // 也绝不绕过锁内最新 DB 读——与助手绑定不符的传入实体得不到工具。
-        val boundWorkspaceId = assistant.workspaceId?.toString()
         val overrides = settings.toolOverrides
         val toolTexts = texts.withToolNames { id -> BuiltinToolCatalog[id]?.resolvedName(overrides) }
         val legacyWorkspace = boundWorkspaceId != null &&
@@ -363,6 +395,23 @@ class ChatToolFactory(
             }
         }
 
+        check(slice?.workspaceEntity?.mode != WorkspaceMode.FREEHAND) { "工作区模式已变化，请重新发送。" }
+        if (slice?.workspaceEntity?.hasConflictingModeFlags == true) {
+            val tools = slice.tools.applyBuiltinConcurrency(settings.toolExecution)
+            checkForbiddenNameConflicts(tools, slice.forbidden)
+            return ChatToolSnapshot(
+                tools = tools,
+                bindings = buildToolBindings(tools),
+                forbiddenWorkspaceToolNames = slice.forbidden.keys,
+                wirePolicy = slice.wirePolicy.copy(toolOverridesFingerprint = toolOverridesFingerprint(overrides)),
+                workspaceCapabilities = slice.capabilities,
+                toolCategories = tools.associate { it.name to ToolCategory.WORKSPACE },
+                isCurrent = { slice.isCurrent() && settingsStore.settingsFlow.value.toolOverrides == overrides },
+                texts = toolTexts,
+                globalTexts = globalTexts,
+            )
+        }
+
         // 旧工具已挂载时保留其目录和审批。文字入口只复用已迁移的默认设置，绝不接入文件快照。
         val legacyDefaults = if (legacyWorkspace) {
             slice?.workspaceEntity ?: boundWorkspaceId?.let { workspaceRepository.getById(it) }
@@ -374,7 +423,7 @@ class ChatToolFactory(
             slice?.tools.orEmpty().none { it.workspaceIdentity?.stableId == BuiltinToolIds.SUBAGENT }
         ) {
             val original = createGenericSubagentTool(host, defaults)
-            val tool = if (slice?.workspaceEntity?.resolvedCodemodeMode == CodemodeMode.ONLY &&
+            val tool = if (slice?.workspaceEntity?.effectiveCodemodeMode == CodemodeMode.ONLY &&
                 slice.workspaceEntity.resolvedCodemodeApproval == CodemodeApprovalPolicy.ALWAYS
             ) original.copy(needsApproval = { true }) else original
             tool.withBuiltinConcurrency(settings.toolExecution).applyBuiltinOverride(
@@ -406,7 +455,7 @@ class ChatToolFactory(
                 allowGeneric, defaults, legacyDefaults?.id, legacyDefaults?.subagentModelId, legacyDefaults?.subagentAllowContext,
                 legacyDefaults?.remoteEnabled, legacyDefaults?.toolApprovals, model.id, model.modelId,
                 worker.workspaceIdentity?.viewFingerprint, worker.workspaceIdentity?.implementationId,
-                worker.workspaceIdentity?.activationEpoch, legacyDefaults?.resolvedCodemodeMode,
+                worker.workspaceIdentity?.activationEpoch, legacyDefaults?.effectiveCodemodeMode,
                 legacyDefaults?.resolvedCodemodeApproval, collaboration?.mode, collaboration?.enabledSpecialistIds,
             ).joinToString("\u0000")
             return mapOf(worker.name to { args ->
@@ -524,7 +573,7 @@ class ChatToolFactory(
             tool.name to { _: JsonElement -> "${project.identity}:${tool.name}" }
         }
         val wsEntity = workspaceSlice?.workspaceEntity
-        val codemodeMode = wsEntity?.resolvedCodemodeMode ?: CodemodeMode.OFF
+        val codemodeMode = wsEntity?.effectiveCodemodeMode ?: CodemodeMode.OFF
         if (wsEntity == null || !wsEntity.filesReady || codemodeMode == CodemodeMode.OFF) {
             // OFF 模式保持与旧版逐字节一致（零额外工具、零提示变更）。
             val ordinaryTools = headTools + workspaceTools + skillTools + mcpToolList
@@ -834,7 +883,7 @@ class ChatToolFactory(
             },
             hasWritePermit = true,
             isCurrent = { live ->
-                live.resolvedCodemodeMode == CodemodeMode.ONLY && live.toolApprovals == workspace.toolApprovals &&
+                live.effectiveCodemodeMode == CodemodeMode.ONLY && live.toolApprovals == workspace.toolApprovals &&
                     live.resolvedCodemodeApproval == workspace.resolvedCodemodeApproval
             },
         )

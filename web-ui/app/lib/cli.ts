@@ -1,3 +1,4 @@
+import type { WorkspaceApiMode } from "@overlay/types/workspace";
 import api, { ApiError } from "~/services/api";
 import type {
   AgyProfileMode,
@@ -147,6 +148,7 @@ export function cliSuggestions(value: string, session: ConversationCliSession, s
   if (live?.commandsReady) {
     for (const cmd of live.commands) {
       const name = cmd.name.replace(/^\//u, "");
+      if (name === "compact" && (snapshot?.effectiveProfileMode ?? session.profileMode) === "freehand" && !snapshot?.compactSupported) continue;
       if (!name || /[\s/\p{Cc}]/u.test(name) || items.has(name)) continue;
       items.set(name, { name, source: "agent", detail: cmd.inputHint || cmd.description.split("\n")[0].slice(0, 90) });
     }
@@ -176,6 +178,33 @@ export interface CliChoices {
   revision?: number | null;
   generation?: number | null;
   hasHistory: boolean;
+  workspaceMode?: WorkspaceApiMode | null;
+  workspaceId?: string | null;
+  runtimeGeneration?: string | null;
+  effectiveFreehand?: boolean;
+  defaultFreehand?: boolean;
+  currentIdentityLabel?: AgyProfileMode | null;
+  canOpenFreehandNewChat?: boolean;
+  unavailableReason?: string | null;
+}
+
+export function cliExpectations(choices: CliChoices) {
+  return {
+    expectedRevision: choices.revision,
+    expectedGeneration: choices.generation,
+    expectedFreehand: choices.effectiveFreehand ?? false,
+    expectedWorkspaceId: choices.workspaceId,
+    expectedWorkspaceMode: choices.workspaceMode,
+    expectedRuntimeGeneration: choices.runtimeGeneration,
+  };
+}
+
+export function isFreehandAgy(session?: ConversationCliSession | null) {
+  return session?.agentId === "builtin:agy" && (session.profileMode === "freehand" || !!session.freehandWorkspaceId);
+}
+
+export function selectsFreehand(choices: CliChoices, agentId: string | null) {
+  return agentId === "builtin:agy" && choices.workspaceMode === "freehand" && choices.available && !choices.shared;
 }
 
 export function fetchCliChoices(
@@ -222,6 +251,7 @@ export async function requestCliCompact(
 }
 
 export interface UpdateConversationCliRequest {
+  expectedFreehand?: boolean;
   agentId?: string | null;
   expectedRevision?: number;
   permissionMode?: "ask" | "auto";
@@ -566,6 +596,7 @@ export function formatCliSessionSummary(
   const agentName = resolveCliAgentName(cliSession.agentId, customCliAgents);
   const modelId = cliSession.modelId?.trim() || cliSession.configValues?.model?.trim() || null;
   const permissionMode = normalizeCliPermissionMode(cliSession.permissionMode);
+  if (isFreehandAgy(cliSession)) return [agentName, "Freehand", modelId].filter(Boolean).join(" · ");
   return [agentName, modelId, permissionMode].filter(Boolean).join(" · ");
 }
 
@@ -578,6 +609,10 @@ export interface AcpDiffContent {
 }
 
 export interface AcpToolMetadata {
+  exitCode?: number;
+  backgroundTaskId?: string;
+  taskId?: string;
+  previewOnly?: boolean;
   name?: string;
   kind?: string;
   title?: string;

@@ -569,6 +569,8 @@ class WorkspaceDeviceDirectoryServiceTest {
         override suspend fun setBookPromptLanguage(id: String, language: String, updatedAt: Long) = 0
         override suspend fun setRemoteEnabled(id: String, enabled: Boolean, updatedAt: Long) = 0
         override suspend fun setHarnessMinimal(id: String, enabled: Boolean, updatedAt: Long) = 0
+        override suspend fun setFreehand(id: String, enabled: Boolean, updatedAt: Long): Int =
+            if (rows.computeIfPresent(id) { _, row -> row.copy(freehand = enabled, updatedAt = updatedAt) } != null) 1 else 0
         override suspend fun setCodemodeMode(id: String, mode: String, updatedAt: Long) = 0
         override suspend fun setCodemodeApproval(id: String, approval: String, updatedAt: Long) = 0
         override suspend fun updateLinuxRuntimeId(id: String, runtimeId: String?, updatedAt: Long) = 0

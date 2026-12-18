@@ -86,6 +86,25 @@ class WorkspaceToolBindingTest {
         assertFalse(identity.matches(identity.copy(viewFingerprint = "view-fp-2")))
     }
 
+    @Test
+    fun freehandBashIdentityDoesNotMatchPersistentBash() {
+        val freehand = WorkspaceToolIdentity(
+            workspaceId = "w",
+            stableId = "bash",
+            mode = WorkspaceToolMode.FREEHAND,
+            implementationId = "freehand_bash",
+            activationEpoch = 12,
+            activationSession = "session",
+        )
+        val encoded = json.encodeToString(freehand)
+        assertEquals("freehand", json.parseToJsonElement(encoded).jsonObject["mode"].toString().trim('"'))
+        assertEquals(freehand, json.decodeFromString<WorkspaceToolIdentity>(encoded))
+        assertTrue(freehand.matches(freehand.copy()))
+        assertFalse(freehand.matches(freehand.copy(mode = WorkspaceToolMode.HARNESS_MINIMAL)))
+        assertFalse(freehand.matches(freehand.copy(implementationId = "bash")))
+        assertFalse(freehand.matches(freehand.copy(workspaceId = "other")))
+    }
+
     // ---------- merge ----------
 
     @Test

@@ -77,6 +77,7 @@ class TurnRequest(
     val random: TavernRandom = SystemTavernRandom,
     val variableOverrides: JsonObject? = null,
     val collectSources: Boolean = false,
+    val freehandMode: Boolean = false,
 )
 
 /** 本回合里世界书激活的一条，供消息详情里的「激活记录」使用。 */
@@ -93,12 +94,16 @@ class TurnPreparation(private val runtime: TavernRuntime) {
 
     suspend fun prepare(request: TurnRequest): PreparedTurn {
         val assistant = request.assistant
-        val settings = request.settings
+        val freehand = request.freehandMode
+        val settings = if (freehand) request.settings.copy(
+            tavern = request.settings.tavern.copy(personaDescription = ""),
+            lorebooks = emptyList(), promptLibrary = emptyList(),
+        ) else request.settings
         val state = TavernConversationState.from(request.metadata, settings.tavern.authorsNote)
 
         // 酒馆模式关：用精简布局，提示词库和手动选用的世界书照常生效，角色卡和作者注释不用
         val tavern = assistant.tavernMode
-        val character = if (tavern) request.character else null
+        val character = if (tavern && !freehand) request.character else null
         val preset = effectivePreset(assistant, request.customSystemPrompt).let { if (tavern) it else it.plainLayout() }
         val options = preset.options
         val maxContext = minOf(options.contextSize, request.model.contextLength).coerceAtLeast(1)
@@ -151,10 +156,10 @@ class TurnPreparation(private val runtime: TavernRuntime) {
             field("systemPrompt", card.systemPrompt, fields.system)
             field("postHistoryInstructions", card.postHistoryInstructions, fields.jailbreak)
         }
-        if (request.collectSources && tavern) field("persona", settings.tavern.personaDescription, fields.persona)
+        if (request.collectSources && tavern && !freehand) field("persona", settings.tavern.personaDescription, fields.persona)
 
         // 正则不属于组装布局，酒馆模式关时照旧（和显示端的正则一致）
-        val regexScripts = RegexScripts.of(settings, preset, request.character)
+        val regexScripts = if (freehand) emptyList() else RegexScripts.of(settings, preset, request.character)
 
         // ---- 世界书 ----
         val ids = if (assistant.allowConversationPromptInjection) request.conversationLorebookIds else assistant.lorebookIds
@@ -223,13 +228,20 @@ class TurnPreparation(private val runtime: TavernRuntime) {
         }
 
         // ---- 布局：助手预设 + 本回合选用的库条目 ----
-        val libraryIds = (if (assistant.allowConversationPromptInjection) request.conversationLibraryEntryIds else assistant.libraryEntryIds)
+        val libraryIds = if (freehand) emptySet() else (if (assistant.allowConversationPromptInjection) request.conversationLibraryEntryIds else assistant.libraryEntryIds)
             .mapTo(HashSet()) { it.toString() }
         val (library, disabledLibrary) = settings.promptLibrary.filter { it.identifier in libraryIds }.partition { it.libraryEnabled }
         if (request.collectSources) for (entry in disabledLibrary) {
             sources += ContextSection("template", entry.name.orEmpty().take(96), "", entry.identifier.take(96), omitted = "disabled", origin = "library")
         }
         val layout = PromptLayout(LibraryLayout.dropBlankText(LibraryLayout.merge(preset.layout().entries, library)))
+
+        if (freehand) {
+            val marker = layout.entries.singleOrNull { it.identifier == PromptMarkers.RIKKIHUB_CONTEXT }
+            check(marker != null && marker.enabled && marker.appliesTo(request.generationType.wire)) {
+                "Freehand 需要在助手提示词布局中启用一个 RikkiHub Context 位置，请检查布局后重试。"
+            }
+        }
 
         fun owner(id: String, overridden: Boolean): String = when {
             overridden && character != null -> "character/${character.id}"
@@ -268,10 +280,11 @@ class TurnPreparation(private val runtime: TavernRuntime) {
             systemPromptOverride = fields.system.ifEmpty { null },
             jailbreakPromptOverride = fields.jailbreak.ifEmpty { null },
             worldInfo = worldInfo.prompt,
-            authorsNote = if (tavern) state.authorsNote else null,
+            authorsNote = if (tavern && !freehand) state.authorsNote else null,
         )
         val turn = PreparedTurn(
-            characterRevision = request.character?.record?.revision,
+            characterRevision = request.character?.takeUnless { freehand }?.record?.revision,
+            freehandMode = freehand,
             base = base,
             host = host,
             regexScripts = regexScripts,
@@ -287,7 +300,7 @@ class TurnPreparation(private val runtime: TavernRuntime) {
             origins = origins,
             sourceOwner = { id -> owner(id, false) },
             global = global,
-            timedEffects = worldInfo.timedEffects,
+            timedEffects = if (freehand) state.timedEffects else worldInfo.timedEffects,
             state = state,
         )
         // 预演一次组装：预设文本、作者注释、条目内容里的宏在这里求值一次（副作用落到变量上），之后全部取缓存
@@ -332,6 +345,7 @@ class TurnPreparation(private val runtime: TavernRuntime) {
  */
 class PreparedTurn internal constructor(
     internal val characterRevision: Long? = null,
+    internal val freehandMode: Boolean = false,
     internal val base: AssemblyInput,
     private val host: FrozenPromptHost,
     internal val regexScripts: List<RegexScript>,
@@ -444,6 +458,11 @@ class PreparedTurn internal constructor(
             rikkihubContext = rikkihubContext,
         )
         val result = PromptAssembler.assemble(input, host)
+        if (freehandMode && rikkihubContext.isNotEmpty()) {
+            check(result.items.any { it is AssembledItem.Generated && it.role == PromptRole.SYSTEM && rikkihubContext in it.content }) {
+                "助手提示词布局或上下文预算无法容纳 Freehand 说明，请调整后重试。"
+            }
+        }
         return result.items.map { item ->
             when (item) {
                 is AssembledItem.History -> prompted[item.originalIndex]

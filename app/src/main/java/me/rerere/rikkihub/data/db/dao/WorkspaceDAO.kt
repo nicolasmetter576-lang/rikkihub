@@ -94,6 +94,9 @@ interface WorkspaceDAO {
     @Query("UPDATE workspaces SET harness_minimal = :enabled, updated_at = :updatedAt WHERE id = :id")
     suspend fun setHarnessMinimal(id: String, enabled: Boolean, updatedAt: Long): Int
 
+    @Query("UPDATE workspaces SET freehand = :enabled, updated_at = :updatedAt WHERE id = :id")
+    suspend fun setFreehand(id: String, enabled: Boolean, updatedAt: Long): Int
+
     @Query("UPDATE workspaces SET codemode_mode = :mode, updated_at = :updatedAt WHERE id = :id")
     suspend fun setCodemodeMode(id: String, mode: String, updatedAt: Long): Int
 
@@ -113,7 +116,7 @@ interface WorkspaceDAO {
      * 在同一事务内执行. 不同列的并发更新不会互相覆盖; 同列并发写由
      * SQLite 事务保证失败/串行, 不会静默丢更新.
      *
-     * 身份与创建期固定字段 (id/root/createdAt/harnessMinimal) 不允许被
+     * 身份与创建期固定字段 (id/root/createdAt) 不允许被
      * transform 修改, 尝试修改整次抛错回滚. tool_enablement 新值会按
      * [WorkspaceToolEnablement] 严格校验, 非法 JSON/未知键整次回滚;
      * changed subagent_presets is strictly checked by [WorkspaceSubagentPresets],
@@ -130,6 +133,7 @@ interface WorkspaceDAO {
             next.createdAt == current.createdAt
         ) { "updateInTransaction must not change id/root/createdAt" }
         require(!(next.harnessMinimal && next.bookMode)) { "A harness workspace cannot be a book workspace" }
+        require(!next.hasConflictingModeFlags) { "Conflicting workspace mode flags" }
         if (next.codemodeMode != current.codemodeMode) {
             CodemodeMode.parseStrict(next.codemodeMode)
         }
@@ -167,6 +171,7 @@ interface WorkspaceDAO {
             patch.bookPromptLanguage?.let { setBookPromptLanguage(id, it, now) }
             patch.remoteEnabled?.let { setRemoteEnabled(id, it, now) }
             patch.harnessMinimal?.let { setHarnessMinimal(id, it, now) }
+            patch.freehand?.let { setFreehand(id, it, now) }
             patch.codemodeMode?.let { setCodemodeMode(id, it, now) }
             patch.codemodeApproval?.let { setCodemodeApproval(id, it, now) }
             if (patch.hasLinuxRuntimeId) updateLinuxRuntimeId(id, patch.linuxRuntimeId, now)

@@ -195,7 +195,14 @@
       "model_unavailable": "模型不可用",
       "prompt_too_long": "提示词过长",
       "context_too_long": "上下文过长"
-    }
+    },
+    "command": "执行命令",
+    "command_approve": "仅允许这次",
+    "command_background": "已转入后台",
+    "command_unknown": "回复已停，命令是否结束未确认",
+    "command_denied": "已拒绝，命令未执行",
+    "command_preview": "仅收到输出预览",
+    "command_exit": "退出码 {{code}}"
   },
   "media_part": {
     "video_load_failed": "加载视频失败：{{url}}",

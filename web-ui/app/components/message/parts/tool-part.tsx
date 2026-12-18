@@ -153,15 +153,19 @@ function toJsonString(value: unknown): string {
   return JSON.stringify(value ?? {}, null, 2);
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
 function getStringField(data: unknown, key: string): string | undefined {
-  if (!data || typeof data !== "object" || Array.isArray(data)) return undefined;
-  const value = (data as Record<string, unknown>)[key];
+  if (!isRecord(data)) return undefined;
+  const value = data[key];
   return typeof value === "string" ? value : undefined;
 }
 
 function getArrayField(data: unknown, key: string): unknown[] {
-  if (!data || typeof data !== "object" || Array.isArray(data)) return [];
-  const value = (data as Record<string, unknown>)[key];
+  if (!isRecord(data)) return [];
+  const value = data[key];
   return Array.isArray(value) ? value : [];
 }
 
@@ -1175,6 +1179,14 @@ export function ToolPart({
   const memoryAction = getStringField(args, "action");
   const acpMeta = React.useMemo(() => parseAcpMetadata(tool), [tool]);
   const isAcp = isAcpToolPart(tool);
+  const isBash = tool.localBinding?.identity.implementationId === "freehand_bash" || tool.toolName === "freehand_bash";
+  const isCommand = isBash || tool.toolName === "acp_run_command" || acpMeta?.name === "run_command";
+  const command = isCommand && (getStringField(args, "CommandLine") ?? getStringField(args, "command"));
+  const commandStatus = isCommand ? (acpMeta?.status ?? getStringField(outputContent, "status")) : undefined;
+  const uncertain = commandStatus === "interrupted_unconfirmed" || commandStatus === "outcome_unknown";
+  const background = commandStatus === "background";
+  const taskId = acpMeta?.backgroundTaskId ?? acpMeta?.taskId;
+  const exitCode = acpMeta?.exitCode ?? (isBash && isRecord(outputContent) ? outputContent.exit_code : undefined);
   const nativeAgent = isAcp && ["acp_invoke_subagent", "acp_manage_subagents", "acp_send_message"].includes(tool.toolName);
   const isAcpLocal = acpMeta?.local === true;
   const acpDiffs = React.useMemo(
@@ -1182,6 +1194,7 @@ export function ToolPart({
     [acpMeta, isAcp],
   );
   const title = React.useMemo(() => {
+    if (isCommand) return command || acpMeta?.title || t("tool_part.command");
     if (!isAcp) return getToolTitle(tool.toolName, args, t);
     if (tool.toolName === "acp_call_mcp_tool" || tool.toolName === "call_mcp_tool") {
       const server = getStringField(args, "ServerName") ?? getStringField(args, "serverName") ?? getStringField(args, "server_name");
@@ -1208,11 +1221,25 @@ export function ToolPart({
     if (tool.toolName === TOOL_NAMES.ACP_PLAN) return t("tool_part.acp_plan");
     if (tool.toolName === TOOL_NAMES.ACP_ASK_QUESTION) return t("tool_part.acp_ask_question");
     return getAcpToolTitle(tool, acpMeta);
-  }, [acpMeta, args, isAcp, t, tool]);
-  const isPending = tool.output.length === 0 && tool.approvalState.type === "pending";
+  }, [acpMeta, args, command, isAcp, isCommand, t, tool]);
+  const isPending = !uncertain && !background && tool.output.length === 0 && tool.approvalState.type === "pending";
   const isDenied = tool.approvalState.type === "denied";
   const deniedReason =
     tool.approvalState.type === "denied" ? (tool.approvalState.reason ?? "") : "";
+  const commandResult = isCommand && (
+    <>
+      {isDenied ? <span className="block text-sm">{t("tool_part.command_denied")}</span>
+        : uncertain ? <span className="block text-sm text-amber-800 dark:text-amber-300">{t("tool_part.command_unknown")}</span>
+        : background ? <span className="inline-block rounded bg-primary/10 px-1.5 py-0.5 text-xs text-primary wrap-anywhere">
+          {t("tool_part.command_background")}{taskId && ` · ${taskId}`}
+        </span> : typeof exitCode === "number" ? <span className="block text-xs text-muted-foreground">
+          {t("tool_part.command_exit", { code: exitCode })}
+        </span> : null}
+      {acpMeta?.previewOnly === true && !isDenied && <span className="block text-xs text-muted-foreground">
+        {t("tool_part.command_preview")}
+      </span>}
+    </>
+  );
   const acpVisibleOutput = isAcp && !isDenied ? outputText.trim() : "";
 
   // Subagent metadata: live values on tool.metadata, terminal copy on the output
@@ -1262,12 +1289,12 @@ export function ToolPart({
     isCodemode ||
     isSubagent ||
     isDenied ||
-    (isPending && inlineDenyOpen) ||
+    (isPending && (inlineDenyOpen || isCommand)) ||
     hasMediaOutput;
 
   // Running subagents and Codemode cards expose live progress / script review.
-  const canOpenDrawer = isPending || isExecuted || isSubagent || isCodemode || nativeAgent || (isAcp && acpDiffs.length > 0);
-  const Icon = isCodemode
+  const canOpenDrawer = isCommand || isPending || isExecuted || isSubagent || isCodemode || nativeAgent || (isAcp && acpDiffs.length > 0);
+  const Icon = isCodemode || isCommand
     ? Terminal
     : isAcp
       ? getAcpToolIcon(tool.toolName, acpMeta)
@@ -1316,7 +1343,7 @@ export function ToolPart({
         isFirst={isFirst}
         isLast={isLast}
         icon={
-          loading ? (
+          loading && !uncertain && !background && !isDenied ? (
             <Loader2 className="h-4 w-4 animate-spin text-primary" />
           ) : (
             <Icon className="h-4 w-4 text-primary" />
@@ -1330,6 +1357,11 @@ export function ToolPart({
               isPending={isPending}
               isDenied={isDenied}
             />
+          ) : isCommand ? (
+            <span className="block text-sm font-medium">
+              <span className="block truncate">{title}</span>
+              {commandResult}
+            </span>
           ) : isSubagent ? (
             <SubagentLabel meta={subagentMeta} title={subagentTitle} running={subagentRunning} />
           ) : (
@@ -1349,7 +1381,7 @@ export function ToolPart({
           )
         }
         extra={
-          isPending && !isCodemode && onToolApproval ? (
+          isPending && !isCodemode && !isCommand && onToolApproval ? (
             <div className="flex items-center gap-1">
               <Button onClick={handleDenyClick} size="icon-xs" type="button" variant="secondary" disabled={submittingApproval}>
                 <X className="h-3.5 w-3.5" />
@@ -1359,7 +1391,7 @@ export function ToolPart({
               </Button>
             </div>
           ) : isSubagent || isCodemode ? undefined : (
-            <ToolDuration tool={tool} loading={loading} />
+            <ToolDuration tool={tool} loading={loading && !uncertain && !background && !isDenied} />
           )
         }
         onClick={
@@ -1373,6 +1405,21 @@ export function ToolPart({
       >
         {hasExtraContent && (
           <div className="space-y-1">
+            {isCommand && isPending && (
+              <>
+                <pre className="max-h-48 select-text overflow-auto whitespace-pre-wrap rounded bg-muted/40 p-2 text-xs wrap-anywhere">
+                  {command || tool.input}
+                </pre>
+                {onToolApproval && <div className="flex flex-wrap justify-end gap-2">
+                  <Button onClick={handleDenyClick} size="sm" type="button" variant="outline" disabled={submittingApproval}>
+                    {t("tool_part.codemode_deny")}
+                  </Button>
+                  <Button onClick={handleApprove} size="sm" type="button" disabled={submittingApproval}>
+                    {t("tool_part.command_approve")}
+                  </Button>
+                </div>}
+              </>
+            )}
             {tool.toolName === TOOL_NAMES.MEMORY &&
               (memoryAction === MEMORY_ACTIONS.CREATE || memoryAction === MEMORY_ACTIONS.EDIT) && (
                 <div className="line-clamp-3 text-muted-foreground text-xs">
@@ -1447,6 +1494,7 @@ export function ToolPart({
                   className="h-8 min-w-[160px] flex-1 text-xs"
                   autoFocus
                   onKeyDown={(e) => {
+                    if (e.nativeEvent.isComposing) return;
                     if (e.key === "Enter") {
                       e.preventDefault();
                       void submitApproval(false, inlineDenyReason.trim());
@@ -1479,7 +1527,7 @@ export function ToolPart({
               <SubagentSummary args={args} meta={subagentMeta} running={subagentRunning} />
             )}
 
-            {isDenied && (
+            {isDenied && (!isCommand || deniedReason) && (
               <div className="text-destructive text-xs">
                 {deniedReason
                   ? t("tool_part.denied_with_reason", { reason: deniedReason })
@@ -1538,16 +1586,29 @@ export function ToolPart({
         <DrawerContent>
           <DrawerHeader>
             <DrawerTitle>
-              {isCodemode ? t("tool_part.codemode_title") : isSubagent ? subagentTitle : title}
+              {isCodemode ? t("tool_part.codemode_title") : isCommand ? t("tool_part.command") : isSubagent ? subagentTitle : title}
             </DrawerTitle>
             <DrawerDescription>
               {isAcpLocal ? `${t("tool_part.acp_local_tag")} · ` : ""}
-              {t("tool_part.tool_name_label", { toolName: tool.toolName })}
+              {isCommand ? commandResult : t("tool_part.tool_name_label", { toolName: tool.toolName })}
               {nativeAgent && <span className="mt-1 block">{t("tool_part.native_limits")}</span>}
             </DrawerDescription>
           </DrawerHeader>
 
           <div className="flex-1 min-h-0 space-y-4 overflow-y-auto px-4 pb-6">
+            {isCommand && (
+              <div className="space-y-2">
+                <pre className="select-text whitespace-pre-wrap rounded-md border bg-muted/30 p-3 text-xs wrap-anywhere">
+                  {command || tool.input}
+                </pre>
+                {command && isRecord(args) && Object.keys(args).length > 1 && (
+                  <details className="text-xs">
+                    <summary className="cursor-pointer py-1.5">{t("tool_part.parameters")}</summary>
+                    <JsonBlock value={args} />
+                  </details>
+                )}
+              </div>
+            )}
             {isCodemode ? (
               <CodemodeDrawerBody
                 conversationId={conversationId}
@@ -1582,7 +1643,7 @@ export function ToolPart({
               </div>
             ) : (
               <div className="space-y-3">
-                <div>
+                {!isCommand && <div>
                   {fileText !== undefined ? (
                     <>
                       <div className="mb-1 break-all text-muted-foreground text-xs">
@@ -1600,7 +1661,7 @@ export function ToolPart({
                       <JsonBlock value={args} />
                     </>
                   )}
-                </div>
+                </div>}
                 {isExecuted && (
                   <div className="space-y-2">
                     <div className="mb-1 text-muted-foreground text-xs">
@@ -1633,7 +1694,7 @@ export function ToolPart({
                     })}
                   </div>
                 )}
-                {!isExecuted && (
+                {!isCommand && !isExecuted && (
                   <div className="text-muted-foreground text-sm">{t("tool_part.not_executed")}</div>
                 )}
               </div>

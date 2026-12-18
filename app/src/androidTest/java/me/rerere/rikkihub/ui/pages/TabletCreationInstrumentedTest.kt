@@ -66,6 +66,7 @@ import kotlin.uuid.Uuid
 @RunWith(AndroidJUnit4::class)
 class TabletCreationInstrumentedTest {
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
+    private val automation = instrumentation.uiAutomation
     private val koin = GlobalContext.get()
     private lateinit var activity: RouteActivity
     private var fraction by mutableFloatStateOf(1f)
@@ -106,24 +107,29 @@ class TabletCreationInstrumentedTest {
     }
 
     private fun find(tag: String, text: String? = null): AccessibilityNodeInfo? {
-        fun visit(node: AccessibilityNodeInfo, inside: Boolean): AccessibilityNodeInfo? {
-            val match = inside || node.viewIdResourceName == tag
-            if (match && (text == null || node.text?.contains(text) == true)) return node
+        fun visit(node: AccessibilityNodeInfo, container: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
+            if (!node.refresh()) return null
+            val match = container ?: node.takeIf { it.viewIdResourceName == tag }
+            if (match != null && (text == null || node.text?.contains(text) == true)) return match
             for (i in 0 until node.childCount) {
                 node.getChild(i)?.let { visit(it, match) }?.let { return it }
             }
             return null
         }
-        return instrumentation.uiAutomation.rootInActiveWindow?.let { visit(it, false) }
+        val root = automation.rootInActiveWindow ?: return null
+        if (root.packageName != activity.packageName) return null
+        return visit(root, null)
     }
 
-    private fun await(label: String, check: () -> Boolean) {
+    private fun await(label: String, details: () -> String = { "" }, check: () -> Boolean) {
         val end = SystemClock.uptimeMillis() + 10_000L
         while (SystemClock.uptimeMillis() < end) {
             if (check()) return
             SystemClock.sleep(80)
         }
-        error("Timed out waiting for $label")
+        val root = automation.rootInActiveWindow
+        error("Timed out waiting for $label, window=${root?.windowId}, app=${root?.packageName}, " +
+            "destroyed=${activity.isDestroyed}, finishing=${activity.isFinishing}${details()}")
     }
 
     @Test fun translationStreamKeepsOneRequestAndBothTextsWhenNarrowing() {
@@ -180,8 +186,9 @@ class TabletCreationInstrumentedTest {
             image.outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
             bitmap.recycle()
             val output = MediaCreationOutput(repository.relativePath(image), "image/png", 32, 16)
+            val versions = listOf("first-version", "second-version", "newest")
             runBlocking {
-                for ((i, prompt) in listOf("first-version", "second-version", "newest").withIndex()) {
+                for ((i, prompt) in versions.withIndex()) {
                     repository.insertRecord(
                         MediaCreationRecord(
                             sessionId = id, nodeId = if (i == 2) Uuid.random() else node,
@@ -194,15 +201,31 @@ class TabletCreationInstrumentedTest {
             }
             mount { MediaCreationPage(id.toString()) }
             val row = "media_record_$node"
-            await("media timeline and preview") { find(row) != null && find("media_preview", "newest") != null }
-            assertTrue(find(row)!!.performAction(AccessibilityNodeInfo.ACTION_CLICK))
-            await("other record") { find("media_preview", "second-version") != null }
+            fun awaitPreview(expected: String): AccessibilityNodeInfo {
+                val initial = expected == "newest"
+                val rowVersion = if (initial) "second-version" else expected
+                lateinit var target: AccessibilityNodeInfo
+                await("preview $expected", details = {
+                    val item = find(row)
+                    ", row=${versions.firstOrNull { find(row, it) != null }}, checked=${item?.isChecked}, " +
+                        "clickable=${item?.isClickable}, preview=${versions.firstOrNull { find("media_preview", it) != null }}"
+                }) {
+                    if (find("media_preview", expected) == null) return@await false
+                    target = find(row, rowVersion) ?: return@await false
+                    // Compose exposes selected on a non-tab row as checked to accessibility.
+                    target.isVisibleToUser && target.isEnabled && target.isClickable && target.isChecked == !initial
+                }
+                return target
+            }
+            val target = awaitPreview("newest")
+            assertTrue("Select the older record", target.performAction(AccessibilityNodeInfo.ACTION_CLICK))
+            awaitPreview("second-version")
             runBlocking { repository.switchVersion(node, -1) }
-            await("previous version") { find("media_preview", "first-version") != null }
+            awaitPreview("first-version")
             instrumentation.runOnMainSync { fraction = .48f }
             await("narrow timeline") { find("media_preview") == null && find("media_timeline") != null }
             instrumentation.runOnMainSync { fraction = 1f }
-            await("restored preview") { find("media_preview", "first-version") != null }
+            awaitPreview("first-version")
             runBlocking {
                 assertEquals("draft-marker", repository.getSession(id)!!.draft.prompt)
                 assertEquals(3, repository.getRecordsOfSession(id).size)

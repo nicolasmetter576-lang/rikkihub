@@ -85,7 +85,7 @@ export default function SettingsLayout() {
   return (
     <div className="rk-management min-h-svh">
       <header className="rk-tool-bar sticky top-0 z-20">
-        <div className="mx-auto flex h-12 w-full max-w-[1580px] items-center gap-3 px-3">
+        <div className="flex h-12 w-full items-center gap-3 px-4">
           <Button variant="ghost" size="sm" asChild>
             <Link to={chatPath}><ArrowLeft className="size-4" />{t("nav.back_to_chat")}</Link>
           </Button>
@@ -95,7 +95,7 @@ export default function SettingsLayout() {
           </Button>
         </div>
       </header>
-      <div className="mx-auto grid max-w-[1580px] md:grid-cols-[12.5rem_minmax(0,1fr)]">
+      <div className="grid w-full md:grid-cols-[12.5rem_minmax(0,1fr)]">
         <aside className="sticky top-12 hidden h-[calc(100svh-3rem)] overflow-y-auto px-3 py-3 md:block">
           {navigation}
         </aside>

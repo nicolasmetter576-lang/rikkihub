@@ -296,6 +296,7 @@ fun ChatMessage(
                 onToolAnswer = onToolAnswer,
                 onUserMessageClick = if (message.role == MessageRole.USER) onEdit else null,
                 isCliSession = isCliSession,
+                workspaceCwd = workspaceCwd,
                 conversationId = conversationId,
                 messageId = message.id,
             )
@@ -733,6 +734,7 @@ internal fun MessagePartsBlock(
     isCliSession: Boolean = LocalIsCliSession.current,
     conversationId: kotlin.uuid.Uuid? = null,
     messageId: kotlin.uuid.Uuid? = null,
+    workspaceCwd: String? = null,
 ) {
     val context = LocalContext.current
     val contentColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f)
@@ -830,6 +832,7 @@ internal fun MessagePartsBlock(
                                         loading = loading && !step.tool.isExecuted,
                                         onToolApproval = onToolApproval,
                                         onToolAnswer = onToolAnswer,
+                                        workspaceCwd = workspaceCwd,
                                         memoryId = assistant?.memoryId,
                                         conversationId = conversationId,
                                     )

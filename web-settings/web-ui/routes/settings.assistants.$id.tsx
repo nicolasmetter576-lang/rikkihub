@@ -394,10 +394,13 @@ export default function SettingsAssistantDetailPage() {
 
       {draft.promptPreset ? (
         <AssistantPromptSection
+          key={draft.id}
           assistantId={draft.id}
           preset={draft.promptPreset}
           onChange={(promptPreset) => updateDraft({ promptPreset })}
           modelContextLength={modelContextLength}
+          messageTemplate={draft.messageTemplate}
+          hasPresetMessages={Array.isArray(draft.presetMessages) && draft.presetMessages.length > 0}
           tavernMode={draft.tavernMode === true}
           onTavernModeChange={(tavernMode) => updateDraft({ tavernMode })}
         />

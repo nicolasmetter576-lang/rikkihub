@@ -115,6 +115,7 @@ class NativeObjectsTest {
             "customHeaders", "customBodies", // may carry credentials
             "deletedAt", "createdAt",
             "defaultCliAgentId", "defaultCliPermissionMode", // CLI command approval stays the user's choice (CLI panel)
+            "freehandAgyWorkspaceIds", "disabledFreehandAgyWorkspaceIds", // Freehand CLI default per workspace stays the user's choice (CLI panel)
             "cardNote", "cardWide", // assistant card note and width preference stay the user's choice
             "promptTemplateId", // which model-facing wording is used stays the user's choice (settings page)
             "collaboration", // requires the dedicated SetCollaboration action

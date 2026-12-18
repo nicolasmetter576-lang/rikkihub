@@ -64,7 +64,22 @@ python3 scripts/web_smoke.py http://127.0.0.1:18383
 python3 scripts/web_smoke.py --password PASS https://127.0.0.1:18383
 ```
 
+## Android 仪器测试包
+
+从同一次运行的同一轮尝试取回 `Debug-apks` 和 `Debug-instrumentation`，保留两个同级目录。后者包含应用仪器测试包与 `pair.json`，记录源码树、运行编号、尝试序号和两个原始包的 SHA-256。核对来源和摘要后再用本机固定调试证书将两个包一起签名，检查包名、测试目标、证书和对齐。使用独立测试模拟器，不清空既有应用数据。仪器包不进入正式发布清单。
+
 ## mock-openai/ — 离线模拟模型服务（仪器测试用）
+
+每批使用独立目录。以下示例在 Bash 中启动一批，结束时用同一个目录停止服务。测试运行器如已负责启停，无需再手动启动。
+
+```bash
+export MOCK_RUN_DIR="$(mktemp -d)"
+export MOCK_OWNER_PID="$BASHPID"
+scripts/mock-openai/mockctl.sh start
+trap 'scripts/mock-openai/mockctl.sh stop' EXIT
+```
+
+启动成功时输出本次实例编号。端口被占时直接报错，先确认前一批已结束再重试。每批使用新进程，独立记录请求、计数和首次断流状态，同一场景内的重试共用该进程。启用 `MOCK_OWNER_PID` 后仅监听本机回环地址，使用 Linux 的 pidfd 跟踪宿主退出。独立调用仍可省略这两个变量，沿用脚本目录的日志路径。再次成功启动前会把旧日志移至该目录的 `.history/`。请求日志只留本地。
 
 `mock_openai.py` 是 OpenAI 兼容的本机模拟服务（端口 18080），不连接任何真实或付费模型；
 `mockctl.sh start|stop` 启停。`app/src/androidTest/.../e2e/LocalMockEndToEndTest` 在模拟器内经

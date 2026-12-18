@@ -70,6 +70,7 @@ import me.rerere.rikkihub.data.mutation.ConversationBusyException
 import me.rerere.rikkihub.ui.hooks.writeStringPreference
 import me.rerere.rikkihub.ui.hooks.ChatInputState
 import me.rerere.rikkihub.data.cli.AgyProfileMode
+import me.rerere.rikkihub.data.cli.withCliDefault
 import me.rerere.rikkihub.data.cli.CliInput
 import java.util.Locale
 import kotlin.uuid.Uuid
@@ -96,6 +97,7 @@ class ChatVM internal constructor(
     var chatListInitialized by mutableStateOf(false) // 聊天列表是否已经滚动到底部
 
     private var currentDraft by mutableStateOf<ChatDraft?>(null)
+    private var keepDraftOnCliSwitch = false
     internal val ready get() = currentDraft != null
     internal val draft get() = currentDraft!!
     internal var showingCompanion = false
@@ -211,7 +213,13 @@ class ChatVM internal constructor(
         voiceSession.stop()
         currentDraft?.let {
             promptPolisher.cancel()
-            drafts.release(conversation.value, it, showingCompanion)
+            val previous = drafts.retain
+            try {
+                drafts.retain = previous || keepDraftOnCliSwitch
+                drafts.release(conversation.value, it, showingCompanion)
+            } finally {
+                drafts.retain = previous
+            }
         }
         super.onCleared()
         // 移除对话引用
@@ -521,6 +529,7 @@ class ChatVM internal constructor(
         revision: Long,
         draft: List<UIMessagePart>?,
         decide: suspend (String, Boolean) -> Boolean?,
+        useAppSummary: Boolean = false,
     ): Boolean {
         val first = draft?.firstOrNull() as? UIMessagePart.Text
         val task = first?.text?.let(CliInput::arguments).orEmpty()
@@ -552,7 +561,7 @@ class ChatVM internal constructor(
             taskParts
         }
         val operationId = Uuid.random().toString()
-        var useApp = followUp.isNotEmpty()
+        var useApp = useAppSummary || followUp.isNotEmpty()
         var multiple = false
         while (true) {
             try {
@@ -584,21 +593,41 @@ class ChatVM internal constructor(
      * Picks the conversation's CLI (null = ordinary chat). An empty chat switches in place; a chat
      * with messages keeps its history as it is and the choice opens a new chat, whose id is returned.
      */
-    fun selectCli(agentId: String?): Uuid? {
+    fun selectCli(agentId: String?, freehand: Boolean = false): Uuid? {
         val current = conversation.value
+        val currentSettings = settings.value
+        val assistant = currentSettings.assistants.firstOrNull { it.id == current.assistantId }
+        if (freehand && assistant?.workspaceId == null) {
+            chatService.addError(IllegalStateException(context.getString(R.string.freehand_bind_phone)), _conversationId,
+                title = context.getString(R.string.error_title_cli), affectsReply = false)
+            return null
+        }
         if (current.messageNodes.isEmpty()) {
             viewModelScope.launch {
-                runCatching { chatService.setConversationCli(_conversationId, agentId) }
-                    .onFailure {
-                        if (it is kotlinx.coroutines.CancellationException) throw it
-                        chatService.addError(it, _conversationId, title = context.getString(me.rerere.rikkihub.R.string.error_title_cli))
+                try {
+                    chatService.setConversationCli(
+                        _conversationId, agentId, freehand = freehand,
+                        expected = current.takeIf { freehand || it.cliSession?.isFreehandAgy == true },
+                        expectedWorkspaceId = assistant?.workspaceId?.toString().takeIf { freehand },
+                    )
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    val failure = when (e) {
+                        is me.rerere.rikkihub.data.mutation.MutationConflictException ->
+                            IllegalStateException(context.getString(R.string.freehand_changed), e)
+                        is ConversationBusyException -> IllegalStateException(context.getString(R.string.cli_choice_busy), e)
+                        else -> e
                     }
+                    chatService.addError(failure, _conversationId, title = context.getString(R.string.error_title_cli),
+                        affectsReply = false)
+                }
             }
             return null
         }
         val newId = Uuid.random()
-        val currentSettings = settings.value
-        val assistant = currentSettings.assistants.firstOrNull { it.id == current.assistantId }
+        keepDraftOnCliSwitch = true
+        drafts.requestedAssistant = newId to current.assistantId
         val usesShared = assistant?.workspaceId == null
         chatService.prepareNewCliConversation(newId, agentId?.let {
             me.rerere.rikkihub.data.cli.CliAgent.initialSession(
@@ -608,6 +637,7 @@ class ChatVM internal constructor(
                 currentPermissionMode = current.cliSession?.permissionMode,
                 agentDefaults = currentSettings.cliAgentDefaults,
                 usesSharedWorkspace = usesShared,
+                freehandWorkspaceId = if (freehand) requireNotNull(assistant?.workspaceId).toString() else null,
             )
         })
         return newId
@@ -690,18 +720,17 @@ class ChatVM internal constructor(
         val cli = conversation.value.cliSession
         val assistantId = conversation.value.assistantId
         viewModelScope.launch {
-            settingsStore.update { settings ->
-                settings.copy(assistants = settings.assistants.map { assistant ->
-                    if (assistant.id != assistantId) assistant
-                    else if (!enabled) assistant.copy(
-                        defaultCliAgentId = null,
-                        defaultCliPermissionMode = null,
-                    )
-                    else assistant.copy(
-                        defaultCliAgentId = cli?.agentId,
-                        defaultCliPermissionMode = cli?.permissionMode?.takeIf { it != settings.defaultCliPermissionMode },
-                    )
-                })
+            try {
+                settingsStore.update { settings ->
+                    settings.copy(assistants = settings.assistants.map { assistant ->
+                        if (assistant.id != assistantId) assistant
+                        else assistant.withCliDefault(cli, enabled, settings.defaultCliPermissionMode)
+                    })
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                chatService.addError(e, _conversationId, title = context.getString(R.string.error_title_cli), affectsReply = false)
             }
         }
     }

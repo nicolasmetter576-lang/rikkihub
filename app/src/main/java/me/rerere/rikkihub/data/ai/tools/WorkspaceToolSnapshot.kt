@@ -9,6 +9,7 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.put
 import me.rerere.ai.core.InputSchema
 import me.rerere.ai.core.Tool
@@ -28,6 +29,7 @@ import me.rerere.rikkihub.data.workspace.WorkspaceRequestCapabilities
 import me.rerere.rikkihub.data.workspace.rootfsEnvironmentPromptLines
 import me.rerere.rikkihub.data.workspace.workspaceReminderPrompt
 import me.rerere.rikkihub.data.workspace.WorkspaceUnavailableException
+import me.rerere.rikkihub.utils.JsonInstant
 import me.rerere.workspace.WorkspaceShellStatus
 
 /**
@@ -164,6 +166,7 @@ internal fun List<Tool>.subagentWorkspaceTools(
     allowWrites: Boolean = true,
 ): List<Tool> = mapNotNull { tool ->
     val identity = tool.workspaceIdentity ?: return@mapNotNull null
+    if (identity.mode == WorkspaceToolMode.FREEHAND) return@mapNotNull null
     if (workspaceId != null && workspaceId != identity.workspaceId) return@mapNotNull null
     val id = identity.stableId
     if (!preset.allowsWorkspaceTool(id) || (allowedStableIds != null && id !in allowedStableIds)) return@mapNotNull null
@@ -224,7 +227,10 @@ internal fun WorkspaceToolSnapshot.forSubagent(
         tools = filtered,
         capabilities = caps.copy(reminderPrompt = reminder),
         forbidden = denied,
-        wirePolicy = wirePolicy.copy(forbiddenWireNames = wirePolicy.forbiddenWireNames + denied.keys),
+        wirePolicy = wirePolicy.copy(
+            forbiddenWireNames = wirePolicy.forbiddenWireNames + denied.keys,
+            allowedSingleClientTool = null,
+        ),
         codemodeNestedTools = emptyList(),
     )
 }
@@ -266,6 +272,13 @@ class WorkspaceToolUnavailableException(
         SESSION_MISMATCH,
     }
 }
+
+internal const val WORKSPACE_TOOL_IDENTITY = "workspaceToolIdentity"
+
+internal val UIMessagePart.Tool.issuedWorkspaceIdentity: WorkspaceToolIdentity?
+    get() = metadata?.get(WORKSPACE_TOOL_IDENTITY)?.let {
+        runCatching { JsonInstant.decodeFromJsonElement<WorkspaceToolIdentity>(it) }.getOrNull()
+    }
 
 /** 守卫调用方归属：父会话工具面 / Codemode 内部嵌套调用 / 子代理内部工具面（共用 merged，不递归） */
 enum class WorkspaceToolCaller { PARENT, CODEMODE_NESTED, SUBAGENT_CHILD }
@@ -356,7 +369,8 @@ internal fun workspaceToolViewFingerprint(workspace: WorkspaceEntity, viewEpoch:
 }
 
 // Codemode 也可以按名字派活，等待审批期间不能把同名的新角色交给旧脚本。
-private fun WorkspaceEntity.toolImplementationId(stableId: String): String {
+internal fun WorkspaceEntity.toolImplementationId(stableId: String): String {
+    if (mode == WorkspaceMode.FREEHAND && stableId == BuiltinToolIds.BASH) return FREEHAND_BASH_IMPLEMENTATION_ID
     if (stableId != BuiltinToolIds.SUBAGENT && stableId != BuiltinToolIds.CODEMODE) return stableId
     val catalogue = WorkspaceSubagentPresets.implementationId(subagentPresets, subagentModelId, subagentAllowContext)
     return when {
@@ -385,6 +399,10 @@ internal fun workspaceToolIdentity(
  * tool_enablement 损坏 → 空集（fail-closed：一个工具都不声明，仍守卫兜底）。
  */
 internal fun enabledWorkspaceToolIds(workspace: WorkspaceEntity): Set<String> {
+    if (workspace.hasConflictingModeFlags) return emptySet()
+    if (workspace.mode == WorkspaceMode.FREEHAND) {
+        return if (workspace.isFreehandCommandEnabled()) linkedSetOf(BuiltinToolIds.BASH) else emptySet()
+    }
     val parsed = WorkspaceToolEnablement.tryParse(workspace.toolEnablement) ?: return emptySet()
     return WorkspaceToolEnablement.idsFor(workspace.mode)
         .filterTo(LinkedHashSet()) { parsed.toolEnabled(it) }
@@ -394,6 +412,7 @@ internal fun WorkspaceMode.wireName(): String = when (this) {
     WorkspaceMode.NORMAL -> WorkspaceToolMode.NORMAL
     WorkspaceMode.HARNESS_MINIMAL -> WorkspaceToolMode.HARNESS_MINIMAL
     WorkspaceMode.BOOK -> WorkspaceToolMode.BOOK
+    WorkspaceMode.FREEHAND -> WorkspaceToolMode.FREEHAND
 }
 
 /** 工具的运行条件：命令行工具需要 [WorkspaceEntity.shellReady]；文件/作品/子代理/codemode 工具需要 [WorkspaceEntity.filesReady]（BROKEN 全闭锁）。 */
@@ -419,8 +438,10 @@ internal fun forbiddenWorkspaceToolNames(
 ): Map<String, String> {
     // 非 READY / 缺失工作区不声明任何工具：全部可配置 ID 进禁用面
     val enabled = workspace?.let(::declaredWorkspaceToolIds).orEmpty()
-    // 作品工具名只在作品模式里保护，其余模式的别名表保持原样
-    val guarded = if (workspace?.bookMode == true) {
+    // 旧模式只在作品模式保护作品工具名；Freehand 同时封住全部暂停的工作区工具。
+    val guarded = if (workspace?.mode == WorkspaceMode.FREEHAND || workspace?.hasConflictingModeFlags == true) {
+        WorkspaceToolEnablement.configurableIds + BuiltinToolIds.CODEMODE
+    } else if (workspace?.bookMode == true) {
         WorkspaceToolEnablement.configurableIds
     } else {
         WorkspaceToolEnablement.configurableIds - WorkspaceToolEnablement.bookToolIds.toSet()
@@ -512,6 +533,11 @@ internal fun requireWorkspaceToolAdmissible(
             "Workspace id mismatch: ${entity.id} != ${identity.workspaceId}",
         )
     }
+    if (entity.hasConflictingModeFlags) {
+        throw WorkspaceToolUnavailableException(
+            identity, WorkspaceToolUnavailableException.Reason.TOOL_DISABLED, "Conflicting workspace mode flags",
+        )
+    }
     if ((identity.stableId == BuiltinToolIds.SUBAGENT || identity.stableId == BuiltinToolIds.CODEMODE) &&
         identity.implementationId != entity.toolImplementationId(identity.stableId)
     ) {
@@ -527,7 +553,7 @@ internal fun requireWorkspaceToolAdmissible(
                 "Workspace ${identity.workspaceId} files area is unavailable (status=${entity.shellStatus})",
             )
         }
-        if (entity.resolvedCodemodeMode == CodemodeMode.OFF) {
+        if (entity.effectiveCodemodeMode == CodemodeMode.OFF) {
             throw WorkspaceToolUnavailableException(
                 identity,
                 WorkspaceToolUnavailableException.Reason.TOOL_DISABLED,
@@ -552,7 +578,7 @@ internal fun requireWorkspaceToolAdmissible(
         }
         return
     }
-    if (caller == WorkspaceToolCaller.PARENT && entity.resolvedCodemodeMode == CodemodeMode.ONLY) {
+    if (caller == WorkspaceToolCaller.PARENT && entity.effectiveCodemodeMode == CodemodeMode.ONLY) {
         throw WorkspaceToolUnavailableException(
             identity,
             WorkspaceToolUnavailableException.Reason.MODE_MISMATCH,
@@ -568,7 +594,9 @@ internal fun requireWorkspaceToolAdmissible(
     }
     val currentMode = entity.mode.wireName()
     if (identity.mode != currentMode ||
-        identity.stableId !in WorkspaceToolEnablement.idsFor(entity.mode)
+        identity.stableId !in WorkspaceToolEnablement.idsFor(entity.mode) ||
+        identity.stableId == BuiltinToolIds.BASH && identity.implementationId != entity.toolImplementationId(identity.stableId) ||
+        entity.mode == WorkspaceMode.FREEHAND && caller != WorkspaceToolCaller.PARENT
     ) {
         throw WorkspaceToolUnavailableException(
             identity,
@@ -576,13 +604,17 @@ internal fun requireWorkspaceToolAdmissible(
             "Tool '${identity.stableId}' (mode=${identity.mode}) does not belong to mode $currentMode",
         )
     }
-    val enablement = WorkspaceToolEnablement.tryParse(entity.toolEnablement)
-        ?: throw WorkspaceToolUnavailableException(
-            identity,
-            WorkspaceToolUnavailableException.Reason.CONFIG_INVALID,
-            "Workspace ${identity.workspaceId} tool_enablement is corrupt; refusing execution",
-        )
-    if (!enablement.toolEnabled(identity.stableId)) {
+    val enabled = if (entity.mode == WorkspaceMode.FREEHAND) {
+        entity.isFreehandCommandEnabled()
+    } else {
+        WorkspaceToolEnablement.tryParse(entity.toolEnablement)?.toolEnabled(identity.stableId)
+            ?: throw WorkspaceToolUnavailableException(
+                identity,
+                WorkspaceToolUnavailableException.Reason.CONFIG_INVALID,
+                "Workspace ${identity.workspaceId} tool_enablement is corrupt; refusing execution",
+            )
+    }
+    if (!enabled) {
         throw WorkspaceToolUnavailableException(
             identity,
             WorkspaceToolUnavailableException.Reason.TOOL_DISABLED,
@@ -672,7 +704,8 @@ internal fun Tool.withWorkspaceExecutionGuard(
             caller = caller,
             toolCallId = toolCallId,
             expectedToolEpoch = identity.activationEpoch,
-            writesFiles = workspaceToolWritesFiles(identity.stableId, args),
+            writesFiles = identity.implementationId == FREEHAND_BASH_IMPLEMENTATION_ID ||
+                workspaceToolWritesFiles(identity.stableId, args),
         )
         val validate: suspend () -> Unit = {
             requireWorkspaceToolAdmissible(
@@ -782,7 +815,8 @@ internal fun createWorkspaceToolSnapshot(
 ): WorkspaceToolSnapshot {
     // 切片工具在此统一过 Override（有且仅有一次）：wire 名、bindings、
     // capabilities.availableToolNames、禁用别名全部以最终发出名同源。
-    val catalog = if (includeSubagent && subagentHost != null) {
+    val freehand = workspace.mode == WorkspaceMode.FREEHAND
+    val catalog = if (!freehand && !workspace.hasConflictingModeFlags && includeSubagent && subagentHost != null) {
         captureSubagentCatalog(workspace, subagentHost, includeBookTools = filesScope == null && bookStore != null)
     } else null
     val candidates = buildWorkspaceTools(
@@ -818,7 +852,9 @@ internal fun createWorkspaceToolSnapshot(
     }
     // Overrides intentionally replace the static description. Finalize the mandatory directory
     // from the very same captured catalogue used by parameters/dispatch, once and only once.
-    val defaultDescriptionOverride: ((String) -> String?)? = remoteContext?.let { ctx ->
+    val defaultDescriptionOverride: ((String) -> String?)? = if (freehand) {
+        { candidates.firstOrNull()?.description }
+    } else remoteContext?.let { ctx ->
         { id ->
             me.rerere.rikkihub.data.workspace.remoteWorkspaceToolDescription(
                 stableId = id,
@@ -828,6 +864,14 @@ internal fun createWorkspaceToolSnapshot(
             )
         }
     }
+    val disabledNames = if (freehand) {
+        val commandDisabled = listOf(BuiltinToolIds.BASH, BuiltinToolIds.WORKSPACE_SHELL).any { id ->
+            id in disabledTools || BuiltinToolCatalog.require(id).resolvedName(overrides) in disabledTools
+        }
+        if (caller != WorkspaceToolCaller.PARENT || commandDisabled) {
+            disabledTools + BuiltinToolCatalog.require(BuiltinToolIds.BASH).resolvedName(overrides)
+        } else disabledTools
+    } else disabledTools
     val tools = candidates.applyBuiltinOverrides(
         overrides = overrides,
         placeholders = placeholders,
@@ -837,7 +881,7 @@ internal fun createWorkspaceToolSnapshot(
         allowRealAbsolutePath = remoteContext?.allowRealAbsolutePathInFileTools == true,
         texts = texts,
     ).mapNotNull { tool ->
-        if (tool.name in disabledTools) return@mapNotNull null
+        if (tool.name in disabledNames) return@mapNotNull null
         if (tool.workspaceIdentity?.stableId == BuiltinToolIds.SUBAGENT && catalog?.available?.isNotEmpty() == true) {
             tool.copy(description = tool.description + "\n\n" + subagentPresetDirectory(catalog.available, catalog.allowGeneric))
         } else tool
@@ -854,7 +898,7 @@ internal fun createWorkspaceToolSnapshot(
         promptLanguage = promptLanguage,
         availableToolNames = tools.associate { it.workspaceIdentity!!.stableId to it.name },
         instructionsCwd = cwd,
-        instructionsEligible = workspace.filesReady,
+        instructionsEligible = workspace.filesReady && !freehand && !workspace.hasConflictingModeFlags,
         exposedTargets = exposedTargets,
         policyEpoch = policyEpoch,
         viewFingerprint = viewFingerprint,
@@ -866,16 +910,18 @@ internal fun createWorkspaceToolSnapshot(
         remoteEnabled = workspace.remoteEnabled,
         remotePath = remotePath,
         shellReady = workspace.shellReady,
-        useSkillWireName = useSkillWireName,
+        useSkillWireName = useSkillWireName.takeUnless { freehand },
         effectiveReminderOverrides = overrides,
     )
     val forbidden = forbiddenWorkspaceToolNames(
         workspace, overrides,
         excludeSubagent = caller == WorkspaceToolCaller.PARENT &&
             tools.none { it.workspaceIdentity?.stableId == BuiltinToolIds.SUBAGENT },
-        disabledTools = disabledTools,
+        disabledTools = disabledNames,
     )
-    val codemodeNestedTools = if (caller == WorkspaceToolCaller.PARENT && workspace.filesReady && workspace.resolvedCodemodeMode != CodemodeMode.OFF) {
+    val codemodeNestedTools = if (caller == WorkspaceToolCaller.PARENT && workspace.filesReady &&
+        !workspace.hasConflictingModeFlags && workspace.effectiveCodemodeMode != CodemodeMode.OFF
+    ) {
         buildWorkspaceTools(
             workspace = workspace,
             workspaceRepository = workspaceRepository,
@@ -909,7 +955,7 @@ internal fun createWorkspaceToolSnapshot(
     return WorkspaceToolSnapshot(
         tools = tools,
         capabilities = capabilities.copy(
-            reminderPrompt = workspaceReminderPrompt(
+            reminderPrompt = if (freehand || workspace.hasConflictingModeFlags) "" else workspaceReminderPrompt(
                 workspaceName = workspace.name,
                 harnessMinimal = workspace.harnessMinimal,
                 exposedTargets = exposedTargets,
@@ -922,6 +968,7 @@ internal fun createWorkspaceToolSnapshot(
         forbidden = forbidden,
         wirePolicy = WorkspaceToolWirePolicy(
             forbiddenWireNames = forbidden.keys,
+            allowedSingleClientTool = if (freehand) tools.singleOrNull()?.name else null,
             workspaceId = workspace.id,
             policyEpoch = policyEpoch,
             viewFingerprint = viewFingerprint,

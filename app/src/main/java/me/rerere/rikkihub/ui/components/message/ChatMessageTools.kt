@@ -62,6 +62,8 @@ import org.koin.compose.koinInject
 import kotlin.uuid.Uuid
 import me.rerere.rikkihub.data.ai.tools.BuiltinToolIds
 import me.rerere.rikkihub.data.ai.tools.resolveBuiltinToolId
+import me.rerere.rikkihub.ui.components.message.tools.CommandToolUI
+import me.rerere.rikkihub.ui.components.message.tools.commandStatus
 import me.rerere.rikkihub.ui.components.message.tools.ToolUIContext
 import me.rerere.rikkihub.ui.components.message.tools.ToolUIRegistry
 import me.rerere.rikkihub.ui.context.LocalSettings
@@ -117,6 +119,7 @@ fun ChainOfThoughtScope.ChatMessageToolStep(
     onToolAnswer: ((toolCallId: String, answer: String) -> Unit)? = null,
     memoryId: String? = null,
     conversationId: Uuid? = null,
+    workspaceCwd: String? = null,
 ) {
     val settings = LocalSettings.current
     val toolId = resolveBuiltinToolId(tool.toolName, settings.toolOverrides)
@@ -143,7 +146,7 @@ fun ChainOfThoughtScope.ChatMessageToolStep(
     var showResult by remember { mutableStateOf(false) }
     var showDenyDialog by remember { mutableStateOf(false) }
     var expanded by remember { mutableStateOf(true) }
-    val context = remember(tool, loading, memoryId, outputJson, onToolApproval) {
+    val context = remember(tool, loading, memoryId, outputJson, onToolApproval, workspaceCwd) {
         ToolUIContext(
             tool = tool,
             // Arguments still streaming in are a JSON prefix; execution always parses them strictly.
@@ -155,8 +158,11 @@ fun ChainOfThoughtScope.ChatMessageToolStep(
                 { approved, reason -> cb(tool.toolCallId, approved, reason) }
             },
             onOpenPreview = { showResult = true },
+            workspaceCwd = workspaceCwd,
         )
     }
+    val command = if (renderer === CommandToolUI) context.commandStatus() else null
+    val running = command?.let { it == R.string.tool_ui_subagent_state_running } ?: loading
     val isPending = tool.isPending
     val isDenied = tool.approvalState is ToolApprovalState.Denied
     val images = tool.output.filterIsInstance<UIMessagePart.Image>()
@@ -173,7 +179,7 @@ fun ChainOfThoughtScope.ChatMessageToolStep(
         expanded = expanded,
         onExpandedChange = { expanded = it },
         icon = {
-            if (loading) {
+            if (running) {
                 DotLoading(
                     size = 10.dp
                 )
@@ -191,8 +197,9 @@ fun ChainOfThoughtScope.ChatMessageToolStep(
             else Text(
                 text = renderer.title(context),
                 style = MaterialTheme.typography.titleSmall,
-                color = MaterialTheme.colorScheme.secondary,
-                modifier = Modifier.shimmer(isLoading = loading),
+                color = if (command == R.string.freehand_command_unknown) MaterialTheme.colorScheme.error
+                    else MaterialTheme.colorScheme.secondary,
+                modifier = Modifier.shimmer(isLoading = running),
                 // 子代理摘要包含模型与统计，允许换行，不能把末尾的耗时/token 隐藏。
                 maxLines = if (renderer.rendersOwnDuration) Int.MAX_VALUE else 2,
                 overflow = TextOverflow.Ellipsis,
@@ -258,7 +265,7 @@ fun ChainOfThoughtScope.ChatMessageToolStep(
                             }
                         }
                     }
-                    if (isDenied) {
+                    if (isDenied && command == null) {
                         val reason = (tool.approvalState as ToolApprovalState.Denied).reason
                         Text(
                             text = stringResource(R.string.chat_message_tool_denied) +

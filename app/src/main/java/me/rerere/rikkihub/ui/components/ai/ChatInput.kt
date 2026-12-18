@@ -276,6 +276,8 @@ internal fun ChatInput(
     materialRecipient: String? = null,
     materialBusy: Boolean = false,
     onInputFocusChanged: (Boolean) -> Unit = {},
+    mainStopVisible: Boolean = false,
+    commandRunning: Boolean = false,
 ) {
     val toaster = LocalToaster.current
     val polishing = polishState is PromptPolishState.Running
@@ -393,6 +395,10 @@ internal fun ChatInput(
         onMoreClick = onMoreClick,
         collaborationButton = collaborationButton,
         readOnly = polishing,
+        commandRunning = commandRunning,
+        stopCurrentTurn = if (loading && !mainStopVisible && (!state.isEmpty() || asrState.isRecording || polishing)) {
+            onCancelClick
+        } else null,
         beforePanel = {
             if (cliCapsule == null && modelProvider is ProviderSetting.Siwc) {
                 Box(Modifier.padding(horizontal = 8.dp)) {
@@ -543,6 +549,8 @@ internal fun ChatInputPanel(
     moreTag: String? = null,
     beforePanel: (@Composable () -> Unit)? = null,
     assistant: Assistant? = null,
+    stopCurrentTurn: (() -> Unit)? = null,
+    commandRunning: Boolean = false,
 ) {
     var isFullScreen by remember(state) { mutableStateOf(false) }
     val settings = LocalSettings.current
@@ -565,12 +573,29 @@ internal fun ChatInputPanel(
                         .padding(bottom = if (inset == 0.dp) 0.dp else 4.dp),
                     verticalArrangement = Arrangement.spacedBy(if (tablet) 0.dp else 8.dp)
                 ) {
-                    if (tablet) {
+                    if (tablet || stopCurrentTurn != null) {
                         Column(
                             Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()),
                             verticalArrangement = Arrangement.spacedBy(4.dp),
                         ) { beforePanel?.invoke() }
                     } else beforePanel?.invoke()
+                    if (stopCurrentTurn != null) {
+                        Row(
+                            Modifier.fillMaxWidth().padding(horizontal = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                stringResource(if (commandRunning) R.string.freehand_command_running else R.string.chat_generating_reply),
+                                Modifier.weight(1f),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            TextButton(
+                                onClick = stopCurrentTurn,
+                                modifier = Modifier.heightIn(min = 48.dp).testTag("chat_stop_current_turn"),
+                            ) { Text(stringResource(R.string.chat_stop_current_turn), color = MaterialTheme.colorScheme.error) }
+                        }
+                    }
                     Surface(
                         modifier = Modifier
                             .fillMaxWidth()

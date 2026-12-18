@@ -88,3 +88,8 @@ internal class SshSubprocess(
         }
     }
 }
+
+internal fun freehandRemoteCommand(directory: String, working: String, bash: String, command: String): String {
+    val script = "export FREEHAND_DIR=\"$1\"; cd -- \"$2\" || exit 126; [ \"$(pwd -P)\" = \"$2\" ] || exit 126; exec \"$3\" -c \"$4\""
+    return listOf("sh", "-c", script, "sh", directory, working, bash, command).joinToString(" ", transform = SshRemotePaths::shellQuote)
+}

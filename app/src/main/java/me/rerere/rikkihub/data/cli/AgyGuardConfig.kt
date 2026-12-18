@@ -22,11 +22,14 @@ enum class AgyProfileMode {
     /** Legacy unmodified `agy acp` behavior (no `--gemini-dir`, no `--agent`, no guard hook). */
     @SerialName("raw_agy")
     RAW_AGY,
+
+    @SerialName("freehand")
+    FREEHAND,
 }
 
 internal fun AgyProfileMode?.forSharedWorkspace(): AgyProfileMode = when (this) {
     AgyProfileMode.RAW_AGY -> AgyProfileMode.RAW_AGY
-    AgyProfileMode.WORKSPACE_AGENT, AgyProfileMode.NATIVE_ALIGNED, null -> AgyProfileMode.NATIVE_ALIGNED
+    AgyProfileMode.FREEHAND, AgyProfileMode.WORKSPACE_AGENT, AgyProfileMode.NATIVE_ALIGNED, null -> AgyProfileMode.NATIVE_ALIGNED
 }
 
 /** Safety boundary overrides inside [AgyGuardConfig]. All default to strict protection (`false`). */
@@ -115,12 +118,15 @@ class AgyGuardConfigStore {
         val file = configFile(workspaceDir)
         if (!file.isFile) return@synchronized AgyGuardConfig()
         runCatching {
-            json.decodeFromString<AgyGuardConfig>(file.readText(Charsets.UTF_8))
+            json.decodeFromString<AgyGuardConfig>(file.readText(Charsets.UTF_8)).let {
+                if (it.defaultMode == AgyProfileMode.FREEHAND) it.copy(defaultMode = AgyProfileMode.NATIVE_ALIGNED) else it
+            }
         }.getOrDefault(AgyGuardConfig())
     }
 
     /** Atomically writes [config] to `<workspaceDir>/agy_guard_config.json`. */
     fun save(workspaceDir: File, config: AgyGuardConfig): AgyGuardConfig = synchronized(lockFor(workspaceDir)) {
+        require(config.defaultMode != AgyProfileMode.FREEHAND) { "Freehand 只能按工作区和对话选择。" }
         workspaceDir.mkdirs()
         val target = configFile(workspaceDir).toPath()
         val temp = target.resolveSibling(".${CONFIG_FILE_NAME}.tmp")

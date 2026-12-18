@@ -14,6 +14,7 @@ import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonObject
 import me.rerere.ai.core.InputSchema
+import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.workspace.WorkspaceNames
 import okio.utf8Size
@@ -41,6 +42,14 @@ data class CliHistoryPrompt(
     /** Replaces [CliHistory.GUIDE] when not blank. */
     val guide: String = "",
 ) {
+    /** Freehand never mounts a conversation archive. Use the current projection only. */
+    internal fun freehandTranscript(
+        history: List<UIMessage>, filesScope: String?, sameOwner: Boolean, toolScope: String?,
+    ): List<CliPrompts.TranscriptEntry> = if (!enabled) emptyList() else CliPrompts.transcript(
+        history, filesScope, exposeUpload = false, includeToolResults = sameOwner,
+        toolScope = toolScope, allowedBuiltinTools = setOf("run_command"),
+    )
+
     /** The first-prompt text pointing at the history files. */
     val effectiveGuide: String get() = guide.trim().ifEmpty { CliHistory.GUIDE }
 }

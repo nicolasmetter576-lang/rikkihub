@@ -8,20 +8,25 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import me.rerere.rikkihub.ui.components.ui.Button
 import me.rerere.rikkihub.ui.components.ui.Card
 import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LocalMinimumInteractiveComponentSize
 import androidx.compose.material3.MaterialTheme
 import me.rerere.rikkihub.ui.components.ui.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.material3.SheetValue
+import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -35,13 +40,16 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Add01
 import me.rerere.hugeicons.stroke.ArrowDown01
 import me.rerere.hugeicons.stroke.ArrowUp01
 import me.rerere.hugeicons.stroke.Delete01
 import me.rerere.hugeicons.stroke.DragDropVertical
+import me.rerere.hugeicons.stroke.Settings03
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.data.model.AssistantPresets
@@ -65,6 +73,8 @@ import me.rerere.rikkihub.ui.components.prompt.IntField
 import me.rerere.rikkihub.ui.components.prompt.PromptEntryFields
 import me.rerere.rikkihub.ui.components.prompt.PromptEntryScope
 import me.rerere.rikkihub.ui.components.ui.CardGroup
+import me.rerere.rikkihub.ui.components.ui.CardGroupDivider
+import me.rerere.rikkihub.ui.components.ui.directorySelection
 import me.rerere.rikkihub.ui.components.ui.CommitOnDoneTextField
 import me.rerere.rikkihub.ui.components.ui.ModalBottomSheet
 import me.rerere.rikkihub.ui.components.ui.RikkaConfirmDialog
@@ -72,100 +82,223 @@ import me.rerere.tavern.core.PromptRole
 import me.rerere.tavern.prompt.AssemblyOptions
 import me.rerere.tavern.prompt.PromptEntry
 import me.rerere.tavern.prompt.PromptMarkers
-import me.rerere.tavern.prompt.PromptPreset
 import sh.calvin.reorderable.ReorderableColumn
 
-/**
- * 助手的提示词布局（酒馆 Prompt Manager 的布局）：按发送顺序列出条目，可拖动排序。
- * 点条目或右侧箭头展开内容输入框；长按条目打开高级设置（名称、角色、位置、发送时机、保留原文，以及上移下移和删除）。
- *
- * 酒馆模式开时列出全部条目（标记由应用自动填入，只能开关和挪动），下面是组装选项；
- * 关时只列主提示词和用户自己加的条目（[isPlainPromptEntry]），其余条目和选项原样留在预设里，发送时也不用（见 `plainLayout`）。
- *
- * @param modelContextLength 助手所用模型的上下文长度，只在设置上下文长度时作参考显示
- */
+/** 布局里给用户看的条目：酒馆模式开时是全部，关时只有主提示词和用户自己加的（[isPlainPromptEntry]）。 */
+internal fun Assistant.visiblePromptEntries(): List<PromptEntry> =
+    promptPreset.layout().entries.let { all -> if (tavernMode) all else all.filter { it.isPlainPromptEntry } }
+
+internal fun Assistant.mergedSheetEntries(entries: List<PromptEntry> = visiblePromptEntries()): List<PromptEntry> =
+    entries.takeWhile { !tavernMode || it.identifier != PromptMarkers.CHAT_HISTORY }
+        .filter { it.enabled && it.isPlainPromptEntry && it.placement == EntryPlacement.RELATIVE }
+
+internal const val DefaultMessageTemplate = "{{ message }}"
+internal val PromptMacro = Regex("\\{\\{[^{}\\r\\n]+\\}\\}")
+
+internal fun Assistant.needsPromptPreview(entries: List<PromptEntry> = visiblePromptEntries()): Boolean =
+    tavernMode || messageTemplate.trim() != DefaultMessageTemplate || presetMessages.isNotEmpty() ||
+        entries.any {
+            it.enabled && it.marker != true && ((it.role ?: PromptRole.SYSTEM) != PromptRole.SYSTEM ||
+                it.placement == EntryPlacement.IN_CHAT || PromptMacro.containsMatchIn(it.content.orEmpty()))
+        }
+
 @Composable
-fun PromptLayoutEditor(
+internal fun roleLabel(role: PromptRole?) = stringResource(
+    when (role ?: PromptRole.SYSTEM) {
+        PromptRole.SYSTEM -> R.string.prompt_layout_role_system
+        PromptRole.USER -> R.string.prompt_layout_role_user
+        PromptRole.ASSISTANT -> R.string.prompt_layout_role_assistant
+    }
+)
+
+@Composable
+internal fun PromptLayoutEditor(
     assistant: Assistant,
+    entries: List<PromptEntry>,
     modelContextLength: Int?,
-    onUpdate: (Assistant) -> Unit,
+    wide: Boolean,
+    selectedId: String?,
+    onEdit: (String) -> Unit,
+    onAdvanced: (String) -> Unit,
+    onUpdate: ((Assistant) -> Assistant) -> Unit,
 ) {
-    val preset = assistant.promptPreset
-    val tavernMode = assistant.tavernMode
-    val entries = assistant.visiblePromptEntries()
     val haptic = LocalHapticFeedback.current
-    fun change(next: PromptPreset) = onUpdate(assistant.copy(promptPreset = next))
-    // ReorderableColumn keeps its first onSettle until the entries change; a drag built on that older assistant
-    // would put back every other field changed since (assembly options, switches elsewhere on the page).
+    val newName = stringResource(R.string.prompt_layout_new_entry)
+    fun addEntry() {
+        val entry = newPromptTextEntry(newName)
+        onUpdate { it.copy(promptPreset = it.promptPreset.withEntryAdded(entry)) }
+        onEdit(entry.identifier)
+    }
+
+    if (wide) {
+        Row(
+            Modifier.fillMaxWidth().height(42.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(stringResource(R.string.prompt_layout_list), Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
+            TextButton(onClick = ::addEntry) {
+                Icon(HugeIcons.Add01, null, Modifier.size(16.dp))
+                Text(stringResource(R.string.prompt_layout_add_short))
+            }
+        }
+    }
+    // ReorderableColumn 会保留首次 onSettle，拖动结束时按最新助手解析可见条目。
     val latestAssistant by rememberUpdatedState(assistant)
-
-    var pendingDelete by rememberSaveable { mutableStateOf<String?>(null) }
-    val deleting = entries.firstOrNull { it.identifier == pendingDelete }
-
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text(
-            text = stringResource(if (tavernMode) R.string.prompt_layout_hint else R.string.prompt_layout_hint_plain),
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        Hint(R.string.prompt_layout_gesture_hint)
+    val latestUpdate by rememberUpdatedState(onUpdate)
+    val byId = entries.associateBy { it.identifier }
+    Card(Modifier.fillMaxWidth()) {
         ReorderableColumn(
-            list = entries,
+            list = entries.map { it.identifier },
             onSettle = { from, to ->
-                onUpdate(latestAssistant.copy(promptPreset = latestAssistant.promptPreset.withEntryMovedTo(entries[from].identifier, entries[to].identifier)))
+                val visible = latestAssistant.visiblePromptEntries()
+                val source = visible[from].identifier
+                val target = visible[to].identifier
+                latestUpdate { it.copy(promptPreset = it.promptPreset.withEntryMovedTo(source, target)) }
             },
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) { index, entry, isDragging ->
-            key(entry.identifier) {
+        ) { index, id, isDragging ->
+            val entry = byId.getValue(id)
+            key(id) {
                 ReorderableItem {
-                    LayoutEntryCard(
-                        entry = entry,
-                        tavernMode = tavernMode,
-                        isFirst = index == 0,
-                        isLast = index == entries.lastIndex,
-                        modifier = Modifier.scale(if (isDragging) 0.97f else 1f),
-                        dragHandle = Modifier
-                            .size(48.dp)
-                            .draggableHandle(
+                    Column {
+                        PromptEntryRow(
+                            entry = entry,
+                            selected = selectedId == id,
+                            modifier = Modifier.scale(if (isDragging) .97f else 1f),
+                            dragHandle = Modifier.width(32.dp).height(50.dp).draggableHandle(
                                 onDragStarted = { haptic.performHapticFeedback(HapticFeedbackType.GestureThresholdActivate) },
                                 onDragStopped = { haptic.performHapticFeedback(HapticFeedbackType.GestureEnd) },
                             ),
-                        onEnabled = { change(preset.withEntryEnabled(entry.identifier, it)) },
-                        // 按列表里看得见的邻居挪：酒馆模式关时隐藏的标记夹在中间，按全局顺序挪一位可能看不出变化
-                        onMove = { delta ->
-                            entries.getOrNull(index + delta)?.let { target -> change(preset.withEntryMovedTo(entry.identifier, target.identifier)) }
-                        },
-                        onChange = { transform -> change(preset.withEntryUpdated(entry.identifier, transform)) },
-                        onDelete = { pendingDelete = entry.identifier },
-                    )
+                            onEdit = { if (entry.marker == true) onAdvanced(id) else onEdit(id) },
+                            onAdvanced = { onAdvanced(id) },
+                            onEnabled = { enabled -> onUpdate { it.copy(promptPreset = it.promptPreset.withEntryEnabled(id, enabled)) } },
+                        )
+                        if (index < entries.lastIndex) CardGroupDivider()
+                    }
                 }
             }
         }
-        val newName = stringResource(R.string.prompt_layout_new_entry)
-        Button(
-            onClick = { change(preset.withEntryAdded(newPromptTextEntry(newName))) },
-            modifier = Modifier.fillMaxWidth(),
-            shape = MaterialTheme.shapes.medium,
+    }
+    TextButton(onClick = ::addEntry, modifier = Modifier.fillMaxWidth()) {
+        Icon(HugeIcons.Add01, null, Modifier.size(18.dp))
+        Text(stringResource(R.string.prompt_layout_add), modifier = Modifier.padding(start = 6.dp))
+    }
+    if (assistant.tavernMode) {
+        AssemblyOptionsCard(
+            options = assistant.promptPreset.options,
+            modelContextLength = modelContextLength,
+            onChange = { transform -> onUpdate { it.copy(promptPreset = it.promptPreset.withOptions(transform)) } },
+        )
+    }
+}
+
+@Composable
+private fun PromptEntryRow(
+    entry: PromptEntry,
+    selected: Boolean,
+    modifier: Modifier,
+    dragHandle: Modifier,
+    onEdit: () -> Unit,
+    onAdvanced: () -> Unit,
+    onEnabled: (Boolean) -> Unit,
+) {
+    val haptic = LocalHapticFeedback.current
+    val marker = entry.marker == true
+    val colors = MaterialTheme.colorScheme
+    val content = entry.content.orEmpty()
+    val muted = colors.onSurfaceVariant.copy(alpha = if (entry.enabled) .85f else .55f)
+    CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
+        Row(
+            modifier.fillMaxWidth().directorySelection(selected).padding(end = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            Icon(HugeIcons.Add01, null)
-            Text(stringResource(R.string.prompt_layout_add), modifier = Modifier.padding(start = 8.dp))
+            Box(dragHandle, contentAlignment = Alignment.Center) {
+                Icon(HugeIcons.DragDropVertical, contentDescription = stringResource(R.string.prompt_layout_drag),
+                    modifier = Modifier.size(18.dp), tint = muted)
+            }
+            Column(
+                modifier = Modifier.weight(1f)
+                    .combinedClickable(
+                        onClickLabel = stringResource(if (marker) R.string.prompt_layout_advanced else R.string.edit),
+                        onLongClickLabel = stringResource(R.string.prompt_layout_advanced),
+                        onClick = onEdit,
+                        onLongClick = {
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            onAdvanced()
+                        },
+                    )
+                    .heightIn(min = 50.dp),
+                verticalArrangement = Arrangement.Center,
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        entryTitle(entry), Modifier.weight(1f),
+                        style = MaterialTheme.typography.titleSmall, fontSize = 13.sp, lineHeight = 18.sp,
+                        color = if (entry.enabled && !marker) colors.onSurface else muted,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    )
+                    if (!marker) Text(content.length.toString(), color = muted, fontSize = 11.sp, lineHeight = 14.sp)
+                }
+                val summary = if (marker) {
+                    stringResource(R.string.prompt_layout_marker)
+                } else {
+                    val role = roleLabel(entry.role)
+                    val placement = if (entry.placement == EntryPlacement.IN_CHAT) {
+                        " · " + stringResource(R.string.prompt_layout_chat_depth, entry.depth)
+                    } else ""
+                    val snippet = content.take(30).replace('\n', ' ').replace('\r', ' ').trim()
+                    if (snippet.isEmpty()) "$role$placement" else "$role$placement · $snippet"
+                }
+                Text(summary, color = muted, fontSize = 11.sp, lineHeight = 16.sp,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            IconButton(onClick = onAdvanced, modifier = Modifier.size(36.dp)) {
+                Icon(HugeIcons.Settings03, stringResource(R.string.prompt_layout_advanced), Modifier.size(17.dp), tint = muted)
+            }
+            Switch(checked = entry.enabled, onCheckedChange = onEnabled, modifier = Modifier.scale(.86f))
         }
-        if (tavernMode) {
-            AssemblyOptionsCard(
-                options = preset.options,
-                modelContextLength = modelContextLength,
-                onChange = { transform -> change(preset.withOptions(transform)) },
+    }
+}
+
+@Composable
+internal fun PromptEntryDialogs(
+    entries: List<PromptEntry>,
+    advancedId: String?,
+    tavernMode: Boolean,
+    onDismiss: () -> Unit,
+    onUpdate: ((Assistant) -> Assistant) -> Unit,
+) {
+    var pendingDelete by rememberSaveable { mutableStateOf<String?>(null) }
+    val index = entries.indexOfFirst { it.identifier == advancedId }
+    entries.getOrNull(index)?.let { entry ->
+        val id = entry.identifier
+        key(id) {
+            EntryAdvancedSheet(
+                entry = entry,
+                tavernMode = tavernMode,
+                isFirst = index == 0,
+                isLast = index == entries.lastIndex,
+                onMove = { delta ->
+                    val target = entries[index + delta].identifier
+                    onUpdate { it.copy(promptPreset = it.promptPreset.withEntryMovedTo(id, target)) }
+                },
+                onChange = { transform -> onUpdate { it.copy(promptPreset = it.promptPreset.withEntryUpdated(id, transform)) } },
+                onDelete = {
+                    onDismiss()
+                    pendingDelete = id
+                },
+                onDismiss = onDismiss,
             )
         }
     }
 
+    val deleting = entries.firstOrNull { it.identifier == pendingDelete }
     RikkaConfirmDialog(
         show = deleting != null,
         title = stringResource(R.string.prompt_layout_delete_title),
         confirmText = stringResource(R.string.delete),
         dismissText = stringResource(R.string.cancel),
         onConfirm = {
-            deleting?.let { change(preset.withEntryRemoved(it.identifier)) }
+            deleting?.let { entry -> onUpdate { it.copy(promptPreset = it.promptPreset.withEntryRemoved(entry.identifier)) } }
             pendingDelete = null
         },
         onDismiss = { pendingDelete = null },
@@ -173,10 +306,6 @@ fun PromptLayoutEditor(
         Text(stringResource(R.string.prompt_layout_delete_message, deleting?.let { entryTitle(it) }.orEmpty()))
     }
 }
-
-/** 布局里给用户看的条目：酒馆模式开时是全部，关时只有主提示词和用户自己加的（[isPlainPromptEntry]）。 */
-internal fun Assistant.visiblePromptEntries(): List<PromptEntry> =
-    promptPreset.layout().entries.let { all -> if (tavernMode) all else all.filter { it.isPlainPromptEntry } }
 
 /** 只有开关的条目列表（聊天「+」面板的提示词面板）：和布局编辑器同一批条目、同一份开关。 */
 @Composable
@@ -207,105 +336,8 @@ internal fun PromptEntrySwitches(
 }
 
 /**
- * 布局里的一个条目。标题行：拖动把手、名称与摘要、开关、展开箭头（标记没有内容，没有箭头）。
- * 点标题行或箭头只展开一个大的内容输入框；长按标题行（标记点一下也行）打开 [EntryAdvancedSheet]。
- */
-@Composable
-private fun LayoutEntryCard(
-    entry: PromptEntry,
-    tavernMode: Boolean,
-    isFirst: Boolean,
-    isLast: Boolean,
-    modifier: Modifier,
-    dragHandle: Modifier,
-    onEnabled: (Boolean) -> Unit,
-    onMove: (Int) -> Unit,
-    onChange: ((PromptEntry) -> PromptEntry) -> Unit,
-    onDelete: () -> Unit,
-) {
-    var expanded by rememberSaveable(entry.identifier) { mutableStateOf(false) }
-    var advanced by rememberSaveable(entry.identifier) { mutableStateOf(false) }
-    val haptic = LocalHapticFeedback.current
-    val isMarker = entry.marker == true
-    Card(modifier = modifier.fillMaxWidth()) {
-        Column(modifier = Modifier.animateContentSize()) {
-            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(end = 4.dp)) {
-                Box(modifier = dragHandle, contentAlignment = Alignment.Center) {
-                    Icon(HugeIcons.DragDropVertical, contentDescription = stringResource(R.string.prompt_layout_drag))
-                }
-                Column(
-                    modifier = Modifier
-                        .weight(1f)
-                        .combinedClickable(
-                            onClickLabel = stringResource(if (isMarker) R.string.prompt_layout_advanced else R.string.prompt_layout_expand),
-                            onLongClickLabel = stringResource(R.string.prompt_layout_advanced),
-                            onClick = { if (isMarker) advanced = true else expanded = !expanded },
-                            onLongClick = {
-                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                advanced = true
-                            },
-                        )
-                        .padding(vertical = 8.dp),
-                ) {
-                    Text(
-                        text = entryTitle(entry),
-                        style = MaterialTheme.typography.titleSmall,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Text(
-                        text = entrySummary(entry),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                Switch(checked = entry.enabled, onCheckedChange = onEnabled, modifier = Modifier.padding(horizontal = 8.dp))
-                if (!isMarker) {
-                    IconButton(onClick = { expanded = !expanded }) {
-                        Icon(
-                            if (expanded) HugeIcons.ArrowUp01 else HugeIcons.ArrowDown01,
-                            stringResource(if (expanded) R.string.prompt_layout_collapse else R.string.prompt_layout_expand),
-                        )
-                    }
-                }
-            }
-            if (expanded && !isMarker) {
-                CommitOnDoneTextField(
-                    value = entry.content.orEmpty(),
-                    onCommit = { value -> onChange { it.copy(content = value) } },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(start = 12.dp, end = 12.dp, bottom = 12.dp),
-                    minLines = 8,
-                    maxLines = 20,
-                    placeholder = { Text(stringResource(R.string.prompt_layout_entry_content)) },
-                )
-            }
-        }
-    }
-
-    if (advanced) {
-        EntryAdvancedSheet(
-            entry = entry,
-            tavernMode = tavernMode,
-            isFirst = isFirst,
-            isLast = isLast,
-            onMove = onMove,
-            onChange = onChange,
-            onDelete = {
-                advanced = false
-                onDelete()
-            },
-            onDismiss = { advanced = false },
-        )
-    }
-}
-
-/**
  * 条目的高级设置（长按打开）：名称、角色、位置、发送时机，主提示词与历史之后的指令在酒馆模式下还有「保留原文」；
- * 底部是上移、下移和删除。标记只有上移下移。内容不在这里，在卡片里展开编辑。
+ * 底部是上移、下移和删除。标记只有上移下移。正文由整篇和单条编辑器共用。
  */
 @Composable
 private fun EntryAdvancedSheet(
@@ -321,7 +353,10 @@ private fun EntryAdvancedSheet(
     val isMarker = entry.marker == true
     ModalBottomSheet(
         onDismissRequest = onDismiss,
-        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        sheetState = rememberBottomSheetState(
+            initialValue = SheetValue.Hidden,
+            enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
+        ),
     ) {
         Column(
             modifier = Modifier
@@ -370,7 +405,7 @@ private fun EntryAdvancedSheet(
 
 /** 条目显示名：内置条目用本地化名称，其余用条目自己的名字。 */
 @Composable
-private fun entryTitle(entry: PromptEntry): String {
+internal fun entryTitle(entry: PromptEntry): String {
     val builtin = when {
         entry.marker == true -> when (entry.identifier) {
             "worldInfoBefore" -> R.string.prompt_layout_marker_world_info_before
@@ -394,13 +429,7 @@ private fun entryTitle(entry: PromptEntry): String {
 @Composable
 private fun entrySummary(entry: PromptEntry): String {
     if (entry.marker == true) return stringResource(R.string.prompt_layout_marker)
-    val role = stringResource(
-        when (entry.role ?: PromptRole.SYSTEM) {
-            PromptRole.SYSTEM -> R.string.prompt_layout_role_system
-            PromptRole.USER -> R.string.prompt_layout_role_user
-            PromptRole.ASSISTANT -> R.string.prompt_layout_role_assistant
-        }
-    )
+    val role = roleLabel(entry.role)
     val where = if (entry.placement == EntryPlacement.IN_CHAT) {
         stringResource(R.string.prompt_layout_summary_in_chat, role, entry.depth, entry.order)
     } else {

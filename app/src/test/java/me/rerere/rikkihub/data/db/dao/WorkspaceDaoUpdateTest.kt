@@ -37,7 +37,7 @@ import kotlin.random.Random
  */
 class WorkspaceDaoUpdateTest {
 
-    private class FakeWorkspaceDAO : WorkspaceDAO {
+    internal class FakeWorkspaceDAO : WorkspaceDAO {
         private val rows = LinkedHashMap<String, WorkspaceEntity>()
         private val flow = MutableStateFlow<List<WorkspaceEntity>>(emptyList())
 
@@ -213,6 +213,13 @@ class WorkspaceDaoUpdateTest {
             statement.withLock {
                 val row = rows[id] ?: return@withLock 0
                 rows[id] = row.copy(harnessMinimal = enabled, updatedAt = updatedAt)
+                publish()
+                1
+            }
+        override suspend fun setFreehand(id: String, enabled: Boolean, updatedAt: Long): Int =
+            statement.withLock {
+                val row = rows[id] ?: return@withLock 0
+                rows[id] = row.copy(freehand = enabled, updatedAt = updatedAt)
                 publish()
                 1
             }

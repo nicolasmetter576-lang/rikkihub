@@ -3,7 +3,12 @@ package me.rerere.rikkihub.data.cli
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import me.rerere.ai.provider.CustomHeader
+import me.rerere.rikkihub.data.ai.tools.isFreehandCommandEnabled
+import me.rerere.rikkihub.data.ai.tools.resolveFreehandBashApproval
 import me.rerere.rikkihub.data.datastore.Settings
+import me.rerere.rikkihub.data.db.entity.WorkspaceEntity
+import me.rerere.rikkihub.data.db.entity.WorkspaceMode
+import me.rerere.rikkihub.data.model.Assistant
 import kotlin.uuid.Uuid
 
 @Serializable
@@ -85,7 +90,19 @@ data class ConversationCliSession(
     val lastPromptModel: String? = null,
     val lastProtection: String? = null,
     val injectedWorldInfo: Map<String, String> = emptyMap(),
+    val freehandWorkspaceId: String? = null,
 ) {
+    val isFreehandAgy: Boolean
+        get() = agentId == CliAgent.AGY && (profileMode == AgyProfileMode.FREEHAND || !freehandWorkspaceId.isNullOrBlank())
+
+    internal fun matchesFreehandWorkspace(assistant: Assistant?, workspace: WorkspaceEntity?): Boolean =
+        isFreehandAgy && !usesSharedWorkspace && workspace != null && workspace.id == freehandWorkspaceId &&
+            assistant?.workspaceId?.toString() == workspace.id && !workspace.remoteEnabled &&
+            workspace.mode == WorkspaceMode.FREEHAND && workspace.isFreehandCommandEnabled()
+
+    internal fun commandNeedsApproval(workspace: WorkspaceEntity): Boolean =
+        permissionMode == CliPermissionMode.ASK || resolveFreehandBashApproval(workspace.toolApprovalOverrides(), false)
+
     /** Only for checking reuse of a channel. Tasks and approvals retain the complete execution identity. */
     internal fun forChannelReuse(): ConversationCliSession = if (agentId == CliAgent.AGY) copy(
         modelId = null,
@@ -114,6 +131,26 @@ data class ConversationCliSession(
         lastProtection = null,
         injectedWorldInfo = emptyMap(),
         needsHistorySeed = true,
+        historyFingerprint = historyFingerprint.takeUnless { isFreehandAgy },
+        profileMode = if (isFreehandAgy) AgyProfileMode.FREEHAND else profileMode,
+    )
+}
+
+internal const val FREEHAND_AGY_UNAVAILABLE = "当前工作区不能继续使用这次 Antigravity 配置。"
+
+internal fun Assistant.withCliDefault(cli: ConversationCliSession?, enabled: Boolean, global: CliPermissionMode): Assistant {
+    if (cli?.isFreehandAgy == true) {
+        val id = requireNotNull(cli.freehandWorkspaceId)
+        require(id == workspaceId?.toString()) { FREEHAND_AGY_UNAVAILABLE }
+        return copy(
+            freehandAgyWorkspaceIds = if (enabled) freehandAgyWorkspaceIds + id else freehandAgyWorkspaceIds - id,
+            disabledFreehandAgyWorkspaceIds = if (enabled) disabledFreehandAgyWorkspaceIds - id else disabledFreehandAgyWorkspaceIds + id,
+            defaultCliPermissionMode = if (enabled) cli.permissionMode.takeIf { it != global } else defaultCliPermissionMode,
+        )
+    }
+    return copy(
+        defaultCliAgentId = cli?.agentId.takeIf { enabled },
+        defaultCliPermissionMode = cli?.permissionMode?.takeIf { enabled && it != global },
     )
 }
 
@@ -232,6 +269,7 @@ data class CliAgent(
             agentDefaults: List<CliAgentDefaultConfig> = emptyList(),
             usesSharedWorkspace: Boolean = false,
             profileMode: AgyProfileMode? = null,
+            freehandWorkspaceId: String? = null,
         ): ConversationCliSession {
             val seeded = agentDefaults.firstOrNull { it.id == agentId }
             val resolvedPermission = explicitPermissionMode
@@ -245,7 +283,12 @@ data class CliAgent(
                 modeId = seeded?.modeId?.takeIf { it.isNotBlank() },
                 configValues = seeded?.configValues.orEmpty(),
                 usesSharedWorkspace = usesSharedWorkspace,
-                profileMode = if (usesSharedWorkspace) profileMode.forSharedWorkspace() else profileMode,
+                freehandWorkspaceId = freehandWorkspaceId,
+                profileMode = when {
+                    freehandWorkspaceId != null -> AgyProfileMode.FREEHAND
+                    usesSharedWorkspace -> profileMode.forSharedWorkspace()
+                    else -> profileMode
+                },
             )
         }
     }

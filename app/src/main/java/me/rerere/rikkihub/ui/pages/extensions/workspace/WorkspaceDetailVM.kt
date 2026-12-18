@@ -39,10 +39,12 @@ import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
 import android.webkit.MimeTypeMap
+import me.rerere.rikkihub.data.ai.tools.BuiltinToolIds
 import me.rerere.rikkihub.data.ai.tools.WorkspaceToolEnablement
 import me.rerere.rikkihub.data.ai.tools.BookPromptLanguage
 import me.rerere.rikkihub.data.book.BookStore
 import me.rerere.rikkihub.data.db.entity.WorkspaceEntity
+import me.rerere.rikkihub.data.db.entity.WorkspaceMode
 import me.rerere.rikkihub.data.files.FileFolders
 import me.rerere.rikkihub.data.files.FileManagerSource
 import me.rerere.rikkihub.data.repository.WorkspaceRepository
@@ -1276,21 +1278,25 @@ class WorkspaceDetailVM(
         patchWorkspace { it.copy(subagentAllowContext = allowContext) }
     }
 
-    /** 关作品模式前要不要提醒：这本书有锁或待处理的定稿锁提醒。 */
-    suspend fun bookLockedOrNoticed(): Boolean =
-        bookHistory.isBook(id) && (bookHistory.locks(id).isNotEmpty() || bookHistory.notices(id).isNotEmpty())
+    fun hasActiveModelExecution() = repository.runtimeGate.hasActiveModelExecution(id)
 
-    /** 当前工作区是否有活跃 AI 执行或活跃 CLI 生成回合（绝不误报交互终端）。 */
-    fun hasActiveModeSwitchImpact(isStructuralModeChange: Boolean): Boolean =
-        repository.runtimeGate.hasActiveModelExecution(id) ||
-            (isStructuralModeChange && repository.runtimeGate.hasActiveCliGeneration(id))
+    internal suspend fun modeChange(workspace: WorkspaceEntity, target: WorkspaceMode) = WorkspaceModeChange(
+        source = workspace,
+        target = target,
+        bookProtection = workspace.bookMode && target != WorkspaceMode.BOOK && bookHistory.locks(id).isNotEmpty(),
+        generating = hasActiveModelExecution() || repository.runtimeGate.hasActiveCliGeneration(id),
+        unconfirmed = repository.hasUnconfirmedFreehandCommand(id),
+    )
 
-    fun setMode(mode: me.rerere.rikkihub.data.db.entity.WorkspaceMode) {
-        patchWorkspace {
-            it.copy(
-                bookMode = mode == me.rerere.rikkihub.data.db.entity.WorkspaceMode.BOOK,
-                harnessMinimal = mode == me.rerere.rikkihub.data.db.entity.WorkspaceMode.HARNESS_MINIMAL,
-            )
+    internal fun setMode(change: WorkspaceModeChange) {
+        patchWorkspace { current ->
+            val latest = modeChange(current, change.target)
+            check(current == change.source &&
+                (!latest.bookProtection || change.bookProtection) &&
+                (!latest.generating || change.generating) &&
+                (!latest.unconfirmed || change.unconfirmed)
+            ) { context.getString(R.string.workspace_mode_recheck) }
+            current.withMode(change.target)
         }
     }
 
@@ -1303,7 +1309,7 @@ class WorkspaceDetailVM(
     }
 
     fun setBookMode(enabled: Boolean) {
-        patchWorkspace { it.copy(bookMode = enabled, harnessMinimal = if (enabled) false else it.harnessMinimal) }
+        patchWorkspace { if (enabled) it.withMode(WorkspaceMode.BOOK) else it.copy(bookMode = false) }
     }
 
     fun setBookPromptLanguage(language: BookPromptLanguage) {
@@ -1327,7 +1333,7 @@ class WorkspaceDetailVM(
         patchWorkspace { workspace ->
             workspace.copy(
                 toolApprovals = JsonInstant.encodeToString(
-                    workspace.toolApprovalOverrides() + (toolName to needsApproval)
+                    workspace.toolApprovalOverrides() + workspace.toolSettingPatch(toolName, needsApproval)
                 )
             )
         }
@@ -1343,7 +1349,7 @@ class WorkspaceDetailVM(
             workspace.copy(
                 toolEnablement = WorkspaceToolEnablement.mergedJson(
                     workspace.toolEnablement,
-                    mapOf(toolId to enabled),
+                    workspace.toolSettingPatch(toolId, enabled),
                 )
             )
         }
@@ -1548,6 +1554,23 @@ data class WorkspaceExtractionState(
     val errorCode: String? = null,
     val errorMessage: String? = null,
 )
+
+internal data class WorkspaceModeChange(
+    val source: WorkspaceEntity,
+    val target: WorkspaceMode,
+    val bookProtection: Boolean,
+    val generating: Boolean,
+    val unconfirmed: Boolean,
+) {
+    val needsConfirmation get() = bookProtection || generating || unconfirmed
+}
+
+internal fun WorkspaceEntity.toolSettingPatch(tool: String, enabled: Boolean): Map<String, Boolean> =
+    if (mode == WorkspaceMode.FREEHAND && (tool == BuiltinToolIds.BASH || tool == BuiltinToolIds.WORKSPACE_SHELL)) {
+        mapOf(BuiltinToolIds.BASH to enabled, BuiltinToolIds.WORKSPACE_SHELL to enabled)
+    } else {
+        mapOf(tool to enabled)
+    }
 
 data class WorkspaceTerminalState(
     val input: String = "",

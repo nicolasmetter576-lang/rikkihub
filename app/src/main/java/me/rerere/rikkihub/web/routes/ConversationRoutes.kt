@@ -140,6 +140,21 @@ fun Route.conversationRoutes(
     route("/conversations") {
         conversationErrorDismissRoute(chatService::dismissConversationError)
         contextRoutes(chatService, conversationRepo, filesManager, workspaceRepository)
+        suspend fun ApplicationCall.freehandId(): Uuid {
+            response.header(HttpHeaders.CacheControl, "no-store")
+            val id = parameters["id"].toUuid("conversation id")
+            if (!conversationRepo.existsConversationById(id)) throw NotFoundException("Conversation not found")
+            return id
+        }
+        get("/{id}/freehand/memory") {
+            call.respond(chatService.getFreehandMemorySummary(call.freehandId()))
+        }
+        post("/{id}/freehand/memory/undo") {
+            call.respond(chatService.undoFreehandMemory(call.freehandId()))
+        }
+        post("/{id}/freehand/memory/restore-original") {
+            call.respond(chatService.restoreFreehandOriginalMemory(call.freehandId()))
+        }
         if (workspaceRepository != null) {
             cliSelectionRoutes(chatService, conversationRepo, settingsStore, workspaceRepository)
         }
@@ -447,7 +462,11 @@ fun Route.conversationRoutes(
         // POST /api/conversations/{id}/messages - Send a message
         post("/{id}/messages") {
             val uuid = call.parameters["id"].toUuid("conversation id")
-            val request = call.receive<SendMessageRequest>()
+            val body = call.receive<JsonObject>()
+            val expectedFreehand = body["expectedFreehand"]?.takeUnless { it is JsonNull }?.let {
+                it.jsonPrimitive.booleanOrNull ?: throw BadRequestException("Invalid expectedFreehand")
+            }
+            val request = JsonInstant.decodeFromJsonElement(SendMessageRequest.serializer(), JsonObject(body - "expectedFreehand"))
             if (request.previewToken != null) {
                 call.response.header(HttpHeaders.CacheControl, "no-store")
                 if (!conversationRepo.existsConversationById(uuid)) throw NotFoundException("Conversation not found")
@@ -468,6 +487,17 @@ fun Route.conversationRoutes(
             if (expectedAssistantId != null && chatService.getConversationFlow(uuid).value.assistantId != expectedAssistantId) {
                 throw CodedApiException(HttpStatusCode.Conflict, "ASSISTANT_CHANGED", "The active assistant changed")
             }
+            val current = chatService.getConversationFlow(uuid).value
+            if (expectedFreehand != null && expectedFreehand != (current.cliSession?.isFreehandAgy == true) ||
+                current.cliSession?.isFreehandAgy == true && expectedFreehand == null
+            ) throw CodedApiException(HttpStatusCode.Conflict, "CLI_CHANGED", "CLI selection changed")
+            if (current.cliSession?.isFreehandAgy == true) {
+                try {
+                    chatService.requireFreehandAgy(current)
+                } catch (e: IllegalStateException) {
+                    throw CodedApiException(HttpStatusCode.Conflict, "CLI_CHANGED", e.message.orEmpty())
+                }
+            }
             if (folderId != null) chatService.updateDraftConversationFolder(uuid, folderId)
             applyInitialConversationInjections(
                 chatService = chatService,
@@ -485,6 +515,7 @@ fun Route.conversationRoutes(
                     uuid, request.parts, answer = request.answer,
                     siwcPermit = if (request.answer) call.planPermit(uuid) else null,
                     expectedCliAgentId = request.expectedCliAgentId,
+                    expectedFreehand = expectedFreehand,
                 )
             } catch (_: MutationConflictException) {
                 throw CodedApiException(HttpStatusCode.Conflict, "CLI_CHANGED", "CLI selection changed")
@@ -873,6 +904,7 @@ fun Route.conversationRoutes(
                         "native_aligned" -> AgyProfileMode.NATIVE_ALIGNED
                         "workspace_agent" -> AgyProfileMode.WORKSPACE_AGENT
                         "raw_agy" -> AgyProfileMode.RAW_AGY
+                        "freehand" -> AgyProfileMode.FREEHAND
                         else -> throw BadRequestException("Invalid profileMode")
                     }
                 }
@@ -893,6 +925,8 @@ fun Route.conversationRoutes(
                 chatService.updateConversationCliFromApi(
                     conversationId = uuid,
                     hasAgentId = hasAgentId,
+                    expectedFreehand = body["expectedFreehand"]?.jsonPrimitive?.booleanOrNull,
+                    freehand = body["freehand"]?.jsonPrimitive?.booleanOrNull,
                     agentId = agentId,
                     permissionMode = permissionMode,
                     modelId = modelId,
@@ -908,6 +942,8 @@ fun Route.conversationRoutes(
                 )
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
+            } catch (_: MutationConflictException) {
+                throw CodedApiException(HttpStatusCode.Conflict, "CLI_CHANGED", "CLI selection changed")
             } catch (e: CliRemoteWorkspaceUnsupportedException) {
                 throw BadRequestException(e.message ?: "CLI mode is not supported for remote SSH workspaces")
             } catch (e: IllegalArgumentException) {
@@ -1016,7 +1052,8 @@ fun Route.conversationRoutes(
                 catalog = cached,
                 revision = conversation.revision,
                 effectiveProfileMode = if (cli?.agentId == CliAgent.AGY) chatService.resolveCliProfileMode(conversation) else null,
-                compactSupported = cli?.agentId == CliAgent.AGY,
+                compactSupported = cli?.agentId == CliAgent.AGY && runtime?.commands?.any { it.name == "compact" } == true &&
+                    !cli.needsHistorySeed && chatService.buildAgyContextPreview(id)?.first?.runtimeAlignment?.configSyncStatus == "SYNCED",
             )
         }
 

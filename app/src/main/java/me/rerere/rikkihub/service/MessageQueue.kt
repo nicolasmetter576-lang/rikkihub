@@ -28,7 +28,24 @@ data class QueuedMessage(
     val containsQuote: Boolean = false,
     val siwcPermit: SiwcPermit? = null,
     val postAction: AssistivePostAction = AssistivePostAction.NONE,
-)
+    val freehandBinding: FreehandBinding? = null,
+) {
+    data class FreehandBinding(
+        val assistantId: Uuid,
+        val workspaceId: String?,
+        val generation: Long,
+        val cwd: String?,
+        val scoped: Boolean,
+        val policyEpoch: Long?,
+        val permissionMode: me.rerere.rikkihub.data.cli.CliPermissionMode,
+    )
+}
+
+internal fun Conversation.queuedFreehandBinding(epoch: (String) -> Long = { 0L }): QueuedMessage.FreehandBinding? =
+    cliSession?.takeIf { it.isFreehandAgy }?.let {
+        QueuedMessage.FreehandBinding(assistantId, it.freehandWorkspaceId, generation, workspaceCwd, workspaceCwdScoped,
+            it.freehandWorkspaceId?.let(epoch), it.permissionMode)
+    }
 
 internal inline fun QueuedMessage.processInput(process: () -> ProcessedInput): ProcessedInput =
     if (literalInput) ProcessedInput(parts, metadata = null, globalVariables = null) else process()

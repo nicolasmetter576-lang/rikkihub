@@ -11,7 +11,6 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.first
@@ -37,12 +36,18 @@ import kotlin.uuid.Uuid
 class SettingsMutationTest {
     private suspend fun fixture(block: suspend (SettingsStore) -> Unit) {
         val root = Files.createTempDirectory("settings-mutation-").toFile()
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val job = SupervisorJob()
+        val scope = CoroutineScope(job + Dispatchers.IO)
         val dataStore = PreferenceDataStoreFactory.create(scope = scope,
             produceFile = { File(root, "settings.preferences_pb") })
         val runtime = MutationRuntime(File(root, "runtime"), File(root, "restore.marker"))
         val store = SettingsStore.forTesting(dataStore, runtime, scope)
-        try { block(store) } finally { scope.cancel(); root.deleteRecursively() }
+        try {
+            block(store)
+        } finally {
+            job.cancelAndJoin()
+            root.deleteRecursively()
+        }
     }
 
     @Test fun functionalEditBeforeFlowInitializationUsesDurableDefaults() = runBlocking<Unit> {
@@ -274,8 +279,10 @@ class SettingsMutationTest {
         val root = Files.createTempDirectory("settings-import-backfill-").toFile()
         val pbFile = File(root, "settings.preferences_pb")
         val runtime = MutationRuntime(File(root, "runtime"), File(root, "restore.marker"))
-        val scope1 = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-        val scope2 = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val job1 = SupervisorJob()
+        val job2 = SupervisorJob()
+        val scope1 = CoroutineScope(job1 + Dispatchers.IO)
+        val scope2 = CoroutineScope(job2 + Dispatchers.IO)
         try {
             val store = SettingsStore.forTesting(
                 PreferenceDataStoreFactory.create(scope = scope1, produceFile = { pbFile }),
@@ -323,7 +330,7 @@ class SettingsMutationTest {
             assertTrue("snapshot after mutate missing default provider", afterMutate.providers.any { it.id == removedProviderId })
 
             // 独立冷启动读取同一 preferences_pb，确认与 lastCommitted 缓存完全一致
-            scope1.cancel()
+            job1.cancelAndJoin()
             val coldStore = SettingsStore.forTesting(
                 PreferenceDataStoreFactory.create(scope = scope2, produceFile = { pbFile }),
                 runtime,
@@ -335,8 +342,8 @@ class SettingsMutationTest {
             assertEquals(afterMutate.assistants.map { it.id }, cold.assistants.map { it.id })
             assertEquals(afterMutate.defaultTTSPlaybackSpeed, cold.defaultTTSPlaybackSpeed, 0.0001f)
         } finally {
-            scope1.cancel()
-            scope2.cancel()
+            job1.cancelAndJoin()
+            job2.cancelAndJoin()
             root.deleteRecursively()
         }
     }

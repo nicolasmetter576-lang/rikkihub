@@ -1369,6 +1369,131 @@ class SshWorkspaceBackend(
         }
     }
 
+    inner class FreehandRemote(
+        private val root: String,
+        private val endpoint: SshEndpointConfig,
+        private val cwd: String?,
+        filesScope: String?,
+        token: String,
+    ) {
+        private val relative = WorkspaceFilesScope.normalize(cwd).orEmpty()
+        val directory = "/tmp/rikkihub-freehand-$token"
+        val base = SshRemotePaths.normalizeRemoteBase(endpoint.remotePath)
+        private val working = SshRemotePaths.joinRemote(base, relative)
+        private lateinit var bash: String
+
+        init {
+            require(filesScope == null) { "SSH 无法将命令权限限制在所选子目录。仍可使用文件功能。" }
+            require(token.matches(Regex("[0-9a-f-]{32,64}")))
+            require(!endpoint.trustedFingerprint.isNullOrBlank() && base.startsWith('/')) {
+                "请先核对 SSH 主机身份并选择 POSIX 目录。"
+            }
+            require(base != "/" && !directory.startsWith("$base/") && !base.startsWith(directory)) {
+                "SSH 工作区内没有独立的临时交换位置。"
+            }
+        }
+
+        private fun verifyTarget(target: SshTarget) {
+            check(!target.isBookMode && target.config == endpoint) { "SSH 目标已变化，请重新发送。" }
+        }
+
+        private fun <T> transfer(block: (ChannelSftp) -> T): T = pool.withSftp(root) { sftp, target ->
+            verifyTarget(target)
+            block(sftp)
+        }
+
+        private fun checkWorkingDirectory() = pool.withSftp(root) { sftp, target ->
+            verifyTarget(target)
+            val canonical = if (relative.isNotEmpty()) verifyTrustedScopeDir(sftp, target, relative) else {
+                check(statOrNull(sftp, base)?.isDir == true) { "SSH 工作目录不存在。" }
+                sftp.realpath(base)
+            }
+            check(canonical == working) { "SSH 工作目录与所选目录不一致。" }
+        }
+
+        fun preflight() {
+            verifyTarget(pool.requireTarget(root))
+            check(supportsPersistentPosixShell(root)) { "Freehand 需要 POSIX Shell 和 Bash。" }
+            checkWorkingDirectory()
+            val probe = executeCommand(root,
+                """test "${'$'}(pwd -P)" = ${SshRemotePaths.shellQuote(working)} || exit 126
+                   |test -w /tmp && test -x /tmp || exit 125
+                   |command -v bash && bash -c 'exit 0'""".trimMargin(),
+                cwd.orEmpty(), 12_000, null, WorkspaceMountSelection(exposedTargets = emptySet()), false)
+            check(probe.exitCode != 125) { "SSH 临时目录不可写。" }
+            check(probe.exitCode != 126) { "SSH 工作目录不可用。" }
+            check(probe.exitCode == 0) { "SSH 目标无法运行 Bash，请检查安装与连接。" }
+            bash = probe.stdout.trimEnd().lineSequence().last()
+            check(bash.startsWith('/')) { "SSH Bash 路径无效。" }
+            transfer { sftp ->
+                val probeDir = "$directory-probe"
+                sftp.mkdir(probeDir)
+                try {
+                    sftp.chmod(448, SshRemotePaths.sftpLiteral(probeDir))
+                    check(sftp.realpath(probeDir) == probeDir) { "SSH 与 SFTP 临时目录不一致。" }
+                } finally {
+                    sftp.rmdir(SshRemotePaths.sftpLiteral(probeDir))
+                }
+            }
+        }
+
+        fun create() = transfer { sftp ->
+            sftp.mkdir(directory)
+            sftp.chmod(448, SshRemotePaths.sftpLiteral(directory))
+            checkDirectory(sftp)
+            sftp.mkdir("$directory/outputs")
+        }
+
+        private fun checkDirectory(sftp: ChannelSftp) {
+            val attrs = lstatOrNull(sftp, directory)
+            check(attrs != null && attrs.isDir && !attrs.isLink && attrs.permissions and 511 == 448 &&
+                sftp.realpath(directory) == directory) { "SSH 临时交换目录不可用。" }
+        }
+
+        fun upload(relativePath: String, input: InputStream, size: Long) = transfer { sftp ->
+            checkDirectory(sftp)
+            require(relativePath == "transcript.json" || relativePath.matches(Regex("outputs/[0-9a-f-]+[.](stdout|stderr)")))
+            if (relativePath.startsWith("outputs/")) {
+                check(lstatOrNull(sftp, "$directory/outputs")?.isDir == true && sftp.realpath("$directory/outputs") == "$directory/outputs")
+            }
+            val path = "$directory/$relativePath"
+            if (lstatOrNull(sftp, path) != null) sftp.rm(SshRemotePaths.sftpLiteral(path))
+            sftp.put(input, SshRemotePaths.sftpLiteral(path))
+            check(lstatOrNull(sftp, path)?.size == size) { "SSH 文件传输长度不一致。" }
+        }
+
+        fun download(path: String, maxBytes: Long): ByteArray = transfer { sftp ->
+            require(path.split('/').none { it == ".." } && '\u0000' !in path)
+            val file = if (path.startsWith("/workspace/")) "$base/${path.removePrefix("/workspace/")}" else path
+            if (file.startsWith("$directory/")) checkDirectory(sftp) else require(file.startsWith("$base/"))
+            require(lstatOrNull(sftp, file)?.isReg == true && sftp.realpath(file) == file)
+            readBoundedSftpBytes(sftp, file, maxBytes)
+        }
+
+        fun cleanup() = transfer { sftp ->
+            if (lstatOrNull(sftp, directory) != null) {
+                checkDirectory(sftp)
+                deleteTreeSftp(sftp, directory)
+            }
+        }
+
+        fun start(command: String): WorkspaceSubprocess {
+            checkWorkingDirectory()
+            transfer(::checkDirectory)
+            val opened = pool.openExecChannel(root)
+            return try {
+                verifyTarget(opened.target)
+                check(opened.shellKind == RemoteShellKind.POSIX)
+                SshSubprocess(opened.channel, opened::connect, opened::release,
+                    freehandRemoteCommand(directory, working, bash, command))
+            } catch (failure: Throwable) {
+                runCatching { opened.channel.disconnect() }
+                opened.release()
+                throw failure
+            }
+        }
+    }
+
     override fun openSubprocess(root: String, request: WorkspaceSubprocessRequest): WorkspaceSubprocess {
         val scope = request.mounts.filesScope
         val opened = pool.openExecChannel(root)

@@ -195,7 +195,14 @@
       "model_unavailable": "model unavailable",
       "prompt_too_long": "prompt too long",
       "context_too_long": "context too long"
-    }
+    },
+    "command": "Run command",
+    "command_approve": "Allow once",
+    "command_background": "Running in background",
+    "command_unknown": "Reply stopped. Command exit is unconfirmed.",
+    "command_denied": "Denied. The command did not run.",
+    "command_preview": "Only an output preview was received.",
+    "command_exit": "Exit code {{code}}"
   },
   "media_part": {
     "video_load_failed": "Failed to load video: {{url}}",

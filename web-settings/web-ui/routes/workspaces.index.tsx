@@ -20,6 +20,7 @@ import {
 import { WorkspaceRemoteDialog } from "@overlay/components/workspace/workspace-remote-dialog";
 import { SharedRuntimeBanner } from "@overlay/components/workspace/workspace-shared-runtime";
 import {
+  WORKSPACE_MODES,
   isWorkspaceSharedRuntime,
   remoteHostBadgeText,
   workspaceApi,
@@ -29,7 +30,6 @@ import {
 } from "@overlay/lib/workspace";
 import type { CodemodeMode, Workspace, WorkspaceMode } from "@overlay/types/workspace";
 
-const MODES: readonly WorkspaceMode[] = ["normal", "book", "minimal"];
 const STORAGE_SOURCES = ["local", "remote"] as const;
 type WorkspaceStorageSource = (typeof STORAGE_SOURCES)[number];
 
@@ -84,6 +84,16 @@ export default function WorkspacesIndexPage() {
     }
   }, [listQuery.isError, listQuery.error, t]);
 
+  const finishCreation = (workspace: Workspace, requested: WorkspaceMode) => {
+    void invalidateWorkspaces();
+    if (requested === "freehand" && workspace.mode !== "freehand") {
+      toast.error(t("freehand.create_mismatch"));
+    } else {
+      toast.success(t("list.created"));
+    }
+    void navigate(`/workspaces/${workspace.id}`);
+  };
+
   const deleteMutation = useMutation({
     mutationFn: (workspaceId: string) => workspaceApi.delete(workspaceId),
   });
@@ -115,16 +125,16 @@ export default function WorkspacesIndexPage() {
           {workspaces.map((workspace) => {
             const sshBadge = remoteHostBadgeText(workspace);
             const statusText = sshBadge ?? t(`status.${workspace.shellStatus}`);
-            const cmMode = workspaceCodemodeMode(workspace);
+            const mode = workspaceMode(workspace);
+            const badge = workspace.modeConflict || workspace.hasConflictingModeFlags
+              ? t("freehand.conflict_badge")
+              : !mode ? t("freehand.unknown") : mode === "normal" ? null : t(`list.mode_badge.${mode}`);
+            const cmMode = !mode || workspace.modeConflict || workspace.hasConflictingModeFlags ? "off" : workspaceCodemodeMode(workspace);
             return (
               <SettingsListCard
                 key={workspace.id}
                 title={workspace.name}
-                description={
-                  workspaceMode(workspace) === "normal"
-                    ? statusText
-                    : `${statusText} · ${t(`list.mode_badge.${workspaceMode(workspace)}`)}`
-                }
+                description={workspace.modeConflict || workspace.hasConflictingModeFlags ? t("freehand.conflict") : undefined}
                 badges={
                   <>
                     <Badge variant={sshBadge || workspace.shellStatus === "READY" ? "default" : "secondary"}>
@@ -137,9 +147,7 @@ export default function WorkspacesIndexPage() {
                           : t("shared_runtime.badge_isolated")}
                       </Badge>
                     ) : null}
-                    {workspaceMode(workspace) === "normal" ? null : (
-                      <Badge variant="outline">{t(`list.mode_badge.${workspaceMode(workspace)}`)}</Badge>
-                    )}
+                    {badge && <Badge variant="outline">{badge}</Badge>}
                     {cmMode !== "off" ? (
                       <Badge variant="secondary">{t(`codemode.badge.${cmMode}`)}</Badge>
                     ) : null}
@@ -207,30 +215,35 @@ export default function WorkspacesIndexPage() {
               </div>
               <p className="text-xs text-muted-foreground">{t(`list.storage_${storageSource}_desc`)}</p>
             </fieldset>
-            <fieldset className="space-y-1">
+            <fieldset className="@container min-w-0 space-y-1">
               <legend className="text-xs text-muted-foreground">{t("list.mode_title")}</legend>
-              <div className="rk-segments grid grid-cols-3 gap-0.5 p-0.5">
-                {MODES.map(value => (
+              <div className="rk-segments grid grid-cols-2 @min-[23rem]:grid-cols-4 gap-0.5 p-0.5">
+                {WORKSPACE_MODES.map(value => (
                   <label key={value} className="cursor-pointer rounded px-2 py-1.5 text-center text-sm has-checked:bg-background has-checked:shadow-sm focus-within:ring-2">
                     <input type="radio" className="sr-only" name="workspace-mode"
-                      checked={mode === value} onChange={() => setMode(value)} />
+                      aria-describedby="workspace-mode-description" checked={mode === value} onChange={() => setMode(value)} />
                     {t(`list.mode.${value}`)}
                   </label>
                 ))}
               </div>
-              <p className="text-xs text-muted-foreground">{t(`list.mode_desc.${mode}`)}</p>
+              <p id="workspace-mode-description" aria-live="polite" className="text-xs text-muted-foreground">
+                {t(`list.mode_desc.${mode}`)}
+                {mode === "freehand" && storageSource === "remote" && <span className="mt-1 block text-foreground">{t("freehand.ssh")}</span>}
+              </p>
             </fieldset>
           </div>
         }
         afterName={
           <div className="space-y-2.5">
-            <div className="flex items-center justify-between gap-3 py-1.5">
-              <div className="min-w-0 space-y-0.5">
-                <p className="text-sm font-medium">{t("codemode.create_switch_title")}</p>
-                <p className="text-xs text-muted-foreground">{t("codemode.create_switch_desc")}</p>
+            {mode !== "freehand" && (
+              <div className="flex items-center justify-between gap-3 py-1.5">
+                <div className="min-w-0 space-y-0.5">
+                  <p className="text-sm font-medium">{t("codemode.create_switch_title")}</p>
+                  <p className="text-xs text-muted-foreground">{t("codemode.create_switch_desc")}</p>
+                </div>
+                <Switch checked={codemodeEnabled} onCheckedChange={setCodemodeEnabled} />
               </div>
-              <Switch checked={codemodeEnabled} onCheckedChange={setCodemodeEnabled} />
-            </div>
+            )}
             {storageSource === "local" && mode !== "book" ? (
               sharedReady ? (
                 <p className="rounded-lg border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
@@ -250,7 +263,7 @@ export default function WorkspacesIndexPage() {
         }
         loading={creating}
         onSubmit={async (name) => {
-          const targetCodemode: CodemodeMode = codemodeEnabled ? "hybrid" : "off";
+          const targetCodemode: CodemodeMode = mode !== "freehand" && codemodeEnabled ? "hybrid" : "off";
           if (storageSource === "remote") {
             setPendingRemoteCreate({
               name: name.trim() || undefined,
@@ -275,13 +288,12 @@ export default function WorkspacesIndexPage() {
                 ? { setupSharedEnv: true, mirror: sharedRuntimeQuery.data?.mirror }
                 : undefined,
             );
-            toast.success(t("list.created"));
+            finishCreation(workspace, mode);
             setCreateOpen(false);
             setMode("normal");
             setStorageSource("local");
             setCodemodeEnabled(false);
             setSetupSharedEnv(false);
-            void navigate(`/workspaces/${workspace.id}`);
           } catch (error) {
             reportSettingsError(error, t("list.create_failed"));
           } finally {
@@ -296,6 +308,7 @@ export default function WorkspacesIndexPage() {
           if (!open) setPendingRemoteCreate(null);
         }}
         title={t("remote.dialog_create_title")}
+        notice={pendingRemoteCreate?.mode === "freehand" ? t("freehand.ssh") : undefined}
         submitLabel={t("remote.create_btn")}
         onSubmit={async (remotePayload) => {
           if (!pendingRemoteCreate) return;
@@ -306,10 +319,8 @@ export default function WorkspacesIndexPage() {
             remotePayload,
             pendingRemoteCreate.codemodeMode,
           );
-          toast.success(t("list.created"));
+          finishCreation(workspace, pendingRemoteCreate.mode);
           setPendingRemoteCreate(null);
-          await invalidateWorkspaces();
-          void navigate(`/workspaces/${workspace.id}`);
         }}
       />
 

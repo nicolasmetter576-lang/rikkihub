@@ -36,6 +36,7 @@ data class WorkspaceSubprocessRequest(
      * env setup so ACP, `!command`, and setup each own a distinct workspace tree).
      */
     val explicitWorkspaceDir: File? = null,
+    val freehandMountIsolation: Boolean = false,
 ) {
     init {
         require(command.isNotEmpty()) { "Subprocess command is required" }

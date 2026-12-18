@@ -74,13 +74,15 @@ POST /mcp: a minimal MCP server (Streamable HTTP, JSON responses) with four tool
 "odd_schema" (root inputSchema type ["object","null"], which
 the official Kotlin SDK 0.15.0 could not decode, failing the whole tools/list).
 GET /v1/models -> one model "mock-chat".
-Every request is appended to mock-requests.jsonl next to this file (for assertions), with the
-Authorization and X-Mock request headers.
+Every POST is appended to mock-requests.jsonl (for assertions) with Authorization and X-Mock.
+mockctl.sh can direct the logs to a dedicated MOCK_RUN_DIR.
 """
 import json, re, socket, struct, sys, time, threading, os
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
 LOG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mock-requests.jsonl")
+INSTANCE = os.urandom(16).hex()
+EMULATOR_URL = f"http://10.0.2.2:{os.environ.get('MOCK_PORT') or 18080}"
 COUNTER = {"n": 0}
 LOCK = threading.Lock()
 RESET_DONE = set()
@@ -423,7 +425,7 @@ SCRIPTS = {
         {"tool": "creator_describe", "args": {"kind": "PROVIDER"}},
         {"tool": "creator_preview_change", "args": {"operations": [
             {"kind": "PROVIDER", "command": "Create", "params": {"fields": {
-                "type": "openai", "name": "Mock relay", "baseUrl": "http://10.0.2.2:18080/v1",
+                "type": "openai", "name": "Mock relay", "baseUrl": EMULATOR_URL + "/v1",
                 "apiKey": "sk-mock-relay-key-123456", "customHeaders": [{"name": "X-Mock", "value": "hdr-secret-1"}]}}},
             {"kind": "MODEL_DEFINITION", "command": "Create", "params": {"providerId": "$0", "fields": {
                 "modelId": "mock-chat", "displayName": "Mock relay chat", "abilities": ["TOOL"]}}}]}},
@@ -523,7 +525,7 @@ SCRIPTS = {
     ],
     # a remote image (GET /tiny.png) for the image-preview save check
     "remote_image": [
-        {"text": "Look: ![tiny](http://10.0.2.2:18080/tiny.png)"},
+        {"text": f"Look: ![tiny]({EMULATOR_URL}/tiny.png)"},
     ],
     # one chart_display call, then a closing text
     "chart_line": [
@@ -1118,6 +1120,7 @@ class Handler(BaseHTTPRequestHandler):
     def _json(self, code, obj):
         body = json.dumps(obj).encode()
         self.send_response(code)
+        self.send_header("X-Mock-Instance", INSTANCE)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -1293,7 +1296,7 @@ class Handler(BaseHTTPRequestHandler):
             if "[[img:emptyb64]]" in str(req.get("prompt", "")):
                 # relay that returns both a url and an empty b64_json (upstream bdb2ddc7)
                 return self._json(200, {"created": int(time.time()),
-                                        "data": [{"url": "http://10.0.2.2:18080/tiny.png", "b64_json": ""}]})
+                                        "data": [{"url": EMULATOR_URL + "/tiny.png", "b64_json": ""}]})
             return self._json(200, {"created": int(time.time()), "data": [{"b64_json": TINY_PNG}]})
         if self.path.rstrip("/").endswith("/responses"):
             return self._responses(n, req)
@@ -1380,15 +1383,18 @@ class Handler(BaseHTTPRequestHandler):
                     call = {"index": k, "id": f"call_{n}_{k}", "type": "function",
                             "function": {"name": call_step["tool"], "arguments": tool_arguments(call_step)}}
                     ev({**base, "choices": [{"index": 0, "delta": {"role": "assistant", "tool_calls": [call]}, "finish_reason": None}]})
-                reset_key = text + "|" + str(tool_rounds(messages))
-                if step.get("reset_once") and reset_key not in RESET_DONE:
+                if step.get("reset_once"):
+                    reset_key = text + "|" + str(tool_rounds(messages))
+                    with LOCK:
+                        reset = reset_key not in RESET_DONE
+                        RESET_DONE.add(reset_key)
                     # hold the complete calls on screen, then RST the socket (no finish chunk, no [DONE])
-                    RESET_DONE.add(reset_key)
-                    time.sleep(float(step["reset_once"]))
-                    self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
-                    self.connection.close()
-                    self.close_connection = True
-                    return
+                    if reset:
+                        time.sleep(float(step["reset_once"]))
+                        self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                        self.connection.close()
+                        self.close_connection = True
+                        return
                 ev({**base, "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}], "usage": mock_usage(messages)})
             elif "tool" in step and step.get("slow_args"):
                 full, size, delay = tool_arguments(step), int(step["slow_args"]["chunk"]), float(step["slow_args"]["delay"])
@@ -1439,6 +1445,98 @@ class Handler(BaseHTTPRequestHandler):
                              "usage": mock_usage(messages)})
 
 
+def control(action, directory, port):
+    import fcntl
+    import select
+    from http.client import HTTPConnection
+    from pathlib import Path
+
+    global LOG
+    root = Path(directory).resolve()
+    pid = root / "mock.pid"
+    if action == "stop" and not root.exists():
+        return
+    root.mkdir(parents=True, exist_ok=True)
+    # Serialize start/stop. The child holds a separate lock for its whole lifetime.
+    command = os.open(root, os.O_RDONLY)
+    fcntl.flock(command, fcntl.LOCK_EX)
+    if pid.is_symlink() or (pid.exists() and pid.stat().st_nlink > 1):
+        sys.exit("Refusing to use a linked mock.pid")
+    if action == "stop":
+        if not pid.exists():
+            return
+        with pid.open("rb") as owner:
+            # Only the server watching this inode exits. Never signal a recycled PID.
+            pid.unlink()
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                try:
+                    fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    return
+                except BlockingIOError:
+                    time.sleep(0.05)
+            sys.exit("Mock did not exit within 5 seconds")
+
+    # A pidfd follows this particular process even if the host later reuses its PID.
+    runner = os.environ.get("MOCK_OWNER_PID")
+    runner_fd = os.pidfd_open(int(runner)) if runner else None
+    # Bind before touching the previous run's files. Another checkout may own the port.
+    server = ThreadingHTTPServer(("127.0.0.1" if runner else "0.0.0.0", port), Handler)
+    with pid.open("a") as owner, server:
+        try:
+            fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            sys.exit("Mock already running in this directory")
+        LOG = root / "mock-requests.jsonl"
+        log = root / "mock.log"
+        archive = root / ".history" / str(time.time_ns())
+        for path in (LOG, log):
+            if path.is_symlink() or path.exists():
+                archive.mkdir(parents=True, exist_ok=True)
+                path.rename(archive / path.name)
+        LOG.touch()
+        child = os.fork()
+        if child == 0:
+            os.close(command)
+            os.setsid()
+            with open(os.devnull) as stdin, log.open("w") as output:
+                os.dup2(stdin.fileno(), 0)
+                os.dup2(output.fileno(), 1)
+                os.dup2(output.fileno(), 2)
+            server.timeout = 0.1
+            while os.fstat(owner.fileno()).st_nlink:
+                if runner_fd is not None and select.select([runner_fd], [], [], 0)[0]:
+                    server.server_close()
+                    pid.unlink(missing_ok=True)
+                    break
+                server.handle_request()
+            return
+
+        server.server_close()
+        conn = HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+        try:
+            owner.truncate(0)
+            owner.write(f"{child}\n")
+            owner.flush()
+            conn.request("GET", "/v1/models")
+            response = conn.getresponse()
+            if (response.status != 200 or response.getheader("X-Mock-Instance") != INSTANCE
+                    or json.load(response)["data"][0]["id"] != "mock-chat"):
+                sys.exit("Mock model not ready")
+            print(INSTANCE, flush=True)
+        except BaseException:
+            pid.unlink(missing_ok=True)
+            raise
+        finally:
+            conn.close()
+
+
 if __name__ == "__main__":
-    port = int(sys.argv[1]) if len(sys.argv) > 1 else 18080
-    ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()
+    if len(sys.argv) > 1 and sys.argv[1] in ("start", "stop"):
+        try:
+            control(sys.argv[1], sys.argv[2], int(sys.argv[3]))
+        except OSError as exc:
+            sys.exit(f"mockctl: {exc}")
+    else:
+        port = int(sys.argv[1]) if len(sys.argv) > 1 else 18080
+        ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()

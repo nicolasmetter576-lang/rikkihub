@@ -212,6 +212,18 @@
     "cancel": "取消"
   },
   "layout": {
+    "tabEntries": "条目列表",
+    "tabMerged": "整篇合并",
+    "tabPreview": "预览",
+    "charCount": "{{p1}} 字",
+    "addShort": "新增",
+    "prevEntry": "上一条",
+    "nextEntry": "下一条",
+    "backToMerged": "返回整篇合并",
+    "mergedEmpty": "暂无已启用的顺序条目",
+    "done": "完成",
+    "role": "角色",
+    "depthSummary": "深度 {{p1}}",
     "hint": "条目按这个顺序发送。灰色的是标记，由应用自动填入（世界书、聊天历史、记忆与工具说明）。",
     "marker": "自动填入",
     "add": "添加提示词条目",

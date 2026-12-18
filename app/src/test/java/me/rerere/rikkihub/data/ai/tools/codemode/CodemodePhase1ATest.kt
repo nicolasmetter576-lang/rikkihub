@@ -95,6 +95,7 @@ class CodemodePhase1ATest {
         override suspend fun setBookPromptLanguage(id: String, language: String, updatedAt: Long) = patch(id, updatedAt) { it.copy(bookPromptLanguage = language) }
         override suspend fun setRemoteEnabled(id: String, enabled: Boolean, updatedAt: Long) = patch(id, updatedAt) { it.copy(remoteEnabled = enabled) }
         override suspend fun setHarnessMinimal(id: String, enabled: Boolean, updatedAt: Long) = patch(id, updatedAt) { it.copy(harnessMinimal = enabled) }
+        override suspend fun setFreehand(id: String, enabled: Boolean, updatedAt: Long) = patch(id, updatedAt) { it.copy(freehand = enabled) }
         override suspend fun setCodemodeMode(id: String, mode: String, updatedAt: Long) = patch(id, updatedAt) { it.copy(codemodeMode = mode) }
         override suspend fun setCodemodeApproval(id: String, approval: String, updatedAt: Long) = patch(id, updatedAt) { it.copy(codemodeApproval = approval) }
         override suspend fun updateLinuxRuntimeId(id: String, runtimeId: String?, updatedAt: Long) = patch(id, updatedAt) { it.copy(linuxRuntimeId = runtimeId) }

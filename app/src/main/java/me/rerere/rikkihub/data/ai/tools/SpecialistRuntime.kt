@@ -183,7 +183,7 @@ internal class SpecialistRuntime(
         }
         val row = workspace
         if (row == null || target == null || !row.filesReady) return unavailable("workspace", collaborationStatus.workspace)
-        if (row.resolvedCodemodeMode == CodemodeMode.ONLY) return unavailable("codemode", collaborationStatus.codemode)
+        if (row.effectiveCodemodeMode == CodemodeMode.ONLY) return unavailable("codemode", collaborationStatus.codemode)
         val linked = if (local) role else roles.singleOrNull { it.libraryPresetId == role.id }
         if (!local && (roles.any { it.libraryPresetId == null && it.key == role.key } ||
                 linked != null && !WorkspaceSubagentPresets.sameExecution(

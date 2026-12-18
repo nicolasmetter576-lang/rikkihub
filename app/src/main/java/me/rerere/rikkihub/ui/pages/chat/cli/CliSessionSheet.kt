@@ -49,6 +49,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -101,6 +102,11 @@ import me.rerere.hugeicons.stroke.Tick02
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.cli.AcpConfigOption
 import me.rerere.rikkihub.data.cli.AcpRuntimeInfo
+import me.rerere.rikkihub.data.ai.tools.isFreehandCommandEnabled
+import me.rerere.rikkihub.data.ai.tools.resolveFreehandBashApproval
+import me.rerere.rikkihub.data.db.entity.WorkspaceMode
+import me.rerere.rikkihub.service.resolveInitialCliSession
+import me.rerere.rikkihub.ui.components.ai.FreehandAgyContext
 import me.rerere.rikkihub.data.cli.AgyContextPreview
 import me.rerere.rikkihub.data.cli.AgyGuardConfig
 import me.rerere.rikkihub.data.cli.AgyGuardConfigStore
@@ -216,6 +222,10 @@ private fun AcpConfigOption.matchesTarget(target: CliInput.Local?): Boolean = wh
     CliInput.Local.EFFORT -> isEffortOption()
     else -> false
 }
+
+internal fun ConversationCliSession.canCompactFreehand(runtime: AcpRuntimeInfo?): Boolean =
+    isFreehandAgy && acpSessionId != null && !needsHistorySeed && hostKey == freehandWorkspaceId &&
+        runtime?.commands?.any { it.name == "compact" } == true
 
 internal fun isOptionTarget(target: CliInput.Local?): Boolean =
     target == CliInput.Local.MODEL || target == CliInput.Local.MODE || target == CliInput.Local.EFFORT
@@ -693,6 +703,10 @@ internal fun CliSessionSheet(
     target: CliInput.Local? = null,
     initialMode: CliSheetMode = defaultCliSheetModeForTarget(target),
     requestId: Int = 0,
+    freehandLocation: String? = null,
+    generationBusy: Boolean = false,
+    onFreehandCompact: (appSummary: Boolean) -> Unit = {},
+    onOpenWorkspace: () -> Unit = {},
 ) {
     val workspaceRepository: WorkspaceRepository = koinInject()
     val agyGuardConfigStore: AgyGuardConfigStore = koinInject()
@@ -707,14 +721,19 @@ internal fun CliSessionSheet(
 
     val catalogSnapshot by catalogStore.catalogs.collectAsState()
     val agents = remember(settings.customCliAgents, settings.builtInCliEnvOverrides) { CliAgent.all(settings) }
-    var installed by remember(workspaceId) { mutableStateOf<Set<String>?>(null) }
+    val boundFreehand = workspace?.mode == WorkspaceMode.FREEHAND && assistant.workspaceId?.toString() == workspace.id
+    val freehandPicker = boundFreehand || conversation.cliSession?.isFreehandAgy == true
+    var installed by remember(workspaceId, workspace?.shellStatus, remoteWorkspace) { mutableStateOf<Set<String>?>(null) }
+    var checkFailed by remember(workspaceId) { mutableStateOf(false) }
     var curlAvailable by remember(workspaceId) { mutableStateOf<Boolean?>(null) }
     var guardConfig by remember(workspaceId) { mutableStateOf(AgyGuardConfig()) }
     var deniedCount by remember(workspaceId) { mutableIntStateOf(0) }
     var wsMainAgents by remember(workspaceId) { mutableStateOf<List<WorkspaceAgentDescriptor>>(emptyList()) }
     var guardRefreshTick by remember { mutableIntStateOf(0) }
 
-    LaunchedEffect(workspaceId, remoteWorkspace, workspaceResolved, usesSharedWorkspace, agents.map { it.executable }, guardRefreshTick) {
+    LaunchedEffect(workspaceId, workspace?.shellStatus, workspace?.toolEnablement, remoteWorkspace, workspaceResolved, usesSharedWorkspace,
+        freehandPicker, agents.map { it.executable }, guardRefreshTick) {
+        checkFailed = false
         if (!workspaceResolved) {
             installed = null
             curlAvailable = null
@@ -723,12 +742,30 @@ internal fun CliSessionSheet(
             installed = emptySet()
             curlAvailable = null
             wsMainAgents = emptyList()
+        } else if (boundFreehand) {
+            installed = null
+            curlAvailable = null
+            if (workspace.shellReady && workspace.isFreehandCommandEnabled()) {
+                val executable = agents.first { it.id == CliAgent.AGY }.executable
+                try {
+                    val dir = workspaceRepository.localWorkspaceDir(workspaceId, createIfMissing = false)
+                    if (dir != null) guardConfig = withContext(Dispatchers.IO) { agyGuardConfigStore.load(dir) }
+                    val present = workspaceRepository.hasInstalledAgy(workspaceId) ||
+                        executable in workspaceRepository.installedExecutables(workspaceId, listOf(executable))
+                    if (present) curlAvailable = workspaceRepository.hasRootfsCurl(workspaceId)
+                    installed = if (present) setOf(executable) else emptySet()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    checkFailed = true
+                }
+            }
         } else {
             installed = runCatching { workspaceRepository.installedExecutables(workspaceId, agents.map { it.executable }.distinct()) }
                 .getOrDefault(emptySet())
             curlAvailable = runCatching { workspaceRepository.hasRootfsCurl(workspaceId) }.getOrNull()
             val wsDir = workspaceRepository.localWorkspaceDir(workspaceId, createIfMissing = false)
-            val filesDir = if (usesSharedWorkspace) null else workspaceRepository.localFilesDir(workspaceId)
+            val filesDir = if (usesSharedWorkspace || freehandPicker) null else workspaceRepository.localFilesDir(workspaceId)
             if (wsDir != null) {
                 guardConfig = withContext(Dispatchers.IO) { agyGuardConfigStore.load(wsDir) }
                 deniedCount = withContext(Dispatchers.IO) { agyGuardConfigStore.readLogs(wsDir).size }
@@ -895,6 +932,7 @@ internal fun CliSessionSheet(
         when {
             live != null && live.busy -> stringResource(R.string.cli_state_running)
             live != null -> stringResource(R.string.cli_state_idle)
+            checkFailed -> stringResource(R.string.freehand_check_failed)
             installed == null -> stringResource(R.string.cli_status_checking)
             agent.executable in installed.orEmpty() -> stringResource(R.string.cli_state_stopped)
             else -> stringResource(R.string.cli_status_missing)
@@ -936,7 +974,7 @@ internal fun CliSessionSheet(
             ) {
                 if (effectiveMode == CliSheetMode.QUICK && cli != null && selected != null && projection != null) {
                     val quickSubtitle = listOfNotNull(
-                        if (usesSharedWorkspace) pureChatLabel else workspace?.name?.takeIf { it.isNotBlank() },
+                        if (usesSharedWorkspace) pureChatLabel else freehandLocation ?: workspace?.name?.takeIf { it.isNotBlank() },
                         liveOrInstallLabel,
                     ).joinToString(" · ")
                     Row(
@@ -1036,7 +1074,9 @@ internal fun CliSessionSheet(
                         }
                     }
                 } else {
-                    val subtitleParts = resolveCockpitSubtitleParts(
+                    val subtitleParts = if (freehandLocation != null) {
+                        listOfNotNull(freehandLocation, liveOrInstallLabel.takeIf { live != null && !remoteWorkspace })
+                    } else resolveCockpitSubtitleParts(
                         remoteWorkspace = remoteWorkspace,
                         workspaceId = workspaceId,
                         usesSharedWorkspace = usesSharedWorkspace,
@@ -1081,7 +1121,7 @@ internal fun CliSessionSheet(
                                         text = subtitleParts.joinToString(" · "),
                                         style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.5.sp, lineHeight = 15.sp),
                                         color = colors.onSurfaceVariant,
-                                        maxLines = 1,
+                                        maxLines = if (freehandPicker) Int.MAX_VALUE else 1,
                                         overflow = TextOverflow.Ellipsis,
                                     )
                                 }
@@ -1095,52 +1135,105 @@ internal fun CliSessionSheet(
                         }
                     }
 
-                    if (remoteWorkspace) {
-                        CliErrorBanner(
-                            message = stringResource(R.string.cli_error_remote_workspace),
-                            showExitButton = cli != null,
-                            onExit = {
-                                if (onExitCliToOrdinaryChat != null) onExitCliToOrdinaryChat()
-                                else onSelectAgent(null)
-                            },
-                        )
-                        return@Column
+                    val effectiveAgyMode = cli?.takeIf { it.agentId == CliAgent.AGY }?.let {
+                        agyProfileStore.resolveEffectiveMode(it, guardConfig, it.usesSharedWorkspace)
                     }
+                    val busy = generationBusy || live?.busy == true
+                    if (freehandPicker || assistant.workspaceId == null && workspaceId == null) {
+                        val agy = agents.first { it.id == CliAgent.AGY }
+                        val reason = when {
+                            remoteWorkspace -> R.string.freehand_ssh_agy
+                            assistant.workspaceId == null -> R.string.freehand_bind_phone
+                            !workspaceResolved -> R.string.cli_status_checking
+                            !boundFreehand -> R.string.freehand_changed
+                            !workspace.isFreehandCommandEnabled() -> R.string.freehand_commands_off
+                            !workspace.shellReady -> R.string.freehand_linux_needed
+                            checkFailed -> R.string.freehand_check_failed
+                            installed == null -> R.string.cli_status_checking
+                            agy.executable !in installed.orEmpty() -> R.string.freehand_agy_missing
+                            !guardConfig.enabled -> R.string.freehand_check_off
+                            curlAvailable == false -> R.string.freehand_curl_needed
+                            else -> null
+                        }
+                        FreehandPicker(
+                            conversation = conversation,
+                            currentName = selected?.name,
+                            mode = effectiveAgyMode,
+                            sameWorkspace = cli?.freehandWorkspaceId == workspace?.id,
+                            busy = busy,
+                            reason = reason,
+                            onSelect = onSelectAgent,
+                            onExit = onExitCliToOrdinaryChat,
+                        )
+                        when (reason) {
+                            null, R.string.cli_status_checking, R.string.freehand_bind_phone -> Unit
+                            R.string.freehand_check_failed -> TextButton(onClick = { guardRefreshTick++ }) {
+                                Text(stringResource(R.string.cli_agy_refresh))
+                            }
+                            R.string.freehand_check_off -> TextButton(onClick = { showAgyGuardSheet = true }) {
+                                Text(stringResource(R.string.cli_agy_guard_entry))
+                            }
+                            R.string.freehand_curl_needed -> TextButton(
+                                enabled = !busy, onClick = { onOpenTerminal(CliAgent.INSTALL_CURL_COMMAND) },
+                            ) { Text(stringResource(R.string.cli_agy_install_curl)) }
+                            R.string.freehand_agy_missing -> TextButton(
+                                enabled = !busy, onClick = { onOpenTerminal(agy.installCommand) },
+                            ) { Text(stringResource(R.string.cli_terminal_install)) }
+                            else -> TextButton(onClick = onOpenWorkspace) { Text(stringResource(R.string.cli_open_workspace)) }
+                        }
+                        if (reason != null || cli == null) return@Column
+                        if (cli.isFreehandAgy && !cli.matchesFreehandWorkspace(assistant, workspace)) return@Column
+                    } else {
+                        if (assistant.workspaceId == null) {
+                            Text(stringResource(R.string.freehand_bind_phone), style = MaterialTheme.typography.bodySmall)
+                        }
+                        if (remoteWorkspace) {
+                            CliErrorBanner(
+                                message = stringResource(R.string.cli_error_remote_workspace),
+                                showExitButton = cli != null,
+                                onExit = {
+                                    if (onExitCliToOrdinaryChat != null) onExitCliToOrdinaryChat()
+                                    else onSelectAgent(null)
+                                },
+                            )
+                            return@Column
+                        }
 
-                    if (workspaceId == null) {
-                        CliErrorBanner(
-                            message = stringResource(R.string.cli_error_no_workspace),
-                            showExitButton = cli != null,
-                            onExit = {
-                                if (conversation.messageNodes.isNotEmpty() && onExitCliToOrdinaryChat != null) {
-                                    onExitCliToOrdinaryChat()
-                                } else {
-                                    onSelectAgent(null)
-                                }
-                            },
+                        if (workspaceId == null) {
+                            CliErrorBanner(
+                                message = stringResource(R.string.cli_error_no_workspace),
+                                showExitButton = cli != null,
+                                onExit = {
+                                    if (conversation.messageNodes.isNotEmpty() && onExitCliToOrdinaryChat != null) {
+                                        onExitCliToOrdinaryChat()
+                                    } else {
+                                        onSelectAgent(null)
+                                    }
+                                },
+                            )
+                        }
+
+                        val hasHistory = conversation.messageNodes.isNotEmpty()
+                        if (hasHistory) {
+                            Text(
+                                text = stringResource(R.string.cli_new_chat_hint),
+                                style = MaterialTheme.typography.labelSmall.copy(lineHeight = 14.sp),
+                                color = colors.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 4.dp),
+                            )
+                        }
+
+                        CliEnginePicker(
+                            agents = agents,
+                            cli = cli,
+                            selected = selected,
+                            installed = installed,
+                            live = live,
+                            workspaceId = workspaceId,
+                            hasHistory = hasHistory,
+                            onSelectAgent = onSelectAgent,
                         )
                     }
-
-                    val hasHistory = conversation.messageNodes.isNotEmpty()
-                    if (hasHistory) {
-                        Text(
-                            text = stringResource(R.string.cli_new_chat_hint),
-                            style = MaterialTheme.typography.labelSmall.copy(lineHeight = 14.sp),
-                            color = colors.onSurfaceVariant,
-                            modifier = Modifier.padding(horizontal = 4.dp),
-                        )
-                    }
-
-                    CliEnginePicker(
-                        agents = agents,
-                        cli = cli,
-                        selected = selected,
-                        installed = installed,
-                        live = live,
-                        workspaceId = workspaceId,
-                        hasHistory = hasHistory,
-                        onSelectAgent = onSelectAgent,
-                    )
 
                     if (cli != null && selected == null) {
                         CliErrorBanner(
@@ -1271,19 +1364,28 @@ internal fun CliSessionSheet(
                         CardGroup(
                             title = { Text(stringResource(R.string.cli_section_runtime_safety)) },
                         ) {
-                            formItem {
-                                CliPermissionSelector(
-                                    mode = cli.permissionMode,
-                                    onSelect = onPermissionMode,
-                                )
+                            if (cli.isFreehandAgy && workspace != null) {
+                                val required = resolveFreehandBashApproval(workspace.toolApprovalOverrides())
+                                switchItem(
+                                    checked = cli.commandNeedsApproval(workspace),
+                                    enabled = !required && !busy,
+                                    onCheckedChange = { onPermissionMode(if (it) CliPermissionMode.ASK else CliPermissionMode.AUTO) },
+                                    supportingContent = if (required) ({ Text(stringResource(R.string.freehand_workspace_requires)) }) else null,
+                                ) { Text(stringResource(R.string.freehand_ask)) }
+                                item(
+                                    onClick = { showAgyGuardSheet = true },
+                                    modifier = Modifier.testTag("cli_agy_open_guard"),
+                                ) { Text(stringResource(R.string.cli_agy_tab_preview)) }
+                            } else {
+                                formItem {
+                                    CliPermissionSelector(
+                                        mode = cli.permissionMode,
+                                        onSelect = onPermissionMode,
+                                    )
+                                }
                             }
 
-                            if (selected.id == CliAgent.AGY && workspaceId != null) {
-                                val effectiveAgyMode = agyProfileStore.resolveEffectiveMode(
-                                    cliSession = cli,
-                                    guardConfig = guardConfig,
-                                    usesSharedWorkspace = usesSharedWorkspace,
-                                )
+                            if (effectiveAgyMode != null && workspaceId != null && !freehandPicker) {
                                 formItem(
                                     headlineContent = { Text(stringResource(R.string.cli_agy_profile_mode)) },
                                 ) {
@@ -1383,15 +1485,38 @@ internal fun CliSessionSheet(
                             }
                         }
 
+                        if (effectiveAgyMode == AgyProfileMode.FREEHAND) {
+                            FreehandAgyContext(
+                                busy = busy,
+                                onCompact = if (cli.canCompactFreehand(runtime)) ({ onFreehandCompact(false) }) else null,
+                                onSummary = { onFreehandCompact(true) },
+                            )
+                        }
+
                         // CardGroup 3: Session control
                         CardGroup(
                             title = { Text(stringResource(R.string.cli_section_session_control)) },
                         ) {
-                            switchItem(
-                                checked = assistant.defaultCliAgentId == cli.agentId,
-                                onCheckedChange = onAssistantDefault,
-                            ) {
-                                Text(stringResource(R.string.cli_default_for_assistant))
+                            if (cli.isFreehandAgy) {
+                                val initial = resolveInitialCliSession(
+                                    override = null,
+                                    assistant = assistant,
+                                    workspace = workspace,
+                                    agyDefaultProfileMode = guardConfig.defaultMode,
+                                )
+                                switchItem(
+                                    checked = initial?.isFreehandAgy == true,
+                                    onCheckedChange = onAssistantDefault,
+                                    supportingContent = {
+                                        Text(stringResource(if (cli.permissionMode == CliPermissionMode.AUTO)
+                                            R.string.freehand_default_auto else R.string.freehand_default_hint))
+                                    },
+                                ) { Text(stringResource(R.string.freehand_default)) }
+                            } else if (!freehandPicker) {
+                                switchItem(
+                                    checked = assistant.defaultCliAgentId == cli.agentId,
+                                    onCheckedChange = onAssistantDefault,
+                                ) { Text(stringResource(R.string.cli_default_for_assistant)) }
                             }
                             item(
                                 modifier = if (target == CliInput.Local.RESTART) {
@@ -1540,6 +1665,7 @@ internal fun CliSessionSheet(
             me.rerere.workspace.WorkspaceFilesScope.normalize(conversation.workspaceCwd)
         } else null
         AgyGuardSheet(
+            freehand = cli?.isFreehandAgy == true && guardConfig.enabled,
             conversationId = conversation.id,
             workspaceId = workspaceId,
             workspace = workspace,
@@ -1559,6 +1685,71 @@ internal fun CliSessionSheet(
             onLoadStepDetail = onLoadAgyTraceDetail,
             onRunSelfTest = onRunAgySelfTest,
         )
+    }
+}
+
+@Composable
+private fun FreehandPicker(
+    conversation: Conversation,
+    currentName: String?,
+    mode: AgyProfileMode?,
+    sameWorkspace: Boolean,
+    busy: Boolean,
+    reason: Int?,
+    onSelect: (String?) -> Unit,
+    onExit: (() -> Unit)?,
+) {
+    val cli = conversation.cliSession
+    val history = conversation.messageNodes.isNotEmpty()
+    val selected = cli?.isFreehandAgy == true && sameWorkspace
+    val colors = MaterialTheme.colorScheme
+    if (cli != null && !selected) {
+        val identity = when (mode) {
+            AgyProfileMode.RAW_AGY -> stringResource(R.string.freehand_agy_original)
+            AgyProfileMode.NATIVE_ALIGNED -> stringResource(R.string.freehand_agy_aligned)
+            AgyProfileMode.WORKSPACE_AGENT -> stringResource(R.string.cli_agy_mode_workspace)
+            AgyProfileMode.FREEHAND -> "Antigravity · Freehand"
+            null -> currentName ?: cli.agentId
+        }
+        Text(stringResource(R.string.freehand_current, identity), style = MaterialTheme.typography.labelLarge)
+    }
+    for (agent in listOf(null, CliAgent.AGY)) {
+        val ordinary = agent == null
+        val checked = if (ordinary) cli == null else selected
+        val enabled = !busy && (ordinary || reason == null)
+        val title = if (ordinary) {
+            stringResource(if (history && !checked) R.string.freehand_new_ordinary else R.string.freehand_ordinary)
+        } else "Antigravity"
+        val detail = when {
+            ordinary -> R.string.freehand_app_model
+            reason != null -> reason
+            history && !checked -> R.string.freehand_new_agy
+            else -> R.string.freehand_agy_context
+        }
+        Row(
+            Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                .testTag(if (ordinary) "cli_agent_off" else "cli_agent_agy")
+                .selectable(checked, enabled = enabled, role = Role.RadioButton) { if (!checked) onSelect(agent) }
+                .padding(horizontal = 4.dp, vertical = 5.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            RadioButton(selected = checked, onClick = null, enabled = enabled)
+            Column(Modifier.weight(1f)) {
+                Text(title, style = MaterialTheme.typography.titleSmall)
+                Text(stringResource(detail), style = MaterialTheme.typography.bodySmall,
+                    color = if (!ordinary && reason != null) colors.error else colors.onSurfaceVariant)
+            }
+        }
+    }
+    if (busy || history) {
+        Text(stringResource(if (busy) R.string.cli_choice_busy else R.string.freehand_new_hint),
+            style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+    }
+    if (history && cli != null && onExit != null) {
+        TextButton(onClick = onExit, enabled = !busy, modifier = Modifier.testTag("cli_exit_ordinary_chat")) {
+            Text(stringResource(R.string.freehand_exit_here))
+        }
     }
 }
 

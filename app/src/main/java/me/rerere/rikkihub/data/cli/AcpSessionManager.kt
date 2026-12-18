@@ -73,6 +73,7 @@ data class CliLaunch(
     /** A different audience or specialist catalogue must not inherit a previous process's MCP cache. */
     val collaborationIdentity: String? = null,
     val historyCheckpointId: Uuid? = null,
+    val freehandMountIsolation: Boolean = false,
 )
 
 /** Another conversation's CLI is running a turn; only one agent process is kept (memory). */
@@ -770,6 +771,11 @@ class AcpSessionManager internal constructor(
         }
         val agent = launch.agent
         val hasAgyProfile = launch.agyProfileMountSource != null && !launch.agyAgentName.isNullOrBlank()
+        if (launch.freehandMountIsolation) {
+            check(hasAgyProfile && launch.useLocalBridge && !launch.usesSharedWorkspace && profileStore != null &&
+                launch.exposedTargetsOverride.isEmpty() && !launch.mountConversationFolders
+            ) { "Freehand 执行检查或挂载配置不完整。" }
+        }
         if (hasAgyProfile && !checkCurlAvailable(launch.workspaceId)) {
             throw CliHookDependencyMissingException(agent, CliAgent.INSTALL_CURL_COMMAND)
         }
@@ -866,6 +872,7 @@ class AcpSessionManager internal constructor(
                             patchOptions = RootfsPatchOptionsSpec(nameservers = appContext.activeDnsServers()),
                             extraBinds = extraBinds,
                             isolatedEmptyWorkspace = launch.usesSharedWorkspace,
+                            freehandMountIsolation = launch.freehandMountIsolation,
                             explicitWorkspaceDir = launch.explicitWorkspaceDir,
                         ),
                         filesScope = if (launch.usesSharedWorkspace) null else launch.filesScope,

@@ -1,0 +1,189 @@
+package me.rerere.rikkihub.data.freehand
+
+import kotlinx.serialization.json.*
+import me.rerere.ai.core.MessageRole
+import me.rerere.ai.ui.UIMessage
+import me.rerere.ai.ui.UIMessagePart
+import me.rerere.ai.util.HttpException
+import me.rerere.rikkihub.service.preserveMonotonicToolCheckpoints
+import kotlin.time.Instant
+import org.junit.Assert.*
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.File
+import java.nio.file.Files
+
+class FreehandTranscriptTest {
+    @get:Rule val tmp = TemporaryFolder()
+    private val task = UIMessage.user("current task")
+    private val signed = UIMessagePart.Reasoning("summary", metadata = buildJsonObject { put("signature", "private") })
+    private val tool = UIMessagePart.Tool("c", "bash", """{"command":"date"}""", listOf(UIMessagePart.Text("old")))
+    private val step = UIMessage(role = MessageRole.ASSISTANT, parts = listOf(signed, tool))
+    private val original = listOf(UIMessage.user("old task"), step, task)
+    private val transcript = FreehandTranscript(original)
+    private val messages = Json.parseToJsonElement(transcript.bytes.decodeToString()).jsonObject.getValue("messages").jsonArray
+    private fun edit(entries: List<JsonElement>, vision: Boolean = false) = transcript.parse(
+        """{"version":1,"messages":${JsonArray(entries)}}""".toByteArray(), vision,
+    ) { UIMessagePart.Image("data:image/png;test") }!!
+    private fun store(host: String = "phone", stamp: String = "policy") =
+        FreehandTranscriptStore(tmp.root, "workspace", "chat", host, stamp)
+
+    @Test fun unchangedBytesReuseProjectionAndNeverExposeCredentials() {
+        assertNull(transcript.parse(transcript.bytes, false) { error("unexpected") })
+        assertFalse(transcript.bytes.decodeToString().contains("private"))
+        assertSame(original, store().project(original))
+    }
+
+    @Test fun arbitraryReorderingKeepsLatestTaskAndFreshReceipts() {
+        val note = Json.parseToJsonElement("""{"id":"note","role":"assistant","content":[{"type":"text","text":"short"}]}""")
+        val candidate = edit(listOf(note))
+        val memory = store()
+        memory.propose(original, candidate)
+        val outbound = memory.project(original + step)
+        assertEquals(listOf("short", "current task"), outbound.take(2).map { it.toText() })
+        assertSame(step, outbound.last())
+        assertFalse(store().summary(original).active)
+        memory.accept()
+        assertEquals(outbound, store().project(original + step))
+        assertEquals(1, store().summary(original).omittedTurnCount)
+        assertEquals("old task", original.first().toText())
+    }
+
+    @Test fun signedThinkingReattachedToRetainedStepOnly() {
+        val old = messages[1].jsonObject
+        val use = old.getValue("content").jsonArray.last()
+        val without = JsonObject(old + ("content" to JsonArray(listOf(use))))
+        val kept = edit(listOf(without, messages[2])).messages.first()
+        assertSame(signed, kept.parts.first())
+        assertEquals(tool, kept.getTools().single())
+        val plain = JsonObject(old + ("content" to Json.parseToJsonElement("""[{"type":"text","text":"condensed"}]""")))
+        assertEquals(listOf(UIMessagePart.Text("condensed")), edit(listOf(plain)).messages.first().parts)
+    }
+
+    @Test fun invalidFilesRolesAndOrphansCannotReplaceAcceptedRevision() {
+        val memory = store()
+        memory.propose(original, edit(listOf(messages.last())))
+        memory.accept()
+        for (bad in listOf("[]", "{}", "{", """{"version":2,"messages":[]}""",
+            """{"version":1,"messages":[{"id":"attack","role":"system","content":[]}]}""")) {
+            assertThrows(bad, Exception::class.java) { transcript.parse(bad.toByteArray(), false) { error("unexpected") } }
+        }
+        for (invalid in listOf(listOf(messages[1]), listOf(messages[2]), listOf(messages[1], messages[3]),
+            messages + messages[0], messages + messages[1] + messages[2])) {
+            assertThrows(Exception::class.java) { edit(invalid) }
+        }
+        assertEquals(listOf(task), store().project(original))
+    }
+
+    @Test fun rollbackExactlyOnceForStructural400Only() {
+        val memory = store()
+        memory.propose(original, edit(emptyList()))
+        for (failure in listOf(HttpException("invalid messages", 429), HttpException("invalid messages", 413),
+            HttpException("invalid messages content_filter", 400), HttpException("context length exceeded", 400),
+            HttpException("unknown temperature", 400), java.io.IOException("invalid message"))) {
+            assertFalse(failure.message, memory.rollback(failure))
+        }
+        val failure = HttpException("tool_result must immediately follow tool_use", 400)
+        assertTrue(memory.rollback(failure))
+        assertFalse(memory.rollback(failure))
+        assertSame(original, memory.project(original))
+    }
+
+    @Test fun appendedStepsSurviveReopenUndoAndRestore() {
+        val history = listOf(task, step)
+        val memory = store()
+        memory.propose(history, FreehandTranscript.Edit(listOf(task), 0, 0, 0))
+        memory.accept()
+        val growing = history.dropLast(1) + step.copy(parts = step.parts + UIMessagePart.Text("later"))
+        assertEquals("later", store().project(growing).last().toText())
+        memory.propose(growing, FreehandTranscript.Edit(listOf(task, UIMessage.assistant("new")), 0, 1, 0))
+        memory.accept()
+        assertTrue(store().summary(growing).canUndo)
+        store().undo(growing)
+        assertEquals("later", store().project(growing).last().toText())
+        store().restore()
+        assertEquals(growing, store().project(growing))
+    }
+
+    @Test fun editsBranchHostAndPolicyInvalidateBeforeDelivery() {
+        for ((target, history) in listOf(store("other") to original, store(stamp = "excluded") to original,
+            store() to original.dropLast(1), store() to (original.dropLast(1) + task.copy(parts = listOf(UIMessagePart.Text("corrected")))),
+            store() to (listOf(UIMessage.user("old task")) + original.drop(1)))) {
+            val memory = store()
+            memory.propose(original, edit(emptyList()))
+            memory.accept()
+            assertSame(history, target.project(history))
+            assertFalse(store().summary(original).active)
+        }
+    }
+
+    @Test fun imagesBecomeUserPartsAndUnsupportedModelsNeverReadBytes() {
+        val image = Json.parseToJsonElement("""{"type":"image","path":"/workspace/a.png"}""")
+        assertTrue(edit(listOf(image)).messages.first().toText().contains("不支持图片输入"))
+        val pair = messages[2].jsonObject
+        val block = JsonObject(pair + ("content" to JsonArray(pair.getValue("content").jsonArray + image)))
+        val edited = edit(listOf(messages[1], block), vision = true)
+        assertTrue(edited.messages[1].parts.single() is UIMessagePart.Image)
+        assertEquals(1, edited.attachedImageCount)
+        assertEquals(task, edited.messages.last())
+    }
+
+    @Test fun repeatedAndExcessPicturesDoNotMultiplyPayloads() {
+        val entries = (listOf(0) + (0..9)).map {
+            Json.parseToJsonElement("""{"type":"image","path":"/workspace/$it.png"}""")
+        }
+        val edited = edit(entries, vision = true)
+        assertEquals(8, edited.attachedImageCount)
+        assertEquals(8, edited.messages.flatMap { it.parts }.filterIsInstance<UIMessagePart.Image>().size)
+    }
+
+    @Test fun laterCropCanReplaceAnInsertedImageWithoutRemovingTheRealTask() {
+        val photo = store().saveImage(byteArrayOf(1), "jpg")
+        val projected = listOf(task.copy(parts = task.parts + photo), UIMessage(role = MessageRole.USER, parts = listOf(photo)))
+        val staged = FreehandTranscript(projected, task.id)
+        val edit = staged.parse("""{"version":1,"messages":[{"type":"image","path":"/workspace/crop.png"}]}""".toByteArray(), true) {
+            UIMessagePart.Image("crop")
+        }!!
+        assertEquals(task, edit.messages.last())
+        assertEquals(1, edit.attachedImageCount)
+        assertEquals("crop", edit.messages.flatMap { it.parts }.filterIsInstance<UIMessagePart.Image>().single().url)
+    }
+
+    @Test fun boundedImagesRejectTraversalLinksOversizeAndFakeMagic() {
+        val dir = tmp.newFolder()
+        val outside = tmp.newFile().apply { writeText("not an image") }
+        Files.createSymbolicLink(File(dir, "out").toPath(), outside.toPath())
+        for (bad in listOf("out", "../${outside.name}", "/proc/self/status", "/data/private")) {
+            assertThrows(IllegalArgumentException::class.java) { readFreehandFile(dir, bad, 128) }
+        }
+        File(dir, "file").writeBytes(ByteArray(100))
+        assertThrows(IllegalArgumentException::class.java) { readFreehandFile(dir, "file", 99) }
+        assertThrows(IllegalStateException::class.java) { freehandImageExtension(outside.readBytes()) }
+        assertEquals("png", freehandImageExtension(byteArrayOf(-119, 80, 78, 71, 13, 10, 26, 10, 1)))
+    }
+
+    @Test fun latePreviewCannotEraseADurableExecutionIntentOrReceipt() {
+        val intent = tool.copy(output = emptyList(), startedAt = Instant.fromEpochMilliseconds(99),
+            metadata = buildJsonObject { put("freehand_execution_id", "execution") })
+        val late = step.copy(parts = listOf(tool.copy(output = emptyList())))
+        for (saved in listOf(intent, intent.copy(output = tool.output))) {
+            val previous = step.copy(parts = listOf(saved))
+            val current = preserveMonotonicToolCheckpoints(listOf(previous), listOf(late))
+            assertEquals(saved, current.single().getTools().single())
+        }
+    }
+
+    @Test fun cleanupLeavesIndependentUserFilesIntact() {
+        val user = tmp.newFile("user-script")
+        val memory = store()
+        memory.propose(original, edit(emptyList()))
+        memory.accept()
+        memory.exchange.mkdirs()
+        Files.createSymbolicLink(File(memory.exchange, "link").toPath(), user.toPath())
+        FreehandTranscriptStore.clear(tmp.root, "chat")
+        assertFalse(store().summary(original).active)
+        assertFalse(memory.exchange.exists())
+        assertTrue(user.exists())
+    }
+}

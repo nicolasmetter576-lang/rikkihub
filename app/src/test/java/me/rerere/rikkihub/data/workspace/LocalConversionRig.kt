@@ -157,6 +157,8 @@ internal class LocalConversionRig(base: File) : AutoCloseable {
         override suspend fun setRemoteEnabled(id: String, enabled: Boolean, updatedAt: Long) =
             patch(id) { it.copy(remoteEnabled = enabled, updatedAt = updatedAt) }
         override suspend fun setHarnessMinimal(id: String, enabled: Boolean, updatedAt: Long) = 0
+        override suspend fun setFreehand(id: String, enabled: Boolean, updatedAt: Long): Int =
+            patch(id) { it.copy(freehand = enabled, updatedAt = updatedAt) }
         override suspend fun setCodemodeMode(id: String, mode: String, updatedAt: Long) = 0
         override suspend fun setCodemodeApproval(id: String, approval: String, updatedAt: Long) = 0
         override suspend fun updateLinuxRuntimeId(id: String, runtimeId: String?, updatedAt: Long) = 0

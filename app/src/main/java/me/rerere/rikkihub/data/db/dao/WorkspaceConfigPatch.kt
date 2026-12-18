@@ -31,6 +31,7 @@ data class WorkspaceConfigPatch(
     val bookPromptLanguage: String? = null,
     val remoteEnabled: Boolean? = null,
     val harnessMinimal: Boolean? = null,
+    val freehand: Boolean? = null,
     val codemodeMode: String? = null,
     val codemodeApproval: String? = null,
     val hasLinuxRuntimeId: Boolean = false,
@@ -44,7 +45,7 @@ data class WorkspaceConfigPatch(
             firstMessageFileSnapshotDepth != null ||
             toolApprovals != null || toolEnablement != null || subagentPresets != null ||
             bookMode != null || bookPromptLanguage != null || remoteEnabled != null ||
-            harnessMinimal != null || codemodeMode != null || codemodeApproval != null ||
+            harnessMinimal != null || freehand != null || codemodeMode != null || codemodeApproval != null ||
             hasLinuxRuntimeId
 
     companion object {
@@ -71,6 +72,7 @@ data class WorkspaceConfigPatch(
                 bookPromptLanguage = to.bookPromptLanguage.takeIf { it != from.bookPromptLanguage },
                 remoteEnabled = to.remoteEnabled.takeIf { it != from.remoteEnabled },
                 harnessMinimal = to.harnessMinimal.takeIf { it != from.harnessMinimal },
+                freehand = to.freehand.takeIf { it != from.freehand },
                 codemodeMode = to.codemodeMode.takeIf { it != from.codemodeMode },
                 codemodeApproval = to.codemodeApproval.takeIf { it != from.codemodeApproval },
                 hasLinuxRuntimeId = to.linuxRuntimeId != from.linuxRuntimeId,

@@ -1,7 +1,8 @@
 import { diceResultsOfParts } from "@overlay/lib/dice";
 import { requestWorkspaceEditorLeave } from "@overlay/components/workspace/use-workspace-editor-session";
 import * as React from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { workspaceApi, workspaceQueryKeys } from "@overlay/lib/workspace";
 
 import { useLocation, useNavigate, useParams } from "react-router";
 import { useStickToBottomContext } from "use-stick-to-bottom";
@@ -93,6 +94,9 @@ import { getAssistantDisplayName, getModelDisplayName } from "~/lib/display";
 import {
   EVENT_CLI_RUNTIME,
   cliCompactInput,
+  cliExpectations,
+  isFreehandAgy,
+  selectsFreehand,
   parseCliInput,
   cliOptionGroups,
   fetchCliChoices,
@@ -497,6 +501,7 @@ function useDraftInputController({
   routeId,
   currentAssistantId,
   expectedCliAgentId,
+  expectedFreehand,
   onCliConflict,
   homeDraftId,
   editKey,
@@ -510,6 +515,7 @@ function useDraftInputController({
   routeId?: string;
   currentAssistantId: string | null;
   expectedCliAgentId: string;
+  expectedFreehand: boolean;
   onCliConflict: () => void;
   homeDraftId: string;
   editKey?: string;
@@ -592,13 +598,14 @@ function useDraftInputController({
         answer,
         previewToken,
         expectedCliAgentId,
+        expectedFreehand,
         ...(!activeId && currentAssistantId ? { expectedAssistantId: currentAssistantId } : {}),
         ...(!activeId && submitted.title ? { initialTitle: submitted.title } : {}),
         ...(!activeId && folderId ? { folderId } : {}),
         ...(!activeId && useConversationPromptInjection
           ? store.getPromptInjectionIds(draftKey)
           : {}),
-      } satisfies SendMessageRequest).catch(error => {
+      } satisfies SendMessageRequest & { expectedFreehand: boolean }).catch(error => {
         if (error instanceof ApiError && error.errorCode === "ASSISTANT_CHANGED") {
           throw new Error(i18n.t("page:conversations.assistant_changed"));
         }
@@ -645,6 +652,7 @@ function useDraftInputController({
       draftKey,
       editKey,
       expectedCliAgentId,
+      expectedFreehand,
       onCliConflict,
       folderId,
       navigate,
@@ -774,12 +782,15 @@ export function CliSessionBadge({
   const agentName = resolveCliAgentName(cliSession.agentId, customCliAgents);
   const isBuiltinAgy = cliSession.agentId === "builtin:agy";
   const effectiveProfileMode: AgyProfileMode =
-    snapshot?.effectiveProfileMode ?? cliSession.profileMode ??
+    snapshot?.effectiveProfileMode ?? (isFreehandAgy(cliSession) ? "freehand" : cliSession.profileMode) ??
     (!cliSession.usesSharedWorkspace && cliSession.acpSessionId ? "raw_agy" : "native_aligned");
   const modelId = cliSession.modelId?.trim() || cliSession.configValues?.model?.trim() || null;
   const modeId = cliSession.modeId?.trim() || cliSession.configValues?.mode?.trim() || null;
   const permissionMode = normalizeCliPermissionMode(cliSession.permissionMode);
-  const summary = formatCliSessionSummary(cliSession, customCliAgents);
+  const summary = formatCliSessionSummary(
+    effectiveProfileMode === "freehand" ? { ...cliSession, profileMode: "freehand" } : cliSession,
+    customCliAgents,
+  );
   const interactive = Boolean(conversationId);
   const readonlyHint = t("conversations.cli.readonly_hint");
   const titleText = interactive
@@ -797,7 +808,8 @@ export function CliSessionBadge({
         await fn();
         onRefresh?.();
       } catch (err) {
-        const message = extractErrorMessage(err, t("conversations.cli.control_failed"));
+        const message = err instanceof ApiError && err.code === 409
+          ? t("conversations.cli.picker_changed") : extractErrorMessage(err, t("conversations.cli.control_failed"));
         if (err instanceof ApiError && err.code === 409) onRefresh?.();
         setLocalError(message);
         onControlError?.(message);
@@ -814,17 +826,17 @@ export function CliSessionBadge({
       if (!conversationId) return;
       if ((nextMode === "auto" ? "AUTO" : "ASK") === permissionMode) return;
       void runControl("permission", () =>
-        updateConversationCli(conversationId, { permissionMode: nextMode, expectedRevision: snapshot?.revision ?? undefined }),
+        updateConversationCli(conversationId, { expectedFreehand: effectiveProfileMode === "freehand", permissionMode: nextMode, expectedRevision: snapshot?.revision ?? undefined }),
       );
     },
-    [conversationId, permissionMode, runControl, snapshot?.revision],
+    [conversationId, permissionMode, effectiveProfileMode, runControl, snapshot?.revision],
   );
 
   const handleProfileModeChange = React.useCallback(
     (nextMode: AgyProfileMode) => {
       if (!conversationId || nextMode === effectiveProfileMode) return;
       void runControl("profile", async () => {
-        await updateConversationCli(conversationId, { profileMode: nextMode, expectedRevision: snapshot?.revision ?? undefined });
+        await updateConversationCli(conversationId, { expectedFreehand: effectiveProfileMode === "freehand", profileMode: nextMode, expectedRevision: snapshot?.revision ?? undefined });
         setPreviewData(null);
       });
     },
@@ -924,9 +936,9 @@ export function CliSessionBadge({
             ) : null}
             <dt className="text-muted-foreground">{t("conversations.cli.permission")}</dt>
             <dd className="text-foreground">
-              {permissionMode === "AUTO"
-                ? t("conversations.cli.permission_auto")
-                : t("conversations.cli.permission_ask")}
+              {effectiveProfileMode === "freehand"
+                ? t(permissionMode === "AUTO" ? "conversations.cli.freehand_auto" : "conversations.cli.freehand_ask")
+                : t(permissionMode === "AUTO" ? "conversations.cli.permission_auto" : "conversations.cli.permission_ask")}
             </dd>
           </dl>
           {interactive && snapshot?.optionControl && (
@@ -988,18 +1000,27 @@ export function CliSessionBadge({
               </span>
             </div>
           )}
+          {effectiveProfileMode === "freehand" && (
+            <div className="space-y-1 border-t pt-2">
+              <p>{t("context.freehand.managed")}</p>
+              {!snapshot?.compactSupported && <p className="text-muted-foreground">{t("context.freehand.no_compact")}</p>}
+              <Button size="xs" variant="outline" onClick={() => { setOpen(false); onRecords?.(); }}>
+                {t("context.title")}
+              </Button>
+            </div>
+          )}
           {snapshot?.compactSupported && onCompact && <div className="space-y-1.5 border-t pt-2">
-            <p className="text-muted-foreground">{t(effectiveProfileMode === "raw_agy"
+            <p className="text-muted-foreground">{t(effectiveProfileMode === "raw_agy" || effectiveProfileMode === "freehand"
               ? "conversations.cli.compact_native" : "conversations.cli.compact_managed")}</p>
             <div className="flex flex-wrap gap-1">
               <Button size="xs" disabled={controlsDisabled} onClick={() => void runControl("compact", () => onCompact(false))}>
                 {t("conversations.cli.compact")}
               </Button>
-              {effectiveProfileMode !== "raw_agy" && <Button variant="outline" size="xs" disabled={controlsDisabled}
+              {effectiveProfileMode !== "raw_agy" && effectiveProfileMode !== "freehand" && <Button variant="outline" size="xs" disabled={controlsDisabled}
                 onClick={() => void runControl("compact", () => onCompact(true))}>{t("conversations.cli.compact_review")}</Button>}
-              <Button size="xs" variant="ghost" onClick={() => { setOpen(false); onRecords?.(); }}>
+              {effectiveProfileMode !== "freehand" && <Button size="xs" variant="ghost" onClick={() => { setOpen(false); onRecords?.(); }}>
                 {t("conversations.cli.records")}
-              </Button>
+              </Button>}
             </div>
           </div>}
           {cliSession.usesSharedWorkspace ? (
@@ -1012,7 +1033,7 @@ export function CliSessionBadge({
           ) : null}
           {interactive ? (
             <div className="space-y-2 border-t pt-2">
-              <div className="flex items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="text-muted-foreground">{t("conversations.cli.permission")}</span>
                 <div className="inline-flex rounded-md border bg-muted/40 p-0.5">
                   <Button
@@ -1024,7 +1045,7 @@ export function CliSessionBadge({
                     onClick={() => handlePermissionChange("ask")}
                     className="h-6 px-2 text-[11px]"
                   >
-                    {t("conversations.cli.permission_switch_ask")}
+                    {t(effectiveProfileMode === "freehand" ? "conversations.cli.freehand_ask" : "conversations.cli.permission_switch_ask")}
                   </Button>
                   <Button
                     type="button"
@@ -1035,40 +1056,42 @@ export function CliSessionBadge({
                     onClick={() => handlePermissionChange("auto")}
                     className="h-6 px-2 text-[11px]"
                   >
-                    {t("conversations.cli.permission_switch_auto")}
+                    {t(effectiveProfileMode === "freehand" ? "conversations.cli.freehand_auto" : "conversations.cli.permission_switch_auto")}
                   </Button>
                 </div>
               </div>
               {isBuiltinAgy ? (
                 <div className="space-y-1.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-muted-foreground">
-                      {t("conversations.cli.profile_mode")}
-                    </span>
-                    <div className="inline-flex rounded-md border bg-muted/40 p-0.5">
-                      {(
-                        [
-                          ["native_aligned", t("conversations.cli.profile_native")],
-                          ["workspace_agent", t("conversations.cli.profile_workspace")],
-                          ["raw_agy", t("conversations.cli.profile_raw")],
-                        ] as const
-                      ).filter(([modeKey]) => !cliSession.usesSharedWorkspace || modeKey !== "workspace_agent")
-                        .map(([modeKey, label]) => (
-                          <Button
-                            key={modeKey}
-                            type="button"
-                            size="xs"
-                            variant={effectiveProfileMode === modeKey ? "secondary" : "ghost"}
-                            disabled={controlsDisabled}
-                            data-testid={`cli-profile-${modeKey}`}
-                            onClick={() => handleProfileModeChange(modeKey)}
-                            className="h-6 px-1.5 text-[11px]"
-                          >
-                            {label}
-                          </Button>
-                        ))}
+                  {effectiveProfileMode !== "freehand" && (
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-muted-foreground">
+                        {t("conversations.cli.profile_mode")}
+                      </span>
+                      <div className="inline-flex rounded-md border bg-muted/40 p-0.5">
+                        {(
+                          [
+                            ["native_aligned", t("conversations.cli.profile_native")],
+                            ["workspace_agent", t("conversations.cli.profile_workspace")],
+                            ["raw_agy", t("conversations.cli.profile_raw")],
+                          ] as const
+                        ).filter(([modeKey]) => !cliSession.usesSharedWorkspace || modeKey !== "workspace_agent")
+                          .map(([modeKey, label]) => (
+                            <Button
+                              key={modeKey}
+                              type="button"
+                              size="xs"
+                              variant={effectiveProfileMode === modeKey ? "secondary" : "ghost"}
+                              disabled={controlsDisabled}
+                              data-testid={`cli-profile-${modeKey}`}
+                              onClick={() => handleProfileModeChange(modeKey)}
+                              className="h-6 px-1.5 text-[11px]"
+                            >
+                              {label}
+                            </Button>
+                          ))}
+                      </div>
                     </div>
-                  </div>
+                  )}
                   <Button
                     type="button"
                     size="xs"
@@ -1087,9 +1110,10 @@ export function CliSessionBadge({
                         </div>
                       ) : previewData ? (
                         <>
-                          <div className="font-mono text-foreground">
-                            {previewData.preview.effectiveMode} ·{" "}
-                            {previewData.preview.resolvedAgentName ?? "default"}
+                          <div className="text-foreground">
+                            {t(`conversations.cli.identity.${previewData.preview.effectiveMode}`)}
+                            {previewData.preview.effectiveMode !== "freehand" && previewData.preview.resolvedAgentName &&
+                              ` · ${previewData.preview.resolvedAgentName}`}
                           </div>
                           {previewData.preview.runtimeAlignment?.configSyncStatus === "RESTORE_PENDING" && (
                             <p>{t("conversations.cli.restore_pending")}</p>
@@ -1097,42 +1121,46 @@ export function CliSessionBadge({
                           {previewData.preview.runtimeAlignment?.configSyncStatus === "REBUILD_REQUIRED" && (
                             <p>{t("conversations.cli.rebuild_required")}</p>
                           )}
-                          <div className="text-muted-foreground">
-                            Prompt {previewData.preview.systemPromptChars} · Post{" "}
-                            {previewData.preview.postOverrideChars} · Builtin{" "}
-                            {previewData.preview.allowedBuiltinTools.length} · Stripped{" "}
-                            {previewData.preview.strippedBuiltinTools.length}
-                          </div>
-                          {!!previewData.preview.allowedBuiltinTools.length && <p className="break-words">
-                            {t("work.nativeTools")} · {previewData.preview.allowedBuiltinTools.join(", ")}
-                          </p>}
-                          {!!previewData.preview.bridgedMcpTools.length && <p className="break-words">
-                            {t("work.extensions")} · {previewData.preview.bridgedMcpTools.join(", ")}
-                          </p>}
-                          {!!previewData.preview.nativeSkills?.length && <p className="break-words">
-                            {t("work.nativeSkills")} · {previewData.preview.nativeSkills.join(", ")}
-                          </p>}
-                          {!!previewData.preview.platformDeclarations?.length && <p className="break-words text-muted-foreground">
-                            {t("work.platform")} · {previewData.preview.platformDeclarations.join(", ")}
-                          </p>}
-                          <AgySpecialistPreview preview={previewData.preview} />
-                          {previewData.trace.available ? (
-                            <div className="text-muted-foreground">
-                              Trace {previewData.trace.totalSteps} steps · In{" "}
-                              {previewData.trace.latestStepTokens?.inputTokens ??
-                                previewData.trace.latestInputTokens ??
-                                0}{" "}
-                              · Cache{" "}
-                              {(previewData.trace.latestStepTokens?.cacheHitPercent ??
-                                previewData.trace.cacheHitPercent) != null
-                                ? `${previewData.trace.latestStepTokens?.cacheHitPercent ?? previewData.trace.cacheHitPercent}%`
-                                : "--"}
-                            </div>
-                          ) : previewData.trace.diagnosticCode ? (
-                            <div className="text-muted-foreground">
-                              Trace: {previewData.trace.diagnosticCode}
-                            </div>
-                          ) : null}
+                          {previewData.preview.effectiveMode === "freehand"
+                            ? <p>{t("context.freehand.request")}</p>
+                            : <>
+                                <div className="text-muted-foreground">
+                                  Prompt {previewData.preview.systemPromptChars} · Post{" "}
+                                  {previewData.preview.postOverrideChars} · Builtin{" "}
+                                  {previewData.preview.allowedBuiltinTools.length} · Stripped{" "}
+                                  {previewData.preview.strippedBuiltinTools.length}
+                                </div>
+                                {!!previewData.preview.allowedBuiltinTools.length && <p className="break-words">
+                                  {t("work.nativeTools")} · {previewData.preview.allowedBuiltinTools.join(", ")}
+                                </p>}
+                                {!!previewData.preview.bridgedMcpTools.length && <p className="break-words">
+                                  {t("work.extensions")} · {previewData.preview.bridgedMcpTools.join(", ")}
+                                </p>}
+                                {!!previewData.preview.nativeSkills?.length && <p className="break-words">
+                                  {t("work.nativeSkills")} · {previewData.preview.nativeSkills.join(", ")}
+                                </p>}
+                                {!!previewData.preview.platformDeclarations?.length && <p className="break-words text-muted-foreground">
+                                  {t("work.platform")} · {previewData.preview.platformDeclarations.join(", ")}
+                                </p>}
+                                <AgySpecialistPreview preview={previewData.preview} />
+                                {previewData.trace.available ? (
+                                  <div className="text-muted-foreground">
+                                    Trace {previewData.trace.totalSteps} steps · In{" "}
+                                    {previewData.trace.latestStepTokens?.inputTokens ??
+                                      previewData.trace.latestInputTokens ??
+                                      0}{" "}
+                                    · Cache{" "}
+                                    {(previewData.trace.latestStepTokens?.cacheHitPercent ??
+                                      previewData.trace.cacheHitPercent) != null
+                                      ? `${previewData.trace.latestStepTokens?.cacheHitPercent ?? previewData.trace.cacheHitPercent}%`
+                                      : "--"}
+                                  </div>
+                                ) : previewData.trace.diagnosticCode ? (
+                                  <div className="text-muted-foreground">
+                                    Trace: {previewData.trace.diagnosticCode}
+                                  </div>
+                                ) : null}
+                              </>}
                         </>
                       ) : (
                         <div className="text-muted-foreground">
@@ -1722,21 +1750,37 @@ function ConversationsPageInner() {
   );
   const isCliSession = Boolean(detail?.cliSession);
   const isNewChat = isHomeRoute && !activeId;
-  const homeDefault = isNewChat && !isCreatorConversation(currentAssistantId) ? currentAssistant?.defaultCliAgentId : null;
+  const queryClient = useQueryClient();
+  const homeDefault = isNewChat ? currentAssistant?.defaultCliAgentId : null;
+  const homeWorkspace = useQuery({
+    queryKey: workspaceQueryKeys.list,
+    queryFn: () => workspaceApi.list(),
+    enabled: isNewChat && !!currentAssistant?.workspaceId,
+    staleTime: 30_000,
+    select: items => items.find(item => item.id === currentAssistant?.workspaceId),
+  }).data;
+  // A workspace-specific Antigravity default can exist without an assistant-wide default.
+  const checkHomeCli = isNewChat && !isCreatorConversation(currentAssistantId) &&
+    !!currentAssistantId && !!(homeDefault || (currentAssistant?.workspaceId &&
+      (!homeWorkspace || homeWorkspace.mode === "freehand")));
   const homeCli = useQuery({
-    queryKey: ["cli-choices-home", currentAssistantId, homeDefault, currentAssistant?.workspaceId, settings?.sharedCliWorkspaceId],
+    queryKey: ["cli-choices-home", currentAssistantId, homeDefault, currentAssistant?.workspaceId, settings?.sharedCliWorkspaceId, homeWorkspace?.mode, homeWorkspace?.remoteEnabled],
     queryFn: ({ signal }) => fetchCliChoices(currentAssistantId!, undefined, false, signal),
-    enabled: !!homeDefault && !!currentAssistantId,
+    enabled: checkHomeCli,
     gcTime: 0,
     retry: false,
   });
-  const homeCliAgent = homeDefault ? homeCli.data?.effectiveAgentId : null;
-  const resolvingCli = !!homeDefault && !homeCli.data;
+  const homeCliAgent = checkHomeCli ? homeCli.data?.effectiveAgentId : null;
+  const resolvingCli = checkHomeCli && !homeCli.data;
   const effectiveAgent = detail?.cliSession?.agentId ?? homeCliAgent ?? null;
   const handleCliConflict = React.useCallback(() => {
     if (activeId) stream.reconnect();
     else void homeCli.refetch();
-  }, [activeId, stream, homeCli.refetch]);
+    void queryClient.invalidateQueries({ queryKey: ["cli-choices"] });
+    void queryClient.invalidateQueries({ queryKey: ["cli-runtime", activeId] });
+    if (activeId) void queryClient.invalidateQueries({ queryKey: ["context-preview", `conversations/${activeId}/context`] });
+    void queryClient.invalidateQueries({ queryKey: workspaceQueryKeys.list });
+  }, [activeId, stream, homeCli.refetch, queryClient]);
   const [cliRuntime, setCliRuntime] = React.useState<CliRuntimeEvent | null>(null);
   const [cliControlError, setCliControlError] = React.useState<string | null>(null);
   const [cliShortcut, setCliShortcut] = React.useState<{ section: CliPanelSection } | null>(null);
@@ -1752,16 +1796,19 @@ function ConversationsPageInner() {
   });
   const cliSnapshot = runtimeQuery.data?.conversationId === activeId &&
     (!runtimeQuery.data?.agentId || runtimeQuery.data.agentId === cliAgent) ? runtimeQuery.data : null;
+  const effectiveFreehand = isNewChat
+    ? !!homeCliAgent && !!homeCli.data?.effectiveFreehand
+    : isFreehandAgy(detail?.cliSession) || cliSnapshot?.effectiveProfileMode === "freehand";
   const compactRequest = React.useRef<{ id: string; key: string; pending: boolean } | null>(null);
   const activeCli = React.useRef(activeId);
   activeCli.current = activeId;
 
-  async function compactCli(review: boolean, followUp = "", fileIds: number[] = []): Promise<boolean> {
-    if (!activeId || !cliSnapshot?.compactSupported || cliAgent !== "builtin:agy") {
+  async function compactCli(review: boolean, followUp = "", fileIds: number[] = [], appSummary = false): Promise<boolean> {
+    if (!activeId || !cliSnapshot || (!cliSnapshot.compactSupported && !appSummary) || cliAgent !== "builtin:agy") {
       throw new Error(t("conversations.cli.unavailable"));
     }
     if (compactRequest.current?.pending) return false;
-    const key = JSON.stringify([activeId, review, followUp, fileIds]);
+    const key = JSON.stringify([activeId, review, followUp, fileIds, appSummary]);
     const attempt = {
       id: compactRequest.current?.key === key ? compactRequest.current.id : uuidv4(),
       key, pending: true,
@@ -1770,12 +1817,12 @@ function ConversationsPageInner() {
     try {
       const latest = await fetchCliRuntime(activeId);
       if (activeCli.current !== activeId || latest.conversationId !== activeId ||
-          !latest.compactSupported || latest.agentId !== cliAgent ||
+          (!latest.compactSupported && !appSummary) || latest.agentId !== cliAgent ||
           latest.effectiveProfileMode !== cliSnapshot.effectiveProfileMode || latest.revision == null) {
         throw new Error(t("conversations.cli.unavailable"));
       }
       const accepted = await requestCliCompact(activeId, {
-        operationId: attempt.id, expectedRevision: latest.revision, useAppSummary: !!followUp,
+        operationId: attempt.id, expectedRevision: latest.revision, useAppSummary: appSummary || !!followUp,
         followUp, fileIds, review,
       }, (code, message) => activeCli.current === activeId && window.confirm(
         [message, t(code === "CLI_MULTIPLE_REQUESTS" ? "conversations.cli.multiple" : "conversations.cli.fallback")].join("\n"),
@@ -1934,6 +1981,7 @@ function ConversationsPageInner() {
     routeId,
     currentAssistantId,
     expectedCliAgentId: effectiveAgent ?? "",
+    expectedFreehand: effectiveFreehand,
     onCliConflict: handleCliConflict,
     homeDraftId,
     editKey: editingSession?.key,
@@ -2535,7 +2583,8 @@ function ConversationsPageInner() {
             answer: true,
             expectedAssistantId: detail?.assistantId,
             expectedCliAgentId: effectiveAgent ?? "",
-          } satisfies SendMessageRequest,
+            expectedFreehand: effectiveFreehand,
+          } satisfies SendMessageRequest & { expectedFreehand: boolean },
           { retry: 0 },
         );
         return false;
@@ -2563,6 +2612,7 @@ function ConversationsPageInner() {
       detail?.assistantId,
       editingSession,
       effectiveAgent,
+      effectiveFreehand,
       handleBoardFill,
       handleCliConflict,
       syncing,
@@ -2766,7 +2816,9 @@ function ConversationsPageInner() {
   }, [settings, detail?.assistantId, detail?.workspaceCwd, detail?.workspaceCwdScoped]);
 
   const activeCharacter = useActiveCharacter(detail?.characterId);
-  const isCliAction = isCliSession && (parseCliInput(inputText).kind !== "prompt" || cliCompactInput(inputText) === "");
+  const compactInput = isCliSession ? cliCompactInput(inputText) : null;
+  const isCliAction = isCliSession && (parseCliInput(inputText).kind !== "prompt" || compactInput === "" ||
+    (effectiveFreehand && compactInput !== null && !cliSnapshot?.compactSupported));
   const contextBusy = syncing || changing || !!detail?.isGenerating || !!(queue?.messages.length ?? detail?.queueSize) ||
     compressRunning || compressState?.status === "awaiting_review";
   const companion = useCompanion(
@@ -2880,7 +2932,7 @@ function ConversationsPageInner() {
             className="pb-2"
           />
         ) : null}
-        <WorkProgress work={work} />
+        <WorkProgress work={work} composerStop={!!activeId && !!detail?.isGenerating} />
         {!companion.open && <SpecialistMemoryReviews c={companion} />}
         {isNewChat && pendingFirstSend && (
           <div role="status" className="mx-auto mb-2 flex max-w-3xl flex-wrap items-center gap-2 px-4 text-xs">
@@ -2924,6 +2976,7 @@ function ConversationsPageInner() {
           attachments={inputAttachments}
           conversation={detail}
           homeCliAgentId={homeCliAgent}
+          freehandAgy={effectiveFreehand}
           resolvingCli={resolvingCli}
           onBusyChange={setInputBusy}
           cliSnapshot={cliSnapshot}
@@ -2996,6 +3049,11 @@ function ConversationsPageInner() {
             nodes={detail.messages}
             draft={editingSession || isCliAction ? [] : getCurrentSubmitParts()}
             busy={contextBusy}
+            freehandAgy={effectiveFreehand}
+            compactSupported={cliSnapshot?.compactSupported === true}
+            onAppSummary={effectiveFreehand && cliSnapshot && detail.messages.length > 0
+              ? async () => { if (await compactCli(true, "", [], true)) setContextTarget(null); }
+              : undefined}
             close={() => setContextTarget(null)}
             onSend={editingSession || isCliAction ? undefined : token => handleSubmit(true, token)}
             onCompress={canCompress || canCompact ? openContextCompression : undefined}
@@ -3261,28 +3319,28 @@ function ConversationsPageInner() {
       agentId: effectiveAgent,
       hasHistory,
       disabled: resolvingCli || contextBusy || inputBusy || !!editingSession || cliBusy,
-      permissionMode: cliSession?.permissionMode,
+      permissionMode: cliSession?.permissionMode ?? (isNewChat ? homeCli.data?.permissionMode ?? undefined : undefined),
+      freehand: effectiveFreehand,
+      onConflict: handleCliConflict,
       revision: cliSnapshot?.revision ?? undefined,
       onSelect: (agentId, choices) => changeConversation(async draft => {
         const result = await api.post<{ conversationId: string }>("conversations/cli/select", {
           assistantId: pickerAssistantId,
           conversationId: activeId ?? undefined,
           expectedAgentId: effectiveAgent ?? "",
-          expectedRevision: choices.revision,
-          expectedGeneration: choices.generation,
+          ...cliExpectations(choices),
+          freehand: selectsFreehand(choices, agentId),
           newChat: !activeId || hasHistory,
           agentId: agentId ?? "",
           ...draft,
         }, { retry: 0 });
-        if (result.conversationId === activeId && (stream.getSnapshot().detail?.cliSession?.agentId ?? null) !== agentId) {
-          stream.reconnect();
-        }
+        if (result.conversationId === activeId) stream.reconnect();
         return !activeId && agentId && agentId === effectiveAgent ? { ...result, configureCli: agentId } : result;
       }),
     } : undefined;
   const cliSummary = cliSession
     ? formatCliSessionSummary(cliSession, settings?.customCliAgents)
-    : homeCliAgent ? resolveCliAgentName(homeCliAgent, settings?.customCliAgents) : null;
+    : homeCliAgent ? (effectiveFreehand ? "Antigravity · Freehand" : resolveCliAgentName(homeCliAgent, settings?.customCliAgents)) : null;
   const modelLabel =
     !effectiveAgent && !resolvingCli && currentModel && currentProvider
       ? `${getAssistantDisplayName(currentAssistant?.name)} / ${getModelDisplayName(currentModel.displayName, currentModel.modelId)} (${currentProvider.name})`
@@ -3316,7 +3374,7 @@ function ConversationsPageInner() {
                   stream.reconnect();
                   throw new Error(t("conversations.cli.picker_changed"));
                 }
-                await updateConversationCli(activeId, { agentId: null, expectedRevision: latest.revision ?? undefined });
+                await updateConversationCli(activeId, { agentId: null, expectedFreehand: effectiveFreehand, expectedRevision: latest.revision ?? undefined });
                 if (stream.getSnapshot().detail?.cliSession) stream.reconnect();
                 return { conversationId: activeId };
               })}
@@ -3324,7 +3382,7 @@ function ConversationsPageInner() {
               shortcut={cliShortcut}
               onRefresh={() => void runtimeQuery.refetch()}
               onCompact={async (review) => { await compactCli(review); }}
-              onRecords={() => setContextTarget({ tab: "records" })}
+              onRecords={() => setContextTarget({ tab: effectiveFreehand ? "preview" : "records" })}
               cliSession={cliSession}
               customCliAgents={settings?.customCliAgents}
               conversationId={activeId}
@@ -3339,14 +3397,14 @@ function ConversationsPageInner() {
                   <Button
                     type="button" size="xs" variant={homeCliAgent ? "secondary" : "ghost"}
                     data-testid="cli-picker-trigger"
-                    className="h-7 min-w-8 max-w-52 shrink gap-1 px-1.5"
+                    className="h-7 shrink-0 gap-1 px-1.5 @min-[12rem]/heading:max-w-52 @min-[12rem]/heading:shrink"
                     title={t("conversations.cli.picker_trigger")}
                     aria-label={[t("conversations.cli.picker_trigger"), cliSummary].filter(Boolean).join(" · ")}
                   >
                     {changing || (resolvingCli && homeCli.isFetching)
-                      ? <Loader2 className="size-3.5 animate-spin" />
-                      : <Terminal className={cn("size-3.5", !homeCliAgent && "@max-[6rem]/heading:hidden")} />}
-                    <span className="truncate">{cliSummary ?? "CLI"}</span>
+                      ? <Loader2 className="size-3.5 shrink-0 animate-spin" />
+                      : <Terminal className="size-3.5 shrink-0" />}
+                    <span className="hidden truncate @min-[12rem]/heading:inline">{cliSummary ?? "CLI"}</span>
                   </Button>
                 </PopoverTrigger>
                 <PopoverContent align="start" className="max-h-[min(78dvh,var(--radix-popover-content-available-height))] w-80 max-w-[94vw] space-y-2 overflow-y-auto p-3">
@@ -3394,7 +3452,7 @@ function ConversationsPageInner() {
                 !lastMsg.parts.some((p) => p.type === "text" && p.text.trim());
               return !isClear;
             })()}
-            onOpenCompress={openContextCompression}
+            onOpenCompress={effectiveFreehand ? () => setContextTarget({ tab: "preview" }) : openContextCompression}
             onMaterials={companion.openMaterials}
             onOpenContextRecords={() => setContextTarget({ tab: "records" })}
             onOpenContextUsage={() => setContextTarget({ tab: "preview" })}

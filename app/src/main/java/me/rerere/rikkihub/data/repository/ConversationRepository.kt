@@ -67,6 +67,7 @@ class ConversationRepository(
     private val database: AppDatabase,
     private val filesManager: FilesManager,
     private val messageFtsManager: MessageFtsManager,
+    private val clearFreehand: (String) -> Unit = {},
 ) {
     companion object {
         private const val TAG = "ConversationRepository"
@@ -661,8 +662,18 @@ class ConversationRepository(
                     // An import can reuse the original id, creation time and title while a title request is in flight.
                     existing.generation + 1
                 } else conversation.generation
-                insertConversation(conversation.copy(messageNodes = importedNodes, generation = generation))
+                val cli = conversation.cliSession
+                val imported = conversation.copy(messageNodes = importedNodes, generation = generation)
+                insertConversation(if (cli?.isFreehandAgy == true) imported.copy(
+                    cliSession = cli.reset(),
+                    messageNodes = importedNodes.map { node ->
+                        node.copy(messages = node.messages.map {
+                            me.rerere.rikkihub.data.cli.AcpParts.detachFreehandCommands(it)
+                        })
+                    },
+                ) else imported)
             }
+            clearFreehand(id)
             if (replaced) me.rerere.rikkihub.service.ContextJournal.purgeReplacement(id)
         } finally {
             finishBaselineWrite(id, mySeq, committed = false, nextBaseline = null)
@@ -1004,6 +1015,7 @@ class ConversationRepository(
         } finally {
             finishBaselineWrite(id, mySeq, committed = false, nextBaseline = null)
         }
+        clearFreehand(id)
         restored!!
     }
 

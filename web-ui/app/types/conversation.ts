@@ -7,7 +7,7 @@ import type { UIMessage } from "./message";
  */
 export type CliPermissionMode = "ask" | "auto" | "ASK" | "AUTO";
 
-export type AgyProfileMode = "native_aligned" | "workspace_agent" | "raw_agy";
+export type AgyProfileMode = "native_aligned" | "workspace_agent" | "raw_agy" | "freehand";
 
 /**
  * Workspace CLI session state on a conversation.
@@ -25,6 +25,7 @@ export interface ConversationCliSession {
   needsHistorySeed?: boolean;
   lastActiveAtMillis?: number | null;
   profileMode?: AgyProfileMode | null;
+  freehandWorkspaceId?: string | null;
   workspaceAgentName?: string | null;
   replaceWorkspaceAgentBody?: boolean;
   agentProfileHash?: string | null;

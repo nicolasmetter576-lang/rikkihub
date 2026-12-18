@@ -1,0 +1,372 @@
+package me.rerere.rikkihub.data.freehand
+
+import androidx.datastore.preferences.core.PreferenceDataStoreFactory
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.toList
+import kotlinx.serialization.json.*
+import me.rerere.ai.core.ToolExecutionContext
+import me.rerere.ai.core.MessageRole
+import me.rerere.ai.core.TokenUsage
+import me.rerere.ai.util.HttpException
+import me.rerere.ai.core.ToolProgressException
+import me.rerere.ai.provider.BuiltInTools
+import me.rerere.ai.provider.Model
+import me.rerere.ai.provider.TextGenerationResult
+import me.rerere.ai.ui.UIMessage
+import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkihub.data.ai.*
+import me.rerere.rikkihub.data.ai.tavern.TavernRuntime
+import me.rerere.rikkihub.data.ai.tavern.TurnPreparation
+import me.rerere.rikkihub.data.ai.tavern.TurnRequest
+import me.rerere.rikkihub.data.ai.tools.ChatToolSnapshot
+import me.rerere.rikkihub.data.ai.tools.WorkspaceGateToolRunner
+import me.rerere.rikkihub.data.ai.tools.createWorkspaceToolSnapshot
+import me.rerere.rikkihub.data.datastore.SettingsStore
+import me.rerere.rikkihub.data.db.dao.WorkspaceDaoUpdateTest.FakeWorkspaceDAO
+import me.rerere.rikkihub.data.db.entity.WorkspaceEntity
+import me.rerere.rikkihub.data.model.Assistant
+import me.rerere.rikkihub.data.model.AssistantPresets
+import me.rerere.rikkihub.data.model.Conversation
+import me.rerere.rikkihub.data.mutation.MutationRuntime
+import me.rerere.rikkihub.data.repository.WorkspaceRepository
+import me.rerere.workspace.*
+import org.junit.After
+import org.junit.Assert.*
+import org.junit.Before
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.File
+import kotlin.uuid.Uuid
+
+class FreehandExecutionTest {
+    @get:Rule val tmp = TemporaryFolder()
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val dao = FakeWorkspaceDAO()
+    private val id = Uuid.random()
+    private val row = WorkspaceEntity(id.toString(), "local", "local", WorkspaceShellStatus.READY.name, 1, 2, freehand = true)
+    private val assistant = Assistant(workspaceId = id, enableMemory = true, enableWebSearch = true,
+        promptPreset = AssistantPresets.withSystemPrompt("my assistant"))
+    private val conversation = Conversation(assistantId = assistant.id, messageNodes = emptyList())
+    private val model = testChatModel().copy(tools = setOf(BuiltInTools.Search, BuiltInTools.UrlContext))
+    private val starts = mutableListOf<WorkspaceSubprocessRequest>()
+    private val intents = mutableListOf<UIMessagePart.Tool>()
+    private lateinit var manager: WorkspaceManager
+    private lateinit var repo: WorkspaceRepository
+    private lateinit var runtime: FreehandBashExecutor
+    private val messages = listOf(UIMessage.user("old"), UIMessage.assistant("history"), UIMessage.user("do work"))
+
+    @Before fun setup() = runBlocking {
+        manager = WorkspaceManager(tmp.newFolder())
+        manager.ensureWorkspace(row.root)
+        for (name in listOf("sh", "bash")) {
+            File(manager.linuxDir(row.root), "bin/$name").apply {
+                parentFile!!.mkdirs()
+                writeText("fixture")
+                setExecutable(true)
+            }
+        }
+        val backend = object : WorkspaceBackend by LocalWorkspaceBackend(manager, RootfsInstaller(manager), tmp.root, null) {
+            override fun openSubprocess(root: String, request: WorkspaceSubprocessRequest): WorkspaceSubprocess {
+                check(intents.last().startedAt != null && intents.last().metadata!!.containsKey("freehand_execution_id"))
+                starts += request
+                val dir = File(manager.filesDir(root), request.cwd!!.removePrefix("/workspace").trimStart('/'))
+                val process = ProcessBuilder(request.command).directory(dir)
+                process.environment()["FREEHAND_DIR"] = request.extraBinds.single().source.path
+                return WorkspaceSubprocess(process.start())
+            }
+        }
+        dao.insert(row)
+        val settings = SettingsStore.forTesting(
+            PreferenceDataStoreFactory.create(scope = scope) { File(tmp.root, "settings.preferences_pb") },
+            MutationRuntime(File(tmp.root, "mutation"), File(tmp.root, "restore.marker")), scope,
+        )
+        repo = WorkspaceRepository(dao, backend, settings)
+        runtime = create()
+        runtime.preflight()
+        runtime.project(messages, "bash")
+        runtime.beginBatch(messages, "bash")
+    }
+
+    private suspend fun create(chat: Conversation = conversation, chosen: Model = model, ws: WorkspaceEntity = row) =
+        FreehandBashExecutor.create(tmp.root, tmp.root, repo, ws, chat, chosen, assistant)
+
+    private suspend fun execute(command: String, seconds: Int = 120, failCheckpoint: Boolean = false): JsonObject {
+        val args = buildJsonObject { put("command", command); put("timeout_s", seconds) }
+        val call = UIMessagePart.Tool(Uuid.random().toString(), "bash", args.toString())
+        val ctx = ToolExecutionContext(call.toolCallId, {}, persistCheckpointCallback = { mutate ->
+            if (failCheckpoint) error("disk full")
+            intents += mutate(call)
+        })
+        val tool = createWorkspaceToolSnapshot(row, repo, loadWorkspace = repo::getById,
+            toolRunner = WorkspaceGateToolRunner(repo.runtimeGate)).tools.single()
+        val result = withContext(runtime) { tool.executeWithContext!!(args, ctx) }.single() as UIMessagePart.Text
+        return Json.parseToJsonElement(result.text).jsonObject
+    }
+
+    @After fun cleanup() {
+        if (::runtime.isInitialized) runBlocking { runtime.close() }
+        scope.cancel()
+    }
+
+    @Test fun modelCommandAndDirectoryAreCheckedBeforeInference() = runBlocking {
+        assertTrue(runCatching { create(chosen = Model()).preflight() }.isFailure)
+        assertTrue(runCatching { create(ws = row.copy(toolEnablement = """{"workspace_shell":false}""")).preflight() }.isFailure)
+        assertTrue(runCatching { create(conversation.copy(workspaceCwd = "gone")).preflight() }.isFailure)
+        File(manager.linuxDir(row.root), "bin/bash").delete()
+        assertTrue(runCatching { runtime.preflight() }.exceptionOrNull()!!.message!!.contains("Bash"))
+        File(manager.linuxDir(row.root), "bin/sh").delete()
+        assertTrue(runCatching { runtime.preflight() }.exceptionOrNull()!!.message!!.contains("Linux"))
+        assertTrue(starts.isEmpty())
+    }
+
+    @Test fun distinctProcessesShareFilesAndBatchTranscriptButNoShellState() = runBlocking {
+        val first = execute("""read x || printf 'eof'; echo hello > data; export PRIVATE=1; cd /; sed -i 's/history/short/' "${'$'}FREEHAND_DIR/transcript.json"; exit 9""")
+        assertEquals("9", first["exit_code"].toString())
+        assertEquals("eof", first["stdout"]!!.jsonPrimitive.content)
+        val second = execute("""cat data; printf '%s' "${'$'}{PRIVATE-unset}"; grep -q short "${'$'}FREEHAND_DIR/transcript.json"""")
+        assertEquals("hello\nunset", second["stdout"]!!.jsonPrimitive.content)
+        assertEquals("0", second["exit_code"].toString())
+        assertNull(runtime.finishBatch(2))
+        assertEquals("short", runtime.store.project(messages)[1].toText())
+        assertEquals("history", messages[1].toText())
+        assertEquals(2, starts.size)
+        assertTrue(starts.all { it.mounts.exposedTargets.isEmpty() && it.extraBinds.single().target == "/.freehand" })
+        assertEquals(2, intents.map { it.metadata!!["freehand_execution_id"] }.distinct().size)
+    }
+
+    @Test fun failedCheckpointStartsNothingAndExpiredApprovalCannotLaunch() = runBlocking {
+        assertTrue(runCatching { execute("touch ran", failCheckpoint = true) }.exceptionOrNull() is ToolProgressException)
+        assertTrue(starts.isEmpty())
+        val call = createWorkspaceToolSnapshot(row, repo, loadWorkspace = repo::getById,
+            toolRunner = WorkspaceGateToolRunner(repo.runtimeGate)).tools.single()
+        repo.setToolEnablement(row.id, "bash", false)
+        val result = withContext(runtime) { call.executeWithContext!!(
+            buildJsonObject { put("command", "touch ran") }, ToolExecutionContext("old", {}),
+        ) }
+        assertTrue((result.single() as UIMessagePart.Text).text.contains("unavailable"))
+        assertTrue(starts.isEmpty())
+    }
+
+    @Test fun queuedWriterLosesAuthorizationBeforeCheckpoint() = runBlocking {
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val owner = launch {
+            repo.runtimeGate.withWorkspaceWriteAdmission(row.id) {
+                entered.complete(Unit)
+                release.await()
+            }
+        }
+        entered.await()
+        val waiting = async(start = CoroutineStart.UNDISPATCHED) { execute("echo denied") }
+        repo.runtimeGate.withWorkspaceWriteAdmission("other") { repo.setToolEnablement(row.id, "bash", false) }
+        assertTrue(intents.isEmpty())
+        release.complete(Unit)
+        owner.join()
+        assertEquals("unavailable", waiting.await()["status"]!!.jsonPrimitive.content)
+        assertTrue(starts.isEmpty())
+    }
+
+    @Test fun workspaceDocumentsStayAtTheirGuestPathAndNeverExpand() = runBlocking {
+        val file = File(manager.filesDir(row.root), "draft.txt").apply { writeText("private-body".repeat(125000)) }
+        val document = UIMessagePart.Document(
+            "file://${file.path}", file.name, "text/plain", metadata = buildJsonObject { put("workspacePath", "/workspace/draft.txt") },
+        )
+        val raw = listOf(UIMessage(role = MessageRole.USER, parts = listOf(document)))
+        val projected = runtime.project(raw, "bash").single().toText()
+        assertTrue(projected.contains("/workspace/draft.txt"))
+        assertFalse(projected.contains("private-body"))
+        val scope = File(manager.filesDir(row.root), "scope").apply { mkdirs() }
+        val confined = create(conversation.copy(workspaceCwd = scope.name, workspaceCwdScoped = true))
+        assertTrue(confined.project(raw, "bash").single().toText().contains("授权范围"))
+        assertSame(document, raw.single().parts.single())
+    }
+
+    @Test fun timeoutAndCancellationDiscardStagedEditsAndReap() = runBlocking {
+        val result = execute("""echo '{}' > "${'$'}FREEHAND_DIR/transcript.json"; exec sleep 30""", seconds = 1)
+        assertEquals("timeout", result["status"]!!.jsonPrimitive.content)
+        assertEquals("unavailable", execute("echo should-not-run")["status"]!!.jsonPrimitive.content)
+        assertEquals(1, starts.size)
+        assertNull(runtime.finishBatch(2))
+        assertFalse(repo.hasUnconfirmedFreehandCommand(row.id))
+        runtime.beginBatch(messages, "bash")
+        val running = launch { execute("exec sleep 30") }
+        withTimeout(5000) { while (!repo.hasUnconfirmedFreehandCommand(row.id)) delay(10) }
+        running.cancelAndJoin()
+        assertFalse(repo.hasUnconfirmedFreehandCommand(row.id))
+    }
+
+    @Test fun malformedEditKeepsReceiptsAndGivesNotice() = runBlocking {
+        val result = execute("""printf 'complete'; echo 'broken' > "${'$'}FREEHAND_DIR/transcript.json"""")
+        assertEquals("complete", result["stdout"]!!.jsonPrimitive.content)
+        assertTrue(runtime.finishBatch(1)!!.contains("transcript.json"))
+        assertEquals(messages, runtime.store.project(messages))
+    }
+
+    @Test fun rejectedCandidateRollsBackOnceWithoutLosingOrReexecutingTheReceipt() = runBlocking {
+        val receipt = execute("""echo mark >> calls; sed -i 's/history/short/' "${'$'}FREEHAND_DIR/transcript.json"""")
+        assertNull(runtime.finishBatch(1))
+        val call = intents.single().copy(output = listOf(UIMessagePart.Text(receipt.toString())))
+        val raw = messages + UIMessage(role = MessageRole.ASSISTANT, parts = listOf(call))
+        val provider = ScriptedProvider(ArrayDeque(listOf(
+            ScriptedAttempt(emptyList(), HttpException("invalid message structure", 400)),
+            textStepScript("ok", usage = TokenUsage(promptTokens = 14, completionTokens = 1, totalTokens = 15)),
+        )))
+        val settings = testSettings(model)
+        val slice = createWorkspaceToolSnapshot(row, repo, loadWorkspace = repo::getById)
+        val tavern = TavernRuntime()
+        try {
+            val prepared = TurnPreparation(tavern).prepare(TurnRequest(assistant, settings, model, conversation.id,
+                JsonObject(emptyMap()), emptySet(), emptySet(), null, raw,
+                userName = "user", charName = "assistant", freehandMode = true))
+            val chunks = testGenerationLoop(provider, FakeContext(tmp.root)).generateTextObserved(
+                settings, model, raw, assistant = assistant, turn = prepared, conversationId = conversation.id,
+                toolSnapshotProvider = {
+                    ChatToolSnapshot(slice.tools, slice.tools.associateBy { it.name }, wirePolicy = slice.wirePolicy)
+                },
+                persistToolCheckpoint = { error("unexpected re-execution") },
+            ).flowOn(runtime).toList()
+            assertEquals(2, provider.streamMessages.size)
+            assertTrue(provider.streamMessages.first().any { it.toText() == "short" })
+            assertTrue(provider.streamMessages.last().any { it.toText() == "history" })
+            assertTrue(provider.streamMessages.all { it.last().getTools().single().output == call.output })
+            assertEquals("mark\n", File(manager.filesDir(row.root), "calls").readText())
+            val final = chunks.filterIsInstance<GenerationChunk.Messages>().last().messages
+            assertEquals(15, final.last().usage?.totalTokens)
+            assertEquals("history", final[1].toText())
+            assertFalse(runtime.store.summary(raw).active)
+        } finally {
+            tavern.close()
+        }
+    }
+
+    @Test fun scopedSubdirectoryAndReceiptsUseTheCorrectGuestPaths() = runBlocking {
+        val sub = File(manager.filesDir(row.root), "任务 ' A").apply { mkdirs() }
+        runtime = create(conversation.copy(workspaceCwd = "/workspace/${sub.name}", workspaceCwdScoped = true))
+        runtime.preflight()
+        runtime.project(messages, "bash")
+        runtime.beginBatch(messages, "bash")
+        val receipt = execute("""printf 'a%.0s' {1..20000}; echo note > written""")
+        assertTrue(File(sub, "written").isFile)
+        val request = starts.single()
+        assertEquals(sub.name, request.mounts.filesScope)
+        assertTrue(request.mounts.deviceMounts.isEmpty())
+        val path = receipt.getValue("stdout_path").jsonPrimitive.content
+        assertTrue(path.startsWith("/.freehand/outputs/"))
+        assertEquals(20000L, File(runtime.store.exchange, path.removePrefix("/.freehand/")).length())
+    }
+
+    @Test fun nonStreamingReplyRespectsSingleToolAndMissingUsage() = runBlocking {
+        val provider = ScriptedProvider(ArrayDeque(), ArrayDeque(listOf(
+            TextGenerationResult("answer", model.modelId, UIMessage.assistant("done"), "stop"),
+        )))
+        val settings = testSettings(model)
+        val slice = createWorkspaceToolSnapshot(row, repo, loadWorkspace = repo::getById)
+        val tavern = TavernRuntime()
+        try {
+            val actor = assistant.copy(streamOutput = false)
+            val prepared = TurnPreparation(tavern).prepare(TurnRequest(actor, settings, model, conversation.id,
+                JsonObject(emptyMap()), emptySet(), emptySet(), null, messages,
+                userName = "user", charName = "assistant", freehandMode = true))
+            val result = testGenerationLoop(provider, FakeContext(tmp.root)).generateTextObserved(
+                settings, model, messages, assistant = actor, turn = prepared, conversationId = conversation.id,
+                toolSnapshotProvider = {
+                    ChatToolSnapshot(slice.tools, slice.tools.associateBy { it.name }, wirePolicy = slice.wirePolicy)
+                },
+                persistToolCheckpoint = { error("unexpected execution") },
+            ).flowOn(runtime).toList()
+            assertNull(result.filterIsInstance<GenerationChunk.StepFinished>().single().usage)
+            assertEquals(1, provider.generateCalls)
+            assertTrue(provider.generateParams.single().model.tools.isEmpty())
+            assertEquals(listOf("bash"), provider.generateParams.single().tools.map { it.name })
+            assertTrue(starts.isEmpty())
+        } finally {
+            tavern.close()
+        }
+    }
+
+    @Test fun directReplyDoesNotExecuteMarkdownOrAttachSearch() = runBlocking {
+        val provider = ScriptedProvider(ArrayDeque(listOf(textStepScript("bash: touch ran"))))
+        val settings = testSettings(model)
+        val slice = createWorkspaceToolSnapshot(row, repo, loadWorkspace = repo::getById)
+        val tavern = TavernRuntime()
+        try {
+            val prepared = TurnPreparation(tavern).prepare(TurnRequest(assistant, settings, model, conversation.id,
+                JsonObject(emptyMap()), emptySet(), emptySet(), null, messages,
+                userName = "user", charName = "assistant", freehandMode = true))
+            testGenerationLoop(provider, FakeContext(tmp.root)).generateTextObserved(
+                settings, model, messages, assistant = assistant, turn = prepared, conversationId = conversation.id,
+                toolSnapshotProvider = {
+                    ChatToolSnapshot(slice.tools, slice.tools.associateBy { it.name }, wirePolicy = slice.wirePolicy)
+                },
+                persistToolCheckpoint = { error("unexpected execution") },
+            ).flowOn(runtime).toList()
+            val request = provider.streamParams.single()
+            assertTrue(request.model.tools.isEmpty())
+            assertEquals(listOf("bash"), request.tools.map { it.name })
+            assertEquals("my assistant\n" + runtime.prompt("bash"), provider.streamMessages.single().first().toText())
+            assertTrue(starts.isEmpty())
+        } finally {
+            tavern.close()
+        }
+    }
+
+    @Test fun crossTurnReadbackSurvivesCloseAndReMaterializesUntilPolicyChanges() = runBlocking {
+        val identity = createWorkspaceToolSnapshot(row, repo, loadWorkspace = repo::getById).tools.single().workspaceIdentity!!
+        val receipt = execute("""printf 'HEAD-'; printf 'x%.0s' {1..18000}; printf 'MIDDLE_SECRET'; printf 'y%.0s' {1..4000}""")
+        val guestPath = receipt.getValue("stdout_path").jsonPrimitive.content
+        val localCopy = File(runtime.store.exchange, guestPath.removePrefix("/.freehand/"))
+        assertTrue(localCopy.isFile)
+        assertTrue(runtime.close())
+        assertFalse(File(runtime.store.exchange, "transcript.json").exists())
+        assertTrue(localCopy.isFile)
+
+        // Delete the guest copy to simulate model cleanup; next turn re-materializes from FreehandOutputStore.
+        assertTrue(localCopy.delete())
+        val recordedCall = intents.last().copy(
+            output = listOf(UIMessagePart.Text(receipt.toString())),
+            metadata = JsonObject(intents.last().metadata.orEmpty() + mapOf(
+                me.rerere.rikkihub.data.ai.tools.WORKSPACE_TOOL_IDENTITY to Json.encodeToJsonElement(identity),
+            )),
+        )
+        val turn2History = messages + UIMessage(role = MessageRole.ASSISTANT, parts = listOf(recordedCall)) + UIMessage.user("read middle")
+        val nextTurn = create()
+        try {
+            val projected = nextTurn.project(turn2History, "bash")
+            val replayedJson = Json.parseToJsonElement(projected[3].getTools().single().output.single().let { (it as UIMessagePart.Text).text }).jsonObject
+            assertEquals(guestPath, replayedJson["stdout_path"]?.jsonPrimitive?.content)
+            assertTrue(localCopy.isFile && localCopy.readText().contains("MIDDLE_SECRET"))
+
+            // Narrowing scope changes stamp -> old readback path is revoked immediately.
+            val sub = File(manager.filesDir(row.root), "sub").apply { mkdirs() }
+            val narrowed = create(conversation.copy(workspaceCwd = "/workspace/sub", workspaceCwdScoped = true))
+            val narrowedProjected = narrowed.project(turn2History, "bash")
+            val narrowedJson = Json.parseToJsonElement(narrowedProjected[3].getTools().single().output.single().let { (it as UIMessagePart.Text).text }).jsonObject
+            assertNull(narrowedJson["stdout_path"])
+            assertTrue(narrowedJson["stdout_notice"]!!.jsonPrimitive.content.contains("失效"))
+        } finally {
+            nextTurn.close()
+        }
+    }
+
+    @Test fun parentSymlinkAppFilesRootPassesProotRequiredBindCheck() = runBlocking {
+        // Android's Context.filesDir uses /data/user/0 -> /data/data; ProotLauncher requires canonical bind sources.
+        val realDataDir = tmp.newFolder("data-data-pkg-files")
+        val userZeroLink = File(tmp.root, "data-user-0-pkg-files").toPath()
+        java.nio.file.Files.createSymbolicLink(userZeroLink, realDataDir.toPath())
+        val viaSymlink = FreehandBashExecutor.create(userZeroLink.toFile(), tmp.newFolder("uploads-via-link"), repo, row, conversation, model, assistant)
+        try {
+            assertEquals(viaSymlink.store.exchange.canonicalFile, viaSymlink.store.exchange.absoluteFile.normalize())
+            val prootArgs = me.rerere.workspace.ProotLauncher.buildCommand(
+                proot = File("/bin/true"),
+                filesDir = manager.filesDir(row.root),
+                linuxDir = manager.linuxDir(row.root),
+                bindMounts = listOf(me.rerere.workspace.WorkspaceBindMount(viaSymlink.store.exchange.apply { mkdirs() }, "/.freehand", required = true)),
+            )
+            assertTrue(prootArgs.any { it.endsWith(":/.freehand") })
+        } finally {
+            viaSymlink.close()
+        }
+    }
+}

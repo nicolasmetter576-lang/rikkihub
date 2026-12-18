@@ -46,7 +46,7 @@ internal class AgyReconstruction(channel: AcpSession.Channel) {
                     builtinTools = if (raw) emptyList() else preview?.allowedBuiltinTools.orEmpty(),
                     toolNames = tools,
                     agents = prepared?.subagentDescriptions.orEmpty(),
-                    unsupported = preview == null || !raw && (prepared.agentBody == null ||
+                    unsupported = preview == null || prepared.effectiveMode == AgyProfileMode.FREEHAND || !raw && (prepared.agentBody == null ||
                         prepared.usesWorkspaceAgentOwnBody || preview.nativeSkills.isNotEmpty()),
                 )
             }

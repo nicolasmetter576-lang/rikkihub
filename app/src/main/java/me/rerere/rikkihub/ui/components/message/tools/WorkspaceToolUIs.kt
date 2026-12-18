@@ -9,6 +9,19 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.produceState
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.delay
+import kotlin.time.Clock
+import me.rerere.ai.ui.ToolApprovalState
+import me.rerere.rikkihub.data.ai.tools.issuedWorkspaceIdentity
+import me.rerere.rikkihub.data.cli.AcpParts
+import me.rerere.rikkihub.data.repository.WorkspaceRepository
+import me.rerere.rikkihub.data.workspace.WorkspaceRemoteService
+import org.koin.compose.koinInject
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -315,9 +328,134 @@ private fun FileContentPreview(path: String?, code: String) {
     }
 }
 
-/**
- * 工作空间执行 Shell: 摘要显示退出状态与输出首部, 详情为命令 + stdout/stderr
- */
+internal fun ToolUIContext.commandStatus(): Int {
+    val status = AcpParts.status(tool) ?: content.getStringContent("status")
+    return when {
+        status == "interrupted_unconfirmed" || status == "outcome_unknown" -> R.string.freehand_command_unknown
+        tool.approvalState is ToolApprovalState.Denied || status == "denied" -> R.string.freehand_command_denied
+        tool.isPending || status == "pending" -> R.string.freehand_command_pending
+        status == "background" -> R.string.freehand_command_background
+        status == "in_progress" || status == "running" -> R.string.tool_ui_subagent_state_running
+        status == "timeout" -> R.string.freehand_command_timeout
+        status == "unavailable" || status == "invalid_arguments" -> R.string.tool_ui_shell_not_run
+        status == "cancelled" -> R.string.tool_ui_shell_cancelled
+        status == "failed" || status == "exited" && content.int("exit_code") != 0 -> R.string.tool_ui_shell_failed
+        status == "completed" || status == "exited" -> R.string.freehand_command_done
+        tool.startedAt != null && !tool.isExecuted ->
+            if (loading) R.string.tool_ui_subagent_state_running else R.string.freehand_command_unknown
+        !tool.isExecuted && loading -> R.string.freehand_command_waiting
+        else -> R.string.tool_ui_shell_outcome_unknown
+    }
+}
+
+internal object CommandToolUI : ToolUIRenderer {
+    override val toolName = "acp_run_command"
+    override val rendersOwnPendingActions = true
+    override val rendersOwnDuration = true
+    override fun icon(context: ToolUIContext) = HugeIcons.ComputerTerminal01
+
+    @Composable
+    override fun title(context: ToolUIContext): String {
+        val status = context.commandStatus()
+        val acp = context.tool.acpMetadata
+        val started = context.tool.startedAt
+        val duration = if (status == R.string.tool_ui_subagent_state_running && started != null) {
+            val seconds by produceState(0L, started) {
+                while (true) {
+                    value = (Clock.System.now() - started).inWholeSeconds.coerceAtLeast(0)
+                    delay(1000)
+                }
+            }
+            stringResource(R.string.freehand_seconds, seconds)
+        } else null
+        val code = acp.int("exitCode") ?: context.content.int("exit_code")
+        return listOfNotNull(
+            if (acp == null) "Bash" else "Antigravity",
+            stringResource(status),
+            duration,
+            acp.getStringContent("backgroundTaskId").takeIf { status == R.string.freehand_command_background },
+            code?.let { stringResource(R.string.freehand_exit_code, it) },
+            if (acp.boolean("previewOnly") == true) stringResource(R.string.freehand_preview_only) else null,
+        ).joinToString(" · ")
+    }
+
+    override fun hasSummary(context: ToolUIContext) = true
+
+    @Composable
+    override fun Summary(context: ToolUIContext) = CommandDetails(context, full = false)
+
+    @Composable
+    override fun Preview(context: ToolUIContext, onDismissRequest: () -> Unit) {
+        Column(Modifier.fillMaxHeight(0.8f).verticalScroll(rememberScrollState()).padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(title(context), style = MaterialTheme.typography.titleMedium)
+            CommandDetails(context, full = true)
+        }
+    }
+
+    @Composable
+    private fun CommandDetails(context: ToolUIContext, full: Boolean) {
+        val tool = context.tool
+        val command = context.arguments.getStringContent("CommandLine")
+            ?: context.arguments.getStringContent("command") ?: tool.input
+        val cwd = context.arguments.getStringContent("Cwd") ?: context.arguments.getStringContent("cwd")
+        val denied = tool.approvalState as? ToolApprovalState.Denied
+        val pending = tool.isPending
+        val output = when {
+            denied != null -> denied.reason
+            AcpParts.hasPlaceholderOutput(tool) -> ""
+            tool.acpMetadata != null || context.content == null ->
+                tool.output.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text }
+            else -> listOf("stdout", "stderr", "error").mapNotNull { context.content.getStringContent(it) }
+                .filter(String::isNotBlank).joinToString("\n")
+        }
+        SelectionContainer {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                if (pending || cwd != null) {
+                    val directory = cwd ?: pendingDirectory(context)
+                    Text(stringResource(R.string.freehand_directory, directory), style = MaterialTheme.typography.labelMedium)
+                }
+                Text(
+                    command, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall,
+                    maxLines = if (pending || full) Int.MAX_VALUE else 2, overflow = TextOverflow.Ellipsis,
+                )
+                if (output.isNotBlank()) {
+                    Text(output, style = MaterialTheme.typography.bodySmall, maxLines = if (full) Int.MAX_VALUE else 6,
+                        overflow = TextOverflow.Ellipsis)
+                }
+            }
+        }
+        if (pending && context.onToolApproval != null) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                TextButton(onClick = { context.onToolApproval(false, "") }, modifier = Modifier.weight(1f)) {
+                    Text(stringResource(R.string.chat_message_tool_deny))
+                }
+                TextButton(onClick = { context.onToolApproval(true, "") }, modifier = Modifier.weight(1f)) {
+                    Text(stringResource(R.string.freehand_allow_once))
+                }
+            }
+        }
+    }
+
+    @Composable
+    private fun pendingDirectory(context: ToolUIContext): String {
+        val relative = context.workspaceCwd.orEmpty().removePrefix("/workspace").trim('/')
+        val id = context.tool.issuedWorkspaceIdentity?.workspaceId
+        if (id != null) {
+            val repository = koinInject<WorkspaceRepository>()
+            val workspace by remember(id) { repository.getByIdFlow(id) }.collectAsStateWithLifecycle(null)
+            if (workspace == null) return stringResource(R.string.cli_status_checking)
+            if (workspace?.remoteEnabled == true) {
+                val remote = koinInject<WorkspaceRemoteService>()
+                val status by remember(id) { remote.observeStatus(id) }.collectAsStateWithLifecycle(null)
+                val config = status?.config ?: return stringResource(R.string.cli_status_checking)
+                return "SSH · ${config.host} · " + listOf(config.remotePath.trimEnd('/'), relative).joinToString("/")
+            }
+        }
+        return if (relative.isBlank()) "/workspace" else "/workspace/$relative"
+    }
+}
+
 object PersistentBashToolUI : ToolUIRenderer {
     private const val TITLE_MAX_CHARS = 40
     private const val SUMMARY_MAX_LINES = 8

@@ -38,6 +38,7 @@ import me.rerere.rikkihub.data.cli.arr
 import me.rerere.rikkihub.data.cli.obj
 import me.rerere.rikkihub.data.cli.str
 import me.rerere.rikkihub.data.datastore.findModelById
+import me.rerere.rikkihub.data.db.entity.WorkspaceMode
 import me.rerere.rikkihub.data.repository.WorkspaceRepository
 import me.rerere.rikkihub.data.workspace.WORKSPACE_TEXT_EXTENSIONS
 import me.rerere.rikkihub.data.workspace.workspaceFileExtension
@@ -235,6 +236,7 @@ internal class WorkFiles(
         ): Boolean {
             val id = route.assistant.workspaceId?.toString() ?: return false
             val workspace = workspaces.getById(id)?.takeIf { it.filesReady } ?: return false
+            if (workspace.mode == WorkspaceMode.FREEHAND || workspace.hasConflictingModeFlags) return false
             val gate = workspaces.runtimeGate.snapshot(id)
             if (gate.closed || gate.sealed || gate.quarantined) return false
             val conversation = route.conversation

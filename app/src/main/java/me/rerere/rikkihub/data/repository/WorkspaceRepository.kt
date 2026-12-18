@@ -52,6 +52,10 @@ import me.rerere.workspace.WorkspaceTextWriteGuard
 import java.nio.file.LinkOption
 import java.nio.file.attribute.BasicFileAttributes
 import me.rerere.rikkihub.data.book.history.HistorySource
+import me.rerere.workspace.WorkspaceBindMount
+import me.rerere.workspace.WorkspaceFilesScope
+import me.rerere.workspace.WorkspaceSubprocess
+import me.rerere.workspace.WorkspaceSubprocessRequest
 import me.rerere.workspace.WorkspaceBackend
 import me.rerere.workspace.WorkspaceManager
 import me.rerere.workspace.WorkspaceMountSelection
@@ -229,6 +233,7 @@ class WorkspaceRepository(
                         next.createdAt == current.createdAt
                     ) { "Workspace identity cannot be changed" }
                     require(!(next.harnessMinimal && next.bookMode)) { "A harness workspace cannot be a book workspace" }
+                    require(!next.hasConflictingModeFlags) { "Conflicting workspace mode flags" }
                     if (next.codemodeMode != current.codemodeMode) {
                         CodemodeMode.parseStrict(next.codemodeMode)
                     }
@@ -255,6 +260,9 @@ class WorkspaceRepository(
                 }
                 val base = baseline
                 if (base != null && next != null) {
+                    if (base.mode != next.mode || base.remoteEnabled != next.remoteEnabled || base.linuxRuntimeId != next.linuxRuntimeId) {
+                        check(!hasUnconfirmedFreehandCommand(id)) { "Freehand 命令尚未确认退出，请检查运行环境后再切换。" }
+                    }
                     val wasRemoteBook = base.remoteEnabled && base.bookMode
                     val isRemoteBook = next.remoteEnabled && next.bookMode
                     if (wasRemoteBook != isRemoteBook) {
@@ -291,7 +299,9 @@ class WorkspaceRepository(
             plans.mapValues { (id, pair) ->
                 val (current, next) = pair
                 require(current.id == id && next.id == current.id && next.root == current.root &&
-                    next.createdAt == current.createdAt && next.harnessMinimal == current.harnessMinimal
+                    next.createdAt == current.createdAt && next.mode == current.mode &&
+                    next.freehand == current.freehand && next.bookMode == current.bookMode &&
+                    next.harnessMinimal == current.harnessMinimal
                 ) { "Workspace identity cannot be changed" }
                 if (next.toolEnablement != current.toolEnablement) WorkspaceToolEnablement.parse(next.toolEnablement)
                 if (next.subagentPresets != current.subagentPresets) WorkspaceSubagentPresets.parse(next.subagentPresets)
@@ -359,7 +369,7 @@ class WorkspaceRepository(
         codemodeApproval: CodemodeApprovalPolicy = CodemodeApprovalPolicy.FOLLOW_TOOLS,
         linuxRuntimeIdOverride: String? = UNSPECIFIED_RUNTIME_OVERRIDE,
     ): WorkspaceEntity {
-        val harnessMinimal = mode == WorkspaceMode.HARNESS_MINIMAL
+        val exposeSharedFiles = mode != WorkspaceMode.HARNESS_MINIMAL && mode != WorkspaceMode.FREEHAND
         val id = Uuid.random().toString()
         val now = System.currentTimeMillis()
         val finalName = name.trim().ifBlank { "Workspace" }
@@ -398,19 +408,17 @@ class WorkspaceRepository(
                 createdAt = now,
                 updatedAt = now,
                 lastAccessAt = null,
-                harnessMinimal = harnessMinimal,
-                exposeUpload = !harnessMinimal,
-                exposeSkills = !harnessMinimal,
-                exposeToolOutputs = true,
+                exposeUpload = exposeSharedFiles,
+                exposeSkills = exposeSharedFiles,
+                exposeToolOutputs = mode != WorkspaceMode.FREEHAND,
                 // 新工作区默认关闭子代理工具（可在「工具启用」里打开）；已有工作区不受影响
                 toolEnablement = WorkspaceToolEnablement.validatedJson(mapOf(BuiltinToolIds.SUBAGENT to false)),
-                bookMode = mode == WorkspaceMode.BOOK,
                 bookPromptLanguage = bookPromptLanguage.id,
                 remoteEnabled = remoteEnabled,
                 codemodeMode = codemodeMode.id,
                 codemodeApproval = codemodeApproval.id,
                 linuxRuntimeId = resolvedRuntimeId,
-            )
+            ).withMode(mode)
             onBackendTopologyChanged(workspace)
             if (!remoteEnabled) {
                 manager.ensureWorkspace(workspace.root)
@@ -441,22 +449,14 @@ class WorkspaceRepository(
         return dao.getAll().any { it.id != excludeId && it.name.trim() == target }
     }
 
-    /** 原子切换工作区工具模式（标准 / 作品 / 极简），同时写入互斥位且保持挂载开关原样不动。 */
+    /** 原子切换工作区工具模式，同时写入互斥位且保持挂载开关原样不动。 */
     suspend fun setMode(id: String, mode: WorkspaceMode): Boolean =
-        applyConfigPatch(id) {
-            it.copy(
-                bookMode = mode == WorkspaceMode.BOOK,
-                harnessMinimal = mode == WorkspaceMode.HARNESS_MINIMAL,
-            )
-        } != null
+        applyConfigPatch(id) { it.withMode(mode) } != null
 
-    /** 标准模式与作品模式互转；开启作品模式时自动清掉极简位，转回标准只是收起作品功能。 */
+    /** 关闭作品模式时不改变其他模式。 */
     suspend fun setBookMode(id: String, enabled: Boolean): Boolean =
         applyConfigPatch(id) {
-            it.copy(
-                bookMode = enabled,
-                harnessMinimal = if (enabled) false else it.harnessMinimal,
-            )
+            if (enabled) it.withMode(WorkspaceMode.BOOK) else it.copy(bookMode = false)
         } != null
 
     suspend fun setCodemodeMode(id: String, mode: CodemodeMode): Boolean =
@@ -1847,6 +1847,7 @@ class WorkspaceRepository(
 
     suspend fun delete(id: String): Boolean {
         val workspace = dao.getById(id) ?: return false
+        check(!hasUnconfirmedFreehandCommand(id)) { "Freehand 命令尚未确认退出，请检查运行环境后再删除。" }
         runtimeGate.closeWorkspace(id)
         sessionInvalidation.closeWorkspace(workspace.id, workspace.root)
         val deletedRows = dao.deleteById(id)
@@ -1968,6 +1969,94 @@ class WorkspaceRepository(
         }
 
     /** Starts a long-lived program on plain pipes inside the workspace rootfs ([filesScope]: confined like model shells). */
+    private val freehandProcesses = java.util.concurrent.ConcurrentHashMap<String, WorkspaceSubprocess>()
+    private val unknownRemoteCommands = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private val unconfirmedAgyCommands = java.util.concurrent.ConcurrentHashMap<Uuid, Set<String>>()
+
+    internal fun trackFreehandAgyCommands(conversationId: Uuid, targets: Set<String>) {
+        if (targets.isEmpty()) unconfirmedAgyCommands.remove(conversationId)
+        else unconfirmedAgyCommands[conversationId] = targets
+    }
+
+    internal fun freehandRemote(
+        workspace: WorkspaceEntity, endpoint: me.rerere.workspace.ssh.SshEndpointConfig,
+        cwd: String?, filesScope: String?, token: String,
+    ) = checkNotNull(directSsh).FreehandRemote(workspace.root, endpoint, cwd, filesScope, token)
+
+    internal suspend fun freehandDeviceFingerprint(workspaceId: String, filesScope: String?): String? =
+        if (filesScope == null) deviceDirectoryService?.snapshotFingerprint(workspaceId) else null
+
+    internal suspend fun freehandMounts(workspace: WorkspaceEntity, filesScope: String?) =
+        agentMounts(workspace, filesScope).copy(exposedTargets = emptySet())
+
+    internal suspend fun freehandBash(workspace: WorkspaceEntity, cwd: String?): String {
+        check(workspace.shellReady && rootfsReady(workspace.id)) { "请先为工作区安装并启用 Linux。" }
+        val linux = checkNotNull(localLinuxDir(workspace.id)) { "Linux 运行环境不可用。" }
+        val files = checkNotNull(localFilesDir(workspace.id)) { "工作区目录不可用。" }
+        check(files.isDirectory) { "工作区目录不存在。" }
+        if (cwd != null) WorkspaceFilesScope.resolveSource(files, cwd)
+        return listOf("/bin/bash", "/usr/bin/bash").firstOrNull { path ->
+            val executable = File(linux, path.removePrefix("/"))
+            executable.isFile && executable.canExecute()
+        } ?: error("当前 Linux 没有可用的 Bash，仅有 sh 无法运行 Freehand。")
+    }
+
+    internal suspend fun <T> withFreehandProcess(
+        workspace: WorkspaceEntity,
+        cwd: String?,
+        mounts: WorkspaceMountSelection,
+        exchange: File,
+        remote: SshWorkspaceBackend.FreehandRemote?,
+        execution: String,
+        command: String,
+        consume: suspend (WorkspaceSubprocess) -> T,
+    ): T = withContext(Dispatchers.IO) {
+        val live = requireWorkspace(workspace.id)
+        check(live.mode == WorkspaceMode.FREEHAND && live.remoteEnabled == (remote != null) &&
+            live.root == workspace.root && live.linuxRuntimeId == workspace.linuxRuntimeId &&
+            live.toolApprovals == workspace.toolApprovals && live.toolEnablement == workspace.toolEnablement &&
+            freehandMounts(live, mounts.filesScope) == mounts) { "工作区或授权已变更，请重新发起命令。" }
+        val lease = if (remote == null) runtimeCoordinator?.acquireLease(runtimeKeyOf(live)) else null
+        var process: WorkspaceSubprocess? = null
+        try {
+            currentCoroutineContext().ensureActive()
+            val proc = if (remote != null) remote.start(command) else {
+                val bash = freehandBash(live, cwd)
+                val mountPoint = File(checkNotNull(localLinuxDir(live.id)), ".freehand")
+                check(!Files.isSymbolicLink(mountPoint.toPath()) && (mountPoint.isDirectory || mountPoint.mkdir()))
+                check(!Files.isSymbolicLink(exchange.toPath()))
+                val canonicalExchange = exchange.canonicalFile
+                manager.openSubprocess(live.root, WorkspaceSubprocessRequest(
+                    command = listOf(bash, "-c", command),
+                    cwd = cwd?.let(WorkspaceFilesScope::guestPath) ?: "/workspace",
+                    env = mapOf("FREEHAND_DIR" to "/.freehand"),
+                    mounts = mounts,
+                    shellCompatibilityMode = live.shellCompatibilityMode,
+                    extraBinds = listOf(WorkspaceBindMount(canonicalExchange, "/.freehand", required = true)),
+                ))
+            }
+            process = proc
+            freehandProcesses[live.id] = proc
+            runCatching { proc.stdin.close() }
+            consume(proc)
+        } finally {
+            // Keep the gate operation and runtime lease until the actual waiter confirms exit.
+            withContext(NonCancellable) {
+                process?.let { proc ->
+                    proc.close()
+                    val code = proc.awaitExit()
+                    if (remote != null && code < 0) unknownRemoteCommands.add("${live.id}/$execution")
+                    freehandProcesses.remove(live.id, proc)
+                }
+                lease?.close()
+            }
+        }
+    }
+
+    internal fun hasUnconfirmedFreehandCommand(workspaceId: String) =
+        workspaceId in freehandProcesses.keys || unknownRemoteCommands.any { it.startsWith("$workspaceId/") } ||
+            unconfirmedAgyCommands.values.any { workspaceId in it }
+
     suspend fun openSubprocess(
         workspaceId: String,
         request: me.rerere.workspace.WorkspaceSubprocessRequest,
@@ -1983,6 +2072,11 @@ class WorkspaceRepository(
                 // Layer 1 isolation: NEVER call agentMounts(workspace, ...) for shared pure-chat containers,
                 // so the shared workspace's device directories, /tool_outputs, and /subagent_runs never leak.
                 request.mounts.copy(deviceMounts = emptyList(), filesScope = null)
+            } else if (request.freehandMountIsolation) {
+                check(!workspace.remoteEnabled && workspace.mode == WorkspaceMode.FREEHAND) {
+                    me.rerere.rikkihub.data.cli.FREEHAND_AGY_UNAVAILABLE
+                }
+                freehandMounts(workspace, filesScope)
             } else {
                 agentMounts(workspace, filesScope)
             }

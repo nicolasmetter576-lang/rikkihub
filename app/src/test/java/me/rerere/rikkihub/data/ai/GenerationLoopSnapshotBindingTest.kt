@@ -11,6 +11,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import me.rerere.ai.core.MessageRole
@@ -31,6 +32,8 @@ import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.WorkspaceToolIdentity
 import me.rerere.ai.ui.WorkspaceToolMode
 import me.rerere.rikkihub.data.ai.tools.ChatToolSnapshot
+import me.rerere.rikkihub.data.ai.tools.WORKSPACE_TOOL_IDENTITY
+import me.rerere.rikkihub.data.ai.tools.issuedWorkspaceIdentity
 import me.rerere.rikkihub.data.ai.transformers.InputMessageTransformer
 import me.rerere.rikkihub.data.ai.transformers.TransformerContext
 import me.rerere.rikkihub.data.datastore.Settings
@@ -297,6 +300,52 @@ class GenerationLoopSnapshotBindingTest {
     // ---------------------------------------------------------------
     // 恢复 Approved：历史里的已批准调用（例如进程重启后批准）按当前工具执行
     // ---------------------------------------------------------------
+    @Test
+    fun `Bash approval binds the issuing implementation and cannot cross modes even under an alias`() = runBlocking {
+        val minimal = WorkspaceToolIdentity("w", "bash", mode = WorkspaceToolMode.HARNESS_MINIMAL)
+        val freehand = minimal.copy(mode = WorkspaceToolMode.FREEHAND, implementationId = "freehand_bash")
+        val alias = "execute_command"
+        val tool = wsTool(alias, minimal).copy(needsApproval = { true })
+        val h = harness(listOf(toolStepScript("call", alias, "{}"), textStepScript("done")))
+        val waiting = h.loop.collectAll(h.settings, h.model, snapshotQueue(snapshotOf(tool)))
+        assertEquals(GenerationChunk.GenerationEnd.Reason.AWAITING_APPROVAL, waiting.endReason())
+        val message = waiting.transcript().last()
+        val pending = message.getTools().single()
+        assertEquals(minimal, pending.issuedWorkspaceIdentity)
+        val approved = pending.copy(approvalState = ToolApprovalState.Approved)
+        var calls = 0
+        val current = wsTool(alias, freehand) { calls++; emptyList() }
+        val resumed = h.loop.collectAll(
+            h.settings, h.model, snapshotQueue(snapshotOf(current)),
+            initialMessages = listOf(UIMessage.user("hi"), message.copy(parts = listOf(approved))),
+        )
+        assertEquals("unavailable", statusOf(resumed.transcript().flatMap { it.getTools() }.single()))
+        assertEquals(0, calls)
+    }
+
+    @Test
+    fun `unbound or interrupted calls cannot resume as Freehand or return to persistent Bash`() = runBlocking {
+        val minimal = WorkspaceToolIdentity("w", "bash", mode = WorkspaceToolMode.HARNESS_MINIMAL)
+        val freehand = minimal.copy(mode = WorkspaceToolMode.FREEHAND, implementationId = "freehand_bash")
+        for ((issued, live) in listOf(null to freehand, freehand to minimal, freehand to freehand)) {
+            val part = UIMessagePart.Tool(
+                "c1", "bash", "{}", approvalState = ToolApprovalState.Approved,
+                metadata = issued?.let { JsonObject(mapOf(WORKSPACE_TOOL_IDENTITY to JsonInstant.encodeToJsonElement(it))) },
+                startedAt = if (live == minimal) kotlin.time.Instant.fromEpochMilliseconds(1L) else null,
+            )
+            var calls = 0
+            val tool = wsTool("bash", live) { calls++; emptyList() }
+            val h = harness(listOf(textStepScript("done")))
+            val result = h.loop.collectAll(
+                h.settings, h.model, snapshotQueue(snapshotOf(tool)),
+                initialMessages = listOf(UIMessage.user("hi"), UIMessage(role = MessageRole.ASSISTANT, parts = listOf(part))),
+            )
+            val closed = result.transcript().flatMap { it.getTools() }.single()
+            assertEquals(0, calls)
+            assertEquals(if (part.startedAt == null) "unavailable" else "outcome_unknown", statusOf(closed))
+        }
+    }
+
     @Test
     fun `approved workspace part from history executes with the current tool`() = runBlocking {
         var executed = false

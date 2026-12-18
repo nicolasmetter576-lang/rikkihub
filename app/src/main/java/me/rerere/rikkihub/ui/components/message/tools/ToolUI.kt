@@ -37,6 +37,9 @@ import me.rerere.rikkihub.ui.components.richtext.HighlightCodeBlock
 import me.rerere.rikkihub.ui.components.richtext.ZoomableAsyncImage
 import me.rerere.rikkihub.ui.components.ui.FormItem
 import me.rerere.rikkihub.utils.JsonInstant
+import me.rerere.rikkihub.data.ai.tools.FREEHAND_BASH_IMPLEMENTATION_ID
+import me.rerere.rikkihub.data.ai.tools.issuedWorkspaceIdentity
+import me.rerere.rikkihub.data.cli.AcpParts
 import me.rerere.rikkihub.utils.JsonInstantPretty
 import me.rerere.rikkihub.utils.jsonPrimitiveOrNull
 
@@ -57,6 +60,7 @@ data class ToolUIContext(
     val onToolApproval: ((approved: Boolean, reason: String) -> Unit)? = null,
     /** 可选打开详情抽屉回调（供摘要卡“完整脚本”按钮直达 85% BottomSheet） */
     val onOpenPreview: (() -> Unit)? = null,
+    val workspaceCwd: String? = null,
 )
 
 /**
@@ -152,11 +156,20 @@ object ToolUIRegistry {
         tool: UIMessagePart.Tool,
         overrides: Map<String, ToolOverride> = emptyMap(),
     ): ToolUIRenderer {
+        if (tool.isCommand) return CommandToolUI
         if (tool.metadataAs<SubagentMetadata>() != null) return SubagentToolUI
         if (tool.metadataAs<CodemodeMetadata>() != null) return CodemodeToolUI
         return resolve(tool.toolName, overrides)
     }
 }
+
+private val UIMessagePart.Tool.isCommand: Boolean
+    get() = issuedWorkspaceIdentity?.implementationId == FREEHAND_BASH_IMPLEMENTATION_ID ||
+        toolName == CommandToolUI.toolName && acpMetadata != null
+
+internal val UIMessagePart.Tool.isRunningCommand: Boolean
+    get() = !isExecuted && !isPending && startedAt != null && finishedAt == null && isCommand &&
+        (acpMetadata == null || AcpParts.status(this) == "in_progress")
 
 internal fun JsonElement?.getStringContent(key: String): String? =
     this?.jsonObjectOrNull?.get(key)?.jsonPrimitiveOrNull?.contentOrNull

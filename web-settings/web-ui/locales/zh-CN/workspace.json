@@ -100,6 +100,25 @@
     "back_to_chat": "返回聊天",
     "open": "打开工作区"
   },
+  "freehand": {
+    "phone": "手机 Linux",
+    "ssh": "使用 Freehand 时，命令和本次可编辑的对话发送副本（transcript.json）都会发到 SSH 电脑。",
+    "terminal": "切换模式可能关闭已连接的终端，已写入的文件会保留。",
+    "needs_linux": "命令环境尚未就绪，请检查上方的 Linux 设置。",
+    "command": "允许模型运行命令",
+    "ask": "执行前询问",
+    "shared": "命令权限按各模式中更严格的设置生效。修改这里也会更新标准、作品和极简模式的命令权限。",
+    "paused": "Freehand 暂停脚本编排、其他内置工具、首条消息文件列表、子代理和共享目录挂载。切回后自动恢复这些设置。",
+    "create_mismatch": "工作区已创建，但手机端版本未启用 Freehand。请更新应用后在工作区设置中切换。",
+    "unsupported": "手机端未确认支持 Freehand。请更新应用并刷新网页，核对当前模式。",
+    "stale": "工作区已在另一端更改，本次未保存。请核对最新设置后再操作。",
+    "conflict_badge": "模式冲突",
+    "repair": "多个模式同时开启，命令已暂停。选择一个模式即可修复。",
+    "unknown": "当前版本无法识别此模式，请更新后重试。",
+    "keep": "保留当前模式",
+    "stop_switch": "停止并切换",
+    "switch": "切换模式"
+  },
   "list": {
     "title": "工作区",
     "description": "打开手机上的沙箱工作区，浏览文件、上传内容，并连接交互式终端。",
@@ -116,7 +135,7 @@
     "delete_remote_confirm": "确定删除工作区「{{name}}」？只会移除手机端的连接配置、密钥和本地镜像缓存，绝不会删除或修改电脑上的任何文件。",
     "open": "打开",
     "storage_source": "存储位置",
-    "storage_local": "本机存储",
+    "storage_local": "手机存储",
     "storage_local_desc": "在手机沙箱目录中保存工作区文件。",
     "storage_remote": "电脑 SSH",
     "storage_remote_desc": "直连电脑文件夹和终端，无需在电脑上安装额外程序。",
@@ -124,16 +143,19 @@
     "mode": {
       "normal": "标准",
       "book": "作品",
-      "minimal": "DSH"
+      "minimal": "极简",
+      "freehand": "Freehand"
     },
     "mode_desc": {
       "normal": "在 Linux 环境里用文件、命令行和子代理工具。",
       "book": "按章节写作、统计字数，无需安装 Linux。",
-      "minimal": "用持续运行的 Bash 与文本编辑工具替代内置文件和命令工具。"
+      "minimal": "用持续运行的 Bash 与文本编辑工具替代内置文件和命令工具。",
+      "freehand": "模型可运行命令、自己编写工具，决定后面还要读哪些结果。"
     },
     "mode_badge": {
       "book": "作品",
-      "minimal": "Harness 工具"
+      "minimal": "极简",
+      "freehand": "Freehand"
     },
     "mode_title": "模式"
   },
@@ -388,7 +410,8 @@
     "mode_short": {
       "normal": "标准",
       "book": "作品",
-      "minimal": "极简"
+      "minimal": "极简",
+      "freehand": "Freehand"
     },
     "first_message_snapshot_depth": "列表层数",
     "first_message_snapshot_depth_desc": "1 层只列工作目录本身；更多层按缩进列出子文件夹。总共最多 200 项，.git 和 node_modules 不展开。",

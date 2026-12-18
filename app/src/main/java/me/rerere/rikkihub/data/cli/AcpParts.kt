@@ -5,6 +5,7 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import me.rerere.ai.core.MessageRole
@@ -42,6 +43,118 @@ object AcpParts {
         (part.metadata?.obj(META_KEY)?.get(META_PLACEHOLDER) as? JsonPrimitive)?.booleanOrNull == true
 
     fun status(part: UIMessagePart.Tool): String? = part.metadata?.obj(META_KEY)?.str("status")
+
+    private val background = Regex("""(?i)\b(?:tool is running as a )?background task with task id:\s*['"`]?([\w.-]+)?""")
+    private val exit = Regex("""(?i)\bcommand exited with code\s+(-?\d+)\b""")
+    private val notifiedTask = Regex("""(?im)^\s*task id\s*:\s*([\w.-]+)""")
+
+    internal fun commandCall(id: String, input: JsonObject, status: String) = buildJsonObject {
+        put("sessionUpdate", "tool_call")
+        put("name", "run_command")
+        put("toolCallId", id)
+        put("rawInput", input)
+        put("title", input.str("CommandLine") ?: input.str("command") ?: "run_command")
+        put("status", status)
+    }
+
+    internal fun startCommand(
+        message: UIMessage, id: String, input: JsonObject, workspaceId: String, sessionId: String,
+    ): UIMessage {
+        val started = fold(message, commandCall(id, input, "in_progress"))
+        return started.copy(parts = started.parts.map { part ->
+            if (part !is UIMessagePart.Tool || part.toolCallId != id) part else {
+                val acp = part.metadata?.obj(META_KEY).orEmpty() + mapOf(
+                    "freehandWorkspaceId" to JsonPrimitive(workspaceId),
+                    "sessionId" to JsonPrimitive(sessionId),
+                )
+                part.copy(metadata = JsonObject(part.metadata.orEmpty() + (META_KEY to JsonObject(acp))))
+            }
+        })
+    }
+
+    internal fun checkpointFailed(message: UIMessage, id: String): UIMessage {
+        val reason = "执行记录保存失败，命令未执行。"
+        return message.copy(parts = message.parts.map { part ->
+            if (part !is UIMessagePart.Tool || part.toolCallId != id) part else part.copy(
+                output = listOf(UIMessagePart.Text(reason)),
+                metadata = stripTransientAcpMeta(part.metadata, "failed"),
+                approvalState = ToolApprovalState.Denied(reason),
+                startedAt = null,
+            )
+        })
+    }
+
+    internal fun commandResult(message: UIMessage, id: String, payload: JsonObject): UIMessage {
+        val output = payload["toolResponse"] ?: payload["toolOutput"] ?: payload["result"] ?: return message
+        val text = rawOutputText(output)
+        if (!background.containsMatchIn(text) && !exit.containsMatchIn(text) &&
+            (output as? JsonObject)?.get("backgroundTaskId") == null &&
+            (output as? JsonObject)?.get("exitCode") == null &&
+            (output as? JsonObject)?.get("exit_code") == null
+        ) return message
+        return fold(message, buildJsonObject {
+            put("sessionUpdate", "tool_call_update")
+            put("toolCallId", id)
+            put("status", "completed")
+            put("rawOutput", output)
+        })
+    }
+
+    internal fun unconfirmedWorkspace(part: UIMessagePart.Tool): String? {
+        val acp = part.metadata?.obj(META_KEY) ?: return null
+        return acp.str("freehandWorkspaceId")?.takeIf {
+            acp.str("sessionId") != null && acp.str("status") in setOf("background", "interrupted_unconfirmed", "in_progress")
+        }
+    }
+
+    internal fun detachFreehandCommands(message: UIMessage): UIMessage {
+        if (message.getTools().none { isAcpTool(it) && (!it.isExecuted || unconfirmedWorkspace(it) != null) }) return message
+        val interrupted = finishInterrupted(message, "历史审批已失效，命令未执行。")
+        return interrupted.copy(parts = interrupted.parts.map { part ->
+            if (part !is UIMessagePart.Tool || !isAcpTool(part)) return@map part
+            val meta = part.metadata.orEmpty()
+            val acp = meta[META_KEY] as? JsonObject ?: return@map part
+            part.copy(
+                approvalState = if (part.approvalState is ToolApprovalState.Pending) {
+                    ToolApprovalState.Denied("历史审批已失效。")
+                } else part.approvalState,
+                metadata = JsonObject(meta + (META_KEY to JsonObject(acp - "sessionId"))),
+            )
+        })
+    }
+
+    private fun unconfirmed(part: UIMessagePart.Tool): UIMessagePart.Tool {
+        val text = pendingOutputOf(part).takeIf { it.isNotBlank() }?.let { listOf(UIMessagePart.Text(it)) }.orEmpty()
+        return part.copy(
+            output = part.output + text + UIMessagePart.Text("回复已停，命令是否结束未确认"),
+            metadata = stripTransientAcpMeta(part.metadata, "interrupted_unconfirmed"),
+            finishedAt = null,
+        )
+    }
+
+    /** A delayed receipt can only close the original card in the original ACP session. */
+    internal fun backgroundReceipt(message: UIMessage, sessionId: String, update: JsonObject): UIMessage {
+        val candidate = message.getTools().singleOrNull { tool ->
+            val acp = tool.metadata?.obj(META_KEY)
+            val id = update.str("toolCallId")
+            val task = taskId(update, outputText(update))
+            acp?.str("sessionId") == sessionId && status(tool) in setOf("background", "interrupted_unconfirmed") &&
+                (id == tool.toolCallId || id == null && task != null && task == acp.str("backgroundTaskId")) &&
+                (task == null || acp.str("backgroundTaskId") == null || task == acp.str("backgroundTaskId"))
+        } ?: return message
+        val receipt = JsonObject(update + ("toolCallId" to JsonPrimitive(candidate.toolCallId)))
+        val parts = upsertTool(message.parts, receipt, Clock.System.now(), create = false)
+        return if (parts == message.parts) message else message.copy(parts = parts)
+    }
+
+    private fun taskId(update: JsonObject, text: String): String? {
+        for (source in listOfNotNull(update, update.obj("rawOutput"), update.obj("_meta"), update.obj("metadata"))) {
+            (source.str("backgroundTaskId") ?: source.str("taskId") ?: source.str("task_id"))
+                ?.takeIf { it.isNotBlank() }?.let { return it }
+        }
+        return (background.find(text)?.groupValues?.get(1) ?: notifiedTask.find(text)?.groupValues?.get(1))
+            ?.trimEnd('.')?.takeIf { it.isNotBlank() }
+    }
 
     internal fun openToolIds(message: UIMessage): Set<String> = message.parts.mapNotNullTo(mutableSetOf()) {
         if (it is UIMessagePart.Tool && isAcpTool(it) && !it.isExecuted) it.toolCallId else null
@@ -122,6 +235,14 @@ object AcpParts {
             } ?: message
             "tool_call" -> message.copy(parts = upsertTool(closeReasoning(message.parts, now), update, now, create = true))
             "tool_call_update" -> message.copy(parts = upsertTool(message.parts, update, now, create = false))
+            "task_update", "task_notification" -> {
+                val task = taskId(update, outputText(update))
+                val tool = message.getTools().singleOrNull {
+                    task != null && it.metadata?.obj(META_KEY)?.str("backgroundTaskId") == task
+                }
+                val session = tool?.metadata?.obj(META_KEY)?.str("sessionId")
+                if (session == null) message else backgroundReceipt(message, session, update)
+            }
             "plan" -> message.copy(parts = upsertPlan(closeReasoning(message.parts, now), update))
             else -> message
         }
@@ -136,9 +257,13 @@ object AcpParts {
         reason: String,
         now: Instant = Clock.System.now(),
         cancelledCalls: Set<String>? = null,
+        disconnected: Boolean = false,
     ): UIMessage =
         message.copy(parts = closeReasoning(message.parts, now).map { part ->
             if (part is UIMessagePart.Tool && isAcpTool(part)) {
+                if (unconfirmedWorkspace(part) != null && status(part) != "interrupted_unconfirmed" &&
+                    (status(part) != "background" || disconnected || cancelledCalls != null)
+                ) return@map unconfirmed(part)
                 // A cancel can be followed by an empty "failed" frame. Never rewrite a previous failure
                 // or an actual result delivered during cancellation.
                 val cancelledPlaceholder = cancelledCalls != null && part.toolCallId in cancelledCalls &&
@@ -180,6 +305,7 @@ object AcpParts {
         reason: String,
         now: Instant = Clock.System.now(),
         closeOpenReasoning: Boolean = true,
+        keepBackground: Boolean = false,
     ): UIMessage {
         var latestActivity: Instant? = null
         for (part in message.parts) {
@@ -200,6 +326,11 @@ object AcpParts {
                     val sealed = (latestActivity?.coerceAtMost(now) ?: part.createdAt)
                         .coerceAtLeast(part.createdAt)
                     part.copy(finishedAt = sealed)
+                }
+                part is UIMessagePart.Tool && unconfirmedWorkspace(part) != null &&
+                    status(part) != "interrupted_unconfirmed" && (!keepBackground || status(part) != "background") -> {
+                    changed = true
+                    unconfirmed(part)
                 }
                 part is UIMessagePart.Tool && isAcpTool(part) && !part.isExecuted -> {
                     changed = true
@@ -288,9 +419,33 @@ object AcpParts {
         val previous = existing?.metadata?.obj(META_KEY) ?: JsonObject(emptyMap())
         val prevStaged = previous.str(META_PENDING_OUTPUT).orEmpty()
         val wasPlaceholder = (previous[META_PLACEHOLDER] as? JsonPrimitive)?.booleanOrNull == true
-        val status = update.str("status") ?: previous.str("status") ?: "pending"
-        val finished = status == "completed" || status == "failed"
         val incoming = outputText(update)
+        val reported = update.str("status")
+        val command = (previous.str("name") ?: update.str("name")) == "run_command"
+        if (command && existing?.approvalState is ToolApprovalState.Denied) return parts
+        val task = if (command) taskId(update, incoming) else null
+        val oldTask = previous.str("backgroundTaskId")
+        if (oldTask != null && task != null && task != oldTask) return parts
+        val prior = previous.str("status")
+        val tracking = prior == "background" || prior == "interrupted_unconfirmed"
+        val code = if (command) (update["exitCode"] as? JsonPrimitive)?.intOrNull
+            ?: (update.obj("rawOutput")?.get("exitCode") as? JsonPrimitive)?.intOrNull
+            ?: (update.obj("rawOutput")?.get("exit_code") as? JsonPrimitive)?.intOrNull
+            ?: exit.find(incoming)?.groupValues?.get(1)?.toIntOrNull() else null
+        val backgrounded = command && (background.containsMatchIn(incoming) ||
+            update["backgroundTask"] == JsonPrimitive(true) || task != null && !tracking && code == null)
+        if (previous["backgroundTask"] == JsonPrimitive(true) && (!tracking || backgrounded)) return parts
+        if ("freehandWorkspaceId" in previous && prior == "in_progress") {
+            // ACP can report an empty failed frame while cancelling, without an exit receipt.
+            if (reported == "pending" || reported == "failed" && code == null && incoming.isBlank()) return parts
+        }
+        val status = when {
+            backgrounded -> "background"
+            code != null && (reported == "completed" || reported == "failed" || tracking) -> if (code == 0) "completed" else "failed"
+            tracking && (reported !in setOf("completed", "failed") || incoming.isBlank()) -> return parts
+            else -> reported ?: prior ?: "pending"
+        }
+        val finished = status == "completed" || status == "failed"
         val initialName = update.str("name") ?: update.str("kind") ?: previous.str("name") ?: previous.str("kind") ?: "other"
         val input = (update["rawInput"] ?: update["args"])?.let { JsonInstant.encodeToString(JsonElement.serializer(), it) }
         val base = existing ?: UIMessagePart.Tool(toolCallId = id, toolName = TOOL_PREFIX + initialName, input = input ?: "{}")
@@ -298,7 +453,11 @@ object AcpParts {
         val nextOutput: List<UIMessagePart>
         var nextStaged: String? = null
         var nextPlaceholder = false
-        if (!finished) {
+        if (status == "background") {
+            nextOutput = listOf(UIMessagePart.Text(incoming.ifBlank { "已转入后台" }))
+        } else if (tracking && finished) {
+            nextOutput = listOf(UIMessagePart.Text(incoming.ifBlank { "退出码 $code" }))
+        } else if (!finished) {
             nextOutput = base.output
             if (base.output.isEmpty()) {
                 nextStaged = incoming.ifBlank { prevStaged }.takeIf { it.isNotBlank() }
@@ -334,6 +493,13 @@ object AcpParts {
             update.str("kind")?.let { put("kind", JsonPrimitive(it)) }
             update.str("title")?.let { put("title", JsonPrimitive(it)) }
             put("status", JsonPrimitive(status))
+            if (backgrounded) put("backgroundTask", JsonPrimitive(true))
+            task?.let { put("backgroundTaskId", JsonPrimitive(it)) }
+            code?.let { put("exitCode", JsonPrimitive(it)) }
+            if (command && (incoming.contains("truncated", true) || incoming.contains("/.gemini/") ||
+                    incoming.contains("/.rikkihub-agy/") || update.obj("rawOutput")?.get("truncated") == JsonPrimitive(true) ||
+                    update.obj("_meta")?.get("truncated") == JsonPrimitive(true))
+            ) put("previewOnly", JsonPrimitive(true))
             (update["locations"] as? JsonArray)?.let { put("locations", it) }
             (update["content"] as? JsonArray)?.let { content ->
                 val rich = content.filter { (it as? JsonObject)?.str("type") != "content" }
@@ -348,7 +514,11 @@ object AcpParts {
             input = input ?: base.input,
             metadata = JsonObject(base.metadata.orEmpty() + (META_KEY to acp)),
             startedAt = base.startedAt ?: now.takeIf { status == "in_progress" || finished },
-            finishedAt = if (finished) base.finishedAt ?: now else base.finishedAt,
+            finishedAt = when {
+                status == "background" -> null
+                finished -> base.finishedAt ?: now
+                else -> base.finishedAt
+            },
             output = nextOutput,
         )
         return if (existing == null) parts + tool else parts.toMutableList().also { it[index] = tool }
@@ -360,7 +530,7 @@ object AcpParts {
             if (obj.str("type") == "content") obj.obj("content")?.textOrNull()?.takeIf { it.isNotBlank() } else null
         }
         if (content.isNotEmpty()) return content.joinToString("\n")
-        return rawOutputText(update["rawOutput"])
+        return rawOutputText(update["rawOutput"] ?: update["output"] ?: update["message"])
     }
 
     private fun rawOutputText(raw: JsonElement?): String = when (raw) {

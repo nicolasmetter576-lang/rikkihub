@@ -12,6 +12,7 @@ enum class WorkspaceMode(val id: String) {
     NORMAL("normal"),
     HARNESS_MINIMAL("harness_minimal"),
     BOOK("book"),
+    FREEHAND("freehand"),
 }
 
 enum class CodemodeMode(val id: String) {
@@ -77,7 +78,7 @@ data class WorkspaceEntity(
     // 解码/校验见 data.ai.tools.WorkspaceToolEnablement, 损坏配置 fail-closed
     @ColumnInfo("tool_enablement", defaultValue = "{}")
     val toolEnablement: String = "{}",
-    // 创建时选择后固定：屏蔽 workspace_read/write/edit/shell，改用 DSH 极简 bash + str_replace_editor
+    // 极简模式：屏蔽 workspace_read/write/edit/shell，改用 DSH 极简 bash + str_replace_editor
     @ColumnInfo("harness_minimal", defaultValue = "0")
     val harnessMinimal: Boolean = false,
     @ColumnInfo("expose_upload", defaultValue = "1")
@@ -101,7 +102,7 @@ data class WorkspaceEntity(
     // 文件列表展开的层数（1 = 只列工作目录本身，相当于 ls），范围见 WORKSPACE_FILE_SNAPSHOT_MAX_DEPTH
     @ColumnInfo("first_message_file_snapshot_depth", defaultValue = "1")
     val firstMessageFileSnapshotDepth: Int = 1,
-    // 作品模式：标准模式的工具 + 作品工具 + 写作向提示词；与 harnessMinimal 互斥，可与标准模式互转
+    // 作品模式：标准模式的工具 + 作品工具 + 写作向提示词
     @ColumnInfo("book_mode", defaultValue = "0")
     val bookMode: Boolean = false,
     // 作品模式的工具提示词语言，见 data.ai.tools.BookPromptLanguage
@@ -119,13 +120,28 @@ data class WorkspaceEntity(
     // Linux 运行环境绑定：NULL = 独立环境，"shared" = 全局共享环境，"__legacy_unmigrated__" = DB51 一次性待迁移老行（DB51 -> DB52）
     @ColumnInfo("linux_runtime_id", defaultValue = "'__legacy_unmigrated__'")
     val linuxRuntimeId: String? = null,
+    @ColumnInfo("freehand", defaultValue = "0")
+    val freehand: Boolean = false,
 ) {
+    val hasConflictingModeFlags: Boolean
+        get() = (if (bookMode) 1 else 0) + (if (harnessMinimal) 1 else 0) + (if (freehand) 1 else 0) > 1
+
     val mode: WorkspaceMode
         get() = when {
             harnessMinimal -> WorkspaceMode.HARNESS_MINIMAL
             bookMode -> WorkspaceMode.BOOK
+            freehand -> WorkspaceMode.FREEHAND
             else -> WorkspaceMode.NORMAL
         }
+
+    fun withMode(target: WorkspaceMode): WorkspaceEntity = copy(
+        bookMode = target == WorkspaceMode.BOOK,
+        harnessMinimal = target == WorkspaceMode.HARNESS_MINIMAL,
+        freehand = target == WorkspaceMode.FREEHAND,
+    )
+
+    val effectiveCodemodeMode: CodemodeMode
+        get() = if (mode == WorkspaceMode.FREEHAND) CodemodeMode.OFF else resolvedCodemodeMode
 
     val resolvedCodemodeMode: CodemodeMode
         get() = CodemodeMode.fromStored(codemodeMode)
@@ -151,6 +167,7 @@ data class WorkspaceEntity(
     }.getOrDefault(emptyMap())
 
     fun exposedMountTargets(): Set<String> = buildSet {
+        if (mode == WorkspaceMode.FREEHAND || hasConflictingModeFlags) return emptySet()
         if (!remoteEnabled && exposeSkills) add("/skills")
         if (!remoteEnabled && exposeUpload) add("/upload")
         // /subagent_runs 与 /tool_outputs 共用一个暴露开关, 避免为日志目录新增 DB 列

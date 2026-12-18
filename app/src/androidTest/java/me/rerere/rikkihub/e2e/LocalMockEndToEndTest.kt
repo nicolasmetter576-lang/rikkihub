@@ -6,36 +6,40 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import me.rerere.ai.core.MessageRole
+import me.rerere.ai.provider.DEFAULT_MODEL_CONTEXT_LENGTH
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ModelAbility
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.ui.ContextCheckpointKind
+import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkihub.withTestCleanup
+import me.rerere.rikkihub.data.ai.AutoCompressMode
+import me.rerere.rikkihub.data.ai.CarryOriginalsMode
+import me.rerere.rikkihub.data.ai.CompressionConfig
+import me.rerere.rikkihub.data.ai.tools.local.LocalToolOption
 import me.rerere.rikkihub.data.creator.definition.CreatorAssistantDefinition
 import me.rerere.rikkihub.data.datastore.SettingsStore
+import me.rerere.rikkihub.data.datastore.findProvider
+import me.rerere.rikkihub.data.datastore.getCurrentAssistant
+import me.rerere.rikkihub.data.datastore.getCurrentChatModel
 import me.rerere.rikkihub.data.management.common.ManagementDomain
 import me.rerere.rikkihub.data.management.proposal.ProposalStatus
 import me.rerere.rikkihub.data.management.proposal.commandDomains
 import me.rerere.rikkihub.data.management.runtime.ManagementReadiness
 import me.rerere.rikkihub.data.management.runtime.ManagementRuntime
+import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.data.repository.ConversationRepository
-import me.rerere.rikkihub.data.ai.tools.local.LocalToolOption
 import me.rerere.rikkihub.service.CARRIED_ORIGINALS_HEADING
 import me.rerere.rikkihub.service.CarriedOriginalEdit
 import me.rerere.rikkihub.service.ChatService
 import me.rerere.rikkihub.service.CompressOrigin
 import me.rerere.rikkihub.service.CompressRequest
 import me.rerere.rikkihub.service.CompressStatus
-import me.rerere.rikkihub.data.ai.AutoCompressMode
-import me.rerere.rikkihub.data.ai.CarryOriginalsMode
-import me.rerere.rikkihub.data.ai.CompressionConfig
-import me.rerere.ai.provider.DEFAULT_MODEL_CONTEXT_LENGTH
 import me.rerere.rikkihub.web.dto.toDto
-import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
-import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.koin.core.context.GlobalContext
@@ -52,23 +56,111 @@ import kotlin.uuid.Uuid
 class LocalMockEndToEndTest {
     private val koin get() = GlobalContext.get()
     private val settings get() = koin.get<SettingsStore>()
-    private val modelId = Uuid.parse("4d0c7e44-1d0a-4c84-9a7b-0d6a1e8a0001")
-    private val providerId = Uuid.parse("4d0c7e44-1d0a-4c84-9a7b-0d6a1e8a0002")
+    private val createdIds = mutableSetOf<String>()
 
-    @Before fun configureMockProvider() = runBlocking {
-        settings.update { s ->
-            val provider = ProviderSetting.OpenAI(
-                id = providerId, name = "Local mock", apiKey = "mock-key",
-                baseUrl = "http://10.0.2.2:18080/v1",
-                models = listOf(Model(modelId = "mock-chat", displayName = "Mock chat", id = modelId,
-                    abilities = listOf(ModelAbility.TOOL))),
-            )
-            s.copy(
-                providers = s.providers.filterNot { it.id == providerId } + provider,
-                chatModelId = modelId,
-                enableSuggestion = false,
-                assistants = s.assistants.map { it.copy(chatModelId = modelId, streamOutput = true) },
-            )
+    private suspend fun withMock(
+        config: CompressionConfig = CompressionConfig(),
+        contextLength: Int = DEFAULT_MODEL_CONTEXT_LENGTH,
+        assistant: Assistant = Assistant(name = "Local mock"),
+        block: suspend (ChatService, ConversationRepository, Uuid) -> Unit,
+    ) {
+        val chat = koin.get<ChatService>()
+        val repo = koin.get<ConversationRepository>()
+        val model = Model(modelId = "mock-chat", displayName = "Mock chat", contextLength = contextLength,
+            abilities = listOf(ModelAbility.TOOL))
+        val provider = ProviderSetting.OpenAI(
+            name = "Local mock", apiKey = "mock-key", baseUrl = "http://10.0.2.2:18080/v1", models = listOf(model),
+        )
+        val selected = assistant.copy(chatModelId = model.id)
+        val before = settings.settingsSnapshot()
+        val id = Uuid.random()
+        chat.addConversationReference(id)
+        withTestCleanup(
+            { chat.stopGeneration(id) },
+            {
+                if (chat.cancelCompression(id)) {
+                    withTimeout(10_000) {
+                        chat.compressStateFlow(id).first {
+                            it?.status != CompressStatus.RUNNING && it?.status != CompressStatus.AWAITING_REVIEW
+                        }
+                    }
+                }
+            },
+            {
+                if (CreatorAssistantDefinition.isCreator(selected.id)) {
+                    val management = koin.get<ManagementRuntime>()
+                    management.list().filter { it.sessionId == id.toString() && it.status == ProposalStatus.PENDING_APPROVAL }
+                        .forEach { management.cancel(it.proposalId) }
+                }
+            },
+            {
+                val target = chat.currentCompressState(id)?.targetConversationId
+                for (owned in listOfNotNull(id, target)) {
+                    if (owned != id) chat.stopGeneration(owned)
+                    repo.getConversationById(owned)?.let { repo.deleteConversation(it) }
+                    chat.clearConversationErrors(owned)
+                }
+            },
+            { chat.removeConversationReference(id) },
+            {
+                settings.update { s ->
+                    s.copy(
+                        assistantId = before.assistantId,
+                        assistants = s.assistants.mapNotNull { current ->
+                            if (current.id == selected.id) before.assistants.find { it.id == selected.id } else current
+                        },
+                        providers = s.providers.filterNot { it.id == provider.id },
+                        chatModelId = before.chatModelId,
+                        fastModelId = before.fastModelId,
+                        enableAutoTitle = before.enableAutoTitle,
+                        enableSuggestion = before.enableSuggestion,
+                        compression = before.compression,
+                        quickMessages = s.quickMessages.filterNot { it.id.toString() in createdIds },
+                        promptLibrary = s.promptLibrary.filterNot { it.identifier in createdIds },
+                    )
+                }
+            },
+        ) {
+            settings.update { s ->
+                s.copy(
+                    providers = s.providers + provider,
+                    chatModelId = model.id,
+                    fastModelId = model.id,
+                    enableAutoTitle = false,
+                    enableSuggestion = false,
+                    compression = config,
+                    assistantId = selected.id,
+                    assistants = if (CreatorAssistantDefinition.isCreator(selected.id)) {
+                        s.assistants.map { if (it.id == selected.id) selected else it }
+                    } else s.assistants + selected,
+                )
+            }
+            val ready = withTimeout(10_000) {
+                settings.settingsFlow.first { it.assistantId == selected.id && it.getCurrentChatModel()?.id == model.id }
+            }
+            val route = ready.getCurrentChatModel()!!.findProvider(ready.providers)
+            assertEquals(provider.id, route?.id)
+            assertTrue("Expected the offline mock",
+                route is ProviderSetting.OpenAI && route.enabled && route.baseUrl == provider.baseUrl)
+            assertEquals(selected.workspaceId, ready.getCurrentAssistant().workspaceId)
+            chat.initializeConversation(id)
+            val conversation = chat.getConversationFlow(id).value
+            assertEquals(selected.id, conversation.assistantId)
+            assertEquals(null, conversation.cliSession)
+            block(chat, repo, id)
+        }
+    }
+
+    private suspend fun awaitReply(id: Uuid, timeout: Long = 60_000, done: suspend () -> Boolean) {
+        val chat = koin.get<ChatService>()
+        withTimeout(timeout) {
+            while (!done()) {
+                val failure = chat.errors.value.lastOrNull { it.conversationId == id && it.affectsReply }
+                if (failure != null && chat.getGenerationJobStateFlow(id).first() == null &&
+                    chat.currentCompressState(id)?.status != CompressStatus.RUNNING
+                ) throw failure.error
+                delay(250)
+            }
         }
     }
 
@@ -79,23 +171,15 @@ class LocalMockEndToEndTest {
     }
 
     @Test(timeout = 180_000) fun consecutiveTurnsPersistWithoutVersionConflicts() = runBlocking {
-        val chat = koin.get<ChatService>()
-        val repo = koin.get<ConversationRepository>()
-        val id = Uuid.random()
-        chat.addConversationReference(id)
-        try {
-            chat.initializeConversation(id)
+        withMock { chat, repo, id ->
             for (turn in 1..3) {
                 chat.sendMessage(id, listOf(UIMessagePart.Text("turn $turn")))
-                withTimeout(60_000) {
-                    while (true) {
-                        val saved = repo.getConversationById(id)
-                        val assistantTexts = saved?.currentMessages?.filter { it.role.name == "ASSISTANT" }
-                            ?.map { it.parts.filterIsInstance<UIMessagePart.Text>().joinToString { p -> p.text } }.orEmpty()
-                        if (assistantTexts.size == turn && assistantTexts.last().contains("turn $turn") &&
-                            chat.getConversationFlow(id).value.currentMessages.size == turn * 2) break
-                        delay(250)
-                    }
+                awaitReply(id) {
+                    val saved = repo.getConversationById(id)
+                    val assistantTexts = saved?.currentMessages?.filter { it.role.name == "ASSISTANT" }
+                        ?.map { it.parts.filterIsInstance<UIMessagePart.Text>().joinToString { p -> p.text } }.orEmpty()
+                    assistantTexts.size == turn && assistantTexts.last().contains("turn $turn") &&
+                        chat.getConversationFlow(id).value.currentMessages.size == turn * 2
                 }
             }
             val saved = checkNotNull(repo.getConversationById(id))
@@ -113,8 +197,6 @@ class LocalMockEndToEndTest {
                 assertTrue(checkNotNull(message.generationTimeMs) >= 0)
                 assertEquals(true, message.toDto().usageComplete)
             }
-        } finally {
-            chat.removeConversationReference(id)
         }
     }
 
@@ -123,155 +205,120 @@ class LocalMockEndToEndTest {
         org.junit.Assume.assumeTrue(
             androidx.test.platform.app.InstrumentationRegistry.getArguments().getString("rootfs") != "false")
         val context = androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().targetContext
-        val chat = koin.get<ChatService>()
-        val repo = koin.get<ConversationRepository>()
         val workspaces = koin.get<me.rerere.rikkihub.data.repository.WorkspaceRepository>()
         val workspace = workspaces.create("itest-scope-chat-${System.currentTimeMillis()}")
-        val assistantId = settings.settingsSnapshot().assistantId
-        val id = Uuid.random()
-        try {
+        val upload = java.io.File(context.filesDir, "upload/${Uuid.random()}/itest-note.txt")
+        withTestCleanup(
+            { upload.delete(); upload.parentFile!!.delete() },
+            { koin.get<me.rerere.rikkihub.data.ai.tools.WorkspacePersistentBashSessionManager>().closeWorkspace(workspace.id) },
+            { workspaces.delete(workspace.id) },
+        ) {
             assertTrue(workspaces.installRootfs(workspace.id,
                 me.rerere.rikkihub.data.workspace.defaultRootfsUrl()))
             val files = java.io.File(context.filesDir.canonicalFile, "workspaces/${workspace.root}/files")
             java.io.File(files, "a/b").mkdirs()
             java.io.File(files, "other").mkdirs()
             java.io.File(files, "other/secret.txt").writeText("TOPSECRET")
-            settings.update { s -> s.copy(assistants = s.assistants.map {
-                if (it.id == assistantId) it.copy(workspaceId = Uuid.parse(workspace.id)) else it
-            }) }
-            val upload = java.io.File(context.filesDir, "upload/itest-note.txt").apply {
-                parentFile?.mkdirs(); writeText("note body")
-            }
-            chat.addConversationReference(id)
-            chat.initializeConversation(id)
-            chat.updateConversationMetadata(id, me.rerere.rikkihub.web.dto.ConversationMetadataPatch(
-                patchedWorkspaceCwd = true, workspaceCwd = "/workspace/a/b", workspaceCwdScoped = true))
-            chat.sendMessage(id, listOf(
-                UIMessagePart.Text("probe [[script:scoped_probe]]"),
-                UIMessagePart.Document(upload.toURI().toString(), "itest-note.txt", "text/plain"),
-            ))
-            var parts: List<UIMessagePart> = emptyList()
-            withTimeout(180_000) {
-                while (true) {
+            upload.parentFile!!.mkdirs()
+            upload.writeText("note body")
+            withMock(assistant = Assistant(name = "Scoped mock", workspaceId = Uuid.parse(workspace.id))) { chat, repo, id ->
+                chat.updateConversationMetadata(id, me.rerere.rikkihub.web.dto.ConversationMetadataPatch(
+                    patchedWorkspaceCwd = true, workspaceCwd = "/workspace/a/b", workspaceCwdScoped = true))
+                chat.sendMessage(id, listOf(
+                    UIMessagePart.Text("probe [[script:scoped_probe]]"),
+                    UIMessagePart.Document(upload.toURI().toString(), "itest-note.txt", "text/plain"),
+                ))
+                var parts: List<UIMessagePart> = emptyList()
+                awaitReply(id, 180_000) {
                     parts = repo.getConversationById(id)?.currentMessages?.flatMap { it.parts }.orEmpty()
-                    if (parts.any { it is UIMessagePart.Text && it.text.contains("probed") }) break
-                    delay(250)
+                    parts.any { it is UIMessagePart.Text && it.text.contains("probed") }
                 }
+                val tools = parts.filterIsInstance<UIMessagePart.Tool>()
+                fun outputOf(index: Int) = tools[index].output.filterIsInstance<UIMessagePart.Text>().joinToString { it.text }
+                assertEquals(4, tools.size)
+                assertTrue(tools.indices.none { outputOf(it).contains("TOPSECRET") })
+                val shell = outputOf(0)
+                assertTrue(shell, shell.contains("/workspace/a/b") && shell.contains("ROOT:\\na\\n"))
+                // JSON-encoded stdout: a `find` hit would appear as "...secret.txt\n".
+                assertFalse(shell, shell.contains("secret.txt\\n"))
+                assertTrue(shell, shell.contains("itest-note.txt")) // attachment copied into the scope
+                assertTrue(outputOf(1), outputOf(1).contains("outside the selected working directory"))
+                assertTrue(outputOf(2), outputOf(2).contains("outside the selected working directory"))
+                assertFalse(java.io.File(files, "other/new.txt").exists())
+                assertEquals("made", java.io.File(files, "a/b/made.txt").readText())
+                assertEquals("note body", java.io.File(files, "a/b/itest-note.txt").readText())
+                val document = parts.filterIsInstance<UIMessagePart.Document>().single()
+                assertEquals("/workspace/a/b/itest-note.txt",
+                    document.metadata?.get("workspacePath")?.let { (it as kotlinx.serialization.json.JsonPrimitive).content })
             }
-            val tools = parts.filterIsInstance<UIMessagePart.Tool>()
-            fun outputOf(index: Int) = tools[index].output.filterIsInstance<UIMessagePart.Text>().joinToString { it.text }
-            assertEquals(4, tools.size)
-            assertTrue(tools.indices.none { outputOf(it).contains("TOPSECRET") })
-            val shell = outputOf(0)
-            assertTrue(shell, shell.contains("/workspace/a/b") && shell.contains("ROOT:\\na\\n"))
-            // JSON-encoded stdout: a `find` hit would appear as "...secret.txt\n".
-            assertFalse(shell, shell.contains("secret.txt\\n"))
-            assertTrue(shell, shell.contains("itest-note.txt")) // attachment copied into the scope
-            assertTrue(outputOf(1), outputOf(1).contains("outside the selected working directory"))
-            assertTrue(outputOf(2), outputOf(2).contains("outside the selected working directory"))
-            assertFalse(java.io.File(files, "other/new.txt").exists())
-            assertEquals("made", java.io.File(files, "a/b/made.txt").readText())
-            assertEquals("note body", java.io.File(files, "a/b/itest-note.txt").readText())
-            val document = parts.filterIsInstance<UIMessagePart.Document>().single()
-            assertEquals("/workspace/a/b/itest-note.txt",
-                document.metadata?.get("workspacePath")?.let { (it as kotlinx.serialization.json.JsonPrimitive).content })
-        } finally {
-            chat.removeConversationReference(id)
-            settings.update { s -> s.copy(assistants = s.assistants.map {
-                if (it.id == assistantId) it.copy(workspaceId = null) else it
-            }) }
-            koin.get<me.rerere.rikkihub.data.ai.tools.WorkspacePersistentBashSessionManager>().closeWorkspace(workspace.id)
-            workspaces.delete(workspace.id)
         }
     }
 
-    /**
-     * Runs one turn of the creator assistant, in a fresh conversation or in [existing]; returns the
-     * conversation id.
-     */
-    private suspend fun creatorTurn(
-        prompt: String, existing: Uuid? = null, done: (List<UIMessagePart>) -> Boolean,
-    ): Uuid {
+    private suspend fun creatorTurn(id: Uuid, prompt: String, done: (List<UIMessagePart>) -> Boolean) {
         val chat = koin.get<ChatService>()
         val repo = koin.get<ConversationRepository>()
-        val previous = settings.settingsSnapshot().assistantId
-        settings.updateAssistant(CreatorAssistantDefinition.ID)
-        val id = existing ?: Uuid.random()
-        chat.addConversationReference(id)
-        try {
-            if (existing == null) chat.initializeConversation(id)
-            assertEquals(CreatorAssistantDefinition.ID, chat.getConversationFlow(id).value.assistantId)
-            chat.sendMessage(id, listOf(UIMessagePart.Text(prompt)))
-            withTimeout(90_000) {
-                while (true) {
-                    val parts = repo.getConversationById(id)?.currentMessages?.flatMap { it.parts }.orEmpty()
-                    if (done(parts)) break
-                    delay(250)
-                }
-            }
-        } finally {
-            chat.removeConversationReference(id)
-            settings.updateAssistant(previous)
+        chat.sendMessage(id, listOf(UIMessagePart.Text(prompt)))
+        awaitReply(id, 90_000) {
+            done(repo.getConversationById(id)?.currentMessages?.flatMap { it.parts }.orEmpty())
         }
-        return id
     }
 
     @Test(timeout = 180_000) fun creatorConversationProposesAndOnlyNativeApprovalApplies() = runBlocking {
         requireRealReadiness()
-        val management = koin.get<ManagementRuntime>()
-        settings.update { s -> s.copy(quickMessages = s.quickMessages.filterNot { it.title == "Mock greeting" }) }
-
-        val id = creatorTurn("please add a greeting [[script:creator_create_qm]]") { parts ->
-            parts.filterIsInstance<UIMessagePart.Text>().any { it.text.contains("Please review and approve") }
+        withMock(assistant = CreatorAssistantDefinition.defaultAssistant()) { _, _, id ->
+            val management = koin.get<ManagementRuntime>()
+            val initial = settings.settingsSnapshot().quickMessages
+            creatorTurn(id, "please add a greeting [[script:creator_create_qm]]") { parts ->
+                parts.filterIsInstance<UIMessagePart.Text>().any { it.text.contains("Please review and approve") }
+            }
+            assertTrue("the model turn must not apply anything", settings.settingsSnapshot().quickMessages == initial)
+            val proposal = management.list().single { it.sessionId == id.toString() && it.status == ProposalStatus.PENDING_APPROVAL }
+            createdIds += proposal.hostAssignedIds.values
+            val (_, review) = management.review(proposal.proposalId)
+            val applied = management.approveAndApply(review)
+            assertEquals(ProposalStatus.APPLIED, applied.status)
+            assertTrue(settings.settingsSnapshot().quickMessages.any { it.id.toString() in createdIds && it.title == "Mock greeting" })
         }
-        assertFalse("the model turn must not apply anything",
-            settings.settingsSnapshot().quickMessages.any { it.title == "Mock greeting" })
-
-        // Proposals belong to the creator conversation (sessionId = conversation id).
-        val proposal = management.list().single { it.sessionId == id.toString() && it.status == ProposalStatus.PENDING_APPROVAL }
-        val (_, review) = management.review(proposal.proposalId)
-        val applied = management.approveAndApply(review)
-        assertEquals(ProposalStatus.APPLIED, applied.status)
-        assertTrue(settings.settingsSnapshot().quickMessages.any { it.title == "Mock greeting" })
     }
 
     @Test(timeout = 240_000) fun creatorBatchIsOneProposalAndItsResultReachesTheModel() = runBlocking {
         requireRealReadiness()
-        val management = koin.get<ManagementRuntime>()
-        settings.update { s -> s.copy(
-            quickMessages = s.quickMessages.filterNot { it.title == "Mock batch greeting" },
-            promptLibrary = s.promptLibrary.filterNot { it.name == "Mock batch mode" },
-        ) }
-        val id = creatorTurn("set up a greeting and a brief mode [[script:creator_batch]]") { parts ->
-            parts.filterIsInstance<UIMessagePart.Text>().any { it.text.contains("Please review and approve") }
-        }
-        // Two Settings operations in one call are one proposal, approved once.
-        val proposal = management.list().single { it.sessionId == id.toString() && it.status == ProposalStatus.PENDING_APPROVAL }
-        assertEquals(setOf(ManagementDomain.QUICK_MESSAGE, ManagementDomain.MODE_INJECTION), proposal.commandDomains().toSet())
-        assertEquals(ProposalStatus.APPLIED, management.approveAndApply(management.review(proposal.proposalId).second).status)
-        val after = settings.settingsSnapshot()
-        assertTrue(after.quickMessages.any { it.title == "Mock batch greeting" })
-        assertEquals(me.rerere.tavern.core.PromptRole.USER, after.promptLibrary.single { it.name == "Mock batch mode" }.role)
+        withMock(assistant = CreatorAssistantDefinition.defaultAssistant()) { _, repo, id ->
+            val management = koin.get<ManagementRuntime>()
+            creatorTurn(id, "set up a greeting and a brief mode [[script:creator_batch]]") { parts ->
+                parts.filterIsInstance<UIMessagePart.Text>().any { it.text.contains("Please review and approve") }
+            }
+            // Two Settings operations in one call are one proposal, approved once.
+            val proposal = management.list().single { it.sessionId == id.toString() && it.status == ProposalStatus.PENDING_APPROVAL }
+            createdIds += proposal.hostAssignedIds.values
+            assertEquals(setOf(ManagementDomain.QUICK_MESSAGE, ManagementDomain.MODE_INJECTION), proposal.commandDomains().toSet())
+            assertEquals(ProposalStatus.APPLIED, management.approveAndApply(management.review(proposal.proposalId).second).status)
+            val after = settings.settingsSnapshot()
+            assertTrue(after.quickMessages.any { it.id.toString() in createdIds && it.title == "Mock batch greeting" })
+            val entry = after.promptLibrary.single { it.identifier in createdIds && it.name == "Mock batch mode" }
+            assertEquals(me.rerere.tavern.core.PromptRole.USER, entry.role)
 
-        // The next request carries the six creator tools and a note that the proposal was applied.
-        creatorTurn("[[probe:creator]]", existing = id) { parts ->
-            parts.filterIsInstance<UIMessagePart.Text>().any { it.text.startsWith("probe tools=") }
+            // The next request carries the creator tools and a note that the proposal was applied.
+            creatorTurn(id, "[[probe:creator]]") { parts ->
+                parts.filterIsInstance<UIMessagePart.Text>().any { it.text.startsWith("probe tools=") }
+            }
+            val probe = repo.getConversationById(id)!!.currentMessages.last()
+                .parts.filterIsInstance<UIMessagePart.Text>().joinToString { it.text }
+            assertEquals(probe, "probe tools=${CreatorAssistantDefinition.ToolIds.ALL.sorted().joinToString(",")}; updates=present", probe)
         }
-        val probe = koin.get<ConversationRepository>().getConversationById(id)!!.currentMessages.last()
-            .parts.filterIsInstance<UIMessagePart.Text>().joinToString { it.text }
-        assertEquals(probe, "probe tools=${CreatorAssistantDefinition.ToolIds.ALL.sorted().joinToString(",")}; updates=present", probe)
     }
 
     @Test(timeout = 120_000) fun creatorConversationCannotRunUndeclaredTool() = runBlocking {
         requireRealReadiness()
-        val id = creatorTurn("[[script:creator_forged_tool]]") { parts ->
-            parts.filterIsInstance<UIMessagePart.Text>().any { it.text.contains("done") }
+        withMock(assistant = CreatorAssistantDefinition.defaultAssistant()) { _, repo, id ->
+            creatorTurn(id, "[[script:creator_forged_tool]]") { parts ->
+                parts.filterIsInstance<UIMessagePart.Text>().any { it.text.contains("done") }
+            }
+            val forged = checkNotNull(repo.getConversationById(id)).currentMessages.flatMap { it.parts }
+                .filterIsInstance<UIMessagePart.Tool>().filter { it.toolName == "workspace_bash" }
+            assertTrue("an undeclared tool never runs a command",
+                forged.all { part -> part.output.filterIsInstance<UIMessagePart.Text>().none { it.text.contains("uid=") } })
         }
-        val repo = koin.get<ConversationRepository>()
-        val forged = checkNotNull(repo.getConversationById(id)).currentMessages.flatMap { it.parts }
-            .filterIsInstance<UIMessagePart.Tool>().filter { it.toolName == "workspace_bash" }
-        assertTrue("an undeclared tool never runs a command",
-            forged.all { part -> part.output.filterIsInstance<UIMessagePart.Text>().none { it.text.contains("uid=") } })
     }
 
     /** Sends [text] and waits until the saved conversation has [expectedMessages] messages, the last from the assistant. */
@@ -279,14 +326,11 @@ class LocalMockEndToEndTest {
         val chat = koin.get<ChatService>()
         val repo = koin.get<ConversationRepository>()
         chat.sendMessage(id, listOf(UIMessagePart.Text(text)))
-        withTimeout(60_000) {
-            while (true) {
-                val saved = repo.getConversationById(id)?.currentMessages.orEmpty()
-                val idle = chat.getGenerationJobStateFlow(id).first() == null &&
-                    chat.getMessageQueueFlow(id).value.messages.isEmpty()
-                if (idle && saved.size == expectedMessages && saved.last().role == MessageRole.ASSISTANT) break
-                delay(250)
-            }
+        awaitReply(id) {
+            val saved = repo.getConversationById(id)?.currentMessages.orEmpty()
+            val idle = chat.getGenerationJobStateFlow(id).first() == null &&
+                chat.getMessageQueueFlow(id).value.messages.isEmpty()
+            idle && saved.size == expectedMessages && saved.last().role == MessageRole.ASSISTANT
         }
     }
 
@@ -296,12 +340,7 @@ class LocalMockEndToEndTest {
      * request starts from it (the summary request itself is the chat request plus one instruction).
      */
     @Test(timeout = 240_000) fun backgroundCompressionQueuesMessagesAndInsertsCheckpoint() = runBlocking {
-        val chat = koin.get<ChatService>()
-        val repo = koin.get<ConversationRepository>()
-        val id = Uuid.random()
-        chat.addConversationReference(id)
-        try {
-            chat.initializeConversation(id)
+        withMock { chat, repo, id ->
             sendAndAwait(id, "first", 2)
             sendAndAwait(id, "second", 4)
             sendAndAwait(id, "third", 6)
@@ -321,12 +360,9 @@ class LocalMockEndToEndTest {
             assertEquals(chat.currentCompressState(id)?.errorMessage, CompressStatus.SUCCEEDED, chat.currentCompressState(id)?.status)
 
             // 6 originals + checkpoint + the released message and its reply
-            withTimeout(60_000) {
-                while (true) {
-                    val saved = repo.getConversationById(id)?.currentMessages.orEmpty()
-                    if (saved.size == 9 && saved.last().role == MessageRole.ASSISTANT) break
-                    delay(250)
-                }
+            awaitReply(id) {
+                val saved = repo.getConversationById(id)?.currentMessages.orEmpty()
+                saved.size == 9 && saved.last().role == MessageRole.ASSISTANT
             }
             val after = checkNotNull(repo.getConversationById(id))
             assertEquals(originalIds, after.messageNodes.take(6).map { it.id })
@@ -337,50 +373,17 @@ class LocalMockEndToEndTest {
             assertTrue(summary.toText(), summary.toText().contains("summary ready (3 user / 3 assistant messages)"))
             val reply = after.currentMessages.last().toText()
             assertTrue(reply, reply.contains("after compression"))
-        } finally {
-            chat.removeConversationReference(id)
-        }
-    }
-
-    /**
-     * Runs [block] with [config] as the global compression setting and the mock model's context window set
-     * to [contextLength] (the mock reports 100 prompt tokens per message), then restores both.
-     */
-    private suspend fun withCompression(
-        config: CompressionConfig,
-        contextLength: Int = DEFAULT_MODEL_CONTEXT_LENGTH,
-        block: suspend (ChatService, ConversationRepository, Uuid) -> Unit,
-    ) {
-        suspend fun window(length: Int) = settings.update { s ->
-            s.copy(providers = s.providers.map { provider ->
-                if (provider.id != providerId) provider
-                else provider.copyProvider(models = provider.models.map { it.copy(contextLength = length) })
-            })
-        }
-        settings.update { it.copy(compression = config) }
-        window(contextLength)
-        val chat = koin.get<ChatService>()
-        val repo = koin.get<ConversationRepository>()
-        val id = Uuid.random()
-        chat.addConversationReference(id)
-        try {
-            chat.initializeConversation(id)
-            block(chat, repo, id)
-        } finally {
-            chat.removeConversationReference(id)
-            settings.update { it.copy(compression = CompressionConfig()) }
-            window(DEFAULT_MODEL_CONTEXT_LENGTH)
         }
     }
 
     /** Waits until the saved conversation has [size] messages, the last from the assistant. */
-    private suspend fun awaitSaved(repo: ConversationRepository, id: Uuid, size: Int) = withTimeout(60_000) {
-        var saved = repo.getConversationById(id)?.currentMessages.orEmpty()
-        while (saved.size != size || saved.last().role != MessageRole.ASSISTANT) {
-            delay(250)
+    private suspend fun awaitSaved(repo: ConversationRepository, id: Uuid, size: Int): List<UIMessage> {
+        var saved = emptyList<UIMessage>()
+        awaitReply(id) {
             saved = repo.getConversationById(id)?.currentMessages.orEmpty()
+            saved.size == size && saved.last().role == MessageRole.ASSISTANT
         }
-        saved
+        return saved
     }
 
     /**
@@ -389,7 +392,7 @@ class LocalMockEndToEndTest {
      * Budget = 2000 - 1000 output reserve - 100 margin = 900; after two turns the mock reports >= 305 tokens.
      */
     @Test(timeout = 240_000) fun automaticCompressionRunsBeforeTheMessageThatCrossesTheTrigger() = runBlocking {
-        withCompression(CompressionConfig(mode = AutoCompressMode.AUTO, triggerPercent = 30, targetPercent = 20, keepRecent = 0), 2_000) { chat, repo, id ->
+        withMock(CompressionConfig(mode = AutoCompressMode.AUTO, triggerPercent = 30, targetPercent = 20, keepRecent = 0), 2_000) { chat, repo, id ->
             sendAndAwait(id, "first", 2)
             sendAndAwait(id, "second", 4)
             chat.sendMessage(id, listOf(UIMessagePart.Text("third")))
@@ -406,7 +409,7 @@ class LocalMockEndToEndTest {
      * While the hint is open it follows the usage; once dismissed it stays away until the next checkpoint.
      */
     @Test(timeout = 180_000) fun notifyOnlyModeRaisesAHintAndSendsAsUsual() = runBlocking {
-        withCompression(CompressionConfig(mode = AutoCompressMode.NOTIFY, triggerPercent = 30, targetPercent = 20), 2_000) { chat, repo, id ->
+        withMock(CompressionConfig(mode = AutoCompressMode.NOTIFY, triggerPercent = 30, targetPercent = 20), 2_000) { chat, repo, id ->
             sendAndAwait(id, "first", 2)
             sendAndAwait(id, "second", 4)
             assertEquals(null, chat.compressSuggestionFlow(id).value)
@@ -426,10 +429,10 @@ class LocalMockEndToEndTest {
 
     /** Review before applying: the summary waits; applying inserts the edited text, discarding changes nothing. */
     @Test(timeout = 240_000) fun reviewedSummaryIsInsertedOnlyWhenApplied() = runBlocking {
-        withCompression(CompressionConfig()) { chat, repo, id ->
+        withMock { chat, repo, id ->
             sendAndAwait(id, "first", 2)
             chat.startCompression(id, CompressRequest(review = true), CompressOrigin.APP)
-            withTimeout(60_000) { while (chat.currentCompressState(id)?.status != CompressStatus.AWAITING_REVIEW) delay(100) }
+            awaitReply(id) { chat.currentCompressState(id)?.status == CompressStatus.AWAITING_REVIEW }
             val pending = chat.currentCompressState(id)!!
             assertTrue(pending.reviewSummary.orEmpty().contains("summary ready"))
             assertEquals("still holds the conversation", 2, repo.getConversationById(id)!!.currentMessages.size)
@@ -439,9 +442,9 @@ class LocalMockEndToEndTest {
             assertEquals(2, repo.getConversationById(id)!!.currentMessages.size)
 
             chat.startCompression(id, CompressRequest(review = true, templateId = "roleplay"), CompressOrigin.APP)
-            withTimeout(60_000) { while (chat.currentCompressState(id)?.status != CompressStatus.AWAITING_REVIEW) delay(100) }
+            awaitReply(id) { chat.currentCompressState(id)?.status == CompressStatus.AWAITING_REVIEW }
             assertTrue(chat.resolveCompressionReview(id, "EDITED SUMMARY"))
-            withTimeout(30_000) { while (chat.currentCompressState(id)?.status != CompressStatus.SUCCEEDED) delay(100) }
+            awaitReply(id, 30_000) { chat.currentCompressState(id)?.status == CompressStatus.SUCCEEDED }
             val saved = repo.getConversationById(id)!!.currentMessages
             assertEquals(3, saved.size)
             assertTrue(saved[2].isContextCheckpoint)
@@ -455,20 +458,24 @@ class LocalMockEndToEndTest {
      * compressed and regenerated once; the mock accepts the request once it carries the summary.
      */
     @Test(timeout = 240_000) fun overflowedReplyIsCompressedAndRetriedOnce() = runBlocking {
-        withCompression(CompressionConfig(mode = AutoCompressMode.AUTO)) { chat, repo, id ->
+        withMock(CompressionConfig(mode = AutoCompressMode.AUTO)) { chat, repo, id ->
             sendAndAwait(id, "first", 2)
             chat.sendMessage(id, listOf(UIMessagePart.Text("[[overflow]] second")))
+            // The first HTTP 400 is expected. Compression is scheduled after that job exits.
+            val result = withTimeout(60_000) {
+                chat.compressStateFlow(id).first { it != null && it.status != CompressStatus.RUNNING }
+            }
+            assertEquals(result?.errorMessage, CompressStatus.SUCCEEDED, result?.status)
             val saved = awaitSaved(repo, id, 5)
             assertTrue(saved[2].isContextCheckpoint)
             assertTrue(saved[2].toText(), saved[2].toText().contains("summary ready (1 user / 1 assistant messages)"))
             assertTrue(saved[3].toText().contains("[[overflow]] second"))
             assertTrue(saved[4].toText(), saved[4].toText().contains("second"))
-            assertEquals(CompressStatus.SUCCEEDED, chat.currentCompressState(id)?.status)
         }
     }
 
     @Test(timeout = 240_000) fun manualCarryOriginalsEditsCopyExcludesSlotAndLeavesOriginalUntouched() = runBlocking {
-        withCompression(CompressionConfig()) { chat, repo, id ->
+        withMock { chat, repo, id ->
             sendAndAwait(id, "turn 1", 2)
             sendAndAwait(id, "turn 2", 4)
             sendAndAwait(id, "turn 3", 6)
@@ -508,11 +515,11 @@ class LocalMockEndToEndTest {
     }
 
     @Test(timeout = 240_000) fun fromOriginalResummarizesSkippingEarlierCheckpointsWhileKeepingHistory() = runBlocking {
-        withCompression(CompressionConfig()) { chat, repo, id ->
+        withMock { chat, repo, id ->
             sendAndAwait(id, "first", 2)
             sendAndAwait(id, "second", 4)
             chat.startCompression(id, CompressRequest(keepRecent = 0), CompressOrigin.APP)
-            withTimeout(60_000) { while (chat.currentCompressState(id)?.status != CompressStatus.SUCCEEDED) delay(100) }
+            awaitReply(id) { chat.currentCompressState(id)?.status == CompressStatus.SUCCEEDED }
             sendAndAwait(id, "after cp", 7)
 
             chat.startCompression(
@@ -543,7 +550,7 @@ class LocalMockEndToEndTest {
     }
 
     @Test(timeout = 240_000) fun singlePassOverflowFallsBackToStandaloneChunkedCompression() = runBlocking {
-        withCompression(CompressionConfig(maxChunkRequests = 8)) { chat, repo, id ->
+        withMock(CompressionConfig(maxChunkRequests = 8)) { chat, repo, id ->
             sendAndAwait(id, "[[compress:chunk_overflow]] one", 2)
             sendAndAwait(id, "two", 4)
             sendAndAwait(id, "three", 6)
@@ -565,24 +572,11 @@ class LocalMockEndToEndTest {
 
     /** A real chart_display call is validated server-side and shipped to the web as MessageDto.charts. */
     @Test(timeout = 120_000) fun chartDisplayResultIsProjectedForTheWeb() = runBlocking {
-        val chat = koin.get<ChatService>()
-        val repo = koin.get<ConversationRepository>()
-        val assistantId = settings.settingsSnapshot().assistantId
-        val previousTools = settings.settingsSnapshot().assistants.first { it.id == assistantId }.localTools
-        settings.update { s -> s.copy(assistants = s.assistants.map {
-            if (it.id == assistantId) it.copy(localTools = (it.localTools + LocalToolOption.ChartDisplay).distinct()) else it
-        }) }
-        val id = Uuid.random()
-        chat.addConversationReference(id)
-        try {
-            chat.initializeConversation(id)
+        withMock(assistant = Assistant(name = "Chart mock", localTools = listOf(LocalToolOption.ChartDisplay))) { chat, repo, id ->
             chat.sendMessage(id, listOf(UIMessagePart.Text("draw it [[script:chart_line]]")))
-            withTimeout(90_000) {
-                while (true) {
-                    val parts = repo.getConversationById(id)?.currentMessages?.flatMap { it.parts }.orEmpty()
-                    if (parts.any { it is UIMessagePart.Text && it.text.contains("chart shown") }) break
-                    delay(250)
-                }
+            awaitReply(id, 90_000) {
+                val parts = repo.getConversationById(id)?.currentMessages?.flatMap { it.parts }.orEmpty()
+                parts.any { it is UIMessagePart.Text && it.text.contains("chart shown") }
             }
             val message = checkNotNull(repo.getConversationById(id)).currentMessages
                 .first { message -> message.parts.any { it is UIMessagePart.Tool && it.toolName == "chart_display" } }
@@ -593,16 +587,11 @@ class LocalMockEndToEndTest {
             assertEquals("E2E chart", chart.spec.title)
             assertEquals(listOf("a", "b", "c"), chart.spec.xAxis.data)
             assertEquals(listOf(1.0, 2.5, 3.0), chart.spec.series.single().values)
-        } finally {
-            chat.removeConversationReference(id)
-            settings.update { s -> s.copy(assistants = s.assistants.map {
-                if (it.id == assistantId) it.copy(localTools = previousTools) else it
-            }) }
         }
     }
 
     @Test(timeout = 240_000) fun clearContextTruncatesWithoutSendingEmptyUserAndRecordsUndo() = runBlocking {
-        withCompression(CompressionConfig()) { chat, repo, id ->
+        withMock { chat, repo, id ->
             sendAndAwait(id, "PRE_CLEAR_UNIQUE_TOKEN", 2)
             val record = chat.clearContext(id)
             assertTrue(record.isClear)
@@ -634,7 +623,7 @@ class LocalMockEndToEndTest {
     }
 
     @Test(timeout = 240_000) fun compressToNewConversationLeavesOriginalUntouchedAndBreakdownWorks() = runBlocking {
-        withCompression(CompressionConfig()) { chat, repo, id ->
+        withMock { chat, repo, id ->
             sendAndAwait(id, "turn-one", 2)
             sendAndAwait(id, "turn-two", 4)
             sendAndAwait(id, "turn-three", 6)
@@ -644,9 +633,7 @@ class LocalMockEndToEndTest {
                 CompressRequest(keepRecent = 2, createNewConversation = true),
                 CompressOrigin.APP,
             )
-            withTimeout(60_000) {
-                while (chat.currentCompressState(id)?.status != CompressStatus.SUCCEEDED) delay(100)
-            }
+            awaitReply(id) { chat.currentCompressState(id)?.status == CompressStatus.SUCCEEDED }
             val targetId = chat.currentCompressState(id)?.targetConversationId
             assertTrue("targetConversationId should differ from source: $targetId", targetId != null && targetId != id)
 
@@ -674,6 +661,9 @@ class LocalMockEndToEndTest {
             chat.addConversationReference(targetId)
             try {
                 chat.initializeConversation(targetId)
+                val target = chat.getConversationFlow(targetId).value
+                assertEquals(chat.getConversationFlow(id).value.assistantId, target.assistantId)
+                assertEquals(null, target.cliSession)
                 sendAndAwait(targetId, "turn-four", 5)
 
                 val noDraftAfter = chat.contextUsageBreakdown(targetId)

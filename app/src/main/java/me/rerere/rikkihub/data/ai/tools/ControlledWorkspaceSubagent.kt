@@ -20,6 +20,7 @@ import me.rerere.rikkihub.data.book.history.BookHistory
 import me.rerere.rikkihub.data.book.history.HistorySource
 import me.rerere.rikkihub.data.db.entity.CodemodeMode
 import me.rerere.rikkihub.data.db.entity.WorkspaceEntity
+import me.rerere.rikkihub.data.db.entity.WorkspaceMode
 import me.rerere.rikkihub.data.repository.WorkspaceRepository
 import me.rerere.rikkihub.data.workspace.WorkspaceHandleClass
 import me.rerere.rikkihub.data.workspace.WorkspaceOperationKind
@@ -60,7 +61,8 @@ internal fun WorkspaceEntity.specialistTools(
     includeBookTools: Boolean,
     approvals: Map<String, Boolean>? = runCatching { JsonInstant.decodeFromString<Map<String, Boolean>>(toolApprovals) }.getOrNull(),
 ): Set<String>? {
-    if (resolvedCodemodeMode == CodemodeMode.ONLY || approvals == null ||
+    if (mode == WorkspaceMode.FREEHAND || hasConflictingModeFlags) return emptySet()
+    if (effectiveCodemodeMode == CodemodeMode.ONLY || approvals == null ||
         preset?.enabled == false || preset?.builtinKind != null
     ) return null
     return declaredWorkspaceToolIds(this).filterTo(linkedSetOf()) { id ->

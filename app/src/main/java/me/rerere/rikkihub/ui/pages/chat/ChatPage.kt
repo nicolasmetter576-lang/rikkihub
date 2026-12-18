@@ -53,6 +53,7 @@ import me.rerere.rikkihub.data.datastore.findModelById
 import me.rerere.rikkihub.data.cli.CliInput
 import me.rerere.rikkihub.ui.pages.chat.cli.CliSessionSheet
 import me.rerere.rikkihub.ui.pages.chat.cli.CliSheetMode
+import me.rerere.rikkihub.ui.pages.chat.cli.canCompactFreehand
 import me.rerere.rikkihub.ui.pages.chat.cli.CliCommandHint
 import me.rerere.rikkihub.ui.pages.chat.cli.defaultCliSheetModeForTarget
 import me.rerere.rikkihub.ui.pages.chat.cli.rememberCliSlashProvider
@@ -149,6 +150,8 @@ import me.rerere.rikkihub.data.model.Conversation
 import me.rerere.rikkihub.data.model.MessageNode
 import me.rerere.rikkihub.data.repository.CharacterRepository
 import me.rerere.rikkihub.data.repository.WorkspaceRepository
+import me.rerere.rikkihub.data.db.entity.WorkspaceMode
+import me.rerere.rikkihub.data.workspace.WorkspaceRemoteService
 import me.rerere.rikkihub.data.workspace.WorkspaceRuntimeIds
 import me.rerere.rikkihub.data.board.WorkAction
 import me.rerere.rikkihub.data.board.WorkStatus
@@ -179,6 +182,7 @@ import me.rerere.rikkihub.ui.components.ai.compressResultMetaLine
 import me.rerere.rikkihub.ui.components.ai.ChatAttachmentPickerActions
 import me.rerere.rikkihub.ui.components.ai.AssistantSwitchSheet
 import me.rerere.rikkihub.ui.components.ai.ChatInput
+import me.rerere.rikkihub.ui.components.message.tools.isRunningCommand
 import me.rerere.rikkihub.ui.components.ai.ChatInputTools
 import me.rerere.rikkihub.ui.components.ai.ComposerHeaderAction
 import me.rerere.rikkihub.ui.components.ai.FilesPicker
@@ -870,6 +874,72 @@ private fun ChatPageContent(
             allWorkspaces.firstOrNull { it.id == cliWorkspaceId }
         }
     }
+    val freehandWorkspace = cliWorkspace?.takeIf {
+        it.mode == WorkspaceMode.FREEHAND && assistant.workspaceId?.toString() == it.id
+    }
+    val freehandLocation = freehandWorkspace?.let { workspace ->
+        val location = if (workspace.remoteEnabled) {
+            val remote = koinInject<WorkspaceRemoteService>()
+            val status by remember(workspace.id) { remote.observeStatus(workspace.id) }
+                .collectAsStateWithLifecycle(initialValue = null)
+            listOfNotNull("SSH", status?.config?.host).joinToString(" · ")
+        } else stringResource(R.string.freehand_phone)
+        "${workspace.name} · ${stringResource(R.string.workspace_mode_short_freehand)} · $location"
+    }
+    val latestConversation by rememberUpdatedState(conversation)
+    val decideCompact = androidx.compose.runtime.key(conversation.id, stewardViewActive) { rememberCompactDecision() }
+    var requestingCompact by remember(conversation.id) { mutableStateOf(false) }
+    var pendingShell by remember(conversation.id) { mutableStateOf<Job?>(null) }
+    LaunchedEffect(pendingShell) {
+        val command = pendingShell ?: return@LaunchedEffect
+        command.join()
+        if (pendingShell === command) pendingShell = null
+    }
+    val freehandAgy = conversation.cliSession?.isFreehandAgy == true
+    val compactAvailable = if (freehandAgy) {
+        conversation.cliSession.canCompactFreehand(cliRuntime)
+    } else cliRuntime?.commands?.any { it.name == "compact" } == true
+    fun compactMain(draft: List<UIMessagePart>?, appSummary: Boolean = freehandAgy && !compactAvailable) {
+        if (requestingCompact) return
+        if (draft != null && freehandAgy && !compactAvailable) {
+            toaster.show(context.getString(R.string.freehand_no_compact), type = ToastType.Info)
+            return
+        }
+        val id = conversation.id
+        requestingCompact = true
+        scope.launch {
+            try {
+                if (draft == null) {
+                    val hint = if (!appSummary && compactAvailable) {
+                        R.string.cli_summary_native
+                    } else R.string.cli_summary_app
+                    val message = if (freehandAgy && appSummary) {
+                        listOfNotNull(
+                            if (!compactAvailable) context.getString(R.string.freehand_no_compact) else null,
+                            context.getString(hint),
+                            context.getString(R.string.freehand_summary_hint),
+                        ).joinToString("\n")
+                    } else context.getString(hint)
+                    if (decideCompact(message, false) != true) return@launch
+                }
+                val accepted = vm.compactCli(conversation.revision, draft, decideCompact, useAppSummary = appSummary)
+                if (accepted && draft != null && latestConversation.id == id &&
+                    !inputState.isEditing() && inputState.directAttachments.isEmpty() && inputState.getContents() == draft
+                ) inputState.clearInput()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (latestConversation.id == id) {
+                    toaster.show(e.message ?: context.getString(R.string.error_title_compress_conversation), type = ToastType.Error)
+                }
+            } finally {
+                requestingCompact = false
+            }
+        }
+    }
+    fun openCompress() {
+        if (!stewardViewActive && isAgy) compactMain(null) else showCompressDialog = true
+    }
     if (showCliSheet) {
         CliSessionSheet(
             target = cliSheetTarget,
@@ -881,8 +951,20 @@ private fun ChatPageContent(
             workspaceId = cliWorkspaceId,
             processState = cliProcess,
             onDismiss = { showCliSheet = false },
+            freehandLocation = freehandLocation,
+            generationBusy = loadingJob != null || conversation.hasPendingApproval,
+            onFreehandCompact = { appSummary ->
+                showCliSheet = false
+                compactMain(null, appSummary)
+            },
+            onOpenWorkspace = {
+                showCliSheet = false
+                cliWorkspaceId?.let { navController.navigate(Screen.WorkspaceDetail(it)) }
+            },
             onSelectAgent = { agentId ->
-                vm.selectCli(agentId)?.let { newChat ->
+                if (!showCliSheet) return@CliSessionSheet
+                if (freehandWorkspace != null || freehandAgy) showCliSheet = false
+                vm.selectCli(agentId, freehand = freehandWorkspace != null && agentId == CliAgent.AGY)?.let { newChat ->
                     showCliSheet = false
                     navigateToChatPage(navController, chatId = newChat)
                 }
@@ -1083,45 +1165,6 @@ private fun ChatPageContent(
     } else {
         route.apiModel?.let { it.displayName.ifBlank { it.modelId } }
             ?: stringResource(R.string.model_list_select_model)
-    }
-    val latestConversation by rememberUpdatedState(conversation)
-    val decideCompact = androidx.compose.runtime.key(conversation.id, stewardViewActive) { rememberCompactDecision() }
-    var requestingCompact by remember(conversation.id) { mutableStateOf(false) }
-    var pendingShell by remember(conversation.id) { mutableStateOf<Job?>(null) }
-    LaunchedEffect(pendingShell) {
-        val command = pendingShell ?: return@LaunchedEffect
-        command.join()
-        if (pendingShell === command) pendingShell = null
-    }
-    fun compactMain(draft: List<UIMessagePart>?) {
-        if (requestingCompact) return
-        val id = conversation.id
-        requestingCompact = true
-        scope.launch {
-            try {
-                if (draft == null) {
-                    val hint = if (cliRuntime?.commands?.any { it.name == "compact" } == true) {
-                        R.string.cli_summary_native
-                    } else R.string.cli_summary_app
-                    if (decideCompact(context.getString(hint), false) != true) return@launch
-                }
-                val accepted = vm.compactCli(conversation.revision, draft, decideCompact)
-                if (accepted && draft != null && latestConversation.id == id &&
-                    !inputState.isEditing() && inputState.directAttachments.isEmpty() && inputState.getContents() == draft
-                ) inputState.clearInput()
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                if (latestConversation.id == id) {
-                    toaster.show(e.message ?: context.getString(R.string.error_title_compress_conversation), type = ToastType.Error)
-                }
-            } finally {
-                requestingCompact = false
-            }
-        }
-    }
-    fun openCompress() {
-        if (!stewardViewActive && isAgy) compactMain(null) else showCompressDialog = true
     }
     if (routeActivity != null) {
         val request by routeActivity.assistiveCommands.collectAsStateWithLifecycle()
@@ -1585,8 +1628,9 @@ private fun ChatPageContent(
                     bigScreen = bigScreen,
                     onOpenDrawer = onOpenDrawer,
                     previewMode = previewMode,
-                    workspaceBound = (workspaceBound || (cliUsesSharedWorkspace && conversation.characterId == null)) &&
-                        (cliUsesSharedWorkspace || cliWorkspace?.remoteEnabled != true),
+                    freehandLocation = freehandLocation,
+                    workspaceBound = freehandWorkspace != null || (assistant.workspaceId == null && conversation.characterId == null) ||
+                        (workspaceBound && cliWorkspace?.remoteEnabled != true),
                     cliState = when {
                         conversation.cliSession == null -> CliBarState.OFF
                         conversation.messageNodes.lastOrNull()?.currentMessage?.parts.orEmpty()
@@ -1796,12 +1840,21 @@ private fun ChatPageContent(
                             onFinishEditQueuedMessage = vm::finishEditQueuedMessage,
                             onResumeMessageQueue = vm::resumeMessageQueue,
                             loading = loadingJob != null,
+                            commandRunning = loadingJob != null && conversation.messageNodes.lastOrNull()
+                                ?.currentMessage?.parts?.any { part ->
+                                    part is UIMessagePart.Tool && part.isRunningCommand
+                                } == true,
+                            mainStopVisible = workStripFocus(tasks)?.let {
+                                it.role == "main" && it.status != WorkStatus.STOPPING
+                            } == true,
                             settings = setting,
                             hazeState = hazeState,
                             completionProviders = completionProviders,
                             onCancelClick = {
                                 val main = tasks.singleOrNull { it.role == "main" && it.status == WorkStatus.RUNNING }
-                                if (main == null) vm.stopGeneration() else stopWork(main)
+                                if (vm.conversationJob.value === loadingJob && loadingJob?.isActive == true) {
+                                    if (main == null) vm.stopGeneration() else stopWork(main)
+                                }
                             },
                             onLongCancelClick = {
                                 treeRoot = tasks.singleOrNull { it.role == "main" && it.status == WorkStatus.RUNNING }
@@ -2401,6 +2454,14 @@ private fun ChatPageContent(
                     .filter { it.enabled && it.libraryPresetId == null }.forEach { put("expert:${it.id}", it.name) }
             }
             ContextUsageBreakdownSheet(
+                conversationId = conversation.id,
+                turnBusy = loadingJob != null || conversation.hasPendingApproval,
+                freehandAgy = freehandAgy,
+                canCompact = compactAvailable,
+                onAgySummary = {
+                    showContextBreakdownSheet = false
+                    compactMain(null, appSummary = true)
+                },
                 role = inspectorRole,
                 roles = names,
                 onRole = { inspectorRole = it },
@@ -2834,6 +2895,7 @@ private fun TopBar(
     bigScreen: Boolean,
     previewMode: Boolean,
     workspaceBound: Boolean,
+    freehandLocation: String?,
     cliState: CliBarState,
     cliModelName: String?,
     onOpenCli: () -> Unit,
@@ -2890,17 +2952,26 @@ private fun TopBar(
                     val provider = remember(model, settings.providers) {
                         model?.findProvider(providers = settings.providers, checkOverwrite = false)
                     }
+                    val cliAgent = remember(cliAgentId, settings.customCliAgents) {
+                        cliAgentId?.let { CliAgent.find(settings, it) }
+                    }
+                    val chatTitle = title.ifBlank { stringResource(R.string.chat_page_new_chat) }
                     Text(
-                        text = title.ifBlank { stringResource(R.string.chat_page_new_chat) },
+                        text = if (freehandLocation != null && cliAgent != null) "${cliAgent.name} · $chatTitle" else chatTitle,
                         maxLines = 1,
                         style = MaterialTheme.typography.titleSmallEmphasized,
                         overflow = TextOverflow.Ellipsis,
                     )
                     val character = LocalActiveCharacter.current
-                    val cliAgent = remember(cliAgentId, settings.customCliAgents) {
-                        cliAgentId?.let { CliAgent.find(settings, it) }
-                    }
-                    if (cliAgent != null) {
+                    if (freehandLocation != null) {
+                        Text(
+                            text = freehandLocation,
+                            overflow = TextOverflow.Ellipsis,
+                            maxLines = 1,
+                            color = LocalContentColor.current.copy(0.8f),
+                            style = MaterialTheme.typography.labelSmall,
+                        )
+                    } else if (cliAgent != null) {
                         Text(
                             text = "${assistant.name.ifBlank { stringResource(R.string.assistant_page_default_assistant) }} / ${cliAgent.name} CLI" +
                                 cliModelName?.let { " · $it" }.orEmpty(),
