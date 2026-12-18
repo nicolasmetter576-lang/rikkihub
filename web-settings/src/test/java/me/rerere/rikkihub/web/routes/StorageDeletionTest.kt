@@ -16,10 +16,9 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 private const val T_NOW = 10_000_000_000L
-private val GUARD = AttachmentLeaseRegistry.NEW_FILE_GUARD_MILLIS
 
 // Harness 是嵌套类（非 inner），不能引用外部类成员；entity() 挪到文件级，断言不变
-private fun entity(id: Long, name: String, createdAt: Long = T_NOW - GUARD - 1000) =
+private fun entity(id: Long, name: String, createdAt: Long = T_NOW - 1000) =
     ManagedFileEntity(
         id = id,
         folder = "upload",
@@ -87,7 +86,7 @@ class StorageDeletionTest {
 
         val entities = mutableMapOf<Long, ManagedFileEntity>()
 
-        fun addFile(name: String, createdAt: Long = T_NOW - GUARD - 1000): ManagedFileEntity {
+        fun addFile(name: String, createdAt: Long = T_NOW - 1000): ManagedFileEntity {
             val e = entity((entities.size + 1).toLong(), name, createdAt)
             File(dir, name).writeBytes(byteArrayOf(1, 2, 3))
             entities[e.id] = e
@@ -162,12 +161,12 @@ class StorageDeletionTest {
     }
 
     @Test
-    fun `fresh file within 24h guard is protected`() = runBlocking {
+    fun `fresh file without an owner is removable`() = runBlocking {
         val h = Harness(uploadDir())
         val e = h.addFile("a.png", createdAt = T_NOW - 1000)
         val outcome = h.deleter.deleteResolved(e, File(h.dir, "a.png"))
-        assertTrue(outcome is StorageDeleteOutcome.Protected)
-        assertTrue((outcome as StorageDeleteOutcome.Protected).reasons.contains("new_file"))
+        assertTrue(outcome is StorageDeleteOutcome.Deleted)
+        assertFalse(File(h.dir, "a.png").exists())
         Unit
     }
 
@@ -426,7 +425,7 @@ class StorageDeletionTest {
         assertTrue(File(h.dir, "recent_3d.png").exists())
         assertTrue(File(h.dir, "fresh_1h.png").exists())
 
-        // 2) 全量清理（CleanRange.ALL -> olderThanDays = null）：recent_3d 被删，chat_ref / avatar_ref / 24h 新文件继续受保护
+        // 2) 全量清理（CleanRange.ALL -> olderThanDays = null）：只有 chat_ref 和 avatar_ref 受保护
         val remaining = listOf(dbProtectedOld, avatarProtectedOld, recentUnreferenced, freshUnder24h)
         val allSummary = cleanStorageFilesProtected(
             entities = remaining,
@@ -436,10 +435,10 @@ class StorageDeletionTest {
             deleter = h.deleter,
             resolveFile = { entity -> File(h.dir, entity.relativePath.removePrefix("upload/")) },
         )
-        assertEquals(StorageBatchCleanSummary(deletedCount = 1, skippedProtectedCount = 3, failedCount = 0), allSummary)
+        assertEquals(StorageBatchCleanSummary(deletedCount = 2, skippedProtectedCount = 2, failedCount = 0), allSummary)
         assertFalse(File(h.dir, "recent_3d.png").exists())
         assertTrue(File(h.dir, "chat_ref.png").exists())
         assertTrue(File(h.dir, "avatar_ref.png").exists())
-        assertTrue(File(h.dir, "fresh_1h.png").exists())
+        assertFalse(File(h.dir, "fresh_1h.png").exists())
     }
 }

@@ -108,6 +108,7 @@ import me.rerere.rikkihub.data.cli.AgyGuardConfigStore
 import me.rerere.rikkihub.data.cli.AgyGuardEvalContext
 import me.rerere.rikkihub.data.cli.AgyGuardEvaluator
 import me.rerere.rikkihub.data.cli.AgyProfileMode
+import me.rerere.rikkihub.data.cli.forSharedWorkspace
 import me.rerere.rikkihub.data.cli.AgyProfileStore
 import me.rerere.rikkihub.data.cli.AgyReconstruction
 import me.rerere.rikkihub.data.cli.AgyTurnRecord
@@ -201,7 +202,6 @@ import me.rerere.rikkihub.data.ai.TranslationHandler
 import me.rerere.rikkihub.data.ai.mcp.McpManager
 import me.rerere.rikkihub.data.ai.tools.ChatToolFactory
 import me.rerere.rikkihub.data.ai.tools.ChatToolSnapshot
-import me.rerere.rikkihub.data.ai.tools.InvalidMcpServerNamesException
 import me.rerere.rikkihub.data.ai.tools.ToolCategory
 import me.rerere.rikkihub.data.ai.tools.ToolOverride
 import me.rerere.rikkihub.data.ai.tools.shouldUseExternalWebSearch
@@ -1570,12 +1570,12 @@ class ChatService(
         }
     }
 
-    fun resumeMessageQueue(conversationId: Uuid, fromPhoneChat: Boolean = false) {
+    fun resumeMessageQueue(conversationId: Uuid, personalChat: Boolean = false) {
         val session = sessions[conversationId] ?: return
         synchronized(session) {
             val queue = session.messageQueue
-            if (!fromPhoneChat && queue.state.value.messages.any { it.siwcPermit != null }) {
-                throw BadRequestException(context.getString(R.string.siwc_phone_only))
+            if (!personalChat && queue.state.value.messages.any { it.siwcPermit != null }) {
+                throw BadRequestException(context.getString(R.string.siwc_personal_chat))
             }
             queue.resume()
             projects?.queueResumed(conversationId)
@@ -1600,7 +1600,7 @@ class ChatService(
 
     private val previews = LinkedHashMap<String, PreviewTicket>()
 
-    internal fun phoneChatPermit(model: Model?): SiwcPermit? {
+    internal fun chatPlanPermit(model: Model?): SiwcPermit? {
         if (model == null || model.findProvider(settingsStore.settingsFlow.value.providers, false) !is ProviderSetting.Siwc) return null
         return (providerManager.getProvider("siwc") as SiwcProvider).accounts.permit(model)
     }
@@ -2418,6 +2418,7 @@ class ChatService(
         messageId: Uuid? = null,
         partIndex: Int? = null,
         expectedScriptSha256: String? = null,
+        siwcPermit: SiwcPermit? = null,
     ): ToolApprovalSubmitStatus {
         val session = getOrCreateSession(conversationId)
         synchronized(session) {
@@ -2540,7 +2541,7 @@ class ChatService(
             try {
                 if (!hasPendingTools) {
                     clearConversationErrors(conversationId)
-                    handleMessageComplete(conversationId, approvedMessageId = targetMessageId)
+                    handleMessageComplete(conversationId, siwcPermit = siwcPermit, approvedMessageId = targetMessageId)
                 }
                 _generationDoneFlow.emit(conversationId)
             } catch (e: Exception) {
@@ -2899,6 +2900,7 @@ class ChatService(
         val workspaceId = assistant.workspaceId
         val assistantPolicy = assistant.subagents
         val conversationPolicy = conversation.subagents
+        val collaboration = conversation.collaborationOverride
         val specialist = conversation.specialistDispatch(assistant)
         val generic = conversation.allowsGenericSubagent(assistant)
         return check@{
@@ -2906,7 +2908,7 @@ class ChatService(
             val actor = settingsStore.settingsFlow.value.getAssistantById(current.assistantId) ?: return@check false
             actor.id == assistantId && actor.workspaceId == workspaceId &&
                 actor.subagents == assistantPolicy && current.subagents == conversationPolicy &&
-                current.specialistDispatch(actor) == specialist && current.allowsGenericSubagent(actor) == generic
+                current.collaborationOverride == collaboration && current.specialistDispatch(actor) == specialist && current.allowsGenericSubagent(actor) == generic
         }
     }
 
@@ -3144,7 +3146,7 @@ class ChatService(
         if (owner is ProviderSetting.Siwc || siwcPermit != null || baseModel.providerOverwrite is ProviderSetting.Siwc) {
             check(owner is ProviderSetting.Siwc && owner.id == DEFAULT_SIWC_PROVIDER_ID && owner.enabled &&
                 baseModel.providerOverwrite == null && siwcPermit?.modelId == baseModel.id && siwcPermit.slug == baseModel.modelId
-            ) { context.getString(R.string.siwc_phone_only) }
+            ) { context.getString(R.string.siwc_personal_chat) }
         }
         val codexSetting = baseModel.findProvider(settings.providers) as? ProviderSetting.Codex
         val selected = if (codexSetting == null) null else {
@@ -3251,24 +3253,9 @@ class ChatService(
                 requestEnd = messageRange?.endInclusive,
             )
 
-            val initialSnapshot = try {
-                if (revision != null) ChatToolSnapshot(
-                    tools = emptyList(), bindings = emptyMap(), texts = runTexts, globalTexts = runGlobalTexts,
-                ) else toolSnapshotProvider()
-            } catch (error: InvalidMcpServerNamesException) {
-                sessions[conversationId]?.messageQueue?.pause()
-                addError(
-                    error = IllegalStateException(
-                        context.getString(
-                            R.string.error_mcp_invalid_server_name,
-                            error.names.joinToString(", "),
-                        )
-                    ),
-                    conversationId = conversationId,
-                )
-                runId?.let(session::discardMessageRun)
-                return
-            }
+            val initialSnapshot = if (revision != null) ChatToolSnapshot(
+                tools = emptyList(), bindings = emptyMap(), texts = runTexts, globalTexts = runGlobalTexts,
+            ) else toolSnapshotProvider()
 
             // 整 turn 的生产循环（首个 provider 请求 → 步间间隙 → 步级重试）
             // 作为一个 GENERATION 操作在 gate 在册：设备连接结构变更的
@@ -3852,7 +3839,7 @@ class ChatService(
         val cli = conversation.cliSession?.takeIf { it.agentId == CliAgent.AGY } ?: return null
         val settings = settingsStore.settingsFlow.value
         val assistant = settings.getAssistantById(conversation.assistantId) ?: return null
-        val id = assistant.workspaceId?.toString() ?: return AgyProfileMode.NATIVE_ALIGNED
+        val id = assistant.workspaceId?.toString() ?: return cli.profileMode.forSharedWorkspace()
         val config = withContext(Dispatchers.IO) {
             workspaceRepository.localWorkspaceDir(id, createIfMissing = false)?.let { agyGuardConfigStore.load(it) }
         }
@@ -4072,13 +4059,10 @@ class ChatService(
                 usesSharedWorkspace = usesShared,
             )
         } else current ?: return@configureCli null
+        val requestedProfile = if (hasProfileMode) profileMode else base.profileMode
         val next = base.copy(
             permissionMode = permissionMode ?: base.permissionMode,
-            profileMode = when {
-                usesShared -> AgyProfileMode.NATIVE_ALIGNED
-                hasProfileMode -> profileMode
-                else -> base.profileMode
-            },
+            profileMode = if (usesShared) requestedProfile.forSharedWorkspace() else requestedProfile,
             workspaceAgentName = when {
                 usesShared -> null
                 hasWorkspaceAgentName -> workspaceAgentName?.trim()?.takeIf { it.isNotEmpty() }
@@ -4287,8 +4271,8 @@ class ChatService(
         val localFilesDir = if (usesShared) null else workspaceRepository.localFilesDir(workspaceId)
         val guardConfig = localWsDir?.let { withContext(Dispatchers.IO) { agyGuardConfigStore.load(it) } } ?: AgyGuardConfig()
 
-        // Current AGY child sessions cannot be independently retained when the parent stops.
-        val allowNativeSubagents = false
+        val projectedSubagents = AgyProfileStore.nativeWorkspaceSubagents(conversation, assistant, workspace, guardConfig)
+        val allowNativeSubagents = projectedSubagents.isNotEmpty()
         val effectiveMode = profileStore.resolveEffectiveMode(cli, guardConfig, usesShared)
         val managed = effectiveMode != null && effectiveMode != AgyProfileMode.RAW_AGY
         val exposedTargets = if (managed) availableTargets - setOf("/skills", "/builtin_skills") else availableTargets
@@ -4297,7 +4281,6 @@ class ChatService(
             profileStore.selectTools(cli, workspace, localFilesDir, filesScope, assistant, guardConfig,
                 usesShared, allowNativeSubagents, disabledNative)
         }
-        val projectedSubagents = if (usesShared) emptyList() else AgyProfileStore.projectWorkspaceSubagentPresets(workspace, selection.base)
         val hasReadFileTool = effectiveMode == AgyProfileMode.RAW_AGY || "read_file" in selection.effective
         val boardAware = companionVisible(conversation, assistant)
         val rawTranscript = if (messages.isNotEmpty()) {
@@ -5031,8 +5014,8 @@ class ChatService(
         val localWorkspaceDir = workspaceRepository.localWorkspaceDir(workspaceId)
         val localFilesDir = if (usesSharedWorkspace) null else workspaceRepository.localFilesDir(workspaceId)
         val guardConfig = localWorkspaceDir?.let { agyGuardConfigStore.load(it) } ?: AgyGuardConfig()
-        // Current AGY child sessions cannot be independently retained when the parent stops.
-        val allowNativeSubagents = false
+        val projectedSubagents = AgyProfileStore.nativeWorkspaceSubagents(conversation, assistant, workspace, guardConfig)
+        val allowNativeSubagents = projectedSubagents.isNotEmpty()
         val effectiveMode = agyProfileStore?.takeIf { agent.id == CliAgent.AGY }
             ?.resolveEffectiveMode(cli, guardConfig, usesSharedWorkspace)
         val managed = effectiveMode != null && effectiveMode != AgyProfileMode.RAW_AGY
@@ -5048,11 +5031,6 @@ class ChatService(
             }
         } else null
         val baseBuiltinTools = selection?.base.orEmpty()
-        val projectedSubagents = if (usesSharedWorkspace) {
-            emptyList()
-        } else {
-            AgyProfileStore.projectWorkspaceSubagentPresets(workspace, baseBuiltinTools)
-        }
         val hasReadFileTool = if (selection != null) {
             effectiveMode == AgyProfileMode.RAW_AGY || "read_file" in selection.effective
         } else {
@@ -9427,7 +9405,7 @@ class ChatService(
      * CLI 会话不留分支：和 CLI 的编辑、重新生成一样原地换成新消息，截掉后面的回复再跑一轮。
      * 会话必须空闲；重掷、建分支、生成在同一个生成任务里做完。
      */
-    fun rerollDice(conversationId: Uuid, messageId: Uuid) {
+    fun rerollDice(conversationId: Uuid, messageId: Uuid, siwcPermit: SiwcPermit? = null) {
         val session = getOrCreateSession(conversationId)
         synchronized(session) {
             requireIdle(session, conversationId)
@@ -9499,7 +9477,7 @@ class ChatService(
                         saveConversation(conversationId, updated.copy(messageNodes = updated.messageNodes.subList(0, nodeIndex + 1)))
                         handleCliMessageComplete(conversationId)
                     } else {
-                        regenerateAfterUserMessage(conversationId, updated, rerolled)
+                        regenerateAfterUserMessage(conversationId, updated, rerolled, siwcPermit = siwcPermit)
                     }
                     _generationDoneFlow.emit(conversationId)
                 } catch (e: Exception) {

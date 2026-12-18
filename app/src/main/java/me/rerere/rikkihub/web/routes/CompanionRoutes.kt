@@ -39,7 +39,6 @@ import me.rerere.rikkihub.data.board.CompanionRoute
 import me.rerere.rikkihub.data.board.WorkAction
 import me.rerere.rikkihub.data.board.WorkStatus
 import me.rerere.rikkihub.data.board.isSynchronousCompanionRequest
-import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.files.FilesManager
 import me.rerere.rikkihub.data.model.CollaborationMode
 import me.rerere.rikkihub.data.model.allowsGenericSubagent
@@ -57,9 +56,6 @@ import me.rerere.rikkihub.web.CodedApiException
 import me.rerere.rikkihub.web.ConflictException
 import me.rerere.rikkihub.web.ForbiddenException
 import me.rerere.rikkihub.web.NotFoundException
-import me.rerere.rikkihub.web.WebAuthConfig
-import me.rerere.rikkihub.web.canAccessConversationDetails
-import me.rerere.rikkihub.web.requireCliControlAllowed
 import me.rerere.rikkihub.web.respondManagedWebFile
 import kotlin.uuid.Uuid
 
@@ -225,22 +221,13 @@ private fun String.messageOrNull(): UIMessage? =
 
 internal fun Route.companionRoutes(
     chat: ChatService,
-    settings: SettingsStore,
     conversations: ConversationRepository,
     files: FilesManager,
-    authConfig: (() -> WebAuthConfig)?,
     workspaces: WorkspaceRepository? = null,
 ) {
     val engine = chat.boardSteward ?: return
 
-    fun controlConfig(): WebAuthConfig {
-        val current = settings.settingsFlow.value
-        return authConfig?.invoke() ?: WebAuthConfig(
-            current.webServerJwtEnabled, current.webServerAccessPassword, current.webServerHttpsEnabled,
-        )
-    }
-
-    subagentRoutes(chat, conversations) { canAccessConversationDetails(controlConfig()) }
+    subagentRoutes(chat, conversations)
 
     fun SpecialistApprovals.Request.appliesTo(source: CompanionRoute): Boolean {
         if (conversationId != source.key) return false
@@ -258,7 +245,7 @@ internal fun Route.companionRoutes(
         return engine.route(conversation) ?: throw ForbiddenException("Collaboration unavailable")
     }
 
-    fun progress(source: CompanionRoute, canControl: Boolean): WebCompanionActivity? {
+    fun progress(source: CompanionRoute): WebCompanionActivity? {
         val live = engine.activity.value[source.key]
         val chatId = source.conversation.id
         val reply = source.conversation.currentMessages.lastOrNull()?.takeIf { chat.isGenerating(chatId, it.id) }
@@ -280,13 +267,11 @@ internal fun Route.companionRoutes(
         }
         val waiting = question != null && live?.synchronous != true && !state.background
         val start = if (owner != null) state.startedAt else question?.startedAt?.toEpochMilliseconds() ?: state.startedAt
-        val visible = if (canControl) state else state.copy(taskId = null, ownerReplyId = null)
-        return WebCompanionActivity(visible, waiting, (System.currentTimeMillis() - start).coerceAtLeast(0))
+        return WebCompanionActivity(state, waiting, (System.currentTimeMillis() - start).coerceAtLeast(0))
     }
 
     route("/conversations/{id}/companion") {
         post("/preview") {
-            if (!call.canAccessConversationDetails(controlConfig())) throw ForbiddenException("Preview unavailable")
             val id = call.parameters["id"].toUuid()
             val request = try {
                 call.receive<PreviewRequest>()
@@ -345,7 +330,6 @@ internal fun Route.companionRoutes(
                 label(engine.resolveBackend(candidate, route.board, current, route.presets))
             }
             checkRoute(owner(id))
-            if (!call.canAccessConversationDetails(controlConfig())) throw ForbiddenException("Preview unavailable")
             call.response.header(HttpHeaders.CacheControl, "private, no-store")
             call.respond(WebSpecialistPreview(
                 key = request.key,
@@ -435,8 +419,8 @@ internal fun Route.companionRoutes(
                 )
             }
             call.response.header(HttpHeaders.CacheControl, "private, no-store")
-            val activity = progress(source, call.canAccessConversationDetails(controlConfig()))
-            val approvals = if (before != Long.MAX_VALUE || !call.canAccessConversationDetails(controlConfig())) emptyList() else
+            val activity = progress(source)
+            val approvals = if (before != Long.MAX_VALUE) emptyList() else
                 chat.specialistApprovals.pending.value.mapNotNull { request ->
                     if (!request.appliesTo(source)) return@mapNotNull null
                     SpecialistReviewSummary(request.id, request.name, request.global, request.operation,
@@ -454,7 +438,7 @@ internal fun Route.companionRoutes(
                 canCompress = api != null || backend is CompanionEngine.StewardBackend.Agy,
                 agy = backend is CompanionEngine.StewardBackend.Agy,
                 compactControl = true,
-                compression = runningCompression?.takeIf { !compact && call.canAccessConversationDetails(controlConfig()) }?.toDto(id),
+                compression = runningCompression?.takeIf { !compact }?.toDto(id),
                 running = activity != null || key in engine.running.value, activity = activity,
                 approvals = approvals,
                 compressing = runningCompression != null,
@@ -468,7 +452,6 @@ internal fun Route.companionRoutes(
         // Request contents stay out of the polling response and are read only when opening the review.
         get("/approvals/{requestId}") {
             val source = owner(call.parameters["id"].toUuid())
-            if (!call.canAccessConversationDetails(controlConfig())) throw ForbiddenException("Specialist approval requires CLI control")
             val request = chat.specialistApprovals.pending.value.singleOrNull {
                 it.id == call.parameters["requestId"] && it.appliesTo(source)
             } ?: throw NotFoundException("Request unavailable")
@@ -480,7 +463,6 @@ internal fun Route.companionRoutes(
             val requestId = call.parameters["requestId"] ?: throw BadRequestException("Missing request")
             val decision = call.receive<SpecialistReviewDecision>()
             val source = owner(id)
-            if (!call.canAccessConversationDetails(controlConfig())) throw ForbiddenException("Specialist approval requires CLI control")
             if (source.identity != decision.identity || chat.specialistApprovals.pending.value.none {
                     it.id == requestId && it.appliesTo(source)
                 } || !chat.specialistApprovals.resolve(source.key, requestId, decision.allow)
@@ -524,9 +506,6 @@ internal fun Route.companionRoutes(
             }
             val source = owner(id)
             if (source.identity != action.identity) throw ConflictException("The recipient changed. Refresh and try again.")
-            if (source.conversation.cliSession != null) {
-                requireCliControlAllowed(controlConfig())
-            }
             if (action.text.toByteArray().size > CompanionEngine.MAX_REQUEST_BYTES ||
                 action.imageIds.size > CompanionEngine.MAX_MATERIAL_IMAGES ||
                 action.imageIds.distinct().size != action.imageIds.size ||
@@ -566,8 +545,7 @@ internal fun Route.companionRoutes(
                     requireResult(engine.submitMaterial(id, action.text, images, action.identity))
                 }
                 "stop" -> {
-                    val trusted = call.canAccessConversationDetails(controlConfig())
-                    val progress = progress(source, canControl = true)
+                    val progress = progress(source)
                         ?: throw ConflictException("No current companion task")
                     val current = progress.state
                     if (action.startedAt != null && (current.startedAt != action.startedAt || current.anchor != action.anchor) ||
@@ -575,7 +553,6 @@ internal fun Route.companionRoutes(
                         action.synchronous != null && action.synchronous != current.synchronous
                     ) throw ConflictException("The task has changed. Refresh and try again.")
                     if (current.taskId != null) {
-                        if (!trusted) throw ForbiddenException("Work controls require CLI access")
                         val work = chat.work ?: throw ConflictException("Task unavailable")
                         val task = work.ledger.get(current.taskId)?.takeIf {
                             it.conversationId == source.key && it.role == "companion" && it.status == WorkStatus.RUNNING
@@ -618,7 +595,6 @@ internal fun Route.companionRoutes(
                     requireRecipient()
                     when (engine.resolveBackend(source)) {
                         is CompanionEngine.StewardBackend.Agy -> {
-                            requireCliControlAllowed(controlConfig())
                             if (action.operationId == null) throw BadRequestException("Missing operation id")
                         }
                         is CompanionEngine.StewardBackend.Api -> Unit

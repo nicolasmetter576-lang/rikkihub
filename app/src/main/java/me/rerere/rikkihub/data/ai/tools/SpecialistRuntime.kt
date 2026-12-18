@@ -24,7 +24,7 @@ import me.rerere.ai.provider.Model
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkihub.data.ai.UsageRecorder
 import me.rerere.rikkihub.data.ai.mcp.McpManager
-import me.rerere.rikkihub.data.ai.mcp.mcpAuthorization
+import me.rerere.rikkihub.data.ai.mcp.byWireName
 import me.rerere.rikkihub.data.ai.prompts.promptTexts
 import me.rerere.rikkihub.data.board.BoardAgyHost
 import me.rerere.rikkihub.data.board.BoardWorker
@@ -787,15 +787,13 @@ internal class SpecialistRuntime(
     ): String {
         val names = access.values.flatten().map { it.name }.sorted()
         val web = names.any { it == BuiltinToolIds.SEARCH_WEB || it == BuiltinToolIds.SCRAPE_WEB }
-        val servers = settings.mcpServers.filter { server ->
-            server.id in assistant.mcpServers && names.any { it.startsWith("mcp__${server.commonOptions.name}__") }
-        }.sortedBy { it.id.toString() }
+        val external = if (names.any { it.startsWith("mcp__") }) {
+            mcp.getLiveTools(assistant).byWireName().filterKeys { it in names }.toSortedMap()
+        } else emptyMap()
         return signature(
             names, assistant.memoryId.takeIf { names.any { it in MemoryToolNames.ALL } },
-            servers.map { server -> settings.mcpAuthorization(server.id, assistant.id) },
-            servers.map { server -> server.id to server.commonOptions.tools.filter {
-                "mcp__${server.commonOptions.name}__${it.name}" in names
-            } },
+            external.values.map { it.authorization },
+            external.values.map { it.serverId to it.tool },
             if (web) settings.searchServiceSelected else null,
         )
     }
@@ -848,13 +846,9 @@ internal class SpecialistRuntime(
                     }
                 })
                 if (generic?.externalRead == false) return@buildList
-                val available = mcp.getLiveTools(assistant).groupBy { "mcp__${it.serverName}__${it.tool.name}" }
-                for ((wire, entries) in available) {
-                    val issued = entries.singleOrNull() ?: continue
-                    val (id, serverName, tool) = issued
-                    if (tool.readOnlyHint != true || tool.needsApproval || !serverName.matches(Regex("[A-Za-z0-9]+")) ||
-                        !wire.matches(Regex("[A-Za-z0-9_-]{1,64}"))
-                    ) continue
+                for ((wire, issued) in mcp.getLiveTools(assistant).byWireName()) {
+                    val (id, _, tool) = issued
+                    if (tool.needsApproval || generic != null && tool.readOnlyHint == false) continue
                     val server = settings.mcpServers.singleOrNull { it.id == id } ?: continue
                     add(Tool(
                         name = wire,

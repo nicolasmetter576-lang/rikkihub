@@ -24,6 +24,11 @@ enum class AgyProfileMode {
     RAW_AGY,
 }
 
+internal fun AgyProfileMode?.forSharedWorkspace(): AgyProfileMode = when (this) {
+    AgyProfileMode.RAW_AGY -> AgyProfileMode.RAW_AGY
+    AgyProfileMode.WORKSPACE_AGENT, AgyProfileMode.NATIVE_ALIGNED, null -> AgyProfileMode.NATIVE_ALIGNED
+}
+
 /** Safety boundary overrides inside [AgyGuardConfig]. All default to strict protection (`false`). */
 @Serializable
 data class AgyGuardAllowBoundaries(
@@ -59,16 +64,6 @@ data class AgyGuardConfig(
 ) {
     companion object {
         val DEFAULT_PROTECTED_DIRS = listOf(".agents/hooks")
-
-        val BUILTIN_EXCLUDED_SKILLS = listOf(
-            "agy-customizations",
-            "antigravity-guide",
-            "antigravity_guide",
-            "conversations",
-            "run-workflow",
-            "swarm_monitor",
-            "swarm_pane",
-        )
     }
 }
 

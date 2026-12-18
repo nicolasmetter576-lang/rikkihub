@@ -10,7 +10,6 @@ import type {
 } from "~/types";
 
 export const EVENT_CLI_RUNTIME = "cli_runtime";
-export const WEB_CLI_CONTROL_FORBIDDEN_CODE = "WEB_CLI_CONTROL_FORBIDDEN";
 
 export const CLI_LOCAL_COMMANDS = [
   "/model",
@@ -51,10 +50,6 @@ export function parseCliInput(text: string): CliParsedInput {
 export function isUnsupportedWebCliInput(text: string): boolean {
   const parsed = parseCliInput(text);
   return parsed.kind === "local" && parsed.command !== "/restart";
-}
-
-export function isCliControlForbiddenError(error: unknown): boolean {
-  return error instanceof ApiError && error.errorCode === WEB_CLI_CONTROL_FORBIDDEN_CODE;
 }
 
 export type CliPanelSection = "status" | "model" | "mode" | "effort";
@@ -173,7 +168,7 @@ export function fetchCliRuntime(id: string, signal?: AbortSignal) {
 export interface CliChoices {
   agents: Array<{ id: string; name: string; builtIn: boolean; installed?: boolean | null }>;
   available: boolean;
-  reason?: "remote" | "missing" | "forbidden" | null;
+  reason?: "remote" | "missing" | null;
   shared: boolean;
   defaultAgentId?: string | null;
   effectiveAgentId?: string | null;
@@ -366,7 +361,6 @@ export interface ConversationCliPreviewResponse {
   conversationId: string;
   preview: AgyContextPreviewDto;
   trace: AgyTranscriptTraceDto;
-  limited?: boolean;
 }
 
 export interface AgyGuardConfigDto {

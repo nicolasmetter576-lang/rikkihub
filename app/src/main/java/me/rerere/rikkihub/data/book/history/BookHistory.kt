@@ -865,7 +865,7 @@ class BookHistory(
         return store.lockPassage(file, bytes, rows, web)
     }
 
-    /** 解锁整章（[chapter]）和/或这几处段落锁；返回解锁前的锁（撤销用）。只在 App 里调用。 */
+    /** 解锁整章（[chapter]）和/或这几处段落锁；返回解锁前的锁（撤销用）。 */
     suspend fun unlock(workspaceId: String, path: String, chapter: Boolean, passageIds: Set<String>): FileLocks? =
         books[workspaceId]?.let { store -> io { store.unlock(path, chapter, passageIds) } }
 
@@ -891,7 +891,7 @@ class BookHistory(
         }
     }
 
-    /** 提醒里的“知道了”：关掉，并把这个文件现在的样子记成已处理。只在 App 里调用。 */
+    /** 提醒里的“知道了”：关掉，并把这个文件现在的样子记成已处理。 */
     suspend fun acknowledge(workspaceId: String, noticeId: String) {
         if (books[workspaceId] == null) return
         withSyncedFilesRoot(workspaceId) { filesDir ->
@@ -994,8 +994,8 @@ class BookHistory(
         return done
     }
 
-    /** 提醒里的“按现在的稿子重新锁定”；返回（路径，之前的锁）供撤销。只在 App 里调用。 */
-    suspend fun relock(workspaceId: String, noticeId: String): Pair<String, FileLocks?>? {
+    /** 提醒里的“按现在的稿子重新锁定”；返回（路径，之前的锁）供撤销。 */
+    suspend fun relock(workspaceId: String, noticeId: String, expectedRevision: String? = null): Pair<String, FileLocks?>? {
         if (books[workspaceId] == null) return null
         return withSyncedFilesRoot(workspaceId) { filesDir ->
             val store = activeStoreFor(workspaceId, filesDir) ?: return@withSyncedFilesRoot null
@@ -1003,8 +1003,12 @@ class BookHistory(
             val file = store.resolve(notice.path) ?: return@withSyncedFilesRoot null
             val now = io { file.readBytes() }
             val before = notice.beforeSha?.let { io { store.read(it) } }
+            val sha = BookHistoryStore.sha256(now)
+            if (expectedRevision != null && sha != expectedRevision) {
+                throw me.rerere.workspace.WorkspaceFileRevisionConflictException()
+            }
             val previous = io { store.relock(file, before, now) }
-            io { store.dismiss(noticeId, BookHistoryStore.sha256(now)) }
+            io { store.dismiss(noticeId, sha) }
             notice.path to previous
         }
     }
@@ -1012,7 +1016,7 @@ class BookHistory(
     /**
      * 提醒里的“保留这次修改（解锁）”：解开被改到的锁，把锁定段换成被改成的样子，别处（包括之后又改的字）不动；
      * 只有段落锁、认得出时这样做（[BookLocks.keepIn]）。认不出时，稿子还是系统放回后的样子（按内容核对，不看版本时间）才整章还原到被改成的样子。
-     * 还原前现在的稿子照例留一版。返回（路径，之前的锁）供撤销；还原不了时返回 null，锁不动。只在 App 里调用。
+     * 还原前现在的稿子照例留一版。返回（路径，之前的锁）供撤销；还原不了时返回 null，锁不动。
      */
     suspend fun keepChange(workspaceId: String, noticeId: String): Pair<String, FileLocks?>? {
         val store = books[workspaceId] ?: return null
@@ -1051,7 +1055,7 @@ class BookHistory(
         return notice.path to previous
     }
 
-    /** 关掉一条提醒；[currentSha] 不为 null 时这个状态记成已处理。只在 App 里调用。 */
+    /** 关掉一条提醒；[currentSha] 不为 null 时这个状态记成已处理。 */
     suspend fun dismissNotice(workspaceId: String, id: String, currentSha: String?) {
         books[workspaceId]?.let { store -> io { store.dismiss(id, currentSha) } }
     }

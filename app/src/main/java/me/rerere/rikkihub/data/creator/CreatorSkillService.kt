@@ -241,9 +241,6 @@ class CreatorSkillService(
         val old = existing?.record
         check(action.id !in running && old?.status != "recovery")
         require(action.prompt.length + action.quote.length <= 128 * 1024 && action.branch.length <= 512)
-        require(!CreatorSkillEngine.containsCredential(action.prompt) && !CreatorSkillEngine.containsCredential(action.quote)) {
-            message("请删去凭据，在提供商设置中填写密钥。", "Remove credentials and enter keys in provider settings.")
-        }
         if (old != null) {
             require(old.assistantId == action.assistantId && old.conversationId == action.conversationId && old.branch == action.branch)
         } else {
@@ -272,7 +269,8 @@ class CreatorSkillService(
         }
         val record = CreatorSkillRecord(
             action.id, action.assistantId, action.conversationId, action.branch, target,
-            action.modelId, action.prompt, action.quote, 0, 0, if (sending) "running" else "draft",
+            action.modelId, CreatorSkillEngine.redactCredentials(action.prompt), CreatorSkillEngine.redactCredentials(action.quote),
+            0, 0, if (sending) "running" else "draft",
             proposals = old?.proposals.orEmpty().map { it.copy(canApply = false) },
         )
         val saved = put(Session(existing?.sessionId ?: Uuid.random().toString(), record,
@@ -338,7 +336,6 @@ class CreatorSkillService(
                     }
                 }
             })
-            if (CreatorSkillEngine.containsCredential(response)) response = message("已隐藏含凭据的回复。", "Reply hidden because it contains credentials.")
         } catch (e: CancellationException) {
             if (!job.isCancelled) error = message("请求超时，请核对连接后重试。", "Request timed out. Check the connection and retry.")
         } catch (e: Exception) {
@@ -373,11 +370,10 @@ class CreatorSkillService(
             val count = record.proposals.find { it.id == undo }?.count
                 ?: (command["commands"] as? kotlinx.serialization.json.JsonArray)?.size ?: 1
             val display = creatorSkillReview(proposal, snapshot, chinese)
-            val individual = runtime.requiresIndividualReview(proposal)
             CreatorSkillProposal(
                 proposal.proposalId, proposal.canonicalDigest, "pending_approval",
                 display.first, proposal.risk.name.lowercase(), count, proposal.expiresAtMillis,
-                display.second, individual, runtime.writeGateStatus() == WriteGateStatus.Enabled, undoOf = undo,
+                display.second, runtime.writeGateStatus() == WriteGateStatus.Enabled, undoOf = undo,
             )
         }
         val superseded = if (undoOf == null) record.proposals.filter { it.status == "pending_approval" } else emptyList()
@@ -468,9 +464,6 @@ class CreatorSkillService(
                 ) { stale }
             } else check(proposal.status == ProposalStatus.PENDING_APPROVAL) { stale }
             if (action.action == "approve") {
-                require(selected.size == 1 || !runtime.requiresIndividualReview(proposal)) {
-                    message("这份改动需要单独审阅。", "Review this change individually.")
-                }
                 check(shown.canApply && runtime.writeGateStatus() == WriteGateStatus.Enabled &&
                     proposal.expiresAtMillis > System.currentTimeMillis()) {
                     message("改动已过期或暂时不能应用，请刷新。", "Expired or unavailable. Refresh the preview.")

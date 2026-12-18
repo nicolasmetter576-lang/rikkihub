@@ -246,10 +246,10 @@ export function isSafeExternalUrl(raw: string): string | null {
 
 export type SafeLightboxSource =
   | { kind: "asset"; name: string; url: string }
-  | { kind: "data"; url: string };
+  | { kind: "data" | "remote"; url: string };
 
 /**
- * Validates lightbox & dossier image sources:
+ * Validates lightbox & dossier image sources, including HTTP(S) images:
  * - `asset:<name>` (valid board image name) -> authenticated same-origin board asset URL
  * - Already-resolved `/api/conversations/{id}/board/assets/{name}...` belonging to current conversation
  * - Raster `data:image/(png|jpeg|jpg|webp|gif);base64,...` ONLY (`data:image/svg+xml` strictly rejected)
@@ -282,7 +282,8 @@ export function isSafeLightboxSrc(
   if (SAFE_RASTER_DATA_URI_RE.test(src)) {
     return { kind: "data", url: src };
   }
-  return null;
+  const url = isSafeExternalUrl(src);
+  return url ? { kind: "remote", url } : null;
 }
 
 export function resolveBoardImageUrl(

@@ -55,7 +55,7 @@ class WorkspaceUrlHandoffTest {
     }
 
     @Test
-    fun `parse accepts only a single http link`() {
+    fun `parse accepts a single web or app link`() {
         assertEquals(authUrl, WorkspaceUrlHandoff.parseRequest("$authUrl\n"))
         assertEquals("HTTP://example.com", WorkspaceUrlHandoff.parseRequest("HTTP://example.com"))
         assertNull(WorkspaceUrlHandoff.parseRequest("file:///etc/passwd"))
@@ -86,7 +86,7 @@ class WorkspaceUrlHandoffTest {
     }
 
     @Test
-    fun `script refuses non http targets and a missing handoff directory`() {
+    fun `script refuses paths and a missing handoff directory`() {
         val dir = tmp.newFolder("open-url")
         assertEquals(1, runScript(dir, "/workspace/readme.md"))
         assertEquals(1, runScript(dir))

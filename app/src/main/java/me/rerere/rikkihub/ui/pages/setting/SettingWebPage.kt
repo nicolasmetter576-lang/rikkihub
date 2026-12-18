@@ -66,7 +66,6 @@ import me.rerere.rikkihub.ui.components.nav.BackButton
 import me.rerere.rikkihub.ui.components.ui.CardGroup
 import me.rerere.rikkihub.ui.components.ui.permission.PermissionLocalNetwork
 import me.rerere.rikkihub.ui.components.ui.permission.PermissionManager
-import me.rerere.rikkihub.ui.components.ui.permission.PermissionNotification
 import me.rerere.rikkihub.ui.components.ui.permission.rememberPermissionState
 import me.rerere.rikkihub.ui.context.LocalSettings
 import me.rerere.rikkihub.ui.context.LocalToaster
@@ -124,9 +123,6 @@ fun SettingWebPage() {
 
     val permissionState = rememberPermissionState(
         permissions = buildSet {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                add(PermissionNotification)
-            }
             if (Build.VERSION.SDK_INT >= 37 && !settings.webServerLocalhostOnly) {
                 add(PermissionLocalNetwork)
             }

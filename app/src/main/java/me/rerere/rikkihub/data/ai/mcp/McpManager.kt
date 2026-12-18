@@ -35,6 +35,7 @@ import me.rerere.rikkihub.data.files.saveUploadFromBytes
 import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.utils.JsonInstant
 import okhttp3.OkHttpClient
+import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 import kotlin.io.encoding.Base64
 import kotlin.uuid.Uuid
@@ -48,6 +49,29 @@ data class LiveMcpToolPolicy(
     val needsApproval: Boolean,
     val authorization: String,
 )
+
+// Keep existing provider-compatible names stable. Only disambiguate collisions or adapt unsupported names.
+internal fun List<LiveMcpToolPolicy>.byWireName(): Map<String, LiveMcpToolPolicy> {
+    val names = map { "mcp__${it.serverName}__${it.tool.name}" }
+    val counts = names.groupingBy { it }.eachCount()
+    val invalid = Regex("[^A-Za-z0-9_-]")
+    return buildMap {
+        this@byWireName.forEachIndexed { index, policy ->
+            val raw = names[index]
+            val name = if (counts[raw] == 1 && raw.length <= 64 && !invalid.containsMatchIn(raw)) raw else {
+                val base = raw.replace(invalid, "_").take(49)
+                var attempt = 0
+                var alias: String
+                do {
+                    val key = "${policy.serverId}:${policy.tool.name}:${attempt++}"
+                    alias = base + "_" + MessageDigest.getInstance("SHA-256").digest(key.encodeToByteArray()).toHexString(0, 7)
+                } while (alias in counts || alias in this)
+                alias
+            }
+            put(name, policy)
+        }
+    }
+}
 
 internal fun Settings.mcpAuthorization(serverId: Uuid, assistantId: Uuid?): String {
     val server = mcpRevisions["mcpGrant:$serverId"] ?: 0L

@@ -3,7 +3,6 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { v4 as uuidv4 } from "uuid";
-import { isCliControlForbiddenError } from "~/lib/cli";
 import { useCollaboration, type CollaborationMode } from "~/hooks/use-collaboration";
 import api, { ApiError } from "~/services/api";
 import { useChatInputStore } from "~/stores";
@@ -242,9 +241,7 @@ export function useCompanion(id: string | undefined, anchor?: string, generating
       if (command.action === "revise") toast.success(t("companion.revising"));
       return true;
     } catch (error) {
-      if (isCliControlForbiddenError(error)) {
-        toast.error(t("common:cli_control_forbidden"));
-      } else if (command.action === "compress" && error instanceof ApiError) {
+      if (command.action === "compress" && error instanceof ApiError) {
         if (error.errorCode === "CLI_COMPACT_CANCELLED") toast.info(t("conversations.compress.cancelled"));
         else toast.error(error.message);
         if (error.code < 500) compactAttempt.current = null;
@@ -289,8 +286,8 @@ export function useCompanion(id: string | undefined, anchor?: string, generating
         action: summary === null ? "cancelCompression" : "reviewCompression",
         operationId: state.cliOperationId, identity: data.identity, startedAt: state.startedAt, text: summary ?? "",
       }, { retry: 0 });
-    } catch (error) {
-      throw new Error(isCliControlForbiddenError(error) ? t("common:cli_control_forbidden") : t("companion.changed"));
+    } catch {
+      throw new Error(t("companion.changed"));
     } finally {
       void cache.invalidateQueries({ queryKey: ["companion", id] });
     }

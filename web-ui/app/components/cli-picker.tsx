@@ -5,7 +5,7 @@ import { useTranslation } from "react-i18next";
 
 import { Button } from "~/components/ui/button";
 import { Switch } from "~/components/ui/switch";
-import { type CliChoices, fetchCliChoices, isCliControlForbiddenError, normalizeCliPermissionMode } from "~/lib/cli";
+import { type CliChoices, fetchCliChoices, normalizeCliPermissionMode } from "~/lib/cli";
 import { extractErrorMessage } from "~/lib/error";
 import { cn } from "~/lib/utils";
 import api, { ApiError } from "~/services/api";
@@ -72,14 +72,12 @@ export function CliPicker({
     },
   });
   const error = query.error ?? update.error;
-  const locked = disabled || update.isPending || changed || query.isError || choices?.reason === "forbidden";
+  const locked = disabled || update.isPending || changed || query.isError;
   const current = choices?.agents.find(agent => agent.id === agentId);
   const isDefault = agentId === choices?.defaultAgentId;
   const installed = new Map(probe.data?.agents.map(agent => [agent.id, agent.installed]));
   let notice = error ? extractErrorMessage(error, t("conversations.cli.control_failed")) : null;
-  if (isCliControlForbiddenError(error) || choices?.reason === "forbidden") {
-    notice = t("common:cli_control_forbidden");
-  } else if (error instanceof ApiError && error.errorCode === "CONVERSATION_BUSY") {
+  if (error instanceof ApiError && error.errorCode === "CONVERSATION_BUSY") {
     notice = t("conversations.cli.picker_busy");
   } else if (changed || (error instanceof ApiError && error.code === 409)) {
     notice = t("conversations.cli.picker_changed");
@@ -101,7 +99,7 @@ export function CliPicker({
       {choices && <>
         {choices.reason === "remote" || choices.reason === "missing" ? (
           <p className="text-muted-foreground">{t(`conversations.cli.picker_${choices.reason}`)}</p>
-        ) : agentId && !current && choices.reason !== "forbidden" ? (
+        ) : agentId && !current ? (
           <p className="text-destructive">{t("conversations.cli.picker_removed")}</p>
         ) : null}
         {disabled && !update.isPending && !notice ? (

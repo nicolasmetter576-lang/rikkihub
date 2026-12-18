@@ -33,7 +33,7 @@ function SkillSwitch() {
   return <Switch
     aria-label={t("creator_skill.switch")}
     checked={!!skill.status?.enabled}
-    disabled={!skill.status?.access || skill.toggling}
+    disabled={!skill.status || skill.toggling}
     onCheckedChange={skill.toggle}
   />;
 }
@@ -47,7 +47,6 @@ export function CreatorSkillRow({ onOpen }: { onOpen?: () => void }) {
     skill.open({ mode });
   };
   const subtitle = !skill.status ? t("creator_skill.loading") :
-    !skill.status.access ? t("creator_skill.access") :
     !skill.status.enabled ? t("creator_skill.disabled") :
     skill.activity ? t(`creator_skill.state.${skill.activity}`) : t("creator_skill.summary");
   return (
@@ -136,7 +135,7 @@ export function CreatorSkillProvider({ children, conversation, onLegacy }: {
   const quote = React.useCallback((text: string) => openRef.current({ quote: text }), []);
 
   const toggle = React.useCallback(async () => {
-    if (!status?.access || toggling) return;
+    if (!status || toggling) return;
     setToggling(true);
     try {
       await act({ action: status.enabled ? "disable" : "enable" });
@@ -153,12 +152,6 @@ export function CreatorSkillProvider({ children, conversation, onLegacy }: {
     window.addEventListener(WEB_LOGOUT_EVENT, reset);
     return () => window.removeEventListener(WEB_LOGOUT_EVENT, reset);
   }, []);
-  React.useEffect(() => {
-    if (status && !status.access) {
-      setEntry(null);
-      setUnsaved(new Map());
-    }
-  }, [status]);
 
   const legacy = async () => {
     try {
@@ -177,7 +170,7 @@ export function CreatorSkillProvider({ children, conversation, onLegacy }: {
     [status, local, recent?.status, open, toggle, toggling]);
   return (
     <CreatorSkillContext.Provider value={value}>
-      <CreatorQuoteContext.Provider value={status?.access ? quote : null}>{children}</CreatorQuoteContext.Provider>
+      <CreatorQuoteContext.Provider value={status ? quote : null}>{children}</CreatorQuoteContext.Provider>
       <Sheet open={visible} onOpenChange={open => { if (!open) close(); }} modal={false}>
         <SheetContent
           side={mobile ? "bottom" : "right"}
@@ -191,7 +184,7 @@ export function CreatorSkillProvider({ children, conversation, onLegacy }: {
           <header className="flex shrink-0 items-center gap-1">
             <SheetTitle className="min-w-0 flex-1 text-base">{t("creator_skill.name")}</SheetTitle>
             <SkillSwitch />
-            {status?.access && (
+            {status && (
               <Button size="sm" variant="ghost" className="gap-1 px-1.5"
                 onClick={() => history ? open({ mode: "new" }) : setHistory(true)}>
                 {history ? <Plus /> : <History />}{t(history ? "creator_skill.new" : "creator_skill.history")}
@@ -201,7 +194,7 @@ export function CreatorSkillProvider({ children, conversation, onLegacy }: {
           </header>
           {isError && !status ? (
             <div role="alert">{t("creator_skill.loadError")} <Button variant="outline" size="sm" onClick={() => void refetch()}>{t("creator_skill.retry")}</Button></div>
-          ) : !status ? <p>{t("creator_skill.loading")}</p> : !status.access ? <p>{t("creator_skill.access")}</p> :
+          ) : !status ? <p>{t("creator_skill.loading")}</p> :
           history ? (
             <RecordList status={status} records={records} onLegacy={legacy} unsaved={unsaved}
               onLeave={() => setVisible(false)}
@@ -584,7 +577,7 @@ function Review({ record, run, busy }: {
     return () => window.clearInterval(timer);
   }, []);
   const proposals = record.proposals;
-  const eligible = proposals.filter(p => p.canApply && !p.individual && p.status === "pending_approval" && p.expiresAt > now);
+  const eligible = proposals.filter(p => p.canApply && p.status === "pending_approval" && p.expiresAt > now);
   const batch = eligible.filter(p => selected.includes(p.id));
   return (
     <section className="divide-y border-y">
@@ -608,7 +601,6 @@ function Review({ record, run, busy }: {
             </div>
             <div className="flex flex-wrap gap-x-2 text-xs text-muted-foreground">
               <span>{t(`creator_proposals.risk.${p.risk}`)}</span>
-              {p.individual && pending && <span>{t("creator_skill.individual")}</span>}
               {pending && <span>{t("creator_proposals.expires", { time: new Date(p.expiresAt).toLocaleString() })}</span>}
             </div>
             {p.diff.slice(0, limit).map((line, i) =>

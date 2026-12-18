@@ -97,7 +97,8 @@ object BuiltinMapModule : BoardExtensionModule {
                 BoardMap.validateFog(grid, fog)?.let { warn("MAP_FOG", "图层 \"$layerId\"：$it") }
             }
             layer.str("bgImage")?.takeIf { it.isNotBlank() }?.let { bg ->
-                if (!bg.startsWith("asset:")) warn("MAP_BG", "图层 \"$layerId\" 的 bgImage 只能写 asset:<名称>。")
+                if (BoardIdentifiers.isWebImage(bg)) return@let
+                if (!bg.startsWith("asset:")) warn("MAP_BG", "图层 \"$layerId\" 的 bgImage 需为 asset:<名称> 或 HTTP(S) 图片地址。")
                 else if (bg.removePrefix("asset:") !in ctx.availableAssets) warn("MISSING_ASSET", "图层 \"$layerId\" 的底图 \"$bg\" 不在这块看板的图片里。")
             }
         }

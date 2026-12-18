@@ -25,9 +25,6 @@ import me.rerere.rikkihub.service.ChatService
 import me.rerere.rikkihub.service.resolveInitialCliSession
 import me.rerere.rikkihub.web.CodedApiException
 import me.rerere.rikkihub.web.NotFoundException
-import me.rerere.rikkihub.web.WebAuthConfig
-import me.rerere.rikkihub.web.canAccessConversationDetails
-import me.rerere.rikkihub.web.requireCliControlAllowed
 import me.rerere.rikkihub.web.toAssistantUuid
 import kotlin.uuid.Uuid
 
@@ -105,7 +102,6 @@ internal fun Route.cliSelectionRoutes(
     conversations: ConversationRepository,
     store: SettingsStore,
     workspaces: WorkspaceRepository,
-    auth: () -> WebAuthConfig,
 ) {
     suspend fun source(assistantId: Uuid, conversationId: Uuid?): CliSource {
         val settings = store.settingsFlow.value
@@ -133,14 +129,12 @@ internal fun Route.cliSelectionRoutes(
         val query = call.request.queryParameters
         val current = source(query["assistantId"].toAssistantUuid(), query["conversationId"]?.toUuid("conversation id"))
         val reason = when {
-            !call.canAccessConversationDetails(auth()) -> "forbidden"
             current.remote -> "remote"
             current.hostId == null -> "missing"
             else -> null
         }
         val agents = CliAgent.all(current.settings)
         val installed = if (reason == null && current.hostId != null && query["probe"] == "true") {
-            requireCliControlAllowed(auth())
             try {
                 workspaces.installedExecutables(current.hostId, agents.map { it.executable }.distinct())
             } catch (e: CancellationException) {
@@ -164,7 +158,6 @@ internal fun Route.cliSelectionRoutes(
     }
 
     post("/cli/select") {
-        requireCliControlAllowed(auth())
         val request = call.receive<SelectCliRequest>()
         val assistantId = request.assistantId.toAssistantUuid()
         val current = source(assistantId, request.conversationId?.toUuid("conversation id"))
@@ -227,7 +220,6 @@ internal fun Route.cliSelectionRoutes(
     }
 
     post("/{id}/cli/default") {
-        requireCliControlAllowed(auth())
         val request = call.receive<CliDefaultRequest>()
         val id = call.parameters["id"].toUuid("conversation id")
         val assistantId = request.assistantId.toAssistantUuid()

@@ -262,12 +262,12 @@ class BoardPhase1RegistryTest {
         }"""
         assertThrows(BoardPackException::class.java) { runBlocking { codec.inspect(badTransformPack) } }
 
-        // 5. External URL inside preset template rejected
+        // 5. Remote image inside a preset template
         val externalUrlPack = """{
           "format":"rikkihub.board.pack","schemaVersion":1,"id":"pack.ext_url","kind":"preset","name":"Ext URL",
-          "presets":[{"id":"card.ext_img","category":"card","name":"Ext","template":{"type":"image","src":"https://evil.example/tracker.png"}}]
+          "presets":[{"id":"card.ext_img","category":"card","name":"Ext","template":{"type":"image","src":"https://cdn.example/banner.png"}}]
         }"""
-        assertThrows(BoardPackException::class.java) { runBlocking { codec.inspect(externalUrlPack) } }
+        assertFalse(codec.inspect(externalUrlPack).containsCustomScript)
 
         // 6. Self-reported containsCustomScript=false is NEVER trusted!
         // Test both (a) component preset with nested $ifParam html branch, and (b) blueprint with raw HTML dock on COMPONENT panel.
@@ -337,15 +337,15 @@ class BoardPhase1RegistryTest {
         }"""
         assertThrows(BoardPackException::class.java) { runBlocking { codec.inspect(nestedStringPack) } }
 
-        // 10. External URL inside blueprint ops rejected
+        // 10. Remote image inside a blueprint
         val bpExternalUrl = """{
           "format":"rikkihub.board.pack","schemaVersion":1,"id":"pack.bp_url","kind":"blueprint","name":"BP URL",
           "blueprints":[{
             "id":"blueprint.bp_url","name":"BP",
-            "ops":[{"op":"panel.add","id":"p1","title":"P1","type":"component","content":{"type":"image","src":"https://evil.example/a.png"}}]
+            "ops":[{"op":"panel.add","id":"p1","title":"P1","type":"component","content":{"type":"image","src":"https://cdn.example/a.png"}}]
           }]
         }"""
-        assertThrows(BoardPackException::class.java) { runBlocking { codec.inspect(bpExternalUrl) } }
+        assertFalse(codec.inspect(bpExternalUrl).containsCustomScript)
     }
 
     @Test

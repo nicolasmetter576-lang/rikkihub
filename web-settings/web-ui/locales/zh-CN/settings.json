@@ -1,8 +1,9 @@
 {
-  "siwcPhoneOnly": "请在手机上管理 ChatGPT (SIWC)，并从手机主聊天发送消息。",
+  "siwcPersonalChat": "ChatGPT 套餐仅供本人使用。请在本机打开网页，或用网页访问密码登录。",
+  "siwcPlan": "在手机上登录 ChatGPT 并授权后，可在本人的网页聊天使用套餐。账号凭据保存在手机上。",
+  "siwcRefreshed": "ChatGPT 模型列表已刷新",
   "codex": {
     "accounts": "Codex 账号",
-    "access": "请用手机管理，或在 Web 设置中启用 HTTPS 和访问密码后登录。",
     "device": "设备码登录",
     "phone": "在手机登录",
     "confirm": "确认身份不同，添加或更新此账号？",
@@ -32,7 +33,6 @@
     "trial": "待实测。首次发送音频或原图可能增加用量。",
     "original": "原图细节",
     "resume": "继续此轮",
-    "restricted": "请由账号管理者处理后再发送",
     "interrupted": "请求可能已送达。再次发送可能重复消耗额度。",
     "once": "仅本轮",
     "available": "个账号可用",
@@ -303,7 +303,7 @@
     "import_preset": "导入预设",
     "importing_preset": "导入中…",
     "export_preset": "导出为酒馆预设",
-    "preset_imported": "预设已导入：{{prompts}} 条提示词；导入时先停用的正则脚本 {{regex}} 个；未导入的连接设置 {{skipped}} 项。",
+    "preset_imported": "预设已导入，共 {{prompts}} 条提示词，{{regex}} 个正则脚本原本已关闭，跳过 {{skipped}} 项敏感连接设置。",
     "import_preset_failed": "无法导入预设"
   },
   "providers": {

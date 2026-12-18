@@ -25,7 +25,12 @@ import me.rerere.ai.provider.ProviderManager
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.util.CredentialHealthStatus
 import me.rerere.rikkihub.data.creator.runtime.CreatorProviderTester
+import me.rerere.rikkihub.data.datastore.DEFAULT_SIWC_PROVIDER_ID
 import me.rerere.rikkihub.data.datastore.SettingsStore
+import me.rerere.rikkihub.data.siwc.SiwcFailure
+import me.rerere.rikkihub.data.siwc.SiwcProvider
+import me.rerere.rikkihub.web.ForbiddenException
+import me.rerere.rikkihub.web.canUseSiwc
 import me.rerere.rikkihub.web.BadRequestException
 import me.rerere.rikkihub.web.NotFoundException
 import me.rerere.rikkihub.web.projectModelForWeb
@@ -160,7 +165,6 @@ fun Route.providerRoutes(
             settingsStore.update { current ->
                 val existing = current.providers.find { it.id == id }
                     ?: throw NotFoundException("Provider not found")
-                if (existing is ProviderSetting.Siwc) throw BadRequestException("Manage ChatGPT on the phone")
                 previous = existing
                 val next = mergeProvider(existing, draft)
                 merged = next
@@ -229,6 +233,21 @@ fun Route.providerRoutes(
             call.respond(HttpStatusCode.OK, response)
         }
 
+        post("/{id}/refresh-catalog") {
+            if (call.parameters["id"].toUuid("providerId") != DEFAULT_SIWC_PROVIDER_ID) {
+                throw BadRequestException("Expected ChatGPT provider")
+            }
+            if (!call.canUseSiwc()) throw ForbiddenException("Sign in to use your ChatGPT plan")
+            val accounts = (providerManager.getProvider("siwc") as SiwcProvider).accounts
+            try {
+                accounts.load()
+                accounts.refreshCatalog()
+            } catch (e: SiwcFailure) {
+                throw BadRequestException(e.code)
+            }
+            call.respond(HttpStatusCode.OK, mapOf("status" to "ok"))
+        }
+
         get("/{id}/remote-models") {
             val id = call.parameters["id"].toUuid("providerId")
             val provider = settingsStore.settingsFlow.value.providers.find { it.id == id }
@@ -271,6 +290,9 @@ fun Route.providerRoutes(
                 val raw = call.receive<JsonObject>()
                 val draft = parseModelUpdate(raw)
                 val merged = mergeModel(existingModel, draft)
+                if (existingProvider is ProviderSetting.Siwc) {
+                    (providerManager.getProvider("siwc") as SiwcProvider).accounts.rememberCatalogDefaults(existingProvider.models)
+                }
                 val updated = updateProvider(settingsStore, id) { it.editModel(merged) }
                 call.respond(HttpStatusCode.OK, projectModelForWeb(requireModel(updated, modelId)))
             }
@@ -297,7 +319,6 @@ private suspend fun updateProvider(
     settingsStore.update { settings ->
         val existing = settings.providers.find { it.id == id }
             ?: throw NotFoundException("Provider not found")
-        if (existing is ProviderSetting.Siwc) throw BadRequestException("Manage ChatGPT on the phone")
         val next = transform(existing)
         updated = next
         settings.copy(

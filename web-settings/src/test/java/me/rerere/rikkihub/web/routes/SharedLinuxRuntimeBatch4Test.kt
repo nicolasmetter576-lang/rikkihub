@@ -35,7 +35,6 @@ import me.rerere.rikkihub.data.workspace.WorkspaceRuntimeGate
 import me.rerere.rikkihub.data.workspace.WorkspaceRuntimeIds
 import me.rerere.rikkihub.data.workspace.WorkspaceRuntimeManager
 import me.rerere.rikkihub.utils.JsonInstant
-import me.rerere.rikkihub.web.WebAuthConfig
 import me.rerere.rikkihub.web.dto.RuntimeModePreflightDto
 import me.rerere.rikkihub.web.dto.SharedRuntimeDto
 import me.rerere.rikkihub.web.dto.SharedRuntimeReplaceConflictDto
@@ -137,7 +136,6 @@ class SharedLinuxRuntimeBatch4Test {
     private fun withApi(
         initial: List<WorkspaceEntity> = emptyList(),
         seedShared: Boolean = false,
-        cliControlAllowed: Boolean = true,
         setupDisk: (WorkspaceManager, File, File) -> Unit = { _, _, _ -> },
         block: suspend HttpClient.(WorkspaceManager, WorkspaceRuntimeManager, File, File) -> Unit,
     ) = testApplication {
@@ -205,11 +203,6 @@ class SharedLinuxRuntimeBatch4Test {
             )
             val terminal = unusedService<WebWorkspaceTerminalManager>()
             val bash = unusedService<WorkspacePersistentBashSessionManager>()
-            val authConfig = WebAuthConfig(
-                jwtEnabled = false,
-                accessPassword = "",
-                localhostOnly = cliControlAllowed,
-            )
             application {
                 install(ContentNegotiation) { json(JsonInstant) }
                 install(WebSockets)
@@ -222,7 +215,6 @@ class SharedLinuxRuntimeBatch4Test {
                             persistentBashSessionManager = bash,
                             settingsStore = settings,
                             rootfsInstallService = installService,
-                            authConfigProvider = { authConfig },
                         )
                     }
                 }
@@ -235,8 +227,8 @@ class SharedLinuxRuntimeBatch4Test {
     }
 
     @Test
-    fun `shared runtime status settings clean-cache and cli control guard work`() {
-        withApi(seedShared = true, cliControlAllowed = true) { _, runtimeManager, sharedLinuxDir, cacheDir ->
+    fun `shared runtime status settings and cache controls work without password`() {
+        withApi(seedShared = true) { _, runtimeManager, sharedLinuxDir, cacheDir ->
             val rootfsCache = File(cacheDir, RootfsInstaller.CACHE_SUBDIR)
             rootfsCache.mkdirs()
             val cachedTar = File(rootfsCache, "ubuntu.tar.gz")
@@ -273,13 +265,12 @@ class SharedLinuxRuntimeBatch4Test {
             assertFalse(deb.exists())
         }
 
-        // With cliControlAllowed = false (non-localhost and no JWT auth), mutations on /workspace-runtimes/shared/* are rejected with 403
-        withApi(seedShared = true, cliControlAllowed = false) { _, _, _, _ ->
+        withApi(seedShared = true) { _, _, _, _ ->
             val cleanResp = post("/api/workspace-runtimes/shared/clean-cache") {
                 contentType(ContentType.Application.Json)
                 setBody("""{"scope":"download_cache"}""")
             }
-            assertEquals(HttpStatusCode.Forbidden, cleanResp.status)
+            assertEquals(HttpStatusCode.OK, cleanResp.status)
         }
     }
 

@@ -7,7 +7,6 @@ import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkihub.data.datastore.DisplaySetting
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.db.entity.ManagedFileEntity
-import me.rerere.rikkihub.data.files.AttachmentLeaseRegistry
 import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.data.model.Avatar
 import org.junit.Assert.assertEquals
@@ -17,17 +16,15 @@ import org.junit.Test
 import java.util.concurrent.atomic.AtomicInteger
 
 private const val NOW = 10_000_000_000L
-private val NEW_FILE_GUARD = AttachmentLeaseRegistry.NEW_FILE_GUARD_MILLIS
 
 class StorageGuardTest {
 
     private fun facts(
         relativePath: String = "upload/a.png",
         canonicalFileUrl: String = "file:///data/user/0/me.rerere.rikkihub/files/upload/a.png",
-        createdAt: Long = NOW - NEW_FILE_GUARD - 1, // 默认超过 24h guard
         leaseExpiresAt: Long? = null,
         nowMillis: Long = NOW,
-    ) = StorageProtectionFacts(relativePath, canonicalFileUrl, createdAt, leaseExpiresAt, nowMillis)
+    ) = StorageProtectionFacts(relativePath, canonicalFileUrl, leaseExpiresAt, nowMillis)
 
     private fun evaluator(
         db: suspend (String, String) -> Boolean = { _, _ -> false },
@@ -102,15 +99,6 @@ class StorageGuardTest {
     fun `expired lease does not protect`() = runBlocking {
         val reasons = evaluator().evaluateProtection(facts(leaseExpiresAt = NOW - 1))
         assertFalse(StorageProtectionReason.LEASED in reasons)
-    }
-
-    @Test
-    fun `fresh file guarded for 24h`() = runBlocking {
-        val fresh = evaluator().evaluateProtection(facts(createdAt = NOW - 1_000))
-        assertTrue(StorageProtectionReason.NEW_FILE in fresh)
-
-        val boundary = evaluator().evaluateProtection(facts(createdAt = NOW - NEW_FILE_GUARD))
-        assertFalse(StorageProtectionReason.NEW_FILE in boundary)
     }
 
     @Test

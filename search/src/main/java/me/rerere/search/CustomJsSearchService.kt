@@ -68,7 +68,7 @@ object CustomJsSearchService : SearchService<SearchServiceOptions.CustomJsOption
             val resultJson = executeScript(
                 userScript = script,
                 invocation = "search(${JsonPrimitive(query)}, ${commonOptions.resultSize})",
-                ssrfPolicy = SsrfPolicy.BLOCK_LOOPBACK_ONLY,
+                ssrfPolicy = SsrfPolicy.SEARCH_SCRIPT,
             )
 
             json.decodeFromString<SearchResult>(resultJson)
@@ -87,7 +87,7 @@ object CustomJsSearchService : SearchService<SearchServiceOptions.CustomJsOption
             val resultJson = executeScript(
                 userScript = script,
                 invocation = "scrape($urlsJson)",
-                ssrfPolicy = SsrfPolicy.FULL_PUBLIC_ONLY,
+                ssrfPolicy = SsrfPolicy.WEB_CONTENT,
             )
 
             json.decodeFromString<ScrapedResult>(resultJson)
@@ -98,7 +98,7 @@ object CustomJsSearchService : SearchService<SearchServiceOptions.CustomJsOption
         userScript: String,
         invocation: String,
         timeoutMillis: Long = JS_EXECUTION_TIMEOUT_MS,
-        ssrfPolicy: SsrfPolicy = SsrfPolicy.FULL_PUBLIC_ONLY,
+        ssrfPolicy: SsrfPolicy = SsrfPolicy.WEB_CONTENT,
     ): String =
         try {
             val guardedClient = SsrfGuard.buildGuardedClient(httpClient, ssrfPolicy)

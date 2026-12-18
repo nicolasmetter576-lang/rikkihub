@@ -3831,8 +3831,6 @@
   <string name="backup_page_s3_path_style">パス形式</string>
   <string name="backup_page_s3_path_style_desc">endpoint/bucket/object を使用します。オフにすると bucket.endpoint/object を使用します。</string>
   <string name="workspace_page_name_duplicate">名前は既に存在します</string>
-  <string name="setting_mcp_page_name_invalid">名前は英数字のみ使用可能です。</string>
-  <string name="error_mcp_invalid_server_name">無効なMCPサーバー名です（英数字のみ使用可能）：%1$s</string>
   <string name="setting_asr_configure_base_url">Base URL</string>
   <string name="setting_asr_configure_sample_rate">サンプルレート</string>
   <string name="setting_asr_configure_segment_duration">セグメント長</string>
@@ -4022,7 +4020,7 @@
   <string name="codex_provider_description">OpenAI Codex OAuth と Responses API を使用します。この連携は Codex サービスとの互換性に依存します。</string>
   <string name="codex_sign_in">OpenAI OAuth でサインイン</string>
   <string name="siwc_return">RikkiHub に戻ってログインを完了</string>
-  <string name="siwc_phone_only">ChatGPT (SIWC) を有効にし、スマホのチャットから送信してください。</string>
+  <string name="siwc_personal_chat">ChatGPT (SIWC) を有効にし、本人のチャットから送信してください。</string>
   <string name="siwc_manage">使用量を管理</string>
   <string name="siwc_plan">ChatGPT プランを使用</string>
   <string name="siwc_sign_out">ログアウト</string>
@@ -4037,7 +4035,7 @@
   <string name="siwc_resume">再開して更新</string>
   <string name="siwc_revoke">端末からログアウトしました。失効は未確認です。ChatGPT 設定で連携を解除してください。</string>
   <string name="siwc_failed">処理に失敗しました。接続を確認してください。</string>
-  <string name="siwc_notice">本人のスマホチャット専用です。会話、送信する添付ファイル、ツール結果を OpenAI に送り、対象のリクエストには ChatGPT プランまたはクレジットを使います。アカウント情報とトークンは端末で暗号化します。ログアウト後も再接続用に登録情報を保持します。</string>
+  <string name="siwc_notice">本人のアプリまたはウェブでのチャット専用です。会話、送信する添付ファイル、ツール結果を OpenAI に送り、対象のリクエストには ChatGPT プランまたはクレジットを使います。アカウント情報とトークンは端末で暗号化します。ログアウト後も再接続用に登録情報を保持します。</string>
   <string name="siwc_welcome">対象のリクエストには ChatGPT プランまたはクレジットを使用します。使用量は ChatGPT の設定で管理できます。</string>
   <string name="siwc_terms">ログイン利用規約</string>
   <string name="siwc_switch_note">切り替えると処理中のリクエストが停止します。次の送信時に選択したアカウントに履歴が送られる場合があります。</string>
@@ -4405,8 +4403,7 @@
     <string name="creator_skill_example_action">例を入力</string>
     <string name="creator_skill_hide_keyboard">キーボードを隠す</string>
     <string name="creator_skill_restore">前の版に戻す</string>
-    <string name="creator_skill_batch">適用する変更を選択します。結果は個別に表示します。重要な変更は一つずつ確認してください。</string>
-    <string name="creator_skill_individual">個別に確認</string>
+    <string name="creator_skill_batch">適用する変更を選択します。結果は個別に表示します。</string>
     <string name="creator_skill_expires">%1$s まで有効</string>
     <string name="creator_skill_undo_preview">取り消す内容を確認</string>
     <string name="creator_skill_undo">取り消し内容を見る</string>
@@ -5329,6 +5326,8 @@
   <string name="setting_media_page_provider_type">プロバイダーの種類</string>
   <string name="setting_media_page_providers">プロバイダー</string>
   <string name="setting_media_page_s3_desc">公開 URL のみ受け付けるメディア API 向けの中継先です。アップロードは 7 日で自動削除（バックアップ S3 とは別設定）。</string>
+  <string name="setting_media_download_origin">追加のダウンロード先</string>
+  <string name="setting_media_download_origin_desc">任意。ここからダウンロードする際にも API キーを送信します。信頼できるサイトの URL をプロトコルとポートを含めて入力してください。</string>
   <string name="setting_media_page_workspace_id">ワークスペースID</string>
   <string name="setting_media_page_workspace_id_desc">Base URL 内の %1$s を置き換えます。URL にプレースホルダーがない場合は空のままにします。</string>
   <string name="setting_page_media">メディア</string>

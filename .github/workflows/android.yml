@@ -1,0 +1,90 @@
+name: Android APKs
+on:
+  push:
+    branches: ["build/android-*"]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  apk:
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [Debug, Release]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    env:
+      JAVA_TOOL_OPTIONS: -Xss8m
+      VARIANT: ${{ matrix.variant }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Install Android and Web dependencies
+        run: |
+          export JAVA_HOME="$JAVA_HOME_21_X64"
+          echo "JAVA_HOME=$JAVA_HOME" >> "$GITHUB_ENV"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install 'platforms;android-37.0' 'build-tools;37.0.0' 'cmake;3.22.1' 'ndk;28.2.13676358'
+          if [[ ! -d "$ANDROID_HOME/platforms/android-37" ]]; then
+            ln -s android-37.0 "$ANDROID_HOME/platforms/android-37"
+          fi
+          npm install -g pnpm@11.7.0
+          pnpm -C web-ui install --frozen-lockfile
+      - name: Build with an offline Firebase placeholder
+        run: |
+          python3 - <<'PY'
+          import json, pathlib
+          clients = [{
+              "client_info": {
+                  "mobilesdk_app_id": f"1:100000000000:android:{index:032x}",
+                  "android_client_info": {"package_name": "me.rerere.rikkihub" + suffix},
+              },
+              "api_key": [{"current_key": "offline-placeholder"}],
+          } for index, suffix in enumerate(["", ".debug"], 1)]
+          pathlib.Path("app/google-services.json").write_text(json.dumps({
+              "project_info": {"project_number": "100000000000", "project_id": "offline-example"},
+              "client": clients,
+              "configuration_version": "1",
+          }))
+          PY
+          export SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
+          ./gradlew --no-daemon --no-parallel --no-configuration-cache --max-workers=2 \
+            -Dorg.gradle.jvmargs="-Xmx7g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8" \
+            -Pkotlin.compiler.execution.strategy=in-process ":app:assemble$VARIANT"
+      - name: Inspect and checksum APKs
+        run: |
+          mkdir out
+          cp app/build/outputs/apk/"${VARIANT,,}"/*.apk out/
+          cd out
+          python3 - <<'PY'
+          import hashlib, os, pathlib, re, zipfile
+          # Netty's public TLS capability probe is compiled into SslUtils and OpenSsl.
+          probe = "67153216753676a99069a64f0986ef7015efed5eca8d545261c6c1aa9e9117c8"
+          pem = re.compile(rb"-----BEGIN ((?:[A-Z0-9]+ )*PRIVATE KEY)-----\s+[A-Za-z0-9+/=\r\n]+-----END \1-----")
+          apks = list(pathlib.Path(".").glob("*.apk"))
+          if len(apks) != (3 if os.environ["VARIANT"] == "Release" else 1):
+              raise SystemExit("Unexpected APK count")
+          for apk in apks:
+              with zipfile.ZipFile(apk) as z:
+                  for name in z.namelist():
+                      if name.endswith((".keystore", ".jks", "local.properties", "google-services.json", ".env", "mock-requests.jsonl")):
+                          raise SystemExit("Unexpected private file")
+                      data = z.read(name)
+                      for match in pem.finditer(data):
+                          if not re.fullmatch(r"classes\d*\.dex", name) or hashlib.sha256(match[0]).hexdigest() != probe:
+                              raise SystemExit("Unexpected private key")
+                      if re.search(rb"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----\s+[A-Za-z0-9+/=]{48}", pem.sub(b"", data)):
+                          raise SystemExit("Unexpected key material")
+          PY
+          sha256sum *.apk > SHA256SUMS.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ${{ matrix.variant }}-apks
+          path: out/
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0

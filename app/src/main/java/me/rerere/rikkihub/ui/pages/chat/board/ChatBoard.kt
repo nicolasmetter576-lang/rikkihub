@@ -275,7 +275,8 @@ class ChatBoard(
     /** A managed `agy` chat: when no maintainer model is set, the board agent runs in a fresh `agy` session. */
     val managedAgyChat: Boolean get() = conversation().cliSession?.let { cli ->
         cli.agentId == CliAgent.AGY &&
-            (cli.usesSharedWorkspace || (cli.profileMode != AgyProfileMode.RAW_AGY && !(cli.profileMode == null && cli.acpSessionId != null)))
+            cli.profileMode != AgyProfileMode.RAW_AGY &&
+            (cli.usesSharedWorkspace || cli.profileMode != null || cli.acpSessionId == null)
     } == true
 
     /** The revision id the user last saw in the tray or full board; a newer one lights the dock dot. */

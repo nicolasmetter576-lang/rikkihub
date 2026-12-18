@@ -113,6 +113,7 @@ import me.rerere.rikkihub.data.ai.UsageStatsService
 import me.rerere.rikkihub.data.ai.tools.isToolCapableChatModel
 import me.rerere.rikkihub.data.board.BoardBackgroundMode
 import me.rerere.rikkihub.data.board.BoardDiceBridge
+import me.rerere.rikkihub.data.board.BoardIdentifiers
 import me.rerere.rikkihub.data.board.BoardKind
 import me.rerere.rikkihub.data.board.BoardLogEntry
 import me.rerere.rikkihub.data.board.BoardMap
@@ -134,6 +135,7 @@ import me.rerere.rikkihub.data.board.EntityMapActions
 import me.rerere.rikkihub.data.board.boardPayload
 import me.rerere.rikkihub.data.board.displayPanels
 import me.rerere.rikkihub.data.board.dockEligiblePanels
+import me.rerere.rikkihub.data.board.downloadImageBytesControlled
 import me.rerere.rikkihub.data.board.hasCustomDockContent
 import me.rerere.rikkihub.data.board.listAvailableBoardImageGenModels
 import me.rerere.rikkihub.data.board.resolveEntityMapActions
@@ -160,6 +162,7 @@ import me.rerere.rikkihub.ui.theme.AppSpacing
 import me.rerere.rikkihub.utils.ImageUtils
 import me.rerere.rikkihub.utils.JsonInstantPretty
 import me.rerere.rikkihub.utils.formatNumber
+import okhttp3.OkHttpClient
 import org.koin.compose.koinInject
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -2034,7 +2037,6 @@ fun BoardEntityDossierSheet(board: ChatBoard) {
     }
 }
 
-/** Full-screen local image lightbox for `asset:<name>` and safe raster base64 data URIs. */
 @Composable
 fun BoardLightboxDialog(board: ChatBoard) {
     val req = board.activeLightbox ?: return
@@ -2044,6 +2046,7 @@ fun BoardLightboxDialog(board: ChatBoard) {
     val scope = rememberCoroutineScope()
     val appScope: AppScope = koinInject()
     val toaster = LocalToaster.current
+    val client = koinInject<OkHttpClient>()
     val close = { board.activeLightbox = null }
 
     Dialog(
@@ -2056,6 +2059,13 @@ fun BoardLightboxDialog(board: ChatBoard) {
                     when (val source = resolveSafeBoardImageModel(repository, view.board.id, req.src)) {
                         is ByteArray -> source
                         is File -> runCatching { source.readBytes() }.getOrNull() ?: byteArrayOf()
+                        is String -> try {
+                            downloadImageBytesControlled(source, providerBaseUrl = null, authHeadersForOrigin = { emptyMap() }, client = client)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                            byteArrayOf()
+                        }
                         else -> byteArrayOf()
                     }
                 }
@@ -2196,6 +2206,7 @@ private fun resolveSafeBoardImageModel(repository: BoardRepository, boardId: Str
         val name = src.removePrefix("asset:").trim()
         return repository.assetFile(boardId, name)
     }
+    if (BoardIdentifiers.isWebImage(src)) return src
     val match = SAFE_DATA_IMAGE_BASE64.matchEntire(src) ?: return null
     return runCatching { Base64.decode(match.groupValues[2], Base64.DEFAULT) }.getOrNull()
 }

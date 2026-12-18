@@ -28,11 +28,7 @@ class WorkspaceDeviceDirectoryGuard(primaryRoot: File) {
             "Choose a directory inside the primary shared storage"
         }
         val relative = primary.relativize(canonical)
-        // The root itself may be connected (its Android/ subtree stays OS-restricted);
-        // an explicit Android/ selection is still refused.
-        require(!relative.first().toString().equals(ANDROID_DIR_NAME, ignoreCase = true)) {
-            "Android/ and its descendants cannot be connected"
-        }
+        require(!isRestricted(relative)) { "Android/data and Android/obb are not accessible" }
         // Do not accept a selected path whose components can silently retarget another source.
         // The primary root itself is canonicalized (Android may expose it via a platform alias).
         var component = primary
@@ -55,27 +51,23 @@ class WorkspaceDeviceDirectoryGuard(primaryRoot: File) {
     }
 
     fun validateConnections(mounts: List<WorkspaceDeviceMount>) {
-        require(mounts.size <= MAX_MOUNTS) { "At most $MAX_MOUNTS device directories per workspace" }
         val aliases = HashSet<String>()
         val ids = HashSet<String>()
-        val sources = mutableListOf<java.nio.file.Path>()
         for (mount in mounts) {
             require(mount.id.isNotBlank() && ids.add(mount.id)) { "Duplicate or empty device mount ID" }
             require(mount.alias.matches(ALIAS_REGEX) && aliases.add(mount.alias)) {
                 "Invalid or duplicate device directory alias"
             }
-            val source = resolveSource(mount.source.path).toPath()
-            require(sources.none { source.startsWith(it) || it.startsWith(source) }) {
-                "Device directories must not duplicate or nest"
-            }
-            sources.add(source)
+            resolveSource(mount.source.path)
         }
     }
 
     companion object {
-        const val MAX_MOUNTS = 8
         const val DEVICE_GUEST_ROOT = "/device"
-        const val ANDROID_DIR_NAME = "Android"
+        fun isRestricted(relative: java.nio.file.Path): Boolean =
+            relative.nameCount >= 2 && relative.getName(0).toString().equals("Android", ignoreCase = true) &&
+                relative.getName(1).toString().lowercase() in setOf("data", "obb")
+
         val ALIAS_REGEX = Regex("[a-z][a-z0-9_-]{0,31}")
     }
 }

@@ -1,9 +1,11 @@
 package me.rerere.rikkihub.web.routes
 
 import android.net.Uri
+import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.application.ApplicationCall
 import io.ktor.server.request.receive
+import io.ktor.server.response.header
 import io.ktor.server.response.respond
 import io.ktor.server.routing.Route
 import io.ktor.server.routing.get
@@ -83,11 +85,11 @@ internal fun Route.contextRoutes(
     conversations: ConversationRepository,
     files: FilesManager?,
     workspaces: WorkspaceRepository?,
-    requireAccess: suspend (ApplicationCall, Uuid) -> Unit,
 ) {
     suspend fun ApplicationCall.contextId(): Uuid {
         val id = parameters["id"].toUuid("conversation id")
-        requireAccess(this, id)
+        response.header(HttpHeaders.CacheControl, "no-store")
+        if (!conversations.existsConversationById(id)) throw NotFoundException("Conversation not found")
         return id
     }
 

@@ -295,6 +295,7 @@ data class WorkspaceFileContentDto(
     val content: String,
     val editable: Boolean,
     val revision: String? = null,
+    val runtimeKey: String? = null,
 )
 
 @Serializable

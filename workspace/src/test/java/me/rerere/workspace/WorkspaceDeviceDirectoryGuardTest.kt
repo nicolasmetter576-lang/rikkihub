@@ -35,12 +35,15 @@ class WorkspaceDeviceDirectoryGuardTest {
     }
 
     @Test
-    fun `whole Android subtree is rejected case-insensitively`() {
+    fun `accessible Android folders are allowed except OS-restricted subdirectories`() {
         val g = guard()
         File(extRoot, "Android").mkdirs()
         File(extRoot, "android").mkdirs()
         File(extRoot, "Android/data").mkdirs()
-        listOf("Android", "android", "Android/data").forEach {
+        val media = File(extRoot, "Android/media").apply { mkdirs() }
+        assertEquals(media.canonicalFile, g.resolveSource(media.path))
+        File(extRoot, "android/obb").mkdirs()
+        listOf("android/obb", "Android/data").forEach {
             assertThrows("should reject $it", IllegalArgumentException::class.java) {
                 g.resolveSource(File(extRoot, it).path)
             }
@@ -87,7 +90,7 @@ class WorkspaceDeviceDirectoryGuardTest {
     }
 
     @Test
-    fun `alias rules and uniqueness and limit`() {
+    fun `alias rules and uniqueness across many mounts`() {
         val g = guard()
         val dir = File(extRoot, "d1").apply { mkdirs() }
         val mount = { alias: String, src: File -> WorkspaceDeviceMount("id-$alias", alias, src) }
@@ -102,34 +105,24 @@ class WorkspaceDeviceDirectoryGuardTest {
         assertThrows(IllegalArgumentException::class.java) {
             g.validateConnections(listOf(mount("a", dir), mount("a", d2)))
         }
-        // over limit
-        assertThrows(IllegalArgumentException::class.java) {
-            g.validateConnections((1..9).map { i ->
-                val s = File(extRoot, "m$i").apply { mkdirs() }
-                mount("m$i", s)
-            })
-        }
+        g.validateConnections((1..9).map { i ->
+            val s = File(extRoot, "m$i").apply { mkdirs() }
+            mount("m$i", s)
+        })
         // ok
         g.validateConnections(listOf(mount("docs", dir), mount("pics-2", d2)))
     }
 
     @Test
-    fun `duplicate and nested sources across mounts are rejected`() {
+    fun `different aliases can point to the same or nested sources`() {
         val g = guard()
         val parent = File(extRoot, "p").apply { mkdirs() }
         val child = File(parent, "c").apply { mkdirs() }
-        assertThrows(IllegalArgumentException::class.java) {
-            g.validateConnections(listOf(
-                WorkspaceDeviceMount("1", "a", parent),
-                WorkspaceDeviceMount("2", "b", File(parent, ".")), // same canonical
-            ))
-        }
-        assertThrows(IllegalArgumentException::class.java) {
-            g.validateConnections(listOf(
-                WorkspaceDeviceMount("1", "a", parent),
-                WorkspaceDeviceMount("2", "b", child),
-            ))
-        }
+        g.validateConnections(listOf(
+            WorkspaceDeviceMount("1", "a", parent),
+            WorkspaceDeviceMount("2", "b", File(parent, ".")),
+            WorkspaceDeviceMount("3", "c", child),
+        ))
     }
 
     @Test

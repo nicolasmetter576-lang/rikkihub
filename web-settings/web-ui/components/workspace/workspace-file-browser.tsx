@@ -124,7 +124,7 @@ export function WorkspaceFileBrowser({
     if (staleEditorTopologyRef.current) {
       return Promise.reject(new Error(t("files.topology_changed_readonly")));
     }
-    return workspaceApi.writeFile(workspaceId, filePath, source, revision);
+    return workspaceApi.writeFile(workspaceId, filePath, source, revision, editor?.area, editor?.runtimeKey);
   });
   const editorDraft = session.source;
   useBranchFileRefresh(workspaceId, editor?.area === "FILES" ? editor.path : undefined, session);
@@ -167,6 +167,13 @@ export function WorkspaceFileBrowser({
   React.useEffect(() => {
     if (linuxTopologyKey === undefined || linuxTopologyKey === prevLinuxTopologyKeyRef.current) return;
     prevLinuxTopologyKeyRef.current = linuxTopologyKey;
+    if (editor?.area === "LINUX") {
+      if (session.dirty || session.status === "saving") setStaleEditorTopology(true);
+      else {
+        session.discard();
+        setEditor(null);
+      }
+    }
     if (area === "LINUX") {
       setPath("");
       setEntries([]);
@@ -175,7 +182,7 @@ export function WorkspaceFileBrowser({
     }
     // selection.clear 稳定
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [area, linuxTopologyKey]);
+  }, [area, editor, linuxTopologyKey, session]);
 
   React.useEffect(() => {
     if (topologyKey === undefined || topologyKey === prevTopologyKeyRef.current) return;

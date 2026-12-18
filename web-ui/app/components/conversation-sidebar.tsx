@@ -1288,7 +1288,7 @@ export const ConversationSidebar = React.memo(
                           aria-pressed={selected}
                           className="flex w-full items-center gap-3 rounded-md px-2 py-1.5 text-left transition hover:bg-muted"
                           onClick={() => {
-                            if (isCreatorConversation(assistant.id) && creator?.status?.access) {
+                            if (isCreatorConversation(assistant.id) && creator?.status) {
                               setPickerOpen(false);
                               if (isMobile) setOpenMobile(false);
                               creator.open();
@@ -1299,7 +1299,7 @@ export const ConversationSidebar = React.memo(
                           <UIAvatar size="sm" name={displayName} avatar={assistant.avatar} />
                           <span className="min-w-0 flex-1 text-sm">
                             <span className="block truncate">{displayName}</span>
-                            {isCreatorConversation(assistant.id) && creator?.status?.access && (
+                            {isCreatorConversation(assistant.id) && creator?.status && (
                               <span className="block text-xs text-primary">{t("creator_skill.name")} · Skill</span>
                             )}
                             {assistant.cardNote && <span className="block truncate text-xs text-muted-foreground">{assistant.cardNote}</span>}

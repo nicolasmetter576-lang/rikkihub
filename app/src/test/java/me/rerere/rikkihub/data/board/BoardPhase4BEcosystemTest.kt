@@ -1464,7 +1464,7 @@ class BoardPhase4BEcosystemTest {
     }
 
     @Test
-    fun `E5 downloadImageBytesControlled allows configured provider origin and blocks private or loopback redirects`() = runBlocking {
+    fun `E5 downloadImageBytesControlled uses configured media credentials and blocks unrelated loopback redirects`() = runBlocking {
         val client = OkHttpClient()
         val payloadBytes = samplePngBytes()
 
@@ -1519,12 +1519,13 @@ class BoardPhase4BEcosystemTest {
 
         try {
             val providerBase = "http://127.0.0.1:$port/v1"
+            val provider = MediaGenerationProviderSetting.MiniMax(baseUrl = providerBase, apiKey = "secret-origin-key")
 
             // 1. Explicitly configured provider origin succeeds and receives auth header
             val downloaded = downloadImageBytesControlled(
                 url = "http://127.0.0.1:$port/ok",
                 providerBaseUrl = providerBase,
-                authHeadersForOrigin = { mapOf("Authorization" to "Bearer secret-origin-key") },
+                authHeadersForOrigin = provider::downloadHeaders,
                 client = client,
             )
             assertTrue(downloaded.contentEquals(payloadBytes))
@@ -1544,13 +1545,13 @@ class BoardPhase4BEcosystemTest {
             }
             assertTrue("Loopback URL outside configured provider origin must throw SsrfBlockedException", directBlocked)
 
-            // 3. Redirect from configured provider origin to another private/loopback IP is blocked!
+            // 3. Redirect from the configured provider to an unrelated loopback address is blocked.
             var redirectBlocked = false
             try {
                 downloadImageBytesControlled(
                     url = "http://127.0.0.1:$port/redirect-loopback",
                     providerBaseUrl = providerBase,
-                    authHeadersForOrigin = { mapOf("Authorization" to "Bearer secret-origin-key") },
+                    authHeadersForOrigin = provider::downloadHeaders,
                     client = client,
                 )
             } catch (_: SsrfBlockedException) {

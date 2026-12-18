@@ -535,6 +535,7 @@ export interface LockNotice {
   messageId?: string | null;
   /** 改之前的稿子（比较页从这一版开始） */
   beforeSha?: string | null;
+  changedSha?: string | null;
   earlier?: number;
 }
 
@@ -712,7 +713,6 @@ export function turnCards(turns: readonly BookTurnSummary[], muted: boolean, nod
 
 const DISMISSED_NOTICES = "rikkihub.book.dismissedLockNotices";
 
-/** 网页端的“知道了”只在这个浏览器里隐藏（App 里仍然显示），防止工作区里的程序经本机接口抹掉提醒。 */
 export const dismissedNotices = {
   read(): Set<string> {
     try {
@@ -781,9 +781,14 @@ export const bookApi = {
   lockPassages(id: string, path: string, revision: string, start: number, end: number, text?: string) {
     return api.post<BookFileLocks>(`workspaces/${id}/book/locks/passages`, { path, revision, start, end, text }, { retry: 0 });
   },
-  /** 比较页上放回带比较时的 path + revision：稿子变了 409 */
-  putBackNotice(id: string, noticeId: string, compared?: { path: string; revision: string }) {
-    return api.post<{ done: boolean }>(`workspaces/${id}/book/locks/notices/put-back`, { id: noticeId, ...compared }, { retry: 0 });
+  unlock(id: string, path: string, target: "chapter" | string[]) {
+    return api.post<void>(`workspaces/${id}/book/locks/unlock`, {
+      path, chapter: target === "chapter", passageIds: target === "chapter" ? [] : target,
+    }, { retry: 0 });
+  },
+  resolveNotice(id: string, noticeId: string, action: "put-back" | "keep" | "acknowledge" | "relock",
+    compared?: { path: string; revision: string }) {
+    return api.post<{ done: boolean }>(`workspaces/${id}/book/locks/notices/${action}`, { id: noticeId, ...compared }, { retry: 0 });
   },
   turns(id: string, conversationId: string) {
     return api.get<{ turns: BookTurnSummary[]; muted: boolean }>(
@@ -901,6 +906,18 @@ export const bookApi = {
   },
   trash(id: string) {
     return api.get<{ items: TrashedFile[] }>(`workspaces/${id}/book/trash`);
+  },
+  deleteVersion(id: string, path: string, version: Extract<HistoryEntry, { type: "version" }>) {
+    return api.post<void>(`workspaces/${id}/book/history/delete`, { path, sha: version.sha, at: version.at }, { retry: 0 });
+  },
+  clearHistory(id: string) {
+    return api.post<void>(`workspaces/${id}/book/history/clear`, {}, { retry: 0 });
+  },
+  emptyTrash(id: string) {
+    return api.post<void>(`workspaces/${id}/book/trash/clear`, {}, { retry: 0 });
+  },
+  deleteTrashed(id: string, item: TrashedFile) {
+    return api.post<void>(`workspaces/${id}/book/trash/delete`, { key: item.key, name: item.name, path: item.path }, { retry: 0 });
   },
   restoreTrashed(id: string, item: TrashedFile) {
     return api.post<{ path: string }>(

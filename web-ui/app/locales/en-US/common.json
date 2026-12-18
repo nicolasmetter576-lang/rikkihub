@@ -209,7 +209,6 @@
     "switch": "Enable Configure RikkiHub globally",
     "summary": "Set up assistants and prompts. Review changes first.",
     "disabled": "Off for all chats. Models cannot see this skill. You can still review existing changes.",
-    "access": "Open the web UI locally or sign in with a web access password.",
     "new": "New",
     "history": "History",
     "hide": "Hide",
@@ -249,7 +248,6 @@
     "deny": "Decline",
     "apply": "Apply changes ({{count}})",
     "batch": "Apply selected ({{count}})",
-    "individual": "Review separately",
     "batchHint": "Each proposal runs separately and may fail independently. Only selected proposals are applied.",
     "before": "Before",
     "after": "After",
@@ -334,6 +332,5 @@
   },
   "character_picker": {
     "cli_http_notice": "Character chats use standard HTTP mode (workspace CLI is not enabled)."
-  },
-  "cli_control_forbidden": "Remote CLI control requires an access password or localhost-only mode."
+  }
 }

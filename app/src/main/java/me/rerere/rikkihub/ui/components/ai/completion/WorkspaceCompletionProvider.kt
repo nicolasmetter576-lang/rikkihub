@@ -189,7 +189,7 @@ class WorkspaceCompletionProvider(
         val epoch = runCatching { repository.runtimeGate.currentViewEpoch(id) }.getOrDefault(-1L)
         val now = System.currentTimeMillis()
         val mounts = try {
-            repository.deviceMounts(id).take(DEVICE_MAX_MOUNTS)
+            repository.deviceMounts(id)
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
@@ -464,7 +464,6 @@ class WorkspaceCompletionProvider(
         private const val CWD_SCORE_BONUS = 1_500
 
         // /device 命名空间有界补全：≤8 mount、单目录 ≤512 条、不递归扫全机
-        private const val DEVICE_MAX_MOUNTS = 8
         private const val DEVICE_MAX_LISTED_ENTRIES = 512
         private const val DEVICE_MAX_COMPLETION_ITEMS = 8
         private const val DEVICE_MOUNTS_TTL_MILLIS = 2_000L

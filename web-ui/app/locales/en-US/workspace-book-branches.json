@@ -48,7 +48,7 @@
   "replaced": "Main text replaced with the parallel draft",
   "undo": "Undo",
   "undone": "Previous main text restored",
-  "locked": "The whole chapter is locked. Unlock it in the app to merge or replace the text.",
+  "locked": "The whole chapter is locked. Unlock it before merging or replacing the text.",
   "passage_locked": "This passage is locked. If you use the parallel draft, the lock follows the new text.",
   "remove_locked": "This deletes a locked passage from the main text. Its lock will be suspended and removed after 30 minutes.",
   "pending_replaces": "Pending book-wide replacements ({{count}})",

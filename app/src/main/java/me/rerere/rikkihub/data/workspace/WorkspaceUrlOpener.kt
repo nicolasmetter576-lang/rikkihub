@@ -9,7 +9,7 @@ import me.rerere.workspace.WorkspaceUrlHandoff
 import java.io.File
 
 /**
- * App side of [WorkspaceUrlHandoff]: opens in the browser the links that `xdg-open` inside a workspace
+ * App side of [WorkspaceUrlHandoff]: opens the links that `xdg-open` inside a workspace
  * drops into [dir] (bound at [WorkspaceUrlHandoff.GUEST_DIR]). Requests left from an earlier run are
  * discarded, not opened.
  */
@@ -38,7 +38,9 @@ class WorkspaceUrlOpener(
         request.delete()
         val url = text?.let(WorkspaceUrlHandoff::parseRequest) ?: return
         runCatching {
-            context.startActivity(Intent(Intent.ACTION_VIEW, url.toUri()).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            context.startActivity(Intent(Intent.ACTION_VIEW, url.toUri().normalizeScheme())
+                .addCategory(Intent.CATEGORY_BROWSABLE)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
         }.onFailure { Log.w(TAG, "Failed to open workspace link", it) }
     }
 

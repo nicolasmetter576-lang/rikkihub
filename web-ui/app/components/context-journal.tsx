@@ -7,7 +7,7 @@ import { Button } from "~/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "~/components/ui/dialog";
 import { Input } from "~/components/ui/input";
 import { copyTextToClipboard } from "~/lib/clipboard";
-import { generateUnifiedDiff, isCliControlForbiddenError } from "~/lib/cli";
+import { generateUnifiedDiff } from "~/lib/cli";
 import api, { ApiError } from "~/services/api";
 import { formatBytes } from "@overlay/lib/storage-utils";
 
@@ -334,7 +334,7 @@ function EntryReader({ path, selection, query, close }: {
           <p className="text-amber-700 dark:text-amber-300">{t("agyMissing")}</p>
           <p>{t(disclosure)}</p>
         </div>}
-        {contents.error ? <p role="alert">{t(isCliControlForbiddenError(contents.error) ? "forbidden" : "readFailed")}</p> : contents.isLoading ? <p>{t("loading")}</p> : (
+        {contents.error ? <p role="alert">{t("readFailed")}</p> : contents.isLoading ? <p>{t("loading")}</p> : (
           <>
             {allReconstructed && !snapshots && <p role="alert" className="text-xs text-destructive">{t("reconstruction.invalid")}</p>}
             {snapshots && <div className="flex flex-wrap gap-1">
@@ -432,7 +432,7 @@ export function ContextJournal({ path, initialAnchor, labels, onCheckpoints, onJ
         await list.refetch();
       } else {
         const locked = error instanceof ApiError && error.errorCode === "CONTEXT_LOCKED";
-        toast.error(t(isCliControlForbiddenError(error) ? "forbidden" : locked ? "locked" : "writeFailed"));
+        toast.error(t(locked ? "locked" : "writeFailed"));
       }
     } finally {
       setSaving(false);
@@ -464,7 +464,7 @@ export function ContextJournal({ path, initialAnchor, labels, onCheckpoints, onJ
         <Button variant="outline" size="xs" onClick={() => setBase(undefined)}>{t("cancel")}</Button>
       </div>}
       <div className="min-h-0 space-y-2 overflow-y-auto text-sm [overflow-wrap:anywhere]">
-        {list.error && <p role="alert">{t(isCliControlForbiddenError(list.error) ? "forbidden" : "readFailed")}</p>}
+        {list.error && <p role="alert">{t("readFailed")}</p>}
         {prefs && <>
           <JournalPreferences key={`${prefs.capacityMiB}:${prefs.enabled}:${prefs.optedOut}:${prefs.archive}`} prefs={prefs}
             busy={busy} save={values => void update("preferences", {

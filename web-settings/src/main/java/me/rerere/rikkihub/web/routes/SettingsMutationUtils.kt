@@ -853,7 +853,7 @@ internal fun mergeProvider(
             )
         }
 
-        is ProviderSetting.Siwc -> existing
+        is ProviderSetting.Siwc -> existing.copy(enabled = incoming.enabled, name = incoming.name)
 
         is ProviderSetting.Codex -> {
             val next = incoming as ProviderSetting.Codex

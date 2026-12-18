@@ -23,8 +23,7 @@ import me.rerere.rikkihub.data.repository.WorkspaceRepository
 import me.rerere.rikkihub.data.repository.SubagentPresetRepository
 import me.rerere.rikkihub.service.ChatService
 import me.rerere.rikkihub.utils.JsonInstant
-import me.rerere.rikkihub.web.WebAuthConfig
-import me.rerere.rikkihub.web.canAccessConversationDetails
+import me.rerere.rikkihub.web.canUseSiwc
 import me.rerere.rikkihub.web.projectSettingsForWeb
 import me.rerere.rikkihub.web.dto.ConversationListInvalidateEvent
 import me.rerere.rikkihub.web.dto.FolderListEvent
@@ -55,7 +54,6 @@ fun Route.eventsRoutes(
     /** Creator conversation ids whose proposals changed; pushed as the `creator_proposals` event. */
     creatorProposalChanges: kotlinx.coroutines.flow.Flow<String>? = null,
     acpSessionManager: AcpSessionManager? = null,
-    authConfigProvider: (() -> WebAuthConfig)? = null,
     boardChanges: kotlinx.coroutines.flow.Flow<Unit>? = null,
     creatorSkill: me.rerere.rikkihub.data.creator.CreatorSkillService? = null,
 ) {
@@ -71,7 +69,7 @@ fun Route.eventsRoutes(
         val settingsEvents = settingsStore.settingsFlow.map { settings ->
             EventPayload(
                 event = "settings",
-                json = JsonInstant.encodeToString(projectSettingsForWeb(settings))
+                json = JsonInstant.encodeToString(projectSettingsForWeb(settings, call.canUseSiwc()))
             )
         }.distinctUntilChanged()
 
@@ -151,8 +149,7 @@ fun Route.eventsRoutes(
             EventPayload(event = "creator_proposals", json = buildString { append("{\"conversationId\":\""); append(conversationId); append("\"}") })
         } ?: emptyFlow()
         val skillEvents = creatorSkill?.state?.transform { state ->
-            val config = authConfigProvider?.invoke() ?: return@transform
-            if (state.revision > 0 && call.canAccessConversationDetails(config)) {
+            if (state.revision > 0) {
                 emit(EventPayload("creator_skill_changed", "{}"))
                 delay(200)
             }
@@ -216,11 +213,8 @@ fun Route.eventsRoutes(
             ?: emptyFlow()
         // Room emits an initial invalidation on each new subscription, including reconnects.
         val workEvents = chatService.work?.ledger?.observeChanges()?.conflate()?.transform {
-            val config = authConfigProvider?.invoke() ?: return@transform
-            if (call.canAccessConversationDetails(config)) {
-                emit(EventPayload("work_changed", """{"revision":${System.currentTimeMillis()}}"""))
-                delay(250)
-            }
+            emit(EventPayload("work_changed", """{"revision":${System.currentTimeMillis()}}"""))
+            delay(250)
         } ?: emptyFlow()
         val boardSignalFlows = buildList {
             if (boardChanges != null) add(boardChanges)

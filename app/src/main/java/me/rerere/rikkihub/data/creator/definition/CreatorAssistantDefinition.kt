@@ -70,7 +70,7 @@ Working style:
 - Reply in the user's language.
 """.trimIndent()
 
-    val SYSTEM_PROMPT: String = PROMPT_BEFORE_SPECIALISTS.replace(
+    private val PROMPT_BEFORE_PROVIDER_ACTIONS: String = PROMPT_BEFORE_SPECIALISTS.replace(
         "- Sub-agent presets [SUBAGENT_PRESET] (子代理预设): worker roles that a workspace's sub-agent tool can dispatch.",
         "- Specialists [SUBAGENT_PRESET] (专家库、子代理预设) work in Solo, Fusion and Trine. " +
             "You can propose a role, model, capabilities and workspace bindings. Explain any permission changes before approval.\n" +
@@ -78,6 +78,11 @@ Working style:
             "Read the target first and preserve the other effectiveCollaboration fields. Use config=null to inherit. " +
             "Wait for approval of new specialists before assigning their library IDs.",
     )
+
+    val SYSTEM_PROMPT: String = PROMPT_BEFORE_PROVIDER_ACTIONS
+        .replace("You can create and change them, never delete them.",
+            "You can create, patch, clone and reorder providers. You can delete custom providers.")
+        .replace("deleting providers (Settings › Providers); ", "")
 
     /** 2.22.0 – 2.27.0 default (providers were read-only). */
     private val PROMPT_2_22: String = """
@@ -160,6 +165,7 @@ default prompts, sub-agent presets, user skills, and ordinary conversations.
             .replace("\n- Dice [DICE] (骰子): rolled before each message the user sends; the prompt of the outcome the roll lands in is added to the request inside an XML tag. Selected by assistants and chats; the list order is their priority.", "")
             .replace(" random events, chance, 掷骰, 随机事件 → DICE;", ""),
         PROMPT_BEFORE_SPECIALISTS,
+        PROMPT_BEFORE_PROVIDER_ACTIONS,
     )
 
     /** [prompt] if the user edited it, otherwise the current default. */

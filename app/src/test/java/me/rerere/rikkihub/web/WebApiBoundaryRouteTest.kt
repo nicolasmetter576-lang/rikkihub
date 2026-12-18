@@ -422,7 +422,7 @@ class WebApiBoundaryRouteTest {
     // ---------- file admission via the production helpers ----------
 
     @Test
-    fun `files path serves managed upload and forces download for html`() = testBoundary(ACTIVE) { _, security ->
+    fun `files path serves managed upload and isolates HTML preview`() = testBoundary(ACTIVE) { _, security ->
         val (token, _) = security.issueSession(ACTIVE)
         suspend fun file(path: String) = get("/api/files/path/$path") {
             header(HttpHeaders.Authorization, "Bearer $token")
@@ -438,8 +438,9 @@ class WebApiBoundaryRouteTest {
         // Executable HTML never renders inline on the admin origin.
         val html = file("upload/evil.html")
         assertEquals(HttpStatusCode.OK, html.status)
-        assertEquals("attachment", html.headers[HttpHeaders.ContentDisposition])
-        assertTrue(html.headers[HttpHeaders.ContentType]!!.startsWith("application/octet-stream"))
+        assertNull(html.headers[HttpHeaders.ContentDisposition])
+        assertTrue(html.headers[HttpHeaders.ContentType]!!.startsWith("text/html"))
+        assertTrue(html.headers["Content-Security-Policy"]!!.contains("sandbox"))
 
         // Subagent run log stays a legal flat resource.
         val log = file("subagent_runs/run-1.json")
@@ -450,9 +451,9 @@ class WebApiBoundaryRouteTest {
         assertEquals(HttpStatusCode.Forbidden, ds.status)
         assertEquals(WEB_ERROR_FILE_FORBIDDEN, ds.errorCode())
 
-        // Traversal & nested paths denied.
+        // Traversal is denied and valid nested paths can be missing.
         assertEquals(HttpStatusCode.Forbidden, file("upload/../datastore/x").status)
-        assertEquals(HttpStatusCode.Forbidden, file("upload/sub/deep.png").status)
+        assertEquals(HttpStatusCode.NotFound, file("upload/sub/deep.png").status)
 
         // Unknown-but-allowed-shape missing file → 404.
         val missing = file("upload/missing.png")

@@ -29,7 +29,7 @@ import {
   SettingsSelectField,
   reportSettingsError,
 } from "@overlay/components/settings/settings-ui";
-import { WorkspaceBookHistory, WorkspaceBookTrash } from "@overlay/components/workspace/workspace-book-history";
+import { BookNoticeActions, WorkspaceBookHistory, WorkspaceBookTrash } from "@overlay/components/workspace/workspace-book-history";
 import { BranchTableRetry, useBookBranches, WorkspaceBookBranchMergeDialog, WorkspaceBookBranchRow, WorkspaceBookBranchesDialog } from "@overlay/components/workspace/workspace-book-branches";
 import { WorkspaceBookReview } from "@overlay/components/workspace/workspace-book-review";
 import { WorkspaceBookOutline } from "@overlay/components/workspace/workspace-book-outline";
@@ -50,7 +50,6 @@ import {
   type BookItem,
   type BranchSummary,
   type ChapterStatus,
-  type LockNotice,
 } from "@overlay/lib/book";
 import { revealOnOpen } from "@overlay/lib/editor-reveal";
 
@@ -100,24 +99,15 @@ export function WorkspaceBook({
     void queryClient.invalidateQueries({ queryKey: bookLocksQueryKey(workspaceId) });
     void queryClient.invalidateQueries({ queryKey: key });
   };
-  // 网页端可以加锁；解锁、“保留这次修改”只在 App 里（防工作区里的命令经本机接口解锁）
   const lockChapter = useMutation({
-    mutationFn: async (path: string) => {
+    mutationFn: async ({ path, unlock }: { path: string; unlock: boolean }) => {
+      if (unlock) return bookApi.unlock(workspaceId, path, "chapter");
       const current = await bookApi.fileLocks(workspaceId, path);
       return bookApi.lockChapter(workspaceId, path, current.revision ?? "");
     },
     onSuccess: refreshLocks,
     onError: (error) => reportSettingsError(error, t("book.lock.failed")),
   });
-  const putBack = useMutation({
-    mutationFn: (notice: LockNotice) => bookApi.putBackNotice(workspaceId, notice.id),
-    onSuccess: (result) => {
-      if (!result.done) reportSettingsError(null, t("book.lock.put_back_failed"));
-      refreshLocks();
-    },
-    onError: (error) => reportSettingsError(error, t("book.lock.put_back_failed")),
-  });
-
   const mutation = useMutation({
     mutationFn: (run: () => Promise<Book>) => run(),
     onSuccess: (book) => {
@@ -459,13 +449,10 @@ export function WorkspaceBook({
                           })}>
                             {count ? t("book.branch.menu_count", { count }) : t("book.branch.start")}
                           </DropdownMenuItem>
-                          {item.lock?.chapter ? (
-                            <DropdownMenuItem disabled>{t("book.lock.unlock_in_app")}</DropdownMenuItem>
-                          ) : (
-                            <DropdownMenuItem onSelect={() => item.path && lockChapter.mutate(item.path)}>
-                              {t("book.lock.lock_chapter")}
-                            </DropdownMenuItem>
-                          )}
+                          <DropdownMenuItem disabled={lockChapter.isPending} onSelect={() =>
+                            lockChapter.mutate({ path: chapterPath, unlock: item.lock?.chapter === true })}>
+                            {t(item.lock?.chapter ? "book.lock.unlock" : "book.lock.lock_chapter")}
+                          </DropdownMenuItem>
                         </>
                       ) : null}
                       {volumes.map((volume) => (
@@ -724,9 +711,6 @@ export function WorkspaceBook({
                 {notice.earlier ? (
                   <p className="text-xs text-muted-foreground">{t("book.lock.notice_earlier", { count: notice.earlier })}</p>
                 ) : null}
-                {notice.kind === "restored" ? (
-                  <p className="text-xs text-muted-foreground">{t("book.lock.keep_in_app")}</p>
-                ) : null}
                 <div className="flex flex-wrap gap-2 pt-1">
                   {notice.kind !== "deleted" ? (
                     <Button size="sm" variant="outline" onClick={() => {
@@ -737,11 +721,7 @@ export function WorkspaceBook({
                       {t("book.lock.view")}
                     </Button>
                   ) : null}
-                  {["not_restored", "no_space", "changed", "deleted"].includes(notice.kind) ? (
-                    <Button size="sm" variant="outline" disabled={putBack.isPending} onClick={() => putBack.mutate(notice)}>
-                      {t("book.lock.put_back")}
-                    </Button>
-                  ) : null}
+                  <BookNoticeActions workspaceId={workspaceId} notice={notice} />
                   <Button size="sm" variant="ghost" onClick={() => {
                     dismissedNotices.add(notice.id);
                     setDismissed(dismissedNotices.read());

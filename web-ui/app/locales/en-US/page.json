@@ -128,7 +128,6 @@
     "readFailed": "Could not load context. Refresh and try again.",
     "writeFailed": "Operation failed. Your input has been preserved.",
     "stale": "The context changed or the preview expired. Refresh and try again.",
-    "forbidden": "Use local-only access or enable the web password and sign in to view full context.",
     "disabled": "Recording off",
     "paused": "Off for this conversation",
     "recording": "Recording on",

@@ -11,7 +11,6 @@ import {
   usableDeviceMounts,
   DEVICE_COMPLETION_MAX_DIRS,
   DEVICE_COMPLETION_MAX_ENTRIES,
-  DEVICE_COMPLETION_MAX_MOUNTS,
   type DeviceCompletionMount,
   type DeviceIndexSource,
   type WorkspaceCompletionEntry,
@@ -128,7 +127,7 @@ test("parseDeviceMentionQuery splits mounts vs files forms", () => {
 // 挂载过滤 / 指纹：connected(enabled+active) ONLY
 // ---------------------------------------------------------------------------
 
-test("usableDeviceMounts keeps only enabled+active, sorted, capped at 8", () => {
+test("usableDeviceMounts keeps only enabled+active, sorted across all mounts", () => {
   const mounts = [
     mount("z"),
     mount("a"),
@@ -137,7 +136,7 @@ test("usableDeviceMounts keeps only enabled+active, sorted, capped at 8", () => 
     ...Array.from({ length: 10 }, (_, i) => mount(`m${i}`)),
   ];
   const usable = usableDeviceMounts(mounts);
-  assert.equal(usable.length, DEVICE_COMPLETION_MAX_MOUNTS);
+  assert.equal(usable.length, 12);
   assert.ok(usable.every((m) => m.enabled && m.active));
   assert.deepEqual(
     usable.map((m) => m.alias),

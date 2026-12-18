@@ -157,7 +157,7 @@ internal fun workspaceFileApiError(error: Throwable): ApiException {
         }
         is WorkspaceFileOperationException -> when (error.code) {
             WorkspaceFileOperationException.FILE_LOCKED ->
-                fileRequestError(WorkspaceFileOperationException.FILE_LOCKED, HttpStatusCode.Locked, "This file holds content locked as final; change or unlock it in the app")
+                fileRequestError(WorkspaceFileOperationException.FILE_LOCKED, HttpStatusCode.Locked, "This file contains locked text. Unlock it before editing.")
             "FILE_REVISION_CONFLICT" ->
                 fileRequestError("FILE_REVISION_CONFLICT", HttpStatusCode.Conflict, "File changed since it was opened; reload before saving")
             WorkspaceFileOperationException.FILE_ALREADY_EXISTS ->

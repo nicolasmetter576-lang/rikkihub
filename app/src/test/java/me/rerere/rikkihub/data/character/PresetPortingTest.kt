@@ -61,13 +61,14 @@ class PresetPortingTest {
     }
 
     @Test
-    fun connectionFieldsAreDroppedAndReported() {
-        val report = ferry.report
-        for (k in listOf("chat_completion_source", "openai_model", "claude_model", "custom_url", "reverse_proxy", "proxy_password", "api_url_scale", "n", "logit_bias")) {
-            assertTrue("$k reported", k in report.connectionKeysSkipped)
-        }
+    fun nonSecretConnectionFieldsSurviveWithoutApplyingThemToTheProvider() {
+        assertEquals(listOf("proxy_password"), ferry.report.connectionKeysSkipped)
         val stored = ferry.assistant.promptPreset.toJson()
-        for (k in listOf("proxy_password", "reverse_proxy", "custom_url", "openai_model", "chat_completion_source")) assertFalse("$k stored", k in stored)
+        assertFalse("proxy_password" in stored)
+        val input = fixture("night-ferry.json")
+        for (k in listOf("chat_completion_source", "openai_model", "claude_model", "custom_url", "reverse_proxy", "api_url_scale", "n", "logit_bias")) {
+            assertEquals(k, input[k], stored[k])
+        }
         // keys the tavern writes but rikkihub has no use for stay as they were
         assertEquals(JsonPrimitive(true), stored["show_thoughts"])
         assertEquals(fixture("night-ferry.json")["vendor_extra_flag"], stored["vendor_extra_flag"])
@@ -87,10 +88,10 @@ class PresetPortingTest {
     }
 
     @Test
-    fun theBundledRegexScriptsComeInDisabled() {
-        assertEquals(1, ferry.report.regexScriptsDisabled)
+    fun theBundledRegexScriptsKeepTheirEnabledState() {
+        assertEquals(0, ferry.report.regexScriptsDisabled)
         val script = ferry.assistant.promptPreset.regexScripts.single()
-        assertTrue(script.disabled)
+        assertFalse(script.disabled)
         assertEquals("Quiet the foghorn", script.scriptName)
     }
 
@@ -103,7 +104,7 @@ class PresetPortingTest {
         assertEquals(expected.filter { it != "enhanceDefinitions" || true }.size + 1, layout.size)
         assertTrue(layout.any { it.identifier == "rikkihubContext" })
         assertEquals(expected, layout.map { it.identifier }.filter { it != "rikkihubContext" })
-        assertTrue(imported.report.connectionKeysSkipped.size > 10)
+        assertTrue("proxy_password" in imported.report.connectionKeysSkipped)
         assertEquals("Default", imported.assistant.name)
     }
 

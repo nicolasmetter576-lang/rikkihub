@@ -30,6 +30,7 @@ const MAX_CSS_LEN = 512;
 const ALLOWED_CSS_CHARS = /^[#A-Za-z0-9_\s.,%()+-]+$/;
 const CSS_VAR_KEY = /^--rk-[a-z0-9-]+$/;
 const HEX_COLOR = /^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/;
+const SURFACE_IMAGE = /^url\(\s*(["']?)https?:\/\/[^\s"'()<>\\{};]+\1\s*\)$/i;
 const FORBIDDEN_CSS_TOKENS = [
   "url(",
   "expression(",
@@ -58,19 +59,20 @@ export function isSafeBoardCssKey(key: string): boolean {
   return CSS_VAR_KEY.test(key) && !RESERVED_BOARD_HOST_VARS.has(key);
 }
 
-export function isSafeBoardCssValue(value: string | null | undefined): boolean {
+export function isSafeBoardCssValue(value: string | null | undefined, key?: string): boolean {
   if (typeof value !== "string") return false;
   const trimmed = value.trim();
+  if (key === "--rk-surface-pattern" && SURFACE_IMAGE.test(trimmed)) return true;
   if (!trimmed || trimmed.length > MAX_CSS_LEN) return false;
   if (!ALLOWED_CSS_CHARS.test(trimmed)) return false;
   const normalized = trimmed.toLowerCase().replace(/\s+/g, "");
   return !FORBIDDEN_CSS_TOKENS.some((token) => normalized.includes(token));
 }
 
-export function sanitizeBoardCssValue(value: string | null | undefined): string | null {
+export function sanitizeBoardCssValue(value: string | null | undefined, key?: string): string | null {
   if (typeof value !== "string") return null;
   const trimmed = value.trim();
-  return isSafeBoardCssValue(trimmed) ? trimmed : null;
+  return isSafeBoardCssValue(trimmed, key) ? trimmed : null;
 }
 
 export interface RgbaColor {
@@ -347,7 +349,7 @@ export function resolveBoardThemeVars(
     if (!map) return;
     for (const [k, v] of Object.entries(map)) {
       if (isSafeBoardCssKey(k)) {
-        const clean = sanitizeBoardCssValue(v);
+        const clean = sanitizeBoardCssValue(v, k);
         if (clean !== null) merged[k] = clean;
       }
     }
@@ -384,7 +386,7 @@ export function resolveBoardThemeVars(
     if (themeVars && typeof themeVars === "object" && !Array.isArray(themeVars)) {
       for (const [k, v] of Object.entries(themeVars as Record<string, unknown>)) {
         if (typeof v === "string" && isSafeBoardCssKey(k)) {
-          const clean = sanitizeBoardCssValue(v);
+          const clean = sanitizeBoardCssValue(v, k);
           if (clean !== null) merged[k] = clean;
         }
       }

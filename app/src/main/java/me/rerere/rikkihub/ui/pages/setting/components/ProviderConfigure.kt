@@ -17,12 +17,12 @@ import me.rerere.ai.provider.ClaudePromptCacheTtl
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.datastore.DEFAULT_PROVIDERS
+import me.rerere.rikkihub.data.datastore.convertTo
 import me.rerere.rikkihub.ui.context.LocalToaster
 import me.rerere.rikkihub.ui.components.ui.CommitOnDoneTextField
 import me.rerere.rikkihub.ui.theme.AppSpacing
 import me.rerere.rikkihub.ui.theme.formLabel
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
-import kotlin.reflect.KClass
 
 @Composable
 fun ProviderConfigure(
@@ -58,68 +58,6 @@ fun ProviderConfigure(
             is ProviderSetting.Devin -> Unit
             is ProviderSetting.Antigravity -> Unit
         }
-    }
-}
-
-fun ProviderSetting.convertTo(type: KClass<out ProviderSetting>): ProviderSetting {
-    if (this::class == type) return this
-
-    val apiKey = when (this) {
-        is ProviderSetting.OpenAI -> this.apiKey
-        is ProviderSetting.Google -> this.apiKey
-        is ProviderSetting.Claude -> this.apiKey
-        is ProviderSetting.Siwc, is ProviderSetting.Codex -> "" // OAuth, no API key
-        is ProviderSetting.Devin -> "" // OAuth, no API key
-        is ProviderSetting.Antigravity -> "" // OAuth, no API key
-    }
-    val apiKeys = when (this) {
-        is ProviderSetting.OpenAI -> this.apiKeys
-        is ProviderSetting.Google -> this.apiKeys
-        is ProviderSetting.Claude -> this.apiKeys
-        else -> emptyList()
-    }
-    val rotationStrategy = when (this) {
-        is ProviderSetting.OpenAI -> this.rotationStrategy
-        is ProviderSetting.Google -> this.rotationStrategy
-        is ProviderSetting.Claude -> this.rotationStrategy
-        else -> me.rerere.ai.provider.CredentialRotationStrategy.ROUND_ROBIN
-    }
-    val sourceBaseUrl = when (this) {
-        is ProviderSetting.OpenAI -> this.baseUrl
-        is ProviderSetting.Google -> this.baseUrl
-        is ProviderSetting.Claude -> this.baseUrl
-        is ProviderSetting.Siwc, is ProviderSetting.Codex -> "" // OAuth, no base URL
-        is ProviderSetting.Devin -> "" // OAuth, no base URL
-        is ProviderSetting.Antigravity -> "" // OAuth, no base URL
-    }
-    val targetDefaultBaseUrl = when (type) {
-        ProviderSetting.OpenAI::class -> ProviderSetting.OpenAI().baseUrl
-        ProviderSetting.Google::class -> ProviderSetting.Google().baseUrl
-        ProviderSetting.Claude::class -> ProviderSetting.Claude().baseUrl
-        else -> error("Unsupported provider type: $type")
-    }
-    val convertedBaseUrl = sourceBaseUrl.convertToTargetBaseUrl(targetDefaultBaseUrl)
-
-    return when (type) {
-        ProviderSetting.OpenAI::class -> ProviderSetting.OpenAI(
-            id = this.id, enabled = this.enabled, name = this.name, models = this.models,
-            balanceOption = this.balanceOption, builtIn = this.builtIn, customHeaders = this.customHeaders,
-            description = this.description, shortDescription = this.shortDescription,
-            apiKey = apiKey, apiKeys = apiKeys, rotationStrategy = rotationStrategy, baseUrl = convertedBaseUrl
-        )
-        ProviderSetting.Google::class -> ProviderSetting.Google(
-            id = this.id, enabled = this.enabled, name = this.name, models = this.models,
-            balanceOption = this.balanceOption, builtIn = this.builtIn, customHeaders = this.customHeaders,
-            description = this.description, shortDescription = this.shortDescription,
-            apiKey = apiKey, apiKeys = apiKeys, rotationStrategy = rotationStrategy, baseUrl = convertedBaseUrl
-        )
-        ProviderSetting.Claude::class -> ProviderSetting.Claude(
-            id = this.id, enabled = this.enabled, name = this.name, models = this.models,
-            balanceOption = this.balanceOption, builtIn = this.builtIn, customHeaders = this.customHeaders,
-            description = this.description, shortDescription = this.shortDescription,
-            apiKey = apiKey, apiKeys = apiKeys, rotationStrategy = rotationStrategy, baseUrl = convertedBaseUrl
-        )
-        else -> error("Unsupported provider type: $type")
     }
 }
 
@@ -169,46 +107,7 @@ internal fun ProviderSetting.isUsingDefaultBaseUrl(): Boolean {
     return baseUrl == defaultBaseUrlForReset()
 }
 
-private fun String.convertToTargetBaseUrl(targetDefaultBaseUrl: String): String {
-    val sourceUrl = this.toHttpUrlOrNull() ?: return this
-    val sourceHost = sourceUrl.host.lowercase()
-    if (sourceHost in OFFICIAL_PROVIDER_HOSTS) return targetDefaultBaseUrl
-    val targetUrl = targetDefaultBaseUrl.toHttpUrlOrNull() ?: return this
-    val convertedPath = sourceUrl.encodedPath.convertToTargetPath(targetUrl.encodedPath)
-    return sourceUrl.newBuilder().encodedPath(convertedPath).build().toString()
-}
-
-private fun String.convertToTargetPath(targetPath: String): String {
-    val source = this.normalizePath()
-    val target = targetPath.normalizePath()
-    val replaced = when {
-        source.lowercase().endsWith(V1_BETA_SUFFIX) -> source.dropLast(V1_BETA_SUFFIX.length) + target
-        source.lowercase().endsWith(V1_SUFFIX) -> source.dropLast(V1_SUFFIX.length) + target
-        source.isBlank() -> target
-        else -> source + target
-    }
-    return replaced.normalizePath()
-}
-
-private fun String.normalizePath(): String {
-    val value = this.trim()
-    if (value.isEmpty() || value == "/") return ""
-    val path = if (value.startsWith("/")) value else "/$value"
-    return path.trimEnd('/')
-}
-
 private fun String.isValidBaseUrl(): Boolean = this.toHttpUrlOrNull() != null
-
-private const val OPENAI_OFFICIAL_HOST = "api.openai.com"
-private const val GOOGLE_OFFICIAL_HOST = "generativelanguage.googleapis.com"
-private const val CLAUDE_OFFICIAL_HOST = "api.anthropic.com"
-private const val V1_SUFFIX = "/v1"
-private const val V1_BETA_SUFFIX = "/v1beta"
-private val OFFICIAL_PROVIDER_HOSTS = setOf(
-    OPENAI_OFFICIAL_HOST,
-    GOOGLE_OFFICIAL_HOST,
-    CLAUDE_OFFICIAL_HOST
-)
 
 @Composable
 private fun ProviderConfigureOpenAI(

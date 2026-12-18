@@ -19,7 +19,6 @@ type Account = {
 };
 type Login = { phase: string; attempt: string; identity?: string; target?: string; userCode?: string };
 type Accounts = {
-  allowed: boolean;
   accounts?: Account[];
   login?: Login;
   version: string;
@@ -53,8 +52,8 @@ export function CodexAccounts() {
     onError: () => toast.error(t("codex.error")),
   });
   if (query.isLoading) return <p>{t("codex.waiting")}</p>;
-  if (query.isError || !query.data?.allowed)
-    return <p className="text-muted-foreground text-sm">{t("codex.access")}</p>;
+  if (query.isError || !query.data)
+    return <p className="text-muted-foreground text-sm">{t("codex.error")}</p>;
   const accounts = query.data.accounts ?? [];
   const busy = action.isPending || busyPhases.has(login?.phase ?? "");
   const buttons = (key?: string) => (

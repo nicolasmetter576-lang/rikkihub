@@ -53,6 +53,7 @@ internal data class SiwcAccount(
     val revocationUnconfirmed: Boolean = false,
     val welcomed: Boolean = false,
     val catalog: List<String> = emptyList(),
+    val catalogDefaults: List<Model> = emptyList(),
     val efforts: Map<String, List<String>> = emptyMap(),
     val summaries: Set<String> = emptySet(),
     val noSearch: Set<String> = emptySet(),
@@ -74,18 +75,16 @@ internal data class SiwcState(
     }
 }
 
-internal fun siwcCatalog(payload: JsonObject, previous: List<Model>): List<Model> {
-    val old = previous.associateBy { it.modelId }
+private fun siwcCatalog(payload: JsonObject): List<Model> {
     return (payload["models"] as JsonArray).filterIsInstance<JsonObject>().mapNotNull { entry ->
         if (entry.field("visibility") != "list") return@mapNotNull null
         val slug = entry.field("slug")?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
-        val saved = old[slug]
         val image = (entry["input_modalities"] as? JsonArray)?.contains(JsonPrimitive("image")) == true
         val reasoning = listOf("supported_reasoning_levels", "supported_reasoning_efforts").any {
             (entry[it] as? JsonArray)?.isNotEmpty() == true
         }
         Model(
-            id = saved?.id ?: Uuid.parse(UUID.nameUUIDFromBytes("siwc/$slug".encodeToByteArray()).toString()),
+            id = Uuid.parse(UUID.nameUUIDFromBytes("siwc/$slug".encodeToByteArray()).toString()),
             modelId = slug,
             displayName = entry.field("display_name")?.takeIf { it.isNotBlank() } ?: slug,
             contextLength = entry.field("context_window")?.toIntOrNull()?.takeIf { it > 0 }
@@ -95,7 +94,6 @@ internal fun siwcCatalog(payload: JsonObject, previous: List<Model>): List<Model
                 add(ModelAbility.TOOL)
                 if (reasoning) add(ModelAbility.REASONING)
             },
-            tools = saved?.tools.orEmpty().intersect(setOf(BuiltInTools.Search)),
         )
     }.distinctBy { it.modelId }
 }
@@ -104,7 +102,7 @@ internal class SiwcAccounts(
     internal val protocol: SiwcProtocol,
     private val read: () -> SiwcState?,
     private val write: (SiwcState) -> Unit,
-    private val publish: suspend (JsonObject) -> List<Model>,
+    private val publish: suspend ((List<Model>) -> List<Model>) -> Unit,
 ) {
     companion object {
         fun create(context: Context, settings: SettingsStore): SiwcAccounts {
@@ -117,17 +115,14 @@ internal class SiwcAccounts(
                     else null
                 },
                 write = { writeFileAtomically(file, cipher.encrypt(Json.encodeToString(it).encodeToByteArray())) },
-                publish = { payload ->
-                    var models = emptyList<Model>()
+                publish = { update ->
                     settings.update { latest ->
                         latest.copy(providers = latest.providers.map {
                             if (it is ProviderSetting.Siwc && it.id == DEFAULT_SIWC_PROVIDER_ID) {
-                                models = siwcCatalog(payload, it.models)
-                                it.copy(models = models)
+                                it.copy(models = update(it.models))
                             } else it
                         })
                     }
-                    models
                 },
             )
         }
@@ -141,7 +136,7 @@ internal class SiwcAccounts(
     private var signInAttempt: SiwcAttempt? = null
 
     private suspend fun clearCatalog() {
-        publish(JsonObject(mapOf("models" to JsonArray(emptyList()))))
+        publish { emptyList() }
     }
 
     private fun save(next: SiwcState): SiwcState {
@@ -157,6 +152,23 @@ internal class SiwcAccounts(
     }
 
     fun permit(model: Model) = SiwcPermit(epoch, model.id, model.modelId)
+
+    // Earlier versions only kept the slugs. Capture the original catalog before the first web edit.
+    suspend fun rememberCatalogDefaults(models: List<Model>) = withContext(Dispatchers.IO) {
+        load()
+        mutex.withLock {
+            val current = state.value!!
+            val account = current.selected ?: return@withLock
+            if (account.catalogDefaults.isNotEmpty() || account.catalog.isEmpty()) return@withLock
+            val defaults = models.filter { it.modelId in account.catalog }.map {
+                Model(
+                    id = it.id, modelId = it.modelId, displayName = it.displayName, contextLength = it.contextLength,
+                    inputModalities = it.inputModalities, abilities = it.abilities,
+                )
+            }
+            save(current.replace(account.copy(catalogDefaults = defaults)))
+        }
+    }
 
     private fun invalidate() {
         signInAttempt = null
@@ -217,7 +229,7 @@ internal class SiwcAccounts(
             val current = state.value!!
             val account = current.accounts.single { it.clientId == id && it.tokens != null }
             invalidate()
-            save(current.replace(account.copy(catalog = emptyList())).copy(active = id))
+            save(current.replace(account.copy(catalog = emptyList(), catalogDefaults = emptyList())).copy(active = id))
             clearCatalog()
         }
     }
@@ -239,7 +251,7 @@ internal class SiwcAccounts(
             val refresh = (account.pending ?: account.tokens)?.refresh
             withContext(NonCancellable) {
                 val confirmed = refresh == null || protocol.revoke(id, refresh)
-                save(current.replace(account.copy(tokens = null, pending = null, catalog = emptyList(),
+                save(current.replace(account.copy(tokens = null, pending = null, catalog = emptyList(), catalogDefaults = emptyList(),
                     limited = false, revocationUnconfirmed = !confirmed)))
                 if (current.active == id) clearCatalog()
                 confirmed
@@ -284,7 +296,7 @@ internal class SiwcAccounts(
         } catch (error: SiwcFailure) {
             if (error.terminalRefresh || error.code in setOf("invalid_id_token", "invalid_token_response")) {
                 invalidate()
-                save(state.value!!.replace(profile.copy(tokens = null, pending = null, catalog = emptyList())))
+                save(state.value!!.replace(profile.copy(tokens = null, pending = null, catalog = emptyList(), catalogDefaults = emptyList())))
                 clearCatalog()
             }
             throw error
@@ -300,12 +312,29 @@ internal class SiwcAccounts(
                 if (!it.isSuccessful) throw siwcHttpError(it)
                 Json.parseToJsonElement(it.body.string()).jsonObject
             }
-            val models = publish(payload)
+            val models = siwcCatalog(payload)
+            val previous = account.catalogDefaults.associateBy { it.modelId }
+            publish { current ->
+                val saved = current.associateBy { it.modelId }
+                models.map { model ->
+                    val existing = saved[model.modelId] ?: return@map model
+                    // Follow catalog changes only for fields the user has left at their previous defaults.
+                    val old = previous[model.modelId] ?: existing
+                    existing.copy(
+                        displayName = if (existing.displayName == old.displayName) model.displayName else existing.displayName,
+                        contextLength = if (existing.contextLength == old.contextLength) model.contextLength else existing.contextLength,
+                        inputModalities = if (existing.inputModalities == old.inputModalities) model.inputModalities else existing.inputModalities,
+                        abilities = if (existing.abilities == old.abilities) model.abilities else existing.abilities,
+                        tools = existing.tools.intersect(setOf(BuiltInTools.Search)),
+                    )
+                }
+            }
             val entries = (payload["models"] as JsonArray).filterIsInstance<JsonObject>()
                 .filter { it.field("visibility") == "list" }.associateBy { it.field("slug") }
             val capabilities = models.associate { it.modelId to entries.getValue(it.modelId) }
             save(state.value!!.replace(account.copy(
                 catalog = models.map { it.modelId },
+                catalogDefaults = models,
                 limited = false,
                 efforts = capabilities.mapValues { (_, entry) ->
                     ((entry["supported_reasoning_levels"] ?: entry["supported_reasoning_efforts"]) as? JsonArray)

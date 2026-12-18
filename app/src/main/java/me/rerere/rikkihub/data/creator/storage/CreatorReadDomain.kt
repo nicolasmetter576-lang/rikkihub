@@ -588,7 +588,7 @@ class CreatorReadDomain(
             hint = (if (loginBased) "A built-in provider that signs in from the app. " else
                 "apiKey, apiKeys${if (provider is ProviderSetting.Google) ", privateKey, serviceAccounts" else ""} and header values are write-only: send a " +
                     "new value to replace one, never ask to see it. customHeaders entries without value keep their stored value. ") +
-                "Providers cannot be deleted here. Use this id as params.providerId when creating a MODEL_DEFINITION; " +
+                "Use this id as params.providerId when creating a MODEL_DEFINITION; " +
                 "check the connection with creator_test_provider once a change is applied.")
     }
 

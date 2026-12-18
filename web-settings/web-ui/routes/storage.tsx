@@ -622,11 +622,20 @@ export default function StoragePage() {
             </DialogDescription>
           </DialogHeader>
           {previewTarget && (
-            <img
-              src={storagePreviewUrl(previewTarget.id)}
-              alt={previewTarget.displayName}
-              className="max-h-[60vh] w-full rounded-lg object-contain"
-            />
+            previewTarget.mimeType.startsWith("image/") ? (
+              <img
+                src={storagePreviewUrl(previewTarget.id)}
+                alt={previewTarget.displayName}
+                className="max-h-[60vh] w-full rounded-lg object-contain"
+              />
+            ) : previewTarget.mimeType.startsWith("video/") ? (
+              <video controls src={storagePreviewUrl(previewTarget.id)} className="max-h-[60vh] w-full" />
+            ) : previewTarget.mimeType.startsWith("audio/") ? (
+              <audio controls src={storagePreviewUrl(previewTarget.id)} className="w-full" />
+            ) : (
+              <iframe sandbox="" src={storagePreviewUrl(previewTarget.id)}
+                title={previewTarget.displayName} className="h-[60vh] w-full rounded-lg bg-white" />
+            )
           )}
         </DialogContent>
       </Dialog>
@@ -668,7 +677,7 @@ function FileRow({
 
       {/* 缩略/图标 */}
       <div className="flex size-10 shrink-0 items-center justify-center overflow-hidden rounded-lg bg-muted">
-        {isPreviewable(file.mimeType) && file.existsOnDisk ? (
+        {file.mimeType.startsWith("image/") && file.existsOnDisk ? (
           <img src={previewSrc} alt="" className="size-full object-cover" loading="lazy" />
         ) : file.mimeType.startsWith("image/") ? (
           <ImageIcon className="size-4 text-muted-foreground" />

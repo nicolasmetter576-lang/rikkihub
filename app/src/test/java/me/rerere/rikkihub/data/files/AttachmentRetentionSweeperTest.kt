@@ -26,7 +26,6 @@ class AttachmentRetentionSweeperTest {
             ),
             leaseExpiry = { if (it == "upload/leased.png") Long.MAX_VALUE else null },
             canonicalUrl = { "file:///data/user/0/x/files/$it" },
-            createdAt = { 0L },
             deleteFile = { path, stillFree -> stillFree() && deleted.add(path) },
             nowMillis = { 100_000_000L },
         )
@@ -42,7 +41,7 @@ class AttachmentRetentionSweeperTest {
             expired = { listOf(entry("upload/a.png")) },
             release = { released += it },
             evaluator = StorageProtectionEvaluator({ _, _ -> false }, { emptySet() }, { emptySet() }),
-            leaseExpiry = { null }, canonicalUrl = { "file:///f/$it" }, createdAt = { 0L },
+            leaseExpiry = { null }, canonicalUrl = { "file:///f/$it" },
             deleteFile = { _, _ -> false }, nowMillis = { 100_000_000L },
         )
         assertEquals(1, sweeper.sweep().kept)
@@ -60,7 +59,7 @@ class AttachmentRetentionSweeperTest {
                 settingsRefUrls = { emptySet() },
                 dbCollectReferencedUploadPaths = { batchCalls.incrementAndGet(); emptySet() },
             ),
-            leaseExpiry = { null }, canonicalUrl = { "file:///f/$it" }, createdAt = { 0L },
+            leaseExpiry = { null }, canonicalUrl = { "file:///f/$it" },
             deleteFile = { _, _ -> true }, nowMillis = { 100_000_000L },
         )
         assertEquals(AttachmentRetentionSweeper.Result(deleted = 0, revived = 0, kept = 0), emptySweeper.sweep())
@@ -83,7 +82,6 @@ class AttachmentRetentionSweeperTest {
             ),
             leaseExpiry = { null },
             canonicalUrl = { "file:///data/user/0/x/files/$it" },
-            createdAt = { 0L },
             deleteFile = { path, stillFree -> stillFree() && deleted.add(path) },
             nowMillis = { 100_000_000L },
         )
@@ -106,7 +104,7 @@ class AttachmentRetentionSweeperTest {
                 settingsRefUrls = { emptySet() },
                 dbCollectReferencedUploadPaths = { throw IllegalStateException("sqlite corrupt") },
             ),
-            leaseExpiry = { null }, canonicalUrl = { "file:///f/$it" }, createdAt = { 0L },
+            leaseExpiry = { null }, canonicalUrl = { "file:///f/$it" },
             deleteFile = { path, stillFree -> stillFree() && deleted.add(path) }, nowMillis = { 100_000_000L },
         )
         val result = sweeper.sweep()
@@ -129,7 +127,7 @@ class AttachmentRetentionSweeperTest {
                 dbCollectReferencedUploadPaths = { emptySet() },
                 restoreGeneration = { gen },
             ),
-            leaseExpiry = { null }, canonicalUrl = { "file:///f/$it" }, createdAt = { 0L },
+            leaseExpiry = { null }, canonicalUrl = { "file:///f/$it" },
             deleteFile = { path, _ ->
                 deleted += path
                 // 删完第一张后，用户恰好恢复了引用 restored.png 的会话
@@ -157,9 +155,8 @@ class AttachmentRetentionSweeperTest {
                 dbCollectReferencedUploadPaths = { emptySet() },
             ),
             leaseExpiry = { null },
-            canonicalUrl = { "file:///data/user/0/x/files/$it" },
             // Runs after the batch snapshot: the user picks the file as an avatar mid-sweep.
-            createdAt = { settingsRefs += it; 0L },
+            canonicalUrl = { settingsRefs += it; "file:///data/user/0/x/files/$it" },
             deleteFile = { path, stillFree -> stillFree() && deleted.add(path) },
             nowMillis = { 100_000_000L },
         )

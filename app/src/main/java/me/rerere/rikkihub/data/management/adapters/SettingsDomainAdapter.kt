@@ -15,6 +15,7 @@ import me.rerere.rikkihub.data.management.adapters.subagent.SubagentCollections
 import me.rerere.rikkihub.data.management.coordinator.*
 import me.rerere.rikkihub.data.management.ports.*
 import me.rerere.rikkihub.data.management.proposal.ProposalErrorCode
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import kotlin.uuid.Uuid
 
 /** One implementation for the five Settings domains; domain ownership is fixed at construction. */
@@ -120,9 +121,6 @@ class SettingsDomainAdapter(override val domain: ManagementDomain) : ManagementD
                 listOf(ObjectRef(targetDomain, id)), "patch-object")
         }
         if (!collection.startsWith("settings.defaults.")) collectionBaseline(collection)
-        if (collection == SettingsCollectionInterpreter.PROVIDERS && command.action !is SettingsAction.Create &&
-            command.action !is SettingsAction.Patch) rejectForbidden("Providers can only be created and changed here; " +
-                "deleting, cloning or reordering them is done by the user in the app")
 
         when (val action = command.action) {
             is SettingsAction.SetCollaboration -> {
@@ -154,9 +152,29 @@ class SettingsDomainAdapter(override val domain: ManagementDomain) : ManagementD
                 })
                 val changed = given.filter { (key, value) -> key != "id" && old[key] != value }
                 if (changed.isEmpty()) rejectInvalid("Patch changes nothing: every given field already has that value")
-                val fields = changed
+                val provider = collection == SettingsCollectionInterpreter.PROVIDERS
+                val fields = if (provider && "type" in changed && "baseUrl" in given) {
+                    changed + ("baseUrl" to given.getValue("baseUrl"))
+                } else changed
                 addPatch(action.id, fields)
-                acc.diff += fields.map { diffLine("$collection[${action.id}].${it.key}", it.key, old[it.key]?.toString(), diffValue(it.key, it.value)) }
+                acc.diff += changed.filterNot { provider && it.key == "baseUrl" }.map {
+                    diffLine("$collection[${action.id}].${it.key}", it.key, old[it.key]?.toString(), diffValue(it.key, it.value))
+                }
+                if (provider && ("type" in changed || "baseUrl" in changed)) {
+                    val updated = SettingsCollectionInterpreter.apply(settings, acc.operations.last())
+                    val next = SettingsCollectionInterpreter.collectionJson(updated, collection)
+                        .first { it.getValue("id").jsonPrimitive.content == action.id }
+                    val before = old["baseUrl"]
+                    val after = next["baseUrl"]
+                    if (before != after) {
+                        fun address(value: JsonElement?) = value?.jsonPrimitive?.contentOrNull?.toHttpUrlOrNull()
+                            ?.newBuilder()?.username("")?.password("")?.query(null)?.fragment(null)?.build()?.toString()
+                        acc.diff += DiffLine("$collection[${action.id}].baseUrl", address(before), address(after))
+                        if (SettingsCollectionInterpreter.changesOrigin(before, after)) {
+                            acc.diff += DiffLine("$collection[${action.id}].credentials", "previous site", "not carried over")
+                        }
+                    }
+                }
             }
             is SettingsAction.CreateMany -> {
                 requireBulk(collection, action.items.size)
@@ -197,6 +215,10 @@ class SettingsDomainAdapter(override val domain: ManagementDomain) : ManagementD
                 if (NativeCollections.resolve(collection)?.let { it.singleton || it.refPrefix.isNotEmpty() } == true)
                     rejectInvalid("Clone applies to quick messages, prompt library entries, lorebooks, dice, assistants and models")
                 val fields = old.filterKeys { it != "id" }.toMutableMap()
+                if (collection == SettingsCollectionInterpreter.PROVIDERS) {
+                    fields.remove("customHeaders")
+                    fields.remove("balanceOption")
+                }
                 val naming = if (collection == "settings.quickMessages") "title" else if (collection.endsWith(".models")) "displayName" else "name"
                 fields[naming] = JsonPrimitive(action.name)
                 // A lorebook / assistant clone also copies the entries / the prompt layout, options and regex scripts.
@@ -205,6 +227,21 @@ class SettingsDomainAdapter(override val domain: ManagementDomain) : ManagementD
                 acc.operations += SettingsCollectionOp(collection, CollectionPatch.Create(id, fields), listOf(ref(id)), "clone-object")
                 acc.refs += ref(id)
                 acc.diff += DiffLine("$collection[$id]", null, "clone of ${action.id}; credentials not copied")
+                if (collection == SettingsCollectionInterpreter.PROVIDERS) {
+                    val source = "$collection.${action.id}.models"
+                    collectionBaseline(source)
+                    // Copy the ordinary model fields, without per-model credentials or provider overrides.
+                    val models = SettingsCollectionInterpreter.collectionJson(settings, source)
+                    val destination = "$collection.$id.models"
+                    if (models.isNotEmpty()) collectionBaseline(destination)
+                    models.chunked(SettingsCollectionInterpreter.MAX_BATCH_PATCHES).forEach { chunk ->
+                        val copies = chunk.map { CollectionPatch.Create(ctx.hostIds.newObjectId(), it - "id") }
+                        val refs = copies.map { ObjectRef(commandDomain, it.id) }
+                        acc.operations += SettingsCollectionOp(destination, CollectionPatch.Batch(copies), refs, "clone-models")
+                        acc.refs += refs
+                    }
+                    acc.diff += DiffLine("$collection[$id].models", null, models.size.toString())
+                }
             }
             is SettingsAction.Reorder -> {
                 val ids = SettingsCollectionInterpreter.collectionJson(settings, collection).map { it.getValue("id").jsonPrimitive.content }
@@ -254,20 +291,7 @@ class SettingsDomainAdapter(override val domain: ManagementDomain) : ManagementD
                         }
                     }
                 }
-                if (commandDomain == ManagementDomain.MODEL_AND_PROMPT_DEFAULTS) {
-                    collectionBaseline("settings.defaults.modelSlots")
-                    val id = Uuid.parse(action.id)
-                    val slots = mapOf("CHAT" to settings.chatModelId, "FAST" to settings.fastModelId,
-                        "TRANSLATE" to settings.translateModeId, "TRANSLATE_VISION" to settings.translateVisionModelId,
-                        "IMAGE_GENERATION" to settings.imageGenerationModelId,
-                        "OCR" to settings.ocrModelId).filterValues { it == id }.keys
-                    val assistants = settings.assistants.filter { it.chatModelId == id }.map { it.name }
-                    if (slots.isNotEmpty() || assistants.isNotEmpty() || id in settings.favoriteModels) reject(
-                        ProposalErrorCode.MISSING_REPLACEMENT_PLAN,
-                        "This model is still in use (default slots: ${slots.toList()}, assistants: ${assistants.take(8)}, " +
-                            "favorite: ${id in settings.favoriteModels}). Move those to another model first, in the same call " +
-                            "before the Delete (DEFAULT_SLOT SetSlot / ASSISTANT Patch chatModelId); favorites must be changed in the app")
-                }
+                if (collection == SettingsCollectionInterpreter.PROVIDERS) collectionBaseline("$collection.${action.id}.models")
                 acc.operations += SettingsCollectionOp(collection, CollectionPatch.Remove(listOf(action.id)), listOf(ref(action.id)), "delete-object")
                 if (commandDomain == ManagementDomain.MODE_INJECTION || commandDomain == ManagementDomain.WORLD_BOOK) {
                     val field = if (commandDomain == ManagementDomain.WORLD_BOOK) RefField.LOREBOOK_IDS else RefField.MODE_INJECTION_IDS

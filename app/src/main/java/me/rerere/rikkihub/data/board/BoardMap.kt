@@ -2959,7 +2959,8 @@ internal object BoardMap {
         }
         val grid = parseGrid(layer)
         layer.str("bgImage")?.takeIf { it.isNotBlank() }?.let { bg ->
-            if (!bg.startsWith("asset:")) return layer to "bgImage 只能使用 asset:<名称>。"
+            if (BoardIdentifiers.isWebImage(bg)) return@let
+            if (!bg.startsWith("asset:")) return layer to "bgImage 需为 asset:<名称> 或 HTTP(S) 图片地址。"
             val name = bg.removePrefix("asset:")
             if (!BoardIdentifiers.isSafeAssetId(name)) return layer to "bgImage 名称无效。"
             if (bg != previousLayer.str("bgImage") && name !in availableAssets) {

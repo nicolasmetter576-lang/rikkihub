@@ -2,7 +2,6 @@ package me.rerere.rikkihub.web.routes
 
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
-import io.ktor.server.application.ApplicationCall
 import io.ktor.server.request.receive
 import io.ktor.server.response.header
 import io.ktor.server.response.respond
@@ -21,10 +20,7 @@ import me.rerere.rikkihub.data.creator.definition.CreatorAssistantDefinition
 import me.rerere.rikkihub.data.repository.ConversationRepository
 import me.rerere.rikkihub.web.BadRequestException
 import me.rerere.rikkihub.web.CodedApiException
-import me.rerere.rikkihub.web.ForbiddenException
 import me.rerere.rikkihub.web.NotFoundException
-import me.rerere.rikkihub.web.WebAuthConfig
-import me.rerere.rikkihub.web.canAccessConversationDetails
 import me.rerere.rikkihub.web.dto.PagedResult
 import me.rerere.rikkihub.web.dto.toListDto
 
@@ -51,11 +47,11 @@ private data class SkillStatus(
 @Serializable
 private data class SkillResponse(val status: SkillStatus, val record: CreatorSkillRecord?)
 
-private fun CreatorSkillState.status(access: Boolean) = SkillStatus(
-    enabled, legacyVisible, access, if (access) revision else 0L,
-    if (access) records.map {
+private fun CreatorSkillState.status() = SkillStatus(
+    enabled, legacyVisible, access = true, revision,
+    records.map {
         RecordSummary(it.id, it.assistantId, it.conversationId, it.branch, it.status, it.updatedAt, it.revision)
-    } else emptyList(),
+    },
 )
 
 private fun CreatorSkillState.webRecord(id: String): CreatorSkillRecord? {
@@ -68,45 +64,33 @@ private fun CreatorSkillState.webRecord(id: String): CreatorSkillRecord? {
 internal fun Route.creatorSkillRoutes(
     service: CreatorSkillService,
     conversations: ConversationRepository,
-    authConfig: () -> WebAuthConfig,
 ) {
-    fun ApplicationCall.requireAccess() {
-        if (!canAccessConversationDetails(authConfig())) throw ForbiddenException("Creator skill requires access to conversation details")
-    }
-
     route("/creator/skill") {
         get("/status") {
             call.response.header(HttpHeaders.CacheControl, "no-store")
             val state = service.state.first { it.revision > 0 }
-            call.respond(state.status(call.canAccessConversationDetails(authConfig())))
+            call.respond(state.status())
         }
         get("/history") {
-            call.requireAccess()
             call.response.header(HttpHeaders.CacheControl, "no-store")
             val state = service.state.first { it.revision > 0 }
-            call.requireAccess()
             call.respond(state.records.associate { it.id to it.prompt.ifBlank { it.quote }.take(80) })
         }
         get("/legacy") {
-            call.requireAccess()
             call.response.header(HttpHeaders.CacheControl, "no-store")
             val offset = call.request.queryParameters["offset"]?.toIntOrNull() ?: 0
             if (offset < 0) throw BadRequestException("Invalid offset")
             if (!service.state.first { it.revision > 0 }.legacyVisible) throw NotFoundException("No legacy conversations")
             val page = conversations.getConversationsOfAssistantPage(CreatorAssistantDefinition.ID, offset, 30)
-            call.requireAccess()
             call.respond(PagedResult(page.items.map { it.toListDto() }, page.nextOffset))
         }
         get("/{id}") {
-            call.requireAccess()
             call.response.header(HttpHeaders.CacheControl, "no-store")
             val id = call.parameters["id"].orEmpty()
             val state = service.state.first { it.revision > 0 }
-            call.requireAccess()
             call.respond(state.webRecord(id) ?: throw NotFoundException("Configuration record not found"))
         }
         post {
-            call.requireAccess()
             call.response.header(HttpHeaders.CacheControl, "no-store")
             val request = try {
                 call.receive<CreatorSkillAction>()
@@ -115,7 +99,6 @@ internal fun Route.creatorSkillRoutes(
             } catch (_: Exception) {
                 throw BadRequestException("Invalid configuration action")
             }
-            call.requireAccess()
             val state = try {
                 service.act(request)
             } catch (e: CancellationException) {
@@ -125,8 +108,7 @@ internal fun Route.creatorSkillRoutes(
             } catch (e: IllegalStateException) {
                 throw CodedApiException(HttpStatusCode.Conflict, "CREATOR_SKILL_CHANGED", e.message.orEmpty().take(500))
             }
-            call.requireAccess()
-            call.respond(SkillResponse(state.status(true), state.webRecord(request.id)))
+            call.respond(SkillResponse(state.status(), state.webRecord(request.id)))
         }
     }
 }

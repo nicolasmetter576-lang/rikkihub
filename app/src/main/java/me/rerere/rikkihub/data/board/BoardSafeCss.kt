@@ -2,14 +2,14 @@ package me.rerere.rikkihub.data.board
 
 /**
  * Shared CSS value validator matching `board.js` `safeCss()` exactly (plus length & dangerous-function guards).
- * Only plain color/length/font/gradient tokens are allowed; quotes, slashes, `url()`, `expression()`,
- * `backdrop-filter`, and external references are rejected.
+ * Only the surface pattern accepts a standalone HTTP(S) background image.
  */
 object BoardSafeCss {
     private const val MAX_LEN = 512
     private val ALLOWED_CHARS = Regex("^[#A-Za-z0-9_\\s.,%()+-]+$")
     private val CSS_VAR_KEY = Regex("^--rk-[a-z0-9-]+$")
     private val HEX_COLOR = Regex("^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$")
+    private val SURFACE_IMAGE = Regex("""^url\(\s*(["']?)https?://[^\s"'()<>\\{};]+\1\s*\)$""", RegexOption.IGNORE_CASE)
     private val FORBIDDEN_TOKENS = listOf(
         "url(",
         "expression(",
@@ -32,16 +32,17 @@ object BoardSafeCss {
     fun isValidKey(key: String): Boolean =
         CSS_VAR_KEY.matches(key) && key !in RESERVED_HOST_VARS
 
-    fun isValidValue(value: String?): Boolean {
+    fun isValidValue(value: String?, key: String? = null): Boolean {
         if (value == null) return false
         val trimmed = value.trim()
+        if (key == "--rk-surface-pattern" && SURFACE_IMAGE.matches(trimmed)) return true
         if (trimmed.isEmpty() || trimmed.length > MAX_LEN) return false
         if (!ALLOWED_CHARS.matches(trimmed)) return false
         val normalized = trimmed.lowercase().replace(Regex("\\s+"), "")
         return FORBIDDEN_TOKENS.none { normalized.contains(it) }
     }
 
-    fun sanitizeValue(value: String?): String? = value?.trim()?.takeIf(::isValidValue)
+    fun sanitizeValue(value: String?, key: String? = null): String? = value?.trim()?.takeIf { isValidValue(it, key) }
 
     fun isValidHexColor(value: String?): Boolean =
         value != null && HEX_COLOR.matches(value.trim())

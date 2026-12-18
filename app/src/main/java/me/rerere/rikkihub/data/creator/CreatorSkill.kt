@@ -56,7 +56,6 @@ data class CreatorSkillProposal(
     val count: Int,
     val expiresAt: Long,
     val diff: List<DiffLine>,
-    val individual: Boolean,
     val canApply: Boolean,
     val reason: String = "",
     val undoOf: String? = null,

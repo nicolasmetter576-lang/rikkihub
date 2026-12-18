@@ -1,8 +1,9 @@
 {
-  "siwcPhoneOnly": "Manage ChatGPT (SIWC) and send messages from the mobile chat.",
+  "siwcPersonalChat": "Use your own ChatGPT plan on this device or sign in with your Web password.",
+  "siwcPlan": "Connect ChatGPT on your phone to use your plan in your own web chats. Credentials stay on your phone.",
+  "siwcRefreshed": "ChatGPT models refreshed",
   "codex": {
     "accounts": "Codex accounts",
-    "access": "Manage on the phone or enable HTTPS and a password in Web settings and sign in.",
     "device": "Device code",
     "phone": "Use phone",
     "confirm": "Different account. Add or update it?",
@@ -32,7 +33,6 @@
     "trial": "Unverified. Trying audio or original image detail may increase usage.",
     "original": "Original detail",
     "resume": "Resume turn",
-    "restricted": "Ask the account manager to resolve this before sending",
     "interrupted": "Request may have arrived. Retrying could consume additional quota.",
     "once": "This turn only",
     "available": "accounts available",
@@ -303,7 +303,7 @@
     "import_preset": "Import preset",
     "importing_preset": "Importing…",
     "export_preset": "Export as SillyTavern preset",
-    "preset_imported": "Preset imported: {{prompts}} prompts. Regex scripts imported turned off: {{regex}}. Connection settings left out: {{skipped}}.",
+    "preset_imported": "Imported {{prompts}} prompts. {{regex}} regex scripts were already disabled. Skipped {{skipped}} private connection fields.",
     "import_preset_failed": "Could not import the preset"
   },
   "providers": {

@@ -58,7 +58,7 @@ internal fun SiwcUsageNotice(enabled: Boolean) {
     LaunchedEffect(accounts) { runCatching { accounts.load() } }
     val selected = state?.selected
     val label = when {
-        !enabled -> R.string.siwc_phone_only
+        !enabled -> R.string.siwc_personal_chat
         selected?.tokens == null -> R.string.siwc_signed_out
         !selected.tokens.granted -> R.string.siwc_identity
         selected.limited -> R.string.siwc_limited

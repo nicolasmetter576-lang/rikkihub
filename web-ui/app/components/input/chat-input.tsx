@@ -72,7 +72,6 @@ import {
   cliSuggestions,
   type CliPanelSection,
   type CliRuntimeSnapshot,
-  isCliControlForbiddenError,
   isUnsupportedWebCliInput,
   parseCliInput,
   restartConversationCli,
@@ -415,7 +414,7 @@ function ChatInputInner({
   const isCliSession = Boolean(cliAgentId);
   const { currentProvider } = useCurrentModel();
   const { t: settingsText } = useTranslation("settings");
-  const phoneOnly = !isCliSession && !resolvingCli && currentProvider?.type === "siwc";
+  const planUnavailable = !isCliSession && !resolvingCli && currentProvider?.type === "siwc" && !settings?.canUseSiwc;
   const codex = useCodexControls(conversation?.id, isCliSession);
   const agy = !isEditing && cliAgentId === "builtin:agy";
   const compact = agy ? cliCompactInput(value) : null;
@@ -549,7 +548,7 @@ function ChatInputInner({
 
   // 与 App 一致：生成中有输入 → 发送（消息进入队列）；生成中无输入 → 停止
   const canStop = ready && Boolean(onStop) && isGenerating && isEmpty && !disabled;
-  const canSend = ready && !disabled && !resolvingCli && !removingPart && !isEmpty && (!phoneOnly || isEditing);
+  const canSend = ready && !disabled && !resolvingCli && !removingPart && !isEmpty && (!planUnavailable || isEditing);
   const canUpload = ready && !disabled && !isGenerating && !uploading && !submitting;
   const canSwitchModel = ready && !disabled && !isGenerating && !uploading && !submitting;
   const canUseQuickMessage = ready && !disabled && !uploading && !submitting && !polishing;
@@ -712,11 +711,7 @@ function ChatInputInner({
         store.finishDraftSubmission(draftKey, draftKey, submitted);
       } else onValueChange("");
     } catch (submitError) {
-      const message = isCliControlForbiddenError(submitError)
-        ? t("common:cli_control_forbidden")
-        : submitError instanceof Error
-          ? submitError.message
-          : t("chat.send_failed");
+      const message = submitError instanceof Error ? submitError.message : t("chat.send_failed");
       setError(message);
     } finally {
       setSubmitting(false);
@@ -1057,7 +1052,7 @@ function ChatInputInner({
             </div>
           ) : null}
 
-          {phoneOnly && <p className="text-sm text-muted-foreground">{settingsText("siwcPhoneOnly")}</p>}
+          {planUnavailable && <p className="text-sm text-muted-foreground">{settingsText("siwcPersonalChat")}</p>}
           {codex && <CodexNotice key={conversation?.id} controls={codex} />}
           {attachments.length > 0 ? (
             <div className="flex flex-wrap gap-2 px-2 pt-1">

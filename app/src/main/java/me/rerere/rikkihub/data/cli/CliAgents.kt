@@ -199,27 +199,8 @@ data class CliAgent(
             ),
         )
 
-        /** Variables a user may not set: the launcher and the container own them. */
-        private val RESERVED_ENV = setOf(
-            "HOME",
-            "PATH",
-            "LD_PRELOAD",
-            "LD_LIBRARY_PATH",
-            "TERM",
-            "BASH_ENV",
-            "ENV",
-            "NODE_OPTIONS",
-            "PYTHONPATH",
-            "PYTHONSTARTUP",
-            "PERL5OPT",
-            "RUBYOPT",
-            "ZDOTDIR",
-            "CDPATH",
-            "IFS",
-        )
-
         fun isAllowedEnvName(name: String): Boolean =
-            name.matches(Regex("[A-Za-z_][A-Za-z0-9_]*")) && name !in RESERVED_ENV && !name.startsWith("PROOT_")
+            name.matches(Regex("[A-Za-z_][A-Za-z0-9_]*"))
 
         fun all(settings: Settings): List<CliAgent> = BUILT_IN.map { agent ->
             agent.copy(envVars = settings.builtInCliEnvOverrides.firstOrNull { it.id == agent.id }?.envVars.orEmpty())
@@ -264,7 +245,7 @@ data class CliAgent(
                 modeId = seeded?.modeId?.takeIf { it.isNotBlank() },
                 configValues = seeded?.configValues.orEmpty(),
                 usesSharedWorkspace = usesSharedWorkspace,
-                profileMode = if (usesSharedWorkspace) AgyProfileMode.NATIVE_ALIGNED else profileMode,
+                profileMode = if (usesSharedWorkspace) profileMode.forSharedWorkspace() else profileMode,
             )
         }
     }

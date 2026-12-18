@@ -292,11 +292,7 @@ private fun ColumnScope.SkillReview(launcher: CreatorSkillLauncher, record: Crea
             item(key = proposal.id) {
                 if (index > 0) HorizontalDivider(Modifier.padding(bottom = 8.dp))
                 val choose = {
-                    selected = when {
-                        proposal.id in selected -> selected - proposal.id
-                        proposal.individual || selection.any { it.individual } -> setOf(proposal.id)
-                        else -> selected + proposal.id
-                    }
+                    selected = if (proposal.id in selected) selected - proposal.id else selected + proposal.id
                 }
                 Row(
                     Modifier.fillMaxWidth().then(
@@ -326,9 +322,8 @@ private fun ColumnScope.SkillReview(launcher: CreatorSkillLauncher, record: Crea
                         else -> R.string.creator_risk_low
                     })
                     Text(
-                        listOfNotNull(
+                        listOf(
                             stringResource(R.string.creator_review_risk, risk),
-                            if (proposal.individual) stringResource(R.string.creator_skill_individual) else null,
                             stringResource(R.string.creator_skill_expires, skillTime(proposal.expiresAt)),
                         ).joinToString(" · "),
                         color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall,

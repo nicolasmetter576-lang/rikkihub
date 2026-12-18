@@ -586,7 +586,7 @@ private fun rememberWorkspaceEditorDocument(id: String, area: WorkspaceStorageAr
             key = "$id\u0000$area\u0000$path",
             fileName = path.substringAfterLast('/').ifBlank { path },
             displayPath = workspaceGuestPath(area, path),
-            editable = area == WorkspaceStorageArea.FILES,
+            editable = true,
             read = file::read,
             write = file::write,
             checkRemoteChanged = file::poll,

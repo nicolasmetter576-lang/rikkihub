@@ -9,7 +9,7 @@
 - `board_preset_list(category?, query?)` 和 `board_preset_inspect(id)`：查找可复用的预置（`dock`、`tray`、`card`、`image`、`map`、`skin`、`icon-pack`、`blueprint`），查看参数槽位。
 - `board_preset_apply(presetId, panelId?, title?, params?, flags?, overrideState?)`：用预置生成面板；套用视觉皮肤（`skin.*`）时不动数据；也可以初始化蓝图。
 - `board_dock_configure(presetId?, style?, height?, interactive?, header?, params?)`：设置聊天状态条（`dockStyle`：`card`/`pill`/`glass`/`bare`；`dockHeight`：`"auto"` 或 `26..220`）。
-- `board_entity_upsert(entities)` 和 `board_relation_upsert(relations)`：在 `state._entities` 里维护统一的实体资料（`actor`、`location`、`item`、`event`、`concept`、`group`），在 `state._relations` 里维护关系。点实体标签或卡片会打开它的完整资料。头像 `avatar` 填 `asset:<名称>`；如果填 base64 图片，会自动存成看板图片。
+- `board_entity_upsert(entities)` 和 `board_relation_upsert(relations)`：在 `state._entities` 里维护统一的实体资料（`actor`、`location`、`item`、`event`、`concept`、`group`），在 `state._relations` 里维护关系。点实体标签或卡片会打开它的完整资料。头像 `avatar` 可填 `asset:<名称>`、HTTP(S) 图片地址或 base64 图片 data URI。base64 图片会存入看板。地图底图 `bgImage` 也支持 HTTP(S) 图片。离线预览和离线导出不加载外链，需要离线查看时请引用已上传的 `asset:` 图片。
 - `board_asset_list(includeIcons?, iconPackId?)`：查看真实上传的 `asset:<名称>` 图片和离线 `core-map-v1/*` 矢量图标编号。不要编造不存在的 `asset:` 名称；还没有图片时用 `image.pending_slot`，用户可在看板上点击槽位直接触发实时 AI 生图并自动写回 `asset:` 资产。
 - `board_preview_snapshot(mode?, panelIds?, widthPx?, maxHeightPx?)`：仅在当前维护模型具备视觉理解能力时可用，将草稿离线渲染为低分辨率预览缩略图供视觉自检（如排版拥挤、对比度或图例遮挡）；受防剧透与当前视角约束，不会泄露隐藏情报。
 - `board_map_canvas`、`board_map_units`、`board_map_query`：建立和编辑方格、六边形与自由画布地图，管理战争迷雾、单位与路径，查询地形与寻路。

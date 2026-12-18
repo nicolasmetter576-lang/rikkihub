@@ -92,7 +92,7 @@ data: $terminal
             Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(200).message("OK")
                 .body(wire.toResponseBody("text/event-stream".toMediaType())).build()
         }.build()
-        val accounts = SiwcAccounts(SiwcProtocol(client), { stored }, { stored = it }) { listOf(model) }
+        val accounts = SiwcAccounts(SiwcProtocol(client), { stored }, { stored = it }) { }
         val config = ProviderSetting.Siwc(DEFAULT_SIWC_PROVIDER_ID, enabled = true, models = listOf(model))
         val assistant = Assistant(name = "SIWC", chatModelId = model.id, streamOutput = stream)
         manager.registerProvider("siwc", SiwcProvider(accounts))
@@ -106,7 +106,7 @@ data: $terminal
             }
             settings.settingsFlow.first { it.assistantId == assistant.id }
             service.initializeConversation(id)
-            val permit = if (local) service.phoneChatPermit(model) else null
+            val permit = if (local) service.chatPlanPermit(model) else null
             service.sendMessage(id, listOf(UIMessagePart.Text("local")), siwcPermit = permit)
             withTimeout(20_000) {
                 do { delay(100) } while (service.getGenerationJobStateFlow(id).first() != null)

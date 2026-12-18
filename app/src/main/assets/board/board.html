@@ -7,9 +7,9 @@
   Board runtime. Nothing written by a model is ever parsed as HTML in this frame: component panels
   are built with DOM calls and textContent, model SVG/images load through <img>, and free panels
   run in sandboxed iframes without allow-same-origin. connect-src falls back to 'none', so neither
-  frame can fetch, open sockets or beacon anywhere; the host also refuses every non-asset request.
+  frame can fetch or open sockets. Only images, media and fonts may use external URLs.
 -->
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src https://rikkihub.local 'unsafe-inline'; style-src https://rikkihub.local 'unsafe-inline'; img-src data: blob: https://rikkihub.local; media-src data: https://rikkihub.local; font-src data:; frame-src about: data:">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src https://rikkihub.local 'unsafe-inline'; style-src https://rikkihub.local 'unsafe-inline'; img-src data: blob: http: https:; media-src data: blob: http: https:; font-src data: http: https:; frame-src about: data:">
 <link rel="stylesheet" href="board.css">
 <link rel="stylesheet" href="modules/artifact.css">
 <link rel="stylesheet" href="modules/clock.css">

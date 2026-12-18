@@ -4,7 +4,7 @@ import java.io.File
 import java.nio.file.Files
 
 /**
- * Lets programs in the rootfs open links in the Android browser (e.g. `agy` sign-in calls `xdg-open`).
+ * Lets programs in the rootfs open links with Android apps (e.g. `agy` sign-in calls `xdg-open`).
  * The rootfs gets an `xdg-open` that drops the URL as a file into [GUEST_DIR], a bind of an app
  * directory; the app watches that directory and opens each URL.
  */
@@ -15,17 +15,18 @@ object WorkspaceUrlHandoff {
 
     private const val XDG_OPEN_PATH = "usr/local/bin/xdg-open"
     private const val MARKER = "# rikkihub-xdg-open"
+    private val APP_URL = Regex("""^([a-zA-Z][a-zA-Z0-9+.-]*):(.+)$""")
     private val HTTP_URL = Regex("""^https?://[^/?#\s]+.*""", RegexOption.IGNORE_CASE)
 
     // Written atomically (temp file + mv) so the app never reads half a URL.
     internal val XDG_OPEN_SCRIPT = """
         |#!/bin/sh
         |$MARKER: written by RikkiHub on every workspace start.
-        |# Opens http(s) links in the Android browser. Delete the line above to keep your own edits.
+        |# Opens links with Android apps. Delete the line above to keep your own edits.
         |dir=$GUEST_DIR
         |case "${'$'}1" in
-        |  http://*|https://*) ;;
-        |  *) echo "xdg-open: RikkiHub can only open http(s) links: ${'$'}1" >&2; exit 1 ;;
+        |  [a-zA-Z]*:?*) ;;
+        |  *) echo "xdg-open: expected a link: ${'$'}1" >&2; exit 1 ;;
         |esac
         |[ -d "${'$'}dir" ] || { echo "xdg-open: RikkiHub link handoff is not available" >&2; exit 3; }
         |name="${'$'}(date +%s)-${'$'}${'$'}"
@@ -66,10 +67,15 @@ object WorkspaceUrlHandoff {
         }
     }
 
-    /** The URL a request file asks for, or null unless it is a single http(s) link. */
+    /** Only hand off links, never local files, script code or serialized intents. */
     fun parseRequest(text: String): String? {
         val url = text.trim()
         if (url.any { it.isWhitespace() || it.isISOControl() }) return null
-        return url.takeIf { HTTP_URL.matches(it) }
+        val scheme = APP_URL.matchEntire(url)?.groupValues?.get(1)?.lowercase() ?: return null
+        return when (scheme) {
+            "http", "https" -> url.takeIf { HTTP_URL.matches(it) }
+            "file", "content", "android.resource", "data", "javascript", "intent" -> null
+            else -> url
+        }
     }
 }

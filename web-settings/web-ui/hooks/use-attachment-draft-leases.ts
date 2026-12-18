@@ -3,74 +3,69 @@ import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 
 import { collectRenewableLeaseRefs } from "@overlay/lib/storage-utils";
+import { createId } from "@overlay/lib/id";
 import { storageApi } from "@overlay/lib/storage";
 
-/**
- * 草稿附件租约心跳。
- *
- * Web 端未发送的草稿附件对服务端不可见：如果没人续租，它们只能靠
- * 创建时的 24h 租约兜底；草稿停留超过 24h（或进程重启）就可能被清理页删掉。
- * 本 hook 在 draft 存在期间每 3min 调 `POST /api/storage/leases` 续租。
- *
- * 约定：
- * - 入参只应是「本地附件 URL」（file:// / 相对路径），由调用方用
- *   `@overlay/lib/draft-attachments` 的 `collectLocalAttachmentUrls` 从 parts 提取；
- *   本 hook 内部再做一次 `collectRenewableLeaseRefs` 兜底过滤，绝不把任意文本/URL 发出去。
- * - token 只走 `~/services/api` 的 Authorization header，不进 URL/DOM。
- * - 失败不吞：toast.warning 提示（保守方向=不静默丢弃草稿保护）；不抛给组件。
- * - 不主动 release：发送成功/清空草稿后租约 24h 自然过期即可（服务端最终引用判定为准）。
- * - 卸载/urls 变化时清理 timer 并 abort 在飞请求。
- */
+// Renew every active draft before releasing the previous owners, including when a
+// selection spans multiple batches. An older update cannot undo a newer renewal.
 export function useAttachmentDraftLeases(urls: readonly string[]): void {
   const { t } = useTranslation("storage");
-  // 用序列化 key 作 effect 触发信号，避免调用方每次新建数组导致反复重启；
-  // 真实数组走 ref 读取，不用 join/split 传值。
-  const urlsKey = React.useMemo(() => urls.join("\0"), [urls]);
-  const urlsRef = React.useRef<readonly string[]>(urls);
-  urlsRef.current = urls;
-  const tRef = React.useRef(t);
-  tRef.current = t;
+  const urlsKey = urls.join("\0");
+  const owners = React.useRef<string[]>([]);
+  const pending = React.useRef(Promise.resolve());
 
   React.useEffect(() => {
-    const targets = collectRenewableLeaseRefs(urlsRef.current, urlsRef.current.length);
-    if (targets.length === 0) return;
-
-    const abort = new AbortController();
+    const targets = collectRenewableLeaseRefs(urlsKey.split("\0"), urlsKey.length);
+    const current = Array.from({ length: Math.ceil(targets.length / 200) }, () => createId());
     let disposed = false;
-    let consecutiveFailures = 0;
-
-    const renew = async () => {
-      if (disposed) return;
-      try {
-        for (let start = 0; start < targets.length; start += 200) {
-          const res = await storageApi.renewLeases(targets.slice(start, start + 200), { signal: abort.signal });
-          if (disposed) return;
-          if (res.rejected.length > 0) console.debug("[draft-leases] rejected", res.rejected.length);
+    let failed = false;
+    const renew = () => {
+      pending.current = pending.current.then(async () => {
+        if (disposed) return;
+        const previous = owners.current;
+        owners.current = [...new Set([...previous, ...current])];
+        for (const [index, owner] of current.entries()) {
+          const result = await storageApi.renewLeases({ owner, urls: targets.slice(index * 200, (index + 1) * 200) });
+          if (result.rejected.length) console.debug("[draft-leases] rejected", result.rejected.length);
         }
-        consecutiveFailures = 0;
-      } catch {
-        if (disposed || abort.signal.aborted) return;
-        consecutiveFailures += 1;
-        // 保守处理：首次失败即提示（草稿附件可能失去保护）；401 已由全局 gate 接管。
-        if (consecutiveFailures === 1) {
-          toast.warning(tRef.current("draft.lease_failed"));
+        for (const owner of previous) {
+          if (!current.includes(owner)) await storageApi.renewLeases({ owner, urls: [] });
         }
-      }
+        owners.current = current;
+        failed = false;
+      }).catch(() => {
+        if (!disposed && !failed) toast.warning(t("draft.lease_failed"));
+        failed = true;
+      });
     };
-
-    void renew();
-    const timer = window.setInterval(renew, 3 * 60 * 1000);
-
+    renew();
+    const timer = current.length ? window.setInterval(renew, 3 * 60 * 1000) : undefined;
     const onVisibility = () => {
-      if (document.visibilityState === "visible") void renew();
+      if (document.visibilityState === "visible") renew();
     };
     document.addEventListener("visibilitychange", onVisibility);
-
     return () => {
       disposed = true;
       window.clearInterval(timer);
       document.removeEventListener("visibilitychange", onVisibility);
-      abort.abort();
     };
-  }, [urlsKey]);
+  }, [urlsKey, t]);
+
+  React.useEffect(() => {
+    const release = () => {
+      const previous = owners.current;
+      owners.current = [];
+      for (const owner of previous) {
+        void storageApi.renewLeases({ owner, urls: [] }, { keepalive: true }).catch(() => undefined);
+      }
+    };
+    const onPageHide = (event: PageTransitionEvent) => {
+      if (!event.persisted) release();
+    };
+    window.addEventListener("pagehide", onPageHide);
+    return () => {
+      window.removeEventListener("pagehide", onPageHide);
+      pending.current = pending.current.then(release);
+    };
+  }, []);
 }

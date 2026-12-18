@@ -150,8 +150,7 @@ object CliPrompts {
         managed: Boolean = false,
         excludedSkills: List<String> = emptyList(),
     ): SkillDelivery? {
-        val enabled = if (managed) assistant.enabledSkills - excludedSkills.map(String::trim).toSet() -
-            AgyGuardConfig.BUILTIN_EXCLUDED_SKILLS.toSet() else assistant.enabledSkills
+        val enabled = if (managed) assistant.enabledSkills - excludedSkills.map(String::trim).toSet() else assistant.enabledSkills
         val entries = CliSkills.layout(enabled, allSkills).takeIf { it.isNotEmpty() } ?: return null
         val via = when {
             usesSharedWorkspace || !canReadFiles -> SkillDelivery.Via.TOOL

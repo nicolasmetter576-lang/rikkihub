@@ -105,11 +105,9 @@ export default function SettingsProvidersPage() {
                     badges={isBuiltInProvider(provider.id) ? <Badge variant="secondary">{t("providers.builtin_badge")}</Badge> : null}
                   />
                 </Link>
-                {provider.type !== "siwc" ? (
-                  <Switch checked={provider.enabled} disabled={pending.has(provider.id)}
-                    aria-label={name + " · " + t("providers.fields.enabled")}
-                    onCheckedChange={checked => void changeEnabled(provider, checked)} />
-                ) : <span className="text-xs text-muted-foreground">{t("siwcPhoneOnly")}</span>}
+                <Switch checked={provider.enabled} disabled={pending.has(provider.id)}
+                  aria-label={name + " · " + t("providers.fields.enabled")}
+                  onCheckedChange={checked => void changeEnabled(provider, checked)} />
               </div>
             );
           })}

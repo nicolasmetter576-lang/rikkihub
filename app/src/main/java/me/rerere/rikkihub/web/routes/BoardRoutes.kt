@@ -76,7 +76,7 @@ import kotlin.uuid.Uuid
 
 internal const val WEB_BOARD_RUNTIME_CSP =
     "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; " +
-        "img-src 'self' data: blob:; media-src 'self' data: blob:; font-src data:; " +
+        "img-src 'self' data: blob: http: https:; media-src 'self' data: blob: http: https:; font-src data: http: https:; " +
         "frame-src 'self' about: data:; frame-ancestors 'self'"
 
 internal const val WEB_BOARD_ASSET_CSP =
@@ -311,7 +311,7 @@ internal fun Route.boardRuntimePublicRoutes(readBoardAsset: (String) -> ByteArra
         get("/panel.html") {
             call.response.header("Content-Security-Policy",
                 "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; " +
-                    "img-src data: blob:; media-src data:; font-src data:; frame-ancestors 'self'")
+                    "img-src data: blob: http: https:; media-src data: blob: http: https:; font-src data: http: https:; frame-ancestors 'self'")
             call.respondText(
                 """<!doctype html><meta charset="utf-8"><script>
                     if (parent !== window) {

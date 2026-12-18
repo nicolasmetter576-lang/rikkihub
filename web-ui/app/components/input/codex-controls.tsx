@@ -26,7 +26,7 @@ export function useCodexControls(conversationId?: string, disabled = false) {
   const accounts = useCodexAccounts(enabled);
   const dialogQuery = useQuery({
     queryKey: ["codex", "dialog", conversationId],
-    queryFn: () => api.get<{ allowed: boolean; dialog: Dialog; running?: Running[] }>(path),
+    queryFn: () => api.get<{ dialog: Dialog; running?: Running[] }>(path),
     enabled: enabled && !!conversationId,
     gcTime: 0,
     refetchInterval: 2500,
@@ -39,8 +39,8 @@ export function useCodexControls(conversationId?: string, disabled = false) {
   });
   if (!enabled || !currentModel) return null;
   const dialog = dialogQuery.data?.dialog ?? {};
-  const admin = !accounts.isError && !dialogQuery.isError && accounts.data?.allowed && dialogQuery.data?.allowed;
-  const entries = admin ? (accounts.data?.accounts ?? []).filter((a) => a.enabled) : [];
+  const ready = accounts.isSuccess && dialogQuery.isSuccess;
+  const entries = ready ? (accounts.data.accounts ?? []).filter((a) => a.enabled) : [];
   const usable = entries.filter((a) => a.available && a.models.some((m) => m.slug === currentModel.modelId));
   const capabilities = usable.filter((a) => !dialog.account || dialog.account === a.key)
     .flatMap((a) => a.models.filter((m) => m.slug === currentModel.modelId));
@@ -49,7 +49,7 @@ export function useCodexControls(conversationId?: string, disabled = false) {
   const windows = capabilities.flatMap((cap) => cap.context ? [cap.context] : []);
   const limits = windows.length ? [...new Set([Math.min(...windows), Math.max(...windows)])].join("–") : "";
   return {
-    t, admin, entries, usable, fast, missing, dialog, limits, running: dialogQuery.data?.running ?? [],
+    t, ready, entries, usable, fast, missing, dialog, limits, running: dialogQuery.data?.running ?? [],
     enabled: !!conversationId,
     original: capabilities.some((c) => c.original),
     canFast: capabilities.some((c) => c.fast),
@@ -66,7 +66,7 @@ export type CodexControls = NonNullable<ReturnType<typeof useCodexControls>>;
 
 export function AccountPicker({ controls: c }: { controls: CodexControls }) {
   const [batch, setBatch] = React.useState(false);
-  if (!c.admin) return null;
+  if (!c.ready) return null;
   return (
     <div className="grid gap-1.5 text-xs">
       <div className="flex items-center gap-2">
@@ -96,8 +96,7 @@ export function CodexNotice({ controls: c }: { controls: CodexControls }) {
   if (c.notice) return <div className="p-2 text-sm">{c.t("codex.rotation")}
     <Button size="sm" variant="outline" onClick={() => c.change({ action: "informed" })}>{c.t("common.confirm")}</Button>
   </div>;
-  if (!issue) return null;
-  if (!c.admin) return <p className="p-2 text-sm">{c.t("codex.restricted")}</p>;
+  if (!issue || !c.ready) return null;
   const trial = issue === "trial";
   const resume = (normal: boolean) => c.change({
     action: trial ? "trial" : "resume", normal, key: key || undefined, once,
@@ -129,8 +128,7 @@ export function CodexNotice({ controls: c }: { controls: CodexControls }) {
 export function CodexDetail({ conversation, id }: { conversation: string; id: string }) {
   const [open, setOpen] = React.useState(false);
   const { t } = useTranslation("settings");
-  const accounts = useCodexAccounts();
-  const allowed = accounts.data?.allowed && !accounts.isError;
+  const accounts = useCodexAccounts(open);
   const request = useQuery({
     queryKey: ["codex", "detail", conversation, id],
     queryFn: () => api.get<{
@@ -142,11 +140,10 @@ export function CodexDetail({ conversation, id }: { conversation: string; id: st
       complete?: boolean;
       contextLength?: number;
     }>(`codex/dialog/${conversation}/details/${id}`),
-    enabled: open && allowed,
+    enabled: open,
     gcTime: 0,
     retry: false,
   });
-  if (!allowed) return null;
   const data = request.data?.request;
   const usage = request.data?.usage;
   return <details className="text-muted-foreground text-xs" onToggle={(e) => setOpen(e.currentTarget.open)}>

@@ -27,12 +27,13 @@ sealed class MediaGenerationProviderSetting {
      */
     open fun downloadHeaders(url: String): Map<String, String> = emptyMap()
 
-    // 密钥只发给 baseUrl 所在的站点，结果地址指向别处时原样下载
-    protected fun sameOriginBearer(url: String): Map<String, String> {
+    protected fun bearerForDownload(url: String, downloadOrigin: String): Map<String, String> {
         val target = url.toHttpUrlOrNull() ?: return emptyMap()
-        val base = baseUrl.toHttpUrlOrNull() ?: return emptyMap()
-        if (target.scheme != base.scheme || target.host != base.host || target.port != base.port) return emptyMap()
-        return mapOf("Authorization" to "Bearer $apiKey")
+        val authorized = listOf(baseUrl, downloadOrigin).any { address ->
+            val origin = address.toHttpUrlOrNull() ?: return@any false
+            target.scheme == origin.scheme && target.host == origin.host && target.port == origin.port
+        }
+        return if (authorized) mapOf("Authorization" to "Bearer $apiKey") else emptyMap()
     }
 
     abstract fun copyProvider(
@@ -168,12 +169,13 @@ sealed class MediaGenerationProviderSetting {
         override val models: List<MediaGenerationModel> = listOf(
             MediaGenerationModel(modelId = "MiniMax-H3", kind = MediaKind.VIDEO),
         ),
+        val downloadOrigin: String = "",
     ) : MediaGenerationProviderSetting() {
         override val supportedKinds: Set<MediaKind>
             get() = setOf(MediaKind.VIDEO)
 
         // 官方结果是带签名的直链（不同源），中转站可能把视频放在自己需要鉴权的接口后面
-        override fun downloadHeaders(url: String): Map<String, String> = sameOriginBearer(url)
+        override fun downloadHeaders(url: String): Map<String, String> = bearerForDownload(url, downloadOrigin)
 
         override fun copyProvider(
             id: Uuid,
@@ -204,11 +206,12 @@ sealed class MediaGenerationProviderSetting {
             MediaGenerationModel(modelId = "openai/gpt-image-2.5-flare", kind = MediaKind.IMAGE),
             MediaGenerationModel(modelId = "google/veo-3.1", kind = MediaKind.VIDEO),
         ),
+        val downloadOrigin: String = "",
     ) : MediaGenerationProviderSetting() {
         override val supportedKinds: Set<MediaKind>
             get() = setOf(MediaKind.IMAGE, MediaKind.VIDEO)
 
-        override fun downloadHeaders(url: String): Map<String, String> = sameOriginBearer(url)
+        override fun downloadHeaders(url: String): Map<String, String> = bearerForDownload(url, downloadOrigin)
 
         override fun copyProvider(
             id: Uuid,

@@ -472,15 +472,15 @@ internal fun resolveCockpitSubtitleParts(
     cli: ConversationCliSession?,
     selectedAgent: CliAgent?,
     pureChatLabel: String,
-    nativeAlignedLabel: String,
+    sharedProfileLabel: String,
     liveOrInstallLabel: String?,
 ): List<String> {
     if (remoteWorkspace || workspaceId == null) return emptyList()
     val hasActiveAgent = cli != null && selectedAgent != null
     if (usesSharedWorkspace) {
-        val nativeTag = nativeAlignedLabel.takeIf { hasActiveAgent && selectedAgent.id == CliAgent.AGY }
+        val profileTag = sharedProfileLabel.takeIf { hasActiveAgent && selectedAgent.id == CliAgent.AGY }
         val statusTag = liveOrInstallLabel?.takeIf { hasActiveAgent && it.isNotBlank() }
-        return listOfNotNull(pureChatLabel, nativeTag, statusTag)
+        return listOfNotNull(pureChatLabel, profileTag, statusTag)
     }
     val statusTag = liveOrInstallLabel?.takeIf { hasActiveAgent && it.isNotBlank() }
     return listOfNotNull(workspaceName?.takeIf { it.isNotBlank() }, statusTag)
@@ -887,7 +887,9 @@ internal fun CliSessionSheet(
     val face = LocalFinishes.current
     val colors = MaterialTheme.colorScheme
     val pureChatLabel = stringResource(R.string.cli_pure_chat_short)
-    val nativeAlignedLabel = stringResource(R.string.cli_agy_mode_native_short)
+    val sharedProfileLabel = stringResource(
+        if (cli?.profileMode == AgyProfileMode.RAW_AGY) R.string.cli_agy_mode_raw else R.string.cli_agy_mode_native_short,
+    )
 
     val liveOrInstallLabel: String? = selected?.let { agent ->
         when {
@@ -1042,7 +1044,7 @@ internal fun CliSessionSheet(
                         cli = cli,
                         selectedAgent = selected,
                         pureChatLabel = pureChatLabel,
-                        nativeAlignedLabel = nativeAlignedLabel,
+                        sharedProfileLabel = sharedProfileLabel,
                         liveOrInstallLabel = liveOrInstallLabel,
                     )
                     Row(
@@ -1277,75 +1279,73 @@ internal fun CliSessionSheet(
                             }
 
                             if (selected.id == CliAgent.AGY && workspaceId != null) {
-                                if (!usesSharedWorkspace) {
-                                    val effectiveAgyMode = agyProfileStore.resolveEffectiveMode(
-                                        cliSession = cli,
-                                        guardConfig = guardConfig,
-                                        usesSharedWorkspace = false,
+                                val effectiveAgyMode = agyProfileStore.resolveEffectiveMode(
+                                    cliSession = cli,
+                                    guardConfig = guardConfig,
+                                    usesSharedWorkspace = usesSharedWorkspace,
+                                )
+                                formItem(
+                                    headlineContent = { Text(stringResource(R.string.cli_agy_profile_mode)) },
+                                ) {
+                                    CliAgyModeSelector(
+                                        effectiveMode = effectiveAgyMode,
+                                        workspaceAgentsAvailable = wsMainAgents.isNotEmpty(),
+                                        onSelectMode = { mode ->
+                                            onProfileMode(mode)
+                                            if (mode == AgyProfileMode.WORKSPACE_AGENT && cli.workspaceAgentName.isNullOrBlank()) {
+                                                wsMainAgents.firstOrNull()?.name?.let(onWorkspaceAgent)
+                                            }
+                                        },
                                     )
-                                    formItem(
-                                        headlineContent = { Text(stringResource(R.string.cli_agy_profile_mode)) },
-                                    ) {
-                                        CliAgyModeSelector(
-                                            effectiveMode = effectiveAgyMode,
-                                            workspaceAgentsAvailable = wsMainAgents.isNotEmpty(),
-                                            onSelectMode = { mode ->
-                                                onProfileMode(mode)
-                                                if (mode == AgyProfileMode.WORKSPACE_AGENT && cli.workspaceAgentName.isNullOrBlank()) {
-                                                    wsMainAgents.firstOrNull()?.name?.let(onWorkspaceAgent)
-                                                }
-                                            },
-                                        )
-                                    }
-                                    if (effectiveAgyMode == AgyProfileMode.WORKSPACE_AGENT) {
-                                        if (wsMainAgents.isEmpty()) {
-                                            formItem {
-                                                Text(
-                                                    text = stringResource(R.string.cli_agy_workspace_agent_none),
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    color = colors.onSurfaceVariant,
-                                                )
+                                }
+                                if (effectiveAgyMode == AgyProfileMode.WORKSPACE_AGENT) {
+                                    if (wsMainAgents.isEmpty()) {
+                                        formItem {
+                                            Text(
+                                                text = stringResource(R.string.cli_agy_workspace_agent_none),
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = colors.onSurfaceVariant,
+                                            )
+                                        }
+                                    } else {
+                                        val singleAgent = wsMainAgents.singleOrNull()
+                                        val singleMatchesCurrent = singleAgent != null && (
+                                            cli.workspaceAgentName.isNullOrBlank() ||
+                                                cli.workspaceAgentName.equals(singleAgent.name, ignoreCase = true)
+                                            )
+                                        if (singleMatchesCurrent) {
+                                            item(
+                                                trailingContent = { CardGroupValue(singleAgent.name) },
+                                            ) {
+                                                Text(stringResource(R.string.cli_agy_workspace_agent))
                                             }
                                         } else {
-                                            val singleAgent = wsMainAgents.singleOrNull()
-                                            val singleMatchesCurrent = singleAgent != null && (
-                                                cli.workspaceAgentName.isNullOrBlank() ||
-                                                    cli.workspaceAgentName.equals(singleAgent.name, ignoreCase = true)
-                                                )
-                                            if (singleMatchesCurrent) {
-                                                item(
-                                                    trailingContent = { CardGroupValue(singleAgent.name) },
+                                            formItem(
+                                                headlineContent = { Text(stringResource(R.string.cli_agy_workspace_agent)) },
+                                            ) {
+                                                val selectedWsName = cli.workspaceAgentName ?: wsMainAgents.firstOrNull()?.name
+                                                FlowRow(
+                                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                    verticalArrangement = Arrangement.spacedBy(5.dp),
                                                 ) {
-                                                    Text(stringResource(R.string.cli_agy_workspace_agent))
-                                                }
-                                            } else {
-                                                formItem(
-                                                    headlineContent = { Text(stringResource(R.string.cli_agy_workspace_agent)) },
-                                                ) {
-                                                    val selectedWsName = cli.workspaceAgentName ?: wsMainAgents.firstOrNull()?.name
-                                                    FlowRow(
-                                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                                        verticalArrangement = Arrangement.spacedBy(5.dp),
-                                                    ) {
-                                                        wsMainAgents.forEach { desc ->
-                                                            CliChoiceChip(
-                                                                label = desc.name,
-                                                                selected = desc.name.equals(selectedWsName, ignoreCase = true),
-                                                                onClick = { onWorkspaceAgent(desc.name) },
-                                                            )
-                                                        }
+                                                    wsMainAgents.forEach { desc ->
+                                                        CliChoiceChip(
+                                                            label = desc.name,
+                                                            selected = desc.name.equals(selectedWsName, ignoreCase = true),
+                                                            onClick = { onWorkspaceAgent(desc.name) },
+                                                        )
                                                     }
                                                 }
                                             }
-                                            switchItem(
-                                                checked = cli.replaceWorkspaceAgentBody,
-                                                onCheckedChange = onReplaceWorkspaceAgentBody,
-                                                supportingContent = {
-                                                    Text(stringResource(R.string.cli_agy_replace_body_desc))
-                                                },
-                                            ) {
-                                                Text(stringResource(R.string.cli_agy_replace_body))
-                                            }
+                                        }
+                                        switchItem(
+                                            checked = cli.replaceWorkspaceAgentBody,
+                                            onCheckedChange = onReplaceWorkspaceAgentBody,
+                                            supportingContent = {
+                                                Text(stringResource(R.string.cli_agy_replace_body_desc))
+                                            },
+                                        ) {
+                                            Text(stringResource(R.string.cli_agy_replace_body))
                                         }
                                     }
                                 }

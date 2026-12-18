@@ -37,6 +37,7 @@ import me.rerere.rikkihub.ui.context.LocalASRState
 import me.rerere.rikkihub.ui.context.LocalTablet
 import me.rerere.rikkihub.ui.pages.notes.NotePaste
 import me.rerere.rikkihub.data.files.FilesManager
+import me.rerere.rikkihub.data.files.extractUploadRelativePath
 import me.rerere.rikkihub.data.model.CollaborationMode
 import me.rerere.rikkihub.data.model.Conversation
 import me.rerere.rikkihub.data.repository.ConversationRepository
@@ -44,12 +45,25 @@ import me.rerere.rikkihub.ui.hooks.ChatInputState
 import kotlin.uuid.Uuid
 
 internal suspend fun FilesManager.maintainDraftLeases(attachments: () -> List<String>) {
-    snapshotFlow(attachments).collectLatest { urls ->
-        if (urls.isEmpty()) return@collectLatest
-        while (true) {
-            runCatching { renewUploadLeases(urls) }
-            delay(3 * 60 * 1000L)
+    val owner = "app:${Uuid.random()}"
+    try {
+        snapshotFlow(attachments).collectLatest { urls ->
+            // Android may return a local attachment before its managed file row is committed.
+            val paths = urls.mapNotNull(::extractUploadRelativePath).toSet()
+            if (paths.isEmpty()) {
+                attachmentLeases.releaseExcept(owner, emptySet())
+                return@collectLatest
+            }
+            while (true) {
+                attachmentLeases.withLeaseLock {
+                    paths.forEach { attachmentLeases.renew(it, owner = owner) }
+                    attachmentLeases.releaseExcept(owner, paths)
+                }
+                delay(3 * 60 * 1000L)
+            }
         }
+    } finally {
+        attachmentLeases.releaseExcept(owner, emptySet())
     }
 }
 

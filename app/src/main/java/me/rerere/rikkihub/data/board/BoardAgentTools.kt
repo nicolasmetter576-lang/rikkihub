@@ -404,7 +404,7 @@ internal object BoardAgentTools {
                     putJsonObject("entities") {
                         put("type", "array")
                         putJsonObject("items") { put("type", "object") }
-                        put("description", "实体补丁数组，每项必须有 id；设 delete:true 删除该实体。avatar 填 asset:<名称>，或 base64 图片 data URI（会自动存成看板图片）。")
+                        put("description", "实体补丁数组，每项必须有 id；设 delete:true 删除该实体。avatar 填 asset:<名称>、HTTP(S) 图片地址或 base64 图片 data URI（会自动存成看板图片）。")
                     }
                 },
                 required = listOf("entities"),
@@ -476,8 +476,8 @@ internal object BoardAgentTools {
                             "avatar" -> {
                                 val rawAvatar = (v as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim().orEmpty()
                                 val dataUri = SAFE_AVATAR_DATA_URI.matchEntire(rawAvatar)
-                                if (rawAvatar.isNotEmpty() && !rawAvatar.startsWith("asset:") && dataUri == null) {
-                                    throw BoardOpException("entities[$idx] 的 avatar 只能是 asset:<名称> 或 base64 图片 data URI")
+                                if (rawAvatar.isNotEmpty() && !rawAvatar.startsWith("asset:") && dataUri == null && !BoardIdentifiers.isWebImage(rawAvatar)) {
+                                    throw BoardOpException("entities[$idx] 的 avatar 需为 asset:<名称>、HTTP(S) 图片地址或 base64 图片 data URI")
                                 }
                                 if (dataUri != null) {
                                     // Kept as a board image at full quality; state, revisions and prompts carry only its name.

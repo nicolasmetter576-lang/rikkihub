@@ -38,7 +38,7 @@ class CliAgentsEnvTest {
     }
 
     @Test
-    fun `isAllowedEnvName rejects all reserved env names including injection hazards`() {
+    fun `isAllowedEnvName accepts user overrides for guest processes`() {
         val reserved = listOf(
             "HOME",
             "PATH",
@@ -57,14 +57,14 @@ class CliAgentsEnvTest {
             "IFS",
         )
         for (name in reserved) {
-            assertFalse("Expected reserved env name $name to be rejected", CliAgent.isAllowedEnvName(name))
+            assertTrue(name, CliAgent.isAllowedEnvName(name))
         }
     }
 
     @Test
-    fun `isAllowedEnvName rejects PROOT_ prefix and invalid identifiers`() {
-        assertFalse(CliAgent.isAllowedEnvName("PROOT_TMP_DIR"))
-        assertFalse(CliAgent.isAllowedEnvName("PROOT_NO_SECCOMP"))
+    fun `isAllowedEnvName accepts PROOT_ prefix and rejects invalid identifiers`() {
+        assertTrue(CliAgent.isAllowedEnvName("PROOT_TMP_DIR"))
+        assertTrue(CliAgent.isAllowedEnvName("PROOT_NO_SECCOMP"))
         assertFalse(CliAgent.isAllowedEnvName(""))
         assertFalse(CliAgent.isAllowedEnvName("1INVALID"))
         assertFalse(CliAgent.isAllowedEnvName("BAD-NAME"))

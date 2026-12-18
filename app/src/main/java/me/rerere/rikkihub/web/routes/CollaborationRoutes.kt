@@ -43,9 +43,6 @@ import me.rerere.rikkihub.web.BadRequestException
 import me.rerere.rikkihub.web.ConflictException
 import me.rerere.rikkihub.web.ForbiddenException
 import me.rerere.rikkihub.web.NotFoundException
-import me.rerere.rikkihub.web.WebAuthConfig
-import me.rerere.rikkihub.web.WebCliControlForbiddenException
-import me.rerere.rikkihub.web.canAccessConversationDetails
 import java.util.UUID
 import kotlin.uuid.Uuid
 
@@ -70,9 +67,6 @@ private data class CollaborationEdit(val config: CollaborationConfig?, val expec
 private val legacyCollaborationFields = setOf(
     "mode", "fusionSpecialistId", "stewardModelId", "mainAware", "autoFollow", "enabledSpecialistIds", "instructions",
 )
-
-private fun CollaborationConfig.workOptions() =
-    JsonInstant.encodeToJsonElement(CollaborationConfig.serializer(), this).jsonObject - legacyCollaborationFields
 
 // Older web clients post a complete pre-task configuration, including their compare-and-set
 // snapshot. Fill only the newer fields they cannot represent, preserving explicit values.
@@ -105,7 +99,6 @@ internal fun Route.collaborationRoutes(
     settings: SettingsStore,
     conversations: ConversationRepository,
     workspaces: WorkspaceRepository? = null,
-    authConfigProvider: (() -> WebAuthConfig)? = null,
 ) {
     fun assistant(id: Uuid): Assistant {
         if (CreatorAssistantDefinition.isCreator(id)) throw ForbiddenException("Collaboration unavailable for creator")
@@ -174,10 +167,6 @@ internal fun Route.collaborationRoutes(
                 ) {
                     throw ConflictException("Collaboration settings changed")
                 }
-                if ((request.config ?: current.inherited).workOptions() != current.effective.workOptions()) {
-                    val config = authConfigProvider?.invoke() ?: throw WebCliControlForbiddenException()
-                    if (!call.canAccessConversationDetails(config)) throw WebCliControlForbiddenException()
-                }
                 try {
                     if (source == null) settings.updateAssistantCollaboration(id, request.config, owner)
                     else chat.updateConversationCollaboration(id, request.config, source)
@@ -233,11 +222,9 @@ private suspend fun ApplicationCall.subagentEdit(): SubagentEdit = try {
 internal fun Route.subagentRoutes(
     chat: ChatService,
     conversations: ConversationRepository,
-    canAccess: ApplicationCall.() -> Boolean,
 ) {
     for (scope in listOf("assistants", "conversations")) {
         suspend fun ApplicationCall.respondSubagents(edit: SubagentEdit?) {
-            if (!canAccess()) throw ForbiddenException("Subagent settings unavailable")
             val id = parameters["id"].toUuid()
             val chatId = id.takeIf { scope == "conversations" }
             val owner = if (chatId == null) id else {
@@ -257,16 +244,12 @@ internal fun Route.subagentRoutes(
             } catch (_: IllegalArgumentException) {
                 throw BadRequestException("Subagent action unavailable")
             }
-            if (!canAccess()) throw ForbiddenException("Subagent settings unavailable")
             response.header(HttpHeaders.CacheControl, "private, no-store")
             respond(WebSubagents(state, generating))
         }
         route("/$scope/{id}/collaboration/subagents") {
             get { call.respondSubagents(null) }
-            put {
-                if (!call.canAccess()) throw ForbiddenException("Subagent settings unavailable")
-                call.respondSubagents(call.subagentEdit())
-            }
+            put { call.respondSubagents(call.subagentEdit()) }
         }
     }
 }

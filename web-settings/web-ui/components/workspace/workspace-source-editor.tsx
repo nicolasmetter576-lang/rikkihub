@@ -182,7 +182,7 @@ export function WorkspaceSourceEditor({
     ? branches.data?.branches.find(branch => branch.path === workspaceFile.path)?.chapterPath
     : workspaceFile?.path;
   const chapter = chapterPath ? book.data?.items.find(item => item.type === "chapter" && item.path === chapterPath) : undefined;
-  // 定稿锁：整章锁定时只读（解锁只在 App 里）；段落锁画竖条，挡住会改到它的推敲、再造、节拍换稿
+  // 定稿锁：整章锁定时只读；段落锁画竖条，挡住会改到它的推敲、再造、节拍换稿
   const queryClient = useQueryClient();
   const locksKey = ["workspaces", bookWorkspaceId, "book", "locks", workspaceFile?.path ?? ""] as const;
   const fileLocks = useQuery({
@@ -472,8 +472,9 @@ export function WorkspaceSourceEditor({
   };
   // 网页端可以加锁（记“来自网页端”）；对着磁盘上的稿子，选中的文字还没保存时服务端拒绝
   const lockMutation = useMutation({
-    mutationFn: async (kind: "chapter" | "passages") => {
+    mutationFn: async (kind: "chapter" | "passages" | "unlock" | string[]) => {
       const path = workspaceFile?.path ?? "";
+      if (kind === "unlock" || Array.isArray(kind)) return bookApi.unlock(bookWorkspaceId, path, kind === "unlock" ? "chapter" : kind);
       const current = await bookApi.fileLocks(bookWorkspaceId, path);
       if (kind === "chapter") return bookApi.lockChapter(bookWorkspaceId, path, current.revision ?? "");
       const view = viewRef.current;
@@ -552,7 +553,7 @@ export function WorkspaceSourceEditor({
       </DropdownMenuTrigger>
       <DropdownMenuContent align="start" onCloseAutoFocus={event => { event.preventDefault(); viewRef.current?.focus(); }}>
         {chapterLocked ? (
-          <DropdownMenuItem disabled>{t("book.lock.unlock_in_app")}</DropdownMenuItem>
+          <DropdownMenuItem onSelect={() => lockMutation.mutate("unlock")}>{t("book.lock.unlock")}</DropdownMenuItem>
         ) : (
           <>
             <DropdownMenuItem onSelect={() => lockMutation.mutate("chapter")}>{t("book.lock.lock_chapter")}</DropdownMenuItem>
@@ -566,6 +567,16 @@ export function WorkspaceSourceEditor({
             ) : null}
           </>
         )}
+        {fileLocks.data?.passages.map((passage, index) => (
+          <DropdownMenuItem key={passage.id} onSelect={() => lockMutation.mutate([passage.id])}>
+            {t("book.lock.unlock_passage", { index: index + 1, text: passage.head })}
+          </DropdownMenuItem>
+        ))}
+        {fileLocks.data && fileLocks.data.passages.length > 1 ? (
+          <DropdownMenuItem onSelect={() => lockMutation.mutate(fileLocks.data.passages.map(p => p.id))}>
+            {t("book.lock.unlock_all")}
+          </DropdownMenuItem>
+        ) : null}
       </DropdownMenuContent>
     </DropdownMenu>
   ) : null;

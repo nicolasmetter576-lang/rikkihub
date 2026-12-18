@@ -143,24 +143,11 @@ fun Route.workspaceRoutes(
     envSetupService: me.rerere.rikkihub.data.workspace.WorkspaceEnvSetupService? = null,
     // 转为本地 / 同步回电脑 / 重新连接（App/Web 共用的服务级任务）；null 时不挂这些路由
     localConversion: me.rerere.rikkihub.data.workspace.WorkspaceLocalConversion? = null,
-    authConfigProvider: (() -> me.rerere.rikkihub.web.WebAuthConfig)? = null,
 ) {
     // (workspaceId / runtimeKey, area) 粒度互斥: 序列化单删/批删/归档（共享 LINUX 区按 runtimeKey 串行）
     val fileOpLocks = WorkspaceFileOperationLocks()
     // 归档是重 IO, 全局并发许可, 超额立即 429 不排队
     val archivePermits = WorkspaceArchivePermits()
-
-    fun resolveAuthConfig(): me.rerere.rikkihub.web.WebAuthConfig = authConfigProvider?.invoke() ?: run {
-        val current = settingsStore.settingsFlow.value
-        me.rerere.rikkihub.web.WebAuthConfig(
-            jwtEnabled = current.webServerJwtEnabled,
-            accessPassword = current.webServerAccessPassword,
-            requireHttps = current.webServerHttpsEnabled,
-            localhostOnly = false,
-        )
-    }
-
-    fun requireCliControl() = me.rerere.rikkihub.web.requireCliControlAllowed(resolveAuthConfig())
 
     fun sharedRuntimeManager() = workspaceRepository.sharedRuntimeManager()
 
@@ -238,7 +225,6 @@ fun Route.workspaceRoutes(
         }
 
         post("/install") {
-            requireCliControl()
             val svc = rootfsInstallService ?: throw BadRequestException("Rootfs install service is unavailable")
             val rt = sharedRuntimeManager() ?: throw BadRequestException("Shared runtime manager is unavailable")
             val bodyText = call.receiveText()
@@ -277,7 +263,6 @@ fun Route.workspaceRoutes(
         }
 
         delete("/install") {
-            requireCliControl()
             val svc = rootfsInstallService ?: throw BadRequestException("Rootfs install service is unavailable")
             svc.cancelShared()
             svc.dismissShared()
@@ -285,7 +270,6 @@ fun Route.workspaceRoutes(
         }
 
         delete {
-            requireCliControl()
             val rt = sharedRuntimeManager() ?: throw BadRequestException("Shared runtime manager is unavailable")
             rootfsInstallService?.cancelShared()
             try {
@@ -297,7 +281,6 @@ fun Route.workspaceRoutes(
         }
 
         post("/promote") {
-            requireCliControl()
             val rt = sharedRuntimeManager() ?: throw BadRequestException("Shared runtime manager is unavailable")
             val req = call.receive<me.rerere.rikkihub.web.dto.SharedRuntimePromoteRequest>()
             try {
@@ -313,7 +296,6 @@ fun Route.workspaceRoutes(
         }
 
         put("/settings") {
-            requireCliControl()
             val rt = sharedRuntimeManager() ?: throw BadRequestException("Shared runtime manager is unavailable")
             val req = call.receive<me.rerere.rikkihub.web.dto.SharedRuntimeSettingsRequest>()
             val mirror = parseMirrorOrNull(req.mirror)
@@ -326,7 +308,6 @@ fun Route.workspaceRoutes(
         }
 
         post("/clean-cache") {
-            requireCliControl()
             val rt = sharedRuntimeManager() ?: throw BadRequestException("Shared runtime manager is unavailable")
             val req = runCatching { call.receive<me.rerere.rikkihub.web.dto.SharedRuntimeCleanCacheRequest>() }
                 .getOrDefault(me.rerere.rikkihub.web.dto.SharedRuntimeCleanCacheRequest())
@@ -353,7 +334,6 @@ fun Route.workspaceRoutes(
         }
 
         post("/env-setup") {
-            requireCliControl()
             val svc = envSetupService ?: throw BadRequestException("Env setup service is unavailable")
             val req = call.receive<me.rerere.rikkihub.web.dto.EnvSetupStartRequest>()
             val items = req.components.mapNotNull { id ->
@@ -376,7 +356,6 @@ fun Route.workspaceRoutes(
         }
 
         delete("/env-setup") {
-            requireCliControl()
             val svc = envSetupService ?: throw BadRequestException("Env setup service is unavailable")
             svc.cancel(me.rerere.rikkihub.data.workspace.WorkspaceRuntimeIds.RUNTIME_KEY_SHARED)
             svc.dismissShared()
@@ -384,7 +363,6 @@ fun Route.workspaceRoutes(
         }
 
         post("/terminal/sessions") {
-            requireCliControl()
             val cols = call.request.queryParameters["cols"]?.toIntOrNull() ?: 80
             val rows = call.request.queryParameters["rows"]?.toIntOrNull() ?: 24
             val session = try {
@@ -767,7 +745,6 @@ fun Route.workspaceRoutes(
         }
 
         post("/{id}/runtime-mode") {
-            requireCliControl()
             val id = call.parameters["id"] ?: throw BadRequestException("Missing workspace id")
             requireWorkspace(workspaceRepository, id)
             val rt = sharedRuntimeManager() ?: throw BadRequestException("Shared runtime manager is unavailable")
@@ -804,7 +781,6 @@ fun Route.workspaceRoutes(
                 call.respond(buildEnvSetupDto(key, checked))
             }
             post("/{id}/env-setup") {
-                requireCliControl()
                 val id = call.parameters["id"] ?: throw BadRequestException("Missing workspace id")
                 val ws = requireWorkspace(workspaceRepository, id)
                 if (ws.remoteEnabled) throw BadRequestException("Local environment setup is not supported for remote SSH workspaces")
@@ -829,7 +805,6 @@ fun Route.workspaceRoutes(
                 call.respond(HttpStatusCode.Accepted, buildEnvSetupDto(key))
             }
             delete("/{id}/env-setup") {
-                requireCliControl()
                 val id = call.parameters["id"] ?: throw BadRequestException("Missing workspace id")
                 val ws = requireWorkspace(workspaceRepository, id)
                 val key = if (ws.isSharedRuntime) me.rerere.rikkihub.data.workspace.WorkspaceRuntimeIds.RUNTIME_KEY_SHARED else id
@@ -924,7 +899,7 @@ fun Route.workspaceRoutes(
             }
             val request = readWorkspaceDirectoryRequest(call)
             if (request.exclusive && area != WorkspaceStorageArea.FILES) {
-                throw BadRequestException("Linux files are read-only")
+                throw BadRequestException("Exclusive directory creation requires the files area")
             }
             val entry = workspaceFileApiOperation {
                 if (request.exclusive) workspaceRepository.createDirectory(id, request.path)
@@ -935,9 +910,9 @@ fun Route.workspaceRoutes(
 
         get("/{id}/files/content") {
             val id = call.parameters["id"] ?: throw BadRequestException("Missing workspace id")
-            requireWorkspace(workspaceRepository, id)
+            val workspace = requireWorkspace(workspaceRepository, id)
             val area = parseArea(call.request.queryParameters["area"])
-            val path = call.request.queryParameters["path"]?.trim().orEmpty()
+            val path = call.request.queryParameters["path"].orEmpty()
             if (path.isBlank()) throw BadRequestException("Missing file path")
             val snapshot = workspaceFileApiOperation {
                 workspaceRepository.readTextSnapshotForPreview(id, area, path)
@@ -947,8 +922,9 @@ fun Route.workspaceRoutes(
                     path = path,
                     area = area.name,
                     content = snapshot.content,
-                    editable = area == WorkspaceStorageArea.FILES,
+                    editable = true,
                     revision = snapshot.revision,
+                    runtimeKey = if (area == WorkspaceStorageArea.LINUX) workspaceRepository.runtimeKeyOf(workspace) else null,
                 )
             )
         }
@@ -957,9 +933,6 @@ fun Route.workspaceRoutes(
             val id = call.parameters["id"] ?: throw BadRequestException("Missing workspace id")
             requireWorkspace(workspaceRepository, id)
             val area = parseArea(call.request.queryParameters["area"])
-            if (area != WorkspaceStorageArea.FILES) {
-                throw BadRequestException("Linux files are read-only")
-            }
             // Do not silently rewrite a requested creation name (including whitespace).
             val path = call.request.queryParameters["path"].orEmpty()
             if (path.isBlank()) throw BadRequestException("Missing file path")
@@ -968,10 +941,13 @@ fun Route.workspaceRoutes(
                 if (request.expectedRevision != null) {
                     // 带版本号的保存是用户在网页编辑器里写的：段落锁跟着走（整章锁仍然挡住）
                     val saved = withContext(BookHistory.sourceElement(HistorySource.Manual)) {
-                        workspaceRepository.writeTextWithRevision(id, path, request.content, request.expectedRevision)
+                        workspaceRepository.writeTextWithRevision(
+                            id, path, request.content, request.expectedRevision, area, call.request.queryParameters["runtimeKey"],
+                        )
                     }
                     saved.entry.toDto().copy(revision = saved.revision)
                 } else {
+                    if (area == WorkspaceStorageArea.LINUX) throw BadRequestException("Missing file revision")
                     // Legacy clients/tools retain the explicit old overwrite contract.
                     workspaceRepository.writeText(id, path, request.content, request.overwrite).toDto()
                 }
@@ -1094,7 +1070,7 @@ fun Route.workspaceRoutes(
             requireWorkspace(workspaceRepository, id)
             val area = parseArea(call.request.queryParameters["area"])
             if (area != WorkspaceStorageArea.FILES) {
-                throw BadRequestException("Linux files are read-only")
+                throw BadRequestException("Moving files requires the files area")
             }
             val request = call.receive<MoveWorkspaceFileRequest>()
             val source = request.source.trim()

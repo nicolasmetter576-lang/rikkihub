@@ -157,7 +157,7 @@ test("isSafeLightboxSrc and isSafeExternalUrl block SVG data URIs and non-http p
     isSafeLightboxSrc("data:image/svg+xml;base64,PHN2Zz48c2NyaXB0Lz48L3N2Zz4=", "conv-1", "board-1"),
     null,
   );
-  assert.equal(isSafeLightboxSrc("https://evil.example/img.png", "conv-1", "board-1"), null);
+  assert.equal(isSafeLightboxSrc("https://cdn.example/img.png", "conv-1", "board-1")?.kind, "remote");
 
   assert.equal(isSafeExternalUrl("https://example.com/path?q=1"), "https://example.com/path?q=1");
   assert.equal(isSafeExternalUrl("http://localhost:8080"), "http://localhost:8080/");

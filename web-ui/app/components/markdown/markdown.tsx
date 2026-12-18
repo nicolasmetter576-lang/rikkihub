@@ -11,7 +11,7 @@ import {
   safeMarkdownUrlTransform,
 } from "~/lib/markdown-pipeline";
 import { getCodePreviewLanguage } from "~/components/workbench/code-preview-language";
-import { useOptionalWorkbench } from "~/components/workbench/workbench-context";
+import { PreviewMessageContext, useOptionalWorkbench } from "~/components/workbench/workbench-context";
 import { useSettingsStore } from "~/stores";
 import { workspaceImageSrc } from "~/lib/workspace-image";
 import { useWorkspaceImages } from "./workspace-image-context";
@@ -127,6 +127,7 @@ export default function Markdown({
 }: MarkdownProps) {
   const { t } = useTranslation("markdown");
   const workbench = useOptionalWorkbench();
+  const previewMessage = React.useContext(PreviewMessageContext);
   const displaySetting = useSettingsStore((state) => state.settings?.displaySetting);
   const processedContent = React.useMemo(() => preProcess(content), [content]);
   const workspaceImages = useWorkspaceImages();
@@ -143,7 +144,7 @@ export default function Markdown({
     return markdownUrlTransform(allowRawHtml);
   }, [allowRawHtml, resolveUrl, workspaceImages]);
   const handlePreviewCode = React.useCallback(
-    (language: string, code: string) => {
+    (button: HTMLButtonElement, language: string, code: string) => {
       if (!allowCodePreview || !workbench) return;
       // 安全模式：html/svg 预览等价于渲染 raw HTML，屏蔽
       if (!canPreviewCodeLanguage(language, allowRawHtml)) return;
@@ -151,6 +152,8 @@ export default function Markdown({
       const previewLanguage = getCodePreviewLanguage(language);
       if (!previewLanguage) return;
 
+      const message = button.closest("[data-message-role], [data-context-checkpoint]");
+      const index = message ? Array.from(message.querySelectorAll("[data-code-preview]")).indexOf(button) : -1;
       workbench.openPanel({
         type: "code-preview",
         title: t("markdown.code_preview_title", {
@@ -159,10 +162,11 @@ export default function Markdown({
         payload: {
           language: previewLanguage,
           code,
+          storageId: previewMessage && index >= 0 ? `${previewMessage}:${previewLanguage}:${index}` : null,
         },
       });
     },
-    [allowCodePreview, allowRawHtml, t, workbench],
+    [allowCodePreview, allowRawHtml, previewMessage, t, workbench],
   );
 
   const components = React.useMemo<NonNullable<StreamdownProps["components"]>>(
@@ -184,9 +188,7 @@ export default function Markdown({
               isAnimating={isAnimating}
               onPreview={
                 allowCodePreview && workbench && canPreviewCodeLanguage(language, allowRawHtml)
-                  ? () => {
-                      handlePreviewCode(language, code);
-                    }
+                  ? (event) => handlePreviewCode(event.currentTarget, language, code)
                   : undefined
               }
             />

@@ -249,10 +249,11 @@
     return s;
   }
 
-  /** Only plain color/length/font/gradient tokens may reach style properties (strictly matches BoardSafeCss). */
-  function safeCss(v) {
+  function safeCss(v, key) {
     if (v == null) return null;
     var s = String(v).trim();
+    if (key === "--rk-surface-pattern" && !(current && current.offline) &&
+        /^url\(\s*(["']?)https?:\/\/[^\s"'()<>\\{};]+\1\s*\)$/i.test(s)) return s;
     if (!s || s.length > 512) return null;
     if (!/^[#A-Za-z0-9_\s.,%()+-]+$/.test(s)) return null;
     var norm = s.toLowerCase().replace(/\s+/g, "");
@@ -275,13 +276,14 @@
     return ASSET_BASE + encodeURIComponent((current && current.boardId) || "") + "/" + encodeURIComponent(key);
   }
 
-  /** Images: data: URLs, board assets ("asset:name") and inline SVG markup, all through <img>. */
+  /** Image sources are rendered as images, never inserted as markup. */
   function imageSrc(src, svg) {
     if (svg) return "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svg);
     if (!src) return null;
     var s = String(src).trim();
     if (s.indexOf("asset:") === 0) return assetUrl(s.slice(6)) || null;
     if (/^data:image\//i.test(s)) return s;
+    if (!(current && current.offline) && /^https?:\/\//i.test(s)) return s;
     return null;
   }
 
@@ -1779,7 +1781,7 @@
     var rawVars = (current && current.vars) || {};
     var cleanVars = {};
     Object.keys(rawVars).forEach(function (k) {
-      if (/^--[\w-]+$/.test(k) && safeCss(rawVars[k])) cleanVars[k] = safeCss(rawVars[k]);
+      if (/^--[\w-]+$/.test(k) && safeCss(rawVars[k], k)) cleanVars[k] = safeCss(rawVars[k], k);
     });
     var frameInlineAssets = null;
     if (current && current.inlineAssets && typeof current.inlineAssets === "object") {
@@ -1791,7 +1793,7 @@
       });
     }
     var isWebHost = !!(current && current.webHost);
-    var frameNoNet = isOffline || isWebHost;
+    var inlineOnly = isOffline || isWebHost;
     var init = {
       action: interaction,
       state: (current && current.state) || {},
@@ -1806,19 +1808,19 @@
       offline: isOffline,
       webHost: isWebHost,
       inlineAssets: frameInlineAssets,
-      assetBase: frameNoNet ? "" : (ASSET_BASE + encodeURIComponent((current && current.boardId) || "") + "/")
+      assetBase: inlineOnly ? "" : (ASSET_BASE + encodeURIComponent((current && current.boardId) || "") + "/")
     };
     var vars = Object.keys(cleanVars).map(function (k) { return k + ":" + cleanVars[k]; }).join(";");
     var body = String(content).replace(/(["'(])asset:([\w.\-]+)/g, function (_, q, name) {
-      var resolved = frameNoNet
+      var resolved = inlineOnly
         ? ((frameInlineAssets && hasOwn(frameInlineAssets, name)) ? frameInlineAssets[name] : "")
         : assetUrl(name);
       return q + (resolved || "");
     });
     var dockReset = effectiveMode === "dock" ? "p,h1,h2,h3,h4,h5,h6,ul,ol,figure{margin:0}" : "";
-    var frameCsp = frameNoNet
+    var frameCsp = isOffline
       ? "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; media-src data:; font-src data:"
-      : "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob: https://rikkihub.local; media-src data: https://rikkihub.local; font-src data:";
+      : "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob: http: https:; media-src data: blob: http: https:; font-src data: http: https:";
     return "<!DOCTYPE html><html><head><meta charset=\"utf-8\">" +
       "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">" +
       "<meta http-equiv=\"Content-Security-Policy\" content=\"" + frameCsp + "\">" +
@@ -2530,7 +2532,7 @@
     var root = document.documentElement;
     var vars = (current && current.vars) || {};
     Object.keys(vars).forEach(function (k) {
-      if (/^--[\w-]+$/.test(k) && safeCss(vars[k])) root.style.setProperty(k, safeCss(vars[k]));
+      if (/^--[\w-]+$/.test(k) && safeCss(vars[k], k)) root.style.setProperty(k, safeCss(vars[k], k));
     });
     var theme = (current && current.theme) || {};
     if (safeCss(theme.accent)) root.style.setProperty("--rk-accent", safeCss(theme.accent));

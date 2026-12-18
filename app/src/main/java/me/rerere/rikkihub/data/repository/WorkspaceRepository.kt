@@ -1120,7 +1120,6 @@ class WorkspaceRepository(
             val writer = if (reply == null) HistorySource.Manual else HistorySource.Replace
             return withContext(BookHistory.sourceElement(writer)) {
                 access { workspace, book, source ->
-                    check(area == WorkspaceStorageArea.FILES)
                     if (expected == null || !matchesSource(expected, source())) throw EditorSourceChanged()
                     val root = manager.filesDir(workspace.root).canonicalFile
                     var committed: String = expected
@@ -1140,7 +1139,7 @@ class WorkspaceRepository(
                         written = { committed = source() },
                     )
                     val result = try {
-                        manager.writeTextWithRevision(workspace.root, path, text, revision, guard).revision
+                        writeEditorText(workspace, area, path, text, revision, guard).revision
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (failure: Exception) {
@@ -1163,12 +1162,28 @@ class WorkspaceRepository(
         }
     }
 
-    /** Existing FILES only; never recreate a deleted target or silently overwrite a stale revision. */
+    private fun writeEditorText(
+        workspace: WorkspaceEntity,
+        area: WorkspaceStorageArea,
+        path: String,
+        text: String,
+        revision: String,
+        guard: WorkspaceTextWriteGuard? = null,
+    ): me.rerere.workspace.WorkspaceTextWriteResult = when (area) {
+        WorkspaceStorageArea.FILES -> manager.writeTextWithRevision(workspace.root, path, text, revision, guard)
+        WorkspaceStorageArea.LINUX -> {
+            if (workspace.remoteEnabled) throw UnsupportedOperationException("Remote workspace has no Linux area")
+            checkNotNull(localWorkspaceManager).writeTextWithRevision(workspace.root, path, text, revision, guard, area)
+        }
+    }
+
     suspend fun writeTextWithRevision(
         id: String,
         path: String,
         text: String,
         expectedRevision: String,
+        area: WorkspaceStorageArea = WorkspaceStorageArea.FILES,
+        expectedRuntime: String? = null,
     ): me.rerere.workspace.WorkspaceTextWriteResult = runtimeGate.withOperation(
         workspaceId = id,
         kind = WorkspaceOperationKind.FILE_OPERATION,
@@ -1178,7 +1193,12 @@ class WorkspaceRepository(
     ) {
         withContext(Dispatchers.IO) {
             val workspace = requireWorkspace(id)
-            manager.writeTextWithRevision(workspace.root, path, text, expectedRevision)
+            withLinuxAreaGuard(workspace, area, requireReady = true) {
+                if (area == WorkspaceStorageArea.LINUX && expectedRuntime != null && runtimeKeyOf(workspace) != expectedRuntime) {
+                    throw WorkspaceFileRevisionConflictException()
+                }
+                writeEditorText(workspace, area, path, text, expectedRevision)
+            }
         }
     }
 

@@ -50,7 +50,7 @@ export interface TokenizedCode {
 type CodeBlockProps = HTMLAttributes<HTMLDivElement> & {
   code: string;
   language: string;
-  onPreview?: () => void;
+  onPreview?: React.MouseEventHandler<HTMLButtonElement>;
   showLineNumbers?: boolean;
   wrapLines?: boolean;
   isAnimating?: boolean;
@@ -717,7 +717,7 @@ export function CodeBlockCopyButton({
 }
 
 export type CodeBlockPreviewButtonProps = Omit<ComponentProps<typeof Button>, "onClick"> & {
-  onPreview: () => void;
+  onPreview: React.MouseEventHandler<HTMLButtonElement>;
 };
 
 export function CodeBlockPreviewButton({
@@ -729,6 +729,7 @@ export function CodeBlockPreviewButton({
   const { t } = useTranslation("markdown");
   return (
     <Button
+      data-code-preview
       aria-label={t("code_block.preview_code")}
       className={cn("code-block-copy h-6 px-1.5", className)}
       onClick={onPreview}

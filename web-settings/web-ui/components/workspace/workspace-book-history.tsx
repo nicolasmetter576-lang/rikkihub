@@ -1,6 +1,6 @@
 import * as React from "react";
 
-import { useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { ArrowLeft } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Link } from "react-router";
@@ -10,7 +10,7 @@ import { Button } from "~/components/ui/button";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "~/components/ui/dialog";
 import { extractErrorMessage } from "~/lib/error";
 import { ApiError } from "~/services/api";
-import { CreateNameDialog } from "@overlay/components/settings/settings-ui";
+import { ConfirmDeleteDialog, CreateNameDialog } from "@overlay/components/settings/settings-ui";
 import {
   beforeAiEdits,
   bookApi,
@@ -59,7 +59,42 @@ function useSourceLabel(conversations: Record<string, string>) {
   };
 }
 
-/** 一个文件的版本历史：列表 → 与现在比较（宽屏左右并排），取回一段或整章还原。删版本、清空只在 App 里。 */
+export function BookNoticeActions({ workspaceId, notice }: { workspaceId: string; notice: LockNotice }) {
+  const { t } = useTranslation("workspace");
+  const queryClient = useQueryClient();
+  const action = useMutation({
+    mutationFn: (kind: Parameters<typeof bookApi.resolveNotice>[2]) => bookApi.resolveNotice(workspaceId, notice.id, kind),
+    onSuccess: ({ done }, kind) => {
+      if (!done) toast.error(t(kind === "put-back" ? "book.lock.put_back_failed" : "book.lock.refresh"));
+      void queryClient.invalidateQueries({ queryKey: bookQueryKey(workspaceId) });
+    },
+    onError: (error) => toast.error(extractErrorMessage(error, t("book.lock.failed"))),
+  });
+  return (
+    <>
+      {["not_restored", "no_space", "changed", "deleted"].includes(notice.kind) && (
+        <Button size="sm" variant="outline" disabled={action.isPending} onClick={() => action.mutate("put-back")}>
+          {t("book.lock.put_back")}
+        </Button>
+      )}
+      {["not_restored", "no_space", "changed", "base_missing"].includes(notice.kind) && (
+        <Button size="sm" variant="outline" disabled={action.isPending} onClick={() => action.mutate("relock")}>
+          {t("book.lock.relock")}
+        </Button>
+      )}
+      {notice.kind === "restored" && notice.changedSha && (
+        <Button size="sm" variant="outline" disabled={action.isPending} onClick={() => action.mutate("keep")}>
+          {t("book.lock.keep")}
+        </Button>
+      )}
+      <Button size="sm" variant="ghost" disabled={action.isPending} onClick={() => action.mutate("acknowledge")}>
+        {t("book.lock.acknowledge")}
+      </Button>
+    </>
+  );
+}
+
+/** 一个文件的版本历史：列表 → 与现在比较（宽屏左右并排），取回一段或整章还原。 */
 export function WorkspaceBookHistory({
   workspaceId,
   path,
@@ -88,6 +123,7 @@ export function WorkspaceBookHistory({
   const [comparison, setComparison] = React.useState<BookHistoryComparison | null>(null);
   const [busy, setBusy] = React.useState(false);
   const [confirmRestore, setConfirmRestore] = React.useState(false);
+  const [deleting, setDeleting] = React.useState<VersionEntry | null>(null);
   const [notice, setNotice] = React.useState<LockNotice | null>(null);
   const label = useSourceLabel(history?.conversations ?? {});
 
@@ -95,6 +131,7 @@ export function WorkspaceBookHistory({
     (error: unknown) => {
       const code = error instanceof ApiError ? error.errorCode : undefined;
       if (code === "FILE_REVISION_CONFLICT") toast.error(t("book.history_conflict"));
+      else if (code === "LOCK_VERSION_IN_USE" || code === "LOCK_BRANCH_IN_USE") toast.error(t("book.history_in_use"));
       else if (code === "HISTORY_VERSION_MISSING") toast.error(t("book.history_missing"));
       else toast.error(extractErrorMessage(error, t("book.history_failed")));
     },
@@ -132,17 +169,17 @@ export function WorkspaceBookHistory({
     if (selected) compare(selected).catch(report);
   }, [selected, compare, report]);
 
-  const run = async (block: () => Promise<void>) => {
+  const run = async (block: () => Promise<void>, refreshVersion = selected) => {
     setBusy(true);
     try {
       await block();
     } catch (error) {
       report(error);
     } finally {
+      await load().catch(report);
+      if (refreshVersion) await compare(refreshVersion).catch(report);
       setBusy(false);
     }
-    await load().catch(report);
-    if (selected) await compare(selected).catch(report);
   };
 
   const entries = history ? (onlyBeforeAi ? beforeAiEdits(history.entries, history.currentWriter) : history.entries) : [];
@@ -155,7 +192,11 @@ export function WorkspaceBookHistory({
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
             {selected ? (
-              <Button size="icon" variant="ghost" className="size-7" aria-label={t("book.history_back")} onClick={() => setSelected(null)}>
+              <Button size="icon" variant="ghost" className="size-7" aria-label={t("book.history_back")} disabled={busy} onClick={() => {
+                setSelected(null);
+                setComparison(null);
+                setConfirmRestore(false);
+              }}>
                 <ArrowLeft className="size-4" />
               </Button>
             ) : null}
@@ -173,12 +214,19 @@ export function WorkspaceBookHistory({
               {notice && comparison ? (
                 <div className="flex flex-wrap items-center gap-2 rounded-lg border bg-muted/40 px-3 py-2 text-sm" data-testid="book-history-notice">
                   <span className="min-w-0 flex-1">{t("book.lock.compare_notice")}</span>
+                  <Button variant="outline" size="sm" disabled={busy} onClick={() => run(async () => {
+                    const { done } = await bookApi.resolveNotice(workspaceId, notice.id, "relock", { path, revision: comparison.revision });
+                    if (done) {
+                      setNotice(null);
+                      void queryClient.invalidateQueries({ queryKey: bookQueryKey(workspaceId) });
+                    } else toast.error(t("book.lock.refresh"));
+                  })}>{t("book.lock.relock")}</Button>
                   <Button
                     size="sm"
                     disabled={busy}
                     onClick={() =>
                       run(async () => {
-                        const { done } = await bookApi.putBackNotice(workspaceId, notice.id, { path, revision: comparison.revision });
+                        const { done } = await bookApi.resolveNotice(workspaceId, notice.id, "put-back", { path, revision: comparison.revision });
                         if (done) {
                           setNotice(null);
                           toast.success(t("book.lock.put_back_done"));
@@ -197,6 +245,9 @@ export function WorkspaceBookHistory({
                 <p className="text-xs text-muted-foreground">
                   {t("book.history_this_version")} · {label(selected.source)} · {formatTime(selected.at)}
                 </p>
+                <Button size="sm" variant="ghost" className="text-destructive" disabled={busy} onClick={() => setDeleting(selected)}>
+                  {t("book.history_delete")}
+                </Button>
                 {!isBranchPath(path) ? (
                   <Button size="sm" variant="outline" disabled={busy} onClick={() => {
                     setForkError(null);
@@ -313,6 +364,22 @@ export function WorkspaceBookHistory({
           </DialogFooter>
         ) : null}
       </DialogContent>
+      <ConfirmDeleteDialog
+        open={deleting !== null}
+        onOpenChange={open => { if (!open) setDeleting(null); }}
+        title={t("book.history_delete")}
+        description={t("book.history_delete_confirm", { time: deleting && formatTime(deleting.at) })}
+        loading={busy}
+        onConfirm={() => run(async () => {
+          if (!deleting) return;
+          setDeleting(null);
+          await bookApi.deleteVersion(workspaceId, path, deleting);
+          setSelected(null);
+          setComparison(null);
+          setConfirmRestore(false);
+          void queryClient.invalidateQueries({ queryKey: bookQueryKey(workspaceId) });
+        }, null)}
+      />
       <CreateNameDialog
         open={fork != null && !fork.created}
         onOpenChange={(open) => { if (!open && !forking) setFork(null); }}
@@ -461,7 +528,6 @@ function DiffBlockView({ block, busy, onTakeBack }: { block: DiffBlock; busy: bo
   );
 }
 
-/** 回收站：放回原处。彻底删除、清空回收站、清空历史只在 App 里。 */
 export function WorkspaceBookTrash({
   workspaceId,
   onClose,
@@ -473,6 +539,7 @@ export function WorkspaceBookTrash({
 }) {
   const { t } = useTranslation("workspace");
   const [items, setItems] = React.useState<TrashedFile[] | null>(null);
+  const [deleting, setDeleting] = React.useState<TrashedFile | "trash" | "history" | null>(null);
   const [busy, setBusy] = React.useState(false);
   const load = React.useCallback(async () => {
     setItems((await bookApi.trash(workspaceId)).items);
@@ -480,13 +547,10 @@ export function WorkspaceBookTrash({
   React.useEffect(() => {
     load().catch((error) => toast.error(extractErrorMessage(error, t("book.history_failed"))));
   }, [load, t]);
-  const putBack = async (item: TrashedFile) => {
+  const run = async (operation: () => Promise<void>) => {
     setBusy(true);
     try {
-      const { path } = await bookApi.restoreTrashed(workspaceId, item);
-      toast.success(t("book.trash_restored", {
-        path: isBranchPath(path) ? t("book.branch.file_label", { name: branchDisplayName(path) }) : path,
-      }));
+      await operation();
       onChanged();
     } catch (error) {
       toast.error(extractErrorMessage(error, t("book.history_failed")));
@@ -520,15 +584,44 @@ export function WorkspaceBookTrash({
                         .join(" · ")}
                     </p>
                   </div>
-                  <Button size="sm" variant="ghost" disabled={busy} onClick={() => void putBack(item)}>
+                  <Button size="sm" variant="ghost" disabled={busy} onClick={() => void run(async () => {
+                    const { path } = await bookApi.restoreTrashed(workspaceId, item);
+                    toast.success(t("book.trash_restored", {
+                      path: isBranchPath(path) ? t("book.branch.file_label", { name: branchDisplayName(path) }) : path,
+                    }));
+                  })}>
                     {t("book.trash_restore")}
+                  </Button>
+                  <Button size="sm" variant="ghost" className="text-destructive" disabled={busy} onClick={() => setDeleting(item)}>
+                    {t("book.trash_delete")}
                   </Button>
                 </div>
               ))}
             </div>
           )}
         </div>
-        <p className="text-xs text-muted-foreground">{t("book.trash_app_only")}</p>
+        <DialogFooter>
+          <Button variant="outline" disabled={busy} onClick={() => setDeleting("history")}>
+            {t("book.history_clear")}
+          </Button>
+          <Button variant="outline" disabled={busy || !items?.length} onClick={() => setDeleting("trash")}>
+            {t("book.trash_clear")}
+          </Button>
+        </DialogFooter>
+        <ConfirmDeleteDialog
+          open={deleting !== null}
+          onOpenChange={open => { if (!open) setDeleting(null); }}
+          title={t(deleting === "history" ? "book.history_clear" : deleting === "trash" ? "book.trash_clear" : "book.trash_delete")}
+          description={deleting === "history" ? t("book.history_clear_confirm") : deleting === "trash"
+            ? t("book.trash_clear_confirm") : t("book.trash_delete_confirm", { path: deleting?.path })}
+          loading={busy}
+          onConfirm={() => {
+            if (!deleting) return;
+            setDeleting(null);
+            void run(() => deleting === "history" ? bookApi.clearHistory(workspaceId) : deleting === "trash"
+              ? bookApi.emptyTrash(workspaceId) : bookApi.deleteTrashed(workspaceId, deleting));
+          }}
+        />
       </DialogContent>
     </Dialog>
   );

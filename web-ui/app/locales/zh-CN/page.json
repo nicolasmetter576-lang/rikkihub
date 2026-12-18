@@ -128,7 +128,6 @@
     "readFailed": "读取失败，请刷新重试。",
     "writeFailed": "操作失败，原输入已保留。",
     "stale": "上下文已变化或预览已过期，请刷新后重试。",
-    "forbidden": "仅限本机访问，或开启 Web 密码并登录后查看完整上下文。",
     "disabled": "未开启记录",
     "paused": "此会话不记录",
     "recording": "正在记录",

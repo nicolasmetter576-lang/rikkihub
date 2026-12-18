@@ -16,13 +16,10 @@ import me.rerere.rikkihub.data.cli.AcpSessionManager
 import me.rerere.rikkihub.data.cli.AgyGuardConfig
 import me.rerere.rikkihub.data.cli.AgyGuardConfigStore
 import me.rerere.rikkihub.data.cli.WorkspaceAgentDescriptor
-import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.repository.WorkspaceRepository
 import me.rerere.rikkihub.service.ChatService
 import me.rerere.rikkihub.web.BadRequestException
 import me.rerere.rikkihub.web.NotFoundException
-import me.rerere.rikkihub.web.WebAuthConfig
-import me.rerere.rikkihub.web.requireCliControlAllowed
 
 @Serializable
 data class WorkspaceAgyGuardResponse(
@@ -36,20 +33,8 @@ data class WorkspaceAgyGuardResponse(
 fun Route.workspaceAgyGuardRoutes(
     workspaceRepository: WorkspaceRepository,
     chatService: ChatService,
-    settingsStore: SettingsStore,
     acpSessionManager: AcpSessionManager? = null,
-    authConfigProvider: (() -> WebAuthConfig)? = null,
 ) {
-    fun resolveAuthConfig(): WebAuthConfig = authConfigProvider?.invoke() ?: run {
-        val current = settingsStore.settingsFlow.value
-        WebAuthConfig(
-            jwtEnabled = current.webServerJwtEnabled,
-            accessPassword = current.webServerAccessPassword,
-            requireHttps = current.webServerHttpsEnabled,
-            localhostOnly = false,
-        )
-    }
-
     val configStore = acpSessionManager?.guardConfigStore ?: AgyGuardConfigStore()
     val profileStore = acpSessionManager?.profileStore
 
@@ -94,7 +79,6 @@ fun Route.workspaceAgyGuardRoutes(
         }
 
         put {
-            requireCliControlAllowed(resolveAuthConfig())
             val id = resolveHostId(call)
             val wsDir = requireHostDir(id)
             val body = call.receive<AgyGuardConfig>()
@@ -117,7 +101,6 @@ fun Route.workspaceAgyGuardRoutes(
         }
 
         post("/selftest") {
-            requireCliControlAllowed(resolveAuthConfig())
             val id = resolveHostId(call)
             requireHostDir(id)
             val report = chatService.runAgyGuardSelfTest(id)
@@ -132,7 +115,6 @@ fun Route.workspaceAgyGuardRoutes(
         }
 
         delete("/logs") {
-            requireCliControlAllowed(resolveAuthConfig())
             val id = resolveHostId(call)
             val wsDir = requireHostDir(id)
             withContext(Dispatchers.IO) { configStore.clearLogs(wsDir) }

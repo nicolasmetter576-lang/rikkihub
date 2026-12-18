@@ -77,10 +77,7 @@ class WorkspaceDeviceDirectoryService(
      * 受控目录浏览：列出主卷根下 [relativePath] 的直接子目录（供 App/Web 选择器；
      * 不提供任意宿主路径浏览，相对路径同样过 guard 校验）。
      *
-     * [relativePath] 空串 = 卷根第一层：列出可见子目录供继续下钻，但
-     * `Android/`（大小写不敏感）与符号链接条目不展示（防外跳/forbidden child）。
-     * 非空路径经 [resolveRelative] canonical 校验；目录不可读/条目超过
-     * [BROWSE_MAX_ENTRIES] 一律抛错，不静默截断。
+     * [relativePath] 空串 = 卷根第一层。
      */
     suspend fun browse(relativePath: String): List<WorkspaceDeviceDirectoryEntry> {
         requireAvailability()
@@ -88,17 +85,11 @@ class WorkspaceDeviceDirectoryService(
         val dir = if (relativePath.isEmpty()) root else resolveRelative(relativePath)
         val entries = dir.listFiles()
             ?: throw WorkspaceDeviceConfigException("Directory is not readable")
-        if (entries.size > BROWSE_MAX_ENTRIES) {
-            throw WorkspaceDeviceConfigException(
-                "Too many entries (${entries.size} > $BROWSE_MAX_ENTRIES)"
-            )
-        }
         return entries
             .asSequence()
             .filter { it.isDirectory }
-            // 卷根层防 Android 子树与符号链接外跳；canonical 与组件式检查互补
             .filterNot { child ->
-                child.name.equals(WorkspaceDeviceDirectoryGuard.ANDROID_DIR_NAME, ignoreCase = true) ||
+                WorkspaceDeviceDirectoryGuard.isRestricted(root.toPath().relativize(child.toPath())) ||
                     runCatching {
                         java.nio.file.Files.isSymbolicLink(child.toPath())
                     }.getOrDefault(true) ||
@@ -156,9 +147,6 @@ class WorkspaceDeviceDirectoryService(
 
     // ------------------------------------------------------------ 写操作
 
-    /**
-     * 创建连接。同工作区内 source 重复/嵌套拒绝（guard 校验）；跨工作区可共用同一目录。
-     */
     suspend fun create(
         workspaceId: String,
         alias: String,
@@ -173,16 +161,16 @@ class WorkspaceDeviceDirectoryService(
                     ?: throw WorkspaceDeviceConfigException("Workspace not found")
                 rejectIfBusy(workspaceId)
                 val current = mountDao.listByWorkspace(workspaceId)
-                validateMountSet(current + entity)
+                validateMount(current, entity, checkSource = true)
                 WorkspaceChangeSpec.structural()
             },
             publish = {
                 sessionInvalidation.closeWorkspace(workspaceId, wsRoot(workspaceId))
-                // 事务内读最新行复校验（限额/alias/嵌套/禁区 + busy 复查），
+                // 事务内读最新行复校验（alias/目录 + busy 复查），
                 // 防 prepare/publish 之间并发写漏进非法状态
                 mountDao.updateMountsInTransaction(workspaceId) { latest ->
                     rejectIfBusy(workspaceId)
-                    validateMountSet(latest + entity)
+                    validateMount(latest, entity, checkSource = true)
                     WorkspaceDeviceMountPatch(insert = entity)
                 }
                 entity
@@ -204,8 +192,7 @@ class WorkspaceDeviceDirectoryService(
     ): WorkspaceDeviceMountEntity? = configMutex.withLock {
         // 授权只在「引入/变更 source 或显式启用」时要求：授权撤销后仍允许
         // 停用/删除/改 alias（fail-closed 不意味着配置都动不了）。
-        val touchesSourceOrEnable = sourceRelativePath != null || enabled == true || alias != null
-        val disablingOnly = enabled == false && alias == null && sourceRelativePath == null
+        val touchesSourceOrEnable = sourceRelativePath != null || enabled == true
         if (touchesSourceOrEnable) requireAvailability()
         var committedEntity: WorkspaceDeviceMountEntity? = null
         val result = gate.publishPrepared(
@@ -223,13 +210,12 @@ class WorkspaceDeviceDirectoryService(
                     enabled = enabled ?: existing.enabled,
                 )
                 if (patched == existing) return@prepare null
-                val next = current.map { if (it.id == mountId) patched else it }
-                if (!disablingOnly) validateMountSet(next)
+                validateMount(current, patched, checkSource = touchesSourceOrEnable)
                 WorkspaceChangeSpec.structural()
             },
             publish = {
                 sessionInvalidation.closeWorkspace(workspaceId, wsRoot(workspaceId))
-                // 事务内读最新行再定向写：quota/alias/nooverlap 在最新
+                // 事务内读最新行再定向写：别名和目录在最新
                 // 快照上复查；业务行已删则 fail-loud（不静默 no-op）
                 val written = mountDao.updateMountsInTransaction(workspaceId) { latest ->
                     rejectIfBusy(workspaceId)
@@ -240,7 +226,7 @@ class WorkspaceDeviceDirectoryService(
                         sourceRelativePath = sourceRelativePath ?: target.sourceRelativePath,
                         enabled = enabled ?: target.enabled,
                     )
-                    if (!disablingOnly) validateMountSet(latest.map { if (it.id == mountId) next else it })
+                    validateMount(latest, next, checkSource = touchesSourceOrEnable)
                     WorkspaceDeviceMountPatch(updates = listOf(next))
                 }
                 committedEntity = written.firstOrNull { it.id == mountId }
@@ -406,21 +392,15 @@ class WorkspaceDeviceDirectoryService(
         )
     }
 
-    /**
-     * 同工作区全量校验：限额/alias/同工作区重复嵌套/source 存在性与禁区
-     * （`WorkspaceDeviceDirectoryGuard` 逐组件 canonical）。mounts 是全量
-     * 最新集（含待 upsert 行），不是仅 diff。
-     */
-    private fun validateMountSet(mounts: List<WorkspaceDeviceMountEntity>) {
-        guard().validateConnections(
-            mounts.map {
-                WorkspaceDeviceMount(
-                    id = it.id,
-                    alias = it.alias,
-                    source = resolveRelative(it.sourceRelativePath),
-                )
-            }
-        )
+    private fun validateMount(
+        existing: List<WorkspaceDeviceMountEntity>,
+        mount: WorkspaceDeviceMountEntity,
+        checkSource: Boolean,
+    ) {
+        require(WorkspaceDeviceDirectoryGuard.ALIAS_REGEX.matches(mount.alias) &&
+            existing.none { it.id != mount.id && it.alias == mount.alias }
+        ) { "Invalid or duplicate device directory alias" }
+        if (checkSource) resolveRelative(mount.sourceRelativePath)
     }
 
     private suspend fun resolveMountForOperation(
@@ -452,7 +432,6 @@ class WorkspaceDeviceDirectoryService(
             WorkspaceOperationKind.CHILD,
             WorkspaceOperationKind.PENDING_APPROVAL,
         )
-        const val BROWSE_MAX_ENTRIES = 1000
     }
 }
 

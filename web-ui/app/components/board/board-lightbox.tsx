@@ -112,9 +112,10 @@ export function BoardLightbox({ controller }: { controller: BoardController }) {
         const dot = safeSource.name.lastIndexOf(".");
         if (dot > 0) ext = safeSource.name.slice(dot + 1);
       } else {
-        const res = await fetch(safeSource.url);
+        const res = await fetch(safeSource.url, { credentials: "omit" });
+        if (!res.ok) throw new Error("download failed");
         blob = await res.blob();
-        const mimeMatch = /^data:image\/([a-z0-9]+);/i.exec(safeSource.url);
+        const mimeMatch = /^image\/([a-z0-9]+)/i.exec(blob.type);
         if (mimeMatch)
           ext = mimeMatch[1].toLowerCase() === "jpeg" ? "jpg" : mimeMatch[1].toLowerCase();
       }

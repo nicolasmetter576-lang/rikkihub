@@ -16,6 +16,7 @@ import android.webkit.MimeTypeMap
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
@@ -489,6 +490,7 @@ fun BoardWebView(
                     settings.domStorageEnabled = false
                     settings.allowFileAccess = false
                     settings.allowContentAccess = false
+                    settings.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
                     settings.mediaPlaybackRequiresUserGesture = true
                     settings.setSupportZoom(false)
                     settings.javaScriptCanOpenWindowsAutomatically = false
@@ -1110,13 +1112,16 @@ private class BoardWebViewClient(
     private val onReady: () -> Unit,
     private val onCrashed: () -> Unit,
 ) : WebViewClient() {
-    override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse {
+    override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
         val uri = request.url
-        if (uri.host.equals("rikkihub.local", ignoreCase = true) && uri.path.orEmpty().startsWith("/assets/board/")) {
+        val local = uri.host.equals("rikkihub.local", ignoreCase = true)
+        // The board CSP permits network images, media and fonts, while scripts stay bundled.
+        if (!local && !request.isForMainFrame && (uri.scheme == "https" || uri.scheme == "http")) return null
+        if (local && uri.path.orEmpty().startsWith("/assets/board/")) {
             WebViewLocalAssets.intercept(context, uri)?.let { return it }
         }
         val segments = uri.pathSegments
-        if (uri.host.equals("rikkihub.local", ignoreCase = true) && segments.size == 3 && segments[0] == "board-asset") {
+        if (local && segments.size == 3 && segments[0] == "board-asset") {
             if (previewMode) {
                 if (segments[1] == PREVIEW_BOARD_ID) {
                     previewAssetBytes(segments[2])?.let { bytes ->

@@ -127,7 +127,7 @@ private fun cachedLorebookSummary(book: Lorebook): JsonObject {
 }
 
 /** Project a full Settings snapshot for events/REST: secret-free. */
-fun projectSettingsForWeb(settings: Settings): JsonObject {
+fun projectSettingsForWeb(settings: Settings, canUseSiwc: Boolean = false): JsonObject {
     // 自定义提示词模板的正文可能很大，快照里不带；设置页走 /api/prompt-templates
     val stripped = if (settings.lorebooks.isEmpty() && settings.qubagu.packs.isEmpty() &&
         settings.promptTemplates.isEmpty() && settings.appearance.replacements.isEmpty() &&
@@ -150,6 +150,7 @@ fun projectSettingsForWeb(settings: Settings): JsonObject {
     val projected = projectSettingsTree(JsonObject(tree.filterKeys { it != "assistiveBall" && it != "appearance" && it !in WEB_OPEN_CONTENT_KEYS }))
     return buildJsonObject {
         for ((key, value) in projected) put(key, value)
+        put("canUseSiwc", canUseSiwc)
         // 助手、提示词库、酒馆设置照原生数据下发（预设 JSON、库条目 JSON）。创造助手和普通助手一样可见。
         val projectedAssistants = (tree["assistants"] as? JsonArray)?.let { array ->
             JsonArray(array.map { element -> projectAssistantTree(element.jsonObject) })

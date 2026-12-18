@@ -69,7 +69,7 @@ object CreatorCommandDecoder {
     private val SETTINGS_COMMANDS = listOf("Create", "Patch", "Delete", "Clone", "Reorder", "Bind", "Unbind")
     private val SUBOBJECT_COMMANDS = listOf("Create", "Patch", "Delete", "Reorder")
     private val TAG_COMMANDS = listOf("Create", "Patch", "Delete", "Reorder")
-    private val PROVIDER_COMMANDS = listOf("Create", "Patch")
+    private val PROVIDER_COMMANDS = listOf("Create", "Patch", "Delete", "Clone", "Reorder")
 
     fun decode(op: CreatorOperation, ctx: CreatorDecodeContext = CreatorDecodeContext.Empty): ManagementCommand {
         val kind = CreatorObjectKind.parse(op.kind)
@@ -136,12 +136,7 @@ object CreatorCommandDecoder {
                     else -> reject("BAD_COMMAND", "PROMPT supports SetPrompt, ResetPrompt")
                 }
             }
-            CreatorObjectKind.PROVIDER -> {
-                if (canonical(op.command, listOf("Delete", "Remove", "Clone", "Reorder")) != null) reject("NOT_ALLOWED",
-                    "PROVIDER supports only ${PROVIDER_COMMANDS}: deleting, cloning or reordering providers is up to " +
-                        "the user in Settings › Providers")
-                settings(kind, "settings.providers", op, p, PROVIDER_COMMANDS)
-            }
+            CreatorObjectKind.PROVIDER -> settings(kind, "settings.providers", op, p, PROVIDER_COMMANDS)
             CreatorObjectKind.SUBAGENT_PRESET -> subagent(op, p, ctx)
             CreatorObjectKind.SKILL -> skill(op, p)
             CreatorObjectKind.CONVERSATION -> conversation(op, p)

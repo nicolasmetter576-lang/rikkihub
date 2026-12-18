@@ -451,7 +451,6 @@ class RikkihubApp : Application(), SingletonImageLoader.Factory {
             evaluator = evaluator,
             leaseExpiry = { files.attachmentLeases.leaseExpiry(it) },
             canonicalUrl = { "file://" + File(files.filesDir(), it).absolutePath },
-            createdAt = { files.getByRelativePath(it)?.createdAt },
             deleteFile = files::deleteRetainedUpload,
         )
     }

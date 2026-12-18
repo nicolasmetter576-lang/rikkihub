@@ -158,6 +158,7 @@ function WorkspaceDetail({ id }: { id: string }) {
     ? workspaceLinuxBrowserKey(workspace) + (remoteEnabled ? workspaceFileBrowserKey(workspace) : "")
     : null;
   const [settingsVisited, setSettingsVisited] = React.useState(false);
+  const [syncTarget, setSyncTarget] = React.useState<string | null>(null);
   const [connectedKey, setConnectedKey] = React.useState<string | null>(null);
   React.useEffect(() => {
     if (tab === "settings") setSettingsVisited(true);
@@ -426,10 +427,21 @@ function WorkspaceDetail({ id }: { id: string }) {
                 remoteEnabled={remoteEnabled}
                 showLinuxHint={!workspace.bookMode && !isWorkspaceShellReady(workspace)}
                 onChanged={refreshAfterRemoteChange}
+                onOpenLanSync={() => setSyncTarget(workspace.id)}
               />
             </div>
 
-            {!remoteEnabled ? <WorkspaceLanSync workspaceId={workspace.id} /> : null}
+            {!remoteEnabled ? (
+              <WorkspaceLanSync
+                workspaceId={workspace.id}
+                ref={syncTarget === workspace.id ? node => {
+                  if (node) {
+                    node.scrollIntoView({ block: "center" });
+                    setSyncTarget(null);
+                  }
+                } : undefined}
+              />
+            ) : null}
 
             <div className="space-y-4 rounded-xl border p-3" data-testid="workspace-mode-card">
               <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">

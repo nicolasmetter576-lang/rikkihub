@@ -1,5 +1,6 @@
 package me.rerere.rikkihub.ui.pages.setting.components
 
+import me.rerere.rikkihub.data.datastore.convertTo
 import java.io.File
 import me.rerere.ai.provider.CustomHeader
 import me.rerere.ai.provider.Model

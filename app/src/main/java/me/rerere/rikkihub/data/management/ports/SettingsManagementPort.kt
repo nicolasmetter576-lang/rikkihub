@@ -58,6 +58,7 @@ class SettingsManagementPort(
                         is SettingsRestoreOp -> {
                             val snapshot = captured[op.payloadRef] ?: error("Encrypted recovery image unavailable")
                             me.rerere.rikkihub.data.management.recovery.SettingsRecoverySnapshots.restore(current, snapshot)
+                                .also { SettingsCollectionInterpreter.checkRemovedModels(current, it) }
                         }
                         is me.rerere.rikkihub.data.management.adapters.skills.SkillStoreOp.CascadeEnabledSkillsRename ->
                             current.copy(assistants = current.assistants.map { assistant ->

@@ -82,6 +82,7 @@ export interface AssistantProfile extends OverlayAssistantProfile {
 }
 
 export interface Settings extends OverlaySettings {
+  canUseSiwc?: boolean;
   assistants: AssistantProfile[];
   customCliAgents?: CustomCliAgentConfig[];
   builtInCliEnvOverrides?: CliEnvOverride[];

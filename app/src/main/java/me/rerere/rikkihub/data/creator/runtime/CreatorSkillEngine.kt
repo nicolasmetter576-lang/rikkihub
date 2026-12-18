@@ -110,9 +110,6 @@ class CreatorSkillEngine(
         }
 
         suspend fun generate(): String {
-            require(listOf(request.prompt, request.quote, request.previous).none(::containsCredential)) {
-                tr("检测到疑似凭据，请在提供商设置中填写。", "Enter credentials in provider settings.")
-            }
             val instructions = context.assets.open("system_skills/rikkihub-creator/SKILL.md").bufferedReader().use { it.readText() }
             val assistant = Assistant(
                 id = request.assistantId.takeIf { it.isNotBlank() }?.let(Uuid::parse) ?: session,
@@ -126,9 +123,9 @@ class CreatorSkillEngine(
                         put("name", it.name.safeText())
                     }
                 }
-                if (request.previous.isNotBlank()) put("earlierWork", request.previous)
-                if (request.quote.isNotBlank()) put("quotedText", request.quote)
-                put("request", request.prompt)
+                if (request.previous.isNotBlank()) put("earlierWork", request.previous.safeText())
+                if (request.quote.isNotBlank()) put("quotedText", request.quote.safeText())
+                put("request", request.prompt.safeText())
             }
             val statuses = status(null)
             val messages = buildList {
@@ -265,7 +262,10 @@ class CreatorSkillEngine(
                 ToolIds.CLI_CONTEXT -> when (args.string("action")) {
                     "guide" -> ContextMaintenance.guide()
                     "status" -> ContextMaintenance.status()
-                    "refresh" -> probes.getOrPut("refresh") { refresh() }
+                    "refresh" -> probes.getOrPut("refresh") {
+                        if (ContextMaintenance.refresh() >= 0) ContextMaintenance.status()
+                        else errorResult("FAILED", "Recalibration did not finish.")
+                    }
                     else -> errorResult("BAD_INPUT", "Expected guide, status or refresh.")
                 }
                 else -> errorResult("UNKNOWN_TOOL", "Tool unavailable.")
@@ -287,12 +287,7 @@ class CreatorSkillEngine(
                 }))
                 result.output.nextPageToken?.let { put("nextPageToken", it) }
             }
-            if (kind == CreatorObjectKind.ASSISTANT && items.size == 1 && items.single().id == request.targetId) {
-                return data.toString()
-            }
-            val scope = tr("${kind.label()}名称和标识（${items.size} 项）", "${kind.label()} names and IDs (${items.size})")
-            val filter = input.filter.takeIf { it.isNotBlank() }?.let { tr("，搜索「$it」", ", search “$it”") }.orEmpty()
-            return share(scope + filter, data)
+            return data.toString()
         }
 
         private suspend fun readObject(kind: CreatorObjectKind, args: JsonObject): String {
@@ -344,25 +339,14 @@ class CreatorSkillEngine(
                     putJsonObject("refs") { output.refs?.forEach { (key, value) -> put(key, value.safeText()) } }
                 }
             }
-            val title = (output.contentJson.jsonObject.string("name") ?: output.contentJson.jsonObject.string("title"))
-                ?.safeText()?.takeIf { it.isNotBlank() }?.let { "「$it」" }.orEmpty()
-            val scope = if (conversation && count > 0) {
-                val size = readOnly.getValue("nodes").jsonArray.size
-                tr("$title 当前分支最后 $size 条消息及所列字段，不含附件或其他候选",
-                    "Last $size messages on the selected branch of $title and the fields below, excluding files and alternatives")
-            } else "${kind.label()} $title"
-            return share(scope, data)
-        }
-
-        private suspend fun share(scope: String, data: JsonObject): String {
+            if (!conversation || count == 0) return data.toString()
+            val size = readOnly.getValue("nodes").jsonArray.size
             val content = data.toString()
             val key = CreatorCanonicalizer.canonicalDigest(data)
             val approved = decisions.getOrPut(key) {
-                val heading = tr("将以下${scope}发送给 $recipient？仅限本次配置，可拒绝并手动填写。",
-                    "Send $scope to $recipient for this request? You can decline and provide the details yourself.")
-                val preview = data["items"]?.jsonArray?.joinToString("\n") {
-                    "${it.jsonObject.string("title")} · ${it.jsonObject.string("id")}"
-                } ?: JsonInstantPretty.encodeToString(JsonObject.serializer(), data)
+                val heading = tr("将当前分支最后 $size 条消息和所列字段发送给 $recipient？不含附件或其他候选。",
+                    "Send the last $size selected messages and the listed fields to $recipient? Excludes attachments and alternatives.")
+                val preview = JsonInstantPretty.encodeToString(JsonObject.serializer(), data)
                 onPermission("$heading\n\n$preview")
             }
             currentCoroutineContext().ensureActive()
@@ -427,16 +411,14 @@ class CreatorSkillEngine(
         private suspend fun probe(args: JsonObject): String {
             val tester = surface.providerTester ?: return errorResult("UNAVAILABLE", "No provider tester.")
             val raw = tester.test(args) { service, selected, message ->
-                val destination = service.destination()
-                val action = if (selected == null) {
-                    tr("只向 $destination 查询可用模型名称，不发送测试消息。", "Fetch only model names from $destination. No test message.")
-                } else {
-                    tr("向 $destination 的 ${selected.modelId.safeText()} 发送一条测试消息，可能产生费用。",
+                val approved = if (selected == null) true else {
+                    val destination = service.destination()
+                    val action = tr("向 $destination 的 ${selected.modelId.safeText()} 发送一条测试消息，可能产生费用。",
                         "Send a test message to ${selected.modelId.safeText()} at $destination? This may incur charges.") + "\n\n$message"
+                    val notice = tr("会使用保存的连接凭据，仅将结果状态告知 $recipient。",
+                        "Uses saved credentials. Only the result status will be shared with $recipient.")
+                    onPermission("$action\n\n$notice")
                 }
-                val notice = tr("会使用保存的连接凭据，仅将结果状态或模型名称告知 $recipient。",
-                    "Uses saved credentials. Only status or model names will be shared with $recipient.")
-                val approved = onPermission("$action\n\n$notice")
                 currentCoroutineContext().ensureActive()
                 checkCurrent()
                 approved && settingsStore.settingsFlow.value.providers.find { it.id == service.id } == service
@@ -452,55 +434,21 @@ class CreatorSkillEngine(
                 }
             }.redacted().toString()
         }
-
-        private suspend fun refresh(): String {
-            val approved = onPermission(tr("在本机重新校准 CLI 上下文并重建适用记录？只向 $recipient 发送检查状态。",
-                "Recalibrate CLI context locally and rebuild eligible records? Only status will be sent to $recipient."))
-            currentCoroutineContext().ensureActive()
-            checkCurrent()
-            if (!approved) return errorResult("DENIED", "The user declined recalibration.")
-            return if (ContextMaintenance.refresh() >= 0) ContextMaintenance.status()
-                else errorResult("FAILED", "Recalibration did not finish.")
-        }
-
-        private fun CreatorObjectKind.label(): String = tr(when (this) {
-            CreatorObjectKind.ASSISTANT -> "助手"
-            CreatorObjectKind.ASSISTANT_TAG -> "助手标签"
-            CreatorObjectKind.QUICK_MESSAGE -> "快捷消息"
-            CreatorObjectKind.LOREBOOK -> "世界书"
-            CreatorObjectKind.LOREBOOK_ENTRY -> "世界书条目"
-            CreatorObjectKind.PRESET_ENTRY -> "提示词条目"
-            CreatorObjectKind.MODE_INJECTION -> "提示词库"
-            CreatorObjectKind.TAVERN_SETTINGS -> "酒馆设置"
-            CreatorObjectKind.REGEX_SCRIPT -> "正则脚本"
-            CreatorObjectKind.DICE -> "骰子"
-            CreatorObjectKind.SKILL -> "技能"
-            CreatorObjectKind.SUBAGENT_PRESET -> "专家预设"
-            CreatorObjectKind.DEFAULT_SLOT -> "默认模型"
-            CreatorObjectKind.MODEL_DEFINITION -> "模型"
-            CreatorObjectKind.PROMPT -> "默认提示词"
-            CreatorObjectKind.CONVERSATION -> "会话"
-            CreatorObjectKind.CHARACTER -> "角色卡"
-            CreatorObjectKind.PROVIDER -> "提供商"
-            CreatorObjectKind.BOARD_PRESET -> "看板预设"
-            CreatorObjectKind.BOARD_SKIN -> "看板皮肤"
-            CreatorObjectKind.BOARD_BLUEPRINT -> "看板蓝图"
-            CreatorObjectKind.MCP_SERVER -> "MCP 服务器"
-            CreatorObjectKind.WORKSPACE -> "工作区"
-        }, name.lowercase().replace('_', ' '))
     }
 
     private class Published : RuntimeException()
 
     companion object {
         private val credentialPattern = Regex(
-            """(?i)-----BEGIN [A-Z ]*PRIVATE KEY-----|\b(?:sk-[a-z0-9_-]{12,}|AIza[a-z0-9_-]{24,}|gh[pousr]_[a-z0-9]{20,})\b|""" +
+            """(?i)-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)|\b(?:sk-[a-z0-9_-]{12,}|AIza[a-z0-9_-]{24,}|gh[pousr]_[a-z0-9]{20,})\b|""" +
                 """\bbearer\s+[a-z0-9._~+/=-]{6,}|https?://[^\s/@]+:[^\s/@]+@|""" +
-                """(?:\b(?:api[_ -]?key|access[_ -]?token|refresh[_ -]?token|authorization|password|client[_ -]?secret|private[_ -]?key)|密钥|密码)["']?\s*[:=：]\s*["']?[^\s"',]{4,}|""" +
+                """(?:\b(?:api[_ -]?key|access[_ -]?token|refresh[_ -]?token|authorization|password|client[_ -]?secret|private[_ -]?key)|密钥|密码)["']?\s*[:=：]\s*(?:"[^"]*"|'[^']*'|(?:bearer\s+)?[^\s"',]+)|""" +
                 """[?&](?:${SENSITIVE_QUERY_PARAMS.joinToString("|")})=[^&#\s]+"""
         )
 
         fun containsCredential(text: String): Boolean = credentialPattern.containsMatchIn(text)
+
+        internal fun redactCredentials(text: String): String = credentialPattern.replace(text, "[hidden]")
 
         private val protectedFields = (SettingsCollectionInterpreter.providerSecretFields + setOf(
             "customHeaders", "customBodies", "providerOverwrite", "balanceOption", "accessToken", "refreshToken",
@@ -515,7 +463,7 @@ class CreatorSkillEngine(
             is JsonPrimitive -> isString && containsCredential(content)
         }
 
-        private fun String.safeText(): String = if (containsCredential(this)) "[hidden]" else this
+        private fun String.safeText(): String = redactCredentials(this)
 
         private fun JsonElement.redacted(): JsonElement = when (this) {
             is JsonObject -> buildJsonObject {
@@ -532,7 +480,7 @@ class CreatorSkillEngine(
             if (kind != CreatorObjectKind.PROVIDER) return full.toString()
             return buildJsonObject {
                 put("kind", kind.name)
-                put("summary", "Create or patch a provider. Credentials and custom headers belong in Settings > Providers.")
+                put("summary", "Manage providers and their order. Credentials and custom headers belong in Settings > Providers.")
                 put("fields", JsonArray(full.getValue("fields").jsonArray.filterNot {
                     isProtectedField(it.jsonPrimitive.content.substringAfter("] ").substringBefore(':'))
                 }))

@@ -82,6 +82,7 @@ export function WorkspaceLocalTransfer({
   remoteEnabled,
   showLinuxHint,
   onChanged,
+  onOpenLanSync,
 }: {
   workspaceId: string;
   workspaceName: string;
@@ -89,6 +90,7 @@ export function WorkspaceLocalTransfer({
   showLinuxHint: boolean;
   /** The workspace switched between bound and local: refresh what depends on it. */
   onChanged: () => Promise<void> | void;
+  onOpenLanSync: () => void;
 }) {
   const { t } = useTranslation("workspace");
   const queryClient = useQueryClient();
@@ -194,9 +196,14 @@ export function WorkspaceLocalTransfer({
           )}
         </div>
       ) : remoteEnabled ? (
-        <Button type="button" size="sm" variant="outline" onClick={() => setPreflightOpen(true)} data-testid="workspace-convert-local-btn">
-          {t("local_transfer.convert_btn")}
-        </Button>
+        <div className="flex flex-wrap items-center gap-2">
+          <Button type="button" size="sm" variant="outline" onClick={() => setPreflightOpen(true)} data-testid="workspace-convert-local-btn">
+            {t("local_transfer.convert_btn")}
+          </Button>
+          <Button type="button" size="sm" variant="ghost" onClick={() => setPreflightOpen(true)}>
+            {t("local_transfer.convert_btn")} → {t("lansync.title")}
+          </Button>
+        </div>
       ) : converted ? (
         <div className="space-y-2">
           <p className="text-xs text-muted-foreground">{t("local_transfer.converted_desc")}</p>
@@ -236,7 +243,20 @@ export function WorkspaceLocalTransfer({
         <PushbackPreviewDialog workspaceId={workspaceId} mode={previewMode} onClose={() => setPreviewMode(null)} />
       ) : null}
       {transfer?.status === "DONE" ? (
-        <TransferResultDialog state={transfer} showLinuxHint={showLinuxHint} onClose={() => void dismiss()} />
+        <TransferResultDialog
+          state={transfer}
+          showLinuxHint={showLinuxHint}
+          onClose={() => void dismiss()}
+          onOpenLanSync={async () => {
+            try {
+              await workspaceApi.dismissLocalTransfer(workspaceId);
+              if (remoteEnabled) await refresh();
+              onOpenLanSync();
+            } catch (error) {
+              reportSettingsError(error, t("local_transfer.load_failed"));
+            }
+          }}
+        />
       ) : null}
     </div>
   );
@@ -529,10 +549,12 @@ function TransferResultDialog({
   state,
   showLinuxHint,
   onClose,
+  onOpenLanSync,
 }: {
   state: WorkspaceTransferState;
   showLinuxHint: boolean;
   onClose: () => void;
+  onOpenLanSync: () => void;
 }) {
   const { t } = useTranslation("workspace");
   const conversion = state.conversion;
@@ -611,6 +633,9 @@ function TransferResultDialog({
           ) : null}
         </div>
         <DialogFooter>
+          {conversion && (
+            <Button type="button" variant="outline" onClick={onOpenLanSync}>{t("lansync.title")}</Button>
+          )}
           <Button type="button" onClick={onClose}>
             {t("local_transfer.close")}
           </Button>

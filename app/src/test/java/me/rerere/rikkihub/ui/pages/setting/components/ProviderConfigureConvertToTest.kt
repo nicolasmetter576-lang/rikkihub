@@ -1,5 +1,6 @@
 package me.rerere.rikkihub.ui.pages.setting.components
 
+import me.rerere.rikkihub.data.datastore.convertTo
 import me.rerere.ai.provider.BalanceOption
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ProviderSetting

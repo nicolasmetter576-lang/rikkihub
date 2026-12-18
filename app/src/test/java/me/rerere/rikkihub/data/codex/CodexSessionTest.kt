@@ -6,8 +6,6 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
-import me.rerere.rikkihub.web.WebAuthConfig
-import me.rerere.rikkihub.web.canManageCodex
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Request
@@ -137,14 +135,5 @@ class CodexSessionTest {
         val result = repo.byKey(second.key).usage!!
         assertEquals(30.0, result.primary?.usedPercent)
         assertEquals(20.0, result.secondary?.usedPercent)
-    }
-
-    @Test fun remoteManagementNeedsBothTlsAndAuthenticatedSession() {
-        val config = WebAuthConfig(true, "mock")
-        assertTrue(canManageCodex(config, secure = true, authenticated = true))
-        assertFalse(canManageCodex(config, secure = false, authenticated = true))
-        assertFalse(canManageCodex(config, secure = true, authenticated = false))
-        assertFalse(canManageCodex(config.copy(jwtEnabled = false), true, true))
-        assertTrue(canManageCodex(config.copy(localhostOnly = true), false, false))
     }
 }

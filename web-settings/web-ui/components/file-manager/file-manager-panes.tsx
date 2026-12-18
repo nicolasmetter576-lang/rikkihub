@@ -581,7 +581,7 @@ function FilePane({
       <div className="min-h-0 flex-1 overflow-y-auto p-1.5">
         {deviceBlocked ? (
           <p className="p-3 text-sm text-muted-foreground">
-            {t(roots?.deviceAccess === "PASSWORD_REQUIRED" ? "device_password_required" : "device_permission_required")}
+            {t("device_permission_required")}
           </p>
         ) : restricted ? (
           <p className="p-3 text-sm text-muted-foreground">{t("restricted")}</p>

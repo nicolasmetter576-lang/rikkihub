@@ -346,6 +346,7 @@ export interface CreateWorkspaceDirectoryRequest {
 }
 
 export interface WorkspaceFileContent {
+  runtimeKey?: string | null;
   /** SHA-256 of raw bytes; absence means editor must not save. */
   revision?: string;
   path: string;

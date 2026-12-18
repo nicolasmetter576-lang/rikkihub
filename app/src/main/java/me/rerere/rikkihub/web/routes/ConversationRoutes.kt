@@ -44,7 +44,9 @@ import me.rerere.rikkihub.data.cli.AgyProfileMode
 import me.rerere.rikkihub.data.cli.AgyTranscriptTrace
 import me.rerere.rikkihub.data.cli.CliAgent
 import me.rerere.rikkihub.data.cli.CliPermissionMode
+import me.rerere.rikkihub.data.datastore.findModelById
 import me.rerere.rikkihub.data.datastore.getAssistantById
+import me.rerere.rikkihub.data.siwc.SiwcPermit
 import me.rerere.rikkihub.data.files.FilesManager
 import me.rerere.rikkihub.data.repository.WorkspaceRepository
 import me.rerere.rikkihub.service.CompressErrorCodes
@@ -72,13 +74,11 @@ import me.rerere.rikkihub.web.BadRequestException
 import me.rerere.rikkihub.web.ConflictException
 import me.rerere.rikkihub.web.CodedApiException
 import me.rerere.rikkihub.web.NotFoundException
-import me.rerere.rikkihub.web.WebAuthConfig
-import me.rerere.rikkihub.web.WebCliControlForbiddenException
 import me.rerere.rikkihub.web.WebFileForbiddenException
 import me.rerere.rikkihub.web.WebFileNotFoundException
 import me.rerere.rikkihub.web.WebFileSymlinkDeniedException
-import me.rerere.rikkihub.web.canAccessConversationDetails
-import me.rerere.rikkihub.web.requireCliControlAllowed
+import me.rerere.rikkihub.web.canUseSiwc
+import me.rerere.rikkihub.web.ForbiddenException
 import me.rerere.rikkihub.web.resolveManagedWebFile
 import me.rerere.rikkihub.web.toAssistantUuid
 import java.io.File
@@ -121,33 +121,27 @@ fun Route.conversationRoutes(
     favoriteRepo: FavoriteRepository,
     displayProjector: me.rerere.rikkihub.web.dto.WebDisplayProjector? = null,
     acpSessionManager: AcpSessionManager? = null,
-    authConfigProvider: (() -> WebAuthConfig)? = null,
     filesDir: File? = null,
     filesManager: FilesManager? = null,
     workspaceRepository: WorkspaceRepository? = null,
 ) {
-    fun resolveAuthConfig(): WebAuthConfig = authConfigProvider?.invoke() ?: run {
-        val current = settingsStore.settingsFlow.value
-        WebAuthConfig(
-            jwtEnabled = current.webServerJwtEnabled,
-            accessPassword = current.webServerAccessPassword,
-            requireHttps = current.webServerHttpsEnabled,
-            localhostOnly = false,
-        )
+    suspend fun ApplicationCall.planPermit(id: Uuid): SiwcPermit? {
+        val conversation = chatService.getConversationIfLoaded(id) ?: conversationRepo.managedRow(id) ?: return null
+        if (conversation.cliSession != null) return null
+        val settings = settingsStore.settingsFlow.value
+        val assistant = settings.getAssistantById(conversation.assistantId)
+        val model = settings.findModelById(chatService.assistiveModelOverrideId(id) ?: assistant?.chatModelId ?: settings.chatModelId)
+        val permit = chatService.chatPlanPermit(model) ?: return null
+        if (!canUseSiwc()) throw ForbiddenException("Sign in to use your ChatGPT plan")
+        return permit
     }
 
-    suspend fun requireContextAccess(call: ApplicationCall, id: Uuid) {
-        call.response.header(HttpHeaders.CacheControl, "no-store")
-        if (!call.canAccessConversationDetails(resolveAuthConfig())) throw WebCliControlForbiddenException()
-        if (!conversationRepo.existsConversationById(id)) throw NotFoundException("Conversation not found")
-    }
-
-    workRoutes(chatService, conversationRepo, ::resolveAuthConfig)
+    workRoutes(chatService, conversationRepo)
     route("/conversations") {
         conversationErrorDismissRoute(chatService::dismissConversationError)
-        contextRoutes(chatService, conversationRepo, filesManager, workspaceRepository, ::requireContextAccess)
+        contextRoutes(chatService, conversationRepo, filesManager, workspaceRepository)
         if (workspaceRepository != null) {
-            cliSelectionRoutes(chatService, conversationRepo, settingsStore, workspaceRepository, ::resolveAuthConfig)
+            cliSelectionRoutes(chatService, conversationRepo, settingsStore, workspaceRepository)
         }
 
         // GET /api/conversations - List conversations of current assistant
@@ -317,7 +311,6 @@ fun Route.conversationRoutes(
 
             val discard = call.request.queryParameters["deleteDocuments"] == "true"
             val selection = if (discard) {
-                requireContextAccess(call, uuid)
                 val generation = call.request.queryParameters["generation"]?.toLongOrNull()
                 val revision = call.request.queryParameters["revision"]?.toLongOrNull()
                 if (generation == null || revision == null) throw BadRequestException("Missing conversation version")
@@ -456,11 +449,12 @@ fun Route.conversationRoutes(
             val uuid = call.parameters["id"].toUuid("conversation id")
             val request = call.receive<SendMessageRequest>()
             if (request.previewToken != null) {
-                requireContextAccess(call, uuid)
+                call.response.header(HttpHeaders.CacheControl, "no-store")
+                if (!conversationRepo.existsConversationById(uuid)) throw NotFoundException("Conversation not found")
                 if (!request.answer || request.previewToken.isBlank()) throw BadRequestException("Invalid preview")
                 val parts = filesManager.contextDraftParts(request.parts)
                 try {
-                    chatService.sendPreview(uuid, parts, request.previewToken)
+                    chatService.sendPreview(uuid, parts, request.previewToken, call.planPermit(uuid))
                 } catch (_: IllegalArgumentException) {
                     throw CodedApiException(HttpStatusCode.Conflict, "CONTEXT_CHANGED", "Refresh the preview")
                 }
@@ -487,7 +481,11 @@ fun Route.conversationRoutes(
                 chatService.updateDraftConversationTitle(uuid, title)
             }
             try {
-                chatService.sendMessage(uuid, request.parts, answer = request.answer, expectedCliAgentId = request.expectedCliAgentId)
+                chatService.sendMessage(
+                    uuid, request.parts, answer = request.answer,
+                    siwcPermit = if (request.answer) call.planPermit(uuid) else null,
+                    expectedCliAgentId = request.expectedCliAgentId,
+                )
             } catch (_: MutationConflictException) {
                 throw CodedApiException(HttpStatusCode.Conflict, "CLI_CHANGED", "CLI selection changed")
             }
@@ -519,7 +517,7 @@ fun Route.conversationRoutes(
                 throw NotFoundException("Conversation not found")
             }
 
-            chatService.resumeMessageQueue(uuid)
+            chatService.resumeMessageQueue(uuid, personalChat = call.canUseSiwc())
             val queueState = chatService.getMessageQueueStateIfLoaded(uuid)
                 ?: MessageQueueState()
             call.respond(HttpStatusCode.OK, queueState.toDto())
@@ -574,7 +572,7 @@ fun Route.conversationRoutes(
                 throw NotFoundException("Queued message not found")
             }
 
-            chatService.finishEditQueuedMessage(uuid, messageId, request.parts)
+            chatService.finishEditQueuedMessage(uuid, messageId, request.parts, request.parts?.let { call.planPermit(uuid) })
             val updatedState = chatService.getMessageQueueStateIfLoaded(uuid)
                 ?: MessageQueueState()
             call.respond(HttpStatusCode.OK, updatedState.toDto())
@@ -604,7 +602,7 @@ fun Route.conversationRoutes(
 
             chatService.initializeConversation(uuid)
             try {
-                chatService.rerollDice(uuid, messageId)
+                chatService.rerollDice(uuid, messageId, call.planPermit(uuid))
             } catch (e: IllegalArgumentException) {
                 throw BadRequestException(e.message ?: "Cannot reroll this message")
             } catch (e: IllegalStateException) {
@@ -746,7 +744,7 @@ fun Route.conversationRoutes(
             val message = node?.messages?.find { it.id == messageId }
                 ?: throw NotFoundException("Message not found")
 
-            chatService.regenerateAtMessage(uuid, message)
+            chatService.regenerateAtMessage(uuid, message, siwcPermit = call.planPermit(uuid))
             call.respond(HttpStatusCode.Accepted, mapOf("status" to "accepted"))
         }
 
@@ -778,6 +776,7 @@ fun Route.conversationRoutes(
                     messageId = parsedMessageId,
                     partIndex = request.partIndex,
                     expectedScriptSha256 = request.expectedScriptSha256?.takeIf { it.isNotBlank() },
+                    siwcPermit = call.planPermit(uuid),
                 )
             ) {
                 ChatService.ToolApprovalSubmitStatus.ACCEPTED ->
@@ -840,7 +839,6 @@ fun Route.conversationRoutes(
 
         // POST /api/conversations/{id}/cli - Switch CLI agent/mode/model/permission or exit CLI
         post("/{id}/cli") {
-            requireCliControlAllowed(resolveAuthConfig())
             val uuid = call.parameters["id"].toUuid("conversation id")
             val body = call.receive<JsonObject>()
             val hasAgentId = "agentId" in body
@@ -927,41 +925,19 @@ fun Route.conversationRoutes(
             }
             val (preview, trace) = chatService.buildAgyContextPreview(uuid)
                 ?: throw NotFoundException("CLI preview is unavailable for this conversation")
-            val full = call.canAccessConversationDetails(resolveAuthConfig())
             call.respond(
                 HttpStatusCode.OK,
                 CliAgyPreviewDto(
                     conversationId = uuid.toString(),
-                    // Keep the legacy status panel usable on an open LAN without sending private prompt or trace text.
-                    preview = if (full) preview else AgyContextPreview(
-                        effectiveMode = preview.effectiveMode,
-                        resolvedAgentName = preview.resolvedAgentName,
-                        systemPromptChars = preview.systemPromptChars,
-                        postOverrideChars = preview.postOverrideChars,
-                        allowedBuiltinTools = preview.allowedBuiltinTools,
-                        strippedBuiltinTools = preview.strippedBuiltinTools,
-                        bridgedMcpTools = preview.bridgedMcpTools,
-                        allowedSubagents = preview.allowedSubagents,
-                        workspaceMainAgents = preview.workspaceMainAgents,
-                        workspaceSubagents = preview.workspaceSubagents,
-                        projectedSubagentPresets = preview.projectedSubagentPresets,
-                        runtimeAlignment = preview.runtimeAlignment.copy(acpSessionId = null, activeSessionId = null),
-                        subagentProjectionIssues = preview.subagentProjectionIssues,
-                        controlledSpecialists = preview.controlledSpecialists,
-                        specialistUnavailable = preview.specialistUnavailable,
-                        canRequest = preview.canRequest,
-                        companionMode = preview.companionMode,
-                        companionName = preview.companionName,
-                    ),
-                    trace = if (full) trace else trace.copy(sessionId = null, steps = emptyList(), timeline = emptyList()),
-                    limited = !full,
+                    preview = preview,
+                    trace = trace,
+                    limited = false,
                 ),
             )
         }
 
         // POST /api/conversations/{id}/cli/restart - Restart CLI session
         post("/{id}/cli/restart") {
-            requireCliControlAllowed(resolveAuthConfig())
             val uuid = call.parameters["id"].toUuid("conversation id")
             try {
                 chatService.restartCliSession(uuid)
@@ -975,7 +951,6 @@ fun Route.conversationRoutes(
 
         // POST /api/conversations/{id}/cli/shell - Run one-off shell command in CLI workspace
         post("/{id}/cli/shell") {
-            requireCliControlAllowed(resolveAuthConfig())
             val uuid = call.parameters["id"].toUuid("conversation id")
             val request = call.receive<CliShellCommandRequest>()
             val command = request.command.trim()
@@ -1061,7 +1036,6 @@ fun Route.conversationRoutes(
         }
 
         post("/{id}/cli/catalog") {
-            requireCliControlAllowed(resolveAuthConfig())
             val id = call.parameters["id"].toUuid("conversation id")
             if (cliOptionsBusy(id)) throw ConflictException("Conversation is busy")
             val conversation = cliConversation(id)
@@ -1078,7 +1052,6 @@ fun Route.conversationRoutes(
         }
 
         post("/{id}/cli/option") {
-            requireCliControlAllowed(resolveAuthConfig())
             val id = call.parameters["id"].toUuid("conversation id")
             val request = call.receive<CliOptionRequest>()
             chatService.initializeConversation(id)
@@ -1109,7 +1082,6 @@ fun Route.conversationRoutes(
         }
 
         post("/{id}/cli/compact") {
-            requireCliControlAllowed(resolveAuthConfig())
             val id = call.parameters["id"].toUuid("conversation id")
             val request = call.receive<CliCompactRequest>()
             val operationId = request.operationId.toUuid("operation id").toString()

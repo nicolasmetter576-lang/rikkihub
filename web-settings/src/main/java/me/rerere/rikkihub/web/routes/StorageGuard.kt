@@ -32,9 +32,6 @@ enum class StorageProtectionReason(val wireName: String) {
     /** 存在未过期草稿租约（未发送附件仍在输入框/心跳窗口内）。 */
     LEASED("leased"),
 
-    /** 创建不足 24h 的新文件兜底（进程重启后租约丢失的最后防线）。 */
-    NEW_FILE("new_file"),
-
     /** 任一引用查询抛异常——fail-closed 按受保护处理，绝不当无引用。 */
     CHECK_FAILED("check_failed"),
 
@@ -50,7 +47,6 @@ data class StorageProtectionFacts(
     val relativePath: String,
     /** `file.toUri().toString()` 产生的规范 URL，用于与 DB / session 原始字符串比对。 */
     val canonicalFileUrl: String,
-    val createdAt: Long,
     /** 未过期租约到期时刻；无租约为 null（leaseExpiry 读前已做过期裁剪）。 */
     val leaseExpiresAt: Long?,
     val nowMillis: Long,
@@ -214,7 +210,7 @@ class StorageProtectionEvaluator(
     }
 
     /**
-     * 非挂起的内存层复查：session 快照 + settings + 租约 + 24h 新文件。
+     * 非挂起的内存层复查：session 快照 + settings + 租约。
      * 可以在 [AttachmentLeaseRegistry.withLeaseLock] 临界区内调用（无 suspend），
      * 用于删盘前最后一刻的复查，把「快照读取」与「删盘」收进同一把锁。
      * DB 层查询是 suspend，必须留在锁外（见 [evaluateProtection]）。
@@ -248,10 +244,6 @@ class StorageProtectionEvaluator(
 
         if (facts.leaseExpiresAt != null && facts.leaseExpiresAt > facts.nowMillis) {
             reasons += StorageProtectionReason.LEASED
-        }
-
-        if (facts.nowMillis - facts.createdAt < AttachmentLeaseRegistry.NEW_FILE_GUARD_MILLIS) {
-            reasons += StorageProtectionReason.NEW_FILE
         }
 
         return reasons
@@ -326,9 +318,6 @@ class BatchStorageProtectionEvaluator internal constructor(
 
         if (facts.leaseExpiresAt != null && facts.leaseExpiresAt > facts.nowMillis) {
             reasons += StorageProtectionReason.LEASED
-        }
-        if (facts.nowMillis - facts.createdAt < AttachmentLeaseRegistry.NEW_FILE_GUARD_MILLIS) {
-            reasons += StorageProtectionReason.NEW_FILE
         }
 
         return reasons
@@ -470,8 +459,8 @@ internal sealed interface StorageDeleteOutcome {
  *
  * 顺序（每项独立执行）：
  * 1. `resolveUpload(id)`：managed 行 + canonical 归属校验（锁外，可 suspend）。
- * 2. `evaluator.evaluateProtection`（suspend，锁外）：DB + session + settings + lease + 24h。
- * 3. `registry.withLeaseLock` 临界区：重新跑 `evaluateInMemory`（session/settings/lease/24h
+ * 2. `evaluator.evaluateProtection`（suspend，锁外）：DB + session + settings + lease。
+ * 3. `registry.withLeaseLock` 临界区：重新跑 `evaluateInMemory`（session/settings/lease
  *    最后一刻复查，把快照读取与删盘收进同一把锁），然后 `guardedDeleteIfUnleased`
  *    锁内复查租约并删盘。
  * 4. 锁外 `deleteRow(id)`：盘上已删成功才清登记行；行删除失败保留 deleted 状态并记 error
@@ -519,7 +508,6 @@ internal class StorageDeleter(
         val facts = StorageProtectionFacts(
             relativePath = entity.relativePath,
             canonicalFileUrl = "file://${file.absolutePath}",
-            createdAt = entity.createdAt,
             leaseExpiresAt = registry.leaseExpiry(entity.relativePath),
             nowMillis = now,
         )

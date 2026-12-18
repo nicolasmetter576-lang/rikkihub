@@ -8,7 +8,6 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { Input } from "~/components/ui/input";
 import { Textarea } from "~/components/ui/textarea";
 import { ContextJournal } from "~/components/context-journal";
-import { isCliControlForbiddenError } from "~/lib/cli";
 import api, { ApiError } from "~/services/api";
 import type { MessageNodeDto, UIMessagePart } from "~/types";
 
@@ -421,7 +420,7 @@ export function ContextManager({ conversationId, target, draft, nodes, busy, clo
       await action();
     } catch (error) {
       const changed = error instanceof ApiError && error.code === 409;
-      toast.error(t(isCliControlForbiddenError(error) ? "forbidden" : changed ? "stale" : "writeFailed"));
+      toast.error(t(changed ? "stale" : "writeFailed"));
     } finally {
       setPending(false);
     }
@@ -454,7 +453,7 @@ export function ContextManager({ conversationId, target, draft, nodes, busy, clo
             onCheckpoints={onCheckpoints} onJump={onJump} />
         ) : (
           <>
-            {preview.error ? <p role="alert" className="text-sm">{t(isCliControlForbiddenError(preview.error) ? "forbidden" : "readFailed")}</p>
+            {preview.error ? <p role="alert" className="text-sm">{t("readFailed")}</p>
               : preview.isFetching || !data ? <p role="status">{t("loading")}</p> : <>
                 <Meter meter={data.meter} />
                 {tab === "preview" ? <Composition preview={data} onJump={role === "main" ? onJump : undefined}

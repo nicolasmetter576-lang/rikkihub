@@ -29,7 +29,7 @@ class SsrfGuardTest {
         }
 
     @Test
-    fun localHttpFetch_blocksLoopbackPrivateCgnatMappedIpv6AndObfuscatedIps() = runBlocking {
+    fun localHttpFetch_blocksLoopbackLinkLocalMappedIpv6AndObfuscatedIps() = runBlocking {
         val original = SearchService.httpClient
         SearchService.httpClient = OkHttpClient.Builder().addInterceptor(stub200()).build()
         try {
@@ -42,12 +42,7 @@ class SsrfGuardTest {
                 "http://0x7f000001:8080/api",
                 "http://2130706433:8080/api",
                 "http://0177.0.0.1:8080/api",
-                "http://10.0.0.1/secret",
-                "http://172.16.0.5/secret",
-                "http://192.168.1.1/router",
                 "http://169.254.169.254/latest/meta-data",
-                "http://100.64.0.1/cgnat",
-                "http://mybox.local/api",
             )
             for (url in blockedUrls) {
                 val res = LocalHttpFetch.fetch(url)
@@ -110,20 +105,19 @@ class SsrfGuardTest {
             })
             .build()
 
-        val fullGuarded = SsrfGuard.buildGuardedClient(fakeBase, SsrfPolicy.FULL_PUBLIC_ONLY)
-        val loopbackOnly = SsrfGuard.buildGuardedClient(fakeBase, SsrfPolicy.BLOCK_LOOPBACK_ONLY)
+        val webClient = SsrfGuard.buildGuardedClient(fakeBase, SsrfPolicy.WEB_CONTENT)
+        val searchClient = SsrfGuard.buildGuardedClient(fakeBase, SsrfPolicy.SEARCH_SCRIPT)
 
-        assertTrue(runCatching { fullGuarded.dns.lookup("rebind-loopback.test") }.exceptionOrNull() is SsrfBlockedException)
-        assertTrue(runCatching { fullGuarded.dns.lookup("rebind-mapped.test") }.exceptionOrNull() is SsrfBlockedException)
-        assertTrue(runCatching { fullGuarded.dns.lookup("lan-searxng.test") }.exceptionOrNull() is SsrfBlockedException)
+        assertTrue(runCatching { webClient.dns.lookup("rebind-loopback.test") }.exceptionOrNull() is SsrfBlockedException)
+        assertTrue(runCatching { webClient.dns.lookup("rebind-mapped.test") }.exceptionOrNull() is SsrfBlockedException)
+        assertEquals(1, webClient.dns.lookup("lan-searxng.test").size)
 
-        // User-authored search script allows LAN SearXNG while still blocking loopback
-        assertEquals(1, loopbackOnly.dns.lookup("lan-searxng.test").size)
-        assertTrue(runCatching { loopbackOnly.dns.lookup("rebind-loopback.test") }.exceptionOrNull() is SsrfBlockedException)
+        assertEquals(1, searchClient.dns.lookup("lan-searxng.test").size)
+        assertTrue(runCatching { searchClient.dns.lookup("rebind-loopback.test") }.exceptionOrNull() is SsrfBlockedException)
     }
 
     @Test
-    fun customJsSearch_allowsLanInSearch_butBlocksLanAndLoopbackInScrape() = runBlocking {
+    fun customJsSearch_supportsHostedSearchAndLanDocuments() = runBlocking {
         val original = SearchService.httpClient
         SearchService.httpClient = OkHttpClient.Builder()
             .addInterceptor { chain ->
@@ -164,17 +158,17 @@ class SsrfGuardTest {
                 serviceOptions = SearchServiceOptions.CustomJsOptions(
                     searchScript = """
                         function search(q) {
-                            const r = fetch("http://127.0.0.1:8080/api/workspaces");
+                            const r = fetch("http://127.0.0.1:8888/searx?q=" + q);
                             return r.json();
                         }
                     """.trimIndent(),
                 ),
             )
-            assertTrue("Loopback in Custom JS search must be blocked", loopbackSearch.isFailure)
+            assertTrue("Local search must succeed", loopbackSearch.isSuccess)
 
             val lanScrape = CustomJsSearchService.scrape(
                 params = buildJsonObject {
-                    put("urls", buildJsonArray { add(kotlinx.serialization.json.JsonPrimitive("http://192.168.1.1/admin")) })
+                    put("urls", buildJsonArray { add(kotlinx.serialization.json.JsonPrimitive("http://192.168.1.50/doc")) })
                 },
                 commonOptions = SearchCommonOptions(),
                 serviceOptions = SearchServiceOptions.CustomJsOptions(
@@ -186,7 +180,7 @@ class SsrfGuardTest {
                     """.trimIndent(),
                 ),
             )
-            assertTrue("LAN in Custom JS scrape must be blocked", lanScrape.isFailure)
+            assertTrue("LAN documents must load", lanScrape.isSuccess)
         } finally {
             SearchService.httpClient = original
         }

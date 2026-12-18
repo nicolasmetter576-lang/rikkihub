@@ -77,11 +77,6 @@ class FilesManager(
             }
         }
 
-    /**
-     * UPLOAD 草稿附件租约表（进程内）。所有创建 UPLOAD 文件的入口在
-     * 向调用方返回 URI 前登记租约，保证「已创建但尚未被任何持久引用」
-     * 的文件在默认 24h 内不会被清理页/显式删除误删。
-     */
     val attachmentLeases = AttachmentLeaseRegistry()
 
     /** filesDir 根（canonical 校验用，不暴露具体业务目录）。 */
@@ -120,15 +115,18 @@ class FilesManager(
      * 相对路径；只有解析到 managed_files 且 folder=upload 的目标才续租，
      * 其余记入 rejected，绝不接受任意 URL。登记与存在性校验在租约锁内完成。
      */
-    suspend fun renewUploadLeases(tokens: List<String>): UploadLeaseRenewal = withContext(Dispatchers.IO) {
+    suspend fun renewUploadLeases(tokens: List<String>, owner: String? = null): UploadLeaseRenewal = withContext(Dispatchers.IO) {
+        val retained = mutableSetOf<String>()
         val renewed = mutableListOf<Long>()
         val rejected = mutableListOf<String>()
         tokens.map { it.trim() }.filter { it.isNotEmpty() }.distinct().forEach { token ->
-            val resolved = runCatching { resolveUploadRef(token) }.getOrNull()
+            val resolved = if (owner == null) runCatching { resolveUploadRef(token) }.getOrNull()
+                else resolveUploadRef(token)
             if (resolved != null) {
                 val (entity, file) = resolved
-                val ok = attachmentLeases.renew(entity.relativePath, stillValid = { file.exists() })
+                val ok = attachmentLeases.renew(entity.relativePath, owner = owner ?: "legacy") { file.exists() }
                 if (ok) {
+                    retained += entity.relativePath
                     renewed += entity.id
                 } else {
                     rejected += token
@@ -137,6 +135,7 @@ class FilesManager(
                 rejected += token
             }
         }
+        if (owner != null) attachmentLeases.releaseExcept(owner, retained)
         UploadLeaseRenewal(
             renewedIds = renewed,
             rejected = rejected,
@@ -780,7 +779,7 @@ class FilesManager(
 
     private fun trackUploadLeaseIfNeeded(folder: String, relativePath: String) {
         if (folder != FileFolders.UPLOAD) return
-        attachmentLeases.track(relativePath)
+        attachmentLeases.track(relativePath, AttachmentLeaseRegistry.HANDOFF_MILLIS)
     }
 
     private fun createTargetFile(folder: String, displayName: String, mimeType: String?): File {

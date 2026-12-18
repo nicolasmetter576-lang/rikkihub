@@ -1,6 +1,6 @@
 /**
  * Web UI Phase B: interactive CLI control, SSE `cli_runtime`, `!cmd` / `/restart` Web support,
- * and 403 `WEB_CLI_CONTROL_FORBIDDEN` error handling.
+ * and draft preservation on failed commands.
  *
  * Run:
  *   node --import tsx --import ./tests/helpers/register-css-stub.mjs --test tests/cli-phase-b.test.ts
@@ -24,8 +24,6 @@ import {
   cliPanelSection,
   requestCliCompact,
   type CliRuntimeSnapshot,
-  WEB_CLI_CONTROL_FORBIDDEN_CODE,
-  isCliControlForbiddenError,
   isUnsupportedWebCliInput,
   parseCliInput,
   resolveCliSessionDisplay,
@@ -85,16 +83,6 @@ test("isUnsupportedWebCliInput allows !cmd and /restart while blocking /login, /
   }
 });
 
-test("isCliControlForbiddenError matches only ApiError with WEB_CLI_CONTROL_FORBIDDEN", () => {
-  assert.equal(
-    isCliControlForbiddenError(new ApiError("Forbidden", 403, WEB_CLI_CONTROL_FORBIDDEN_CODE)),
-    true,
-  );
-  assert.equal(isCliControlForbiddenError(new ApiError("Forbidden", 403, "OTHER_CODE")), false);
-  assert.equal(isCliControlForbiddenError(new Error(WEB_CLI_CONTROL_FORBIDDEN_CODE)), false);
-  assert.equal(isCliControlForbiddenError(null), false);
-});
-
 test("resolveCliSessionDisplay merges active matching cli_runtime and ignores inactive or mismatched conversations", () => {
   const baseSession: ConversationCliSession = {
     agentId: "builtin:agy",
@@ -132,7 +120,7 @@ test("resolveCliSessionDisplay merges active matching cli_runtime and ignores in
   assert.equal(inactive.session.modelId, "persisted-model");
 });
 
-test("ChatInput handleWebCliInput handles !cmd, busy guard, /restart, unsupported slash commands, and 403 WEB_CLI_CONTROL_FORBIDDEN", async () => {
+test("ChatInput handleWebCliInput handles !cmd, busy guard, /restart, unsupported slash commands, and server errors", async () => {
   const runCase = async ({
     value,
     isGenerating = false,
@@ -169,7 +157,6 @@ test("ChatInput handleWebCliInput handles !cmd, busy guard, /restart, unsupporte
       conversation: { id: "conv-1" },
       isUnsupportedWebCliInput,
       parseCliInput,
-      isCliControlForbiddenError,
       runConversationCliShell: async (id: string, cmd: string) => {
         shellCalls.push({ id, cmd });
         await shellImpl(id, cmd);
@@ -213,26 +200,26 @@ test("ChatInput handleWebCliInput handles !cmd, busy guard, /restart, unsupporte
   assert.deepEqual(restartOk.valueChanges, [""]);
   assert.deepEqual(restartOk.toasts, ["chat.cli_restarted"]);
 
-  // 403 WEB_CLI_CONTROL_FORBIDDEN -> localized forbidden error, input preserved
+  // Preserve the draft and surface the request error.
   const shellForbidden = await runCase({
     value: "!whoami",
     shellImpl: async () => {
-      throw new ApiError("Forbidden", 403, WEB_CLI_CONTROL_FORBIDDEN_CODE);
+      throw new ApiError("Forbidden", 403);
     },
   });
   assert.equal(shellForbidden.handled, true);
   assert.deepEqual(shellForbidden.valueChanges, []);
-  assert.equal(shellForbidden.errors.at(-1), "common:cli_control_forbidden");
+  assert.equal(shellForbidden.errors.at(-1), "Forbidden");
 
   const restartForbidden = await runCase({
     value: "/restart",
     restartImpl: async () => {
-      throw new ApiError("Forbidden", 403, WEB_CLI_CONTROL_FORBIDDEN_CODE);
+      throw new ApiError("Forbidden", 403);
     },
   });
   assert.equal(restartForbidden.handled, true);
   assert.deepEqual(restartForbidden.valueChanges, []);
-  assert.equal(restartForbidden.errors.at(-1), "common:cli_control_forbidden");
+  assert.equal(restartForbidden.errors.at(-1), "Forbidden");
 
   // Unsupported /login -> blocked locally
   const loginBlocked = await runCase({ value: "/login" });
@@ -272,8 +259,6 @@ test("conversations.tsx subscribes to cli_runtime and en-US/zh-CN Phase B locale
   assert.match(source, /cli-control-error-banner/);
   assert.equal(EVENT_CLI_RUNTIME, "cli_runtime");
 
-  assert.equal(typeof enCommon.cli_control_forbidden, "string");
-  assert.equal(typeof zhCommon.cli_control_forbidden, "string");
   assert.equal(typeof enInput.chat.cli_shell_busy, "string");
   assert.equal(typeof zhInput.chat.cli_shell_busy, "string");
   assert.equal(typeof enInput.chat.cli_restarted, "string");

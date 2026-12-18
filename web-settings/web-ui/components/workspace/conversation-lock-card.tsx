@@ -7,7 +7,7 @@ import { useTranslation } from "react-i18next";
 import { Button } from "~/components/ui/button";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "~/components/ui/dropdown-menu";
 import type { MessageNodeDto } from "~/types";
-import { WorkspaceBookHistory } from "@overlay/components/workspace/workspace-book-history";
+import { BookNoticeActions, WorkspaceBookHistory } from "@overlay/components/workspace/workspace-book-history";
 import { WorkspaceBookReview } from "@overlay/components/workspace/workspace-book-review";
 import {
   bookApi,
@@ -101,7 +101,7 @@ export function useConversationLockCards(
 
 /**
  * 对话内卡片：这条回复改了锁定的章节（放回了或没放回），以及这一轮改了哪些文件（逐处审阅）。两者合成一张卡：
- * 锁提醒在上，审阅行在下。按提醒和审阅记录渲染，不改消息内容，也不进分享和导出。“保留这次修改”只在 App 里。
+ * 锁提醒在上，审阅行在下。按提醒和审阅记录渲染，不改消息内容，也不进分享和导出。
  */
 export function ConversationLockCard({
   workspaceId,
@@ -135,6 +135,7 @@ export function ConversationLockCard({
               <span className="min-w-0 flex-1">
                 {t(`book.lock.notice_${notice.kind}`, { name: notice.path.split("/").pop() ?? notice.path })}
               </span>
+              <BookNoticeActions workspaceId={workspaceId} notice={notice} />
               {notice.kind !== "deleted" ? (
                 <Button size="sm" variant="ghost" className="h-6 px-2 text-xs" onClick={() => view(notice)}>
                   {t("book.lock.view")}

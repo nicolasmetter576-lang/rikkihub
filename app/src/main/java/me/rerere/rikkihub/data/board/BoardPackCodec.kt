@@ -110,7 +110,7 @@ class BoardPackCodec(private val registry: BoardPresetRegistry) {
             } catch (e: BoardOpException) {
                 throw BoardPackException("blueprint \"${bp.id}\" has invalid ops: ${e.message}")
             }
-            BoardPresetCompiler.checkNoExternalUrls(bp.ops, "${bp.id}.ops")
+            BoardPresetCompiler.checkUrlSchemes(bp.ops, "${bp.id}.ops")
             parsedOps.forEach { op ->
                 val bodies = when (op) {
                     is BoardOp.PanelAdd -> if (op.type == BoardPanelType.COMPONENT) listOfNotNull(op.content, op.dock) else emptyList()
@@ -122,7 +122,7 @@ class BoardPackCodec(private val registry: BoardPresetRegistry) {
                     if (t.startsWith("{") || t.startsWith("[")) {
                         checkRawLimits(t, BoardLimits.PANEL_BYTES, MAX_PACK_DEPTH)
                         runCatching { JsonInstant.parseToJsonElement(t) }.getOrNull()?.let { el ->
-                            BoardPresetCompiler.checkNoExternalUrls(el, "${bp.id}.ops")
+                            BoardPresetCompiler.checkUrlSchemes(el, "${bp.id}.ops")
                         }
                     }
                 }

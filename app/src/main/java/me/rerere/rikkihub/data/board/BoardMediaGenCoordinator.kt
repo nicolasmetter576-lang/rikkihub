@@ -606,17 +606,11 @@ fun validateMediaGenDestination(
     return null
 }
 
-private fun HttpUrl.sameOriginAs(other: HttpUrl): Boolean =
-    scheme.equals(other.scheme, ignoreCase = true) &&
-        host.equals(other.host, ignoreCase = true) &&
-        port == other.port
-
 /**
  * Controlled image downloader with per-hop SSRF validation, manual redirect handling (max 5 hops),
  * per-origin auth header recalculation, and hard byte cap (Phase 4B P0-6).
  *
- * Allows the exact `(scheme, host, port)` of the user's configured [providerBaseUrl] (preserving local/LAN
- * gateways) while applying [SsrfGuard] host and DNS address validation to every other origin.
+ * The configured host may serve assets on another port. The provider chooses credentials for each destination.
  */
 suspend fun downloadImageBytesControlled(
     url: String,
@@ -628,13 +622,13 @@ suspend fun downloadImageBytesControlled(
     require(maxBytes > 0) { "maxBytes must be positive" }
     val providerOrigin = providerBaseUrl?.trim()?.takeIf { it.isNotEmpty() }?.toHttpUrlOrNull()
 
-    val sameOriginClient = client.newBuilder()
+    val providerClient = client.newBuilder()
         .followRedirects(false)
         .followSslRedirects(false)
         .build()
 
     val baseDns = client.dns
-    val publicGuardedClient = client.newBuilder()
+    val mediaClient = client.newBuilder()
         .followRedirects(false)
         .followSslRedirects(false)
         .dns(
@@ -642,14 +636,14 @@ suspend fun downloadImageBytesControlled(
                 val resolved = baseDns.lookup(hostname)
                 if (resolved.isEmpty()) throw UnknownHostException("No addresses for $hostname")
                 for (addr in resolved) {
-                    SsrfGuard.validateAddress(addr, SsrfPolicy.FULL_PUBLIC_ONLY)
+                    SsrfGuard.validateAddress(addr, SsrfPolicy.WEB_CONTENT)
                 }
                 resolved
             }
         )
         .build()
 
-    var currentUrl = url.trim().toHttpUrlOrNull()
+    var currentUrl = providerOrigin?.resolve(url.trim()) ?: url.trim().toHttpUrlOrNull()
         ?: throw SsrfBlockedException("Invalid or non-HTTP(S) image URL")
 
     var redirects = 0
@@ -660,20 +654,16 @@ suspend fun downloadImageBytesControlled(
             throw SsrfBlockedException("Blocked non-HTTP(S) scheme: $scheme")
         }
 
-        val isSameProviderOrigin = providerOrigin != null && currentUrl.sameOriginAs(providerOrigin)
-        val hopClient = if (isSameProviderOrigin) {
-            sameOriginClient
+        val headers = authHeadersForOrigin(currentUrl.toString())
+        val hopClient = if (currentUrl.host == providerOrigin?.host || headers.isNotEmpty()) {
+            providerClient
         } else {
-            SsrfGuard.validateUrlHost(currentUrl, SsrfPolicy.FULL_PUBLIC_ONLY)
-            publicGuardedClient
+            SsrfGuard.validateUrlHost(currentUrl, SsrfPolicy.WEB_CONTENT)
+            mediaClient
         }
 
         val reqBuilder = Request.Builder().url(currentUrl).get()
-        if (isSameProviderOrigin) {
-            for ((name, value) in authHeadersForOrigin(currentUrl.toString())) {
-                reqBuilder.header(name, value)
-            }
-        }
+        for ((name, value) in headers) reqBuilder.header(name, value)
 
         val call = hopClient.newCall(reqBuilder.build())
         var downloadedBytes: ByteArray? = null

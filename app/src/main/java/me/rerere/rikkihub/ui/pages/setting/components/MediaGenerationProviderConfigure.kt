@@ -105,6 +105,32 @@ fun MediaGenerationProviderBasicConfigure(
                 )
             }
 
+            val downloadOrigin = when (setting) {
+                is MediaGenerationProviderSetting.MiniMax -> setting.downloadOrigin
+                is MediaGenerationProviderSetting.OpenRouter -> setting.downloadOrigin
+                else -> null
+            }
+            if (downloadOrigin != null) {
+                formItem(
+                    headlineContent = { Text(stringResource(R.string.setting_media_download_origin)) },
+                    supportingContent = { Text(stringResource(R.string.setting_media_download_origin_desc)) },
+                ) {
+                    OutlinedTextField(
+                        value = downloadOrigin,
+                        onValueChange = { url ->
+                            when (setting) {
+                                is MediaGenerationProviderSetting.MiniMax -> onValueChange(setting.copy(downloadOrigin = url.trim()))
+                                is MediaGenerationProviderSetting.OpenRouter -> onValueChange(setting.copy(downloadOrigin = url.trim()))
+                                else -> Unit
+                            }
+                        },
+                        placeholder = { Text("https://media.example.com") },
+                        modifier = Modifier.fillMaxWidth(),
+                        singleLine = true,
+                    )
+                }
+            }
+
             if (setting is MediaGenerationProviderSetting.Aliyun) {
                 formItem(
                     headlineContent = { Text(stringResource(R.string.setting_media_page_workspace_id)) },

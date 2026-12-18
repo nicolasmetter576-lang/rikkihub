@@ -136,7 +136,7 @@ fun Route.filesRoutes(
         }
 
         // GET /api/files/path/{...} - Get file by relative path.
-        // Admission is restricted to flat, managed resource subtrees
+        // Admission is restricted to managed resource subtrees
         // (upload/images/fonts + subagent_runs/tool_outputs logs); see
         // WebFileAccessPolicy. Arbitrary filesDir access is denied.
         get("/path/{path...}") {

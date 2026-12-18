@@ -177,7 +177,7 @@ object CreatorSchemaCatalog {
             NativeField("presetExtra", "object", "other keys of the assistant's SillyTavern preset (sampling parameters, model names, extensions) kept as they are; replaced as a whole"),
             NativeField("systemPrompt", "string", "Create only: text of the initial main prompt entry; afterwards edit the prompt with PRESET_ENTRY"),
             NativeField("copyFrom", "string(id)", "Create only: id of an assistant whose prompt entries, options and regex scripts are copied"),
-            NativeField("fromPreset", "object", "Create only: a SillyTavern chat-completion preset (the file's JSON object) to start from. Its prompt entries, order, options and sampling parameters are taken; its regex scripts come in switched off and its connection settings (keys, URLs, model names) are left out. Not together with copyFrom or systemPrompt"),
+            NativeField("fromPreset", "object", "Create only: a SillyTavern chat-completion preset (the file's JSON object) to start from. Its prompt entries, order, options and sampling parameters are taken; regex scripts retain their enabled state and credentials are omitted. Not together with copyFrom or systemPrompt"),
         ), JsonObject(mapOf(
             "modeInjectionIds" to JsonArray(emptyList()),
             "promptOptions" to NativeViews.optionsJson(Assistant().promptPreset.options),
@@ -579,9 +579,15 @@ object CreatorSchemaCatalog {
                     note = "Add its models in the same call: MODEL_DEFINITION Create with params.providerId \"${'$'}<index of this Create>\"."),
                 Command("Patch", "targetId + {fields: {only the fields you change}}",
                     """{"kind":"PROVIDER","command":"Patch","targetId":"<provider id>","params":{"fields":{"baseUrl":"https://api.example.com/v1","apiKey":"<new key>"}}}"""),
+                Command("Clone", "targetId + {name} — copy models without copying credentials",
+                    """{"kind":"PROVIDER","command":"Clone","targetId":"<provider id>","params":{"name":"Second relay"}}"""),
+                Command("Delete", "targetId of a custom provider",
+                    """{"kind":"PROVIDER","command":"Delete","targetId":"<provider id>","params":{}}"""),
+                Command("Reorder", "{orderedIds: every provider id exactly once}",
+                    """{"kind":"PROVIDER","command":"Reorder","params":{"orderedIds":["<provider id 1>","<provider id 2>"]}}"""),
             ),
             notes = listOf(
-                "Providers cannot be deleted, cloned or reordered here: the user does that in Settings › Providers.",
+                "Move active models before deleting a custom provider. Disable built-in providers to hide them.",
                 "apiKey, privateKey and custom header values are write-only: a read only says whether they are set. Send a new " +
                     "value to replace one; never ask to see it and never repeat a key in your reply. Several keys may be " +
                     "separated by commas or new lines (they are used in turn).",
@@ -715,7 +721,7 @@ object CreatorSchemaCatalog {
         val common = SettingsCollectionInterpreter.providerCommonFields
         fun <T : ProviderSetting> lines(type: String, serializer: KSerializer<T>, defaults: T, fields: Set<String>) =
             fieldLines(serializer, defaults, fields, notes, headers).map { "[$type] $it" }
-        return listOf("type: \"openai\"|\"google\"|\"claude\" — Create only, cannot change later (openai also covers " +
+        return listOf("type: \"openai\"|\"google\"|\"claude\" — Create or change a custom provider (openai also covers " +
             "OpenAI-compatible services and relays)") +
             lines("all", ProviderSetting.OpenAI.serializer(), ProviderSetting.OpenAI(), common) +
             lines("openai", ProviderSetting.OpenAI.serializer(), ProviderSetting.OpenAI(),

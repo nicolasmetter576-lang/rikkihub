@@ -201,7 +201,7 @@ fun Route.workspaceDeviceRoutes(
             val id = call.parameters["id"] ?: throw BadRequestException("Missing workspace id")
             requireDeviceWorkspace(workspaceRepository, id)
             val mountRef = requireDeviceMountRef(call)
-            val path = call.request.queryParameters["path"]?.trim().orEmpty()
+            val path = call.request.queryParameters["path"].orEmpty()
             if (path.isBlank()) throw BadRequestException("Missing file path")
             val snapshot = deviceFileOp(deviceService, id, mountRef) { mount ->
                 val info = deviceFiles.stat(mount, path)

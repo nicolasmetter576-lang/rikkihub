@@ -100,7 +100,6 @@ fun Application.configureWebApi(
     envSetupService: me.rerere.rikkihub.data.workspace.WorkspaceEnvSetupService? = null,
     localConversion: me.rerere.rikkihub.data.workspace.WorkspaceLocalConversion? = null,
     lanSync: me.rerere.rikkihub.data.lansync.LanSyncManager? = null,
-    localhostOnly: Boolean = false,
     modelsDevUpdater: ModelsDevUpdater? = null,
     codexOAuth: me.rerere.rikkihub.data.codex.CodexOAuthManager? = null,
     boardServices: me.rerere.rikkihub.web.routes.WebBoardServices? = null,
@@ -127,7 +126,6 @@ fun Application.configureWebApi(
             jwtEnabled = current.webServerJwtEnabled,
             accessPassword = current.webServerAccessPassword,
             requireHttps = current.webServerHttpsEnabled,
-            localhostOnly = localhostOnly,
         )
     }
 
@@ -178,7 +176,7 @@ fun Application.configureWebApi(
                     currentConfig = currentAuthConfig,
                 )
                 if (codexOAuth != null) codexRoutes(
-                    codexOAuth, currentAuthConfig, chatService, conversationRepo, providerManager,
+                    codexOAuth, chatService, conversationRepo, providerManager,
                 )
                 installApiRoutes(
                     chatService = chatService,
@@ -215,7 +213,6 @@ fun Application.configureWebApi(
                     localConversion = localConversion,
                     lanSync = lanSync,
                     modelsDevUpdater = modelsDevUpdater,
-                    authConfigProvider = currentAuthConfig,
                     boardServices = boardServices,
                     boardMediaGenCoordinator = boardMediaGenCoordinator,
                     boardChanges = boardChanges,
@@ -272,7 +269,6 @@ private fun Route.installApiRoutes(
     envSetupService: me.rerere.rikkihub.data.workspace.WorkspaceEnvSetupService? = null,
     localConversion: me.rerere.rikkihub.data.workspace.WorkspaceLocalConversion? = null,
     lanSync: me.rerere.rikkihub.data.lansync.LanSyncManager? = null,
-    authConfigProvider: (() -> WebAuthConfig)? = null,
     modelsDevUpdater: ModelsDevUpdater? = null,
     boardServices: me.rerere.rikkihub.web.routes.WebBoardServices? = null,
     boardMediaGenCoordinator: me.rerere.rikkihub.data.board.BoardMediaGenCoordinator? = null,
@@ -287,29 +283,26 @@ private fun Route.installApiRoutes(
         chatService, conversationRepo, folderRepo, settingsStore, favoriteRepo,
         displayProjector = tavernRuntime?.let { me.rerere.rikkihub.web.dto.WebDisplayProjector(settingsStore, it, characterRepository) },
         acpSessionManager = acpSessionManager,
-        authConfigProvider = authConfigProvider,
         filesDir = filesManager.filesDir(),
         filesManager = filesManager,
         workspaceRepository = workspaceRepository,
     )
-    collaborationRoutes(chatService, settingsStore, conversationRepo, workspaceRepository, authConfigProvider)
-    companionRoutes(chatService, settingsStore, conversationRepo, filesManager, authConfigProvider, workspaceRepository)
+    collaborationRoutes(chatService, settingsStore, conversationRepo, workspaceRepository)
+    companionRoutes(chatService, conversationRepo, filesManager, workspaceRepository)
     boardRoutes(chatService, conversationRepo, settingsStore, boardServices?.registry, boardMediaGenCoordinator, boardServices)
     workspaceAgyGuardRoutes(
         workspaceRepository = workspaceRepository,
         chatService = chatService,
-        settingsStore = settingsStore,
         acpSessionManager = acpSessionManager,
-        authConfigProvider = authConfigProvider,
     )
     folderRoutes(chatService, folderRepo, settingsStore)
-    if (creatorSkill != null && authConfigProvider != null) creatorSkillRoutes(creatorSkill, conversationRepo, authConfigProvider)
+    if (creatorSkill != null) creatorSkillRoutes(creatorSkill, conversationRepo)
     eventsRoutes(chatService, conversationRepo, folderRepo, settingsStore, workspaceRepository, subagentPresetRepository = subagentPresetRepository,
         creatorProposalChanges = managementRuntime?.proposalChanges,
         creatorSkill = creatorSkill,
-        acpSessionManager = acpSessionManager, authConfigProvider = authConfigProvider,
+        acpSessionManager = acpSessionManager,
         boardChanges = boardChanges)
-    settingsRoutes(settingsStore, workspaceRepository = workspaceRepository, authConfigProvider = authConfigProvider)
+    settingsRoutes(settingsStore, workspaceRepository = workspaceRepository)
     installWebSettingsRoutes(
         settingsStore,
         conversationRepo,
@@ -341,7 +334,6 @@ private fun Route.installApiRoutes(
         envSetupService = envSetupService,
         localConversion = localConversion,
         lanSync = lanSync,
-        authConfigProvider = authConfigProvider,
     )
     filesRoutes(filesManager, context)
     assetsRoutes(context)

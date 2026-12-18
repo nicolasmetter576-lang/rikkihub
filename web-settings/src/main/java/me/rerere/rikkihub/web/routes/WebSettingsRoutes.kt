@@ -43,7 +43,6 @@ fun Route.installWebSettingsRoutes(
     envSetupService: me.rerere.rikkihub.data.workspace.WorkspaceEnvSetupService? = null,
     localConversion: me.rerere.rikkihub.data.workspace.WorkspaceLocalConversion? = null,
     lanSync: me.rerere.rikkihub.data.lansync.LanSyncManager? = null,
-    authConfigProvider: (() -> me.rerere.rikkihub.web.WebAuthConfig)? = null,
 ) {
     assistantRoutes(
         settingsStore, conversationRepo, memoryRepo, filesManager,
@@ -52,7 +51,7 @@ fun Route.installWebSettingsRoutes(
         memoryScheduler = memoryScheduler,
     )
     assistantQuickConfigRoutes(settingsStore)
-    if (fileManager != null) fileManagerRoutes(fileManager, filesManager, settingsStore)
+    if (fileManager != null) fileManagerRoutes(fileManager, filesManager)
     assistantPresetRoutes(settingsStore)
     memoryRoutes(settingsStore, memoryRepo, memoryScheduler)
     if (skillManager != null) skillRoutes(skillManager) { settingsStore.settingsFlow.value.assistants }
@@ -77,13 +76,13 @@ fun Route.installWebSettingsRoutes(
     if (tavernRuntime != null) {
         qubaguRoutes(settingsStore, me.rerere.rikkihub.data.ai.qubagu.Qubagu(tavernRuntime.regexFactory), chatService, conversationRepo)
     }
-    if (usageStats != null) statsRoutes(settingsStore, usageStats, authConfigProvider)
+    if (usageStats != null) statsRoutes(settingsStore, usageStats)
     editorTypographyRoutes(settingsStore)
     if (editorFonts != null) fontRoutes(editorFonts, settingsStore)
     if (chatService != null) {
         storageRoutes(filesManager, conversationRepo, settingsStore, chatService)
         if (favoriteRepo != null) favoriteRoutes(favoriteRepo, conversationRepo, chatService)
-        compressRoutes(chatService, conversationRepo, settingsStore, authConfigProvider)
+        compressRoutes(chatService, conversationRepo, settingsStore)
         tavernConversationRoutes(settingsStore, chatService, conversationRepo)
     }
     if (translationHandler != null) {
@@ -107,7 +106,6 @@ fun Route.installWebSettingsRoutes(
             bookHistory = book?.history,
             envSetupService = envSetupService,
             localConversion = localConversion,
-            authConfigProvider = authConfigProvider,
         )
         if (lanSync != null) lanSyncRoutes(lanSync, workspaceRepository)
     }

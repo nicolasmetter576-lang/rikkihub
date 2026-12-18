@@ -358,9 +358,8 @@ class NativeObjectsTest {
         assertEquals(40, made.topK)
         assertEquals(42L, made.seed)
         assertTrue(made.promptPreset.prompts.any { it.identifier == "ferryLog" })
-        // connection settings never come in, and the preset's scripts start off
         assertTrue("proxy_password" !in made.promptPreset.toJson())
-        assertTrue(made.promptPreset.regexScripts.all { it.disabled })
+        assertFalse(made.promptPreset.regexScripts.single().disabled)
         // a SillyTavern preset is meant for the full assembly
         assertTrue(made.tavernMode)
     }

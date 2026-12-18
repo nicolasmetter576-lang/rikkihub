@@ -20,7 +20,7 @@ data class StorageFileDto(
     /** 任一保护原因非空即 true。序列化字段名固定为 "protected"。 */
     @SerialName("protected")
     val isProtected: Boolean,
-    /** 保护原因 wire 值：referenced_db|referenced_session|referenced_settings|leased|new_file|check_failed */
+    /** 保护原因 wire 值：referenced_db|referenced_session|referenced_settings|leased|retained|check_failed */
     val protectionReasons: List<String> = emptyList(),
     /** 活跃租约到期时刻（epoch millis），无租约为 null。 */
     val leaseExpiresAt: Long? = null,
@@ -47,6 +47,7 @@ data class StorageFileListResponse(
 data class StorageLeaseRenewRequest(
     /** 草稿附件引用：managed id（纯数字）/ file: URL / upload/<name> / /api/files/path/upload/<name>。上限见契约。 */
     val urls: List<String> = emptyList(),
+    val owner: String? = null,
 )
 
 @Serializable

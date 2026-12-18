@@ -257,9 +257,9 @@ class ChatVM internal constructor(
     fun beginEditQueuedMessage(id: Uuid) = chatService.beginEditQueuedMessage(_conversationId, id)
 
     fun finishEditQueuedMessage(id: Uuid, parts: List<UIMessagePart>?) =
-        chatService.finishEditQueuedMessage(_conversationId, id, parts, chatService.phoneChatPermit(currentChatModel.value))
+        chatService.finishEditQueuedMessage(_conversationId, id, parts, chatService.chatPlanPermit(currentChatModel.value))
 
-    fun resumeMessageQueue() = chatService.resumeMessageQueue(_conversationId, fromPhoneChat = true)
+    fun resumeMessageQueue() = chatService.resumeMessageQueue(_conversationId, personalChat = true)
 
     // 生成完成
     val generationDoneFlow: SharedFlow<Uuid> = chatService.generationDoneFlow
@@ -325,7 +325,7 @@ class ChatVM internal constructor(
         if (content.isEmptyInputMessage()) return
         analytics.logEvent("ai_send_message", null)
 
-        val permit = if (fromBoard) null else chatService.phoneChatPermit(currentChatModel.value)
+        val permit = if (fromBoard) null else chatService.chatPlanPermit(currentChatModel.value)
         chatService.sendMessage(_conversationId, content, answer, permit, containsQuote = !fromBoard && inputState.containsQuote)
     }
 
@@ -453,7 +453,7 @@ class ChatVM internal constructor(
 
     internal suspend fun sendPreview(parts: List<UIMessagePart>, token: String) =
         chatService.sendPreview(
-            _conversationId, parts, token, chatService.phoneChatPermit(currentChatModel.value),
+            _conversationId, parts, token, chatService.chatPlanPermit(currentChatModel.value),
             containsQuote = inputState.containsQuote,
         )
 
@@ -473,14 +473,14 @@ class ChatVM internal constructor(
         regenerateAssistantMsg: Boolean = true
     ) {
         analytics.logEvent("ai_regenerate_at_message", null)
-        runUnlessCompressing { chatService.regenerateAtMessage(_conversationId, message, regenerateAssistantMsg, chatService.phoneChatPermit(currentChatModel.value)) }
+        runUnlessCompressing { chatService.regenerateAtMessage(_conversationId, message, regenerateAssistantMsg, chatService.chatPlanPermit(currentChatModel.value)) }
     }
 
     /** 重掷最新一条用户消息的骰子并重新生成回复。 */
     fun rerollDice(messageId: Uuid) {
         viewModelScope.launch {
             try {
-                chatService.rerollDice(_conversationId, messageId)
+                chatService.rerollDice(_conversationId, messageId, chatService.chatPlanPermit(currentChatModel.value))
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -495,7 +495,7 @@ class ChatVM internal constructor(
         reason: String = ""
     ) {
         analytics.logEvent("ai_tool_approval", null)
-        runUnlessCompressing { chatService.handleToolApproval(_conversationId, toolCallId, approved, reason, siwcPermit = chatService.phoneChatPermit(currentChatModel.value)) }
+        runUnlessCompressing { chatService.handleToolApproval(_conversationId, toolCallId, approved, reason, siwcPermit = chatService.chatPlanPermit(currentChatModel.value)) }
     }
 
     fun handleToolAnswer(
@@ -503,7 +503,7 @@ class ChatVM internal constructor(
         answer: String,
     ) {
         analytics.logEvent("ai_tool_answer", null)
-        runUnlessCompressing { chatService.handleToolApproval(_conversationId, toolCallId, approved = true, answer = answer, siwcPermit = chatService.phoneChatPermit(currentChatModel.value)) }
+        runUnlessCompressing { chatService.handleToolApproval(_conversationId, toolCallId, approved = true, answer = answer, siwcPermit = chatService.chatPlanPermit(currentChatModel.value)) }
     }
 
     fun stopGeneration() {

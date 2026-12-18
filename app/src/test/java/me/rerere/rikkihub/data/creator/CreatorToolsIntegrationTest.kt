@@ -414,7 +414,7 @@ class CreatorToolsIntegrationTest {
 
     @Test fun legacyDefaultPromptIsUpgradedButEditedOnesAreKept() {
         val legacy = CreatorAssistantDefinition.LEGACY_SYSTEM_PROMPTS
-        assertEquals(6, legacy.size)
+        assertEquals(7, legacy.size)
         assertEquals(legacy.size, legacy.distinct().size)
         assertFalse(CreatorAssistantDefinition.SYSTEM_PROMPT in legacy)
         // 2.9.0 – 2.21.x still listed the COMPRESS slot; 2.22.0 – 2.27.0 had read-only providers; 2.28.0 – 2.32.0 folded the SillyTavern objects.

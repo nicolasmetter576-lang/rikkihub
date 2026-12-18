@@ -3856,8 +3856,6 @@
   <string name="backup_page_s3_path_style">Стиль пути</string>
   <string name="backup_page_s3_path_style_desc">Используйте endpoint/bucket/object. Отключите, чтобы использовать bucket.endpoint/object.</string>
   <string name="workspace_page_name_duplicate">Такое имя уже существует</string>
-  <string name="setting_mcp_page_name_invalid">Имя может содержать только латинские буквы и цифры</string>
-  <string name="error_mcp_invalid_server_name">Недопустимое имя сервера MCP (допускаются только буквенно-цифровые символы): %1$s</string>
   <string name="setting_asr_configure_base_url">Base URL</string>
   <string name="setting_asr_configure_sample_rate">Частота дискретизации</string>
   <string name="setting_asr_configure_segment_duration">Длительность сегмента</string>
@@ -4047,7 +4045,7 @@
   <string name="codex_provider_description">Использует OpenAI Codex OAuth и Responses API. Интеграция зависит от совместимости с сервисом Codex.</string>
   <string name="codex_sign_in">Войти через OpenAI OAuth</string>
   <string name="siwc_return">Вернитесь в RikkiHub для завершения входа</string>
-  <string name="siwc_phone_only">Включите ChatGPT (SIWC) и отправьте сообщение в чате на телефоне.</string>
+  <string name="siwc_personal_chat">Включите ChatGPT (SIWC) и отправьте сообщение из своего чата.</string>
   <string name="siwc_manage">Управление расходом</string>
   <string name="siwc_plan">Используется план ChatGPT</string>
   <string name="siwc_sign_out">Выйти</string>
@@ -4062,7 +4060,7 @@
   <string name="siwc_resume">Возобновить и обновить</string>
   <string name="siwc_revoke">Локальный выход выполнен. Отзыв не подтверждён. Отключите приложение в настройках ChatGPT.</string>
   <string name="siwc_failed">Не удалось выполнить операцию. Проверьте соединение.</string>
-  <string name="siwc_notice">Только для ваших чатов на телефоне. OpenAI получает историю, вложения и результаты инструментов. Расходуются лимит плана ChatGPT или кредиты. Данные аккаунта и токены шифруются на устройстве. При выходе токены удаляются, регистрация сохраняется для повторного входа.</string>
+  <string name="siwc_notice">Только для ваших чатов в приложении или в браузере. OpenAI получает историю, вложения и результаты инструментов. Расходуются лимит плана ChatGPT или кредиты. Данные аккаунта и токены шифруются на устройстве. При выходе токены удаляются, регистрация сохраняется для повторного входа.</string>
   <string name="siwc_welcome">Используется лимит плана ChatGPT или кредиты. Управляйте расходом в настройках ChatGPT.</string>
   <string name="siwc_terms">Условия входа</string>
   <string name="siwc_switch_note">Смена аккаунта остановит запросы. При отправке история может передаваться выбранному аккаунту.</string>
@@ -4430,8 +4428,7 @@
     <string name="creator_skill_example_action">Пример</string>
     <string name="creator_skill_hide_keyboard">Скрыть клавиши</string>
     <string name="creator_skill_restore">Вернуть версию</string>
-    <string name="creator_skill_batch">Выберите изменения. Результаты показываются отдельно. Важные изменения требуют отдельной проверки.</string>
-    <string name="creator_skill_individual">Проверить отдельно</string>
+    <string name="creator_skill_batch">Выберите изменения. Результаты показываются отдельно.</string>
     <string name="creator_skill_expires">До %1$s</string>
     <string name="creator_skill_undo_preview">Проверьте отмену</string>
     <string name="creator_skill_undo">Что отменится</string>
@@ -5329,6 +5326,8 @@
   <string name="setting_media_page_provider_type">Тип провайдера</string>
   <string name="setting_media_page_providers">Провайдеры</string>
   <string name="setting_media_page_s3_desc">Передаёт локальные медиа для API, требующих публичные ссылки; файлы удаляются через 7 дней (отдельно от S3 бэкапа).</string>
+  <string name="setting_media_download_origin">Дополнительный сайт загрузки</string>
+  <string name="setting_media_download_origin_desc">Необязательно. При загрузке на этот сайт также отправляется ключ API. Укажите адрес доверенного сайта с протоколом и портом.</string>
   <string name="setting_media_page_workspace_id">ID рабочей области</string>
   <string name="setting_media_page_workspace_id_desc">Заменяет %1$s в Base URL. Оставьте пустым, если в URL нет заполнителя.</string>
   <string name="setting_page_media">Медиа</string>

@@ -5,7 +5,7 @@ import { Loader2, X } from "lucide-react";
 
 import { ReadingSurface } from "~/components/reading-surface";
 import Markdown from "~/components/markdown/markdown";
-import { buildCodePreviewSrcDoc, PREVIEW_IFRAME_SANDBOX } from "~/lib/preview-sandbox";
+import { mountCodePreview, PREVIEW_IFRAME_SANDBOX } from "~/lib/preview-sandbox";
 import {
   buildMermaidPreviewDoc,
   getCachedMermaidRuntime,
@@ -114,12 +114,12 @@ function CodePreviewPanel({ panel }: { panel: WorkbenchPanel }) {
     setMode(canRenderPreview ? "preview" : "source");
   }, [canRenderPreview, panel.payload]);
 
-  const preview = React.useMemo(() => {
-    if (normalizedLanguage !== "html" && normalizedLanguage !== "svg") {
-      return null;
-    }
-    return buildCodePreviewSrcDoc(normalizedLanguage, code);
-  }, [code, normalizedLanguage]);
+  const frame = React.useRef<HTMLIFrameElement>(null);
+  const storageId = readStringField(panel.payload, "storageId");
+  React.useLayoutEffect(() => {
+    if (!frame.current || !normalizedLanguage) return;
+    return mountCodePreview(frame.current, normalizedLanguage, code, storageId);
+  }, [code, mode, normalizedLanguage, storageId]);
 
   return (
     <div className="flex h-full min-h-0 flex-col">
@@ -157,14 +157,15 @@ function CodePreviewPanel({ panel }: { panel: WorkbenchPanel }) {
             </ReadingSurface>
           ) : normalizedLanguage === "mermaid" ? (
             <MermaidPreview code={code} title={panel.title} />
-          ) : preview ? (
+          ) : (
             <iframe
+              key={storageId}
+              ref={frame}
               title={panel.title}
               sandbox={PREVIEW_IFRAME_SANDBOX}
-              srcDoc={preview}
               className="h-full w-full border-0"
             />
-          ) : null
+          )
         ) : (
           <pre className="h-full overflow-auto bg-muted/30 p-4 text-xs">
             {code || t("workbench.empty_content")}

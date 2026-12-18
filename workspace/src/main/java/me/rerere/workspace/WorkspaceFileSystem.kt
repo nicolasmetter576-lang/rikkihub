@@ -23,7 +23,7 @@ class WorkspaceFileSystem(
 ) {
     fun list(root: File, path: String = ""): List<WorkspaceFileEntry> {
         val rootCanonical = root.canonicalFile
-        val dir = resolvePath(rootCanonical, path)
+        val dir = resolveStoredPath(rootCanonical, path)
         require(dir.exists()) { "Path does not exist: $path" }
         require(dir.isDirectory) { "Path is not a directory: $path" }
         return dir.listFiles()
@@ -36,7 +36,7 @@ class WorkspaceFileSystem(
 
     fun stat(root: File, path: String): WorkspacePathInfo {
         val rootCanonical = root.canonicalFile
-        val file = resolvePath(rootCanonical, path)
+        val file = resolveStoredPath(rootCanonical, path)
         return WorkspacePathInfo(
             path = if (path.isBlank() || path == ".") "." else file.relativePath(rootCanonical),
             exists = file.exists(),
@@ -62,7 +62,7 @@ class WorkspaceFileSystem(
 
     fun readTextSnapshot(root: File, path: String): WorkspaceTextSnapshot = textOperation {
         WorkspaceFileMutations.withLock(root) {
-            val bytes = readBoundedWorkspaceBytes(resolvePath(root.canonicalFile, path), config.maxReadBytes)
+            val bytes = readBoundedWorkspaceBytes(resolveStoredPath(root.canonicalFile, path), config.maxReadBytes)
             WorkspaceTextSnapshot(WorkspaceSourceText(bytes).content, workspaceRevision(bytes))
         }
     }
@@ -76,7 +76,7 @@ class WorkspaceFileSystem(
         validateWorkspaceRevision(expectedRevision)
         return WorkspaceFileMutations.withLock(root) {
             val bytes = textOperation {
-                val file = resolvePath(root.canonicalFile, path)
+                val file = resolveStoredPath(root.canonicalFile, path)
                 if (!file.isFile) throw WorkspaceFileRevisionConflictException()
                 readBoundedWorkspaceBytes(file, maxOf(config.maxReadBytes, config.maxWriteBytes))
             }
@@ -97,9 +97,9 @@ class WorkspaceFileSystem(
         return textOperation {
             WorkspaceFileMutations.withLock(root) {
                 val rootCanonical = root.canonicalFile
-                val file = resolvePath(rootCanonical, path)
+                val file = resolveStoredPath(rootCanonical, path)
                 fun currentBytes(): ByteArray {
-                    val current = resolvePath(rootCanonical, path)
+                    val current = resolveStoredPath(rootCanonical, path)
                     if (current != file || !current.isFile) throw WorkspaceFileRevisionConflictException()
                     val bytes = try {
                         // A successful prior save may exceed the snapshot read limit.
@@ -652,13 +652,14 @@ class WorkspaceFileSystem(
             block(stream.iterator().asSequence())
         }
 
-    /** [root] 必须已是 canonical 形式, 由调用方在循环外算一次 */
-    private fun resolvePath(rootCanonical: File, path: String): File {
+    private fun resolvePath(rootCanonical: File, path: String): File = resolveStoredPath(rootCanonical, path.trim())
+
+    // Directory entries and editor revisions identify an exact file, including spaces at either end.
+    private fun resolveStoredPath(rootCanonical: File, path: String): File {
         val normalized = path
             .replace('\\', '/')
-            .trim()
             .trimStart('/')
-            .ifBlank { "." }
+            .ifEmpty { "." }
         require(!normalized.contains('\u0000')) { "Path contains invalid character" }
 
         val target = if (normalized == ".") {

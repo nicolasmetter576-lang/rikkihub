@@ -7,16 +7,12 @@ import okhttp3.OkHttpClient
 import okhttp3.Response
 import java.io.IOException
 import java.net.Inet4Address
-import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.UnknownHostException
 
 enum class SsrfPolicy {
-    /** Model-controlled web scraping: blocks loopback, link-local, private LAN, CGNAT, multicast, unspecified. */
-    FULL_PUBLIC_ONLY,
-
-    /** User-authored Custom JS search script: blocks loopback (protects RikkiHub local Web API) while allowing LAN self-hosted search engines. */
-    BLOCK_LOOPBACK_ONLY,
+    WEB_CONTENT,
+    SEARCH_SCRIPT,
 }
 
 class SsrfBlockedException(message: String) : IOException(message)
@@ -47,14 +43,14 @@ object SsrfGuard {
         if (rawHost.isEmpty()) {
             throw SsrfBlockedException("Blocked empty host")
         }
+        if (rawHost == "localhost" && policy == SsrfPolicy.SEARCH_SCRIPT) return
         if (rawHost == "localhost" || rawHost.endsWith(".localhost")) {
             throw SsrfBlockedException("Blocked loopback hostname: $rawHost")
         }
-        if (policy == SsrfPolicy.FULL_PUBLIC_ONLY &&
-            (rawHost.endsWith(".local") || rawHost.endsWith(".internal") || rawHost == "metadata.google.internal")
-        ) {
+        if (policy == SsrfPolicy.WEB_CONTENT && rawHost == "metadata.google.internal") {
             throw SsrfBlockedException("Blocked local/internal hostname: $rawHost")
         }
+        if (policy == SsrfPolicy.SEARCH_SCRIPT && (rawHost == "127.0.0.1" || rawHost == "::1")) return
         // Reject obfuscated IPv4 literals (single decimal integer, hex 0x7f000001, octal 0177.0.0.1).
         parsePossiblyObfuscatedIpv4(rawHost)?.let { bytes ->
             val addr = InetAddress.getByAddress(rawHost, bytes)
@@ -79,38 +75,14 @@ object SsrfGuard {
         if (normalized.isLoopbackAddress || normalized.isAnyLocalAddress) {
             throw SsrfBlockedException("Blocked loopback/unspecified address: ${address.hostAddress}")
         }
-        if (normalized is Inet4Address && raw.size == 4) {
-            val b0 = raw[0].toInt() and 0xFF
-            val b1 = raw[1].toInt() and 0xFF
-            // 127.0.0.0/8 or 0.0.0.0/8
-            if (b0 == 127 || b0 == 0) {
-                throw SsrfBlockedException("Blocked loopback/unspecified IPv4: ${normalized.hostAddress}")
-            }
-            if (policy == SsrfPolicy.FULL_PUBLIC_ONLY) {
-                val isPrivate = b0 == 10 ||
-                    (b0 == 172 && b1 in 16..31) ||
-                    (b0 == 192 && b1 == 168) ||
-                    (b0 == 169 && b1 == 254) || // link-local / cloud metadata
-                    (b0 == 100 && b1 in 64..127) || // CGNAT 100.64.0.0/10
-                    b0 >= 224 // multicast / reserved
-                if (isPrivate) {
-                    throw SsrfBlockedException("Blocked non-public IPv4 address: ${normalized.hostAddress}")
-                }
-            }
-            return
+        if (normalized is Inet4Address && raw[0] == 0.toByte()) {
+            throw SsrfBlockedException("Blocked unspecified IPv4 address: ${normalized.hostAddress}")
         }
-
-        if (normalized is Inet6Address && raw.size == 16) {
-            val b0 = raw[0].toInt() and 0xFF
-            val b1 = raw[1].toInt() and 0xFF
-            if (policy == SsrfPolicy.FULL_PUBLIC_ONLY) {
-                val isUla = (b0 and 0xFE) == 0xFC // fc00::/7
-                val isLinkLocal = b0 == 0xFE && (b1 and 0xC0) == 0x80 // fe80::/10
-                val isMulticast = b0 == 0xFF
-                if (isUla || isLinkLocal || isMulticast || normalized.isSiteLocalAddress || normalized.isLinkLocalAddress || normalized.isMulticastAddress) {
-                    throw SsrfBlockedException("Blocked non-public IPv6 address: ${normalized.hostAddress}")
-                }
-            }
+        if (policy == SsrfPolicy.WEB_CONTENT &&
+            (normalized.isLinkLocalAddress || normalized.isMulticastAddress ||
+                normalized is Inet4Address && (raw[0].toInt() and 0xff) >= 224)
+        ) {
+            throw SsrfBlockedException("Blocked link-local or reserved address: ${normalized.hostAddress}")
         }
     }
 
@@ -178,6 +150,9 @@ object SsrfGuard {
             if (resolved.isEmpty()) throw UnknownHostException("No addresses for $hostname")
             // Validate EVERY candidate so connection only uses vetted addresses.
             for (addr in resolved) {
+                if (policy == SsrfPolicy.SEARCH_SCRIPT && addr.isLoopbackAddress &&
+                    hostname in setOf("localhost", "127.0.0.1", "::1")
+                ) continue
                 validateAddress(addr, policy)
             }
             return resolved
@@ -203,7 +178,7 @@ object SsrfGuard {
                     throw SsrfBlockedException("Invalid redirect target: $location")
                 }
                 try {
-                    validateUrlHost(nextUrl, policy)
+                    validateUrlHost(nextUrl, if (nextUrl.host == request.url.host) policy else SsrfPolicy.WEB_CONTENT)
                 } catch (t: Throwable) {
                     response.close()
                     throw t

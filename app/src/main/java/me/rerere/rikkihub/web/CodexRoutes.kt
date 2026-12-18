@@ -1,7 +1,6 @@
 package me.rerere.rikkihub.web
 
 import io.ktor.http.HttpHeaders
-import io.ktor.server.application.ApplicationCall
 import io.ktor.server.request.receive
 import io.ktor.server.response.header
 import io.ktor.server.response.respond
@@ -58,13 +57,6 @@ private data class AccountAction(
     val normal: Boolean = false,
 )
 
-internal fun canManageCodex(config: WebAuthConfig, secure: Boolean, authenticated: Boolean): Boolean =
-    config.localhostOnly || secure && authenticated &&
-        webAuthState(config.jwtEnabled, config.accessPassword) == WebAuthState.ACTIVE
-
-internal fun ApplicationCall.codexAdmin(config: WebAuthConfig) =
-    canManageCodex(config, request.local.scheme == "https", canAccessConversationDetails(config))
-
 @Serializable
 private data class ResponseDetails(
     val request: me.rerere.ai.ui.CodexReceipt,
@@ -82,7 +74,6 @@ private data class DialogView(
 
 internal fun Route.codexRoutes(
     manager: CodexOAuthManager,
-    config: () -> WebAuthConfig,
     chat: ChatService,
     conversations: ConversationRepository,
     providers: ProviderManager,
@@ -94,19 +85,11 @@ internal fun Route.codexRoutes(
             val id = call.parameters["id"]!!.toUuid("id")
             val dialog = sessions.get(id.toString())
             call.response.header(HttpHeaders.CacheControl, "no-store")
-            if (!call.codexAdmin(config())) {
-                call.respond(DialogView(false, CodexDialog(search = dialog.search,
-                    conflict = dialog.conflict?.let { "restricted" })))
-            } else {
-                call.respond(DialogView(true, dialog, sessions.running.value.keys.filter { it.owner == id.toString() }))
-            }
+            call.respond(DialogView(true, dialog, sessions.running.value.keys.filter { it.owner == id.toString() }))
         }
         post("/dialog/{id}") {
             val id = call.parameters["id"]!!.toUuid("id")
             val change = call.receive<AccountAction>()
-            if (change.action !in setOf("native", "local", "off", "default") && !call.codexAdmin(config())) {
-                throw ForbiddenException("Codex account access denied")
-            }
             if (change.action == "stop") {
                 sessions.stop(id.toString(), change.attempt)
             } else if (change.action == "resume" || change.action == "trial") {
@@ -116,7 +99,6 @@ internal fun Route.codexRoutes(
             call.respond(mapOf("ok" to true))
         }
         get("/dialog/{id}/details/{message}") {
-            if (!call.codexAdmin(config())) throw ForbiddenException("Codex account access denied")
             val id = call.parameters["id"]!!.toUuid("id")
             val message = call.parameters["message"]!!.toUuid("message")
             val entry = chat.getConversationFlow(id).value.getMessageNodeByMessageId(message)
@@ -128,10 +110,6 @@ internal fun Route.codexRoutes(
         }
         get("/accounts") {
             call.response.header(HttpHeaders.CacheControl, "no-store")
-            if (!call.codexAdmin(config())) {
-                call.respond(AccountList(false))
-                return@get
-            }
             val options = repository.preferences.value
             call.respond(AccountList(
                 true,
@@ -145,7 +123,6 @@ internal fun Route.codexRoutes(
             ))
         }
         post("/accounts") {
-            if (!call.codexAdmin(config())) throw ForbiddenException("Codex account access denied")
             val command = call.receive<AccountAction>()
             val account = command.key?.let { key ->
                 repository.accounts.value.find { it.key == key } ?: throw NotFoundException("Codex account missing")

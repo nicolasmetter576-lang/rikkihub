@@ -77,7 +77,7 @@ function formatTimestamp(ms: number): string {
   }
 }
 
-export function WorkspaceLanSync({ workspaceId }: { workspaceId: string }) {
+export function WorkspaceLanSync({ workspaceId, ref }: { workspaceId: string; ref?: React.Ref<HTMLDivElement> }) {
   const { t } = useTranslation("workspace");
   const queryClient = useQueryClient();
   const [syncingNow, setSyncingNow] = React.useState(false);
@@ -181,7 +181,7 @@ export function WorkspaceLanSync({ workspaceId }: { workspaceId: string }) {
   if (wsQuery.data?.remote) return null;
 
   return (
-    <div className="space-y-3 rounded-xl border p-3" data-testid="workspace-lansync-card">
+    <div ref={ref} className="space-y-3 rounded-xl border p-3" data-testid="workspace-lansync-card">
       <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
         <div className="min-w-0 space-y-0.5">
           <h2 className="text-sm font-medium">{t("lansync.title")}</h2>

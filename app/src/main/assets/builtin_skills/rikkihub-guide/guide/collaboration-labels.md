@@ -21,7 +21,7 @@
 | General subagent | 通用子代理 | 通用子代理 | 汎用サブエージェント | 범용 하위 에이전트 | Allgemeiner Unteragent | Универсальный субагент |
 | Web search | 联网搜索 | 網路搜尋 | ウェブ検索 | 웹 검색 | Websuche | Поиск в интернете |
 | Read web pages | 网页读取 | 讀取網頁 | ウェブページの読み取り | 웹 페이지 읽기 | Webseiten lesen | Чтение веб-страниц |
-| Read-only external tools without approval | 免审批的只读外部工具 | 免審批的唯讀外部工具 | 承認不要の読み取り専用外部ツール | 승인이 필요 없는 읽기 전용 외부 도구 | Schreibgeschützte externe Tools ohne Freigabe | Внешние инструменты только для чтения без подтверждения |
+| External tools without approval, excluding tools marked writable | 免审批的外部工具（不含已标明可写的工具） | 免審批的外部工具（不含已標明可寫的工具） | 承認不要の外部ツール（書き込み可能と明示されたものを除く） | 승인이 필요 없는 외부 도구(쓰기 가능으로 표시된 도구 제외) | Externe Tools ohne Freigabe, außer als schreibend gekennzeichneten Tools | Внешние инструменты без подтверждения, кроме помеченных для записи |
 | Steward assigns specialists | 允许总管派发专家 | 允許總管派發專家 | 管理役が専門家を呼び出す | 관리자의 전문가 배정 | Experten durch Leitung | Координатор назначает экспертов |
 | Use parent chat model | 跟随父聊天模型 | 跟隨上層對話模型 | 親チャットのモデルを使用 | 상위 대화 모델 따르기 | Modell des übergeordneten Chats verwenden | Модель родительского чата |
 | Allow excerpts | 允许传入摘录 | 允許傳入摘錄 | 抜粋の受け渡しを許可 | 발췌문 전달 허용 | Auszüge zulassen | Разрешить передачу отрывков |

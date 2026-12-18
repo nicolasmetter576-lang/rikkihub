@@ -157,7 +157,7 @@ export function ModelList({
     }
 
     return settings.providers
-      .filter((provider) => provider.enabled)
+      .filter((provider) => provider.enabled && (provider.type !== "siwc" || settings.canUseSiwc))
       .flatMap((provider) => provider.models)
       .filter((model) => model.type === "CHAT");
   }, [settings]);
@@ -168,7 +168,7 @@ export function ModelList({
     }
 
     return settings.providers
-      .filter((provider) => provider.enabled && provider.type !== "siwc")
+      .filter((provider) => provider.enabled && (provider.type !== "siwc" || settings.canUseSiwc))
       .map((provider) => {
         const models = provider.models.filter((model) => {
           return model.type === "CHAT" && modelMatchesKeywords(model, searchKeywords);

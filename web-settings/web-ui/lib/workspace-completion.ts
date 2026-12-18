@@ -650,7 +650,7 @@ export const workspaceCompletionIndexCache = new WorkspaceCompletionIndexCache()
 // - `/device` / `/device/<alias前缀>` → 列出可用挂载（alias 即一级目录）。
 // - `/device/<alias>/<tail>` → 精确匹配 alias（unknown → 空，不做 fallback），
 //   在**该挂载内**按已键入父目录做直接子项 listing，继而有界 BFS
-//   （≤8 挂载 / ≤512 条目 / ≤64 目录，单挂载子树，绝不扫整部手机）。
+//   （≤512 条目 / ≤64 目录，单挂载子树，绝不扫整部手机）。
 // - label / insertText 一律是 guest 绝对路径 `/device/<alias>/<path>`。
 // - 隐藏文件（`.` 开头 / `..`）客户端再过滤一遍；symlink 由服务端过滤。
 // - 每次查询都重新拉 availability + mounts 并计算结构指纹（alias/id/source/
@@ -659,7 +659,6 @@ export const workspaceCompletionIndexCache = new WorkspaceCompletionIndexCache()
 // ---------------------------------------------------------------------------
 
 export const DEVICE_COMPLETION_PROVIDER_ID = "device_files";
-export const DEVICE_COMPLETION_MAX_MOUNTS = 8;
 export const DEVICE_COMPLETION_MAX_ENTRIES = 512;
 export const DEVICE_COMPLETION_MAX_DIRS = 64;
 
@@ -713,14 +712,13 @@ export function parseDeviceMentionQuery(query: string): DeviceMentionQuery | nul
   return { kind: "files", rest, alias, dir, namePrefix };
 }
 
-/** 可用挂载：enabled && active，最多 MAX_MOUNTS，按 alias 排序保证指纹稳定。 */
+/** 可用挂载：enabled && active，按 alias 排序保证指纹稳定。 */
 export function usableDeviceMounts(
   mounts: readonly DeviceCompletionMount[],
 ): DeviceCompletionMount[] {
   return mounts
     .filter((mount) => mount.enabled && mount.active)
-    .sort((a, b) => (a.alias < b.alias ? -1 : a.alias > b.alias ? 1 : 0))
-    .slice(0, DEVICE_COMPLETION_MAX_MOUNTS);
+    .sort((a, b) => (a.alias < b.alias ? -1 : a.alias > b.alias ? 1 : 0));
 }
 
 /**

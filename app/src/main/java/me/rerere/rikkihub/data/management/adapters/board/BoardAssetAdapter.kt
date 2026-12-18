@@ -14,6 +14,7 @@ import kotlinx.serialization.json.jsonPrimitive
 import me.rerere.rikkihub.data.board.BoardBlueprintSpec
 import me.rerere.rikkihub.data.board.BoardCoreTypes
 import me.rerere.rikkihub.data.board.BoardDiagnostic
+import me.rerere.rikkihub.data.board.BoardIdentifiers
 import me.rerere.rikkihub.data.board.BoardMap
 import me.rerere.rikkihub.data.board.BoardMap.str
 import me.rerere.rikkihub.data.board.BoardModules
@@ -676,7 +677,7 @@ class BoardAssetAdapter(
         try {
             BoardPresetCompiler.checkPresetUrls(spec)
         } catch (e: BoardPackException) {
-            rejectInvalid(e.message ?: "Preset contains forbidden external or script URL")
+            rejectInvalid(e.message ?: "Preset contains a forbidden file or script URL")
         }
 
         val sampleParams = buildSampleParams(spec)
@@ -833,8 +834,8 @@ class BoardAssetAdapter(
                     }
                 }
                 layer.str("bgImage")?.takeIf { it.isNotBlank() }?.let { bg ->
-                    if (!bg.startsWith("asset:")) {
-                        rejectInvalid("$label map layer '$layerId' bgImage must start with 'asset:'")
+                    if (!bg.startsWith("asset:") && !BoardIdentifiers.isWebImage(bg)) {
+                        rejectInvalid("$label map layer '$layerId' bgImage must be a board asset or HTTP(S) image URL")
                     }
                 }
             }

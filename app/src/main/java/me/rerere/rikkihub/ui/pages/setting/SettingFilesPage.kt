@@ -212,7 +212,6 @@ fun SettingFilesPage(
                     val facts = StorageProtectionFacts(
                         relativePath = entity.relativePath,
                         canonicalFileUrl = "file://${file.absolutePath}",
-                        createdAt = entity.createdAt,
                         leaseExpiresAt = filesManager.attachmentLeases.leaseExpiry(entity.relativePath),
                         nowMillis = now,
                     )

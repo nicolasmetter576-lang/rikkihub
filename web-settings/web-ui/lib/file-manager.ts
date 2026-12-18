@@ -21,8 +21,8 @@ export interface FileManagerVolume {
 }
 
 export interface FileManagerRoots {
-  /** READY / PERMISSION_REQUIRED (grant it in the App) / PASSWORD_REQUIRED (web access password is off). */
-  deviceAccess: "READY" | "PERMISSION_REQUIRED" | "PASSWORD_REQUIRED";
+  /** READY / PERMISSION_REQUIRED (grant it in the App). */
+  deviceAccess: "READY" | "PERMISSION_REQUIRED";
   volumes: FileManagerVolume[];
 }
 

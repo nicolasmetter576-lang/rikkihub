@@ -121,22 +121,21 @@ class WorkspaceManager(
         charset: Charset = StandardCharsets.UTF_8,
     ): String = fileSystem.readText(filesDir(root), path, charset)
 
-    /** LF-normalized editor snapshot; LINUX is read-only at this API boundary. */
     fun readTextSnapshot(
         root: String,
         path: String,
         area: WorkspaceStorageArea = WorkspaceStorageArea.FILES,
     ): WorkspaceTextSnapshot = fileSystem.readTextSnapshot(areaDir(root, area), path)
 
-    /** Revision-aware atomic save is FILES-only. */
     fun writeTextWithRevision(
         root: String,
         path: String,
         text: String,
         expectedRevision: String,
         guard: WorkspaceTextWriteGuard? = null,
+        area: WorkspaceStorageArea = WorkspaceStorageArea.FILES,
     ): WorkspaceTextWriteResult =
-        fileSystem.writeTextWithRevision(filesDir(root), path, text, expectedRevision, guard)
+        fileSystem.writeTextWithRevision(areaDir(root, area), path, text, expectedRevision, guard)
 
     fun mkdir(
         root: String,

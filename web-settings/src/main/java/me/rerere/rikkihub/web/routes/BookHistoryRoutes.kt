@@ -1,5 +1,6 @@
 package me.rerere.rikkihub.web.routes
 
+import io.ktor.http.HttpStatusCode
 import io.ktor.server.request.receive
 import io.ktor.server.response.respond
 import io.ktor.server.routing.Route
@@ -11,6 +12,7 @@ import me.rerere.rikkihub.data.book.history.BookHistoryActions
 import me.rerere.rikkihub.data.book.history.ChapterDiff
 import me.rerere.rikkihub.data.book.history.HistoryEntry
 import me.rerere.rikkihub.data.book.history.HistorySource
+import me.rerere.rikkihub.data.book.history.LockRefusedException
 import me.rerere.rikkihub.data.book.history.TrashedFile
 import me.rerere.rikkihub.data.repository.WorkspaceRepository
 import me.rerere.rikkihub.web.BadRequestException
@@ -18,8 +20,7 @@ import me.rerere.rikkihub.web.CodedApiException
 import me.rerere.rikkihub.web.NotFoundException
 
 /*
- * 作品的版本历史与回收站（App 同一套引擎）。网页端能看、比较、还原、取回、放回；
- * 删一版、清空历史、清空回收站只在 App 里（防工作区里的命令调本机接口）。
+ * 作品的版本历史与回收站（App 同一套引擎）。
  *
  *   GET  /api/workspaces/{id}/book/history?path=     -> BookHistoryDto（新的在前）
  *   GET  /api/workspaces/{id}/book/history/compare?path=&sha= -> BookHistoryCompareDto
@@ -49,6 +50,9 @@ data class BookHistoryCompareDto(val old: String, val revision: String, val diff
 data class BookHistoryRestoreRequest(val path: String, val sha: String, val revision: String, val index: Int? = null)
 
 @Serializable
+private data class DeleteBookVersionRequest(val path: String, val sha: String, val at: Long)
+
+@Serializable
 data class BookHistoryRevisionDto(val revision: String)
 
 @Serializable
@@ -69,7 +73,7 @@ internal fun Route.bookHistoryRoutes(repository: WorkspaceRepository, services: 
     suspend fun <T> versionApi(block: suspend () -> T): T = try {
         workspaceFileApiOperation(block)
     } catch (_: BookHistoryActions.VersionMissingException) {
-        throw CodedApiException(io.ktor.http.HttpStatusCode.Gone, "HISTORY_VERSION_MISSING", "This version is missing or damaged")
+        throw CodedApiException(HttpStatusCode.Gone, "HISTORY_VERSION_MISSING", "This version is missing or damaged")
     }
     route("/history") {
         get {
@@ -105,6 +109,23 @@ internal fun Route.bookHistoryRoutes(repository: WorkspaceRepository, services: 
             val index = request.index ?: throw BadRequestException("Missing 'index'")
             call.respond(BookHistoryRevisionDto(versionApi { actions.takeBack(id, request.path, request.sha, index, request.revision) }))
         }
+        post("/delete") {
+            val id = bookWorkspaceId(call, repository)
+            val request = call.receive<DeleteBookVersionRequest>()
+            val version = history.entries(id, request.path).filterIsInstance<HistoryEntry.Version>()
+                .firstOrNull { it.sha == request.sha && it.at == request.at }
+                ?: throw NotFoundException("Version not found")
+            try {
+                history.deleteVersion(id, request.path, version)
+            } catch (error: LockRefusedException) {
+                throw CodedApiException(HttpStatusCode.Conflict, "LOCK_${error.reason.name}", "Version in use")
+            }
+            call.respond(HttpStatusCode.NoContent)
+        }
+        post("/clear") {
+            history.clear(bookWorkspaceId(call, repository))
+            call.respond(HttpStatusCode.NoContent)
+        }
         post("/checkpoint") {
             val id = bookWorkspaceId(call, repository)
             val request = call.receive<BookHistoryCheckpointRequest>()
@@ -116,6 +137,19 @@ internal fun Route.bookHistoryRoutes(repository: WorkspaceRepository, services: 
         get {
             val id = bookWorkspaceId(call, repository)
             call.respond(BookTrashDto(history.trashed(id)))
+        }
+        post("/delete") {
+            val id = bookWorkspaceId(call, repository)
+            val request = call.receive<BookTrashRestoreRequest>()
+            val item = history.trashed(id).firstOrNull {
+                it.key == request.key && it.name == request.name && it.path == request.path
+            } ?: throw NotFoundException("Not in the trash")
+            history.deleteTrashed(id, item.key, item.name)
+            call.respond(HttpStatusCode.NoContent)
+        }
+        post("/clear") {
+            history.emptyTrash(bookWorkspaceId(call, repository))
+            call.respond(HttpStatusCode.NoContent)
         }
         post("/restore") {
             val id = bookWorkspaceId(call, repository)

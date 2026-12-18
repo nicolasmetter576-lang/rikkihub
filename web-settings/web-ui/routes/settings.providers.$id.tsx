@@ -266,9 +266,6 @@ export default function SettingsProviderDetailPage() {
     return <p className="text-sm text-muted-foreground">{t("common.not_found")}</p>;
   }
 
-  if (draft.type === "siwc") {
-    return <p className="text-sm text-muted-foreground">{t("siwcPhoneOnly")}</p>;
-  }
   const type = draft.type;
   const dirty = savedConfig && (Object.keys(draft) as (keyof ProviderDraft)[]).some(key =>
     key !== "models" && draft[key] !== savedConfig[key] &&
@@ -336,9 +333,9 @@ export default function SettingsProviderDetailPage() {
     setSaving(true);
     try {
       const payload =
-        type === "codex"
+        type === "codex" || type === "siwc"
           ? {
-              type: "codex",
+              type,
               id: draft.id,
               enabled,
               name: draft.name,
@@ -529,6 +526,7 @@ export default function SettingsProviderDetailPage() {
       </div>
 
       {type === "codex" && <CodexAccounts />}
+      {type === "siwc" && <p className="text-sm text-muted-foreground">{t("siwcPlan")}</p>}
 
       <fieldset disabled={saving} className="rk-connection min-w-0 space-y-3">
         {!expectedTarget && (type === "google" || type === "claude" || type === "openai") && (
@@ -540,7 +538,7 @@ export default function SettingsProviderDetailPage() {
           <SettingsField label={t("providers.fields.name")}>
             <Input value={draft.name} onChange={(event) => updateDraft({ name: event.target.value })} />
           </SettingsField>
-          {type !== "codex" && type !== "devin" && type !== "antigravity" ? (
+          {type !== "codex" && type !== "siwc" && type !== "devin" && type !== "antigravity" ? (
             <>
               {type !== "google" || !(draft.vertexAI && draft.useServiceAccount) ? (
                 <ApiKeysPoolEditor
@@ -694,7 +692,7 @@ export default function SettingsProviderDetailPage() {
           </div>
         ) : null}
 
-        <details className="space-y-2 text-sm">
+        {type !== "siwc" && <details className="space-y-2 text-sm">
           <summary className="cursor-pointer py-1 font-medium">
             <ChevronRight aria-hidden className="rk-disclosure size-3.5 shrink-0" />
             {t("providers.headers.title")}
@@ -709,7 +707,7 @@ export default function SettingsProviderDetailPage() {
             onChange={(providerHeadersJson) => updateDraft({ providerHeadersJson })}
             disabled={saving}
           />
-        </details>
+        </details>}
       </fieldset>
       <ProviderSpendLimit key={provider.id} providerId={provider.id} />
 
@@ -724,6 +722,11 @@ export default function SettingsProviderDetailPage() {
               onClick={async () => {
                 setFetchingRemote(true);
                 try {
+                  if (type === "siwc") {
+                    await api.post(`providers/${provider.id}/refresh-catalog`, {}, { retry: 0 });
+                    toast.success(t("siwcRefreshed"));
+                    return;
+                  }
                   const response = await api.get<RemoteModelsResponse>(
                     `providers/${provider.id}/remote-models`,
                   );
@@ -739,10 +742,10 @@ export default function SettingsProviderDetailPage() {
             >
               {fetchingRemote ? t("providers.fetching_remote") : t("providers.fetch_remote")}
             </Button>
-            <Button type="button" variant="outline" onClick={() => openModelEditor(newProviderModel())}>
+            {type !== "siwc" && <Button type="button" variant="outline" onClick={() => openModelEditor(newProviderModel())}>
               <Plus className="size-4" />
               {t("providers.add_model")}
-            </Button>
+            </Button>}
           </div>
         </div>
 
@@ -772,7 +775,7 @@ export default function SettingsProviderDetailPage() {
                   <span className="truncate">
                     {getModelDisplayName(model.displayName, model.modelId)}
                   </span>
-                  {type === "codex" && codex.data?.allowed && <Badge variant="secondary">
+                  {type === "codex" && codex.data && <Badge variant="secondary">
                     {(codex.data.accounts ?? []).filter((a) => a.available && a.models.some((m) => m.slug === model.modelId)).length}/
                     {(codex.data.accounts ?? []).filter((a) => a.enabled).length} {t("codex.available")}
                   </Badge>}

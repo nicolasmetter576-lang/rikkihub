@@ -209,7 +209,6 @@
     "switch": "全局开启配置 RikkiHub",
     "summary": "建助手、改提示词，应用前先看改动",
     "disabled": "已全局关闭，模型看不到这项技能。已有改动仍可手动处理。",
-    "access": "请在本机打开网页，或启用网页访问密码后登录。",
     "new": "另起",
     "history": "记录",
     "hide": "收起",
@@ -249,7 +248,6 @@
     "deny": "不用",
     "apply": "应用 {{count}} 项改动",
     "batch": "应用所选 {{count}} 份",
-    "individual": "单独审阅",
     "batchHint": "按份执行，可能只有部分成功。未勾选的改动不会一起应用。",
     "before": "原来",
     "after": "改为",
@@ -334,6 +332,5 @@
   },
   "character_picker": {
     "cli_http_notice": "角色对话将使用普通 HTTP 模式（不启用工作区 CLI）。"
-  },
-  "cli_control_forbidden": "远程 CLI 控制需要配置访问密码，或仅限本机访问模式使用。"
+  }
 }

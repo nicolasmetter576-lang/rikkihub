@@ -61,7 +61,8 @@ export interface StorageCleanupResponse {
 }
 
 export interface StorageLeaseRenewRequest {
-  urls: string[];
+  urls: readonly string[];
+  owner?: string;
 }
 
 export interface StorageLeaseRenewResponse {
@@ -111,8 +112,8 @@ export const storageApi = {
     return api.post<StorageCleanupResponse>("storage/cleanup", request, options);
   },
 
-  renewLeases(urls: readonly string[], options?: Options): Promise<StorageLeaseRenewResponse> {
-    return api.post<StorageLeaseRenewResponse>("storage/leases", { urls: [...urls] }, options);
+  renewLeases(request: StorageLeaseRenewRequest, options?: Options): Promise<StorageLeaseRenewResponse> {
+    return api.post<StorageLeaseRenewResponse>("storage/leases", request, options);
   },
 };
 
@@ -127,9 +128,8 @@ export function storageDownloadUrl(id: number): string {
   return `/api/storage/files/${id}/download`;
 }
 
-/** 服务端预览白名单（与 StorageRoutes 一致）：仅这些 mime 有 preview。 */
-const PREVIEWABLE_MIMES = new Set(["image/png", "image/jpeg", "image/jpg", "image/gif", "image/webp"]);
-
 export function isPreviewable(mimeType: string): boolean {
-  return PREVIEWABLE_MIMES.has(mimeType.toLowerCase());
+  const mime = mimeType.split(";", 1)[0].trim().toLowerCase();
+  return /^(image|text|audio|video)\//.test(mime) ||
+    ["application/json", "application/xml", "application/xhtml+xml", "application/javascript", "application/ecmascript"].includes(mime);
 }

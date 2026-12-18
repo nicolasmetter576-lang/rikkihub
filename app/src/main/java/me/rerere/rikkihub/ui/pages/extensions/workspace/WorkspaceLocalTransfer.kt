@@ -171,6 +171,7 @@ internal fun LocalTransferDialogs(
     onStartPushback: (previewId: String, unchecked: Set<String>) -> Unit,
     reconnect: suspend (discardLocalCopy: Boolean) -> Unit,
     onDismissResult: () -> Unit,
+    onOpenLanSync: () -> Unit,
 ) {
     var previewMode by remember { mutableStateOf<PushbackMode?>(null) }
     when (request) {
@@ -210,7 +211,12 @@ internal fun LocalTransferDialogs(
         )
     }
     transfer?.takeIf { it.status == WorkspaceTransferState.Status.DONE }?.let { done ->
-        done.conversion?.let { ConversionResultDialog(it, showLinuxHint, onDismissResult) }
+        done.conversion?.let { report ->
+            ConversionResultDialog(report, showLinuxHint, onDismissResult) {
+                onDismissResult()
+                onOpenLanSync()
+            }
+        }
         done.pushback?.let { PushbackResultDialog(it, onDismissResult) }
     }
 }
@@ -473,7 +479,12 @@ private fun PushbackItemRow(item: PushbackItemDto, checked: Boolean, onCheckedCh
 }
 
 @Composable
-private fun ConversionResultDialog(report: me.rerere.rikkihub.data.workspace.ConversionReport, showLinuxHint: Boolean, onDismiss: () -> Unit) {
+private fun ConversionResultDialog(
+    report: me.rerere.rikkihub.data.workspace.ConversionReport,
+    showLinuxHint: Boolean,
+    onDismiss: () -> Unit,
+    onOpenLanSync: () -> Unit,
+) {
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(stringResource(R.string.workspace_converted_title)) },
@@ -498,6 +509,7 @@ private fun ConversionResultDialog(report: me.rerere.rikkihub.data.workspace.Con
             }
         },
         confirmButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.common_confirm)) } },
+        dismissButton = { TextButton(onClick = onOpenLanSync) { Text(stringResource(R.string.lan_sync_title)) } },
     )
 }
 

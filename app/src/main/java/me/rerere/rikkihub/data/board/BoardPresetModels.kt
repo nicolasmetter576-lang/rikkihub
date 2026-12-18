@@ -4,6 +4,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 /**
  * Localized display override for a preset, skin, blueprint, or pack. A preset's [strings] fill the `${t.<key>}`
@@ -209,6 +210,9 @@ object BoardIdentifiers {
     val ICON_PACK_ID = Regex("^[a-z0-9][a-z0-9_-]{1,39}$")
     val ICON_ID = Regex("^[a-z0-9][a-z0-9_-]{0,39}$")
     val RESERVED_JS_KEYS: Set<String> = setOf("__proto__", "constructor", "prototype")
+
+    fun isWebImage(src: String): Boolean =
+        (src.startsWith("https://", true) || src.startsWith("http://", true)) && src.toHttpUrlOrNull() != null
 
     fun isSafeAssetId(id: String): Boolean =
         ASSET_ID.matches(id) &&

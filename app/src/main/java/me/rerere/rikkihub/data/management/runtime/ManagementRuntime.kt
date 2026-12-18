@@ -501,10 +501,6 @@ class ManagementRuntime(
         if (proposal.runId?.startsWith("skill:") != true) proposalChangeSignals.tryEmit(proposal.sessionId)
     }
 
-    internal suspend fun requiresIndividualReview(proposal: Proposal): Boolean =
-        proposal.requiresEnhancedConfirm || requiresIndividualScriptReview(proposal) ||
-            requiresIndividualCollaborationReview(proposal)
-
     // ---------------------------------------------------------------- native approval
 
     /** Native screen loads the frozen proposal and gets an in-process, single-use review handle. */

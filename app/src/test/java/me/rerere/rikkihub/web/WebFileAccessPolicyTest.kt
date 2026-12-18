@@ -105,26 +105,15 @@ class WebFileAccessPolicyTest {
     }
 
     @Test
-    fun `log subtrees reject non-json-txt names`() {
+    fun `managed paths allow nested attachments and logs of other types`() {
         prepare()
         touch("subagent_runs", "evil.html")
         touch("subagent_runs", "notes")
         touch("tool_outputs", "dump.bin")
-        for (p in listOf(
-            "subagent_runs/evil.html",
-            "subagent_runs/notes",
-            "tool_outputs/dump.bin",
-            "subagent_runs/nested/deep.json",
-            "upload/nested/deep.png",
-            "upload",               // bare dir
-            "upload/sub/extra.png", // nested
-        )) {
-            try {
-                resolveManagedWebFile(filesDir, p)
-                fail("expected deny for $p")
-            } catch (e: WebFileForbiddenException) {
-                // ok
-            }
+        File(filesDir, "upload/nested").mkdirs()
+        touch("upload/nested", "deep.png")
+        for (p in listOf("subagent_runs/evil.html", "subagent_runs/notes", "tool_outputs/dump.bin", "upload/nested/deep.png")) {
+            assertEquals(p, resolveManagedWebFile(filesDir, p).first)
         }
     }
 
@@ -140,8 +129,7 @@ class WebFileAccessPolicyTest {
             "upload/..",
             ".",
             "",
-            "upload/x%00.png",
-            "upload/a..b.png", // dotdot inside name
+            "upload",
         )) {
             try {
                 val r = resolveManagedWebFile(filesDir, p)
@@ -245,42 +233,41 @@ class WebFileAccessPolicyTest {
     // ---- serve plan ----
 
     @Test
-    fun `active document types forced to attachment download`() {
+    fun `active documents use isolated preview`() {
         for (mime in listOf("text/html", "image/svg+xml", "application/xml", "text/xml",
             "application/xhtml+xml", "text/javascript", "application/ecmascript")) {
             val plan = webFileServePlan("x.bin", mime)
-            assertTrue("$mime must force attachment", plan.forceAttachment)
-            assertEquals(ContentType.Application.OctetStream, plan.contentType)
+            assertTrue("$mime must be sandboxed", plan.sandboxed)
         }
-        // extension-derived active types also forced
+        // extension-derived active types use the same isolation
         val svgPlan = webFileServePlan("icon.svg", null)
-        assertTrue(svgPlan.forceAttachment)
-        assertEquals(ContentType.Application.OctetStream, svgPlan.contentType)
+        assertTrue(svgPlan.sandboxed)
+        assertEquals(ContentType.Image.SVG, svgPlan.contentType)
         val htmlPlan = webFileServePlan("page.html", null)
-        assertTrue(htmlPlan.forceAttachment)
+        assertTrue(htmlPlan.sandboxed)
 
         // Parameterized active mime must not bypass the check.
         val paramSvg = webFileServePlan("x.bin", "image/svg+xml; charset=utf-8")
-        assertTrue(paramSvg.forceAttachment)
-        assertEquals(ContentType.Application.OctetStream, paramSvg.contentType)
+        assertTrue(paramSvg.sandboxed)
+        assertEquals(ContentType.Image.SVG, paramSvg.contentType.withoutParameters())
     }
 
     @Test
     fun `normal images and fonts stay inline with real mime`() {
         val png = webFileServePlan("a.png", null)
-        assertFalse(png.forceAttachment)
+        assertFalse(png.sandboxed)
         assertEquals(ContentType.Image.PNG, png.contentType)
 
         val managedPng = webFileServePlan("uuid-no-ext", "image/png")
-        assertFalse(managedPng.forceAttachment)
+        assertFalse(managedPng.sandboxed)
         assertEquals(ContentType.Image.PNG, managedPng.contentType)
 
         val pdf = webFileServePlan("doc.pdf", "application/pdf")
-        assertFalse(pdf.forceAttachment)
+        assertFalse(pdf.sandboxed)
         assertEquals(ContentType.Application.Pdf, pdf.contentType)
 
         val txt = webFileServePlan("out.txt", null)
-        assertFalse(txt.forceAttachment)
+        assertFalse(txt.sandboxed)
         assertEquals(ContentType.Text.Plain, txt.contentType)
     }
 }

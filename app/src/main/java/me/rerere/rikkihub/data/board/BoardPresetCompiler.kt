@@ -43,7 +43,7 @@ object BoardPresetCompiler {
     private val EXACT_PLACEHOLDER = Regex("^\\$\\{params\\.([A-Za-z0-9_]+)\\}$")
     private val INLINE_PLACEHOLDER = Regex("\\$\\{params\\.([A-Za-z0-9_]+)\\}")
     private val TEXT_PLACEHOLDER = Regex("\\$\\{t\\.([A-Za-z0-9_]+)\\}")
-    private val FORBIDDEN_URL_SCHEME = Regex("^\\s*(?:https?:|javascript:|vbscript:|file:)", RegexOption.IGNORE_CASE)
+    private val FORBIDDEN_URL_SCHEME = Regex("^\\s*(?:javascript:|vbscript:|file:)", RegexOption.IGNORE_CASE)
     private val URL_BEARING_KEYS = setOf("src", "image", "avatar", "href", "url")
 
     /** Validates [rawParams] against [preset.params], applying defaults and normalizing `focalPoint` to `[0..1]`. */
@@ -85,7 +85,7 @@ object BoardPresetCompiler {
                     throw BoardOpException("param \"$key\" does not match expected format")
                 }
                 if (key in URL_BEARING_KEYS && FORBIDDEN_URL_SCHEME.containsMatchIn(str)) {
-                    throw BoardOpException("param \"$key\" forbids external or script URLs")
+                    throw BoardOpException("param \"$key\" forbids local file or script URLs")
                 }
                 JsonPrimitive(str)
             }
@@ -174,12 +174,11 @@ object BoardPresetCompiler {
     private fun localizedVariants(preset: BoardPresetSpec): List<BoardPresetSpec> =
         (listOf(preset, localize(preset, Locale.ROOT)) + preset.i18n.keys.map { localize(preset, Locale.forLanguageTag(it)) }).distinct()
 
-    /** Rejects external/script URLs in [preset]'s templates and param defaults, in every language. */
     fun checkPresetUrls(preset: BoardPresetSpec) {
         for (variant in localizedVariants(preset)) {
-            variant.params.forEach { (name, spec) -> spec.default?.let { checkNoExternalUrls(it, "${variant.id}.params.$name.default") } }
-            variant.template?.let { checkNoExternalUrls(it, variant.id) }
-            variant.dockFallback?.let { checkNoExternalUrls(it, "${variant.id}.dockFallback") }
+            variant.params.forEach { (name, spec) -> spec.default?.let { checkUrlSchemes(it, "${variant.id}.params.$name.default") } }
+            variant.template?.let { checkUrlSchemes(it, variant.id) }
+            variant.dockFallback?.let { checkUrlSchemes(it, "${variant.id}.dockFallback") }
         }
     }
 
@@ -531,16 +530,15 @@ object BoardPresetCompiler {
         }
     }
 
-    /** Rejects external/script URLs (`http(s):`, `javascript:`, `file:`) embedded in preset template trees. */
-    fun checkNoExternalUrls(element: JsonElement, ref: String) {
+    fun checkUrlSchemes(element: JsonElement, ref: String) {
         when (element) {
-            is JsonArray -> element.forEach { checkNoExternalUrls(it, ref) }
+            is JsonArray -> element.forEach { checkUrlSchemes(it, ref) }
             is JsonObject -> {
                 for ((k, v) in element) {
                     if (k in URL_BEARING_KEYS && v is JsonPrimitive && v.isString && FORBIDDEN_URL_SCHEME.containsMatchIn(v.content)) {
-                        throw BoardPackException("$ref contains forbidden external/script URL in \"$k\"")
+                        throw BoardPackException("$ref contains a forbidden file or script URL in \"$k\"")
                     }
-                    checkNoExternalUrls(v, ref)
+                    checkUrlSchemes(v, ref)
                 }
             }
             else -> Unit

@@ -905,8 +905,10 @@ export const workspaceApi = {
     const params = new URLSearchParams({ area, path });
     return api.get<WorkspaceFileContent>(`workspaces/${id}/files/content?${params.toString()}`);
   },
-  writeFile(id: string, path: string, content: string, expectedRevision?: string) {
-    const params = new URLSearchParams({ area: "FILES", path });
+  writeFile(id: string, path: string, content: string, expectedRevision?: string,
+    area: WorkspaceStorageArea = "FILES", runtimeKey?: string | null) {
+    const params = new URLSearchParams({ area, path });
+    if (runtimeKey) params.set("runtimeKey", runtimeKey);
     return api.put<WorkspaceFileEntry>(`workspaces/${id}/files/content?${params.toString()}`, {
       content,
       overwrite: true,

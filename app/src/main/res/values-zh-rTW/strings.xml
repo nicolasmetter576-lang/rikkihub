@@ -3833,8 +3833,6 @@
   <string name="backup_page_s3_path_style">路徑樣式</string>
   <string name="backup_page_s3_path_style_desc">使用 endpoint/bucket/object。關閉後使用 bucket.endpoint/object。</string>
   <string name="workspace_page_name_duplicate">名稱已存在</string>
-  <string name="setting_mcp_page_name_invalid">名稱只能包含英文字母和數字</string>
-  <string name="error_mcp_invalid_server_name">無效的MCP伺服器名稱（僅允許英數字元）：%1$s</string>
   <string name="setting_asr_configure_base_url">Base URL</string>
   <string name="setting_asr_configure_sample_rate">取樣率</string>
   <string name="setting_asr_configure_segment_duration">分段時長</string>
@@ -4024,7 +4022,7 @@
   <string name="codex_provider_description">使用 OpenAI Codex OAuth 和 Responses API。此整合依賴 Codex 服務相容性。</string>
   <string name="codex_sign_in">使用 OpenAI OAuth 登入</string>
   <string name="siwc_return">請返回 RikkiHub 完成登入</string>
-  <string name="siwc_phone_only">請啟用 ChatGPT (SIWC)，從手機主聊天傳送。</string>
+  <string name="siwc_personal_chat">請啟用 ChatGPT (SIWC)，在本人的主聊天中傳送。</string>
   <string name="siwc_manage">管理用量</string>
   <string name="siwc_plan">使用 ChatGPT 方案</string>
   <string name="siwc_sign_out">登出</string>
@@ -4039,7 +4037,7 @@
   <string name="siwc_resume">恢復並重新整理</string>
   <string name="siwc_revoke">已在本機登出，遠端撤銷未確認。請在 ChatGPT 設定中斷開應用程式。</string>
   <string name="siwc_failed">操作未完成，請檢查網路後重試。</string>
-  <string name="siwc_notice">僅供本人在手機主聊天使用。對話內容、隨訊息傳送的附件與工具結果將傳給 OpenAI，符合條件的請求會用到 ChatGPT 方案額度或點數。帳號資訊和權杖僅在本機加密儲存。登出後清除權杖，保留註冊資訊供重新登入。</string>
+  <string name="siwc_notice">僅供本人在手機或網頁主聊天使用。對話內容、隨訊息傳送的附件與工具結果將傳給 OpenAI，符合條件的請求會用到 ChatGPT 方案額度或點數。帳號資訊和權杖僅在本機加密儲存。登出後清除權杖，保留註冊資訊供重新登入。</string>
   <string name="siwc_welcome">符合條件的請求將使用 ChatGPT 方案額度或點數。可在 ChatGPT 設定中查看和管理用量。</string>
   <string name="siwc_terms">登入條款</string>
   <string name="siwc_switch_note">切換將停止進行中的請求。下次傳送時，對話記錄可能傳給所選帳號。</string>
@@ -4407,8 +4405,7 @@
     <string name="creator_skill_example_action">填入範例</string>
     <string name="creator_skill_hide_keyboard">收起鍵盤</string>
     <string name="creator_skill_restore">還原上版</string>
-    <string name="creator_skill_batch">點選要套用的變更。每份分別顯示結果，敏感變更需逐份審閱。</string>
-    <string name="creator_skill_individual">單獨審閱</string>
+    <string name="creator_skill_batch">點選要套用的變更。每份分別顯示結果。</string>
     <string name="creator_skill_expires">%1$s 前有效</string>
     <string name="creator_skill_undo_preview">復原預覽</string>
     <string name="creator_skill_undo">查看復原內容</string>
@@ -5331,6 +5328,8 @@
   <string name="setting_media_page_provider_type">供應商類型</string>
   <string name="setting_media_page_providers">供應商</string>
   <string name="setting_media_page_s3_desc">用於為僅接受公網連結的媒體介面中轉本機素材，上傳檔案 7 天自動清理（與備份 S3 獨立）。</string>
+  <string name="setting_media_download_origin">額外下載站台</string>
+  <string name="setting_media_download_origin_desc">選填。下載時也會向這個站台傳送 API 金鑰。請填寫信任的站台網址，包含協定和連接埠。</string>
   <string name="setting_media_page_workspace_id">Workspace ID</string>
   <string name="setting_media_page_workspace_id_desc">取代 Base URL 中的 %1$s。若 URL 沒有佔位符，請留空。</string>
   <string name="setting_page_media">媒體</string>

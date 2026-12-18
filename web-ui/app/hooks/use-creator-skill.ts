@@ -13,7 +13,6 @@ export interface CreatorProposal {
   count: number;
   expiresAt: number;
   diff: CreatorDiffLine[];
-  individual: boolean;
   canApply: boolean;
   reason: string;
   undoOf?: string | null;
@@ -51,7 +50,6 @@ export interface CreatorRecord extends RecordSummary, CreatorDraft {
 
 export interface CreatorSkillStatus {
   enabled: boolean;
-  access: boolean;
   legacyVisible: boolean;
   revision: number;
   records: RecordSummary[];

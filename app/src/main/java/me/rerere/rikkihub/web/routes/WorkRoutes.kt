@@ -33,9 +33,6 @@ import me.rerere.rikkihub.service.ChatService
 import me.rerere.rikkihub.web.BadRequestException
 import me.rerere.rikkihub.web.ConflictException
 import me.rerere.rikkihub.web.NotFoundException
-import me.rerere.rikkihub.web.WebAuthConfig
-import me.rerere.rikkihub.web.WebCliControlForbiddenException
-import me.rerere.rikkihub.web.canAccessConversationDetails
 
 // Do not serialize a task or attempt directly. Leases, dispatch inputs and connection
 // identities are internal. Large content is read separately by immutable version.
@@ -145,24 +142,18 @@ private data class DocumentTarget(
 internal fun Route.workRoutes(
     chat: ChatService,
     conversations: ConversationRepository,
-    auth: () -> WebAuthConfig,
 ) {
     val work = chat.work ?: return
     val ledger = work.ledger
 
-    fun ApplicationCall.requireAccess() {
-        response.header(HttpHeaders.CacheControl, "private, no-store")
-        if (!canAccessConversationDetails(auth())) throw WebCliControlForbiddenException()
-    }
-
     suspend fun ApplicationCall.task(): WorkTask {
-        requireAccess()
+        response.header(HttpHeaders.CacheControl, "private, no-store")
         return ledger.get(parameters["task"].toUuid("task id").toString())
             ?: throw NotFoundException("Task unavailable")
     }
 
     suspend fun ApplicationCall.version(): WorkVersion {
-        requireAccess()
+        response.header(HttpHeaders.CacheControl, "private, no-store")
         return ledger.version(parameters["version"].toUuid("version id").toString())
             ?.takeIf { it.kind in setOf("DOCUMENT", "INPUT", "DRAFT", "MESSAGE") }
             ?: throw NotFoundException("Version unavailable")
@@ -181,13 +172,13 @@ internal fun Route.workRoutes(
 
     route("/work") {
         get {
-            call.requireAccess()
+            call.response.header(HttpHeaders.CacheControl, "private, no-store")
             val conversationId = call.request.queryParameters["conversationId"]?.toUuid("conversation id")
             val tasks = if (conversationId == null) ledger.active() else ledger.list(conversationId.toString())
             call.respond(webWorkTasks(tasks))
         }
         get("/recovery") {
-            call.requireAccess()
+            call.response.header(HttpHeaders.CacheControl, "private, no-store")
             call.respond(webWorkTasks(ledger.pendingRecovery()))
         }
         route("/tasks/{task}") {
@@ -217,7 +208,6 @@ internal fun Route.workRoutes(
                 call.respond(webWorkTasks(ledger.previewTree(task.id)))
             }
             post("/control") {
-                call.requireAccess()
                 val request = call.receive<ControlRequest>()
                 val task = call.task()
                 val operation = request.operationId.toUuid("operation id").toString()
@@ -231,7 +221,6 @@ internal fun Route.workRoutes(
                 ))
             }
             post("/instruct") {
-                call.requireAccess()
                 val request = call.receive<Instruction>()
                 val task = call.task()
                 if (request.text.isBlank()) throw BadRequestException("Empty instruction")
@@ -242,21 +231,20 @@ internal fun Route.workRoutes(
             }
         }
         get("/targets") {
-            call.requireAccess()
+            call.response.header(HttpHeaders.CacheControl, "private, no-store")
             val assistant = call.request.queryParameters["assistantId"].toUuid("assistant id")
             if (CreatorAssistantDefinition.isCreator(assistant)) throw BadRequestException("Invalid recipient")
             val chats = conversations.getConversationsOfAssistant(assistant).first()
             call.respond(chats.map { TargetChat(it.id.toString(), it.title, WorkLedger.Recipient(it)) })
         }
         get("/documents") {
-            call.requireAccess()
+            call.response.header(HttpHeaders.CacheControl, "private, no-store")
             val id = call.request.queryParameters["conversationId"]?.toUuid("conversation id")
             call.respond(ledger.versions(id?.toString()))
         }
         post("/documents") {
-            call.requireAccess()
+            call.response.header(HttpHeaders.CacheControl, "private, no-store")
             val request = call.receive<DocumentSave>()
-            call.requireAccess()
             if (request.label.isBlank()) throw BadRequestException("Missing document name")
             val id = request.conversationId
             if (request.previousId == null && id.isNotEmpty()) target(id)
@@ -287,7 +275,6 @@ internal fun Route.workRoutes(
             }
             for (action in listOf("reference", "transfer")) {
                 post("/$action") {
-                    call.requireAccess()
                     val request = call.receive<DocumentTarget>()
                     val version = call.version()
                     if (version.kind != "DOCUMENT") throw BadRequestException("A published document is required")

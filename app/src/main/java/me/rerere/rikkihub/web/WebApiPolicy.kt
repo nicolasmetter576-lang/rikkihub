@@ -35,6 +35,11 @@ internal const val WEB_OPEN_PROVIDER = "auth-open"
 
 /** Principal of a call admitted because web auth is switched off. */
 object WebOpenAccessPrincipal
+
+// A personal subscription can be used by the owner's browser, never by anonymous LAN guests.
+internal fun ApplicationCall.canUseSiwc(): Boolean =
+    principal<WebJwt>() != null || request.local.remoteAddress in setOf("127.0.0.1", "::1", "0:0:0:0:0:0:0:1")
+
 private const val WEB_AUTH_REALM = "rikkihub-web-api"
 /** Plain name on purpose: the `__Host-` prefix would need `Secure`, which plain-HTTP LAN use cannot set. */
 internal const val WEB_SESSION_COOKIE = "rikkihub-session"
@@ -95,9 +100,6 @@ const val WEB_ERROR_BAD_REQUEST = "WEB_BAD_REQUEST"
 /** Unhandled server failure; body is a fixed generic message, never a leak. */
 const val WEB_ERROR_INTERNAL = "WEB_INTERNAL_ERROR"
 
-/** CLI remote control requires web access password or localhost-only mode. */
-const val WEB_ERROR_CLI_CONTROL_FORBIDDEN = "WEB_CLI_CONTROL_FORBIDDEN"
-
 class WebTlsRequiredException : ApiException("HTTPS required", HttpStatusCode.Forbidden, WEB_ERROR_TLS_REQUIRED)
 
 class WebAuthDisabledException : ApiException(
@@ -136,14 +138,6 @@ class WebBadRequestApiException(message: String) : ApiException(
     errorCode = WEB_ERROR_BAD_REQUEST,
 )
 
-class WebCliControlForbiddenException(
-    message: String = "CLI remote control requires web access password or localhost-only mode",
-) : ApiException(
-    message = message,
-    status = HttpStatusCode.Forbidden,
-    errorCode = WEB_ERROR_CLI_CONTROL_FORBIDDEN,
-)
-
 // ---- Installable boundary ----
 
 /** Snapshot of the web-auth settings checked per request. */
@@ -152,23 +146,7 @@ data class WebAuthConfig(
     val accessPassword: String,
     /** Production listener is TLS-only. False exists for explicit loopback test/dev fixtures. */
     val requireHttps: Boolean = false,
-    val localhostOnly: Boolean = false,
 )
-
-fun requireCliControlAllowed(config: WebAuthConfig) {
-    if (!config.localhostOnly && webAuthState(config.jwtEnabled, config.accessPassword) != WebAuthState.ACTIVE) {
-        throw WebCliControlForbiddenException()
-    }
-}
-
-internal fun ApplicationCall.canAccessConversationDetails(config: WebAuthConfig): Boolean =
-    when (webAuthState(config.jwtEnabled, config.accessPassword)) {
-        WebAuthState.ACTIVE -> principal<WebJwt>()?.let {
-            !it.id.isNullOrBlank() && (it.expiresAtMillis ?: 0) > System.currentTimeMillis()
-        } == true
-        WebAuthState.DISABLED -> config.localhostOnly && principal<WebOpenAccessPrincipal>() != null
-        WebAuthState.PASSWORD_MISSING -> false
-    }
 
 /**
  * Error serialization for the web API: stable JSON `{error, code, errorCode}`

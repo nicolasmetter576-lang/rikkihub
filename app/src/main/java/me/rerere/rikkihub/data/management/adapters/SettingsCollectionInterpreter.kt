@@ -8,11 +8,15 @@ import me.rerere.ai.provider.*
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkihub.data.creator.definition.AssistantRegistry
 import me.rerere.rikkihub.data.datastore.Settings
+import me.rerere.rikkihub.data.datastore.DEFAULT_PROVIDERS
+import me.rerere.rikkihub.data.datastore.convertTo
 import me.rerere.rikkihub.data.management.ports.*
+import me.rerere.rikkihub.data.management.proposal.ProposalErrorCode
 import me.rerere.rikkihub.data.model.*
 import me.rerere.tavern.prompt.PromptEntry
 import me.rerere.rikkihub.data.character.PresetFormatException
 import me.rerere.rikkihub.data.character.PresetPorting
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import kotlin.uuid.Uuid
 
 /** Domain-constrained fields, NOT RFC6902, arbitrary Settings JSON or paths. */
@@ -201,13 +205,39 @@ object SettingsCollectionInterpreter {
         "settings.assistantTags" -> settings.copy(assistantTags = patchList(settings.assistantTags,
             Tag.serializer(), setOf("name"), op.patch, { Tag(id = Uuid.parse(it), name = "") }) { require(it.name.length in 1..1024) })
         PROVIDERS -> settings.copy(providers = patchProviders(settings.providers, op.patch))
+            .also { checkRemovedModels(settings, it) }
         else -> NativeCollections.resolve(op.collectionId)?.let { applyNative(settings, it, op.patch) } ?: run {
             val provider = providerFor(settings, op.collectionId)
             val models = patchList(provider.models, Model.serializer(), modelFields, op.patch,
                 { Model(id = Uuid.parse(it)) }, validate = ::validateModel)
             settings.copy(providers = settings.providers.map {
                 if (it.id == provider.id) it.copyProvider(models = models) else it
-            })
+            }).also { checkRemovedModels(settings, it) }
+        }
+    }
+
+    // Check the effective bindings at this step, including changes made before approval or undo.
+    internal fun checkRemovedModels(before: Settings, after: Settings) {
+        if (before.providers === after.providers) return
+        val removed = hashSetOf<Uuid>()
+        for (provider in before.providers) provider.models.mapTo(removed) { it.id }
+        for (provider in after.providers) provider.models.forEach { removed.remove(it.id) }
+        if (removed.isEmpty()) return
+        with(after) {
+            val slots = mapOf("CHAT" to chatModelId, "FAST" to fastModelId,
+                "TRANSLATE" to translateModeId, "TRANSLATE_VISION" to translateVisionModelId,
+                "IMAGE_GENERATION" to imageGenerationModelId, "OCR" to ocrModelId).filterValues { it in removed }.keys
+            val bound = assistants.filter {
+                it.chatModelId in removed ||
+                    it.collaboration?.stewardModelId?.let(Uuid::parseOrNull) in removed ||
+                    it.subagents.genericDefaults?.modelId?.let(Uuid::parseOrNull) in removed
+            }.map { it.name }
+            val favorite = favoriteModels.any { it in removed }
+            if (slots.isNotEmpty() || bound.isNotEmpty() || favorite) reject(
+                ProposalErrorCode.MISSING_REPLACEMENT_PLAN,
+                "This model is still in use (default slots: ${slots.toList()}, assistants or their agents: ${bound.take(8)}, " +
+                    "favorite: $favorite). Move these bindings before Delete. You can change slots and assistant models " +
+                    "earlier in the same call. Change favorites in the app.")
         }
     }
 
@@ -283,7 +313,6 @@ object SettingsCollectionInterpreter {
         return settings.providers.firstOrNull { it.id == id } ?: rejectNotFound("Provider not found")
     }
 
-    /** Providers can be created and patched; deleting or reordering them stays in the app. */
     private fun patchProviders(initial: List<ProviderSetting>, patch: CollectionPatch): List<ProviderSetting> = when (patch) {
         is CollectionPatch.Create -> {
             val id = Uuid.parse(patch.id)
@@ -303,8 +332,18 @@ object SettingsCollectionInterpreter {
             val current = initial.firstOrNull { it.id.toString() == patch.id } ?: rejectNotFound("Object not found")
             initial.map { if (it.id == current.id) mergeProvider(it, patch.fields, current.customHeaders, creating = false) else it }
         }
-        is CollectionPatch.Remove -> rejectForbidden("Providers cannot be deleted here; the user deletes them in the app")
-        is CollectionPatch.Reorder -> rejectForbidden("Providers cannot be reordered here")
+        is CollectionPatch.Remove -> {
+            val ids = patch.ids.mapTo(hashSetOf(), Uuid::parse)
+            if (DEFAULT_PROVIDERS.any { it.id in ids }) rejectForbidden("Disable built-in providers instead of removing them")
+            initial.filterNot { it.id in ids }
+        }
+        is CollectionPatch.Reorder -> {
+            val byId = initial.associateBy { it.id.toString() }
+            require(patch.orderedIds.size == initial.size && patch.orderedIds.toSet() == byId.keys) {
+                "Reorder must contain each provider exactly once"
+            }
+            patch.orderedIds.map(byId::getValue)
+        }
         is CollectionPatch.Batch -> {
             require(patch.patches.size in 1..64 && patch.patches.none { it is CollectionPatch.Batch }) { "Invalid nested batch" }
             patch.patches.fold(initial) { current, child -> patchProviders(current, child) }
@@ -314,18 +353,37 @@ object SettingsCollectionInterpreter {
     private fun mergeProvider(
         current: ProviderSetting, input: Map<String, JsonElement>, existingHeaders: List<CustomHeader>, creating: Boolean,
     ): ProviderSetting {
-        val raw = objectJson(ProviderSetting.serializer(), current)
-        val type = raw.getValue("type").jsonPrimitive.content
         val fields = input.toMutableMap()
-        fields.remove("type")?.let { given ->
-            val asked = (given as? JsonPrimitive)?.takeIf { it.isString }?.content?.let { providerType(it) }
-            if (asked != type) rejectForbidden("A provider's type cannot be changed (this one is $type)")
+        val previousType = providerType(current)
+        val type = fields.remove("type")?.let { given ->
+            (given as? JsonPrimitive)?.takeIf { it.isString }?.content?.let(::providerType)
+                ?: rejectInvalid("Unknown provider type")
+        } ?: previousType
+        val base = if (type == previousType) current else {
+            if (previousType !in creatableProviderTypes || DEFAULT_PROVIDERS.any { it.id == current.id }) {
+                rejectForbidden("Built-in provider types are fixed")
+            }
+            current.convertTo(when (type) {
+                "openai" -> ProviderSetting.OpenAI::class
+                "google" -> ProviderSetting.Google::class
+                "claude" -> ProviderSetting.Claude::class
+                else -> rejectInvalid("Choose one of $creatableProviderTypes")
+            })
+        }
+        val raw = objectJson(ProviderSetting.serializer(), base).toMutableMap()
+        val destinationChanged = !creating && (type != previousType || "baseUrl" in fields) &&
+            changesOrigin(objectJson(ProviderSetting.serializer(), current)["baseUrl"], fields["baseUrl"] ?: raw["baseUrl"])
+        if (destinationChanged) {
+            raw.keys.removeAll(providerSecretFields + setOf("customHeaders", "balanceOption", "serviceAccountEmail", "projectId"))
+            raw["models"] = strictJson.encodeToJsonElement(base.models.map { model ->
+                model.copy(customHeaders = emptyList(), customBodies = emptyList())
+            })
         }
         val allowed = providerFields(type)
         val unknown = fields.keys.filterNot { it in allowed }
         if (unknown.isNotEmpty()) rejectForbidden("Field(s) $unknown cannot be set on a $type provider; writable fields: ${allowed.sorted()}")
         require(fields.size <= 64 && fields.toString().length <= 256 * 1024) { "At most 64 fields and 256 KiB per change" }
-        fields["customHeaders"]?.let { fields["customHeaders"] = mergeHeaders(it, existingHeaders) }
+        fields["customHeaders"]?.let { fields["customHeaders"] = mergeHeaders(it, if (destinationChanged) emptyList() else existingHeaders) }
         if ("apiKey" in fields && "apiKeys" !in fields && type in creatableProviderTypes) {
             fields["apiKeys"] = JsonArray(emptyList())
         }
@@ -343,6 +401,13 @@ object SettingsCollectionInterpreter {
         }
         // A patch checks only what it sets: values the user typed in the app are not re-validated.
         return decoded.also { validateProvider(it, if (creating) null else fields.keys) }
+    }
+
+    internal fun changesOrigin(previous: JsonElement?, next: JsonElement?): Boolean {
+        if (previous == next) return false
+        val from = previous?.jsonPrimitive?.contentOrNull?.toHttpUrlOrNull() ?: return true
+        val to = next?.jsonPrimitive?.contentOrNull?.toHttpUrlOrNull() ?: return true
+        return from.scheme != to.scheme || from.host != to.host || from.port != to.port
     }
 
     /** `[{name, value?}]`: an entry without value keeps the stored value of that header. */

@@ -29,6 +29,7 @@ import me.rerere.rikkihub.data.ai.UsageRecorder
 import me.rerere.rikkihub.data.ai.qubagu.Qubagu
 import me.rerere.rikkihub.data.ai.mcp.LiveMcpToolPolicy
 import me.rerere.rikkihub.data.ai.mcp.McpManager
+import me.rerere.rikkihub.data.ai.mcp.byWireName
 import me.rerere.rikkihub.data.ai.tools.local.LocalToolOption
 import me.rerere.rikkihub.data.ai.tools.local.LocalTools
 import me.rerere.rikkihub.data.ai.tools.local.PseudoIoNames
@@ -73,9 +74,6 @@ private const val TAG = "ChatToolFactory"
 internal fun shouldUseExternalWebSearch(assistant: Assistant, model: Model): Boolean {
     return assistant.enableWebSearch && BuiltInTools.Search !in model.tools
 }
-
-class InvalidMcpServerNamesException(val names: List<String>) :
-    IllegalStateException("Invalid MCP server names: ${names.joinToString(", ")}")
 
 /** Creates the complete tool set for one generation run, including approval resumption. */
 class ChatToolFactory(
@@ -474,27 +472,16 @@ class ChatToolFactory(
                 skillVersions[name]?.let { "skill:$name:$it" }
             })
         val mcpRawEntries = mcpManager.getLiveTools(assistant)
-        val mcpToolList = buildList {
-            val invalidNames = mcpRawEntries
-                .map { it.serverName }
-                .distinct()
-                .filter { name -> name.isEmpty() || !name.all { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' } }
-            if (invalidNames.isNotEmpty()) {
-                throw InvalidMcpServerNamesException(invalidNames)
-            }
-            mcpRawEntries.forEach { issued ->
-                val (_, serverName, tool) = issued
-                add(
-                    Tool(
-                        name = "mcp__${serverName}__${tool.name}",
-                        description = tool.description ?: "",
-                        parameters = { tool.inputSchema },
-                        needsApproval = { tool.needsApproval },
-                        execute = { mcpManager.callTool(assistant.id, issued, it.jsonObject) },
-                        concurrency = if (tool.isParallel) ToolConcurrency.Parallel else ToolConcurrency.Exclusive,
-                    )
-                )
-            }
+        val mcpToolList = mcpRawEntries.byWireName().map { (name, issued) ->
+            val tool = issued.tool
+            Tool(
+                name = name,
+                description = tool.description.orEmpty(),
+                parameters = { tool.inputSchema },
+                needsApproval = { tool.needsApproval },
+                execute = { mcpManager.callTool(assistant.id, issued, it.jsonObject) },
+                concurrency = if (tool.isParallel) ToolConcurrency.Parallel else ToolConcurrency.Exclusive,
+            )
         }.applyBuiltinConcurrency(settings.toolExecution)
             .applyBuiltinOverrides(overrides, effectiveSkillPlaceholders, texts = toolTexts)
 
@@ -639,9 +626,9 @@ class ChatToolFactory(
             rawCallables += RawCallable(stableId = sid, originalName = sid, namespace = "qubagu", tool = t, deferred = false)
         }
         mcpRawEntries.forEachIndexed { idx, issued ->
-            val (_, serverName, mcpTool) = issued
+            val serverName = issued.serverName
             val toolObj = mcpToolList.getOrNull(idx) ?: return@forEachIndexed
-            val stableId = "mcp__${serverName}__${mcpTool.name}"
+            val stableId = toolObj.name
             rawCallables += RawCallable(
                 stableId = stableId,
                 originalName = stableId,

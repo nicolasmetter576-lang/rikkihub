@@ -103,7 +103,6 @@ import {
   type ConversationCliPreviewResponse,
   fetchConversationCliPreview,
   formatCliSessionSummary,
-  isCliControlForbiddenError,
   normalizeCliPermissionMode,
   resolveCliAgentName,
   resolveCliSessionDisplay,
@@ -122,6 +121,7 @@ import { type Draft, useChatInputStore, useAppStore, useSettingsStore } from "~/
 import { displayScriptsSignature } from "@overlay/lib/tavern";
 import { ActiveCharacterContext, useActiveCharacter } from "@overlay/hooks/use-active-character";
 import {
+  PreviewMessageContext,
   useWorkbench,
   useWorkbenchController,
   WorkbenchProvider,
@@ -774,8 +774,8 @@ export function CliSessionBadge({
   const agentName = resolveCliAgentName(cliSession.agentId, customCliAgents);
   const isBuiltinAgy = cliSession.agentId === "builtin:agy";
   const effectiveProfileMode: AgyProfileMode =
-    cliSession.usesSharedWorkspace ? "native_aligned"
-      : snapshot?.effectiveProfileMode ?? cliSession.profileMode ?? (cliSession.acpSessionId ? "raw_agy" : "native_aligned");
+    snapshot?.effectiveProfileMode ?? cliSession.profileMode ??
+    (!cliSession.usesSharedWorkspace && cliSession.acpSessionId ? "raw_agy" : "native_aligned");
   const modelId = cliSession.modelId?.trim() || cliSession.configValues?.model?.trim() || null;
   const modeId = cliSession.modeId?.trim() || cliSession.configValues?.mode?.trim() || null;
   const permissionMode = normalizeCliPermissionMode(cliSession.permissionMode);
@@ -797,11 +797,7 @@ export function CliSessionBadge({
         await fn();
         onRefresh?.();
       } catch (err) {
-        const message = isCliControlForbiddenError(err)
-          ? t("common:cli_control_forbidden")
-          : err instanceof Error
-            ? err.message
-            : t("conversations.cli.control_failed");
+        const message = extractErrorMessage(err, t("conversations.cli.control_failed"));
         if (err instanceof ApiError && err.code === 409) onRefresh?.();
         setLocalError(message);
         onControlError?.(message);
@@ -1045,19 +1041,19 @@ export function CliSessionBadge({
               </div>
               {isBuiltinAgy ? (
                 <div className="space-y-1.5">
-                  {!cliSession.usesSharedWorkspace ? (
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-muted-foreground">
-                        {t("conversations.cli.profile_mode")}
-                      </span>
-                      <div className="inline-flex rounded-md border bg-muted/40 p-0.5">
-                        {(
-                          [
-                            ["native_aligned", t("conversations.cli.profile_native")],
-                            ["workspace_agent", t("conversations.cli.profile_workspace")],
-                            ["raw_agy", t("conversations.cli.profile_raw")],
-                          ] as const
-                        ).map(([modeKey, label]) => (
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-muted-foreground">
+                      {t("conversations.cli.profile_mode")}
+                    </span>
+                    <div className="inline-flex rounded-md border bg-muted/40 p-0.5">
+                      {(
+                        [
+                          ["native_aligned", t("conversations.cli.profile_native")],
+                          ["workspace_agent", t("conversations.cli.profile_workspace")],
+                          ["raw_agy", t("conversations.cli.profile_raw")],
+                        ] as const
+                      ).filter(([modeKey]) => !cliSession.usesSharedWorkspace || modeKey !== "workspace_agent")
+                        .map(([modeKey, label]) => (
                           <Button
                             key={modeKey}
                             type="button"
@@ -1071,9 +1067,8 @@ export function CliSessionBadge({
                             {label}
                           </Button>
                         ))}
-                      </div>
                     </div>
-                  ) : null}
+                  </div>
                   <Button
                     type="button"
                     size="xs"
@@ -1121,7 +1116,6 @@ export function CliSessionBadge({
                             {t("work.platform")} · {previewData.preview.platformDeclarations.join(", ")}
                           </p>}
                           <AgySpecialistPreview preview={previewData.preview} />
-                          {previewData.limited && <p className="text-muted-foreground">{t("context.forbidden")}</p>}
                           {previewData.trace.available ? (
                             <div className="text-muted-foreground">
                               Trace {previewData.trace.totalSteps} steps · In{" "}
@@ -1390,31 +1384,33 @@ const ConversationTimeline = React.memo(
                   id={getConversationMessageAnchorId(message.id)}
                   className="scroll-mt-24"
                 >
-                  <ChatMessage
-                    conversationId={activeId}
-                    node={node}
-                    message={message}
-                    loading={isGenerating && index === selectedNodeMessages.length - 1}
-                    isLastMessage={index === selectedNodeMessages.length - 1}
-                    isCliSession={isCliSession}
-                    assistant={assistant}
-                    model={model}
-                    translating={translatingIds.has(message.id)}
-                    onEdit={onEdit}
-                    onDelete={onDelete}
-                    skipDeleteConfirm={Boolean(message.isContextCheckpoint) || affectedMessageIds.has(message.id)}
-                    onFork={onFork}
-                    onOpenContextUsage={onOpenContextUsage}
-                    onRegenerate={onRegenerate}
-                    onRerollDice={
-                      !isGenerating && message.id === latestUserMessageId ? onRerollDice : undefined
-                    }
-                    onSelectBranch={onSelectBranch}
-                    onToggleFavorite={onToggleFavorite}
-                    onTranslate={onTranslate}
-                    onClearTranslation={onClearTranslation}
-                    onToolApproval={onToolApproval}
-                  />
+                  <PreviewMessageContext value={`${activeId}:${message.id}`}>
+                    <ChatMessage
+                      conversationId={activeId}
+                      node={node}
+                      message={message}
+                      loading={isGenerating && index === selectedNodeMessages.length - 1}
+                      isLastMessage={index === selectedNodeMessages.length - 1}
+                      isCliSession={isCliSession}
+                      assistant={assistant}
+                      model={model}
+                      translating={translatingIds.has(message.id)}
+                      onEdit={onEdit}
+                      onDelete={onDelete}
+                      skipDeleteConfirm={Boolean(message.isContextCheckpoint) || affectedMessageIds.has(message.id)}
+                      onFork={onFork}
+                      onOpenContextUsage={onOpenContextUsage}
+                      onRegenerate={onRegenerate}
+                      onRerollDice={
+                        !isGenerating && message.id === latestUserMessageId ? onRerollDice : undefined
+                      }
+                      onSelectBranch={onSelectBranch}
+                      onToggleFavorite={onToggleFavorite}
+                      onTranslate={onTranslate}
+                      onClearTranslation={onClearTranslation}
+                      onToolApproval={onToolApproval}
+                    />
+                  </PreviewMessageContext>
                   {message.role === "ASSISTANT" && <>
                     <CompanionRevisionLabel key={message.id} node={node} generatingId={isGenerating ? replyMessageId : null}
                       busy={isGenerating || revisionBusy} pending={awaitingApproval} onSelect={onSelectBranch} />
@@ -1826,8 +1822,7 @@ function ConversationsPageInner() {
   function openContextCompression() {
     setContextTarget(null);
     if (isCliSession) {
-      void compactCli(false).catch(error => toast.error(isCliControlForbiddenError(error)
-        ? t("common:cli_control_forbidden") : extractErrorMessage(error, t("conversations.cli.control_failed"))));
+      void compactCli(false).catch(error => toast.error(extractErrorMessage(error, t("conversations.cli.control_failed"))));
     } else setCompressDialogOpen(true);
   }
   const [clearConfirmOpen, setClearConfirmOpen] = React.useState(false);
@@ -1903,8 +1898,7 @@ function ConversationsPageInner() {
       const suffix = operation ? `?operationId=${encodeURIComponent(operation)}` : "";
       await api.delete(`conversations/${activeId}/compress${suffix}`, { retry: 0 });
     } catch (error) {
-      if (isCliControlForbiddenError(error)) toast.error(t("common:cli_control_forbidden"));
-      else if (!(error instanceof ApiError && error.code === 404)) toast.error(t("conversations.cli.control_failed"));
+      if (!(error instanceof ApiError && error.code === 404)) toast.error(t("conversations.cli.control_failed"));
       // 404: it already finished; the SSE state is authoritative.
     } finally {
       setCancellingCompress(false);
@@ -2552,7 +2546,7 @@ function ConversationsPageInner() {
           toast.info(i18n.t("input:chat.cli_send_changed"));
         } else if (err instanceof ApiError && err.code === 409) {
           toast.info(i18n.t("board:toast.sendBusyFallback"));
-        } else if (isCliControlForbiddenError(err)) {
+        } else if (err instanceof ApiError && err.code === 403) {
           toast.info(i18n.t("board:toast.sendForbiddenFallback"));
         } else {
           toast.error(i18n.t("board:toast.sendFailed"));

@@ -12,7 +12,7 @@ import me.rerere.rikkihub.web.routes.StorageProtectionReason
  * sessions/queues, Settings avatars/backgrounds/preset messages, draft leases).
  *
  * - still referenced → the entry is dropped and the file stays (it is live again);
- * - leased / recently created / check failed → kept for the next sweep (fail closed);
+ * - leased / check failed → kept for the next sweep (fail closed);
  * - unreferenced → file + managed row deleted, then the entry is removed. [deleteFile] runs the
  *   in-memory part of the check again under the lease lock right before the disk delete, since the
  *   batch snapshot is taken once for the whole sweep.
@@ -23,7 +23,6 @@ class AttachmentRetentionSweeper(
     private val evaluator: StorageProtectionEvaluator,
     private val leaseExpiry: (relativePath: String) -> Long?,
     private val canonicalUrl: (relativePath: String) -> String,
-    private val createdAt: suspend (relativePath: String) -> Long?,
     private val deleteFile: suspend (relativePath: String, stillFree: () -> Boolean) -> Boolean,
     private val nowMillis: () -> Long = System::currentTimeMillis,
 ) {
@@ -41,7 +40,6 @@ class AttachmentRetentionSweeper(
             val facts = StorageProtectionFacts(
                 relativePath = entry.relativePath,
                 canonicalFileUrl = canonicalUrl(entry.relativePath),
-                createdAt = createdAt(entry.relativePath) ?: 0L,
                 leaseExpiresAt = leaseExpiry(entry.relativePath),
                 nowMillis = now,
             )

@@ -410,6 +410,7 @@ fun WorkspaceDetailPage(id: String) {
         onStartPushback = vm::startPushback,
         reconnect = vm::reconnectToPc,
         onDismissResult = vm::dismissLocalTransfer,
+        onOpenLanSync = { navController.navigate(Screen.WorkspaceLanSync(id)) },
     )
 
     if (showRemoteDialog) {
@@ -858,14 +859,16 @@ private fun WorkspaceBasicPage(
                         supportingContent = { Text(stringResource(R.string.workspace_device_entry_desc)) },
                         trailingContent = { Icon(HugeIcons.ArrowRight01, contentDescription = null) },
                     )
-                    item(
-                        onClick = onOpenLanSync,
-                        leadingContent = { Icon(HugeIcons.ComputerPhoneSync, contentDescription = null) },
-                        headlineContent = { Text(stringResource(R.string.lan_sync_title)) },
-                        supportingContent = { Text(stringResource(R.string.lan_sync_workspace_entry_desc)) },
-                        trailingContent = { Icon(HugeIcons.ArrowRight01, contentDescription = null) },
-                    )
                 }
+                item(
+                    onClick = if (isRemote) ({ onLocalTransferRequest(LocalTransferRequest.CONVERT) }) else onOpenLanSync,
+                    leadingContent = { Icon(HugeIcons.ComputerPhoneSync, contentDescription = null) },
+                    headlineContent = { Text(stringResource(R.string.lan_sync_title)) },
+                    supportingContent = {
+                        Text(stringResource(if (isRemote) R.string.workspace_convert_action else R.string.lan_sync_workspace_entry_desc))
+                    },
+                    trailingContent = { Icon(HugeIcons.ArrowRight01, contentDescription = null) },
+                )
             }
         }
 

@@ -21,14 +21,11 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
-import me.rerere.rikkihub.data.datastore.SettingsStore
-import me.rerere.rikkihub.data.files.FileManagerDeviceAccess
 import me.rerere.rikkihub.data.files.FileManagerRoot
 import me.rerere.rikkihub.data.files.FileManagerService
 import me.rerere.rikkihub.data.files.FilesManager
 import me.rerere.rikkihub.web.BadRequestException
 import me.rerere.rikkihub.web.CodedApiException
-import me.rerere.rikkihub.web.ForbiddenException
 import me.rerere.rikkihub.web.dto.UploadFilesResponseDto
 import me.rerere.rikkihub.web.dto.UploadedFileDto
 import me.rerere.rikkihub.web.guessWebFileMime
@@ -49,7 +46,7 @@ data class FileManagerVolumeDto(val id: String, val label: String, val primary: 
 
 @Serializable
 data class FileManagerRootsDto(
-    /** READY / PERMISSION_REQUIRED (granted in the App only) / PASSWORD_REQUIRED (web access password is off). */
+    /** READY / PERMISSION_REQUIRED (granted in the App only). */
     val deviceAccess: String,
     val volumes: List<FileManagerVolumeDto>,
 )
@@ -69,35 +66,16 @@ private const val MAX_ATTACH_FILES = 32
 /**
  * The file manager over HTTP (`/api/file-manager`): the same [FileManagerService] as the App.
  *
- * `root` is `library` or `device:<volumeId>`. Phone storage is only served while the web access
- * password is on: without it anyone on the network could read and change the whole phone.
+ * `root` is `library` or `device:<volumeId>`.
  */
 fun Route.fileManagerRoutes(
     service: FileManagerService,
     filesManager: FilesManager,
-    settingsStore: SettingsStore,
 ) {
-    fun deviceAllowed(): Boolean = settingsStore.settingsFlow.value.let {
-        it.webServerJwtEnabled && it.webServerAccessPassword.isNotBlank()
-    }
-
-    fun parseRoot(raw: String?): FileManagerRoot {
-        val root = parseFileManagerRoot(raw ?: throw BadRequestException("Missing root"))
-        if (root is FileManagerRoot.Device && !deviceAllowed()) {
-            throw ForbiddenException("Phone storage needs the web access password")
-        }
-        return root
-    }
-
     route("/file-manager") {
         get("/roots") {
-            val access = when {
-                !deviceAllowed() -> "PASSWORD_REQUIRED"
-                service.deviceAccess() == FileManagerDeviceAccess.READY -> "READY"
-                else -> "PERMISSION_REQUIRED"
-            }
             call.respond(FileManagerRootsDto(
-                deviceAccess = access,
+                deviceAccess = service.deviceAccess().name,
                 volumes = service.volumes().map { FileManagerVolumeDto(it.id, it.label, it.primary) },
             ))
         }
@@ -270,7 +248,8 @@ data class FileManagerAttachDto(
     val failed: List<String>,
 )
 
-internal fun parseFileManagerRoot(raw: String): FileManagerRoot = when {
+private fun parseRoot(raw: String?): FileManagerRoot = when {
+    raw == null -> throw BadRequestException("Missing root")
     raw == "library" -> FileManagerRoot.Library
     raw.startsWith("device:") && raw.length > "device:".length -> FileManagerRoot.Device(raw.removePrefix("device:"))
     else -> throw BadRequestException("Invalid root: $raw")

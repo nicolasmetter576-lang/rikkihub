@@ -124,16 +124,13 @@ class WorkspaceDeviceDirectoryServiceTest {
     }
 
     @Test
-    fun createAllowsWholeSharedStorageRootButNothingElseBesideIt() = runBlocking {
+    fun createAllowsRootAndChildDirectories() = runBlocking {
         seedWorkspace()
         val root = service.create("w1", "sdcard", "")
         assertEquals("", root.sourceRelativePath)
         assertEquals(primaryRoot.canonicalFile, service.resolveMounts("w1").single().source)
-        try {
-            service.create("w1", "docs", "Documents") // 与卷根嵌套
-            fail("nested under the root mount must abort")
-        } catch (expected: IllegalArgumentException) {
-        }
+        service.create("w1", "docs", "Documents")
+        assertEquals(2, service.resolveMounts("w1").size)
     }
     @Test
     fun createRejectsDuplicateAliasSameWorkspace() = runBlocking {
@@ -148,36 +145,24 @@ class WorkspaceDeviceDirectoryServiceTest {
     }
 
     @Test
-    fun createRejectsNestedOrDuplicateSource() = runBlocking {
+    fun createAllowsNestedSourcesAndMultipleAliases() = runBlocking {
         seedWorkspace()
         service.create("w1", "dcim", "DCIM")
-        try {
-            service.create("w1", "cam", "DCIM/Camera") // 嵌套
-            fail("nested source must abort")
-        } catch (expected: IllegalArgumentException) {
-        }
-        try {
-            service.create("w1", "dcim2", "DCIM") // 重复
-            fail("duplicate source must abort")
-        } catch (expected: IllegalArgumentException) {
-        }
-        assertEquals(1, mountDao.listByWorkspace("w1").size)
+        service.create("w1", "cam", "DCIM/Camera")
+        service.create("w1", "dcim2", "DCIM")
+        assertEquals(3, service.resolveMounts("w1").size)
     }
 
     @Test
-    fun createRejectsBeyondQuota() = runBlocking {
+    fun createAllowsMoreThanEightMounts() = runBlocking {
         seedWorkspace()
         repeat(8) { i ->
             val dir = primaryRoot.resolve("d$i").apply { mkdir() }
             service.create("w1", "m$i", dir.name)
         }
         val extra = primaryRoot.resolve("extra").apply { mkdir() }
-        try {
-            service.create("w1", "extra", extra.name)
-            fail("quota (8) must abort")
-        } catch (expected: IllegalArgumentException) {
-        }
-        assertEquals(8, mountDao.listByWorkspace("w1").size)
+        service.create("w1", "extra", extra.name)
+        assertEquals(9, service.resolveMounts("w1").size)
     }
 
     @Test
@@ -192,7 +177,7 @@ class WorkspaceDeviceDirectoryServiceTest {
     fun createRejectsForbiddenSource() = runBlocking {
         seedWorkspace()
         // alias 保持合法，只让 source 决定失败
-        listOf("..", "/", "Android", "Android/data", "missing-dir")
+        listOf("..", "/", "Android/data", "missing-dir")
             .forEachIndexed { i, path ->
                 try {
                     service.create("w1", "bad$i", path)
@@ -344,8 +329,8 @@ class WorkspaceDeviceDirectoryServiceTest {
         val names = entries.map { it.name }
         assertTrue("Documents" in names)
         assertTrue("Download" in names)
-        // Android 子树被过滤
-        assertFalse(names.any { it.equals("Android", ignoreCase = true) })
+        assertTrue("Android" in names)
+        assertFalse(service.browse("Android").any { it.name == "data" })
     }
 
     @Test
@@ -359,14 +344,10 @@ class WorkspaceDeviceDirectoryServiceTest {
     }
 
     @Test
-    fun browseTooManyEntriesFails() = runBlocking {
+    fun browseLargeDirectory() = runBlocking {
         seedWorkspace()
         repeat(1001) { primaryRoot.resolve("d$it").mkdir() }
-        try {
-            service.browse("")
-            fail(">1000 entries must error, not truncate")
-        } catch (expected: WorkspaceDeviceConfigException) {
-        }
+        assertTrue(service.browse("").size > 1000)
     }
 
     // ---------------------------------------------------------------- busy 拒绝

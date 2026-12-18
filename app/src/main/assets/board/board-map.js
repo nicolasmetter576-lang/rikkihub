@@ -1391,7 +1391,7 @@
     var worldG = api.svgEl("g", worldAttrs);
     svg.appendChild(worldG);
 
-    var bgSrc = typeof layer.bgImage === "string" && layer.bgImage.indexOf("asset:") === 0 ? api.imageSrc(layer.bgImage) : null;
+    var bgSrc = typeof layer.bgImage === "string" ? api.imageSrc(layer.bgImage) : null;
     worldG.appendChild(api.svgEl("rect", { x: 0, y: 0, width: fixed(ww), height: fixed(wh), fill: "var(--rk-surface-low)", "class": "rk-map2-base" }));
     if (bgSrc) {
       worldG.appendChild(api.svgEl("image", { href: bgSrc, x: 0, y: 0, width: fixed(ww), height: fixed(wh), preserveAspectRatio: "xMidYMid slice" }));
@@ -1693,7 +1693,7 @@
       }
     }
 
-    var bgSrc = typeof layer.bgImage === "string" && layer.bgImage.indexOf("asset:") === 0 ? api.imageSrc(layer.bgImage) : null;
+    var bgSrc = typeof layer.bgImage === "string" ? api.imageSrc(layer.bgImage) : null;
     if (bgSrc && (!playerFog || anyRevealed)) {
       var imgAttrs = { href: bgSrc, x: 0, y: 0, width: fixed(W), height: fixed(H), preserveAspectRatio: "xMidYMid slice" };
       if (playerFog) {
@@ -2635,7 +2635,7 @@
     var ring = api.safeCss(m.color) || api.safeCss(ent && ent.color);
     if (ring) b.style.setProperty("--rk-unit-ring", ring);
     var token = api.el("span", "tok");
-    var avatar = ent && typeof ent.avatar === "string" && ent.avatar.indexOf("asset:") === 0 ? api.imageSrc(ent.avatar) : null;
+    var avatar = ent && typeof ent.avatar === "string" ? api.imageSrc(ent.avatar) : null;
     if (avatar) {
       b.classList.add("has-avatar");
       var img = api.el("img");

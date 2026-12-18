@@ -31,24 +31,11 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonPrimitive
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.repository.WorkspaceRepository
-import me.rerere.rikkihub.web.WebAuthConfig
-import me.rerere.rikkihub.web.requireCliControlAllowed
 
 fun Route.settingsRoutes(
     settingsStore: SettingsStore,
     workspaceRepository: WorkspaceRepository? = null,
-    authConfigProvider: (() -> WebAuthConfig)? = null,
 ) {
-    fun resolveAuthConfig(): WebAuthConfig = authConfigProvider?.invoke() ?: run {
-        val current = settingsStore.settingsFlow.value
-        WebAuthConfig(
-            jwtEnabled = current.webServerJwtEnabled,
-            accessPassword = current.webServerAccessPassword,
-            requireHttps = current.webServerHttpsEnabled,
-            localhostOnly = false,
-        )
-    }
-
     route("/settings") {
         post("/assistant") {
             val request = call.receive<UpdateAssistantRequest>()
@@ -222,7 +209,6 @@ fun Route.settingsRoutes(
         }
 
         post("/shared-cli-workspace") {
-            requireCliControlAllowed(resolveAuthConfig())
             val body = call.receive<JsonObject>()
             val raw = body["workspaceId"]?.let { elem ->
                 if (elem is JsonNull) null else elem.jsonPrimitive.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }

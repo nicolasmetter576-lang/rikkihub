@@ -12,6 +12,8 @@ interface WorkbenchContextValue {
   closePanel: () => void;
 }
 
+export const PreviewMessageContext = React.createContext<string | null>(null);
+
 const WorkbenchContext = React.createContext<WorkbenchContextValue | null>(null);
 
 export function useWorkbenchController(): WorkbenchContextValue {

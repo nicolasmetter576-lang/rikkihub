@@ -40,7 +40,7 @@ class WebServerManagerTest {
                 )
             },
             unregisterMdns = { unregisterCalls++ },
-            startEngine = { _, _, _, _ ->
+            startEngine = { _, _, _ ->
                 StartedWebEngine(secure = true, stop = {})
             },
         )
@@ -93,7 +93,7 @@ class WebServerManagerTest {
                 )
             },
             unregisterMdns = { unregisterCalls++ },
-            startEngine = { _, _, _, _ ->
+            startEngine = { _, _, _ ->
                 StartedWebEngine(secure = true, stop = {})
             },
         )
@@ -142,7 +142,7 @@ class WebServerManagerTest {
             resolveLanAddress = { "192.168.43.1" },
             registerMdns = { _, _, _ -> registerCalls++ },
             unregisterMdns = { unregisterCalls++ },
-            startEngine = { _, _, _, _ -> StartedWebEngine(secure = false, stop = {}) },
+            startEngine = { _, _, _ -> StartedWebEngine(secure = false, stop = {}) },
         )
 
         controller.start(port = 8080, localhostOnly = false)
@@ -171,7 +171,7 @@ class WebServerManagerTest {
             },
             registerMdns = { _, _, _ -> registerCalls++ },
             unregisterMdns = {},
-            startEngine = { _, _, _, _ -> StartedWebEngine(secure = false, stop = {}) },
+            startEngine = { _, _, _ -> StartedWebEngine(secure = false, stop = {}) },
         )
 
         controller.start(port = 8080, localhostOnly = true)
@@ -215,7 +215,7 @@ class WebServerManagerTest {
             unregisterMdns = {
                 callOrder += "unregister"
             },
-            startEngine = { _, _, _, _ ->
+            startEngine = { _, _, _ ->
                 callOrder += "engine:start"
                 StartedWebEngine(
                     secure = true,

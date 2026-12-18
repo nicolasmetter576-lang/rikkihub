@@ -8,25 +8,26 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.doubleOrNull
+import me.rerere.rikkihub.data.ai.SENSITIVE_QUERY_PARAMS
 import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.data.model.AssistantPresets
 import me.rerere.rikkihub.data.model.regexScripts
-import me.rerere.rikkihub.data.model.withRegexScripts
 import me.rerere.tavern.prompt.PromptMarkers
 import me.rerere.tavern.prompt.PromptOrderEntry
 import me.rerere.tavern.prompt.PromptOrderList
 import me.rerere.tavern.prompt.PromptPreset
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 class PresetFormatException(message: String) : Exception(message)
 
 /** 导入报告：导入了什么、什么没导入。 */
 data class PresetImportReport(
     val promptCount: Int,
-    /** 作为助手正则导入、且先停用的脚本数（用户看过再开）。 */
+    /** 源预设中已关闭的正则脚本数。 */
     val regexScriptsDisabled: Int,
     /** 导入成助手类型化字段的采样参数键。 */
     val samplingImported: List<String>,
-    /** 连接类字段（接口地址、密钥、模型名、`n`、`logit_bias` ...），不导入。 */
+    /** 未导入的敏感连接字段。 */
     val connectionKeysSkipped: List<String>,
 )
 
@@ -34,41 +35,34 @@ class PresetImport(val assistant: Assistant, val report: PresetImportReport)
 
 /**
  * 酒馆（OpenAI / Chat Completion）预设与助手的互转。预设 JSON 本身就是助手的提示词（`promptPreset`），
- * 所以导入基本是“收下来”：补 rikkihub 的上下文标记和角色卡标记，采样参数提到助手字段，连接类字段丢掉并写进报告，
- * 预设自带的正则脚本先停用。导出把这些放回预设 JSON，未知字段原样带出。
+ * 采样参数提到助手字段，保留正则开关。非敏感连接参数只随预设往返，不改变当前提供商。
  */
 object PresetPorting {
     private const val MODEL_MAX_OUTPUT_TOKENS = 32_768
 
-    private val SAMPLING_KEYS = listOf(
-        "temperature", "top_p", "top_k", "frequency_penalty", "presence_penalty", "repetition_penalty", "min_p", "top_a", "seed",
-        "openai_max_tokens", "stream_openai",
-    )
-
-    private val CONNECTION_EXACT = setOf(
-        "chat_completion_source", "reverse_proxy", "proxy_password", "custom_url", "api_url_scale", "n", "logit_bias",
-        "bypass_status_check", "show_external_models",
-    )
-
-    private fun isConnectionKey(key: String): Boolean {
+    private fun isPrivateConnectionField(key: String, value: JsonElement): Boolean {
         val k = key.lowercase()
-        return k in CONNECTION_EXACT || k.endsWith("_model") || k.endsWith("_url") || k.contains("api_key") || k.contains("password") ||
-            k.contains("secret") || k.startsWith("custom_include") || k.startsWith("custom_exclude")
+        if (k.contains("api_key") || k.contains("password") || k.contains("secret") ||
+            k.startsWith("custom_include") || k in SENSITIVE_QUERY_PARAMS
+        ) return true
+        if (k != "reverse_proxy" && k != "api_url_scale" && !k.endsWith("_url")) return false
+        val address = (value as? JsonPrimitive)?.contentOrNull ?: return true
+        if (address.isBlank()) return false
+        val url = address.toHttpUrlOrNull() ?: return true
+        return url.username.isNotEmpty() || url.password.isNotEmpty() ||
+            url.queryParameterNames.any { it.lowercase() in SENSITIVE_QUERY_PARAMS }
     }
 
     fun isPreset(json: JsonObject): Boolean = json["prompts"] is JsonArray && json["prompt_order"] is JsonArray
 
     fun import(json: JsonObject, fileName: String): PresetImport {
         if (!isPreset(json)) throw PresetFormatException("This file is not a SillyTavern chat completion preset (it needs prompts and prompt_order)")
-        val skipped = json.keys.filter(::isConnectionKey)
+        val skipped = json.filter { (key, value) -> isPrivateConnectionField(key, value) }.keys.toList()
         val kept = JsonObject(json.filterKeys { it !in skipped })
         val decoded = PromptPreset.fromJson(kept)
         if (decoded.prompts.isEmpty()) throw PresetFormatException("The preset has no prompts")
 
-        var preset = ensureGlobalOrder(decoded)
-        preset = AssistantPresets.withCardMarkers(AssistantPresets.withContextMarker(preset))
-        val scripts = preset.regexScripts
-        if (scripts.isNotEmpty()) preset = preset.withRegexScripts(scripts.map { it.copy(disabled = true) })
+        val preset = AssistantPresets.withCardMarkers(AssistantPresets.withContextMarker(ensureGlobalOrder(decoded)))
 
         fun number(key: String): Double? = (json[key] as? JsonPrimitive)?.takeIf { it !is JsonNull }?.let { it.doubleOrNull ?: it.contentOrNull?.toDoubleOrNull() }
         val imported = ArrayList<String>()
@@ -104,7 +98,7 @@ object PresetPorting {
             assistant,
             PresetImportReport(
                 promptCount = preset.prompts.size,
-                regexScriptsDisabled = scripts.size,
+                regexScriptsDisabled = preset.regexScripts.count { it.disabled },
                 samplingImported = imported,
                 connectionKeysSkipped = skipped,
             ),

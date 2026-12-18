@@ -100,7 +100,7 @@ test("UI renders names without values, localized validation, and explicit save g
   assert.deepEqual(Object.keys(en.providers.headers.errors), Object.keys(zh.providers.headers.errors));
 });
 
-test("route guards all six variants, draft isolation, field-only PUT and existing model editor", () => {
+test("route guards provider variants, draft isolation, field-only PUT and existing model editor", () => {
   const route = source("../app/overlay/routes/settings.providers.$id.tsx");
   assert.ok(route.includes("providerHeadersJson: providerHeadersDraft(provider)"));
   assert.match(route, /if \(loadedIdRef.current !== provider.id\)[\s\S]*setDraft\(connectionDraft\(provider\)\)/);
@@ -110,7 +110,8 @@ test("route guards all six variants, draft isolation, field-only PUT and existin
   assert.ok(route.includes("onSave={() => void saveConfig()}"));
   assert.ok(route.includes("setModelHeadersJson(JSON.stringify(model.customHeaders ?? [], null, 2))"));
   const connectionPayload = route.slice(route.indexOf("const payload ="), route.indexOf("const saved = await api.put<ProviderProfile>"));
-  for (const type of ["openai", "google", "claude", "codex", "devin", "antigravity"]) assert.ok(connectionPayload.includes(`type: "${type}"`));
+  for (const type of ["openai", "google", "claude", "devin", "antigravity"]) assert.ok(connectionPayload.includes(`type: "${type}"`));
+  assert.match(connectionPayload, /type === "codex" \|\| type === "siwc"\s*\? \{\s*type,/);
   assert.doesNotMatch(connectionPayload, /models:|deviceSeed:|oauth|accessToken|refreshToken/);
   assert.doesNotMatch(route, /api\.put[^\n]*["`]settings/);
   const types = source("../app/overlay/types/settings.ts");

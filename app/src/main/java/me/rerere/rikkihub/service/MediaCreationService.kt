@@ -61,10 +61,11 @@ import me.rerere.rikkihub.data.model.buildMediaGenerationRequest
 import me.rerere.rikkihub.data.model.supportedBy
 import me.rerere.rikkihub.data.repository.MediaCreationRepository
 import me.rerere.rikkihub.utils.sendNotification
-import okhttp3.Headers.Companion.toHeaders
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
+import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.time.Instant
@@ -838,12 +839,21 @@ class MediaCreationService(
         attempts: Int = DOWNLOAD_ATTEMPTS,
     ) {
         // 个别厂商的结果地址没有签名，要带着密钥去取
-        val request = Request.Builder().url(url).headers(setting.downloadHeaders(url).toHeaders()).build()
+        val resolved = url.toHttpUrlOrNull() ?: setting.baseUrl.toHttpUrlOrNull()?.resolve(url)
+            ?: throw IOException("Invalid media download URL")
+        val request = Request.Builder().url(resolved).build()
+        val client = okHttpClient.newBuilder().addNetworkInterceptor { chain ->
+            val hop = chain.request()
+            val headers = setting.downloadHeaders(hop.url.toString())
+            val next = hop.newBuilder().removeHeader("Authorization")
+            for ((name, value) in headers) next.header(name, value)
+            chain.proceed(next.build())
+        }.build()
         var attempt = 0
         while (true) {
             attempt++
             try {
-                downloadOnce(request, target)
+                downloadOnce(client, request, target)
                 return
             } catch (e: Exception) {
                 currentCoroutineContext().ensureActive()
@@ -854,9 +864,9 @@ class MediaCreationService(
         }
     }
 
-    private suspend fun downloadOnce(request: Request, target: File) {
+    private suspend fun downloadOnce(client: OkHttpClient, request: Request, target: File) {
         val partial = File(target.parentFile, target.name + MediaCreationFiles.PARTIAL_SUFFIX)
-        val call = okHttpClient.newCall(request)
+        val call = client.newCall(request)
         try {
             coroutineScope {
                 // 断流时线程卡在 read() 里，走不到 ensureActive()：取消时关掉连接，让 read() 立刻抛出来

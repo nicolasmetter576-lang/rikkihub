@@ -49,7 +49,7 @@ object BoardSkinResolver {
             if (!BoardSafeCss.isValidKey(key)) {
                 throw BoardPackException("$ref contains invalid or reserved CSS variable key \"$key\"")
             }
-            if (!BoardSafeCss.isValidValue(value)) {
+            if (!BoardSafeCss.isValidValue(value, key)) {
                 throw BoardPackException("$ref contains unsafe CSS value for \"$key\"")
             }
         }
@@ -81,7 +81,7 @@ object BoardSkinResolver {
         fun applySafe(map: Map<String, String>) {
             for ((k, v) in map) {
                 if (BoardSafeCss.isValidKey(k)) {
-                    BoardSafeCss.sanitizeValue(v)?.let { merged[k] = it }
+                    BoardSafeCss.sanitizeValue(v, k)?.let { merged[k] = it }
                 }
             }
         }
@@ -119,7 +119,7 @@ object BoardSkinResolver {
         (theme["vars"] as? JsonObject)?.forEach { (k, el) ->
             val v = (el as? JsonPrimitive)?.takeIf { it.isString }?.content
             if (BoardSafeCss.isValidKey(k)) {
-                BoardSafeCss.sanitizeValue(v)?.let { merged[k] = it }
+                BoardSafeCss.sanitizeValue(v, k)?.let { merged[k] = it }
             }
         }
         (theme["accent"] as? JsonPrimitive)?.contentOrNull?.let { accent ->

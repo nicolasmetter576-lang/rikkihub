@@ -2,6 +2,7 @@ package me.rerere.rikkihub.data.creator
 
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -23,12 +24,7 @@ import me.rerere.rikkihub.data.creator.runtime.CreatorToolSurface
 import me.rerere.rikkihub.data.creator.storage.CreatorReadDomain
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.management.ManagementFixture
-import me.rerere.rikkihub.data.management.adapters.SettingsAction
-import me.rerere.rikkihub.data.management.adapters.SettingsCollectionInterpreter
-import me.rerere.rikkihub.data.management.adapters.SettingsDomainCommand
 import me.rerere.rikkihub.data.management.managementFixture
-import me.rerere.rikkihub.data.management.ports.CollectionPatch
-import me.rerere.rikkihub.data.management.ports.SettingsCollectionOp
 import me.rerere.rikkihub.data.management.proposal.ProposalStatus
 import me.rerere.rikkihub.utils.JsonInstant
 import org.junit.Assert.assertEquals
@@ -39,10 +35,6 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import kotlin.uuid.Uuid
 
-/**
- * The creator manages providers: it creates and patches them (keys are write-only), sends test
- * messages through saved providers, and can never delete one.
- */
 class CreatorProviderToolsTest {
 
     private val conversationId = Uuid.random()
@@ -195,7 +187,7 @@ class CreatorProviderToolsTest {
         assertTrue(bad.toString(), bad.rejected().single().str("detail").contains("baseUrl"))
     }
 
-    @Test(timeout = 60_000) fun loginProvidersOnlyChangeNameAndEnabledAndTypesStay() = test {
+    @Test(timeout = 60_000) fun loginProviderFieldsStayScopedWhileCustomProvidersCanChangeType() = test {
         val codex = f.settings.settingsSnapshot().providers.first { it is ProviderSetting.Codex }
         val key = preview("""{"kind":"PROVIDER","command":"Patch","targetId":"${codex.id}","params":{"fields":{"apiKey":"x"}}}""")
         assertEquals("FORBIDDEN_FIELD", key.rejected().single().str("code"))
@@ -207,31 +199,26 @@ class CreatorProviderToolsTest {
         val claude = ProviderSetting.Claude(name = "C")
         addProvider(claude)
         val retype = preview("""{"kind":"PROVIDER","command":"Patch","targetId":"${claude.id}","params":{"fields":{"type":"openai"}}}""")
-        assertTrue(retype.toString(), retype.rejected().single().str("detail").contains("cannot be changed"))
+        approveOnly(retype)
+        assertTrue(f.settings.settingsSnapshot().providers.single { it.id == claude.id } is ProviderSetting.OpenAI)
     }
 
-    // ------------------------------------------------------------------ never delete
-
-    @Test(timeout = 60_000) fun providersCannotBeDeletedAtAnyLayer() = test {
-        val provider = ProviderSetting.OpenAI(name = "Keep")
+    @Test(timeout = 60_000) fun customProvidersCanBeClonedReorderedAndDeletedAfterApproval() = test {
+        val provider = ProviderSetting.OpenAI(name = "Source", apiKey = key, models = listOf(Model(modelId = "m-1")))
         addProvider(provider)
-        listOf("Delete", "remove", "Clone", "Reorder").forEach { command ->
-            val result = preview("""{"kind":"PROVIDER","command":"$command","targetId":"${provider.id}","params":{}}""")
-            assertEquals(command, "NOT_ALLOWED", result.rejected().single().str("code"))
-            assertTrue(result.rejected().single().str("hint").contains("Settings › Providers"))
-        }
-        // The planner refuses a hand-made command, and the commit-time interpreter refuses the store operation.
-        val planned = runCatching {
-            f.runtime.plan(SettingsDomainCommand(SettingsCollectionInterpreter.PROVIDERS, SettingsAction.Delete(provider.id.toString())))
-        }
-        assertTrue(planned.exceptionOrNull()?.message.orEmpty(), planned.isFailure)
-        val settings = f.settings.settingsSnapshot()
-        val removed = runCatching {
-            SettingsCollectionInterpreter.apply(settings, SettingsCollectionOp(SettingsCollectionInterpreter.PROVIDERS,
-                CollectionPatch.Remove(listOf(provider.id.toString())), emptyList(), "delete-object"))
-        }
-        assertTrue(removed.exceptionOrNull()?.message.orEmpty().contains("cannot be deleted"))
-        assertTrue(f.settings.settingsSnapshot().providers.any { it.id == provider.id })
+        approveOnly(preview("""{"kind":"PROVIDER","command":"Clone","targetId":"${provider.id}","params":{"name":"Copy"}}"""))
+        val providers = f.settings.settingsSnapshot().providers
+        val copy = providers.single { it.name == "Copy" } as ProviderSetting.OpenAI
+        assertTrue(copy.apiKey.isEmpty())
+        assertEquals("m-1", copy.models.single().modelId)
+        assertFalse(provider.models.single().id == copy.models.single().id)
+        val ids = JsonArray(providers.asReversed().map { JsonPrimitive(it.id.toString()) })
+        approveOnly(preview("""{"kind":"PROVIDER","command":"Reorder","params":{"orderedIds":$ids}}"""))
+        assertEquals(copy.id, f.settings.settingsSnapshot().providers.first().id)
+        val deletion = preview("""{"kind":"PROVIDER","command":"Delete","targetId":"${copy.id}","params":{}}""")
+        assertTrue(f.settings.settingsSnapshot().providers.any { it.id == copy.id })
+        approveOnly(deletion)
+        assertFalse(f.settings.settingsSnapshot().providers.any { it.id == copy.id })
     }
 
     @Test(timeout = 60_000) fun undoingAProviderCreationRestoresTheProviderList() = test {
@@ -311,7 +298,7 @@ class CreatorProviderToolsTest {
     @Test fun describeDocumentsEveryProviderType() = runBlocking {
         val doc = me.rerere.rikkihub.data.creator.runtime.CreatorSchemaCatalog.describe(
             me.rerere.rikkihub.data.creator.session.CreatorObjectKind.PROVIDER).toString()
-        listOf("[all] name", "[openai] apiKey", "[google] privateKey", "[claude] promptCacheTtl", "\\\"5m\\\"", "cannot be deleted")
+        listOf("[all] name", "[openai] apiKey", "[google] privateKey", "[claude] promptCacheTtl", "\\\"5m\\\"", "Delete", "Clone", "Reorder")
             .forEach { assertTrue(it, doc.contains(it)) }
         assertNotNull(Settings())
     }

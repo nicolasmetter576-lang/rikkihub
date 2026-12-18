@@ -79,8 +79,8 @@ class SiwcTest {
     }.build())
     private var disk = SiwcState(attempt.hostId)
     private var models = emptyList<Model>()
-    private fun repository() = SiwcAccounts(protocol, { disk }, { disk = it }) {
-        siwcCatalog(it, models).also { result -> models = result }
+    private fun repository() = SiwcAccounts(protocol, { disk }, { disk = it }) { update ->
+        models = update(models)
     }
     private val accounts = repository()
     private val provider = SiwcProvider(accounts)

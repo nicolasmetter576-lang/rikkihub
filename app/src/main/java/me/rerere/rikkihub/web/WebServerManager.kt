@@ -73,7 +73,6 @@ internal class WebServerRuntimeController(
         host: String,
         port: Int,
         serviceName: String,
-        localhostOnly: Boolean,
     ) -> StartedWebEngine?,
     private val rotateTls: suspend () -> Unit = {},
 ) {
@@ -141,7 +140,7 @@ internal class WebServerRuntimeController(
         try {
             _state.value = _state.value.copy(isLoading = true)
             Log.i(TAG, "Starting web server on $host:$port")
-            val started = startEngine(host, port, serviceName, localhostOnly)
+            val started = startEngine(host, port, serviceName)
             if (started == null) {
                 Log.w(TAG, "Port $port is already in use")
                 _state.value = baseState.copy(error = "Port $port is already in use")
@@ -348,7 +347,7 @@ class WebServerManager(
         unregisterMdns = {
             nsdRegistrar.unregister()
         },
-        startEngine = { host, port, serviceName, localhostOnly ->
+        startEngine = { host, port, serviceName ->
             // embeddedServer + engine start block; keep them off the main thread.
             val https = settingsStore.settingsFlow.value.webServerHttpsEnabled
             var material: AndroidTlsMaterial.Material? = null
@@ -395,7 +394,6 @@ class WebServerManager(
                                 lanSync = lanSync,
                                 modelsDevUpdater = modelsDevUpdater,
                                 codexOAuth = codexOAuth,
-                                localhostOnly = localhostOnly,
                                 boardServices = boardServices,
                                 boardMediaGenCoordinator = boardMediaGenCoordinator,
                                 boardChanges = boardChanges,

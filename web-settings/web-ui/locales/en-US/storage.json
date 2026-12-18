@@ -6,7 +6,7 @@
   "page": {
     "title": "Chat attachments",
     "description": "Browse and manage uploaded chat attachments (upload folder only).",
-    "notice_protected": "Files marked as protected are referenced by messages, queued drafts, assistant avatar/background, or active drafts, or were uploaded less than 24 hours ago. The server refuses to delete them; there is no force delete.",
+    "notice_protected": "Files in chats, queues, avatars, backgrounds and active drafts are kept. You can remove unused files right away.",
     "notice_draft_window": "Unsent draft attachments are only visible to this browser: their lease lasts 24 hours. Drafts left offline or closed longer than that may lose protection—double-check before cleaning."
   },
   "list": {

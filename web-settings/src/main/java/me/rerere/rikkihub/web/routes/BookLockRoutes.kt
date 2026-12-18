@@ -17,8 +17,7 @@ import me.rerere.rikkihub.web.BadRequestException
 import me.rerere.rikkihub.web.CodedApiException
 
 /*
- * 定稿锁（App 同一套引擎）。网页端能加锁、看锁和提醒、放回；解锁、关提醒、“保留这次修改”只在 App 里，
- * 免得工作区里的命令经本机接口解锁或抹掉提醒。网页端加的锁记“来自网页端”。
+ * 定稿锁（App 同一套引擎）。网页端加的锁记“来自网页端”。
  *
  *   GET  /api/workspaces/{id}/book/locks             -> {locks: [BookFileLockDto], notices, broken}
  *   GET  /api/workspaces/{id}/book/locks?path=       -> BookFileLockDto（含段落在现在稿子里的位置与 revision）
@@ -67,6 +66,9 @@ data class BookLockPassagesRequest(
 )
 
 @Serializable
+private data class BookUnlockRequest(val path: String, val chapter: Boolean, val passageIds: Set<String>)
+
+@Serializable
 data class BookNoticeRequest(
     val id: String,
     /** 比较页上放回：比较时稿子的版本号（文件路径另给）；稿子变了 409。 */
@@ -75,7 +77,7 @@ data class BookNoticeRequest(
 )
 
 @Serializable
-data class BookPutBackDto(val done: Boolean)
+data class BookNoticeResult(val done: Boolean)
 
 private fun FileLocks?.toDto(path: String, text: String? = null, revision: String? = null): BookFileLockDto {
     val passages = this?.passages.orEmpty()
@@ -150,10 +152,32 @@ internal fun Route.bookLockRoutes(repository: WorkspaceRepository, services: Web
             }
             call.respond(fileLocks(id, request.path))
         }
+        post("/unlock") {
+            val id = bookWorkspaceId(call, repository)
+            val request = call.receive<BookUnlockRequest>()
+            history.unlock(id, request.path, request.chapter, request.passageIds)
+            call.respond(HttpStatusCode.NoContent)
+        }
+        post("/notices/acknowledge") {
+            val id = bookWorkspaceId(call, repository)
+            val request = call.receive<BookNoticeRequest>()
+            history.acknowledge(id, request.id)
+            call.respond(BookNoticeResult(true))
+        }
+        post("/notices/keep") {
+            val id = bookWorkspaceId(call, repository)
+            val request = call.receive<BookNoticeRequest>()
+            call.respond(BookNoticeResult(lockApi { history.keepChange(id, request.id) != null }))
+        }
+        post("/notices/relock") {
+            val id = bookWorkspaceId(call, repository)
+            val request = call.receive<BookNoticeRequest>()
+            call.respond(BookNoticeResult(lockApi { history.relock(id, request.id, request.revision) != null }))
+        }
         post("/notices/put-back") {
             val id = bookWorkspaceId(call, repository)
             val request = call.receive<BookNoticeRequest>()
-            call.respond(BookPutBackDto(workspaceFileApiOperation {
+            call.respond(BookNoticeResult(workspaceFileApiOperation {
                 val expected = request.revision?.let { revision ->
                     val current = store.read(id, request.path ?: throw BadRequestException("Missing 'path'"))
                     if (current.revision != revision) throw me.rerere.workspace.WorkspaceFileRevisionConflictException()

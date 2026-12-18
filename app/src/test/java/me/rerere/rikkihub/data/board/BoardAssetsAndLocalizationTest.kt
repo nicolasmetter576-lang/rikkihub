@@ -288,15 +288,19 @@ class BoardAssetsAndLocalizationTest {
     }
 
     @Test
-    fun `an external or script URL in one language's texts is refused at import`() {
+    fun `localized image URLs permit web images but reject scripts and files`() {
         val catalog = loadCatalog()
-        for (url in listOf("javascript:alert(1)", " https://evil.example/x.png", "file:///etc/hosts")) {
+        for (url in listOf("javascript:alert(1)", " https://cdn.example/x.png", "file:///etc/hosts")) {
             val raw = pack("""{"id":"p.e3","category":"card","name":"E","template":{"type":"image","src":"${'$'}{t.u}"},
                 "i18n":{"en":{"strings":{"u":"asset:ok.png"}},"fr":{"strings":{"u":"$url"}}}}""")
-            try {
-                codec().inspectAgainst(raw, catalog)
-                fail("not refused: $url")
-            } catch (_: BoardPackException) {
+            if (url.trim().startsWith("https://")) {
+                assertFalse(codec().inspectAgainst(raw, catalog).containsCustomScript)
+            } else {
+                try {
+                    codec().inspectAgainst(raw, catalog)
+                    fail("not refused: $url")
+                } catch (_: BoardPackException) {
+                }
             }
         }
     }

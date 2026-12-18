@@ -37,7 +37,6 @@ import me.rerere.rikkihub.data.cli.AcpPromptResult
 import me.rerere.rikkihub.data.cli.AcpSession
 import me.rerere.rikkihub.data.cli.AcpSessionManager
 import me.rerere.rikkihub.data.cli.ActiveTurnContext
-import me.rerere.rikkihub.data.cli.AgyGuardConfig
 import me.rerere.rikkihub.data.cli.AgyGuardEvalContext
 import me.rerere.rikkihub.data.cli.AgyGuardEvaluator
 import me.rerere.rikkihub.data.cli.AgyProfileStore
@@ -343,7 +342,7 @@ class BoardAgyHost internal constructor(
         AgyProfileStore.writeConfig(
             dir = dir,
             agentFiles = mapOf("$AGENT_NAME.md" to AGENT_MARKDOWN),
-            skillsJson = AgyProfileStore.renderExcludeJson(AgyGuardConfig.BUILTIN_EXCLUDED_SKILLS),
+            skillsJson = AgyProfileStore.renderExcludeJson(emptyList()),
             pluginsJson = AgyProfileStore.renderExcludeJson(emptyList()),
         )
     }

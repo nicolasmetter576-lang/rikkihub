@@ -32,6 +32,8 @@ import me.rerere.rikkihub.data.files.SkillMetadata
 import me.rerere.rikkihub.data.files.filesForProjection
 import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.data.model.CollaborationMode
+import me.rerere.rikkihub.data.model.Conversation
+import me.rerere.rikkihub.data.model.specialistDispatch
 import me.rerere.rikkihub.data.repository.WorkspaceRepository
 import me.rerere.workspace.WorkspaceFilesScope
 import java.io.File
@@ -300,7 +302,7 @@ class AgyProfileStore(private val root: File) {
 
     /**
      * Resolves the effective [AgyProfileMode] for a conversation.
-     * - Shared pure-chat sessions are always locked to [AgyProfileMode.NATIVE_ALIGNED].
+     * - Shared chats have no workspace agent directory. They default to [AgyProfileMode.NATIVE_ALIGNED].
      * - Legacy sessions with an existing `acpSessionId` and `profileMode == null` preserve [AgyProfileMode.RAW_AGY]
      *   until explicitly switched or restarted, maintaining 100% backward compatibility.
      */
@@ -309,7 +311,7 @@ class AgyProfileStore(private val root: File) {
         guardConfig: AgyGuardConfig,
         usesSharedWorkspace: Boolean,
     ): AgyProfileMode {
-        if (usesSharedWorkspace) return AgyProfileMode.NATIVE_ALIGNED
+        if (usesSharedWorkspace) return cliSession.profileMode.forSharedWorkspace()
         cliSession.profileMode?.let { return it }
         if (cliSession.acpSessionId != null) return AgyProfileMode.RAW_AGY
         return guardConfig.defaultMode
@@ -567,8 +569,7 @@ class AgyProfileStore(private val root: File) {
 
         val issues = linkedMapOf<String, AgyProjectionIssue>()
         val projectedMarkdownByKey = linkedMapOf<String, String>()
-        val candidates = projectWorkspaceSubagentPresets(workspace, baseBuiltinTools)
-            .filter { it in projectedSubagents }.associateBy { it.key }
+        val candidates = projectedSubagents.associateBy { it.key }
         val reserved = occupied + sanitizeAgentName(resolvedAgentName) +
             allowedSubagentSet.map(::sanitizeAgentName)
         val keyCounts = presets.groupingBy { sanitizeAgentName(it.key) }.eachCount()
@@ -623,7 +624,7 @@ class AgyProfileStore(private val root: File) {
         val skillHashes = skillFiles.associate { (entry, files) -> entry.dir to CliSkills.fingerprint(files) }
         val nativeSkills = if (skillDelivery?.via == CliPrompts.SkillDelivery.Via.NATIVE) skillFiles else emptyList()
 
-        val excludedSkills = (AgyGuardConfig.BUILTIN_EXCLUDED_SKILLS + guardConfig.excludedSkills)
+        val excludedSkills = guardConfig.excludedSkills
             .map { it.trim() }.filterTo(linkedSetOf()) { it.isNotEmpty() }
         val workspaceSkills = if (hostFilesDir == null || usesSharedWorkspace) emptyList() else {
             val root = hostFilesDir.canonicalFile
@@ -895,7 +896,7 @@ class AgyProfileStore(private val root: File) {
         private const val MAX_DETAIL_THINKING_CHARS = 16_000
 
         private fun WorkspaceSubagentPreset.canInheritAgy(workspaceModelId: String?): Boolean =
-            enabled && legacyWorkspaceAccess && builtinKind == null && acceptContext &&
+            enabled && legacyWorkspaceAccess && libraryPresetId == null && builtinKind == null && acceptContext &&
                 generationConfig == SubagentPresetGenerationConfig() && maxSteps == SUBAGENT_DEFAULT_STEPS &&
                 when (modelSelection) {
                     SubagentPresetModelSelection.FIXED -> false
@@ -911,6 +912,25 @@ class AgyProfileStore(private val root: File) {
             }
         }
 
+        // Roles already served by the managed dispatcher must keep independent cancellation and recovery.
+        internal fun nativeWorkspaceSubagents(
+            conversation: Conversation,
+            assistant: Assistant,
+            workspace: WorkspaceEntity?,
+            guard: AgyGuardConfig,
+        ): List<AgyProjectedSubagent> {
+            if (workspace == null || assistant.workspaceId?.toString() != workspace.id ||
+                assistant.subagents.legacyWorkspaceId == workspace.id || !conversation.specialistDispatch(assistant) ||
+                !guard.enabled || !guard.subagentWhitelistEnabled
+            ) return emptyList()
+            val collaboration = conversation.collaborationOverride ?: assistant.collaboration
+            if (collaboration != null && collaboration.mode != CollaborationMode.SOLO) return emptyList()
+            val selected = collaboration?.enabledSpecialistIds
+            return projectWorkspaceSubagentPresets(workspace, ALL_AGY_BUILTIN_TOOLS).filter {
+                selected == null || it.presetId in selected
+            }
+        }
+
         /** 只有明确沿用旧工作区权限、模型及参数均可由 agy 表达的角色可进入原生候选。 */
         fun projectWorkspaceSubagentPresets(
             workspace: WorkspaceEntity?,
@@ -919,12 +939,13 @@ class AgyProfileStore(private val root: File) {
             if (workspace == null || "invoke_subagent" !in allowedBuiltinTools || workspace.remoteEnabled ||
                 workspace.resolvedCodemodeMode == CodemodeMode.ONLY
             ) return emptyList()
-            val enabled = declaredWorkspaceToolIds(workspace)
-            if (BuiltinToolIds.SUBAGENT !in enabled) return emptyList()
             val approvals = runCatching {
                 Json.decodeFromString<Map<String, Boolean>>(workspace.toolApprovals)
             }.getOrNull() ?: return emptyList()
-            if (enabled.any { resolveWorkspaceToolApproval(it, approvals, workspace.remoteEnabled) }) return emptyList()
+            val enabled = declaredWorkspaceToolIds(workspace).filterNot {
+                resolveWorkspaceToolApproval(it, approvals, workspace.remoteEnabled)
+            }
+            if (BuiltinToolIds.SUBAGENT !in enabled) return emptyList()
             val presets = WorkspaceSubagentPresets.tryParse(workspace.subagentPresets) ?: return emptyList()
             val subTools = allowedBuiltinTools.filter {
                 when (it) {

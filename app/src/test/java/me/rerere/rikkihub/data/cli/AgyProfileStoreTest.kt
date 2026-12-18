@@ -54,9 +54,8 @@ class AgyProfileStoreTest {
                 usesSharedWorkspace = false,
             ),
         )
-        // Shared workspace pure-chat always forces NATIVE_ALIGNED even if profileMode was RAW_AGY
         assertEquals(
-            AgyProfileMode.NATIVE_ALIGNED,
+            AgyProfileMode.RAW_AGY,
             store.resolveEffectiveMode(
                 ConversationCliSession(agentId = CliAgent.AGY, profileMode = AgyProfileMode.RAW_AGY),
                 cfg,

@@ -50,11 +50,8 @@ class WebServerController(
             val starting = start ?: !current.isRunning
             if (starting && current.isRunning) return Result.Running(current.notificationUrl())
             if (!starting && !current.isRunning) return Result.Stopped
-            if (starting && (
-                    Build.VERSION.SDK_INT >= 33 && !granted(Manifest.permission.POST_NOTIFICATIONS) ||
-                    Build.VERSION.SDK_INT >= 37 && !settings.webServerLocalhostOnly &&
-                    !granted(Manifest.permission.ACCESS_LOCAL_NETWORK)
-                )
+            if (starting && Build.VERSION.SDK_INT >= 37 && !settings.webServerLocalhostOnly &&
+                !granted(Manifest.permission.ACCESS_LOCAL_NETWORK)
             ) return Result.MissingPermission
             val intent = Intent(context, WebServerService::class.java).apply {
                 action = if (starting) WebServerService.ACTION_START else WebServerService.ACTION_STOP

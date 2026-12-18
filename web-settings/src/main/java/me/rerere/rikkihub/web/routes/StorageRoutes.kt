@@ -22,6 +22,7 @@ import me.rerere.rikkihub.data.repository.ConversationRepository
 import me.rerere.rikkihub.service.ChatService
 import me.rerere.rikkihub.web.BadRequestException
 import me.rerere.rikkihub.web.NotFoundException
+import me.rerere.rikkihub.web.respondManagedWebFile
 import me.rerere.rikkihub.web.dto.StorageCleanupEstimate
 import me.rerere.rikkihub.web.dto.StorageCleanupRequest
 import me.rerere.rikkihub.web.dto.StorageCleanupResponse
@@ -114,7 +115,6 @@ fun Route.storageRoutes(
                         StorageProtectionFacts(
                             relativePath = entity.relativePath,
                             canonicalFileUrl = canonicalUrl,
-                            createdAt = entity.createdAt,
                             leaseExpiresAt = filesManager.attachmentLeases.leaseExpiry(entity.relativePath),
                             nowMillis = now,
                         )
@@ -156,10 +156,11 @@ fun Route.storageRoutes(
             if (request.urls.size > STORAGE_MAX_LEASE_URLS) {
                 throw BadRequestException("Too many urls: max $STORAGE_MAX_LEASE_URLS")
             }
-            if (request.urls.isEmpty()) {
+            if (request.urls.isEmpty() && request.owner == null) {
                 throw BadRequestException("urls must not be empty")
             }
-            val result = filesManager.renewUploadLeases(request.urls)
+            val owner = request.owner?.let { "web:${it.toUuid("draft owner")}" }
+            val result = filesManager.renewUploadLeases(request.urls, owner)
             call.respond(
                 StorageLeaseRenewResponse(
                     renewed = result.renewedIds.size,
@@ -191,7 +192,6 @@ fun Route.storageRoutes(
                 val facts = StorageProtectionFacts(
                     relativePath = entity.relativePath,
                     canonicalFileUrl = "file://${file.absolutePath}",
-                    createdAt = entity.createdAt,
                     leaseExpiresAt = filesManager.attachmentLeases.leaseExpiry(entity.relativePath),
                     nowMillis = now,
                 )
@@ -365,22 +365,13 @@ fun Route.storageRoutes(
                 }
             }
 
-            // GET /api/storage/files/{id}/preview —— 仅白名单位图图片，nosniff
+            // GET /api/storage/files/{id}/preview
             get("/preview") {
                 val (entity, file) = call.resolveStorageTarget(filesManager)
                 if (!file.exists() || !file.isFile) {
                     throw NotFoundException("File not found on disk")
                 }
-                val contentType = when (entity.mimeType.lowercase()) {
-                    "image/png" -> ContentType.Image.PNG
-                    "image/jpeg", "image/jpg" -> ContentType.Image.JPEG
-                    "image/gif" -> ContentType.Image.GIF
-                    "image/webp" -> ContentType("image", "webp")
-                    // svg/html 等可执行内容不给预览通道，只允许走 download
-                    else -> throw NotFoundException("Preview not available for this file type")
-                }
-                call.response.header("X-Content-Type-Options", "nosniff")
-                call.respond(LocalFileContent(file, contentType))
+                call.respondManagedWebFile(file, entity.mimeType)
             }
 
             // GET /api/storage/files/{id}/download —— 强制 attachment 下载
