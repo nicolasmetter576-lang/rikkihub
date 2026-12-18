@@ -10,7 +10,7 @@
 
 - zip 可正常打开（不解压任何条目到磁盘，zip-slip 安全）；
 - APK 实际打包的每个 ABI 都必须有 `libworkspace_pty.so`、`libproot_exec.so`、`libproot_loader.so`、
-  `libtermux.so`；完全没有 `lib/` 条目判为不完整；未打包的 ABI 不要求；
+  历史修订专用的 `libproot_agy_exec.so` 与 `libproot_agy_loader.so`、`libtermux.so`；完全没有 `lib/` 条目判为不完整；未打包的 ABI 不要求；
 - `static/assets/` 下必须有 `workspaces*.js`、`storage*.js`、`translator*.js`；
 - 必须有签名（v1 或 v2+）；
 - `classes*.dex` 里 Web 引擎（Netty）的反射入口必须还在：`NioServerSocketChannel` 公开无参构造、

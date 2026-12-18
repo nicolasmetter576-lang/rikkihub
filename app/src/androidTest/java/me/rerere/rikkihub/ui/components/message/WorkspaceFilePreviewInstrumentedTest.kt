@@ -273,12 +273,18 @@ class WorkspaceFilePreviewInstrumentedTest {
         openPreview()
         assertEquals("", field().text.toString())
         click(node { it.viewIdResourceName == "workspace-file-preview-close" })
+        waitFor { preview() == null }
         file.outputStream().use { output ->
             repeat(8) { output.write(ByteArray(1024 * 1024) { 'a'.code.toByte() }) }
             output.write('x'.code)
         }
         click(node { it.text?.toString() == "preview.txt" })
-        node { it.text?.toString() in setOf("Retry", "重试") }
+        val tooLarge = activity.getString(R.string.workspace_preview_too_large, 8)
+        val export = activity.getString(R.string.common_export)
+        val retry = activity.getString(R.string.workspace_editor_retry)
+        node { it.text?.toString() == tooLarge }
+        node { it.text?.toString() == export }
+        assertTrue(find { it.text?.toString() == retry } == null)
         assertTrue(find { it.viewIdResourceName == "workspace-file-preview-text" } == null)
         assertEquals(8L * 1024 * 1024 + 1, file.length())
     }
@@ -578,8 +584,9 @@ class WorkspaceFilePreviewInstrumentedTest {
                 latencies += SystemClock.uptimeMillis() - before
             }
             val reads = mutableListOf<Long>()
+            val close = if (split) "tablet_close" else "workspace-file-preview-close"
             repeat(10) { i ->
-                click(node { it.viewIdResourceName == "workspace-file-preview-close" })
+                click(node { it.viewIdResourceName == close })
                 waitFor { preview() == null }
                 openPreview()
                 assertEquals(text, field().text.toString())

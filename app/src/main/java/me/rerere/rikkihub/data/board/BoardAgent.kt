@@ -29,7 +29,8 @@ import me.rerere.rikkihub.data.ai.tools.stripWorkerAssistant
 import me.rerere.rikkihub.data.board.modules.BuiltinMapModule
 import me.rerere.rikkihub.data.cli.AcpParts
 import me.rerere.rikkihub.data.cli.AcpPromptResult
-import me.rerere.rikkihub.data.cli.CliAgent
+import me.rerere.rikkihub.data.cli.hasAgyExecutorError
+import me.rerere.rikkihub.data.cli.hasVisibleAgyText
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.data.model.AssistantPresets
@@ -73,11 +74,10 @@ internal fun UIMessage.hasCompleteAgyReply(): Boolean = hasTerminalAgyReply { Ac
 
 internal fun UIMessage.hasTerminalAgyReply(accept: (UIMessagePart.Tool) -> Boolean): Boolean {
     if (stopReason != null || role != MessageRole.ASSISTANT || !hasCompleteToolResults()) return false
-    val errorMarker = CliAgent.BUILT_IN.first { it.id == CliAgent.AGY }.internalErrorMarker
     val text = parts.filterIsInstance<UIMessagePart.Text>().joinToString("") { it.text }
-    if (errorMarker != null && errorMarker in text) return false
+    if (text.hasAgyExecutorError()) return false
     val calls = getTools().filterNot { it.toolName == AcpParts.PLAN_TOOL }
-    return (text.isNotBlank() || calls.isNotEmpty()) && calls.all {
+    return (toText().hasVisibleAgyText() || calls.isNotEmpty()) && calls.all {
         !AcpParts.hasPlaceholderOutput(it) && accept(it)
     }
 }

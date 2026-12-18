@@ -6106,4 +6106,5 @@
   <string name="workspace_preview_not_found">File not found or has been moved</string>
   <string name="workspace_preview_too_large">File exceeds %1$d MB and cannot be previewed inline; export it to view</string>
   <string name="workspace_preview_binary_hint">This file is not plain text (%1$s); open it in another app or export it</string>
+  <string name="agy_revision_unavailable">This Antigravity history cannot be safely updated. Your conversation is unchanged.</string>
 </resources>

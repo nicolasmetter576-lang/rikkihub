@@ -678,7 +678,8 @@ class AgyProfileStore(private val root: File) {
                 appendLine("excludeDefaultComponents=true")
                 appendLine("devices=$freehandDeviceFingerprint")
                 appendLine("freehandWorkspaceId=${cliSession.freehandWorkspaceId}")
-                appendLine("hooks=$FREEHAND_HOOKS_JSON:$FREEHAND_GUARD_SH")
+                // Runtime transport hardening must not change the model profile or discard an existing channel.
+                appendLine("hooks=$FREEHAND_HOOKS_JSON:$FREEHAND_ORIGINAL_GUARD_SH")
             } else if (!allowNativeSubagents) appendLine("nativeSubagents=false")
             appendLine("main=$generatedMainAgentMarkdown")
             appendLine("source=${chosenWsAgent?.relativePath}")
@@ -716,6 +717,7 @@ class AgyProfileStore(private val root: File) {
                 skillsJson = skillsJson,
                 pluginsJson = pluginsJson,
                 freehand = freehand,
+                previous = cliSession,
             )
         } else {
             null
@@ -788,6 +790,9 @@ class AgyProfileStore(private val root: File) {
                     current.subagentAllowContext != workspace.subagentAllowContext ||
                     current.effectiveCodemodeMode != workspace.effectiveCodemodeMode || guardConfigStore.load(dir) != guardConfig
                 ) return@check false
+                if (freehand && mountSource != null &&
+                    !exactFile(mountSource, "config/agents/$resolvedAgentName.md", generatedMainAgentMarkdown)
+                ) return@check false
                 if (freehand && (current.remoteEnabled || current.linuxRuntimeId != workspace.linuxRuntimeId ||
                         workspaceRepository.freehandDeviceFingerprint(id, filesScope) != freehandDeviceFingerprint)
                 ) return@check false
@@ -838,6 +843,61 @@ class AgyProfileStore(private val root: File) {
         restrictOwnerOnly(target.toFile())
     }
 
+    private fun exactFile(dir: File, relative: String, expected: String): Boolean {
+        val f = dir.resolve(relative)
+        return f.canonicalFile == dir.canonicalFile.resolve(relative) &&
+            Files.isRegularFile(f.toPath(), LinkOption.NOFOLLOW_LINKS) &&
+            f.length() == expected.toByteArray().size.toLong() && f.readText() == expected
+    }
+
+    internal fun freehandHookCurrent(dir: File, bridge: AcpLocalBridge): Boolean = synchronized(lock) {
+        exactFile(dir, "config/hooks.json", FREEHAND_HOOKS_JSON) &&
+            exactFile(dir, "config/hooks/guard.sh", FREEHAND_GUARD_SH) &&
+            exactFile(dir, RUNTIME_ENV_FILE,
+                "RIKKI_BRIDGE_URL='${bridge.hookEndpointUrl}'\nRIKKI_HOOK_TOKEN='${bridge.hookToken}'\n")
+    }
+
+    // The parent is private to the app. Only its v-<profile> child is mounted into the CLI.
+    internal fun rememberFreehandOrigin(id: Uuid, sessionId: String, binding: String, profile: String) = synchronized(lock) {
+        val owner = profileDir(id.toString())
+        check(Files.isDirectory(owner.toPath(), LinkOption.NOFOLLOW_LINKS)) { FREEHAND_CHECK_FAILED }
+        val temp = Files.createTempFile(owner.toPath(), ".guard-", ".tmp")
+        try {
+            temp.toFile().outputStream().use {
+                it.write(sha256("$sessionId\u0000$binding\u0000$profile").toByteArray())
+                it.fd.sync()
+            }
+            moveAtomically(temp, owner.resolve(".freehand-origin").toPath())
+        } finally {
+            Files.deleteIfExists(temp)
+        }
+        Unit
+    }
+
+    private fun originFile(id: Uuid): File? {
+        val owner = profileDir(id.toString())
+        if (!Files.isDirectory(owner.toPath(), LinkOption.NOFOLLOW_LINKS) ||
+            owner.canonicalFile != root.canonicalFile.resolve(id.toString())
+        ) return null
+        return owner.canonicalFile.resolve(".freehand-origin")
+    }
+
+    internal fun hasFreehandOrigin(id: Uuid, sessionId: String, binding: String, profile: String): Boolean = synchronized(lock) {
+        val file = originFile(id) ?: return@synchronized false
+        AgyRestoreOwnership.matches(file, sha256("$sessionId\u0000$binding\u0000$profile"))
+    }
+
+    internal fun prepareRestoredFreehandOrigin(
+        id: Uuid, sessionId: String, oldBinding: String, newBinding: String, profile: String,
+    ) = synchronized(lock) {
+        val file = checkNotNull(originFile(id)) { FREEHAND_CHECK_FAILED }
+        AgyRestoreOwnership.stage(
+            file,
+            sha256("$sessionId\u0000$oldBinding\u0000$profile"),
+            sha256("$sessionId\u0000$newBinding\u0000$profile"),
+        )
+    }
+
     /** Removes `runtime.env` when a process retires so stale ports/tokens never remain on disk. */
     fun clearRuntimeEnv(profileDir: File) = synchronized(lock) {
         runCatching { Files.deleteIfExists(File(profileDir, RUNTIME_ENV_FILE).toPath()) }
@@ -848,7 +908,7 @@ class AgyProfileStore(private val root: File) {
         deleteTreeNoFollow(profileDir(conversationId).toPath())
     }
 
-    /** Sweeps profile directories whose conversation no longer exists (including soft-deleted ones). */
+    /** Remove only physically deleted conversations. An undo still needs the original receipt. */
     suspend fun sweep(exists: suspend (conversationId: String) -> Boolean) {
         val entries = synchronized(lock) { root.listFiles()?.map { it.name }.orEmpty() }
         for (name in entries) {
@@ -867,16 +927,30 @@ class AgyProfileStore(private val root: File) {
         skillsJson: String,
         pluginsJson: String,
         freehand: Boolean,
+        previous: ConversationCliSession,
     ): File = synchronized(lock) {
         val owner = profileDir(conversationId.toString()).apply { mkdirs() }
         val dir = File(owner, "v-$profileHash")
         if (Files.isDirectory(dir.toPath(), LinkOption.NOFOLLOW_LINKS)) {
             if (freehand) {
                 val config = dir.resolve("config")
-                check(config.resolve("hooks.json").readText() == FREEHAND_HOOKS_JSON &&
-                    config.resolve("hooks/guard.sh").readText() == FREEHAND_GUARD_SH &&
-                    config.resolve("agents/$resolvedAgentName.md").readText() == mainAgentMarkdown
+                val script = config.resolve("hooks/guard.sh")
+                val migrating = exactFile(dir, "config/hooks/guard.sh", FREEHAND_ORIGINAL_GUARD_SH)
+                check(exactFile(dir, "config/hooks.json", FREEHAND_HOOKS_JSON) &&
+                    (migrating || exactFile(dir, "config/hooks/guard.sh", FREEHAND_GUARD_SH)) &&
+                    exactFile(dir, "config/agents/$resolvedAgentName.md", mainAgentMarkdown)
                 ) { "受管代理或执行检查文件已变化，请重新配置 Antigravity。" }
+                if (migrating) {
+                    // The previous build required a real SessionStart before it could confirm a Freehand turn.
+                    if (previous.isFreehandAgy && previous.agentProfileHash == profileHash &&
+                        !previous.needsHistorySeed && !previous.historyFingerprint.isNullOrBlank() &&
+                        previous.lastActiveAtMillis > 0 && !previous.localBinding.isNullOrBlank() &&
+                        !previous.acpSessionId.isNullOrBlank()
+                    ) {
+                        rememberFreehandOrigin(conversationId, previous.acpSessionId, previous.localBinding, profileHash)
+                    }
+                    writeTextAtomically(script.toPath(), FREEHAND_GUARD_SH)
+                }
             }
             return@synchronized dir.canonicalFile
         }
@@ -1138,7 +1212,12 @@ class AgyProfileStore(private val root: File) {
 
         // PreToolUse can wait for a human. The bridge denies before curl and the hook time out.
         private val FREEHAND_HOOKS_JSON = HOOKS_JSON.replaceFirst("\"timeout\": 10", "\"timeout\": 320")
-        private val FREEHAND_GUARD_SH = GUARD_SH.replace("--max-time 8", "--max-time 310")
+        internal val FREEHAND_ORIGINAL_GUARD_SH = GUARD_SH.replace("--max-time 8", "--max-time 310")
+        internal val FREEHAND_GUARD_SH = FREEHAND_ORIGINAL_GUARD_SH.replace(
+            "fail_closed() {\n",
+            "fail_closed() {\n  if [ \"\$HOOK_EVENT\" = PreInvocation ]; then " +
+                "printf '%s\\n' '{\"terminationBehavior\":\"terminate\"}'; exit 0; fi\n",
+        )
 
         /** Renders a YAML frontmatter + Markdown custom agent file conforming to `agy 1.5.24` rules. */
         internal fun renderAgentMarkdown(

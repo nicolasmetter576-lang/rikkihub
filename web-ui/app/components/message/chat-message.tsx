@@ -31,6 +31,8 @@ import type {
   UIMessagePart,
 } from "~/types";
 
+import { toast } from "sonner";
+import { agyEditableBody } from "~/lib/cli";
 import { copyTextToClipboard } from "~/lib/clipboard";
 import { stripTitleFromParts } from "~/lib/message-title";
 import { convertMessageToMarkdown, downloadMarkdown } from "~/lib/export-markdown";
@@ -65,12 +67,15 @@ interface ChatMessageProps {
   loading?: boolean;
   isLastMessage?: boolean;
   isCliSession?: boolean;
+  canEditAgyHistory?: boolean;
   assistant?: AssistantProfile | null;
   model?: ProviderModel | null;
   translating?: boolean;
   onEdit?: (message: MessageDto) => void | Promise<void>;
   onRegenerate?: (messageId: string) => void | Promise<void>;
-  onSelectBranch?: (nodeId: string, selectIndex: number) => void | Promise<void>;
+  onSelectBranch?: (
+    nodeId: string, selectIndex: number, expected: { expectedCurrentId: string; expectedTargetId: string },
+  ) => void | Promise<void>;
   onDelete?: (messageId: string) => void | Promise<void>;
   skipDeleteConfirm?: boolean;
   onFork?: (messageId: string) => void | Promise<void>;
@@ -314,6 +319,7 @@ const ChatMessageActionsRow = React.memo(
     message,
     loading,
     isCliSession = false,
+    canEditAgyHistory = false,
     alignRight,
     onEdit,
     onRegenerate,
@@ -331,10 +337,11 @@ const ChatMessageActionsRow = React.memo(
     message: MessageDto;
     loading: boolean;
     isCliSession?: boolean;
+    canEditAgyHistory?: boolean;
     alignRight: boolean;
     onEdit?: (message: MessageDto) => void | Promise<void>;
     onRegenerate?: (messageId: string) => void | Promise<void>;
-    onSelectBranch?: (nodeId: string, selectIndex: number) => void | Promise<void>;
+    onSelectBranch?: ChatMessageProps["onSelectBranch"];
     onDelete?: (messageId: string) => void | Promise<void>;
     skipDeleteConfirm?: boolean;
     onFork?: (messageId: string) => void | Promise<void>;
@@ -403,12 +410,17 @@ const ChatMessageActionsRow = React.memo(
 
         setSwitchingBranch(true);
         try {
-          await onSelectBranch(node.id, selectIndex);
+          await onSelectBranch(node.id, selectIndex, {
+            expectedCurrentId: message.id,
+            expectedTargetId: node.messages[selectIndex].id,
+          });
+        } catch {
+          toast.error(t("chat_message.branch_changed"));
         } finally {
           setSwitchingBranch(false);
         }
       },
-      [node.id, node.messages.length, node.selectIndex, onSelectBranch],
+      [node, message.id, onSelectBranch, t],
     );
 
     const handleDelete = React.useCallback(async (confirmed = false) => {
@@ -456,10 +468,11 @@ const ChatMessageActionsRow = React.memo(
 
     const canSwitchBranch = Boolean(onSelectBranch) && node.messages.length > 1;
     const canEdit =
-      !isCliSession &&
       Boolean(onEdit) &&
       (message.role === "USER" || message.role === "ASSISTANT") &&
-      hasEditableContent(message.parts);
+      (isCliSession
+        ? canEditAgyHistory && agyEditableBody(message) !== null
+        : hasEditableContent(message.parts));
     const canTranslate = Boolean(onTranslate) && message.role === "ASSISTANT";
     const activations = React.useMemo(
       () => (message.role === "ASSISTANT" ? activationsOfParts(message.parts) : null),
@@ -748,6 +761,7 @@ export const ChatMessage = React.memo(
     loading = false,
     isLastMessage = false,
     isCliSession = false,
+    canEditAgyHistory = false,
     assistant,
     model,
     translating = false,
@@ -884,6 +898,7 @@ export const ChatMessage = React.memo(
               message={message}
               loading={loading}
               isCliSession={isCliSession}
+              canEditAgyHistory={canEditAgyHistory}
               alignRight={isUser}
               onEdit={onEdit}
               onRegenerate={onRegenerate}

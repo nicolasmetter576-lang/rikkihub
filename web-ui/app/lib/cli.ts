@@ -7,6 +7,7 @@ import type {
   CliRuntimeEvent,
   ConversationCliSession,
   CustomCliAgentConfig,
+  MessageDto,
   ToolPart,
 } from "~/types";
 
@@ -51,6 +52,26 @@ export function parseCliInput(text: string): CliParsedInput {
 export function isUnsupportedWebCliInput(text: string): boolean {
   const parsed = parseCliInput(text);
   return parsed.kind === "local" && parsed.command !== "/restart";
+}
+
+export function isAgyHistoryText(value: string): boolean {
+  const text = value.trimStart();
+  if (!text || text.startsWith("!")) return false;
+  const head = text.split(/\s/, 1)[0];
+  return !head.startsWith("/") || head.length === 1 || head.includes("/", 1);
+}
+
+export function agyEditableBody(message: MessageDto): string | null {
+  if (message.isContextCheckpoint || message.stopReason || message.companionRevision ||
+      (message.role !== "USER" && message.role !== "ASSISTANT")) return null;
+  let body: string | null = null;
+  for (const part of message.parts) {
+    if (message.role === "ASSISTANT" && part.type === "reasoning") continue;
+    if (part.type !== "text" || (message.role === "USER" && body !== null)) return null;
+    body = (body ?? "") + part.text;
+  }
+  if (!body?.trim() || (message.role === "USER" && !isAgyHistoryText(body))) return null;
+  return body;
 }
 
 export type CliPanelSection = "status" | "model" | "mode" | "effort";
@@ -107,6 +128,8 @@ export interface CliRuntimeSnapshot {
   revision?: number;
   effectiveProfileMode?: AgyProfileMode | null;
   compactSupported?: boolean;
+  canEditAgyHistory?: boolean;
+  agyHistoryCheckAvailable?: boolean;
   optionControl?: boolean;
 }
 

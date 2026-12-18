@@ -155,7 +155,7 @@ fun ChatList(
     onEdit: (UIMessage) -> Unit = {},
     onForkMessage: (UIMessage) -> Unit = {},
     onDelete: (UIMessage) -> Unit = {},
-    onUpdateMessage: (MessageNode) -> Unit = {},
+    onUpdateMessage: (MessageNode, MessageNode) -> Unit = { _, _ -> },
     onClickSuggestion: (String) -> Unit = {},
     onTranslate: ((UIMessage, java.util.Locale) -> Unit)? = null,
     onClearTranslation: (UIMessage) -> Unit = {},
@@ -302,7 +302,7 @@ private fun ChatListNormal(
     onEdit: (UIMessage) -> Unit,
     onForkMessage: (UIMessage) -> Unit,
     onDelete: (UIMessage) -> Unit,
-    onUpdateMessage: (MessageNode) -> Unit,
+    onUpdateMessage: (MessageNode, MessageNode) -> Unit,
     onClickSuggestion: (String) -> Unit,
     onTranslate: ((UIMessage, java.util.Locale) -> Unit)?,
     onClearTranslation: (UIMessage) -> Unit,
@@ -479,7 +479,6 @@ private fun ChatListNormal(
     }
     val latestOnUpdateMessage by rememberUpdatedState(onUpdateMessage)
     val latestOnToggleFavorite by rememberUpdatedState(onToggleFavorite)
-    val stableOnUpdateMessage = remember { { newNode: MessageNode -> latestOnUpdateMessage(newNode) } }
 
     Box(
         modifier = Modifier
@@ -611,6 +610,7 @@ private fun ChatListNormal(
                             node.currentMessage.displayModelOrNull(modelsById)
                         }
                         val handleItemRegenerate = remember(node) { { latestOnRegenerate(node.currentMessage) } }
+                        val handleItemUpdate = remember(node) { { updated: MessageNode -> latestOnUpdateMessage(node, updated) } }
                         val handleItemEdit = remember(node) { { latestOnEdit(node.currentMessage) } }
                         val handleItemFork = remember(node) { { latestOnForkMessage(node.currentMessage) } }
                         val handleItemDelete: () -> Unit = remember(node, conversation.id, onOpenContextBreakdown) {
@@ -651,7 +651,7 @@ private fun ChatListNormal(
                                 onFork = handleItemFork,
                                 onDelete = handleItemDelete,
                                 onShare = handleItemShare,
-                                onUpdate = stableOnUpdateMessage,
+                                onUpdate = handleItemUpdate,
                                 isFavorite = node.isFavorite,
                                 onToggleFavorite = handleItemToggleFavorite,
                                 onTranslate = onTranslate,

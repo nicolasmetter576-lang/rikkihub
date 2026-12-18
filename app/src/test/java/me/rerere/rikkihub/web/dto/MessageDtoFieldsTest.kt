@@ -7,6 +7,10 @@ import me.rerere.ai.ui.MessageStopReason
 import me.rerere.ai.ui.ModelSnapshot
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
+import kotlin.uuid.Uuid
+import me.rerere.rikkihub.data.cli.CliAgent
+import me.rerere.rikkihub.data.cli.ConversationCliSession
+import me.rerere.rikkihub.data.model.Conversation
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -17,6 +21,26 @@ import org.junit.Test
 class MessageDtoFieldsTest {
 
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+
+    @Test
+    fun `only the public active bit reflects an Antigravity revision`() {
+        val cli = ConversationCliSession(
+            agentId = CliAgent.AGY, localBinding = "fixture-host", agyRevision = "fixture-view",
+            agyRevisionPending = true, agyRevisionProof = "fixture-evidence",
+        )
+        val chat = Conversation(assistantId = Uuid.random(), messageNodes = emptyList(), cliSession = cli)
+        val projected = chat.toDto()
+        assertTrue(projected.agyRevisionActive)
+        val visible = requireNotNull(projected.cliSession)
+        assertNull(visible.agyRevision)
+        assertFalse(visible.agyRevisionPending)
+        assertNull(visible.agyRevisionProof)
+        assertNull(visible.localBinding)
+        assertFalse(json.encodeToString(ConversationDto.serializer(), projected).contains("fixture-"))
+        assertFalse(chat.copy(cliSession = cli.copy(agyRevision = null)).toDto().agyRevisionActive)
+        assertFalse(chat.copy(cliSession = cli.copy(agentId = "other")).toDto().agyRevisionActive)
+        assertFalse(chat.copy(cliSession = null).toDto().agyRevisionActive)
+    }
 
     @Test
     fun `message dto carries snapshot, step stats and checkpoint flag`() {

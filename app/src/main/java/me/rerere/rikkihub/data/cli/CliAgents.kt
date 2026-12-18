@@ -91,6 +91,10 @@ data class ConversationCliSession(
     val lastProtection: String? = null,
     val injectedWorldInfo: Map<String, String> = emptyMap(),
     val freehandWorkspaceId: String? = null,
+    val agyVersion: String? = null,
+    val agyRevision: String? = null,
+    val agyRevisionPending: Boolean = false,
+    val agyRevisionProof: String? = null,
 ) {
     val isFreehandAgy: Boolean
         get() = agentId == CliAgent.AGY && (profileMode == AgyProfileMode.FREEHAND || !freehandWorkspaceId.isNullOrBlank())
@@ -120,6 +124,10 @@ data class ConversationCliSession(
     /** Forget the agent-side session; the next turn opens a new one seeded with the history. */
     fun reset(): ConversationCliSession = copy(
         acpSessionId = null,
+        agyVersion = null,
+        agyRevision = null,
+        agyRevisionPending = false,
+        agyRevisionProof = null,
         systemPromptHash = null,
         agentProfileHash = null,
         hostKey = null,
@@ -221,7 +229,7 @@ data class CliAgent(
                 maxMessageBytes = 190_000,
                 maxTurnBytes = 720_000,
                 logDir = "~/.gemini/antigravity-cli/log/",
-                internalErrorMarker = "⚠ agent executor error:",
+                internalErrorMarker = AGY_EXECUTOR_ERROR,
             ),
             CliAgent(
                 id = DROID,

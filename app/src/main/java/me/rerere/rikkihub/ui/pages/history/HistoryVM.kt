@@ -3,6 +3,7 @@ package me.rerere.rikkihub.ui.pages.history
 import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.catch
@@ -44,35 +45,44 @@ class HistoryVM(
     fun deleteConversations(
         conversations: List<Conversation>,
         discardDocuments: Boolean,
-        onComplete: (List<Uuid>) -> Unit,
+        onComplete: (Map<Uuid, Long>) -> Unit,
     ) {
         viewModelScope.launch {
             val deleted = deletions.withLock {
                 conversations.mapNotNull { conversation ->
                     try {
-                        conversationRepo.deleteConversation(conversation, discardDocuments = discardDocuments)
-                        conversation.id
+                        var deletion: Pair<Uuid, Long>? = null
+                        conversationRepo.deleteConversation(conversation, discardDocuments = discardDocuments) { current ->
+                            deletion = current.id to (current.generation + 1)
+                            current.generation == conversation.generation && current.assistantId == conversation.assistantId
+                        }
+                        deletion
                     } catch (_: MutationConflictException) {
                         null
                     }
-                }
+                }.toMap()
             }
             onComplete(deleted)
         }
     }
 
     /** Undo of [deleteConversations]: the conversations come back unchanged, in their old places. */
-    fun undoDelete(conversationIds: List<Uuid>) {
+    fun undoDelete(deleted: Map<Uuid, Long>, onConflict: () -> Unit) {
         viewModelScope.launch {
+            var failed = false
             deletions.withLock {
-                conversationIds.forEach { conversationId ->
+                for ((id, generation) in deleted) {
                     try {
-                        conversationRepo.restoreConversation(conversationId)
-                    } catch (e: MutationConflictException) {
-                        Log.w(TAG, "undo delete: conversation $conversationId is no longer restorable", e)
+                        chatService.restoreConversation(id, expectedGeneration = generation)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Cannot restore $id: ${e.javaClass.simpleName}")
+                        failed = true
                     }
                 }
             }
+            if (failed) onConflict()
         }
     }
 

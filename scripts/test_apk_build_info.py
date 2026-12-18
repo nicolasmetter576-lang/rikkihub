@@ -22,7 +22,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import apk_build_info as abi  # noqa: E402
 
 
-RUNTIME = ("libworkspace_pty.so", "libproot_exec.so", "libproot_loader.so", "libtermux.so")
+RUNTIME = ("libworkspace_pty.so", "libproot_exec.so", "libproot_loader.so",
+           "libproot_agy_exec.so", "libproot_agy_loader.so", "libtermux.so")
 
 FULL_ENTRIES = (
     [f"lib/{a}/{lib}" for a in ("arm64-v8a", "x86_64") for lib in RUNTIME]
@@ -201,6 +202,16 @@ class InspectTests(unittest.TestCase):
         rec = abi.inspect_apk(self.apk("noproot.apk", entries))
         self.assertFalse(rec["ok"])
         self.assertEqual(["missing lib/arm64-v8a/libproot_exec.so"], rec["problems"])
+
+    def test_revision_runtime_needs_both_files_per_abi(self):
+        for arch in ("x86_64", "arm64-v8a"):
+            for role in ("exec", "loader"):
+                path = f"lib/{arch}/libproot_agy_{role}.so"
+                with self.subTest(path=path):
+                    entries = [entry for entry in FULL_ENTRIES if entry != path]
+                    rec = abi.inspect_apk(self.apk("incomplete-revision.apk", entries))
+                    self.assertFalse(rec["ok"])
+                    self.assertEqual([f"missing {path}"], rec["problems"])
 
     def test_no_lib_entries_is_incomplete(self):
         entries = [e for e in FULL_ENTRIES if not e.startswith("lib/")]

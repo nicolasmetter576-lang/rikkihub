@@ -10,6 +10,7 @@ import me.rerere.ai.ui.ModelSnapshot
 import me.rerere.ai.ui.UIMessageAnnotation
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkihub.data.cli.CliAgent
 import me.rerere.rikkihub.data.model.Conversation
 import me.rerere.rikkihub.data.model.MessageNode
 
@@ -51,6 +52,8 @@ data class ToolApprovalRequest(
 data class EditMessageRequest(
     val parts: List<UIMessagePart>,
     val revokeAffectedCheckpoints: Boolean = false,
+    val expectedNodeId: String? = null,
+    val expectedAgySessionId: String? = null,
 )
 
 @Serializable
@@ -259,6 +262,7 @@ data class ConversationDto(
     val folderId: String? = null,
     val characterId: String? = null,
     val cliSession: me.rerere.rikkihub.data.cli.ConversationCliSession? = null,
+    val agyRevisionActive: Boolean = false,
     /** 本会话的压缩设置（mode: off | notify | auto，templateId）；null 或缺字段 = 跟随全局 */
     val compression: me.rerere.rikkihub.data.ai.ConversationCompressionOverride? = null,
     val createAt: Long,
@@ -501,7 +505,11 @@ fun Conversation.toDto(
     workspaceCwdScoped = workspaceCwdScoped,
     folderId = folderId?.toString(),
     characterId = characterId?.toString(),
+    agyRevisionActive = cliSession?.agentId == CliAgent.AGY && cliSession.agyRevision != null,
     cliSession = cliSession?.copy(
+        agyRevision = null,
+        agyRevisionPending = false,
+        agyRevisionProof = null,
         inheritedThoughtLevel = false,
         localBinding = null,
         historyLookup = false,

@@ -9,6 +9,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.assertThrows
 import org.junit.Test
 
 class ConversationMutationUtilsTest {
@@ -18,6 +19,17 @@ class ConversationMutationUtilsTest {
         }
 
     private fun string(value: String) = JsonPrimitive(value)
+
+    @Test
+    fun `conversation mutations do not accept a client supplied revision or host binding`() {
+        for (field in listOf("cliSession", "agyRevision", "agyRevisionProof", "agyRevisionPending", "agyRevisionActive",
+            "hostKey", "runtimeGeneration", "localBinding", "agyVersion")) {
+            assertThrows(field, BadRequestException::class.java) {
+                patchBody(field to string("client-supplied")).rejectPrivateCliBindings()
+            }
+        }
+        patchBody("expectedAgySessionId" to string("known"), "expectedNodeId" to string("node")).rejectPrivateCliBindings()
+    }
 
     @Test
     fun `parses a full patch`() {

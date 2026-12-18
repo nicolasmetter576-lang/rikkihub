@@ -93,9 +93,11 @@ import { useCurrentModel } from "~/hooks/use-current-model";
 import { getAssistantDisplayName, getModelDisplayName } from "~/lib/display";
 import {
   EVENT_CLI_RUNTIME,
+  agyEditableBody,
   cliCompactInput,
   cliExpectations,
   isFreehandAgy,
+  isAgyHistoryText,
   selectsFreehand,
   parseCliInput,
   cliOptionGroups,
@@ -190,6 +192,12 @@ interface EditDraft {
 }
 
 interface EditingSession {
+  history?: {
+    nodeId: string;
+    assistantId: string;
+    generation: number;
+    sessionId: string;
+  };
   conversationId: string;
   key: string;
   messageId: string;
@@ -941,6 +949,9 @@ export function CliSessionBadge({
                 : t(permissionMode === "AUTO" ? "conversations.cli.permission_auto" : "conversations.cli.permission_ask")}
             </dd>
           </dl>
+          {interactive && isBuiltinAgy && cliSession.acpSessionId && snapshot?.canEditAgyHistory === false && !snapshot.agyHistoryCheckAvailable && !busy && (
+            <p className="text-xs text-muted-foreground">{t("conversations.cli.edit_unavailable")}</p>
+          )}
           {interactive && snapshot?.optionControl && (
             <div className="space-y-2 border-t pt-2" data-testid="cli-option-groups">
               <div className="flex flex-wrap items-center gap-1">
@@ -1268,6 +1279,7 @@ const ConversationTimeline = React.memo(
     replyMessageId,
     revisionBusy,
     isCliSession = false,
+    canEditAgyHistory = false,
     settings,
     conversationAssistantId,
     translatingIds,
@@ -1294,6 +1306,7 @@ const ConversationTimeline = React.memo(
     replyMessageId?: string | null;
     revisionBusy: boolean;
     isCliSession?: boolean;
+    canEditAgyHistory?: boolean;
     settings: Settings | null;
     conversationAssistantId: string | null;
     translatingIds: ReadonlySet<string>;
@@ -1420,6 +1433,7 @@ const ConversationTimeline = React.memo(
                       loading={isGenerating && index === selectedNodeMessages.length - 1}
                       isLastMessage={index === selectedNodeMessages.length - 1}
                       isCliSession={isCliSession}
+                      canEditAgyHistory={canEditAgyHistory && !isGenerating && !revisionBusy && !awaitingApproval}
                       assistant={assistant}
                       model={model}
                       translating={translatingIds.has(message.id)}
@@ -1641,7 +1655,23 @@ function ConversationsPageInner() {
     useChatInputStore.setState({ firstSends: next });
   }, [conversations, activeId]);
   const [editor, setEditingSession] = React.useState<EditingSession | null>(null);
-  const editingSession = editor?.conversationId === activeId ? editor : null;
+  const [historyEditors, setHistoryEditors] = React.useState<Record<string, EditingSession>>({});
+  const openHistoryDrafts = React.useRef(new Set<string>());
+  const savingHistory = React.useRef(new Set<string>());
+  React.useEffect(() => {
+    const keys = openHistoryDrafts.current;
+    return () => keys.forEach(key => useChatInputStore.getState().clearDraft(key));
+  }, []);
+  const closeHistoryEditor = React.useCallback((session: EditingSession) => {
+    setHistoryEditors(current => {
+      if (current[session.conversationId] !== session) return current;
+      const next = { ...current };
+      delete next[session.conversationId];
+      return next;
+    });
+    openHistoryDrafts.current.delete(session.key);
+    useChatInputStore.getState().clearDraft(session.key);
+  }, []);
   React.useEffect(() => {
     if (!editor) return;
     return () => useChatInputStore.getState().clearDraft(editor.key);
@@ -1712,6 +1742,16 @@ function ConversationsPageInner() {
     syncStatus,
     syncNotice,
   } = useConversationDetail(activeId, updateConversationSummary, clearTranslating);
+  const retained = activeId ? historyEditors[activeId] : undefined;
+  const historyEditor = retained?.history && detail?.id === activeId && detail?.cliSession?.agentId === "builtin:agy" &&
+    retained.history.assistantId === detail?.assistantId && retained.history.generation === (detail?.generation ?? 0)
+    ? retained : null;
+  const editingSession = historyEditor ?? (editor?.conversationId === activeId ? editor : null);
+  React.useEffect(() => {
+    if (retained?.history && (syncStatus === "not-found" ||
+        (detail?.id === activeId && (retained.history.assistantId !== detail?.assistantId ||
+          retained.history.generation !== (detail?.generation ?? 0))))) closeHistoryEditor(retained);
+  }, [activeId, detail?.id, detail?.assistantId, detail?.generation, retained, closeHistoryEditor, syncStatus]);
   const previewNode = preview && detail?.id === preview.id ? detail.messages.find(n => n.id === preview.nodeId) : null;
   const previewMessage = previewNode?.messages.find(m => m.id === preview?.messageId);
   React.useEffect(() => {
@@ -1785,10 +1825,13 @@ function ConversationsPageInner() {
   const [cliControlError, setCliControlError] = React.useState<string | null>(null);
   const [cliShortcut, setCliShortcut] = React.useState<{ section: CliPanelSection } | null>(null);
   const cliAgent = detail?.cliSession?.agentId;
+  const runtimeKey = React.useMemo(() => [
+    "cli-runtime", activeId, cliAgent, cliRuntime?.active, cliRuntime?.commandRevision,
+    detail?.cliSession?.permissionMode, detail?.cliSession?.profileMode,
+    detail?.cliSession?.acpSessionId, detail?.cliSession?.lastActiveAtMillis, detail?.generation, detail?.cliSession?.historyFingerprint,
+  ] as const, [activeId, cliAgent, cliRuntime?.active, cliRuntime?.commandRevision, detail?.cliSession, detail?.generation]);
   const runtimeQuery = useQuery({
-    queryKey: ["cli-runtime", activeId, cliAgent, cliRuntime?.active, cliRuntime?.commandRevision,
-      detail?.cliSession?.permissionMode, detail?.cliSession?.profileMode,
-      detail?.cliSession?.acpSessionId, detail?.cliSession?.lastActiveAtMillis],
+    queryKey: runtimeKey,
     queryFn: ({ signal }) => fetchCliRuntime(activeId!, signal),
     enabled: Boolean(activeId && cliAgent),
     gcTime: 0,
@@ -1796,6 +1839,14 @@ function ConversationsPageInner() {
   });
   const cliSnapshot = runtimeQuery.data?.conversationId === activeId &&
     (!runtimeQuery.data?.agentId || runtimeQuery.data.agentId === cliAgent) ? runtimeQuery.data : null;
+  const canEditAgyHistory = cliAgent === "builtin:agy" && cliSnapshot?.agentId === cliAgent &&
+    cliSnapshot.canEditAgyHistory === true && !runtimeQuery.isError;
+  const mayCheckAgyHistory = cliAgent === "builtin:agy" && cliSnapshot?.agentId === cliAgent &&
+    cliSnapshot.agyHistoryCheckAvailable === true && !runtimeQuery.isError;
+  const agyRevisionActive = cliAgent === "builtin:agy" && detail?.agyRevisionActive === true;
+  const historyCheck = React.useRef(0);
+  React.useEffect(() => () => { historyCheck.current++; },
+    [activeId, detail?.assistantId, detail?.generation, detail?.cliSession?.acpSessionId, cliAgent]);
   const effectiveFreehand = isNewChat
     ? !!homeCliAgent && !!homeCli.data?.effectiveFreehand
     : isFreehandAgy(detail?.cliSession) || cliSnapshot?.effectiveProfileMode === "freehand";
@@ -2144,11 +2195,15 @@ function ConversationsPageInner() {
   const handleSelectBranch = React.useCallback(
     async (nodeId: string, selectIndex: number, expected?: { expectedCurrentId: string; expectedTargetId: string }) => {
       if (!activeId) return;
+      if (historyEditor) {
+        toast.info(t("conversations.cli.edit_finish_first"));
+        return;
+      }
       await api.post<{ status: string }>(`conversations/${activeId}/nodes/${nodeId}/select`, {
         selectIndex, ...expected,
       }, expected ? { retry: 0 } : undefined);
     },
-    [activeId],
+    [activeId, historyEditor, t],
   );
 
   const deleteBlocked = Boolean(detail?.isGenerating);
@@ -2165,6 +2220,12 @@ function ConversationsPageInner() {
       const nodes = deletableNodes ?? [];
       const targetNode = nodes.find((node) => node.messages.some((msg) => msg.id === messageId));
       const targetMsg = targetNode?.messages.find((msg) => msg.id === messageId);
+      const canWithdraw = targetMsg?.role === "USER" && detail?.cliSession?.needsHistorySeed === false &&
+        nodes.at(-1) === targetNode;
+      if (agyRevisionActive && !canWithdraw && targetNode?.messages.length === 1 && !targetMsg?.isContextCheckpoint) {
+        toast.error(t("conversations.cli.last_version"));
+        return;
+      }
       if (targetMsg?.isContextCheckpoint) {
         const info = laterCheckpointsForCheckpointMessage(nodes, messageId);
         if (info && info.laterCount > 0) {
@@ -2181,9 +2242,14 @@ function ConversationsPageInner() {
           return;
         }
       }
-      await api.delete<{ status: string }>(`conversations/${activeId}/messages/${messageId}`);
+      try {
+        await api.delete<{ status: string }>(`conversations/${activeId}/messages/${messageId}`);
+      } catch (error) {
+        toast.error(t(error instanceof ApiError && error.errorCode === "AGY_LAST_VERSION"
+          ? "conversations.cli.last_version" : "conversations.cli.delete_failed"));
+      }
     },
-    [activeId, deleteBlocked, deletableNodes, t],
+    [activeId, agyRevisionActive, deleteBlocked, deletableNodes, detail?.cliSession?.needsHistorySeed, t],
   );
 
   const handleToggleFavorite = React.useCallback(
@@ -2256,9 +2322,47 @@ function ConversationsPageInner() {
   );
 
   const handleStartEdit = React.useCallback(
-    (message: MessageDto) => {
+    async (message: MessageDto) => {
       if (!activeId || (message.role !== "USER" && message.role !== "ASSISTANT")) return;
 
+      if (isCliSession) {
+        if (retained) {
+          toast.info(t("conversations.cli.edit_finish_first"));
+          return;
+        }
+        const node = detail?.messages.find(node => node.messages[node.selectIndex]?.id === message.id);
+        const sessionId = detail?.cliSession?.acpSessionId;
+        const text = agyEditableBody(message);
+        if (detail?.id !== activeId || !node || !sessionId || text === null) {
+          toast.error(t("conversations.cli.edit_unavailable"));
+          return;
+        }
+        const check = ++historyCheck.current;
+        if (!canEditAgyHistory) {
+          if (!mayCheckAgyHistory) return;
+          const verified = await api.post<CliRuntimeSnapshot>(
+            `conversations/${activeId}/cli/history-check`, { expectedAgySessionId: sessionId }, { retry: 0 },
+          ).catch(() => null);
+          if (check !== historyCheck.current || activeCli.current !== activeId) return;
+          if (verified?.conversationId !== activeId || verified.agentId !== "builtin:agy" || !verified.canEditAgyHistory) {
+            toast.error(t("conversations.cli.edit_unavailable"));
+            return;
+          }
+          await queryClient.cancelQueries({ queryKey: runtimeKey, exact: true });
+          if (check !== historyCheck.current || activeCli.current !== activeId) return;
+          queryClient.setQueryData(runtimeKey, verified);
+        }
+        const key = "edit-" + uuidv4();
+        useChatInputStore.getState().setText(key, text);
+        openHistoryDrafts.current.add(key);
+        const session: EditingSession = {
+          key, conversationId: activeId, messageId: message.id,
+          history: { nodeId: node.id, assistantId: detail.assistantId, generation: detail.generation ?? 0, sessionId },
+          sourceParts: [{ type: "text", text }], textPartIndex: 0,
+        };
+        setHistoryEditors(current => ({ ...current, [activeId]: session }));
+        return;
+      }
       const draft = toEditDraft(message);
       if (!draft) return;
 
@@ -2274,13 +2378,16 @@ function ConversationsPageInner() {
         textPartIndex: draft.textPartIndex,
       });
     },
-    [activeId],
+    [activeId, canEditAgyHistory, detail, isCliSession, mayCheckAgyHistory, queryClient, retained, runtimeKey, t],
   );
 
   const handleCancelEdit = React.useCallback(() => {
-    setEditingSession(null);
+    if (historyEditor) {
+      if (savingHistory.current.has(historyEditor.key)) return;
+      closeHistoryEditor(historyEditor);
+    } else setEditingSession(null);
     setPendingStaleEdit(null);
-  }, []);
+  }, [closeHistoryEditor, historyEditor]);
 
   const commitEditedMessage = React.useCallback(
     async (
@@ -2288,7 +2395,46 @@ function ConversationsPageInner() {
       strippedParts: ReturnType<typeof stripEditDraftMetadata>,
       revokeAffectedCheckpoints = false,
     ) => {
-      if (!activeId) return;
+      if (!activeId || !editingSession || editingSession.conversationId !== activeId ||
+          editingSession.messageId !== messageId) throw new Error(t("conversations.cli.picker_changed"));
+      const target = editingSession.history;
+      if (target) {
+        const node = detail?.messages.find(item => item.id === target.nodeId);
+        const original = node?.messages[node.selectIndex];
+        if (!canEditAgyHistory || detail?.id !== activeId || detail.assistantId !== target.assistantId ||
+            (detail.generation ?? 0) !== target.generation || target.sessionId !== detail.cliSession?.acpSessionId ||
+            !original || original.id !== messageId || agyEditableBody(original) === null) {
+          throw new Error(t("conversations.cli.picker_changed"));
+        }
+        const part = strippedParts[0];
+        if (strippedParts.length !== 1 || part.type !== "text" || !part.text.trim() ||
+            (original.role === "USER" && !isAgyHistoryText(part.text))) {
+          throw new Error(t("conversations.cli.edit_text_only"));
+        }
+        const key = editingSession.key;
+        if (savingHistory.current.has(key)) return;
+        const submitted = useChatInputStore.getState().drafts[key];
+        savingHistory.current.add(key);
+        try {
+          await api.post<{ status: string }>(
+            `conversations/${activeId}/messages/${messageId}/edit`,
+            {
+              parts: [{ type: "text", text: part.text }],
+              revokeAffectedCheckpoints,
+              expectedNodeId: target.nodeId,
+              expectedAgySessionId: target.sessionId,
+            },
+            { retry: 0 },
+          );
+        } catch {
+          throw new Error(t("conversations.cli.edit_failed"));
+        } finally {
+          savingHistory.current.delete(key);
+        }
+        if (useChatInputStore.getState().drafts[key] === submitted) closeHistoryEditor(editingSession);
+        return;
+      }
+      if (isCliSession) throw new Error(t("conversations.cli.picker_changed"));
       protectSubmittedUploads(strippedParts);
       await api.post<{ status: string }>(
         `conversations/${activeId}/messages/${messageId}/edit`,
@@ -2296,7 +2442,7 @@ function ConversationsPageInner() {
       );
       setEditingSession(current => current === editingSession ? null : current);
     },
-    [activeId, editingSession],
+    [activeId, canEditAgyHistory, closeHistoryEditor, detail, editingSession, isCliSession, t],
   );
 
   const handleSend = React.useCallback(async () => {
@@ -2327,8 +2473,16 @@ function ConversationsPageInner() {
 
   const handleSendNoAnswer = React.useCallback(async () => {
     if (editingSession) return;
-    await handleSubmit(false);
-  }, [editingSession, handleSubmit]);
+    if (agyRevisionActive) throw new Error(t("conversations.cli.needs_reply"));
+    try {
+      await handleSubmit(false);
+    } catch (error) {
+      if (error instanceof ApiError && error.errorCode === "AGY_REVISION_NEEDS_REPLY") {
+        throw new Error(t("conversations.cli.needs_reply"));
+      }
+      throw error;
+    }
+  }, [agyRevisionActive, editingSession, handleSubmit, t]);
 
   const handleTogglePinConversation = React.useCallback(
     async (conversationId: string) => {
@@ -2852,7 +3006,8 @@ function ConversationsPageInner() {
                 settings={settings}
                 conversationAssistantId={detail?.assistantId ?? null}
                 translatingIds={translatingIds}
-                onEdit={isCliSession ? undefined : handleStartEdit}
+                canEditAgyHistory={canEditAgyHistory || mayCheckAgyHistory}
+                onEdit={!isCliSession || canEditAgyHistory || mayCheckAgyHistory ? handleStartEdit : undefined}
                 onDelete={handleDeleteMessage}
                 onFork={handleForkMessage}
                 onRegenerate={handleRegenerate}
@@ -3151,14 +3306,15 @@ function ConversationsPageInner() {
             <DialogHeader>
               <DialogTitle>{t("conversations.stale.edit_title")}</DialogTitle>
               <DialogDescription>
-                {t("conversations.stale.edit_message", { count: pendingStaleEdit?.affectedCount ?? 0 })}
+                {historyEditor ? t("conversations.cli.edit_revoke") :
+                  t("conversations.stale.edit_message", { count: pendingStaleEdit?.affectedCount ?? 0 })}
               </DialogDescription>
             </DialogHeader>
             <DialogFooter className="flex-wrap gap-2">
               <Button type="button" variant="outline" disabled={staleActionBusy} onClick={() => setPendingStaleEdit(null)}>
                 {t("conversations.stale.cancel")}
               </Button>
-              <Button
+              {!historyEditor && <Button
                 type="button"
                 variant="secondary"
                 disabled={staleActionBusy}
@@ -3174,7 +3330,7 @@ function ConversationsPageInner() {
                 data-testid="stale-edit-only"
               >
                 {t("conversations.stale.edit_only")}
-              </Button>
+              </Button>}
               <Button
                 type="button"
                 disabled={staleActionBusy}

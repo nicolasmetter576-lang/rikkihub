@@ -6101,4 +6101,5 @@
   <string name="workspace_preview_not_found">Файл не найден или был перемещён</string>
   <string name="workspace_preview_too_large">Файл превышает %1$d МБ и не может быть показан здесь; экспортируйте его для просмотра</string>
   <string name="workspace_preview_binary_hint">Этот файл не является обычным текстом (%1$s); откройте его в другом приложении или экспортируйте</string>
+  <string name="agy_revision_unavailable">Не удалось безопасно обновить историю Antigravity. Исходный чат сохранён.</string>
 </resources>

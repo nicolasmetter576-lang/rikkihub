@@ -795,7 +795,7 @@ private fun ChatPageContent(
         )
     }
     var showClearContextConfirm by remember(conversation.id, stewardViewActive) { mutableStateOf(false) }
-    var pendingStaleEdit by remember { mutableStateOf<Triple<Uuid, List<UIMessagePart>, Int>?>(null) }
+    var pendingStaleEdit by remember(inputState) { mutableStateOf<Triple<Uuid, List<UIMessagePart>, Int>?>(null) }
     var pendingStaleDelete by remember { mutableStateOf<Pair<UIMessage, Int>?>(null) }
     var pendingCascadeCheckpoint by remember { mutableStateOf<ContextCheckpointRecord?>(null) }
     var lastCompressState by remember(conversation.id) { mutableStateOf<CompressState?>(null) }
@@ -1238,6 +1238,7 @@ private fun ChatPageContent(
     var routing by remember(conversation.id) { mutableStateOf(false) }
     fun sendRoutedAttachments(answer: Boolean): Boolean {
         if (routing) return true
+        if (inputState.agyHistoryEditor) return false
         val direct = inputState.directAttachments
         if (direct.isEmpty()) return false
         if (inputState.savingSketch) {
@@ -1250,6 +1251,7 @@ private fun ChatPageContent(
         }
         val main = inputState.getContents()
         if (main.isNotEmpty()) {
+            if (!answer && vm.blockUnansweredRevision()) return true
             if (conversation.cliSession == null && currentChatModel == null) {
                 toaster.show(context.getString(R.string.media_creation_page_select_model_first), type = ToastType.Error)
                 return true
@@ -1286,7 +1288,10 @@ private fun ChatPageContent(
                     !inputState.isEditing() && vm.conversation.value.id == target && latestMaterialKey == materialRecipient.key
                 ) {
                     if (main.isNotEmpty()) {
-                        vm.handleMessageSend(main, answer)
+                        if (!vm.handleMessageSend(main, answer)) {
+                            inputState.messageContent = originalParts.filterNot { part -> direct.any { it === part } }
+                            return@launch
+                        }
                         chatListState.requestScrollToItem(conversation.messageNodes.size + 5)
                     }
                     inputState.clearInput()
@@ -1321,13 +1326,12 @@ private fun ChatPageContent(
     val handleRegenerate = remember(vm, board) {
         { msg: UIMessage -> if (board.canLeaveEditor()) vm.regenerateAtMessage(msg) }
     }
-    val handleEdit = remember(inputState, context, toaster) {
+    val handleEdit = remember(vm, inputState, context, toaster) {
         { msg: UIMessage ->
             if (inputState.directAttachments.isNotEmpty()) {
                 toaster.show(context.getString(R.string.material_finish_first), type = ToastType.Error)
             } else {
-                inputState.editingMessage = msg.id
-                inputState.setContents(msg.parts)
+                vm.startMessageEdit(msg)
             }
             Unit
         }
@@ -1366,23 +1370,16 @@ private fun ChatPageContent(
         }
     }
     val handleUpdateMessage = remember(vm, board) {
-        update@{ newNode: MessageNode ->
-            if (!board.canLeaveEditor()) return@update
-            val currentConversation = latestConversation
-            vm.updateConversation(
-                currentConversation.copy(
-                    messageNodes = currentConversation.messageNodes.map { node ->
-                        if (node.id == newNode.id) newNode else node
-                    }
-                )
-            )
-            vm.saveConversationAsync()
+        { original: MessageNode, updated: MessageNode ->
+            if (board.canLeaveEditor()) vm.updateMessageNode(original, updated)
         }
     }
     val handleClickSuggestion = remember(inputState) {
         { suggestion: String ->
-            inputState.editingMessage = null
-            inputState.setMessageText(suggestion)
+            if (!inputState.agyHistoryEditor) {
+                inputState.editingMessage = null
+                inputState.setMessageText(suggestion)
+            }
         }
     }
     val handleTranslate = remember(vm) {
@@ -1940,7 +1937,6 @@ private fun ChatPageContent(
                                             parts = editedParts,
                                             messageId = editingId,
                                         )
-                                        inputState.clearInput()
                                     }
                                 } else {
                                     vm.handleMessageSend(inputState.getContents())
@@ -1965,10 +1961,9 @@ private fun ChatPageContent(
                                             parts = editedParts,
                                             messageId = editingId,
                                         )
-                                        inputState.clearInput()
                                     }
                                 } else {
-                                    vm.handleMessageSend(content = inputState.getContents(), answer = false)
+                                    if (!vm.handleMessageSend(content = inputState.getContents(), answer = false)) return@rememberSendAction
                                     scope.launch {
                                         chatListState.requestScrollToItem(conversation.messageNodes.size + 5)
                                     }
@@ -2643,14 +2638,16 @@ private fun ChatPageContent(
             AlertDialog(
                 onDismissRequest = { pendingStaleEdit = null },
                 title = { Text(stringResource(R.string.chat_page_stale_edit_title)) },
-                text = { Text(stringResource(R.string.chat_page_stale_edit_message, count)) },
+                text = {
+                    Text(if (inputState.agyHistoryEditor) stringResource(R.string.history_edit_revoke)
+                        else stringResource(R.string.chat_page_stale_edit_message, count))
+                },
                 confirmButton = {
                     TextButton(
                         onClick = {
                             if (!board.canLeaveEditor()) return@TextButton
                             pendingStaleEdit = null
                             vm.handleMessageEdit(editedParts, messageId, revokeAffectedCheckpoints = true)
-                            inputState.clearInput()
                         },
                         modifier = Modifier.testTag("stale_edit_and_revoke"),
                     ) {
@@ -2662,12 +2659,11 @@ private fun ChatPageContent(
                         TextButton(onClick = { pendingStaleEdit = null }) {
                             Text(stringResource(R.string.cancel))
                         }
-                        TextButton(
+                        if (!inputState.agyHistoryEditor) TextButton(
                             onClick = {
                                 if (!board.canLeaveEditor()) return@TextButton
                                 pendingStaleEdit = null
                                 vm.handleMessageEdit(editedParts, messageId, revokeAffectedCheckpoints = false)
-                                inputState.clearInput()
                             },
                             modifier = Modifier.testTag("stale_edit_only"),
                         ) {

@@ -15,7 +15,8 @@ What it does
     - the APK is a readable zip;
     - lib/<abi>/ entries exist; every ABI actually packaged in the APK must
       contain the workspace runtime (libworkspace_pty.so, PRoot libproot_exec.so /
-      libproot_loader.so and the terminal bridge libtermux.so). An APK with no lib/ entries at
+      libproot_loader.so, revision libproot_agy_exec.so / libproot_agy_loader.so
+      and the terminal bridge libtermux.so). An APK with no lib/ entries at
       all is reported as INCOMPLETE. ABIs not packaged are not required;
     - static/assets/ contains at least one workspaces*.js, storage*.js and
       translator*.js;
@@ -63,7 +64,8 @@ from datetime import datetime, timezone
 
 SCHEMA = "rikkihub.build-info/1"
 WORKSPACE_PTY = "libworkspace_pty.so"
-RUNTIME_LIBS = (WORKSPACE_PTY, "libproot_exec.so", "libproot_loader.so", "libtermux.so")
+RUNTIME_LIBS = (WORKSPACE_PTY, "libproot_exec.so", "libproot_loader.so",
+                "libproot_agy_exec.so", "libproot_agy_loader.so", "libtermux.so")
 ASSET_PATTERNS = ("workspaces*.js", "storage*.js", "translator*.js")
 VCS_INFO_ENTRY = "META-INF/version-control-info.textproto"
 APK_SIG_BLOCK_MAGIC = b"APK Sig Block 42"

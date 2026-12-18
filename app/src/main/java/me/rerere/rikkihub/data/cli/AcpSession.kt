@@ -101,6 +101,11 @@ data class AcpRuntimeInfo(
     val hasCatalogChoices: Boolean
         get() = configOptions.isNotEmpty() || models.isNotEmpty() || modes.isNotEmpty()
 
+    internal val hasModelCatalog: Boolean
+        get() = models.isNotEmpty() || configOptions.any {
+            (it.id == "model" || it.category == "model") && (it.currentValue.isNotBlank() || it.options.isNotEmpty())
+        }
+
     val effectiveModelId: String?
         get() = configOptions.firstOrNull { it.category == "model" }?.currentValue?.takeIf { it.isNotBlank() }
             ?: currentModelId
@@ -185,6 +190,14 @@ class AcpSession(
     ) {
         val scope = CoroutineScope(SupervisorJob())
         @Volatile var internalError = false
+        private var warningPrefix = ""
+
+        fun observeMessage(text: String) {
+            if (internalError) return
+            val combined = if (warningPrefix.isEmpty()) text else warningPrefix + text
+            internalError = combined.hasAgyExecutorError()
+            warningPrefix = combined.endingAgyErrorPrefix()
+        }
     }
 
     private val client = AcpClient(
@@ -208,7 +221,7 @@ class AcpSession(
     fun stderrTail(): String = client.stderrTail()
 
     /** The open session [id], if it has a channel. */
-    fun channel(id: String): Channel? = channels[id]
+    fun channel(id: String): Channel? = channels[id]?.takeUnless { it.verifyingRevision }
 
     suspend fun initialize(advertiseCompaction: Boolean = false, compactOverride: String? = null): AcpAgentInfo {
         client.start()
@@ -304,6 +317,119 @@ class AcpSession(
         }
     }
 
+    /** A revised history must be replayed by its original channel before a new prompt can be written. */
+    suspend fun openRevised(
+        id: String,
+        cwd: String,
+        mcpServers: JsonArray,
+        meta: JsonObject?,
+        expected: List<Pair<Boolean, String>>?,
+        allowAdditional: Boolean = false,
+    ): AcpOpened = openRevised(id, cwd, mcpServers, meta, expected, allowAdditional) {}
+
+    internal suspend fun openRevised(
+        id: String,
+        cwd: String,
+        mcpServers: JsonArray,
+        meta: JsonObject?,
+        expected: List<Pair<Boolean, String>>?,
+        allowAdditional: Boolean = false,
+        verifyCatalog: suspend () -> Unit,
+    ): AcpOpened {
+        check(id.isNotBlank() && agent.version == "1.6.0" && agent.loadSession) {
+            "此版本的 Antigravity 无法核实修改后的历史。"
+        }
+        val replay = RevisedReplay(checkNotNull(expected) { "原会话缺少已核验的历史，本轮未发送。" }, allowAdditional)
+        val channel = Channel(id, meta, cwd, mcpServers, reopened = true)
+        channel.verifyingRevision = true
+        channel.receiveReplay = replay::observe
+        check(channels.putIfAbsent(id, channel) == null) { "原会话仍在使用，请等待当前操作完成。" }
+        try {
+            client.request("session/load", buildJsonObject {
+                put("sessionId", id)
+                put("cwd", cwd)
+                put("mcpServers", mcpServers)
+                meta?.let { put("_meta", it) }
+            }) { result ->
+                // Runs on the ordered reader. Later live updates cannot complete a short replay.
+                channel.receiveReplay = null
+                check(result is JsonObject && result.str("sessionId") == id && replay.matches()) {
+                    "Antigravity 返回的历史与当前选择不一致，本轮未发送。"
+                }
+                channel.restoreState(result)
+            }
+            verifyCatalog()
+            currentCoroutineContext().ensureActive()
+            channel.verifyingRevision = false
+            check(channel.isOpen) { "原会话已关闭，本轮未发送。" }
+            return AcpOpened(channel, AcpOpenResult.Resumed(id))
+        } catch (error: Throwable) {
+            if (channels.remove(id, channel) && channel.receiveReplay == null) {
+                withContext(NonCancellable) { releaseSession(id) }
+            }
+            throw error
+        } finally {
+            channel.receiveReplay = null
+        }
+    }
+
+    private class RevisedReplay(
+        private val expected: List<Pair<Boolean, String>>,
+        private val allowAdditional: Boolean,
+    ) {
+        private var index = 0
+        private var offset = 0
+        private var messageId: String? = null
+        private var appendedUser = false
+        private var invalid = false
+
+        // AcpClient deliberately isolates notification exceptions, so keep mismatches until the RPC response.
+        fun observe(update: JsonObject) {
+            if (invalid || appendedUser) return
+            val assistant = when (update.str("sessionUpdate")) {
+                "user_message_chunk" -> false
+                "agent_message_chunk" -> true
+                "agent_thought_chunk", "tool_call", "tool_call_update", "plan", "task_update", "task_notification" -> {
+                    invalid = true
+                    return
+                }
+                else -> return
+            }
+            val content = update.obj("content")
+            val text = content?.str("text")
+            if (allowAdditional && index == expected.size) {
+                // A second assistant chunk might extend the last sealed answer. Only a new user turn
+                // establishes the boundary after which AGY may replay later tools and their results.
+                appendedUser = !assistant && when (content?.str("type")) {
+                    "text" -> text?.hasVisibleAgyText() == true
+                    "image", "audio" -> !content.str("data").isNullOrBlank()
+                    "resource" -> !content.obj("resource")?.str("uri").isNullOrBlank()
+                    else -> false
+                }
+                invalid = !appendedUser
+                return
+            }
+            val entry = expected.getOrNull(index)
+            val partId = update.str("messageId")
+            if (content?.str("type") != "text" || text == null || entry == null || entry.first != assistant ||
+                offset > 0 && messageId != partId || !entry.second.startsWith(text, offset)
+            ) {
+                invalid = true
+                return
+            }
+            messageId = partId
+            offset += text.length
+            if (offset == entry.second.length) {
+                index++
+                offset = 0
+                messageId = null
+            }
+        }
+
+        // Once a turn has been accepted, a replay of just the sealed prefix has lost that turn.
+        fun matches(): Boolean = !invalid && index == expected.size && offset == 0 && (!allowAdditional || appendedUser)
+    }
+
     private suspend fun tryReopen(
         id: String,
         cwd: String,
@@ -357,6 +483,10 @@ class AcpSession(
      */
     suspend fun closeSession(id: String) {
         channels.remove(id)?.cancelTurn()
+        releaseSession(id)
+    }
+
+    private suspend fun releaseSession(id: String) {
         if (agent.close) withTimeoutOrNull(CANCEL_WAIT_MS) {
             runCatching { client.request("session/close", buildJsonObject { put("sessionId", id) }) }
         }
@@ -418,6 +548,8 @@ class AcpSession(
         @Volatile private var turn: Turn? = null
         @Volatile internal var onBackgroundUpdate: ((JsonObject) -> Unit)? = null
         @Volatile internal var replayHadHistory = false
+        @Volatile internal var verifyingRevision = false
+        @Volatile internal var receiveReplay: ((JsonObject) -> Unit)? = null
         @Volatile internal var compacted = false
             private set
         @Volatile private var configEpoch = 0L
@@ -444,7 +576,7 @@ class AcpSession(
         val agent: AcpAgentInfo get() = this@AcpSession.agent
 
         /** False once [close]d or given up after a cancel the agent did not answer. */
-        val isOpen: Boolean get() = channels[sessionId] === this && !isClosed
+        val isOpen: Boolean get() = !verifyingRevision && channels[sessionId] === this && !isClosed
 
         /**
          * One prompt turn. Updates of this session go to [onUpdate] (the user-message echo is dropped)
@@ -612,6 +744,46 @@ class AcpSession(
             }
         }
 
+        @Volatile internal var modelUnconfirmed = false
+            private set
+
+        // A 1.6.0 load can return just the modes after a catalog fetch failure. Wait for an
+        // ordered update first. An empty acknowledgement must never stand in for the selected model.
+        internal suspend fun recoverRevisedModel(target: String, legacy: Boolean): Boolean {
+            check(reopened && isOpen && turn == null && agent.version == AgyRevisionStore.VERSION)
+            if (!modelUnconfirmed) {
+                if (withTimeoutOrNull(1_000L) { runtime.first { it.hasModelCatalog } } != null) return false
+                if (runtime.value.hasModelCatalog) return false
+            }
+            currentCoroutineContext().ensureActive()
+            check(isOpen && turn == null)
+            // A failed or cancelled setter may still produce a late notification. A future manual
+            // retry must receive its own confirmation before that notification can be trusted.
+            modelUnconfirmed = true
+            var emptyAckEpoch: Long? = null
+            val method = if (legacy) "session/set_model" else "session/set_config_option"
+            client.request(method, buildJsonObject {
+                put("sessionId", sessionId)
+                if (legacy) put("modelId", target) else {
+                    put("configId", "model")
+                    put("value", target)
+                }
+            }) { result ->
+                val state = result as? JsonObject
+                restoreState(state)
+                if (state?.get("configOptions") !is JsonArray &&
+                    !(legacy && state?.obj("models")?.str("currentModelId") == target)
+                ) emptyAckEpoch = configEpoch
+            }
+            fun confirmed(info: AcpRuntimeInfo): Boolean = configEpoch != emptyAckEpoch && if (legacy) {
+                info.hasModelCatalog && info.matchesModel(target)
+            } else info.configOptions.any { it.id == "model" && it.currentValue == target }
+            check(withTimeoutOrNull(3_000L) { runtime.first(::confirmed) } != null &&
+                isOpen && turn == null && confirmed(runtime.value))
+            modelUnconfirmed = false
+            return true
+        }
+
         suspend fun setConfigOption(configId: String, value: String) {
             val previous = configEpoch
             client.request("session/set_config_option", buildJsonObject {
@@ -681,6 +853,7 @@ class AcpSession(
         }
 
         internal fun onUpdate(update: JsonObject) {
+            receiveReplay?.invoke(update)
             val kind = update.str("sessionUpdate") ?: return
             if (turn == null && kind in setOf("tool_call_update", "task_notification", "task_update")) {
                 onBackgroundUpdate?.invoke(update)
@@ -728,9 +901,7 @@ class AcpSession(
                 "session_info_update" -> update.str("title")?.let { title -> _runtime.update { it.copy(title = title) } }
                 "user_message_chunk" -> if (turn == null) replayHadHistory = true
                 else -> turn?.let { current ->
-                    if (kind == "agent_message_chunk" && update.obj("content")?.str("text")
-                            ?.contains("⚠ agent executor error:") == true
-                    ) current.internalError = true
+                    if (kind == "agent_message_chunk") update.obj("content")?.str("text")?.let(current::observeMessage)
                     current.onUpdate(update)
                 }
             }

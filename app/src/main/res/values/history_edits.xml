@@ -1,0 +1,10 @@
+<resources>
+    <string name="history_edit_changed">The message or chat has changed. Check the current version and try again.</string>
+    <string name="history_edit_finish_first">Save or cancel the current edit before changing versions or editing another message.</string>
+    <string name="history_edit_busy">Wait for the current reply to finish and resolve any pending approvals before editing.</string>
+    <string name="history_edit_text_only">Only a single block of plain text can be edited here. Attachments, commands, and tool results are unsupported.</string>
+    <string name="history_edit_revoke">Saving this edit also removes the affected summaries and context resets so the original conversation can use the new text.</string>
+    <string name="history_edit_needs_reply">Your draft is still here. Tap Send to continue this revised conversation with a reply.</string>
+    <string name="history_edit_last_version">This is the only version of this message. The conversation is unchanged. Edit the text to correct it.</string>
+    <string name="agy_revision_pending">Check the previous turn before sending. Your question is still in the queue.</string>
+</resources>

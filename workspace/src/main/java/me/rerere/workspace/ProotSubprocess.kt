@@ -5,6 +5,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
+import java.util.UUID
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
@@ -37,6 +38,8 @@ data class WorkspaceSubprocessRequest(
      */
     val explicitWorkspaceDir: File? = null,
     val freehandMountIsolation: Boolean = false,
+    /** Private, per-launch host directory named after a verified local Antigravity session. */
+    val agyRevisionInbox: File? = null,
 ) {
     init {
         require(command.isNotEmpty()) { "Subprocess command is required" }
@@ -110,12 +113,27 @@ interface WorkspaceSubprocess : AutoCloseable {
                 request.explicitWorkspaceDir != null -> request.cwd ?: WorkspaceManager.ROOTFS_WORKSPACE_DIR
                 else -> request.cwd ?: scope?.let(WorkspaceFilesScope::guestPath) ?: WorkspaceManager.ROOTFS_WORKSPACE_DIR
             }
+            val mounts = bindMounts + request.extraBinds
+            val revision = request.agyRevisionInbox?.let { root ->
+                require(root.isAbsolute && root.canonicalFile == root && UUID.fromString(root.name).toString() == root.name)
+                require(root.list()?.toSet() == setOf("inbox", "notices"))
+                val exposed = listOf(linuxDir, processWorkingDir) + mounts.map { it.source } +
+                    workspaceBinds.orEmpty().map { it.source }
+                require(exposed.none { root.toPath().startsWith(it.canonicalFile.toPath()) })
+                val inbox = File(root, "inbox")
+                for (dir in listOf(inbox, File(root, "notices"))) {
+                    require(dir.canonicalFile == dir && dir.list()?.isEmpty() == true)
+                }
+                val target = "/root/.gemini/antigravity-cli/brain/${root.name}/.system_generated/messages"
+                require(mounts.none { it.target.trimEnd('/') == target || it.target.startsWith("$target/") })
+                WorkspaceBindMount(inbox, target, required = true)
+            }
             val args = ProotLauncher.buildCommand(
                 proot = proot,
                 filesDir = filesDir,
                 linuxDir = linuxDir,
                 cwd = effectiveCwd,
-                bindMounts = bindMounts + request.extraBinds,
+                bindMounts = if (revision == null) mounts else mounts + revision,
                 workspaceBinds = workspaceBinds,
                 innerEnv = listOf("USER=root", "SHELL=$shell") + NON_INTERACTIVE_ENV +
                     request.env.map { (key, value) -> "$key=$value" },
@@ -134,8 +152,11 @@ interface WorkspaceSubprocess : AutoCloseable {
             patcher: RootfsPatcher = RootfsPatcher(),
         ): WorkspaceSubprocess {
             require(WorkspaceManager.isUsableRootfs(linuxDir)) { "Rootfs is not installed" }
-            val proot = ProotLauncher.prootExecutable(nativeLibraryDir)
-            val loader = ProotLauncher.prootLoader(nativeLibraryDir)
+            val revision = request.agyRevisionInbox
+            val proot = if (revision == null) ProotLauncher.prootExecutable(nativeLibraryDir)
+                else File(nativeLibraryDir, "libproot_agy_exec.so")
+            val loader = if (revision == null) ProotLauncher.prootLoader(nativeLibraryDir)
+                else File(nativeLibraryDir, "libproot_agy_loader.so")
             require(proot.isFile) { "proot executable not found: ${proot.absolutePath}" }
             require(loader.isFile) { "proot loader not found: ${loader.absolutePath}" }
 
@@ -161,6 +182,7 @@ interface WorkspaceSubprocess : AutoCloseable {
                     } else {
                         environment().remove("PROOT_NO_SECCOMP")
                     }
+                    if (revision != null) environment()["RIKKIHUB_AGY_REVISION"] = revision.path
                     ProotLauncher.buildProcessEnv(loader, prootTempDir).forEach { entry ->
                         val separator = entry.indexOf('=')
                         environment()[entry.substring(0, separator)] = entry.substring(separator + 1)

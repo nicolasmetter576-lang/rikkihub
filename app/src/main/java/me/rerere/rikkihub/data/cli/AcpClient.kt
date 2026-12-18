@@ -7,6 +7,7 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.sync.Mutex
@@ -154,8 +155,15 @@ class AcpClient(
         writeMutex.withLock {
             try {
                 withContext(Dispatchers.IO) {
-                    output.write(bytes)
-                    output.flush()
+                    val params = if (frame.str("method") == "session/prompt") frame.obj("params") else null
+                    val prompt = if (params != null) currentCoroutineContext()[FreehandPrompt] else null
+                    val revision = if (params != null) currentCoroutineContext()[AgyRevisionSend] else null
+                    fun send() {
+                        revision?.beforeWrite(checkNotNull(params))
+                        output.write(bytes)
+                        output.flush()
+                    }
+                    if (prompt == null) send() else prompt.write(params?.str("sessionId"), ::send)
                 }
             } catch (error: IOException) {
                 throw failure.get() ?: AcpClosedException("Agent stdin closed", error)

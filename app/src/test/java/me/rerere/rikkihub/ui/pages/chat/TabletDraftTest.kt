@@ -20,6 +20,30 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class TabletDraftTest {
+    @Test fun agyHistoryEditorKeepsTheOriginalDraftAndOnlyExposesVisibleText() = runBlocking {
+        val owner = ChatDraft.Owner(Uuid.random(), Uuid.random(), 7)
+        val draft = ChatDraft(this, owner)
+        val original = listOf(UIMessagePart.Text("Next question"), UIMessagePart.Image("file:///draft.png"))
+        draft.main.setContents(original)
+        val message = Uuid.random()
+        val edit = ChatDraft.HistoryEdit(Uuid.random(), "session", message, "Visible reply")
+        draft.editHistory(edit)
+        assertSame(edit.input, draft.activeInput)
+        assertEquals(message, draft.activeInput.editingMessage)
+        assertNull(draft.activeInput.editingReasoning)
+        assertEquals(listOf(UIMessagePart.Text("Visible reply")), draft.activeInput.getContents())
+        draft.activeInput.setMessageText("Revised")
+        draft.activeInput.savingHistoryEdit = true
+        assertTrue(draft.hasContent())
+        assertThrows(IllegalStateException::class.java) { draft.editHistory(edit) }
+        assertEquals(original, draft.main.getContents())
+        draft.activeInput.savingHistoryEdit = false
+        draft.activeInput.clearInput()
+        assertNull(draft.historyEdit)
+        assertSame(draft.main, draft.activeInput)
+        assertEquals(original, draft.activeInput.getContents())
+    }
+
     @Test fun roleDraftsAndDirectAttachmentsRemainSeparate() = runBlocking {
         val draft = ChatDraft(this, ChatDraft.Owner(Uuid.random(), Uuid.random(), 0))
         val only = UIMessagePart.Image("file:///private.png")

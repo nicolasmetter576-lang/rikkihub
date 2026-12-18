@@ -1495,6 +1495,7 @@ class SshWorkspaceBackend(
     }
 
     override fun openSubprocess(root: String, request: WorkspaceSubprocessRequest): WorkspaceSubprocess {
+        require(request.agyRevisionInbox == null) { "Antigravity history revisions require a local workspace" }
         val scope = request.mounts.filesScope
         val opened = pool.openExecChannel(root)
         val channel = opened.channel

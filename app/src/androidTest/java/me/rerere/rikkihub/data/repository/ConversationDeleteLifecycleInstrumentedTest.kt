@@ -10,6 +10,9 @@ import me.rerere.ai.ui.UIMessage
 import me.rerere.rikkihub.AppScope
 import me.rerere.rikkihub.data.board.WorkLedger
 import me.rerere.rikkihub.data.board.WorkStatus
+import me.rerere.rikkihub.data.cli.AgyProfileStore
+import me.rerere.rikkihub.data.cli.CliAgent
+import me.rerere.rikkihub.data.cli.ConversationCliSession
 import me.rerere.rikkihub.data.db.AppDatabase
 import me.rerere.rikkihub.data.db.AppDatabaseFactory
 import me.rerere.rikkihub.data.db.fts.MessageFtsManager
@@ -55,12 +58,106 @@ class ConversationDeleteLifecycleInstrumentedTest {
         val files = FilesManager(context, FilesRepository(database.managedFileDao()), AppScope(),
             database.attachmentRetentionDao())
         repository = ConversationRepository(database.conversationDao(), database.messageNodeDao(),
-            database.favoriteDao(), database, files, MessageFtsManager(database))
+            database.favoriteDao(), database, files, MessageFtsManager(database),
+            noBackupDir = directory.resolve("private-area").apply { mkdir() },
+            agyProfiles = AgyProfileStore(directory.resolve("profiles")))
     }
 
     @After fun tearDown() {
         database.close()
         directory.deleteRecursively()
+    }
+
+    private fun localCli() = ConversationCliSession(
+        agentId = CliAgent.AGY,
+        acpSessionId = Uuid.random().toString(),
+        localBinding = "first-owner",
+        agyVersion = "1.6.0",
+        agyRevision = Uuid.random().toString(),
+        agyRevisionProof = "local-record",
+    )
+
+    @Test fun undoReclaimsOnlyTheExactDeletedLocalVersion() = runBlocking {
+        val original = conversation("owned").copy(cliSession = localCli())
+        repository.insertConversation(original)
+        val id = original.id.toString()
+        val dao = database.conversationDao()
+        val raw = dao.getConversationByIdIncludingDeleted(id)!!.cliSession
+        val withExtra = raw.dropLast(1) + ""","unrecognized":[42]}"""
+        database.openHelper.writableDatabase.execSQL(
+            "UPDATE conversationentity SET cli_session = ? WHERE id = ?", arrayOf(withExtra, id),
+        )
+        val deleted = repository.softDeleteConversation(original.id)
+        val restored = repository.restoreConversation(original.id, deleted.generation) { before, next ->
+            assertEquals(original.generation, before.generation)
+            assertEquals(original.generation + 2, next)
+            assertEquals(original.cliSession, before.cliSession)
+            "verified-next-owner"
+        }
+        assertEquals(original.cliSession!!.copy(localBinding = "verified-next-owner"), restored.cliSession)
+        assertEquals(original.generation + 2, restored.generation)
+        assertEquals(deleted.revision + 1, restored.revision)
+        assertEquals(restored.cliSession, repository.getConversationById(original.id)!!.cliSession)
+        assertEquals(withExtra.replace("first-owner", "verified-next-owner"), dao.getConversationByIdIncludingDeleted(id)!!.cliSession)
+
+        val again = repository.softDeleteConversation(original.id)
+        database.openHelper.writableDatabase.execSQL(
+            "UPDATE conversationentity SET deleted_at = deleted_at + 1 WHERE id=?",
+            arrayOf(original.id.toString()),
+        )
+        var called = false
+        val unclaimed = repository.restoreConversation(original.id, again.generation) { _, _ ->
+            called = true
+            "wrong-owner"
+        }
+        assertFalse(called)
+        assertEquals(restored.cliSession, unclaimed.cliSession)
+    }
+
+    @Test fun aMissingLocalReceiptNeverPreventsTextRecoveryOrAuthorizesRebinding() = runBlocking {
+        val original = conversation("detached").copy(cliSession = localCli())
+        repository.insertConversation(original)
+        val deleted = repository.softDeleteConversation(original.id)
+        assertTrue(directory.resolve("private-area/agy-revisions/${original.id}/deleted").delete())
+        var called = false
+        val restored = repository.restoreConversation(original.id, deleted.generation) { _, _ ->
+            called = true
+            "unexpected"
+        }
+        assertFalse(called)
+        assertEquals(original.cliSession, restored.cliSession)
+        assertEquals(original.messageNodes.map { it.id }, restored.messageNodes.map { it.id })
+    }
+
+    @Test fun importingOverDeletedIdCannotReclaimLocalAgyData() = runBlocking {
+        val original = conversation("original").copy(cliSession = localCli())
+        repository.insertConversation(original)
+        val dir = directory.resolve("private-area/agy-revisions/${original.id}")
+        val profile = directory.resolve("profiles/${original.id}").apply { mkdirs() }
+        repository.deleteConversation(original)
+        assertTrue(dir.resolve("deleted").isFile)
+        assertTrue(profile.isDirectory)
+        repository.importConversation(original.copy(title = "import"))
+        val imported = repository.getConversationById(original.id)!!
+        assertEquals(original.cliSession!!.reset(), imported.cliSession)
+        assertFalse(dir.exists())
+        assertFalse(profile.exists())
+    }
+
+    @Test fun localAgyFilesAreRetainedUntilPhysicalPurge() = runBlocking {
+        val original = conversation("retained").copy(cliSession = localCli())
+        repository.insertConversation(original)
+        val profile = directory.resolve("profiles/${original.id}").apply { mkdirs() }
+        val dir = directory.resolve("private-area/agy-revisions/${original.id}")
+        repository.deleteConversation(original)
+        assertEquals(0, repository.purgeExpiredDeletedConversations())
+        assertTrue(dir.resolve("deleted").isFile)
+        assertTrue(profile.exists())
+        assertEquals(1, repository.purgeExpiredDeletedConversations(
+            System.currentTimeMillis() + ConversationRepository.RETENTION_TTL_MILLIS + 1_000
+        ))
+        assertFalse(profile.exists())
+        assertFalse(dir.exists())
     }
 
     @Test fun undoDeleteRestoresTheConversationUnchangedInItsOldPlace() = runBlocking {

@@ -1,5 +1,7 @@
 package me.rerere.rikkihub.data.cli
 
+import java.io.ByteArrayOutputStream
+
 /** A bounded view of a local agy message. Only explicitly selected fields are decoded. */
 internal class AgyProto private constructor(
     private val source: ByteArray,
@@ -21,6 +23,16 @@ internal class AgyProto private constructor(
             throw IllegalArgumentException()
         }
 
+        fun skipField(wire: Int) {
+            when (wire) {
+                0 -> varint()
+                1 -> skip(8)
+                2 -> skip(varint())
+                5 -> skip(4)
+                else -> throw IllegalArgumentException()
+            }
+        }
+
         fun skip(length: Long) {
             require(length in 0L..(end - pos).toLong())
             pos += length.toInt()
@@ -38,13 +50,7 @@ internal class AgyProto private constructor(
             fields?.add((key ushr 3).toInt())
             if (key ushr 3 == field.toLong()) {
                 consume(reader, wire)
-            } else when (wire) {
-                0 -> reader.varint()
-                1 -> reader.skip(8)
-                2 -> reader.skip(reader.varint())
-                5 -> reader.skip(4)
-                else -> throw IllegalArgumentException()
-            }
+            } else reader.skipField(wire)
         }
     }
 
@@ -61,6 +67,8 @@ internal class AgyProto private constructor(
     }
 
     fun message(field: Int): AgyProto? = messages(field).singleOrNull()
+
+    fun hasSingleNonEmptyField(field: Int): Boolean = message(field)?.let { it.start < it.end } == true
 
     fun bytes(field: Int): ByteArray? = message(field)?.let { source.copyOfRange(it.start, it.end) }
 
@@ -93,6 +101,58 @@ internal class AgyProto private constructor(
                     add(packed.varint())
                 }
             }
+        }
+    }
+
+    /** Replace occurrences of existing fields in their original order. Empty lists remove fields, null removes one occurrence. */
+    fun rewrite(vararg edits: Pair<Int, List<ByteArray?>>): ByteArray {
+        val pending = edits.toMap()
+        val written = mutableMapOf<Int, Int>()
+        require(pending.size == edits.size)
+        val reader = Reader(source, start, end)
+        val out = ByteArrayOutputStream(end - start)
+        var count = 0
+        while (reader.pos < end) {
+            require(++count <= 32768)
+            val from = reader.pos
+            val key = reader.varint()
+            require(key in 8L..0xffffffffL)
+            val field = (key ushr 3).toInt()
+            val wire = key.toInt() and 7
+            val header = reader.pos - from
+            reader.skipField(wire)
+            val values = pending[field]
+            when {
+                values == null -> out.write(source, from, reader.pos - from)
+                values.isNotEmpty() -> {
+                    val index = written[field] ?: 0
+                    require(index < values.size)
+                    val value = values[index]
+                    require(wire == 2 || wire == 0)
+                    if (value != null) {
+                        out.write(source, from, header)
+                        if (wire == 2) out.write(varint(value.size))
+                        out.write(value)
+                    }
+                    written[field] = index + 1
+                }
+            }
+        }
+        require(pending.all { (field, values) -> (written[field] ?: 0) == values.size })
+        return out.toByteArray()
+    }
+
+    companion object {
+        fun varint(number: Int): ByteArray {
+            require(number >= 0)
+            val bytes = ByteArrayOutputStream(5)
+            var rest = number
+            while (rest >= 128) {
+                bytes.write((rest and 127) or 128)
+                rest = rest ushr 7
+            }
+            bytes.write(rest)
+            return bytes.toByteArray()
         }
     }
 }

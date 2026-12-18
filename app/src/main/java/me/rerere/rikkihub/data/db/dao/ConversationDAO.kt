@@ -168,6 +168,7 @@ interface ConversationDAO {
      */
     @Query(
         "UPDATE conversationentity SET deleted_at=NULL, generation=generation+1, revision=revision+1, " +
+            "cli_session=COALESCE(:restoredCli, cli_session), " +
             "folder_id=CASE WHEN EXISTS (SELECT 1 FROM conversation_folder f WHERE f.id=conversationentity.folder_id " +
             "AND f.assistant_id=conversationentity.assistant_id) THEN folder_id ELSE '' END " +
             "WHERE id=:id AND generation=:expectedGeneration AND deleted_at IS NOT NULL"
@@ -175,6 +176,7 @@ interface ConversationDAO {
     suspend fun restoreDeletedCas(
         id: String,
         expectedGeneration: Long,
+        restoredCli: String? = null,
     ): Int
 
     @Query("SELECT EXISTS(SELECT 1 FROM conversationentity WHERE deleted_at IS NOT NULL AND deleted_at < :cutoff LIMIT 1)")

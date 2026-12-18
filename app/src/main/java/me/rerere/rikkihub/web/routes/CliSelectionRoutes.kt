@@ -12,6 +12,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonObject
 import me.rerere.rikkihub.data.ai.tools.isFreehandCommandEnabled
 import me.rerere.rikkihub.data.cli.AgyProfileMode
 import me.rerere.rikkihub.data.cli.FREEHAND_AGY_UNAVAILABLE
@@ -252,7 +253,7 @@ internal fun Route.cliSelectionRoutes(
 
     val creating = ConcurrentHashMap<SelectCliRequest, CompletableDeferred<Uuid>>()
     post("/cli/select") {
-        val request = call.receive<SelectCliRequest>()
+        val request = call.receive<JsonObject>().decodeConversationMutation(SelectCliRequest.serializer())
         val assistantId = request.assistantId.toAssistantUuid()
         val current = source(assistantId, request.conversationId?.toUuid("conversation id"))
         current.checkSelection(request.expectedAgentId, request.expectedRevision, request.expectedGeneration)
@@ -332,7 +333,7 @@ internal fun Route.cliSelectionRoutes(
     }
 
     post("/{id}/cli/default") {
-        val request = call.receive<CliDefaultRequest>()
+        val request = call.receive<JsonObject>().decodeConversationMutation(CliDefaultRequest.serializer())
         val id = call.parameters["id"].toUuid("conversation id")
         val assistantId = request.assistantId.toAssistantUuid()
         val current = source(assistantId, id)

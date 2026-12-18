@@ -51,7 +51,7 @@ class AcpSessionChannelTest {
     @After fun cleanup() { scope.cancel() }
 
     /** A fake agent: answers `initialize` and `session/new` (s1, s2, …); everything else is queued for the test. */
-    internal class FakeAgent {
+    internal class FakeAgent(private val initialization: JsonObject? = null) {
         @Volatile var replyToNew = true
         private val agentIn = PipedInputStream(1 shl 16)
         private val appOut = PipedOutputStream(agentIn)
@@ -140,7 +140,7 @@ class AcpSessionChannelTest {
                 val line = runCatching { reader.readLine() }.getOrNull() ?: break
                 val frame = JsonInstant.parseToJsonElement(line).jsonObject
                 when (frame.method()) {
-                    "initialize" -> reply(frame["id"]!!, buildJsonObject {
+                    "initialize" -> reply(frame["id"]!!, initialization ?: buildJsonObject {
                         putJsonObject("agentCapabilities") {
                             putJsonObject("sessionCapabilities") { putJsonObject("close") {} }
                         }

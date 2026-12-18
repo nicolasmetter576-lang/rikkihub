@@ -12,6 +12,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.platform.LocalContext
@@ -31,6 +32,7 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.RouteActivity
 import me.rerere.rikkihub.ui.context.LocalASRState
@@ -73,6 +75,23 @@ internal class ChatDraft(scope: CoroutineScope, val owner: Owner) {
     data class Owner(val id: Uuid, val assistant: Uuid, val generation: Long)
     var deleted = false
     val main = ChatInputState()
+
+    class HistoryEdit(val nodeId: Uuid, val sessionId: String, messageId: Uuid, text: String) {
+        val input = ChatInputState(agyHistoryEditor = true).apply {
+            editingMessage = messageId
+            setContents(listOf(UIMessagePart.Text(text)))
+        }
+    }
+
+    private var editor by mutableStateOf<HistoryEdit?>(null)
+    val historyEdit get() = editor?.takeIf { it.input.isEditing() }
+    val activeInput get() = historyEdit?.input ?: main
+
+    fun editHistory(edit: HistoryEdit) {
+        check(historyEdit == null)
+        editor = edit
+    }
+
     val material = CompanionMaterialDraft(scope)
     private val companions = mutableMapOf<Pair<CollaborationMode, String?>, ChatInputState>()
     var stewardIndex = 0
@@ -83,7 +102,7 @@ internal class ChatDraft(scope: CoroutineScope, val owner: Owner) {
     fun companion(mode: CollaborationMode, specialistId: String?) =
         companions.getOrPut(mode to specialistId) { ChatInputState() }
 
-    fun hasContent(): Boolean = main.isEditing() || main.textContent.text.isNotEmpty() ||
+    fun hasContent(): Boolean = historyEdit != null || main.isEditing() || main.textContent.text.isNotEmpty() ||
         main.messageContent.isNotEmpty() || companions.values.any { it.textContent.text.isNotEmpty() } ||
         material.hasContent() || material.busy || material.pickingDocuments
 
@@ -114,7 +133,8 @@ internal class ChatDraftStore(
         viewModelScope.launch {
             files.maintainDraftLeases {
                 (open.values + kept.values).flatMap { draft ->
-                    draft.main.draftAttachmentFileUrls() + draft.material.input.draftAttachmentFileUrls()
+                    draft.main.draftAttachmentFileUrls() + draft.historyEdit?.input?.draftAttachmentFileUrls().orEmpty() +
+                        draft.material.input.draftAttachmentFileUrls()
                 }.distinct()
             }
         }
@@ -134,7 +154,7 @@ internal class ChatDraftStore(
         val key = draft.owner
         if (--draft.owners > 0) return
         open.remove(key)
-        if (!retain || draft.deleted || key.generation != chat.generation) return
+        if ((!retain && draft.historyEdit == null) || draft.deleted || key.generation != chat.generation) return
         if (companion) role.add(key) else role.remove(key)
         if (!draft.hasContent()) return
         draft.blank = chat.takeIf { it.newConversation && it.revision == 0L && it.draftOwner == key }

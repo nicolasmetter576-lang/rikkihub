@@ -1,11 +1,32 @@
 package me.rerere.rikkihub.web.routes
 
+import kotlinx.serialization.DeserializationStrategy
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
+import me.rerere.rikkihub.utils.JsonInstant
 import me.rerere.rikkihub.web.BadRequestException
 import me.rerere.rikkihub.web.dto.ConversationMetadataPatch
+
+private val privateCliBindings = setOf(
+    "cliSession", "agyRevision", "agyRevisionProof", "agyRevisionPending", "agyRevisionActive",
+    "localBinding", "hostKey", "runtimeGeneration", "agyVersion",
+)
+
+internal fun JsonObject.rejectPrivateCliBindings() {
+    if (keys.any { it in privateCliBindings }) throw BadRequestException("CLI history bindings are managed by the app")
+}
+
+internal fun <T> JsonObject.decodeConversationMutation(serializer: DeserializationStrategy<T>): T {
+    rejectPrivateCliBindings()
+    return try {
+        JsonInstant.decodeFromJsonElement(serializer, this)
+    } catch (_: SerializationException) {
+        throw BadRequestException("Invalid conversation request")
+    }
+}
 
 /**
  * Parses and validates the merge-patch body.

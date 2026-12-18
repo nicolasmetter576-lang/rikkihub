@@ -110,7 +110,9 @@ fun HistoryPage(vm: HistoryVM = koinViewModel()) {
                         withDismissAction = true,
                         duration = SnackbarDuration.Long,
                     )
-                    if (result == SnackbarResult.ActionPerformed) vm.undoDelete(deleted)
+                    if (result == SnackbarResult.ActionPerformed) vm.undoDelete(deleted) {
+                        scope.launch { snackbarHostState.showSnackbar(conflict) }
+                    }
                 }
                 if (deleted.size != targets.size) snackbarHostState.showSnackbar(conflict)
             }

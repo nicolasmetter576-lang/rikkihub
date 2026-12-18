@@ -1,7 +1,10 @@
 package me.rerere.rikkihub.ui.pages.chat.cli
 
 import android.content.Intent
+import android.graphics.Rect
 import android.os.SystemClock
+import android.view.InputDevice
+import android.view.MotionEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import androidx.activity.compose.setContent
 import androidx.compose.runtime.Composable
@@ -16,11 +19,13 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkihub.R
 import me.rerere.rikkihub.RouteActivity
 import me.rerere.rikkihub.data.cli.AcpAgentInfo
 import me.rerere.rikkihub.data.cli.AcpChoice
 import me.rerere.rikkihub.data.cli.AcpConfigOption
 import me.rerere.rikkihub.data.cli.AcpRuntimeInfo
+import me.rerere.rikkihub.data.cli.AgyProfileMode
 import me.rerere.rikkihub.data.cli.CliAgent
 import me.rerere.rikkihub.data.cli.CliPermissionMode
 import me.rerere.rikkihub.data.cli.CliProcessState
@@ -234,7 +239,7 @@ class CliSessionSheetInstrumentedTest {
     }
 
     @Test
-    fun fullSheetPureChatHidesSingleAgyModePreventsReclickAndExpandsControls() {
+    fun fullSheetPureChatSwitchesNativeAndRawPreventsReclickAndExpandsControls() {
         var conv by mutableStateOf(sampleConversation(withHistory = true))
         val runtimeFlow = MutableStateFlow(sampleRuntime)
         val selectedAgents = mutableListOf<String?>()
@@ -250,6 +255,9 @@ class CliSessionSheetInstrumentedTest {
                 processState = liveProcess(conv.id, runtimeFlow),
                 onDismiss = {},
                 onSelectAgent = { selectedAgents += it },
+                onProfileMode = { mode ->
+                    conv = conv.copy(cliSession = conv.cliSession?.copy(profileMode = mode))
+                },
                 onPermissionMode = {
                     permissions += it
                     conv = conv.copy(cliSession = conv.cliSession?.copy(permissionMode = it))
@@ -269,10 +277,32 @@ class CliSessionSheetInstrumentedTest {
 
         waitForTag("cli_sheet_full")
         waitForTag("cli_agy_open_guard")
-        assertNull("Pure chat must hide redundant single AGY mode", findByTag("cli_agy_mode_native"))
+        assertTrue("Pure chat defaults to native", waitForTag("cli_agy_mode_native").isChecked)
+        assertFalse("Pure chat has no workspace agents", waitForTag("cli_agy_mode_workspace").isEnabled)
+        fun selectProfile(tag: String, expected: AgyProfileMode, label: Int) {
+            val option = waitForTag(tag)
+            assertTrue("$tag must be selectable", option.isEnabled)
+            assertTrue("Click $tag", option.performAction(AccessibilityNodeInfo.ACTION_CLICK))
+            waitFor("$expected profile callback") { conv.cliSession?.profileMode == expected }
+            // Android may cache isChecked after a Compose selection. The sheet title reflects the active mode.
+            val subtitle = context.getString(R.string.cli_pure_chat_short) + " · " + context.getString(label)
+            waitFor("$expected profile in the sheet title") { findTextContaining(subtitle) != null }
+        }
+        selectProfile("cli_agy_mode_raw", AgyProfileMode.RAW_AGY, R.string.cli_agy_mode_raw)
+        selectProfile("cli_agy_mode_native", AgyProfileMode.NATIVE_ALIGNED, R.string.cli_agy_mode_native_short)
 
-        // Clicking the already-selected agent must NOT trigger onSelectAgent (prevents accidental new chat)
-        clickTag("cli_agent_agy")
+        // Compose can omit ACTION_CLICK on the selected radio button. Tap its visible bounds instead.
+        if (findByTag("cli_engine_dropdown") != null) clickTag("cli_engine_dropdown")
+        val agent = waitForTag("cli_agent_agy")
+        assertTrue(agent.isVisibleToUser && agent.isChecked)
+        val bounds = Rect().also(agent::getBoundsInScreen)
+        val down = SystemClock.uptimeMillis()
+        for (action in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP)) {
+            val event = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action, bounds.exactCenterX(), bounds.exactCenterY(), 0)
+            event.source = InputDevice.SOURCE_TOUCHSCREEN
+            assertTrue(instrumentation.uiAutomation.injectInputEvent(event, true))
+            event.recycle()
+        }
         SystemClock.sleep(200)
         assertTrue("Re-clicking active engine must not call onSelectAgent", selectedAgents.isEmpty())
 
@@ -390,7 +420,7 @@ class CliSessionSheetInstrumentedTest {
 
     private fun findNode(predicate: (AccessibilityNodeInfo) -> Boolean): AccessibilityNodeInfo? {
         fun visit(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
-            if (node == null) return null
+            if (node == null || !node.refresh()) return null
             if (predicate(node)) return node
             for (i in 0 until node.childCount) {
                 visit(node.getChild(i))?.let { return it }

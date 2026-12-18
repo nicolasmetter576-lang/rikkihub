@@ -17,6 +17,7 @@ import io.ktor.utils.io.readAvailable
 import me.rerere.rikkihub.service.WorkRun
 import me.rerere.rikkihub.data.board.WorkStage
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -153,6 +154,8 @@ class AcpLocalBridge(
         val job = SupervisorJob(context.owner)
         val scope = CoroutineScope(Dispatchers.IO + job)
         val calls = ConcurrentHashMap<JsonElement, Job>()
+        @Volatile var prompt: FreehandPrompt? = null
+        @Volatile var earlyStart: String? = null
         val handoff = AgyHandoff()
         val issued = ConcurrentHashMap<String, Pair<String, JsonObject>>()
 
@@ -171,13 +174,118 @@ class AcpLocalBridge(
     @Volatile
     private var activeTurn = Turn(initialContext)
     private val activeContext get() = activeTurn.context
-    internal suspend fun finishPrompt(result: AcpPromptResult) = activeTurn.finish(result)
+    internal suspend fun finishPrompt(result: AcpPromptResult): AcpPromptResult {
+        val turn = activeTurn
+        val expected = currentCoroutineContext()[FreehandPrompt]
+        if (expected != null) check(turn.prompt === expected) { FREEHAND_CHECK_FAILED }
+        if (result.stopReason == "end_turn") {
+            turn.prompt?.confirm(result.takeIf { turn.job.isActive && turn.calls.isEmpty() && turn.issued.isEmpty() })
+        } else turn.prompt?.revoke()
+        return turn.finish(result)
+    }
 
     private val routes = java.util.concurrent.ConcurrentHashMap<String, Route>()
     private val hookRoutes = java.util.concurrent.ConcurrentHashMap<String, Route>()
     private val startedSessions = ConcurrentHashMap.newKeySet<String>()
 
-    internal fun guardStarted(sessionId: String): Boolean = sessionId in startedSessions
+    internal fun guardStarted(sessionId: String): Boolean {
+        val turn = activeTurn
+        if (turn.context.sessionId?.invoke() != sessionId || turn.context.owner?.isActive != true) return false
+        if (turn.earlyStart == sessionId) startedSessions.add(sessionId)
+        return sessionId in startedSessions
+    }
+
+    internal suspend fun prepareFreehand(
+        sessionId: String,
+        restored: Boolean,
+        current: suspend () -> Boolean,
+        persistOrigin: suspend () -> Unit,
+        probe: suspend (JsonObject) -> Boolean,
+    ): FreehandPrompt {
+        val source = activeTurn
+        val context = source.context
+        val guard = checkNotNull(context.guardContext)
+        val owner = checkNotNull(context.owner)
+        check(guard.freehand && !context.allowExecution && source.job.isActive &&
+            owner.isActive && context.sessionId?.invoke() == sessionId) { FREEHAND_CHECK_FAILED }
+        val challenge = generateToken()
+        val prompt = FreehandPrompt(sessionId, owner, checkNotNull(guard.turnKey), challenge, restored, current, persistOrigin)
+        source.prompt = prompt
+        val ok = probe(buildJsonObject {
+            put("hookEventName", "RikkiHubPreflight")
+            put("conversationId", sessionId)
+            put("nonce", challenge)
+        })
+        check(ok && prompt.probed() && source === activeTurn && source.job.isActive && owner.isActive &&
+            context.sessionId.invoke() == sessionId) { FREEHAND_CHECK_FAILED }
+        return prompt
+    }
+
+    internal fun activateTurn(context: ActiveTurnContext, prompt: FreehandPrompt?) {
+        if (prompt == null) return updateTurnContext(context)
+        val previous = activeTurn
+        val next = Turn(context)
+        try {
+            check(previous.prompt === prompt && previous.job.isActive && context.allowExecution &&
+                context.owner === prompt.owner && context.guardContext?.turnKey == prompt.turnKey &&
+                context.sessionId?.invoke() == prompt.sessionId) { FREEHAND_CHECK_FAILED }
+            prompt.activate { activeTurn === next && next.job.isActive && context.sessionId.invoke() == prompt.sessionId }
+            next.prompt = prompt
+            activeTurn = next
+        } catch (error: Throwable) {
+            next.job.cancel()
+            throw error
+        }
+        previous.job.cancel()
+    }
+
+    private class RevisedEndpoint(val sessionId: String) {
+        val path = "revision-" + generateToken()
+        val token = generateToken()
+        val tokenBytes = token.toByteArray(Charsets.UTF_8)
+        val listed = CompletableDeferred<JsonArray>()
+    }
+
+    @Volatile private var revisedEndpoint: RevisedEndpoint? = null
+
+    /** Only a list returned on this opening's endpoint can validate the original session's tools. */
+    internal suspend fun openRevisedMcp(
+        session: AcpSession,
+        id: String,
+        cwd: String,
+        meta: JsonObject?,
+        expected: List<Pair<Boolean, String>>?,
+        allowAdditional: Boolean = false,
+    ): AcpOpened {
+        val turn = activeTurn
+        val tools = turn.context.exposedTools
+        val guard = turn.context.guardContext
+        fun ownsTurn() = turn === activeTurn && turn.job.isActive && turn.context.owner?.isActive == true &&
+            turn.context.sessionId?.invoke() == id && !turn.context.allowExecution
+        check(session.agent.mcpHttp && session.agent.version == "1.6.0" &&
+            (guard == null || !guard.freehand && guard.allowedMcpToolNames == tools.keys) &&
+            tools.isNotEmpty() && ownsTurn() &&
+            tools.values.all { it.current() } && session.channel(id) == null
+        ) { "Antigravity 工具配置已变化，本轮未发送。" }
+        val definitions = buildJsonArray { for ((name, tool) in tools) add(tool.definition(name)) }
+        val endpoint = RevisedEndpoint(id)
+        revisedEndpoint = endpoint
+        try {
+            val descriptor = mcpServerJson(SERVER_NAME, "$mcpEndpointUrl/${endpoint.path}", endpoint.token)
+            return session.openRevised(id, cwd, JsonArray(listOf(descriptor)), meta, expected, allowAdditional) {
+                val actual = withTimeoutOrNull(5_000L) { endpoint.listed.await() }
+                check(actual == definitions && guard?.isProjectionCurrent?.invoke() != false &&
+                    endpoint === revisedEndpoint && ownsTurn() &&
+                    definitions == buildJsonArray {
+                        for ((name, tool) in turn.context.exposedTools) if (tool.current()) add(tool.definition(name))
+                    }
+                ) { "Antigravity 未确认当前工具目录，本轮未发送。" }
+            }
+        } catch (error: Throwable) {
+            if (endpoint === revisedEndpoint) revisedEndpoint = null
+            throw error
+        }
+    }
 
     /** One session's own MCP endpoint and turn context in a process that runs several sessions. */
     inner class Route internal constructor(val serverName: String, context: ActiveTurnContext) {
@@ -235,6 +343,7 @@ class AcpLocalBridge(
 
     fun updateTurnContext(context: ActiveTurnContext) {
         val previous = activeTurn
+        previous.prompt?.revoke()
         activeTurn = Turn(context)
         previous.job.cancel()
     }
@@ -266,9 +375,16 @@ class AcpLocalBridge(
             routing {
                 post("/mcp") { handleMcpPost(call, mcpTokenBytes, SERVER_NAME, activeTurn) }
                 post("/mcp/{route}") {
-                    val route = call.parameters["route"]?.let { routes[it] }
-                    if (route == null) call.respond(HttpStatusCode.Unauthorized)
-                    else handleMcpPost(call, route.tokenBytes, route.serverName, route.turn)
+                    val path = call.parameters["route"]
+                    val revision = revisedEndpoint?.takeIf { it.path == path }
+                    val route = path?.let { routes[it] }
+                    val turn = activeTurn
+                    when {
+                        revision != null && turn.context.sessionId?.invoke() == revision.sessionId ->
+                            handleMcpPost(call, revision.tokenBytes, SERVER_NAME, turn, revision)
+                        route != null -> handleMcpPost(call, route.tokenBytes, route.serverName, route.turn)
+                        else -> call.respond(HttpStatusCode.Unauthorized)
+                    }
                 }
                 post("/hook") { handleHookPost(call) }
             }
@@ -303,6 +419,9 @@ class AcpLocalBridge(
     }
 
     override fun close() {
+        revisedEndpoint?.listed?.cancel()
+        revisedEndpoint = null
+        activeTurn.prompt?.revoke()
         activeTurn.job.cancel()
         routes.values.forEach { it.close() }
         val running = server ?: return
@@ -341,12 +460,33 @@ class AcpLocalBridge(
         fun matchesTurn() = source.epoch < arrival && source.job.isActive && if (route == null) {
             source === activeTurn && (bound == null || !sessionId.isNullOrBlank() && sessionId == bound())
         } else source === route.turn && hookRoutes[sessionId] === route
-        // SessionStart can arrive before session/new returns the new id.
-        if (ctx?.freehand == true && event == "SessionStart" && !sessionId.isNullOrBlank() &&
-            source === activeTurn && source.job.isActive && source.context.owner?.isActive == true
-        ) {
-            startedSessions.add(sessionId)
+        if (event == "RikkiHubPreflight") {
+            val verified = route == null && ctx?.freehand == true && !source.context.allowExecution &&
+                matchesTurn() && source.prompt?.receiveProbe(sessionId, payload.str("nonce")) == true
+            call.respondJson(buildJsonObject { put("verified", verified) })
+            return
+        }
+        if (ctx?.freehand == true && event == "SessionStart") {
+            if (route == null && source === activeTurn && source.job.isActive && source.context.owner?.isActive == true &&
+                !sessionId.isNullOrBlank() && bound?.invoke()?.let { it == sessionId } != false
+            ) {
+                // Legacy AGY can emit this before session/new returns. Match it only after binding the channel.
+                if (!source.context.allowExecution) source.earlyStart = sessionId
+                else source.prompt?.sessionStart(sessionId)
+            }
             call.respondJson(JsonObject(emptyMap()))
+            return
+        }
+        val prompt = source.prompt
+        if (event == "PreInvocation" || event == "PreToolUse" || event == "PostToolUse") prompt?.noteAction()
+        if (ctx?.freehand == true && event == "PreInvocation" &&
+            (!matchesTurn() || !source.context.allowExecution || prompt != null && !prompt.preInvocation(sessionId))
+        ) {
+            call.respondJson(buildJsonObject { put("terminationBehavior", "terminate") })
+            return
+        }
+        if (event == "PreToolUse" && prompt != null && !prompt.canExecute(sessionId)) {
+            call.respondJson(buildJsonObject { put("decision", "deny"); put("reason", "本轮执行检查尚未完成。") })
             return
         }
         if (!matchesTurn() || !source.context.allowExecution && event != "SessionStart") {
@@ -411,7 +551,7 @@ class AcpLocalBridge(
                     authorize != null && source.scope.async {
                         withTimeoutOrNull(300_000L) { authorize(id, input) } == true
                     }.await()
-                if (!approved || !matchesTurn()) {
+                if (!approved || !matchesTurn() || prompt?.canExecute(sessionId) == false) {
                     call.respondJson(buildJsonObject {
                         put("decision", "deny")
                         put("reason", "未获得本次命令的有效授权或无法保存执行记录，命令未执行。")
@@ -454,6 +594,7 @@ class AcpLocalBridge(
         tokenBytes: ByteArray,
         serverName: String,
         turn: Turn,
+        revision: RevisedEndpoint? = null,
     ) {
         if (!isAuthorized(call.request.headers[HttpHeaders.Authorization], tokenBytes)) {
             call.respond(HttpStatusCode.Unauthorized)
@@ -496,6 +637,11 @@ class AcpLocalBridge(
             turn.context.onMcpResponse?.let { record -> runCatching { record(method, params, response) } }
         }
         call.respondJson(response)
+        if (method == "tools/list" && revision != null && revision === revisedEndpoint && turn === activeTurn &&
+            turn.job.isActive && !turn.context.allowExecution
+        ) {
+            (response.obj("result")?.get("tools") as? JsonArray)?.let { revision.listed.complete(it) }
+        }
     }
 
     private fun handleInitialize(id: JsonElement, params: JsonObject, serverName: String): JsonObject {
@@ -531,6 +677,7 @@ class AcpLocalBridge(
     }
 
     private suspend fun handleToolsCall(id: JsonElement, params: JsonObject, turn: Turn): JsonObject {
+        turn.prompt?.noteAction()
         val ctx = turn.context
         if (!ctx.allowExecution) return toolError(id, "The session is not accepting tool calls.")
         if (ctx.recordContext[WorkRun]?.awaitingOriginal == true) return toolError(id, "Read the forwarded document in full first.")
@@ -1014,6 +1161,8 @@ internal class FreehandCommandGate(
 ) {
     private val seen = ConcurrentHashMap.newKeySet<String>()
     private val decisions = ConcurrentHashMap<String, JsonObject>()
+
+    suspend fun isCurrent(): Boolean = current()
 
     suspend fun beforeCommand(id: String, input: JsonObject): Boolean {
         if (id.isBlank() || !seen.add(id) || !current() || !authorize(id, input) || !current()) return false

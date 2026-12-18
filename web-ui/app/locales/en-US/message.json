@@ -31,6 +31,7 @@
     "edit_message": "Edit message",
     "edit": "Edit",
     "regenerate": "Regenerate",
+    "branch_changed": "Could not switch message versions. Check the current version and try again.",
     "previous_branch": "Previous branch",
     "next_branch": "Next branch",
     "more_actions": "More actions",

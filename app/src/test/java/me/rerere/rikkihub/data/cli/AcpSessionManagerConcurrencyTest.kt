@@ -277,6 +277,28 @@ class AcpSessionManagerConcurrencyTest {
     }
 
     @Test
+    fun anUnopenedRevisionCanOnlyBeRetiredAfterItsLeaseEndsAndItsIdMatches() = runBlocking {
+        withTimeout(10_000L) {
+            val (manager, _, spawned) = buildFixture { FakeAcpSubprocess() }
+            val id = Uuid.random()
+            val launch = testLaunch(id).copy(agent = CliAgent.BUILT_IN.single { it.id == CliAgent.AGY },
+                promptFileText = null, agyRevisionSession = "sealed")
+            try {
+                manager.withAgent(launch) {
+                    assertTrue(runCatching { manager.retireForRevision(id, "sealed") }.exceptionOrNull() is IllegalStateException)
+                }
+                assertTrue(runCatching { manager.retireForRevision(id, "other") }.exceptionOrNull() is IllegalStateException)
+                assertFalse(spawned.single().wasClosed)
+                manager.retireForRevision(id, "sealed")
+                assertTrue(spawned.single().wasClosed)
+                assertTrue(manager.liveSession(id) == null)
+            } finally {
+                manager.closeConversation(id)
+            }
+        }
+    }
+
+    @Test
     fun currentChannelLeaseNeverStartsOrReplacesTheProcess() = runBlocking {
         withTimeout(10_000L) {
             val (manager, _, spawned) = buildFixture { FakeAcpSubprocess() }

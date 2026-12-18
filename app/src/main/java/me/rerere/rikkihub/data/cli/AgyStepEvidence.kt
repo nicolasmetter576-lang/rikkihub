@@ -156,7 +156,7 @@ $LOGS
     fun usesLongBudget(model: String): Boolean =
         model.startsWith("gemini-4-neon-") || model.startsWith("gemini-4-carbon-")
 
-    private fun model(id: Long?): String? = when (id) {
+    internal fun model(id: Long?): String? = when (id) {
         1036L -> "gemini-3.1-pro-low"
         1037L -> "gemini-3.1-pro-preview-customtools"
         1071L -> "gemini-3.6-flash-high"

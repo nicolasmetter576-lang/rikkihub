@@ -170,6 +170,7 @@ export interface ConversationDto {
   /** The character this conversation is with (a SillyTavern character card), if any. */
   characterId?: string | null;
   cliSession?: ConversationCliSession | null;
+  agyRevisionActive?: boolean;
   compression?: ConversationCompressionDto | null;
   createAt: number;
   updateAt: number;

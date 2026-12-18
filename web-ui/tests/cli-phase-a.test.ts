@@ -6,6 +6,7 @@
  *   node --import tsx --import ./tests/helpers/register-css-stub.mjs --test tests/cli-phase-a.test.ts
  */
 import test from "node:test";
+import { ApiError } from "../app/services/api";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { register } from "node:module";
@@ -23,6 +24,8 @@ import {
   generateUnifiedDiff,
   getAcpToolTitle,
   isAcpToolPart,
+  agyEditableBody,
+  isAgyHistoryText,
   isUnsupportedWebCliInput,
   normalizeCliPermissionMode,
   parseAcpMetadata,
@@ -287,6 +290,9 @@ test("ChatInput hides HTTP/tavern/tool controls in CLI sessions while keeping ex
   assert.match(cliHtml, /aria-label="Extensions"/);
   assert.match(cliHtml, /data-testid="workspace-picker"/);
   assert.match(cliHtml, /data-testid="chat-workspace-terminal"/);
+  const uploadButton = /<button[^>]*data-testid="chat-more"[^>]*>/;
+  assert.match(renderChatInput(cliConv, { isEditing: true }).match(uploadButton)?.[0] ?? "", / disabled=""/);
+  assert.doesNotMatch(renderChatInput(makeCliConversation(null), { isEditing: true }).match(uploadButton)?.[0] ?? "", / disabled=""/);
 
   const httpHtml = renderChatInput(makeCliConversation(null));
   assert.match(httpHtml, /aria-label="Web Search"/);
@@ -538,6 +544,250 @@ test("ChatMessage keeps worldinfo activations and display projection while hidin
   assert.doesNotMatch(cliHtml, /data-qubagu-button/);
   assert.match(cliHtml, /data-activations-button/);
   assert.ok(cliHtml.includes("projected text"));
+});
+
+test("AGY history controls require the local capability and an ordinary text message", () => {
+  installTestSettings();
+  const m: MessageDto = {
+    id: "old",
+    role: "USER",
+    createdAt: "2026-11-18T00:00:00Z",
+    parts: [{ type: "text", text: "draft" }],
+  };
+  function render(message: MessageDto, canEditAgyHistory = true) {
+    return renderToStaticMarkup(createElement(
+      MemoryRouter,
+      {},
+      createElement(ChatMessage, {
+        node: { id: "node", messages: [message, { ...message, id: "new" }], selectIndex: 0 },
+        message,
+        isCliSession: true,
+        canEditAgyHistory,
+        onEdit: () => {},
+        onSelectBranch: () => {},
+      }),
+    ));
+  }
+  const button = /aria-label="Edit message"/;
+  assert.doesNotMatch(render(m, false), button);
+  assert.match(render(m), button);
+  assert.match(render({ ...m, role: "ASSISTANT" }), button);
+  const thought = { type: "reasoning" as const, reasoning: "private thought" };
+  assert.match(render({ ...m, role: "ASSISTANT", parts: [thought, ...m.parts] }), button);
+  const reply: MessageDto = {
+    ...m, role: "ASSISTANT", parts: [
+      { type: "text", text: "first\n" }, thought, { type: "text", text: "next 🍋" },
+    ],
+  };
+  assert.equal(agyEditableBody(reply), "first\nnext 🍋");
+  assert.match(render(reply), button);
+  assert.equal(agyEditableBody({ ...reply, parts: [...reply.parts, { type: "image", url: "file:///hidden" }] }), null);
+  assert.doesNotMatch(render({ ...m, role: "ASSISTANT", parts: [thought] }), button);
+  assert.match(render(m), /aria-label="Next branch"/);
+  for (const altered of [
+    { ...m, isContextCheckpoint: true },
+    { ...m, stopReason: "incomplete" as const },
+    { ...m, parts: [...m.parts, ...m.parts] },
+    ...["!echo hi", "  /restart", "/plan draft", "/compact"].map(text => ({
+      ...m, parts: [{ type: "text" as const, text }],
+    })),
+  ]) assert.doesNotMatch(render(altered), button);
+});
+
+test("AGY history edits keep the draft across stale identity, upload, command and commit failure", async () => {
+  const calls: unknown[][] = [];
+  let cleared = false;
+  const editor = {
+    key: "editing", conversationId: "c", messageId: "m",
+    history: { nodeId: "n", assistantId: "a", generation: 2, sessionId: "sid" },
+  };
+  const savingHistory = { current: new Set<string>() };
+  let draft = { text: "new" };
+  const commit = (overrides: Record<string, unknown> = {}) => extractExecutable(
+    "routes/conversations.tsx", "commitEditedMessage", {
+      React: { useCallback: (fn: unknown) => fn },
+      activeId: "c", editingSession: editor, isCliSession: true, canEditAgyHistory: true,
+      savingHistory,
+      useChatInputStore: { getState: () => ({ drafts: { editing: draft } }) },
+      detail: {
+        id: "c", assistantId: "a", generation: 2, cliSession: { acpSessionId: "sid" },
+        messages: [{ id: "n", messages: [{ id: "m", role: "USER", parts: [{ type: "text", text: "old" }] }], selectIndex: 0 }],
+      },
+      closeHistoryEditor: () => { cleared = true; },
+      agyEditableBody, isAgyHistoryText, t: (key: string) => key,
+      api: { post: async (...args: unknown[]) => { calls.push(args); } },
+      ...overrides,
+    },
+  );
+  const parts = [{ type: "text", text: "revised", metadata: { supplied: 1 } }];
+  for (const changed of [
+    { activeId: "other" }, { detail: null }, { canEditAgyHistory: false },
+    { editingSession: { ...editor, messageId: "other" } },
+    ...[{ assistantId: "b" }, { generation: 3 }, { sessionId: "another" }, { nodeId: "other" }].map(change =>
+      ({ editingSession: { ...editor, history: { ...editor.history, ...change } } })),
+  ]) await assert.rejects(commit(changed)("m", parts), /picker_changed/);
+  await assert.rejects(commit()("m", [...parts, { type: "image", url: "test" }]), /edit_text_only/);
+  await assert.rejects(commit()("m", [{ type: "text", text: "!anything" }]), /edit_text_only/);
+  assert.deepEqual(calls, []);
+  await assert.rejects(commit({ api: { post: async () => { throw new Error("conflict"); } } })("m", parts), /edit_failed/);
+  assert.equal(cleared, false);
+  assert.equal(savingHistory.current.size, 0);
+  const save = commit();
+  const pending = save("m", parts, true);
+  const concurrent = save("m", parts, true);
+  draft = { text: "typed while saving" };
+  await Promise.all([pending, concurrent]);
+  assert.equal(calls.length, 1);
+  assert.equal(cleared, false);
+  await save("m", parts, true);
+  assert.equal(cleared, true);
+  assert.deepEqual(calls[1], ["conversations/c/messages/m/edit", {
+    parts: [{ type: "text", text: "revised" }], revokeAffectedCheckpoints: true, expectedNodeId: "n", expectedAgySessionId: "sid",
+  }, { retry: 0 }]);
+});
+
+test("branch arrows send both IDs, reject invalid indices and report a stale selection", async () => {
+  const events: unknown[] = [];
+  const action = extractExecutable("components/message/chat-message.tsx", "handleSwitchBranch", {
+    React: { useCallback: (fn: unknown) => fn },
+    message: { id: "a" }, node: { id: "n", messages: [{ id: "a" }, { id: "b" }], selectIndex: 0 },
+    setSwitchingBranch: (value: unknown) => events.push(value),
+    onSelectBranch: (...args: unknown[]) => { events.push(args); throw new Error("stale"); },
+    t: (key: string) => key, toast: { error: (msg: string) => events.push(msg) },
+  });
+  for (const i of [-1, 0, 2]) await action(i);
+  assert.deepEqual(events, []);
+  await action(1);
+  assert.deepEqual(events, [
+    true, ["n", 1, { expectedCurrentId: "a", expectedTargetId: "b" }], "chat_message.branch_changed", false,
+  ]);
+});
+
+test("a revised AGY chat keeps a save-only draft while plain chat still accepts it", async () => {
+  const output: boolean[] = [];
+  const submit = (active: boolean, errorCode?: string) => extractExecutable("routes/conversations.tsx", "handleSendNoAnswer", {
+    React: { useCallback: (fn: unknown) => fn },
+    editingSession: null, agyRevisionActive: active, t: (key: string) => key, ApiError,
+    handleSubmit: async (answer: boolean) => {
+      if (errorCode) throw new ApiError("conflict", 409, errorCode);
+      output.push(answer);
+    },
+  });
+  await assert.rejects(submit(true)(), /needs_reply/);
+  await assert.rejects(submit(false, "AGY_REVISION_NEEDS_REPLY")(), /needs_reply/);
+  assert.equal(output.length, 0);
+  await submit(false)();
+  assert.deepEqual(output, [false]);
+});
+
+test("last version removal is scoped to a revision and lets the server check an unwritten final question", async () => {
+  const events: string[] = [];
+  const ask = { id: "q", role: "USER" };
+  const reply = { id: "a", role: "ASSISTANT" };
+  const remove = (revised: boolean, nodes: unknown[], seeded = false, serverRejected = false) => extractExecutable(
+    "routes/conversations.tsx", "handleDeleteMessage", {
+      React: { useCallback: (fn: unknown) => fn },
+      activeId: "c", deleteBlocked: false, deletableNodes: nodes, agyRevisionActive: revised,
+      detail: { cliSession: { needsHistorySeed: seeded } }, ApiError,
+      t: (s: string) => s, toast: { error: (msg: string) => events.push(msg) },
+      affectedCheckpointsForMessage: () => [],
+      api: { delete: async (path: string) => {
+        if (serverRejected) throw new ApiError("changed", 409, "AGY_LAST_VERSION");
+        events.push(path);
+      } },
+    },
+  );
+  const pair = [{ messages: [ask] }, { messages: [reply] }];
+  await remove(true, pair)("a");
+  await remove(true, pair)("q");
+  await remove(true, [pair[0]], true)("q");
+  await remove(false, pair)("a");
+  await remove(true, [pair[0]])("q");
+  await remove(true, [{ messages: [reply, { id: "other", role: "ASSISTANT" }] }])("a");
+  await remove(true, [pair[0]], false, true)("q");
+  assert.deepEqual(events, [
+    "conversations.cli.last_version", "conversations.cli.last_version", "conversations.cli.last_version",
+    "conversations/c/messages/a", "conversations/c/messages/q", "conversations/c/messages/a",
+    "conversations.cli.last_version",
+  ]);
+});
+
+test("history support is checked only when editing an unresolved local session, with no message or credential in the probe", async () => {
+  const events: unknown[] = [];
+  const message = { id: "m", role: "ASSISTANT", parts: [{ type: "text", text: "visible reply" }] };
+  const queryClient = new QueryClient();
+  const runtimeKey = ["cli-runtime", "c", "builtin:agy", "sid"];
+  const old = { conversationId: "c", agentId: "builtin:agy", canEditAgyHistory: false };
+  const verified = { ...old, canEditAgyHistory: true };
+  queryClient.setQueryData(runtimeKey, old);
+  const open = (canEditAgyHistory: boolean, mayCheckAgyHistory: boolean, supported: boolean) => extractExecutable(
+    "routes/conversations.tsx", "handleStartEdit", {
+      React: { useCallback: (fn: unknown) => fn }, activeId: "c", activeCli: { current: "c" },
+      isCliSession: true, detail: { id: "c", assistantId: "a", generation: 1, cliSession: { acpSessionId: "sid" },
+        messages: [{ id: "n", messages: [message], selectIndex: 0 }] },
+      historyCheck: { current: 0 }, retained: null, canEditAgyHistory, mayCheckAgyHistory, agyEditableBody,
+      api: { post: async (...args: unknown[]) => {
+        events.push(args);
+        return { conversationId: "c", agentId: "builtin:agy", canEditAgyHistory: supported };
+      } },
+      runtimeKey, queryClient,
+      t: (s: string) => s, toast: { error: (msg: string) => events.push(msg) },
+      uuidv4: () => "trial", openHistoryDrafts: { current: new Set() },
+      useChatInputStore: { getState: () => ({ setText: (key: string) => events.push(key) }) },
+      setHistoryEditors: () => {
+        assert.deepEqual(queryClient.getQueryData(runtimeKey), verified);
+        events.push("edit");
+      },
+    },
+  );
+  await open(false, false, false)(message);
+  await open(false, true, false)(message);
+  assert.deepEqual(queryClient.getQueryData(runtimeKey), old);
+  let resolveOld!: (value: typeof old) => void;
+  const stale = queryClient.fetchQuery({
+    queryKey: runtimeKey, queryFn: () => new Promise<typeof old>(resolve => { resolveOld = resolve; }),
+  }).catch(() => null);
+  await open(false, true, true)(message);
+  resolveOld(old);
+  await stale;
+  assert.deepEqual(queryClient.getQueryData(runtimeKey), verified);
+  await open(true, false, true)(message);
+  const probe = ["conversations/c/cli/history-check", { expectedAgySessionId: "sid" }, { retry: 0 }];
+  assert.deepEqual(events, [probe, "conversations.cli.edit_unavailable", probe, "edit-trial", "edit", "edit-trial", "edit"]);
+  queryClient.clear();
+});
+
+test("branch selection during AGY editing explains how to finish without reporting stale history", async () => {
+  const notices: string[] = [];
+  const select = extractExecutable("routes/conversations.tsx", "handleSelectBranch", {
+    React: { useCallback: (fn: unknown) => fn }, activeId: "c", historyEditor: { key: "draft" },
+    t: (s: string) => s, toast: { info: (msg: string) => notices.push(msg) },
+    api: { post: () => assert.fail("must finish editing first") },
+  });
+  await select("n", 1, { expectedCurrentId: "old", expectedTargetId: "new" });
+  assert.deepEqual(notices, ["conversations.cli.edit_finish_first"]);
+});
+
+test("plain API edit, branch and regeneration stay independent of AGY checks", async () => {
+  const calls: unknown[][] = [];
+  const editor = { conversationId: "c", messageId: "m", key: "k" };
+  const base = {
+    React: { useCallback: (cb: unknown) => cb }, activeId: "c", editingSession: editor,
+    detail: {}, isCliSession: false, canEditAgyHistory: false, historyEditor: null, compressRunning: false,
+    protectSubmittedUploads: () => {}, closeHistoryEditor: () => assert.fail("history editor used"),
+    setEditingSession: (f: (e: unknown) => unknown) => assert.equal(f(editor), null),
+    t: (s: string) => s, api: { post: async (...args: unknown[]) => { calls.push(args); } },
+  };
+  const run = (key: string) => extractExecutable("routes/conversations.tsx", key, base);
+  const parts = [{ type: "text", text: "ordinary" }];
+  await run("commitEditedMessage")("m", parts);
+  await run("handleSelectBranch")("n", 1, { expectedCurrentId: "m", expectedTargetId: "m2" });
+  await run("handleRegenerate")("m2");
+  assert.deepEqual(calls, [
+    ["conversations/c/messages/m/edit", { parts, revokeAffectedCheckpoints: false }],
+    ["conversations/c/nodes/n/select", { selectIndex: 1, expectedCurrentId: "m", expectedTargetId: "m2" }, { retry: 0 }],
+    ["conversations/c/regenerate", { messageId: "m2" }],
+  ]);
 });
 
 // --------------------------------------------------------------------------- 6. ACP Tools & Diffs

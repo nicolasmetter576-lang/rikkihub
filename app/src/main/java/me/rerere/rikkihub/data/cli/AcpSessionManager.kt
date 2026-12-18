@@ -74,6 +74,9 @@ data class CliLaunch(
     val collaborationIdentity: String? = null,
     val historyCheckpointId: Uuid? = null,
     val freehandMountIsolation: Boolean = false,
+    val agyRevisionLinux: java.io.File? = null,
+    val agyRevisionSession: String? = null,
+    val agyRevisionProof: String? = null,
 )
 
 /** Another conversation's CLI is running a turn; only one agent process is kept (memory). */
@@ -157,6 +160,7 @@ class AcpSessionManager internal constructor(
         initialMonoMs: Long = System.nanoTime() / 1_000_000L,
         private val scope: CoroutineScope,
     ) {
+        internal var revisionPrefix: List<Pair<Boolean, String>>? = null
         internal var token: WorkspaceHandleToken? = null
         internal var catalogObserver: Job? = null
         private var runtimeMirror: Job? = null
@@ -317,6 +321,72 @@ class AcpSessionManager internal constructor(
      */
     suspend fun <T> withAgent(launch: CliLaunch, block: suspend (Live) -> T): T =
         withAgent(launch, null, block)
+
+    internal suspend fun prepareFreehand(
+        process: Live,
+        channel: AcpSession.Channel,
+        restored: Boolean,
+        binding: String,
+        current: suspend () -> Boolean,
+    ): FreehandPrompt? {
+        val bridge = checkNotNull(process.bridge)
+        val id = channel.sessionId
+        val launch = process.launch
+        val store = checkNotNull(profileStore)
+        val profile = checkNotNull(launch.agyProfileMountSource)
+        val hash = checkNotNull(launch.agyProfileHash)
+        if (process.session.agent.version != "1.6.0") {
+            check(bridge.guardStarted(id)) { "未收到 Antigravity 执行检查回执，本轮未发送。" }
+            // Preserve the verified origin if this installation upgrades AGY after this turn.
+            withContext(Dispatchers.IO) {
+                if (!store.hasFreehandOrigin(launch.conversationId, id, binding, hash)) {
+                    store.rememberFreehandOrigin(launch.conversationId, id, binding, hash)
+                }
+            }
+            return null
+        }
+        suspend fun ready(): Boolean = withContext(Dispatchers.IO) {
+            process.mainChannel === channel && channel.isOpen && process.process.isAlive &&
+                process.token?.let { workspaceRepository.runtimeGate.isHandleFresh(it) } == true &&
+                store.freehandHookCurrent(profile, bridge) &&
+                (!restored || store.hasFreehandOrigin(launch.conversationId, id, binding, hash))
+        }
+        check(launch.freehandMountIsolation && launch.agent.id == CliAgent.AGY &&
+            !launch.usesSharedWorkspace && ready()) { FREEHAND_CHECK_FAILED }
+        return bridge.prepareFreehand(
+            sessionId = id,
+            restored = restored,
+            current = { ready() && current() },
+            persistOrigin = {
+                withContext(Dispatchers.IO) {
+                    store.rememberFreehandOrigin(launch.conversationId, id, binding, hash)
+                }
+            },
+        ) { challenge ->
+            // Run the installed forwarder with the same profile and Freehand mount policy, without user input.
+            withTimeoutOrNull(12_000L) {
+                withContext(Dispatchers.IO) {
+                    val proc = workspaceRepository.openSubprocess(
+                        launch.workspaceId,
+                        WorkspaceSubprocessRequest(
+                            command = listOf("/bin/sh", "${AgyProfileStore.GUEST_DIR}/config/hooks/guard.sh", "RikkiHubPreflight"),
+                            cwd = launch.cwd,
+                            extraBinds = listOf(WorkspaceBindMount(profile, AgyProfileStore.GUEST_DIR, required = true)),
+                            freehandMountIsolation = true,
+                        ),
+                        filesScope = launch.filesScope,
+                    )
+                    try {
+                        proc.stdin.use { it.write(challenge.toString().toByteArray()) }
+                        proc.awaitExit() == 0 && proc.stdout.bufferedReader().use { it.readLine() } == """{"verified":true}"""
+                    } finally {
+                        proc.close()
+                        withContext(NonCancellable) { proc.awaitClosed(CLOSE_AWAIT_MS) }
+                    }
+                }
+            } == true
+        }
+    }
 
     /** An operation on a specific live history must never start a replacement process or switch sessions. */
     internal suspend fun <T> withCurrentChannel(
@@ -657,6 +727,21 @@ class AcpSessionManager internal constructor(
         pendingApprovals[Triple(conversationId, messageId, toolCallId)]?.complete(decision) == true
 
     /** Closes the conversation's process (restart, CLI switched off, conversation deleted). */
+    internal suspend fun retireForRevision(conversationId: Uuid, id: String) {
+        val victim = mutex.withLock {
+            check(starting?.launch?.conversationId != conversationId)
+            live?.takeIf { it.launch.conversationId == conversationId }?.let {
+                // A rejected revision load leaves an idle authenticated process with no main channel.
+                check(!it.busy && (it.mainChannel?.sessionId ?: it.launch.agyRevisionSession) == id)
+                detachLiveLocked(it)
+            }
+        } ?: return
+        withContext(NonCancellable) {
+            retireHandle(victim)
+            check(victim.process.awaitClosed(CLOSE_AWAIT_MS))
+        }
+    }
+
     suspend fun closeConversation(conversationId: Uuid) {
         val victim = mutex.withLock {
             starting?.takeIf { it.launch.conversationId == conversationId }?.cancelStart()
@@ -831,7 +916,19 @@ class AcpSessionManager internal constructor(
                     } else {
                         baseArgs
                     }
+                    val revision = launch.agyRevisionLinux
+                    val revisionId = launch.agyRevisionSession
+                    // Validate the sealed prefix before starting AGY. Once initialized its writer can
+                    // create or rotate SQLite side files even before the first session/load.
+                    val prefix = revision?.let {
+                        check(agent.id == CliAgent.AGY)
+                        AgyRevisionStore(appContext.noBackupFilesDir).verifyReplayPrefix(
+                            it, checkNotNull(revisionId), checkNotNull(launch.agyRevisionProof),
+                        )
+                    }
+                    val inbox = revision?.let { AgyRevisionStore.inbox(it, checkNotNull(revisionId)) }
                     val extraBinds = buildList {
+                        if (revision != null) addAll(AgyRevisionStore.mounts(revision, checkNotNull(revisionId)))
                         if (launch.mountConversationFolders) {
                             add(
                                 WorkspaceBindMount(
@@ -874,6 +971,7 @@ class AcpSessionManager internal constructor(
                             isolatedEmptyWorkspace = launch.usesSharedWorkspace,
                             freehandMountIsolation = launch.freehandMountIsolation,
                             explicitWorkspaceDir = launch.explicitWorkspaceDir,
+                            agyRevisionInbox = inbox,
                         ),
                         filesScope = if (launch.usesSharedWorkspace) null else launch.filesScope,
                     )
@@ -886,7 +984,7 @@ class AcpSessionManager internal constructor(
                         bridge = bridge,
                         initialMonoMs = nowMonoMs(),
                         scope = scope,
-                    )
+                    ).also { it.revisionPrefix = prefix }
                 } catch (t: Throwable) {
                     withContext(NonCancellable) {
                         runCatching { bridge?.close() }
@@ -913,7 +1011,7 @@ class AcpSessionManager internal constructor(
                         .distinctUntilChanged()
                         .collect {
                             val current = started.runtime.value
-                            if (current.hasCatalogChoices) {
+                            if (current.hasCatalogChoices && (launch.agyRevisionSession == null || current.hasModelCatalog)) {
                                 catalogStore.record(launch.agent.id, launch.workspaceId, current)
                             }
                         }

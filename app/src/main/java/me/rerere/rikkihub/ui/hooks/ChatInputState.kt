@@ -12,7 +12,8 @@ import me.rerere.rikkihub.data.cli.CliInput
 import me.rerere.rikkihub.service.DRAFT_QUOTE_PREFIX
 import kotlin.uuid.Uuid
 
-class ChatInputState {
+class ChatInputState(internal val agyHistoryEditor: Boolean = false) {
+    internal var savingHistoryEdit by mutableStateOf(false)
     val textContent = TextFieldState()
     internal var importedArguments by mutableStateOf<Pair<List<Uri>, String?>?>(null)
     internal var savingSketch by mutableStateOf(false)

@@ -182,10 +182,19 @@ class LocalMockEndToEndTest {
                         chat.getConversationFlow(id).value.currentMessages.size == turn * 2
                 }
             }
+            // StepFinished already persists the text. Stream completion saves one more revision.
+            withTimeout(60_000) { chat.getGenerationJobStateFlow(id).first { it == null } }
+            chat.errors.value.lastOrNull { it.conversationId == id && it.affectsReply }?.let { throw it.error }
             val saved = checkNotNull(repo.getConversationById(id))
+            val live = chat.getConversationFlow(id).value
             assertEquals(6, saved.currentMessages.size)
             assertTrue("durable revision advanced with every write", saved.revision >= 3)
-            assertEquals(saved.revision, chat.getConversationFlow(id).value.revision)
+            assertEquals(saved.revision, live.revision)
+            val last = saved.currentMessages.last()
+            assertEquals(MessageRole.ASSISTANT, last.role)
+            assertTrue(last.finishedAt != null && last.stopReason == null && last.toText().contains("turn 3"))
+            assertEquals(last.id, live.currentMessages.last().id)
+            assertEquals(last.toText(), live.currentMessages.last().toText())
             // The exact runtime -> Room -> decoded message -> Web DTO path must retain coverage.
             saved.currentMessages.filter { it.role == MessageRole.ASSISTANT }.forEach { message ->
                 assertEquals(true, message.usageComplete)

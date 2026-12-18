@@ -275,6 +275,7 @@ class WorkPanelInstrumentedTest {
             text.clear()
             var found = false
             fun visit(node: AccessibilityNodeInfo, inside: Boolean) {
+                if (!node.refresh()) return
                 val target = inside || node.viewIdResourceName == tag
                 node.text?.toString()?.let {
                     text += it
@@ -291,7 +292,7 @@ class WorkPanelInstrumentedTest {
 
     private fun node(tag: String): AccessibilityNodeInfo {
         fun find(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
-            if (node == null) return null
+            if (node == null || !node.refresh()) return null
             if (node.viewIdResourceName == tag) return node
             for (index in 0 until node.childCount) find(node.getChild(index))?.let { return it }
             return null

@@ -6100,4 +6100,5 @@
   <string name="workspace_preview_not_found">Datei nicht gefunden oder wurde verschoben</string>
   <string name="workspace_preview_too_large">Die Datei ist größer als %1$d MB und kann nicht direkt angezeigt werden; exportiere sie zum Ansehen</string>
   <string name="workspace_preview_binary_hint">Diese Datei ist kein reiner Text (%1$s); öffne sie in einer anderen App oder exportiere sie</string>
+  <string name="agy_revision_unavailable">Dieser Antigravity-Verlauf kann gerade nicht sicher aktualisiert werden. Der bisherige Chat bleibt erhalten.</string>
 </resources>

@@ -1,0 +1,10 @@
+<resources>
+    <string name="history_edit_changed">メッセージまたはチャットが変更されました。現在の版を確認してからもう一度お試しください。</string>
+    <string name="history_edit_finish_first">編集中の内容を保存またはキャンセルしてから、版を切り替えるか別のメッセージを編集してください。</string>
+    <string name="history_edit_busy">返信が終わり、承認待ちの操作を処理してから編集してください。</string>
+    <string name="history_edit_text_only">ここで編集できるのは単一のテキスト部分のみです。添付ファイル、コマンド、ツールの結果は含められません。</string>
+    <string name="history_edit_revoke">保存すると、このメッセージを隠している要約とコンテキストのクリア記録も取り消され、元の会話で変更後の本文を使えるようになります。</string>
+    <string name="history_edit_needs_reply">下書きは保持されています。履歴の編集後は送信ボタンを短くタップして、返信を受け取ってください。</string>
+    <string name="history_edit_last_version">このメッセージは残り1つの版のため、元の会話を保持しました。修正するには本文を編集してください。</string>
+    <string name="agy_revision_pending">前のやり取りの状態を確認してください。質問はキューに保持されています。</string>
+</resources>

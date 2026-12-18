@@ -6101,4 +6101,5 @@
   <string name="workspace_preview_not_found">파일이 없거나 이동되었습니다</string>
   <string name="workspace_preview_too_large">파일이 %1$d MB를 초과하여 바로 미리 볼 수 없습니다. 내보내서 확인해 주세요</string>
   <string name="workspace_preview_binary_hint">이 파일은 일반 텍스트가 아닙니다(%1$s). 다른 앱으로 열거나 내보내세요</string>
+  <string name="agy_revision_unavailable">이 Antigravity 기록을 안전하게 업데이트할 수 없습니다. 기존 대화가 유지됩니다.</string>
 </resources>

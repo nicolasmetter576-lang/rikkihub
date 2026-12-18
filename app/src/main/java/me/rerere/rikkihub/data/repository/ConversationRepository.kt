@@ -23,6 +23,10 @@ import me.rerere.rikkihub.data.ai.tools.codemode.CodemodeRunLogStore
 import me.rerere.rikkihub.data.board.WorkArchive
 import me.rerere.rikkihub.data.board.WorkLedger
 import me.rerere.rikkihub.data.board.WorkStatus
+import me.rerere.rikkihub.data.cli.AgyProfileStore
+import me.rerere.rikkihub.data.cli.AgyRevisionStore
+import me.rerere.rikkihub.data.cli.CliAgent
+import me.rerere.rikkihub.data.cli.CliPrompts
 import me.rerere.rikkihub.data.db.AppDatabase
 import me.rerere.rikkihub.data.db.fts.MessageFtsManager
 import me.rerere.rikkihub.data.db.fts.MessageSearchSort
@@ -67,8 +71,12 @@ class ConversationRepository(
     private val database: AppDatabase,
     private val filesManager: FilesManager,
     private val messageFtsManager: MessageFtsManager,
+    noBackupDir: File? = null,
+    private val agyProfiles: AgyProfileStore? = null,
     private val clearFreehand: (String) -> Unit = {},
 ) {
+    private val revisions = noBackupDir?.let(::AgyRevisionStore)
+
     companion object {
         private const val TAG = "ConversationRepository"
         private const val PAGE_SIZE = 20
@@ -648,6 +656,7 @@ class ConversationRepository(
         var candidateLogs: Set<String> = emptySet()
         var candidateCodemodeLogs: Set<String> = emptySet()
         var replaced = false
+        var replacement: ConversationEntity? = null
         try {
             database.withTransaction {
                 val existing = conversationDAO.getConversationByIdIncludingDeleted(id)
@@ -663,15 +672,19 @@ class ConversationRepository(
                     existing.generation + 1
                 } else conversation.generation
                 val cli = conversation.cliSession
-                val imported = conversation.copy(messageNodes = importedNodes, generation = generation)
+                val imported = conversation.copy(
+                    messageNodes = importedNodes,
+                    generation = generation,
+                    cliSession = if (cli?.agentId == CliAgent.AGY) cli.reset() else cli,
+                )
                 insertConversation(if (cli?.isFreehandAgy == true) imported.copy(
-                    cliSession = cli.reset(),
                     messageNodes = importedNodes.map { node ->
                         node.copy(messages = node.messages.map {
                             me.rerere.rikkihub.data.cli.AcpParts.detachFreehandCommands(it)
                         })
                     },
                 ) else imported)
+                if (replaced) replacement = conversationDAO.getConversationByIdIncludingDeleted(id)
             }
             clearFreehand(id)
             if (replaced) me.rerere.rikkihub.service.ContextJournal.purgeReplacement(id)
@@ -681,6 +694,7 @@ class ConversationRepository(
         dirtyConversationIds.remove(id)
         dirtyNodeSignatures.remove(id)
         if (!database.inTransaction()) {
+            replacement?.let { clearAgyData(id, it) }
             if (candidateLogs.isNotEmpty()) cleanupOrphanSubagentLogs(candidateLogs)
             if (candidateCodemodeLogs.isNotEmpty()) cleanupOrphanCodemodeLogs(candidateCodemodeLogs)
         }
@@ -949,6 +963,40 @@ class ConversationRepository(
         return newRevision
     }
 
+    private fun ConversationEntity.deletionStamp() = CliPrompts.hash(
+        listOf(id, assistantId, createAt, generation, revision, checkNotNull(deletedAt), workspaceCwd, workspaceCwdScoped, cliSession)
+            .joinToString("\u0000")
+    )
+
+    private suspend fun clearAgyData(id: String, replacement: ConversationEntity? = null) {
+        val store = revisions ?: return
+        val owner = Uuid.parseOrNull(id)?.takeIf { it.toString() == id } ?: return
+        // Recheck ownership while holding Room's writer lock. A later import may reuse this ID.
+        database.withTransaction {
+            if (conversationDAO.getConversationByIdIncludingDeleted(id) != replacement) return@withTransaction
+            runCatching { agyProfiles?.delete(id) }
+            runCatching { store.delete(owner) }
+        }
+    }
+
+    private suspend fun rememberedOwner(
+        deleted: ConversationEntity,
+        reclaim: suspend (before: Conversation, nextGeneration: Long) -> String?,
+    ): String? {
+        val store = revisions ?: return null
+        val prior = conversationEntityToConversation(deleted, emptyList())
+        val cli = prior.cliSession ?: return null
+        if (cli.agentId != CliAgent.AGY || cli.localBinding == null || cli.acpSessionId == null ||
+            deleted.generation <= 0L || deleted.generation == Long.MAX_VALUE
+        ) return null
+        if (!withContext(Dispatchers.IO) { store.ownsDeletion(prior.id, deleted.deletionStamp()) }) return null
+        val before = prior.copy(generation = prior.generation - 1, revision = prior.revision - 1, deletedAt = null)
+        val binding = reclaim(before, deleted.generation + 1) ?: return null
+        if (binding.isBlank() || binding == cli.localBinding) return null
+        val raw = JsonInstant.parseToJsonElement(deleted.cliSession) as JsonObject
+        return JsonObject(raw + ("localBinding" to JsonPrimitive(binding))).toString()
+    }
+
     /**
      * 软删除（tombstone）：同事务置 deleted_at+generation+1、清 FTS、
      * 登记附件保留租约；文件由 sweeper 到期复查后删，Undo 窗口内可完整恢复。
@@ -1011,6 +1059,10 @@ class ConversationRepository(
                     writeReceipt(operationId, id, "APPLIED", after = "${deleted.generation}:${deleted.revision}")
                 }
                 restored = conversationEntityToConversation(deleted, emptyList())
+                if (restored?.cliSession?.agentId == CliAgent.AGY && revisions != null) {
+                    // A failure here must never prevent ordinary deletion or later text recovery.
+                    runCatching { revisions?.rememberDeletion(conversationId, deleted.deletionStamp()) }
+                }
             }
         } finally {
             finishBaselineWrite(id, mySeq, committed = false, nextBaseline = null)
@@ -1024,8 +1076,24 @@ class ConversationRepository(
         conversationId: Uuid,
         expectedGeneration: Long? = null,
         operationId: String = "",
+        reclaimAgy: (suspend (before: Conversation, nextGeneration: Long) -> String?)? = null,
     ): Conversation {
         val id = conversationId.toString()
+        // Native file verification can take time. Do it before entering the restore
+        // transaction and require the exact same tombstone again under the write lock.
+        val candidate = if (reclaimAgy == null || revisions == null) null else {
+            conversationDAO.getConversationByIdIncludingDeleted(id)?.takeIf {
+                it.deletedAt != null && it.cliSession.isNotEmpty() &&
+                    (expectedGeneration == null || expectedGeneration == it.generation)
+            }
+        }
+        val rebound = if (candidate == null || reclaimAgy == null) null else try {
+            rememberedOwner(candidate, reclaimAgy)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
         val (_, mySeq) = beginBaselineWrite(id)
         lateinit var restored: Conversation
         try {
@@ -1040,7 +1108,10 @@ class ConversationRepository(
                         "conversation $id restore CAS failed (generation ${existing.generation} != $expectedGeneration)"
                     )
                 }
-                check(conversationDAO.restoreDeletedCas(id = id, expectedGeneration = existing.generation) == 1) {
+                val session = rebound?.takeIf { candidate == existing }
+                check(conversationDAO.restoreDeletedCas(
+                    id = id, expectedGeneration = existing.generation, restoredCli = session,
+                ) == 1) {
                     "restore CAS lost the row for $id"
                 }
                 val nodes = loadMessageNodes(id, seedBaseline = false)
@@ -1062,6 +1133,15 @@ class ConversationRepository(
      * 启动维护时调用。
      */
     suspend fun purgeExpiredDeletedConversations(now: Long = System.currentTimeMillis()): Int {
+        val store = revisions
+        if (store != null && !database.inTransaction()) {
+            val owners = withContext(Dispatchers.IO) {
+                runCatching { store.storedIds() }.getOrDefault(emptyList())
+            }
+            for (id in owners) {
+                if (!conversationDAO.existsByIdIncludingDeleted(id)) clearAgyData(id)
+            }
+        }
         val cutoff = now - RETENTION_TTL_MILLIS
         if (!conversationDAO.hasExpiredDeletedConversations(cutoff)) {
             if (conversationDAO.hasOrphanNodeFavorites()) {
@@ -1101,6 +1181,7 @@ class ConversationRepository(
         if (!database.inTransaction()) {
             me.rerere.rikkihub.service.ContextJournal.purge(expiredIds)
             cleanupCompanionMaterials(expiredIds)
+            for (id in expiredIds) clearAgyData(id)
             if (candidateLogs.isNotEmpty()) cleanupOrphanSubagentLogs(candidateLogs)
             if (candidateCodemodeLogs.isNotEmpty()) cleanupOrphanCodemodeLogs(candidateCodemodeLogs)
         }
@@ -1143,6 +1224,7 @@ class ConversationRepository(
         if (!database.inTransaction()) {
             if (conversationDAO.getConversationByIdIncludingDeleted(id) == null) {
                 me.rerere.rikkihub.service.ContextJournal.purge(listOf(id))
+                clearAgyData(id)
             }
             cleanupCompanionMaterials(listOf(id))
             if (candidateLogs.isNotEmpty()) cleanupOrphanSubagentLogs(candidateLogs)

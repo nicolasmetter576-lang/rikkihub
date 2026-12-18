@@ -552,7 +552,7 @@ function ChatInputInner({
   // 与 App 一致：生成中有输入 → 发送（消息进入队列）；生成中无输入 → 停止
   const canStop = ready && Boolean(onStop) && isGenerating && isEmpty && !disabled;
   const canSend = ready && !disabled && !resolvingCli && !removingPart && !isEmpty && (!planUnavailable || isEditing);
-  const canUpload = ready && !disabled && !isGenerating && !uploading && !submitting;
+  const canUpload = ready && !disabled && !isGenerating && !uploading && !submitting && !(isCliSession && isEditing);
   const canSwitchModel = ready && !disabled && !isGenerating && !uploading && !submitting;
   const canUseQuickMessage = ready && !disabled && !uploading && !submitting && !polishing;
   const stop = useMutation({

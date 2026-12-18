@@ -4,6 +4,7 @@ import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
+import org.junit.Assert.assertThrows
 import org.junit.Assume.assumeTrue
 import org.junit.Before
 import org.junit.Test
@@ -84,6 +85,62 @@ class WorkspaceSubprocessTest {
         process.close()
         assertEquals(0, process.awaitExit())
         assertTrue((System.nanoTime() - started) / 1_000_000 < WorkspaceSubprocess.TERM_AFTER_MS)
+    }
+
+    @Test fun onlyAnExplicitRevisionStartsThePrivateLauncher() = runBlocking {
+        val root = File(home, "rootfs")
+        File(root, "bin").mkdirs()
+        File(root, "bin/sh").createNewFile()
+        val session = java.util.UUID.randomUUID().toString()
+        val dir = File(home, session).canonicalFile
+        File(dir, "inbox").mkdirs()
+        File(dir, "notices").mkdirs()
+        for (name in listOf("libproot_exec.so", "libproot_agy_exec.so")) {
+            File(home, name).apply {
+                writeText("#!/bin/sh\nprintf '%s\\n' \"\$0\" \"\$PROOT_LOADER\" \"\${RIKKIHUB_AGY_REVISION:-none}\" \"\$@\"\n")
+                check(setExecutable(true))
+            }
+        }
+        File(home, "libproot_loader.so").createNewFile()
+        File(home, "libproot_agy_loader.so").createNewFile()
+        suspend fun arguments(inbox: File?): List<String> {
+            val process = WorkspaceSubprocess.start(
+                home, File(home, "files"), root, File(home, "tmp"), emptyList(),
+                WorkspaceSubprocessRequest(listOf("agy", "acp"), agyRevisionInbox = inbox),
+            )
+            val lines = process.stdout.bufferedReader().readLines()
+            assertEquals(0, process.awaitExit())
+            return lines
+        }
+        val before = arguments(null)
+        assertEquals("libproot_exec.so", File(before[0]).name)
+        assertEquals("libproot_loader.so", File(before[1]).name)
+        val revised = arguments(dir)
+        assertEquals("libproot_agy_exec.so", File(revised[0]).name)
+        assertEquals("libproot_agy_loader.so", File(revised[1]).name)
+        assertEquals(dir.path, revised[2])
+        assertEquals(
+            listOf("${dir.path}/inbox:/root/.gemini/antigravity-cli/brain/$session/.system_generated/messages"),
+            revised.drop(3).filter { it.contains(dir.path) },
+        )
+        assertEquals(before, arguments(null))
+    }
+
+    @Test fun revisionBindRejectsChangedOrExposedDirectories() {
+        val dir = File(home, java.util.UUID.randomUUID().toString()).canonicalFile
+        val inbox = File(dir, "inbox").apply { mkdirs() }
+        val notices = File(dir, "notices").apply { mkdirs() }
+        fun command(files: File = File(home, "files")) = WorkspaceSubprocess.buildStartCommand(
+            proot = File(home, "libproot_agy_exec.so"), filesDir = files, linuxDir = File(home, "linux"),
+            tempDir = File(home, "tmp"), shell = "/bin/sh", bindMounts = emptyList(),
+            request = WorkspaceSubprocessRequest(listOf("agy", "acp"), agyRevisionInbox = dir),
+        )
+        assertThrows(IllegalArgumentException::class.java) { command(home) }
+        val old = File(inbox, "waiting").apply { createNewFile() }
+        assertThrows(IllegalArgumentException::class.java) { command() }
+        check(old.delete() && notices.delete())
+        Files.createSymbolicLink(notices.toPath(), inbox.toPath())
+        assertThrows(IllegalArgumentException::class.java) { command() }
     }
 
     @Test fun isolatedEmptyWorkspaceNeverMountsHostFilesDir() {

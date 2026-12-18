@@ -6101,4 +6101,5 @@
   <string name="workspace_preview_not_found">ファイルが存在しないか、移動されました</string>
   <string name="workspace_preview_too_large">ファイルが %1$d MB を超えているため直接プレビューできません。エクスポートして確認してください</string>
   <string name="workspace_preview_binary_hint">このファイルはプレーンテキストではありません（%1$s）。他のアプリで開くかエクスポートしてください</string>
+  <string name="agy_revision_unavailable">この Antigravity の履歴は安全に更新できません。元の会話は保持されています。</string>
 </resources>

@@ -6103,4 +6103,5 @@
   <string name="workspace_preview_not_found">文件不存在或已被移动</string>
   <string name="workspace_preview_too_large">文件超过 %1$d MB，无法直接预览，可导出查看</string>
   <string name="workspace_preview_binary_hint">此文件不是纯文本（%1$s），可用其他应用打开或导出</string>
+  <string name="agy_revision_unavailable">暂时无法安全更新这段 Antigravity 历史。已保留原对话。</string>
 </resources>

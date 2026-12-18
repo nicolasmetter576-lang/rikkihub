@@ -297,12 +297,14 @@ internal fun ChatInput(
     )
 
     fun sendMessage() {
+        if (state.savingHistoryEdit) return
         focusManager.clearFocus(force = true)
         keyboardController?.hide()
         if (loading && state.isEmpty()) onCancelClick() else onSendClick()
     }
 
     fun sendMessageWithoutAnswer() {
+        if (state.savingHistoryEdit) return
         focusManager.clearFocus(force = true)
         keyboardController?.hide()
         if (loading && state.isEmpty()) onLongCancelClick?.invoke() else onLongSendClick()
@@ -394,7 +396,7 @@ internal fun ChatInput(
         placeholder = placeholderText ?: stringResource(R.string.chat_input_placeholder),
         onMoreClick = onMoreClick,
         collaborationButton = collaborationButton,
-        readOnly = polishing,
+        readOnly = polishing || state.savingHistoryEdit,
         commandRunning = commandRunning,
         stopCurrentTurn = if (loading && !mainStopVisible && (!state.isEmpty() || asrState.isRecording || polishing)) {
             onCancelClick
@@ -471,7 +473,7 @@ internal fun ChatInput(
                 completionProviders = completionProviders,
                 onSendMessage = { if (!polishing) sendMessage() },
                 placeholderText = placeholderText,
-                readOnly = polishing,
+                readOnly = polishing || state.savingHistoryEdit,
                 onOpenFullScreen = onOpenFullScreen,
             )
         },
@@ -665,7 +667,7 @@ internal fun ChatInputPanel(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = if (tablet) TabletComposerActions else Arrangement.SpaceBetween,
                             ) {
-                                ToolbarIconButton(tools.onPickImage, Glyphs.Photo)
+                                if (!state.agyHistoryEditor) ToolbarIconButton(tools.onPickImage, Glyphs.Photo)
                                 ToolbarIconButton(
                                     onClick = tools.onOpenPrompt,
                                     icon = Glyphs.Prompt,
@@ -673,9 +675,9 @@ internal fun ChatInputPanel(
                                     onLongClickLabel = stringResource(R.string.chat_more_open_assistant_settings),
                                     tag = "chat_more_prompt",
                                 )
-                                ToolbarIconButton(tools.onPickFile, Glyphs.File)
+                                if (!state.agyHistoryEditor) ToolbarIconButton(tools.onPickFile, Glyphs.File)
                                 ToolbarIconButton(tools.onOpenExtensions, Glyphs.Extensions)
-                                ToolbarIconButton(onMoreClick, Glyphs.More, tag = moreTag)
+                                if (!state.agyHistoryEditor) ToolbarIconButton(onMoreClick, Glyphs.More, tag = moreTag)
                                 actions()
                             }
                         }
@@ -1009,7 +1011,7 @@ private fun TextInputRow(
                     Icon(
                         imageVector = HugeIcons.Cancel01,
                         contentDescription = stringResource(R.string.cancel_edit),
-                        modifier = Modifier.clickable { state.clearInput() }
+                        modifier = Modifier.clickable(enabled = !state.savingHistoryEdit) { state.clearInput() }
                     )
                 }
             }
@@ -1018,10 +1020,11 @@ private fun TextInputRow(
         var isFocused by remember { mutableStateOf(false) }
         var completionList by remember { mutableStateOf<ChatCompletionList?>(null) }
         val receiveContentListener = remember(
-            settings.displaySetting.pasteLongTextAsFile, settings.displaySetting.pasteLongTextThreshold
+            state, settings.displaySetting.pasteLongTextAsFile, settings.displaySetting.pasteLongTextThreshold
         ) {
             ReceiveContentListener { transferableContent ->
                 when {
+                    state.agyHistoryEditor -> transferableContent
                     transferableContent.hasMediaType(MediaType.Image) -> {
                         transferableContent.consume { item ->
                             val uri = item.uri
