@@ -2,8 +2,14 @@
     <string name="history_edit_changed">메시지나 대화가 변경되었습니다. 현재 버전을 확인하고 다시 시도하세요.</string>
     <string name="history_edit_finish_first">버전을 전환하거나 다른 메시지를 편집하기 전에 현재 편집 내용을 저장하거나 취소하세요.</string>
     <string name="history_edit_busy">현재 답변이 끝나고 승인 대기 중인 작업을 처리한 뒤 편집하세요.</string>
-    <string name="history_edit_text_only">여기서는 텍스트 블록 하나만 수정할 수 있습니다. 첨부 파일, 명령어, 도구 결과는 포함할 수 없습니다.</string>
-    <string name="history_edit_revoke">저장하면 이 메시지를 가리는 요약이나 컨텍스트 초기화 기록이 함께 취소되어 기존 대화에서 수정된 본문을 사용할 수 있습니다.</string>
+    <string name="history_edit_text_only">본문을 입력하세요. 기존 첨부 파일과 도구 기록은 그대로 유지됩니다.</string>
+    <string name="history_edit_command">이 기기에서 이미 실행한 명령은 변경할 수 없습니다. 다른 메시지는 수정할 수 있습니다.</string>
+    <string name="history_edit_body">본문 수정 · 첨부 파일과 도구 기록 유지</string>
+    <string name="history_edit_local">로컬 대화만 수정 · 원래 기기에 연결하지 않음</string>
+    <string name="history_edit_revoke">저장하면 이 메시지를 포함하는 요약과 컨텍스트 초기화 기록이 취소됩니다. 더 이전 기록은 유지되며 이번 수정에 영향을 주지 않습니다.</string>
+    <string name="history_select_title">이 버전으로 전환할까요?</string>
+    <string name="history_select_revoke">이 메시지를 포함하는 요약 또는 컨텍스트 초기화 기록 %1$d개가 취소됩니다. 이전 기록은 유지됩니다.</string>
+    <string name="history_select_confirm">취소 후 전환</string>
     <string name="history_edit_needs_reply">초안이 유지되었습니다. 이전 메시지를 수정한 후에는 보내기를 짧게 눌러 답변을 받으세요.</string>
     <string name="history_edit_last_version">이 메시지의 마지막 버전입니다. 기존 대화는 그대로 유지됩니다. 내용을 고치려면 본문을 편집하세요.</string>
     <string name="agy_revision_pending">먼저 이전 응답 상태를 확인하세요. 새 질문은 대기열에 보관되어 있습니다.</string>

@@ -1406,7 +1406,7 @@ class ChatService(
     private suspend fun recoverFreehandText(saved: Conversation): Conversation {
         val cli = saved.cliSession ?: return saved
         if (!cli.isFreehandAgy || cli.agyRevision == null || !cli.agyRevisionPending ||
-            !cli.needsHistorySeed || cli.historyLookup || cli.agyVersion != AgyRevisionStore.VERSION ||
+            !cli.needsHistorySeed || cli.historyLookup ||
             saved.deletedAt != null || saved.messageNodes.lastOrNull()?.role != MessageRole.USER
         ) return saved
         val sid = cli.acpSessionId ?: return saved
@@ -1415,14 +1415,13 @@ class ChatService(
         val profile = cli.agentProfileHash ?: return saved
         val manager = acpSessionManager ?: return saved
         val store = agyProfileStore ?: return saved
-        val messages = saved.currentMessages
-        if (messages.size < 3 || messages.size % 2 != 1 ||
-            cli.historyFingerprint != CliPrompts.historyFingerprint(messages.dropLast(1))
-        ) return saved
-        val selected = messages.map {
-            AgyHistoryRewriter.Entry(it.role == MessageRole.ASSISTANT, it.agyRevisionText() ?: return saved)
-        }
+        val messages = saved.cliHistoryMessages()
+        if (cli.historyFingerprint != CliPrompts.historyFingerprint(messages.dropLast(1))) return saved
+        val prompt = messages.lastOrNull()?.agyRevisionText() ?: return saved
         return try {
+            val count = AgyRevisionStore.ReplayBinding.size(cli.agyRevisionProof ?: return saved)
+            val selected = AgyHistoryEdit(saved, saved, omitLastQuestion = true)
+                .nativeRows(count / 2, false) { error("Unchanged history") } + AgyHistoryRewriter.Entry(false, prompt)
             suspend fun current(): Boolean {
                 if (drawerConversationBusy(saved.id) || manager.liveSession(saved.id) != null) return false
                 val settings = settingsStore.settingsFlowRaw.first()
@@ -1431,7 +1430,7 @@ class ChatService(
                     resolveCliWorkspace(assistant, settings).first != host || saved.cliBinding(cliHostBinding(host), sid) != binding
                 ) return false
                 val policy = ContextJournal.cliPolicy(saved.id, cli.agentId)
-                return policy.project(saved).withoutProjectHistory().currentMessages == messages &&
+                return policy.project(saved).withoutProjectHistory().cliHistoryMessages() == messages &&
                     withContext(Dispatchers.IO) { store.hasFreehandOrigin(saved.id, sid, binding, profile) }
             }
             if (!current()) return saved
@@ -1993,8 +1992,9 @@ class ChatService(
             if (session.isCompressing) return null
             val peeked = session.messageQueue.peekNext() ?: return null
             val state = session.state.value
-            if (state.cliSession?.agyRevision != null && (state.cliSession.needsHistorySeed ||
-                    state.messageNodes.lastOrNull()?.role == MessageRole.USER || !peeked.answer)) {
+            if (state.cliSession?.agyRevision != null && (state.cliSession.needsHistorySeed || !peeked.answer ||
+                    state.messageNodes.lastOrNull()?.role == MessageRole.USER &&
+                    state.cliSession.historyFingerprint != CliPrompts.historyFingerprint(state.cliHistoryMessages()))) {
                 session.messageQueue.pause()
                 addError(IllegalStateException(context.getString(R.string.agy_revision_pending)), conversationId)
                 return null
@@ -5611,7 +5611,7 @@ class ChatService(
         if (replacedHistory || cli.agyRevision != null && !isolatedRevision && !freehand) writeHistory()
 
         val revisionRoot = if (cli.agyRevision != null && !isolatedRevision) withContext(Dispatchers.IO) {
-            check(agy && sameOwner && cli.hostKey == workspaceId && cli.agyVersion == AgyRevisionStore.VERSION) {
+            check(agy && sameOwner && cli.hostKey == workspaceId) {
                 context.getString(R.string.agy_revision_unavailable)
             }
             agyRevisions.linux(conversationId, cli)
@@ -5661,6 +5661,7 @@ class ChatService(
         var started = false
         var pendingCli: ConversationCliSession? = null
         var interruptedReply: (suspend (FreehandPrompt.MissingReceipt?) -> UIMessage?)? = null
+        var verifyStoppedTurn: (suspend (UIMessage) -> Boolean)? = null
         var accepted = false
         var confirmedUsage: Long? = null
         var confirmedModel: String? = null
@@ -5796,11 +5797,11 @@ class ChatService(
                     context.getString(R.string.cli_continuity_no_room)
                 }
                 if (revisionRoot != null) {
-                    check(!diverged && acp.agent.version == AgyRevisionStore.VERSION && cli.acpSessionId != null) {
+                    check(!diverged && acp.agent.loadSession && cli.acpSessionId != null) {
                         context.getString(R.string.agy_revision_unavailable)
                     }
                 }
-                val saved = cli.verifiedAgyResumeId(acp.agent.version, diverged, avoidCheckpoint)
+                val saved = cli.verifiedAgyResumeId(diverged, avoidCheckpoint)
                 if (revisionRoot == null && (diverged || avoidCheckpoint) && sameOwner && !hostDiverged) {
                     cli.acpSessionId?.takeIf { acp.channel(it) != null }?.let { acp.closeSession(it) }
                 }
@@ -6268,6 +6269,16 @@ class ChatService(
                             }.getOrNull()
                         }
                         if (cursor != null) {
+                            verifyStoppedTurn = stopped@{ partial ->
+                                val sent = attempt.exactPrompt ?: return@stopped false
+                                if (workRun != null || freehandPrompt?.observedAction == true ||
+                                    hostBinding != cliHostBinding(workspaceId)) return@stopped false
+                                manager.retireForRevision(conversationId, opened.sessionId)
+                                withContext(Dispatchers.IO) {
+                                    agyRevisions.stoppedTurn(revisionRoot, opened.sessionId,
+                                        checkNotNull(candidate.agyRevisionProof), cursor, sent, partial.agyRevisionText().orEmpty())
+                                }
+                            }
                             interruptedReply = recover@{ missing ->
                                 if (missing != null && (!freehand || missing.prompt !== freehandPrompt || workRun != null ||
                                         missing.prompt.sessionId != opened.sessionId || missing.prompt.observedAction)
@@ -6281,8 +6292,7 @@ class ChatService(
                                     missing?.prompt?.observedAction == true
                                 ) return@recover null
                                 val (before, after) = withContext(Dispatchers.IO) {
-                                    val prior = history.map { (it.role == MessageRole.ASSISTANT) to checkNotNull(it.agyRevisionText()) }
-                                    agyRevisions.deliveryHistory(conversationId, candidate, prior, cursor)
+                                    agyRevisions.deliveryHistory(conversationId, candidate, cursor)
                                 }
                                 if (hostBinding != cliHostBinding(workspaceId)) return@recover null
                                 val state = session.state.value
@@ -6578,7 +6588,9 @@ class ChatService(
                     settleBoardTurn(session, finalReply.id, cause == null && completeCliReply, contextRun)
                 }
                 pendingCli?.let { candidate ->
-                    if (cause == null && (accepted || !agy)) {
+                    val stopped = cancelledCalls != null && !accepted && session.state.value.cliSession == candidate &&
+                        runCatching { verifyStoppedTurn?.invoke(finalReply) }.getOrNull() == true
+                    if (cause == null && (accepted || !agy) || stopped) {
                         val settled = policy.project(session.state.value).withoutProjectHistory()
                         val fingerprint = if (agy) {
                             val included = active.mapTo(hashSetOf()) { it.id }
@@ -9673,8 +9685,8 @@ class ChatService(
         val host = cli.hostKey ?: return null
         val sid = cli.acpSessionId ?: return null
         val old = cli.localBinding ?: return null
-        if (cli.agentId != CliAgent.AGY || cli.agyVersion != AgyRevisionStore.VERSION ||
-            cli.needsHistorySeed || cli.historyLookup || cli.historyFingerprint.isNullOrEmpty()
+        if (cli.agentId != CliAgent.AGY ||
+            cli.needsHistorySeed || cli.historyFingerprint.isNullOrEmpty()
         ) return null
         val settings = settingsStore.settingsFlow.value
         val assistant = settings.getAssistantById(before.assistantId) ?: return null
@@ -10182,55 +10194,33 @@ class ChatService(
     internal suspend fun localAgyBinding(chat: Conversation, host: String, sid: String): String =
         chat.cliBinding(cliHostBinding(host), sid)
 
-    // The installed CLI can have been upgraded while this conversation was closed.
-    internal fun needsAgyHistoryCheck(chat: Conversation): Boolean {
-        val cli = chat.cliSession ?: return false
-        if (cli.agentId != CliAgent.AGY || cli.acpSessionId == null || cli.agyRevision != null) return false
-        return cli.agyVersion == null || cli.localBinding != null &&
-            cli.agyVersion != AgyRevisionStore.VERSION && acpSessionManager?.liveSession(chat.id) == null
-    }
-
-    /** Run the version command only for an explicit history operation. */
-    suspend fun resolveAgyRevisionSupport(conversationId: Uuid): Boolean =
-        withConversationSession(conversationId) { session ->
-            initializeSession(session)
-            val chat = session.state.value
-            val cli = chat.cliSession ?: return@withConversationSession false
-            if (cli.agentId != CliAgent.AGY || cli.acpSessionId == null) return@withConversationSession false
-            if (!needsAgyHistoryCheck(chat)) return@withConversationSession usesAgyRevision(chat)
-            val host = cli.hostKey ?: revisionUnavailable()
-            val assistant = settingsStore.settingsFlow.value.getAssistantById(chat.assistantId) ?: revisionUnavailable()
-            if (resolveCliWorkspace(assistant, settingsStore.settingsFlow.value).first != host ||
-                cli.localBinding != localAgyBinding(chat, host, cli.acpSessionId)
-            ) revisionUnavailable()
-            val live = acpSessionManager?.liveSession(conversationId)?.agent?.version
-            val version = live ?: workspaceRepository.executeLocalCommand(host, "agy --version", 12_000L)
-                .takeIf { it.exitCode == 0 }?.stdout?.trim()
-            if (version == null || !Regex("""[0-9]+\.[0-9]+\.[0-9]+""").matches(version)) revisionUnavailable()
-            commitCliSession(session, chat, cli.copy(agyVersion = version), chat.revision)
-            version == AgyRevisionStore.VERSION
-        }
-
     internal fun usesAgyRevision(chat: Conversation): Boolean {
         val cli = chat.cliSession ?: return false
-        if (cli.agentId != CliAgent.AGY || cli.acpSessionId == null) return false
-        if (cli.agyRevision != null) return true
-        val live = acpSessionManager?.liveSession(chat.id)
-        return (live?.agent?.version ?: cli.agyVersion) == AgyRevisionStore.VERSION
+        return cli.agentId == CliAgent.AGY && (cli.acpSessionId != null || cli.agyRevision == null)
     }
 
-    suspend fun canEditAgyHistory(conversationId: Uuid): Boolean {
-        val chat = sessions[conversationId]?.state?.value
-            ?: conversationRepo.getConversationById(conversationId, seedBaseline = false) ?: return false
+    internal fun canEditAgyHistory(chat: Conversation): Boolean {
         if (!usesAgyRevision(chat)) return false
         val cli = chat.cliSession ?: return false
+        if (cli.acpSessionId == null) return true
+        if (cli.localBinding == null || cli.hostKey == null) return false
+        val settings = settingsStore.settingsFlow.value
+        val assistant = settings.getAssistantById(chat.assistantId) ?: return false
+        val workspace = assistant.workspaceId?.toString() ?: settings.sharedCliWorkspaceId?.trim()
+        return workspace == Settings.SHARED_CLI_WORKSPACE_AUTO || workspace == cli.hostKey
+    }
+
+    private suspend fun ownsAgyHistory(chat: Conversation): Boolean {
+        if (!canEditAgyHistory(chat)) return false
+        val cli = chat.cliSession ?: return false
+        // Offline imports and chats immediately after Clear have no native session to update.
+        val sid = cli.acpSessionId ?: return true
         val host = cli.hostKey ?: return false
-        val sid = cli.acpSessionId ?: return false
-        if (cli.needsHistorySeed || cli.historyLookup || cli.localBinding == null ||
-            chat.currentMessages.count { !it.isContextCheckpoint } % 2 != 0 ||
-            chat.currentMessages.any { !it.isContextCheckpoint && it.agyRevisionText() == null }
-        ) return false
-        return workspaceRepository.localLinuxDir(host) != null && cli.localBinding == chat.cliBinding(cliHostBinding(host), sid)
+        val settings = settingsStore.settingsFlow.value
+        val assistant = settings.getAssistantById(chat.assistantId) ?: return false
+        if (resolveCliWorkspace(assistant, settings).first != host) return false
+        return cli.localBinding != null && workspaceRepository.localLinuxDir(host) != null &&
+            cli.localBinding == chat.cliBinding(cliHostBinding(host), sid)
     }
 
     private fun revisionUnavailable(): Nothing =
@@ -10269,7 +10259,7 @@ class ChatService(
         val host = cli.hostKey ?: revisionUnavailable()
         val sid = cli.acpSessionId ?: revisionUnavailable()
         val assistant = settingsStore.settingsFlow.value.getAssistantById(input.assistantId) ?: revisionUnavailable()
-        val messages = input.activeHistory()
+        val messages = input.cliHistoryMessages()
         val historical = messages.dropLast(1)
         val selected = messages.limitContext(assistant.contextMessageLimit).dropLast(1)
         val start = historical.size - selected.size
@@ -10284,9 +10274,7 @@ class ChatService(
         if (window != null && cli.matchesUnsentWindow(window, historical, start) &&
             acpSessionManager?.liveChannel(input.id)?.let { it.isOpen && it.sessionId == sid } == true
         ) return
-        val entries = historical.map { AgyHistoryRewriter.Entry(
-            it.role == MessageRole.ASSISTANT, it.agyRevisionText() ?: revisionUnavailable(),
-        ) }
+        val layout = AgyHistoryEdit(input, input, omitLastQuestion = true)
         checkNotNull(acpSessionManager).retireForRevision(input.id, sid)
         var key: String? = null
         var committed = false
@@ -10294,7 +10282,16 @@ class ChatService(
             val next = withContext(Dispatchers.IO) {
                 val old = agyRevisions.linux(input.id, cli)
                 agyRevisions.verifyReplayPrefix(old, sid, cli.agyRevisionProof ?: revisionUnavailable())
-                key = agyRevisions.prepareWindow(input.id, cli, entries, start)
+                val turns = agyRevisions.userTurns(old, sid, window)
+                val retained = selected.count { !it.isContextCheckpoint }
+                val cut = if (start == 0) 0 else layout.nativeStart(turns, retained)
+                val entries = layout.nativeRows(turns, includeEarlier = start > 0 && cut == 0) { earlier ->
+                    val remaining = earlier.filter { it in selected }
+                    if (remaining.isEmpty() || !settingsStore.settingsFlow.value.cliHistoryPrompt.enabled) ""
+                    else CliHistory.buildInlineHistory(CliPrompts.transcript(remaining, input.workspaceCwd),
+                        disabledTools = setOf("rk__history_read")).blockText
+                }
+                key = agyRevisions.prepareWindow(input.id, cli, entries, cut)
                 val staged = cli.copy(agyRevision = key, agyRevisionPending = true,
                     historyFingerprint = CliPrompts.historyFingerprint(selected))
                 staged.copy(agyRevisionProof = agyRevisions.replayProof(agyRevisions.linux(input.id, staged), sid))
@@ -10316,13 +10313,12 @@ class ChatService(
     private suspend fun saveAgyRevision(
         source: Conversation,
         deletedMessageIds: Set<Uuid> = emptySet(),
+        revokeAffectedCheckpoints: Boolean = false,
         transform: suspend (Conversation) -> Conversation,
     ) = withConversationSession(source.id) { session ->
         initializeSession(session)
         val cli = source.cliSession ?: revisionUnavailable()
-        val sid = cli.acpSessionId ?: revisionUnavailable()
-        val host = cli.hostKey ?: revisionUnavailable()
-        val manager = acpSessionManager ?: revisionUnavailable()
+        val sid = cli.acpSessionId
         synchronized(session) {
             requireIdle(session, source.id, allowQueued = true)
             session.pendingCliChoices++
@@ -10337,54 +10333,76 @@ class ChatService(
                     if (current.generation != source.generation || current.cliSession != cli ||
                         current.messageNodes != source.messageNodes || current.assistantId != source.assistantId ||
                         specialistApprovals.pending.value.any { it.conversationId == source.id.toString() } ||
-                        !canEditAgyHistory(source.id)
+                        !ownsAgyHistory(current)
                     ) revisionUnavailable()
                     val changed = transform(current)
-                    val before = current.currentMessages.filterNot { it.isContextCheckpoint }
-                    val after = changed.currentMessages.filterNot { it.isContextCheckpoint }
-                    if (before.size != after.size || before.isEmpty() || before.size % 2 != 0 ||
-                        changed.currentMessages.any { it.isContextCheckpoint }
-                    ) revisionUnavailable()
-                    val entries = before.zip(after) { from, to ->
-                        if (from.role != to.role) revisionUnavailable()
-                        AgyHistoryRewriter.Entry(from.role == MessageRole.ASSISTANT,
-                            from.agyRevisionText() ?: revisionUnavailable(), to.agyRevisionText() ?: revisionUnavailable(),
-                            selectionChanged = from.id != to.id)
-                    }
                     val settings = settingsStore.settingsFlow.first()
-                    val assistant = settings.getAssistantById(current.assistantId) ?: revisionUnavailable()
-                    if (resolveCliWorkspace(assistant, settings).first != host) revisionUnavailable()
-                    val projected = ContextJournal.cliPolicy(source.id, cli.agentId).project(changed).withoutProjectHistory()
-                    if (projected.currentMessages != after) revisionUnavailable()
-                    val fingerprint = CliPrompts.historyFingerprint(after)
-                    var proof = cli.agyRevisionProof
-                    // A first explicit selection must use strict same-session load even if its text is identical.
-                    if (entries.any { it.before != it.after || cli.agyRevision == null && it.selectionChanged }) {
-                        manager.retireForRevision(current.id, sid)
-                        val linux = if (cli.agyRevision == null) workspaceRepository.localLinuxDir(host)
-                            ?: revisionUnavailable() else withContext(Dispatchers.IO) { agyRevisions.linux(current.id, cli) }
-                        withContext(Dispatchers.IO) {
-                            if (cli.agyRevision != null) {
-                                agyRevisions.verifyReplayPrefix(linux, sid, cli.agyRevisionProof ?: revisionUnavailable())
-                            }
-                            staged = agyRevisions.prepare(current.id, cli, linux, entries)
-                            val prepared = agyRevisions.linux(current.id, cli.copy(agyRevision = staged))
-                            proof = agyRevisions.replayProof(prepared, sid)
+                    val nextCli = if (sid == null) cli else {
+                        val host = cli.hostKey ?: revisionUnavailable()
+                        val policy = ContextJournal.cliPolicy(source.id, cli.agentId)
+                        val original = policy.project(current).withoutProjectHistory()
+                        val projected = policy.project(changed).withoutProjectHistory()
+                        val window = if (cli.agyRevision == null) null else withContext(Dispatchers.IO) {
+                            agyRevisions.window(current.id, cli)
                         }
+                        val previous = original.cliHistoryMessages()
+                        val prior = previous.dropLast(1)
+                        val unsent = !cli.needsHistorySeed && previous.lastOrNull()?.role == MessageRole.USER &&
+                            (cli.historyFingerprint == CliPrompts.historyFingerprint(prior) ||
+                                window != null && cli.matchesUnsentWindow(window, prior))
+                        val layout = AgyHistoryEdit(original, projected, unsent)
+                        val removedCheckpoint = current.messageNodes.count { it.currentMessage.isContextCheckpoint } !=
+                            changed.messageNodes.count { it.currentMessage.isContextCheckpoint }
+                        val selected = layout.selected
+                        // A selection covered by an active checkpoint needs the same explicit revocation as editing.
+                        if (layout.changedBehindCheckpoint) revisionUnavailable()
+                        val fingerprint = CliPrompts.historyFingerprint(selected)
+                        val needsWrite = removedCheckpoint || layout.changedBody ||
+                            layout.changedVersion && (cli.agyRevision == null || cli.needsHistorySeed)
+                        var proof = cli.agyRevisionProof
+                        if (needsWrite) {
+                            val manager = acpSessionManager ?: revisionUnavailable()
+                            manager.retireForRevision(current.id, sid)
+                            val linux = if (cli.agyRevision == null) workspaceRepository.localLinuxDir(host)
+                                ?: revisionUnavailable() else withContext(Dispatchers.IO) { agyRevisions.linux(current.id, cli) }
+                            withContext(Dispatchers.IO) {
+                                if (cli.agyRevision != null) {
+                                    agyRevisions.verifyReplayPrefix(linux, sid, cli.agyRevisionProof ?: revisionUnavailable())
+                                }
+                                val turns = agyRevisions.userTurns(linux, sid, window)
+                                val entries = layout.nativeRows(turns, removedCheckpoint) { earlier ->
+                                    if (!settings.cliHistoryPrompt.enabled) return@nativeRows ""
+                                    val history = if (cli.isFreehandAgy) settings.cliHistoryPrompt.freehandTranscript(
+                                        earlier, current.workspaceCwd, sameOwner = false, toolScope = null,
+                                    ) else CliPrompts.transcript(earlier, filesScope = current.workspaceCwd)
+                                    val carry = CliHistory.buildInlineHistory(
+                                        history,
+                                        userNotes = if (cli.isFreehandAgy) null else manager.history.readUserNotes(current.id),
+                                        disabledTools = setOf("rk__history_read"),
+                                    )
+                                    carry.blockText
+                                }
+                                staged = agyRevisions.prepare(current.id, cli, linux, entries, revoke = revokeAffectedCheckpoints)
+                                val prepared = agyRevisions.linux(current.id, cli.copy(agyRevision = staged))
+                                proof = agyRevisions.replayProof(prepared, sid)
+                            }
+                        }
+                        if (current.cliBinding(cliHostBinding(host), sid) != cli.localBinding) revisionUnavailable()
+                        if (!layout.changedVersion && staged == null) cli else cli.copy(
+                            historyFingerprint = fingerprint,
+                            agyRevision = staged ?: cli.agyRevision,
+                            agyRevisionProof = proof,
+                            agyRevisionPending = staged != null || cli.agyRevisionPending,
+                            needsHistorySeed = cli.needsHistorySeed && staged == null,
+                            lastProtection = null,
+                            lastPromptTokens = null,
+                        )
                     }
                     currentCoroutineContext().ensureActive()
                     val latest = session.state.value
                     requireIdle(session, source.id, allowQueued = true, allowCliChoices = true)
-                    if (latest != current || current.cliBinding(cliHostBinding(host), sid) != cli.localBinding) revisionUnavailable()
-                    val next = changed.copy(cliSession = cli.copy(
-                        historyFingerprint = fingerprint,
-                        agyVersion = AgyRevisionStore.VERSION,
-                        agyRevision = staged ?: cli.agyRevision,
-                        agyRevisionProof = proof,
-                        agyRevisionPending = staged != null || cli.agyRevisionPending,
-                        lastProtection = null,
-                        lastPromptTokens = null,
-                    )).fillModelSnapshots(settings)
+                    if (latest != current) revisionUnavailable()
+                    val next = changed.copy(cliSession = nextCli).fillModelSnapshots(settings)
                     withContext(NonCancellable) {
                         val version = conversationRepo.updateConversation(next, deletedMessageIds)
                         committed = true
@@ -10404,6 +10422,8 @@ class ChatService(
             throw conflict
         } catch (busy: ConversationBusyException) {
             throw busy
+        } catch (covered: AgyHistoryRewriter.CoveredBySummary) {
+            throw covered
         } catch (_: Exception) {
             revisionUnavailable()
         } finally {
@@ -10426,33 +10446,37 @@ class ChatService(
         revokeAffectedCheckpoints: Boolean = false,
         failIfMissing: Boolean = false,
         expectedNodeId: Uuid? = null,
+        expectedAgySessionId: String? = null,
+        expectedAffectedCheckpoints: List<Uuid>? = null,
     ) {
         if (editedParts.isEmptyInputMessage()) return
-        val loaded = getConversationFlow(conversationId).value
-        if (needsAgyHistoryCheck(loaded) &&
-            loaded.getMessageNodeByMessageId(messageId)?.currentMessage?.isContextCheckpoint == false
-        ) resolveAgyRevisionSupport(conversationId)
         val currentConversation = getConversationFlow(conversationId).value
         val originalNode = currentConversation.getMessageNodeByMessageId(messageId)
         val nativeEdit = usesAgyRevision(currentConversation) && originalNode?.currentMessage?.isContextCheckpoint != true
-        if (expectedNodeId != null && (!nativeEdit || originalNode?.id != expectedNodeId)) revisionUnavailable()
+        if (expectedNodeId != null && (!nativeEdit || originalNode?.id != expectedNodeId ||
+                currentConversation.cliSession?.acpSessionId != expectedAgySessionId)
+        ) revisionUnavailable()
         if (nativeEdit) {
             val text = (editedParts.singleOrNull() as? UIMessagePart.Text)?.text
             if (originalNode?.currentMessage?.id != messageId || originalNode.currentMessage.agyRevisionText() == null ||
-                text.isNullOrBlank() || originalNode.role == MessageRole.USER && CliInput.hasCommandHead(text)
+                text.isNullOrBlank() || currentConversation.isAgyLocalCommand(messageId)
             ) revisionUnavailable()
-            saveAgyRevision(currentConversation) { current ->
+            val removed = mutableSetOf<Uuid>()
+            saveAgyRevision(currentConversation, removed, revokeAffectedCheckpoints) { current ->
                 val settings = settingsStore.settingsFlow.value
                 val assistant = settings.getAssistantById(current.assistantId) ?: revisionUnavailable()
                 val parts = listOf(UIMessagePart.Text(text))
                 val revised = if (current.cliSession?.isFreehandAgy == true) parts
                     else tavernInput.processEdit(parts, assistant, settings, activeCharacterOf(current, settings))
-                val (nodes, edited) = applyEditedMessageNodes(current.messageNodes, messageId, revised, isCli = false)
-                if (!edited) revisionUnavailable()
-                val affected = if (revokeAffectedCheckpoints) {
-                    affectedCheckpointsForMessage(current.messageNodes, messageId).mapTo(HashSet()) { it.id }
-                } else emptySet()
-                current.copy(messageNodes = nodes.filterNot { it.id in affected })
+                val body = (revised.singleOrNull() as? UIMessagePart.Text)?.text ?: revisionUnavailable()
+                val updated = current.editAgyText(messageId, body)
+                val affected = affectedCheckpointsForMessage(current.messageNodes, messageId)
+                if (expectedAffectedCheckpoints != null &&
+                    expectedAffectedCheckpoints != affected.map { it.currentMessage.id }
+                ) revisionUnavailable()
+                if (!revokeAffectedCheckpoints && affected.isNotEmpty()) revisionUnavailable()
+                affected.forEach { checkpoint -> checkpoint.messages.mapTo(removed) { it.id } }
+                updated.copy(messageNodes = updated.messageNodes.filterNot { it.currentMessage.id in removed })
             }
             return
         }
@@ -10628,9 +10652,10 @@ class ChatService(
         selectIndex: Int,
         expectedCurrentId: Uuid? = null,
         expectedTargetId: Uuid? = null,
+        revokeAffectedCheckpoints: Boolean = false,
+        expectedAffectedCheckpoints: List<Uuid>? = null,
     ) {
         val session = getOrCreateSession(conversationId)
-        if (needsAgyHistoryCheck(session.state.value)) resolveAgyRevisionSupport(conversationId)
         val source = session.state.value
         if (usesAgyRevision(source)) {
             val node = source.messageNodes.singleOrNull { it.id == nodeId } ?: revisionUnavailable()
@@ -10639,13 +10664,27 @@ class ChatService(
                 expectedTargetId != null && expectedTargetId != target.id
             ) revisionUnavailable()
             if (node.selectIndex == selectIndex) return
-            saveAgyRevision(source) { current ->
-                current.copy(messageNodes = current.messageNodes.map {
-                    if (it.id == nodeId) it.copy(selectIndex = selectIndex) else it
+            if (source.isAgyLocalCommand(node.currentMessage.id)) revisionUnavailable()
+            val removed = mutableSetOf<Uuid>()
+            saveAgyRevision(source, removed, revokeAffectedCheckpoints) { current ->
+                val affected = affectedCheckpointsForMessage(current.messageNodes, node.currentMessage.id)
+                if (revokeAffectedCheckpoints) {
+                    if (expectedCurrentId == null || expectedTargetId == null ||
+                        expectedAffectedCheckpoints != affected.map { it.currentMessage.id }
+                    ) revisionUnavailable()
+                    affected.forEach { checkpoint -> checkpoint.messages.mapTo(removed) { it.id } }
+                } else if (affected.isNotEmpty()) revisionUnavailable()
+                current.copy(messageNodes = current.messageNodes.mapNotNull {
+                    when {
+                        it.id == nodeId -> it.copy(selectIndex = selectIndex)
+                        it.currentMessage.id in removed -> null
+                        else -> it
+                    }
                 })
             }
             return
         }
+        if (revokeAffectedCheckpoints || expectedAffectedCheckpoints != null) revisionUnavailable()
         val switched = session.withPersistence {
             if (cliReplacements.containsKey(session)) throw ConversationBusyException(conversationId.toString(), listOf("GENERATING"))
             val targetNode = session.state.value.messageNodes.firstOrNull { it.id == nodeId }
@@ -10694,10 +10733,6 @@ class ChatService(
     ) {
         val removed = mutableSetOf(messageId)
         val flow = getConversationFlow(conversationId)
-        val loaded = flow.value
-        if (needsAgyHistoryCheck(loaded) && (loaded.getMessageNodeByMessageId(messageId)?.messages?.size ?: 0) > 1) {
-            resolveAgyRevisionSupport(conversationId)
-        }
         val retire = work?.beforeMessageDeletion(conversationId)
         val source = flow.value
         val node = source.getMessageNodeByMessageId(messageId)
@@ -10713,7 +10748,7 @@ class ChatService(
             }
         }
         if (usesAgyRevision(source) && node != null && node.messages.size > 1) {
-            saveAgyRevision(source, removed) { current ->
+            saveAgyRevision(source, removed, revokeAffectedCheckpoints) { current ->
                 val updated = current.afterAgyVersionDeletion(messageId) ?: revisionUnavailable()
                 val affected = if (revokeAffectedCheckpoints) {
                     affectedCheckpointsForMessage(current.messageNodes, messageId).mapTo(HashSet()) { it.id }
@@ -11151,7 +11186,7 @@ internal suspend fun applyCliChoices(acp: AcpSession.Channel, cli: ConversationC
         }
     }
 
-    val revised = agy && cli.agyRevision != null && acp.agent.version == AgyRevisionStore.VERSION
+    val revised = agy && cli.agyRevision != null
     val model = cli.modelId?.takeIf { it.isNotBlank() } ?: cli.configValues["model"]?.takeIf { it.isNotBlank() }
     var restored = false
     if (revised && model != null && (!acp.isOpen || !acp.reopened || acp.sessionId != cli.acpSessionId)) {
@@ -11304,23 +11339,12 @@ internal fun ConversationCliSession.matchesUnsentWindow(
         historyFingerprint == CliPrompts.historyFingerprint(prior.drop(window.start))
 }
 
-internal fun UIMessage.agyRevisionText(): String? {
-    if (stopReason != null || isSynthetic || isContextCheckpoint ||
-        role != MessageRole.USER && role != MessageRole.ASSISTANT ||
-        parts.any { it !is UIMessagePart.Text && it !is UIMessagePart.Reasoning }
-    ) return null
-    return parts.filterIsInstance<UIMessagePart.Text>().joinToString("") { it.text }
-        .takeIf { it.isNotBlank() && (role != MessageRole.USER || !CliInput.hasCommandHead(it)) }
-}
-
-
 internal fun ConversationCliSession.verifiedAgyResumeId(
-    version: String,
     diverged: Boolean,
     avoidCheckpoint: Boolean,
 ): String? {
     if (agyRevision == null) return acpSessionId.takeUnless { diverged || avoidCheckpoint }
-    check(agentId == CliAgent.AGY && version == AgyRevisionStore.VERSION && !diverged && !acpSessionId.isNullOrBlank())
+    check(agentId == CliAgent.AGY && !diverged && !acpSessionId.isNullOrBlank())
     return acpSessionId
 }
 

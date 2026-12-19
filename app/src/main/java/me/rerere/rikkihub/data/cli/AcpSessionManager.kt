@@ -160,7 +160,7 @@ class AcpSessionManager internal constructor(
         initialMonoMs: Long = System.nanoTime() / 1_000_000L,
         private val scope: CoroutineScope,
     ) {
-        internal var revisionPrefix: List<Pair<Boolean, String>>? = null
+        internal var revisionPrefix: AgyRevisionStore.Replay? = null
         internal var token: WorkspaceHandleToken? = null
         internal var catalogObserver: Job? = null
         private var runtimeMirror: Job? = null
@@ -922,8 +922,8 @@ class AcpSessionManager internal constructor(
                     // create or rotate SQLite side files even before the first session/load.
                     val prefix = revision?.let {
                         check(agent.id == CliAgent.AGY)
-                        AgyRevisionStore(appContext.noBackupFilesDir).verifyReplayPrefix(
-                            it, checkNotNull(revisionId), checkNotNull(launch.agyRevisionProof),
+                        AgyRevisionStore(appContext.noBackupFilesDir).verified(
+                            it, checkNotNull(revisionId), checkNotNull(launch.agyRevisionProof), prefix = true,
                         )
                     }
                     val inbox = revision?.let { AgyRevisionStore.inbox(it, checkNotNull(revisionId)) }

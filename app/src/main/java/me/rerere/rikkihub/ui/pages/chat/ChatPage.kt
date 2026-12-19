@@ -795,7 +795,10 @@ private fun ChatPageContent(
         )
     }
     var showClearContextConfirm by remember(conversation.id, stewardViewActive) { mutableStateOf(false) }
-    var pendingStaleEdit by remember(inputState) { mutableStateOf<Triple<Uuid, List<UIMessagePart>, Int>?>(null) }
+    var pendingStaleEdit by remember(inputState) { mutableStateOf<Triple<Uuid, List<UIMessagePart>, List<Uuid>>?>(null) }
+    var pendingStaleSelection by remember(conversation.draftOwner, conversation.cliSession?.acpSessionId, inputState) {
+        mutableStateOf<Triple<MessageNode, MessageNode, List<Uuid>>?>(null)
+    }
     var pendingStaleDelete by remember { mutableStateOf<Pair<UIMessage, Int>?>(null) }
     var pendingCascadeCheckpoint by remember { mutableStateOf<ContextCheckpointRecord?>(null) }
     var lastCompressState by remember(conversation.id) { mutableStateOf<CompressState?>(null) }
@@ -1369,9 +1372,11 @@ private fun ChatPageContent(
             }
         }
     }
-    val handleUpdateMessage = remember(vm, board) {
+    val handleUpdateMessage = remember(vm, board, conversation.draftOwner, conversation.cliSession?.acpSessionId, inputState) {
         { original: MessageNode, updated: MessageNode ->
-            if (board.canLeaveEditor()) vm.updateMessageNode(original, updated)
+            if (board.canLeaveEditor()) vm.updateMessageNode(original, updated) { checkpoints ->
+                pendingStaleSelection = Triple(original, updated, checkpoints)
+            }
         }
     }
     val handleClickSuggestion = remember(inputState) {
@@ -1931,11 +1936,12 @@ private fun ChatPageContent(
                                     val editedParts = inputState.getContents()
                                     val affected = affectedCheckpointsForMessage(conversation.messageNodes, editingId)
                                     if (affected.isNotEmpty()) {
-                                        pendingStaleEdit = Triple(editingId, editedParts, affected.size)
+                                        pendingStaleEdit = Triple(editingId, editedParts, affected.map { it.currentMessage.id })
                                     } else {
                                         vm.handleMessageEdit(
                                             parts = editedParts,
                                             messageId = editingId,
+                                            onNativeSummary = { pendingStaleEdit = Triple(editingId, editedParts, emptyList()) },
                                         )
                                     }
                                 } else {
@@ -1955,11 +1961,12 @@ private fun ChatPageContent(
                                     val editedParts = inputState.getContents()
                                     val affected = affectedCheckpointsForMessage(conversation.messageNodes, editingId)
                                     if (affected.isNotEmpty()) {
-                                        pendingStaleEdit = Triple(editingId, editedParts, affected.size)
+                                        pendingStaleEdit = Triple(editingId, editedParts, affected.map { it.currentMessage.id })
                                     } else {
                                         vm.handleMessageEdit(
                                             parts = editedParts,
                                             messageId = editingId,
+                                            onNativeSummary = { pendingStaleEdit = Triple(editingId, editedParts, emptyList()) },
                                         )
                                     }
                                 } else {
@@ -2634,20 +2641,43 @@ private fun ChatPageContent(
             )
         }
 
-        pendingStaleEdit?.let { (messageId, editedParts, count) ->
+        pendingStaleSelection?.let { (original, updated, checkpoints) ->
+            AlertDialog(
+                onDismissRequest = { pendingStaleSelection = null },
+                title = { Text(stringResource(R.string.history_select_title)) },
+                text = { Text(if (checkpoints.isEmpty()) stringResource(R.string.history_edit_revoke)
+                    else stringResource(R.string.history_select_revoke, checkpoints.size)) },
+                confirmButton = {
+                    TextButton(
+                        onClick = {
+                            if (!board.canLeaveEditor()) return@TextButton
+                            pendingStaleSelection = null
+                            vm.updateMessageNode(original, updated, confirmedCheckpoints = checkpoints)
+                        },
+                        modifier = Modifier.testTag("stale_select_and_revoke"),
+                    ) { Text(stringResource(R.string.history_select_confirm)) }
+                },
+                dismissButton = {
+                    TextButton(onClick = { pendingStaleSelection = null }) { Text(stringResource(R.string.cancel)) }
+                },
+            )
+        }
+
+        pendingStaleEdit?.let { (messageId, editedParts, checkpoints) ->
             AlertDialog(
                 onDismissRequest = { pendingStaleEdit = null },
                 title = { Text(stringResource(R.string.chat_page_stale_edit_title)) },
                 text = {
                     Text(if (inputState.agyHistoryEditor) stringResource(R.string.history_edit_revoke)
-                        else stringResource(R.string.chat_page_stale_edit_message, count))
+                        else stringResource(R.string.chat_page_stale_edit_message, checkpoints.size))
                 },
                 confirmButton = {
                     TextButton(
                         onClick = {
                             if (!board.canLeaveEditor()) return@TextButton
                             pendingStaleEdit = null
-                            vm.handleMessageEdit(editedParts, messageId, revokeAffectedCheckpoints = true)
+                            vm.handleMessageEdit(editedParts, messageId, revokeAffectedCheckpoints = true,
+                                confirmedCheckpoints = checkpoints)
                         },
                         modifier = Modifier.testTag("stale_edit_and_revoke"),
                     ) {

@@ -59,7 +59,9 @@ import me.rerere.rikkihub.data.repository.ConversationRepository
 import me.rerere.rikkihub.data.repository.FavoriteRepository
 import me.rerere.rikkihub.service.ChatError
 import me.rerere.rikkihub.service.ChatService
+import me.rerere.rikkihub.service.affectedCheckpointsForMessage
 import me.rerere.rikkihub.service.agyRevisionText
+import me.rerere.rikkihub.service.isAgyLocalCommand
 import me.rerere.rikkihub.service.BUSY_REASON_COMPRESSING
 import me.rerere.rikkihub.service.CompressOrigin
 import me.rerere.rikkihub.service.CompressErrorCodes
@@ -72,6 +74,7 @@ import me.rerere.rikkihub.data.ai.ConversationCompressionOverride
 import me.rerere.rikkihub.data.mutation.ConversationBusyException
 import me.rerere.rikkihub.ui.hooks.writeStringPreference
 import me.rerere.rikkihub.ui.hooks.ChatInputState
+import me.rerere.rikkihub.data.cli.AgyHistoryRewriter
 import me.rerere.rikkihub.data.cli.AgyProfileMode
 import me.rerere.rikkihub.data.cli.withCliDefault
 import me.rerere.rikkihub.data.cli.CliAgent
@@ -384,45 +387,32 @@ class ChatVM internal constructor(
             owner.main.setContents(message.parts)
         }
         val cli = source.cliSession
-        if (message.isContextCheckpoint || cli?.agentId != CliAgent.AGY || cli.acpSessionId == null) {
+        if (message.isContextCheckpoint || cli?.agentId != CliAgent.AGY) {
             editNormally()
             return
         }
         val sid = cli.acpSessionId
-        val pending = owner.main.getContents()
         openingHistory = viewModelScope.launch {
             try {
-                val supported = if (chatService.needsAgyHistoryCheck(source)) {
-                    chatService.resolveAgyRevisionSupport(_conversationId)
-                } else chatService.usesAgyRevision(source)
-                if (!currentCoroutineContext().isActive || currentDraft !== owner) return@launch
                 val current = conversation.value
                 val node = current.getMessageNodeByMessageId(message.id)
                 if (node?.currentMessage != message || current.draftOwner != owner.owner ||
-                    current.cliSession?.acpSessionId != sid || current.cliSession.agentId != CliAgent.AGY
+                    current.cliSession?.agentId != CliAgent.AGY || current.cliSession.acpSessionId != sid
                 ) {
                     reportMessageChangeFailure(IllegalStateException(context.getString(R.string.history_edit_changed)))
                     return@launch
                 }
-                if (!supported) {
-                    if (current.cliSession.agyRevision != null || owner.main.getContents() != pending) {
-                        reportMessageChangeFailure(IllegalStateException(context.getString(R.string.history_edit_changed)))
-                    } else editNormally()
+                if (current.isAgyLocalCommand(message.id)) {
+                    reportMessageChangeFailure(IllegalStateException(context.getString(R.string.history_edit_command)))
                     return@launch
                 }
                 val text = message.agyRevisionText()
-                if (text == null || CompanionRevision.of(message) != null ||
-                    message.role == MessageRole.USER && message.parts.singleOrNull() !is UIMessagePart.Text
-                ) {
+                if (text == null || CompanionRevision.of(message) != null) {
                     reportMessageChangeFailure(IllegalStateException(context.getString(R.string.history_edit_text_only)))
                     return@launch
                 }
-                val available = chatService.canEditAgyHistory(_conversationId)
-                if (!currentCoroutineContext().isActive || currentDraft !== owner) return@launch
-                val latest = conversation.value
-                if (!available || latest.draftOwner != owner.owner || latest.cliSession != current.cliSession ||
-                    latest.getMessageNodeByMessageId(message.id)?.currentMessage != message
-                ) {
+                if (currentDraft !== owner) return@launch
+                if (!chatService.canEditAgyHistory(current)) {
                     reportMessageChangeFailure(IllegalStateException(context.getString(R.string.agy_revision_unavailable)))
                     return@launch
                 }
@@ -439,6 +429,8 @@ class ChatVM internal constructor(
         parts: List<UIMessagePart>,
         messageId: Uuid,
         revokeAffectedCheckpoints: Boolean = false,
+        confirmedCheckpoints: List<Uuid>? = null,
+        onNativeSummary: (() -> Unit)? = null,
     ) {
         val owner = currentDraft ?: return
         val input = owner.activeInput
@@ -459,7 +451,7 @@ class ChatVM internal constructor(
                 return
             }
             val text = (parts.singleOrNull() as? UIMessagePart.Text)?.text
-            if (text.isNullOrBlank() || node.role == MessageRole.USER && CliInput.hasCommandHead(text)) {
+            if (text.isNullOrBlank()) {
                 reportMessageChangeFailure(IllegalStateException(context.getString(R.string.history_edit_text_only)))
                 return
             }
@@ -471,9 +463,14 @@ class ChatVM internal constructor(
             try {
                 chatService.editMessage(
                     _conversationId, messageId, parts, revokeAffectedCheckpoints,
-                    failIfMissing = agy, expectedNodeId = edit?.nodeId,
+                    failIfMissing = agy, expectedNodeId = edit?.nodeId, expectedAgySessionId = edit?.sessionId,
+                    expectedAffectedCheckpoints = confirmedCheckpoints,
                 )
                 if (agy && input.editingMessage == messageId && input.getContents() == parts) input.clearInput()
+            } catch (e: AgyHistoryRewriter.CoveredBySummary) {
+                if (currentDraft === owner && input.editingMessage == messageId && input.getContents() == parts) {
+                    onNativeSummary?.invoke() ?: reportMessageChangeFailure(e)
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -484,7 +481,12 @@ class ChatVM internal constructor(
         }
     }
 
-    fun updateMessageNode(original: MessageNode, updated: MessageNode) {
+    fun updateMessageNode(
+        original: MessageNode,
+        updated: MessageNode,
+        confirmedCheckpoints: List<Uuid>? = null,
+        onReviewCheckpoints: ((List<Uuid>) -> Unit)? = null,
+    ) {
         if (original.selectIndex != updated.selectIndex) {
             if (currentDraft?.historyEdit != null) {
                 reportMessageChangeFailure(IllegalStateException(context.getString(R.string.history_edit_finish_first)))
@@ -492,10 +494,25 @@ class ChatVM internal constructor(
             }
             viewModelScope.launch {
                 try {
+                    val source = conversation.value
+                    if (onReviewCheckpoints != null && confirmedCheckpoints == null && source.cliSession?.agentId == CliAgent.AGY) {
+                        val affected = affectedCheckpointsForMessage(source.messageNodes, original.currentMessage.id)
+                        if (affected.isNotEmpty() && chatService.usesAgyRevision(source)) {
+                            if (source.getMessageNodeByMessageId(original.currentMessage.id)?.currentMessage?.id != original.currentMessage.id) {
+                                throw IllegalStateException(context.getString(R.string.history_edit_changed))
+                            }
+                            onReviewCheckpoints(affected.map { it.currentMessage.id })
+                            return@launch
+                        }
+                    }
                     chatService.selectMessageNode(
                         _conversationId, original.id, updated.selectIndex,
                         expectedCurrentId = original.currentMessage.id, expectedTargetId = updated.currentMessage.id,
+                        revokeAffectedCheckpoints = confirmedCheckpoints != null,
+                        expectedAffectedCheckpoints = confirmedCheckpoints,
                     )
+                } catch (e: AgyHistoryRewriter.CoveredBySummary) {
+                    onReviewCheckpoints?.invoke(emptyList()) ?: reportMessageChangeFailure(e)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {

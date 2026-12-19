@@ -2,8 +2,14 @@
     <string name="history_edit_changed">訊息或對話已變更，請確認目前版本後再試。</string>
     <string name="history_edit_finish_first">請先儲存或取消這次編輯，再切換版本或編輯其他訊息。</string>
     <string name="history_edit_busy">請等目前的回覆完成，並處理待核准的操作後再編輯。</string>
-    <string name="history_edit_text_only">這裡只能修改單段正文，不能包含附件、指令或工具結果。</string>
-    <string name="history_edit_revoke">儲存時會一併撤銷遮住這則訊息的摘要或清空記錄，讓原對話可以使用修改後的正文。</string>
+    <string name="history_edit_text_only">請填寫正文。原有附件和工具記錄會保留。</string>
+    <string name="history_edit_command">這條指令已在本機執行，無法改寫。可以編輯其他訊息。</string>
+    <string name="history_edit_body">編輯正文，保留附件和工具記錄</string>
+    <string name="history_edit_local">僅修改本機聊天，不連線至原裝置</string>
+    <string name="history_edit_revoke">儲存會撤銷涵蓋這則訊息的摘要和清空記錄。更早的記錄會保留，不影響本次編輯。</string>
+    <string name="history_select_title">切換到這個版本？</string>
+    <string name="history_select_revoke">切換時會撤銷涵蓋這則訊息的 %1$d 筆摘要或清空記錄。更早的記錄會保留。</string>
+    <string name="history_select_confirm">撤銷並切換</string>
     <string name="history_edit_needs_reply">草稿已保留。修改歷史訊息後，請輕點傳送，讓助手正常回覆。</string>
     <string name="history_edit_last_version">這則訊息只剩一個版本，已保留原對話。需要更正時，請編輯正文。</string>
     <string name="agy_revision_pending">請先核對上一輪的狀態。新問題已保留在佇列中。</string>

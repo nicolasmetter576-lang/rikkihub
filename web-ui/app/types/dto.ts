@@ -122,6 +122,7 @@ export interface MessageDto {
   /** 异常结束原因（达到最大输出/内容拦截/工具步数上限/提前结束）；正常结束缺省为 null */
   stopReason?: MessageStopReason | null;
   cliHistoryStatus?: CliHistoryStatus | null;
+  isSynthetic?: boolean;
   /** 应用侧观测耗时（毫秒）：流式从首 chunk 起，非流式含请求等待；不含工具/审批 */
   generationTimeMs?: number | null;
   /** 最近逻辑模型步骤的 usage 参考，不是下一次请求的精确上下文容量 */

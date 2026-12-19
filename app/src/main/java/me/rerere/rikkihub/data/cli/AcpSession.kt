@@ -325,21 +325,25 @@ class AcpSession(
         meta: JsonObject?,
         expected: List<Pair<Boolean, String>>?,
         allowAdditional: Boolean = false,
-    ): AcpOpened = openRevised(id, cwd, mcpServers, meta, expected, allowAdditional) {}
+    ): AcpOpened = openRevised(
+        id, cwd, mcpServers, meta,
+        AgyRevisionStore.Replay.plain(checkNotNull(expected) { "原会话缺少已核验的历史，本轮未发送。" }),
+        allowAdditional,
+    )
 
     internal suspend fun openRevised(
         id: String,
         cwd: String,
         mcpServers: JsonArray,
         meta: JsonObject?,
-        expected: List<Pair<Boolean, String>>?,
+        expected: AgyRevisionStore.Replay,
         allowAdditional: Boolean = false,
-        verifyCatalog: suspend () -> Unit,
+        verifyCatalog: suspend () -> Unit = {},
     ): AcpOpened {
-        check(id.isNotBlank() && agent.version == "1.6.0" && agent.loadSession) {
+        check(id.isNotBlank() && agent.loadSession) {
             "此版本的 Antigravity 无法核实修改后的历史。"
         }
-        val replay = RevisedReplay(checkNotNull(expected) { "原会话缺少已核验的历史，本轮未发送。" }, allowAdditional)
+        val replay = RevisedReplay(expected, allowAdditional)
         val channel = Channel(id, meta, cwd, mcpServers, reopened = true)
         channel.verifyingRevision = true
         channel.receiveReplay = replay::observe
@@ -373,45 +377,45 @@ class AcpSession(
         }
     }
 
-    private class RevisedReplay(
-        private val expected: List<Pair<Boolean, String>>,
-        private val allowAdditional: Boolean,
-    ) {
+    private class RevisedReplay(history: AgyRevisionStore.Replay, allowAdditional: Boolean) {
+        private val diagnostics = history.diagnosticIds
+        private val continuation = history.mediaContinuation.takeIf { allowAdditional }
+        private val expected = if (continuation == null) history.text else history.text + continuation
+        private val requireUser = allowAdditional && continuation == null
         private var index = 0
         private var offset = 0
         private var messageId: String? = null
         private var appendedUser = false
-        private var invalid = false
+        private var invalid = allowAdditional && history.hasAdditionalUser == false
 
-        // AcpClient deliberately isolates notification exceptions, so keep mismatches until the RPC response.
+        // Session loading never grants execution. Historical cards, plans and thoughts have no
+        // one-to-one relationship with user-visible chunks across versions.
         fun observe(update: JsonObject) {
             if (invalid || appendedUser) return
             val assistant = when (update.str("sessionUpdate")) {
                 "user_message_chunk" -> false
                 "agent_message_chunk" -> true
-                "agent_thought_chunk", "tool_call", "tool_call_update", "plan", "task_update", "task_notification" -> {
-                    invalid = true
-                    return
-                }
                 else -> return
             }
+            val partId = update.str("messageId")
+            if (assistant && partId != null && partId in diagnostics) return
             val content = update.obj("content")
             val text = content?.str("text")
-            if (allowAdditional && index == expected.size) {
-                // A second assistant chunk might extend the last sealed answer. Only a new user turn
-                // establishes the boundary after which AGY may replay later tools and their results.
+            if (requireUser && index == expected.size) {
+                // A second assistant chunk could extend the last sealed answer.
                 appendedUser = !assistant && when (content?.str("type")) {
                     "text" -> text?.hasVisibleAgyText() == true
                     "image", "audio" -> !content.str("data").isNullOrBlank()
                     "resource" -> !content.obj("resource")?.str("uri").isNullOrBlank()
+                    "resource_link" -> !content.str("uri").isNullOrBlank()
                     else -> false
                 }
-                invalid = !appendedUser
+                invalid = assistant && content?.str("type") == "text" && !text.isNullOrEmpty()
                 return
             }
+            if (content?.str("type") != "text" || text == "") return
             val entry = expected.getOrNull(index)
-            val partId = update.str("messageId")
-            if (content?.str("type") != "text" || text == null || entry == null || entry.first != assistant ||
+            if (text == null || entry == null || entry.first != assistant ||
                 offset > 0 && messageId != partId || !entry.second.startsWith(text, offset)
             ) {
                 invalid = true
@@ -426,8 +430,7 @@ class AcpSession(
             }
         }
 
-        // Once a turn has been accepted, a replay of just the sealed prefix has lost that turn.
-        fun matches(): Boolean = !invalid && index == expected.size && offset == 0 && (!allowAdditional || appendedUser)
+        fun matches(): Boolean = !invalid && index == expected.size && offset == 0 && (!requireUser || appendedUser)
     }
 
     private suspend fun tryReopen(
@@ -747,10 +750,10 @@ class AcpSession(
         @Volatile internal var modelUnconfirmed = false
             private set
 
-        // A 1.6.0 load can return just the modes after a catalog fetch failure. Wait for an
+        // A session load can return just the modes after a catalog fetch failure. Wait for an
         // ordered update first. An empty acknowledgement must never stand in for the selected model.
         internal suspend fun recoverRevisedModel(target: String, legacy: Boolean): Boolean {
-            check(reopened && isOpen && turn == null && agent.version == AgyRevisionStore.VERSION)
+            check(reopened && isOpen && turn == null)
             if (!modelUnconfirmed) {
                 if (withTimeoutOrNull(1_000L) { runtime.first { it.hasModelCatalog } } != null) return false
                 if (runtime.value.hasModelCatalog) return false

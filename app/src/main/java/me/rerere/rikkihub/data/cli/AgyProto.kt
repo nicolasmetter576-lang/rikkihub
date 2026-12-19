@@ -56,6 +56,8 @@ internal class AgyProto private constructor(
 
     fun fields(): Set<Int> = buildSet { scanFields(0, this) { _, _ -> } }
 
+    fun rawText(): String = source.decodeToString(start, end)
+
     fun messages(field: Int): List<AgyProto> = buildList {
         scanFields(field) { reader, wire ->
             require(wire == 2 && size < 8192)

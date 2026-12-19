@@ -1,5 +1,7 @@
 package me.rerere.rikkihub.data.cli
 
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
@@ -105,6 +107,54 @@ class AgyRevisionStoreTest {
         for (invalid in listOf("", "0$empty", "-$empty", empty.dropLast(1), "$empty\n", "9999999999$empty")) {
             assertFailsWith<IllegalArgumentException> { AgyRevisionStore.ReplayBinding.size(invalid) }
         }
+    }
+
+    @Test
+    fun `opaque records do not affect the history check but changed text and wrong sessions do`() {
+        fun field(n: Int, bytes: ByteArray) = AgyProto.varint(n * 8 + 2) + AgyProto.varint(bytes.size) + bytes
+        fun answer(text: String) = AgyProto(field(20, field(1, text.encodeToByteArray())))
+        val binding = AgyRevisionStore.ReplayBinding(id, key, sid)
+        val steps = listOf(
+            AgyHistoryRewriter.Step(0, 14, buildJsonObject {}, AgyProto(field(19, field(3, field(1, byteArrayOf(65)))))),
+            AgyHistoryRewriter.Step(1, 132, buildJsonObject {}, AgyProto(byteArrayOf(8, 1))),
+            AgyHistoryRewriter.Step(2, 15, buildJsonObject {}, answer("edited")),
+        )
+        val proof = binding.mixedProof(2, steps)
+        assertEquals(2, AgyRevisionStore.ReplayBinding.size(proof))
+        assertEquals(3, AgyRevisionStore.ReplayBinding.physical(proof))
+        val opaque = steps.toMutableList().apply {
+            this[1] = this[1].copy(kind = 1234, row = buildJsonObject { put("future", true) }, payload = AgyProto(byteArrayOf(8, 2)))
+        }
+        assertEquals(proof, binding.mixedProof(2, opaque))
+        assertEquals(listOf(false to "A", true to "edited"), binding.verify(proof, opaque, prefix = false).text)
+        assertFalse(binding.mixedProof(1, steps) == proof)
+        assertFalse(binding.mixedProof(2, steps.dropLast(1)) == proof)
+        assertFalse(binding.mixedProof(2, steps.dropLast(1) + steps.last().copy(payload = answer("stale"))) == proof)
+        assertFalse(AgyRevisionStore.ReplayBinding(id, key, Uuid.random().toString()).mixedProof(2, steps) == proof)
+        for (invalid in listOf("m02.4.", "m2.04.", "m2.-1.", "m2.", "m.4.")) {
+            assertFailsWith<IllegalArgumentException> {
+                AgyRevisionStore.ReplayBinding.size(invalid + proof.substringAfterLast('.'))
+            }
+        }
+    }
+
+    @Test
+    fun `session assets can have arbitrary filenames and nested folders without following links`() {
+        val source = temp.newFolder().canonicalFile
+        val folder = source.resolve("steps/future/item")
+        assertTrue(folder.mkdirs())
+        folder.resolve("output.bin").writeBytes(byteArrayOf(0, 42))
+        folder.resolve("empty").createNewFile()
+        val outside = temp.newFile().apply { writeText("private") }
+        Files.createSymbolicLink(source.resolve("alias").toPath(), outside.toPath())
+        Files.createSymbolicLink(folder.resolve("loop").toPath(), source.toPath())
+        val target = temp.newFolder().canonicalFile
+        AgyRevisionStore.copyTree(source, target)
+        assertTrue(target.resolve("steps/future/item/output.bin").readBytes().contentEquals(byteArrayOf(0, 42)))
+        assertTrue(target.resolve("steps/future/item/empty").isFile)
+        assertFalse(target.resolve("alias").exists())
+        assertFalse(target.resolve("steps/future/item/loop").exists())
+        assertEquals("private", outside.readText())
     }
 
     @Test

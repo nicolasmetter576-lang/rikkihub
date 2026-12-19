@@ -2,8 +2,14 @@
     <string name="history_edit_changed">Die Nachricht oder der Chat hat sich geändert. Bitte prüfe die aktuelle Version und versuche es erneut.</string>
     <string name="history_edit_finish_first">Speichere oder verwirf zuerst die aktuelle Bearbeitung, bevor du die Version wechselst oder eine andere Nachricht bearbeitest.</string>
     <string name="history_edit_busy">Warte auf das Ende der Antwort und bearbeite noch offene Freigaben, bevor du die Nachricht änderst.</string>
-    <string name="history_edit_text_only">Hier lässt sich nur ein einzelner Textblock bearbeiten. Anhänge, Befehle und Werkzeugergebnisse werden nicht unterstützt.</string>
-    <string name="history_edit_revoke">Beim Speichern werden auch die Zusammenfassungen und Kontextlöschungen rückgängig gemacht, die diese Nachricht verdecken. So kann der ursprüngliche Chat den geänderten Text verwenden.</string>
+    <string name="history_edit_text_only">Gib den Nachrichtentext ein. Anhänge und Werkzeugprotokolle bleiben erhalten.</string>
+    <string name="history_edit_command">Dieser Befehl wurde auf diesem Gerät bereits ausgeführt. Andere Nachrichten lassen sich bearbeiten.</string>
+    <string name="history_edit_body">Text bearbeiten · Anhänge und Werkzeugprotokolle bleiben erhalten</string>
+    <string name="history_edit_local">Nur lokalen Chat bearbeiten · Keine Verbindung zum ursprünglichen Gerät</string>
+    <string name="history_edit_revoke">Beim Speichern werden die Zusammenfassungen und Kontextlöschungen für diese Nachricht rückgängig gemacht. Frühere Einträge bleiben erhalten und verhindern die Bearbeitung nicht.</string>
+    <string name="history_select_title">Version wechseln?</string>
+    <string name="history_select_revoke">Beim Wechsel werden die Zusammenfassungen und Kontextlöschungen für diese Nachricht rückgängig gemacht (%1$d). Frühere Einträge bleiben erhalten.</string>
+    <string name="history_select_confirm">Aufheben und wechseln</string>
     <string name="history_edit_needs_reply">Dein Entwurf bleibt erhalten. Tippe auf Senden, damit der Assistent im bearbeiteten Chat antwortet.</string>
     <string name="history_edit_last_version">Das ist die einzige Version dieser Nachricht. Der Chat bleibt unverändert. Bearbeite den Text, um ihn zu korrigieren.</string>
     <string name="agy_revision_pending">Prüfe zuerst die letzte Antwort. Deine Frage bleibt in der Warteschlange.</string>

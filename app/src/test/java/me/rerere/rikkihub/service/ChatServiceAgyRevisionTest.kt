@@ -8,7 +8,9 @@ import me.rerere.ai.ui.MessageStopReason
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.limitContext
+import me.rerere.rikkihub.data.cli.AcpParts
 import me.rerere.rikkihub.data.cli.AgyRevisionStore
+import me.rerere.rikkihub.data.cli.CliInput
 import me.rerere.rikkihub.data.cli.CliAgent
 import me.rerere.rikkihub.data.cli.CliPrompts
 import me.rerere.rikkihub.data.cli.ConversationCliSession
@@ -33,7 +35,7 @@ class ChatServiceAgyRevisionTest {
     private val revision = ConversationCliSession(
         agentId = CliAgent.AGY,
         acpSessionId = sid,
-        agyVersion = AgyRevisionStore.VERSION,
+        agyVersion = "1.6.1",
         agyRevision = key,
         agyRevisionPending = true,
         agyRevisionProof = AgyRevisionStore.ReplayBinding(conversationId, key, sid)
@@ -95,14 +97,13 @@ class ChatServiceAgyRevisionTest {
         for (pending in listOf(true, false)) {
             val state = revision.copy(agyRevisionPending = pending)
             for (avoid in listOf(true, false)) {
-                assertEquals(sid, state.verifiedAgyResumeId(AgyRevisionStore.VERSION, false, avoid))
-                assertFailsWith<IllegalStateException> { state.verifiedAgyResumeId(AgyRevisionStore.VERSION, true, avoid) }
-                for (version in listOf("1.5.31", "", "unsupported")) {
-                    assertFailsWith<IllegalStateException> { state.verifiedAgyResumeId(version, false, avoid) }
+                assertFailsWith<IllegalStateException> { state.verifiedAgyResumeId(true, avoid) }
+                for (version in listOf(null, "1.5.31", "1.6.0", "1.6.1", "2.0.0-preview")) {
+                    assertEquals(sid, state.copy(agyVersion = version).verifiedAgyResumeId(false, avoid))
                 }
                 for (invalid in listOf(state.copy(agentId = "other"), state.copy(acpSessionId = null),
                     state.copy(acpSessionId = " "))) {
-                    assertFailsWith<IllegalStateException> { invalid.verifiedAgyResumeId(AgyRevisionStore.VERSION, false, avoid) }
+                    assertFailsWith<IllegalStateException> { invalid.verifiedAgyResumeId(false, avoid) }
                 }
             }
         }
@@ -119,7 +120,7 @@ class ChatServiceAgyRevisionTest {
             assertNull(old.agyRevisionProof)
             assertFalse(old.agyRevisionPending)
             for (diverged in listOf(true, false)) for (avoid in listOf(true, false)) {
-                assertEquals(if (diverged || avoid) null else sid, old.verifiedAgyResumeId("1.5.31", diverged, avoid))
+                assertEquals(if (diverged || avoid) null else sid, old.verifiedAgyResumeId(diverged, avoid))
             }
         }
     }
@@ -128,7 +129,7 @@ class ChatServiceAgyRevisionTest {
         val bytes = Json.encodeToString(ConversationCliSession.serializer(), revision)
         val restored = Json.decodeFromString(ConversationCliSession.serializer(), bytes)
         assertEquals(revision, restored)
-        assertEquals(sid, restored.verifiedAgyResumeId(AgyRevisionStore.VERSION, false, true))
+        assertEquals(sid, restored.verifiedAgyResumeId(false, true))
         val reset = restored.reset()
         assertNull(reset.agyRevision)
         assertNull(reset.agyRevisionProof)
@@ -146,9 +147,6 @@ class ChatServiceAgyRevisionTest {
             user.copy(role = MessageRole.SYSTEM),
             user.copy(isSynthetic = true),
             user.copy(isContextCheckpoint = true),
-            assistant.copy(stopReason = MessageStopReason.INCOMPLETE),
-            UIMessage.user("  !echo"),
-            UIMessage.user("\n/compact"),
             UIMessage.assistant("   "),
             user.copy(parts = listOf(UIMessagePart.Image("unused"))),
             assistant.copy(parts = listOf(UIMessagePart.Tool("id", "acp_read_file", "{}"))),
@@ -159,6 +157,112 @@ class ChatServiceAgyRevisionTest {
         assertEquals("甲\n乙🍃", assistant.copy(parts = listOf(
             UIMessagePart.Reasoning("private"), UIMessagePart.Text("甲\n"), UIMessagePart.Text("乙🍃"),
         )).agyRevisionText())
+    }
+
+    @Test fun changesOnlyTheFinalProseAndKeepsLocalActionsOutOfNativeHistory() {
+        val result = UIMessagePart.Tool("book", "read_file", "{}", listOf(UIMessagePart.Text("原始资料")))
+        val executed = result.copy(metadata = buildJsonObject {
+            put(AcpParts.META_KEY, buildJsonObject { put("local", true) })
+        })
+        val image = UIMessagePart.Image("content://fixture/reference")
+        val question = UIMessage.user("问").copy(parts = listOf(
+            UIMessagePart.Text("问"), image, UIMessagePart.Text("题"),
+        ))
+        val answer = UIMessage.assistant("答").copy(parts = listOf(
+            UIMessagePart.Text("先看资料"), result, UIMessagePart.Text("答"),
+            UIMessagePart.Reasoning("不进正文"), UIMessagePart.Text("案"),
+        ))
+        val shell = UIMessage.user("!ls")
+        val card = UIMessage.assistant("").copy(parts = listOf(executed))
+        val original = Conversation(assistantId = Uuid.random(), messageNodes =
+            listOf(question, answer, shell, card, UIMessage.user("书签"), UIMessage.assistant("记住了")).map { it.toMessageNode() })
+        assertEquals("问题", question.agyRevisionText())
+        assertEquals("答案", answer.agyRevisionText())
+        assertTrue(original.isAgyLocalCommand(shell.id))
+        assertTrue(original.isAgyLocalCommand(card.id))
+        assertFalse(original.isAgyLocalCommand(question.id))
+        assertFailsWith<IllegalArgumentException> { original.editAgyText(shell.id, "改成别的命令") }
+        val edited = original.editAgyText(answer.id, "新答案")
+        assertEquals(listOf(UIMessagePart.Text("先看资料"), result, UIMessagePart.Text("新答案")),
+            edited.currentMessages[1].parts)
+        assertEquals(answer, edited.messageNodes[1].messages.first())
+        assertEquals(original.messageNodes.drop(2), edited.messageNodes.drop(2))
+        val entries = AgyHistoryEdit(original, edited, false).nativeRows(2, false) { error("no carry") }
+        assertEquals(listOf("问题", "新答案", "书签", "记住了"), entries.map { it.after })
+        assertTrue(entries.take(2).all { it.mixed })
+        assertTrue(entries.drop(2).none { it.mixed })
+        for (input in listOf("!别开门", "/续写", "   /compact", "/plan 这一段只是一句台词")) {
+            val newQuestion = edited.editAgyText(question.id, input).currentMessages.first()
+            assertTrue(newQuestion.literalInput)
+            assertFalse(CliInput.isDirectCommand(newQuestion))
+            assertEquals(input, newQuestion.agyRevisionText())
+            assertEquals(listOf(image), newQuestion.parts.filterIsInstance<UIMessagePart.Image>())
+        }
+    }
+
+    @Test fun cancelledAndUnsentQuestionsDoNotShiftOtherMessages() {
+        val partial = UIMessage.assistant("答到这里").copy(stopReason = MessageStopReason.INCOMPLETE)
+        val messages = listOf(UIMessage.user("写一段"), partial, UIMessage.user("中途停止"),
+            UIMessage.user("继续"), UIMessage.assistant("尾声"), UIMessage.user("未曾发出"))
+        val source = Conversation(assistantId = Uuid.random(), messageNodes = messages.map { it.toMessageNode() })
+        val edited = source.editAgyText(messages[3].id, "往下写")
+        val change = AgyHistoryEdit(source, edited, true)
+        val rows = change.nativeRows(3, false) { error("no carry") }
+        assertEquals(listOf("写一段", "答到这里", "中途停止", "", "往下写", "尾声"), rows.map { it.after })
+        assertTrue(rows[1].interrupted && rows[3].interrupted)
+        assertEquals(4, change.nativeStart(3, 2))
+        assertEquals(messages.last(), edited.currentMessages.last())
+        assertEquals(5, change.selected.size)
+        assertEquals("答到这里", partial.agyRevisionText())
+        val unsent = source.editAgyText(messages.last().id, "新草稿")
+        assertFalse(AgyHistoryEdit(source, unsent, true).changedVersion)
+    }
+
+    @Test fun earlierCheckpointsAreKeptAndOnlyTheNativeSuffixIsRewritten() {
+        val first = listOf(UIMessage.user("不再发给模型"), UIMessage.assistant("旧场景"))
+        val checkpoint = UIMessage.assistant("").copy(isContextCheckpoint = true)
+        val messages = first + checkpoint + listOf(UIMessage.user("改这里"), UIMessage.assistant("保留结局"))
+        val source = Conversation(assistantId = Uuid.random(), messageNodes = messages.map { it.toMessageNode() })
+        val edited = source.editAgyText(messages[3].id, "新地点")
+        val layout = AgyHistoryEdit(source, edited, false)
+        assertFalse(layout.changedBehindCheckpoint)
+        assertEquals(listOf("新地点", "保留结局"), layout.nativeRows(1, false) { error("no carry") }.map { it.after })
+        val covered = source.editAgyText(messages.first().id, "重新加入")
+        assertTrue(AgyHistoryEdit(source, covered, false).changedBehindCheckpoint)
+        val revoked = covered.copy(messageNodes = covered.messageNodes.filterNot { it.currentMessage.isContextCheckpoint })
+        val restored = AgyHistoryEdit(source, revoked, false)
+        val row = restored.nativeRows(1, true) { it.joinToString(" ") { m -> m.toRawText() } }.first()
+        assertEquals("重新加入 旧场景", row.earlier)
+        assertEquals("改这里", row.before)
+        assertEquals(row.before, row.after)
+    }
+
+    @Test fun aNativeCompactionKeepsTheOriginalTurnNumbersOnBothSidesOfTheSummary() {
+        val turns = (1..8).flatMap { listOf(UIMessage.user("继续"), UIMessage.assistant("段落 $it")) }
+        val summary = UIMessage.assistant("前六轮摘要").copy(isContextCheckpoint = true)
+        val nodes = (turns.take(12) + summary + turns.drop(12)).map { it.toMessageNode() }
+        val before = Conversation(assistantId = Uuid.random(), messageNodes = nodes)
+        val last = AgyHistoryEdit(before, before.editAgyText(turns[14].id, "!写尾声"), false)
+        assertFalse(last.changedBehindCheckpoint)
+        assertEquals(summary, last.selected.first())
+        assertEquals(5, last.selected.size)
+        val native = last.nativeRows(8, false) { error("no new prefix") }
+        assertEquals(16, native.size)
+        assertEquals(listOf(14), native.indices.filter { native[it].changed })
+        assertEquals(14, last.nativeStart(8, 2))
+        val earlier = before.editAgyText(turns[4].id, "/改写第三段")
+        assertTrue(AgyHistoryEdit(before, earlier, false).changedBehindCheckpoint)
+        val confirmed = earlier.copy(messageNodes = earlier.messageNodes.filterNot { it.currentMessage.isContextCheckpoint })
+        val edited = AgyHistoryEdit(before, confirmed, false).nativeRows(8, true) { error("already native") }
+        assertEquals(listOf(4), edited.indices.filter { edited[it].changed })
+    }
+
+    @Test fun preloadedAssistantAnnouncementsDoNotParticipateInNativeTurnMatching() {
+        val prior = listOf(UIMessage.user("前文"), UIMessage.assistant("第一句"), UIMessage.assistant("追加说明"))
+        val pair = listOf(UIMessage.user("继续"), UIMessage.assistant("结局"))
+        val before = Conversation(assistantId = Uuid.random(), messageNodes = (prior + pair).map { it.toMessageNode() })
+        val edit = AgyHistoryEdit(before, before.editAgyText(pair[0].id, "继续第二幕"), false)
+        assertEquals(listOf("继续第二幕", "结局"), edit.nativeRows(1, false) { error("unaffected") }.map { it.after })
     }
 
     @Test fun selectedVersionFingerprintRoundTripsThroughStoredMessagesAndDeletion() {

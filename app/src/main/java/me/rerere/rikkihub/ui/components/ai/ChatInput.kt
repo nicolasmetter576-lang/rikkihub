@@ -1001,8 +1001,10 @@ private fun TextInputRow(
                         .padding(horizontal = 14.dp, vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(text = stringResource(R.string.editing))
-                    Spacer(Modifier.weight(1f))
+                    Text(
+                        text = stringResource(state.agyHistoryLabel ?: R.string.editing),
+                        modifier = Modifier.weight(1f),
+                    )
                     if (state.editingReasoning != null) {
                         TextButton(onClick = { isEditingReasoning = true }) {
                             Text(stringResource(R.string.chat_input_edit_reasoning))

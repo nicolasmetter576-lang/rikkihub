@@ -36,16 +36,15 @@ import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
-import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.isEmptyInputMessage
 import me.rerere.rikkihub.data.board.CompanionRevision
 import me.rerere.rikkihub.data.cli.AcpRuntimeInfo
 import me.rerere.rikkihub.data.cli.AcpSessionManager
 import me.rerere.rikkihub.data.cli.AgyContextPreview
+import me.rerere.rikkihub.data.cli.AgyHistoryRewriter
 import me.rerere.rikkihub.data.cli.AgyProfileMode
 import me.rerere.rikkihub.data.cli.AgyTranscriptTrace
 import me.rerere.rikkihub.data.cli.CliAgent
-import me.rerere.rikkihub.data.cli.CliInput
 import me.rerere.rikkihub.data.cli.CliPermissionMode
 import me.rerere.rikkihub.data.datastore.findModelById
 import me.rerere.rikkihub.data.datastore.getAssistantById
@@ -73,6 +72,7 @@ import me.rerere.rikkihub.service.ChatError
 import me.rerere.rikkihub.service.ChatErrorSolution
 import me.rerere.rikkihub.service.ChatService
 import me.rerere.rikkihub.service.agyRevisionText
+import me.rerere.rikkihub.service.isAgyLocalCommand
 import me.rerere.rikkihub.service.MessageQueueState
 import me.rerere.rikkihub.web.BadRequestException
 import me.rerere.rikkihub.web.ConflictException
@@ -620,38 +620,42 @@ fun Route.conversationRoutes(
         post("/{id}/messages/{messageId}/edit") {
             val uuid = call.parameters["id"].toUuid("conversation id")
             val messageId = call.parameters["messageId"].toUuid("message id")
-            val request = call.receive<JsonObject>().decodeConversationMutation(EditMessageRequest.serializer())
+            val body = call.receive<JsonObject>()
+            val request = body.decodeConversationMutation(EditMessageRequest.serializer())
             if (request.parts.isEmptyInputMessage()) throw BadRequestException("Empty message")
 
             chatService.initializeConversation(uuid)
             val expectedNodeId = request.expectedNodeId?.toUuid("message node id")
-            if ((expectedNodeId == null) != (request.expectedAgySessionId == null)) {
-                throw BadRequestException("Expected both a message node and an Antigravity session")
-            }
+            if (expectedNodeId == null && request.expectedAgySessionId != null ||
+                expectedNodeId != null && "expectedAgySessionId" !in body
+            ) throw BadRequestException("Expected both a message node and an Antigravity session")
             val parts = if (expectedNodeId == null) request.parts else {
-                val conversation = chatService.getConversationIfLoaded(uuid)
-                val original = conversation?.messageNodes?.firstOrNull { it.id == expectedNodeId }?.currentMessage
-                val cli = conversation?.cliSession
-                if (cli?.agentId != CliAgent.AGY || cli.acpSessionId.isNullOrBlank() ||
-                    cli.acpSessionId != request.expectedAgySessionId || original == null ||
-                    original.id != messageId || original.isContextCheckpoint || original.stopReason != null ||
-                    original.isSynthetic || CompanionRevision.of(original) != null ||
-                    (original.role != MessageRole.USER && original.role != MessageRole.ASSISTANT) ||
-                    !chatService.canEditAgyHistory(uuid)
+                val conversation = chatService.getConversationIfLoaded(uuid) ?: throw ConflictException("Conversation changed")
+                val original = conversation.messageNodes.firstOrNull { it.id == expectedNodeId }?.currentMessage
+                val cli = conversation.cliSession
+                if (cli?.agentId != CliAgent.AGY || cli.acpSessionId != request.expectedAgySessionId ||
+                    original?.id != messageId || original.isSynthetic || CompanionRevision.of(original) != null ||
+                    conversation.isAgyLocalCommand(messageId) || !chatService.canEditAgyHistory(conversation)
                 ) throw ConflictException("Conversation changed")
                 val next = request.parts.singleOrNull() as? UIMessagePart.Text
-                if (original.agyRevisionText() == null || next == null ||
-                    original.role == MessageRole.USER &&
-                        (original.parts.singleOrNull() !is UIMessagePart.Text || CliInput.hasCommandHead(next.text))
-                ) throw BadRequestException("Expected a plain history message")
+                if (original.agyRevisionText() == null || next == null) {
+                    throw BadRequestException("Expected an editable message and a single replacement text")
+                }
                 listOf(UIMessagePart.Text(next.text))
             }
-            chatService.editMessage(
-                uuid, messageId, parts,
-                revokeAffectedCheckpoints = request.revokeAffectedCheckpoints,
-                failIfMissing = true,
-                expectedNodeId = expectedNodeId,
-            )
+            try {
+                chatService.editMessage(
+                    uuid, messageId, parts,
+                    revokeAffectedCheckpoints = request.revokeAffectedCheckpoints,
+                    failIfMissing = true,
+                    expectedNodeId = expectedNodeId,
+                    expectedAgySessionId = request.expectedAgySessionId,
+                    expectedAffectedCheckpoints = request.expectedAffectedCheckpoints?.map { it.toUuid("checkpoint message id") },
+                )
+            } catch (_: AgyHistoryRewriter.CoveredBySummary) {
+                call.respond(HttpStatusCode.Conflict, mapOf("errorCode" to "AGY_NATIVE_SUMMARY"))
+                return@post
+            }
 
             call.respond(HttpStatusCode.Accepted, mapOf("status" to "accepted"))
         }
@@ -716,13 +720,24 @@ fun Route.conversationRoutes(
             if ((request.expectedCurrentId == null) != (request.expectedTargetId == null)) {
                 throw BadRequestException("Both message IDs are required for a guarded selection")
             }
+            if (request.revokeAffectedCheckpoints &&
+                (request.expectedCurrentId == null || request.expectedAffectedCheckpoints == null) ||
+                !request.revokeAffectedCheckpoints && request.expectedAffectedCheckpoints != null
+            ) throw BadRequestException("A confirmed selection requires both versions and the affected checkpoints")
 
             chatService.initializeConversation(uuid)
-            chatService.selectMessageNode(
-                uuid, nodeId, request.selectIndex,
-                expectedCurrentId = request.expectedCurrentId?.toUuid("current message id"),
-                expectedTargetId = request.expectedTargetId?.toUuid("target message id"),
-            )
+            try {
+                chatService.selectMessageNode(
+                    uuid, nodeId, request.selectIndex,
+                    expectedCurrentId = request.expectedCurrentId?.toUuid("current message id"),
+                    expectedTargetId = request.expectedTargetId?.toUuid("target message id"),
+                    revokeAffectedCheckpoints = request.revokeAffectedCheckpoints,
+                    expectedAffectedCheckpoints = request.expectedAffectedCheckpoints?.map { it.toUuid("checkpoint message id") },
+                )
+            } catch (_: AgyHistoryRewriter.CoveredBySummary) {
+                call.respond(HttpStatusCode.Conflict, mapOf("errorCode" to "AGY_NATIVE_SUMMARY"))
+                return@post
+            }
 
             call.respond(HttpStatusCode.Accepted, mapOf("status" to "accepted"))
         }
@@ -1092,15 +1107,7 @@ fun Route.conversationRoutes(
                 catalog = cached,
                 revision = conversation.revision,
                 effectiveProfileMode = if (cli?.agentId == CliAgent.AGY) chatService.resolveCliProfileMode(conversation) else null,
-                canEditAgyHistory = cli?.agentId == CliAgent.AGY && try {
-                    chatService.canEditAgyHistory(id)
-                } catch (cancelled: kotlinx.coroutines.CancellationException) {
-                    throw cancelled
-                } catch (_: Exception) {
-                    false
-                },
-                agyHistoryCheckAvailable = cli?.localBinding != null && !cli.needsHistorySeed && !cli.historyLookup &&
-                    chatService.needsAgyHistoryCheck(conversation),
+                canEditAgyHistory = chatService.canEditAgyHistory(conversation),
                 compactSupported = cli?.agentId == CliAgent.AGY && runtime?.commands?.any { it.name == "compact" } == true &&
                     !cli.needsHistorySeed && chatService.buildAgyContextPreview(id)?.first?.runtimeAlignment?.configSyncStatus == "SYNCED",
             )
@@ -1131,10 +1138,10 @@ fun Route.conversationRoutes(
             chatService.initializeConversation(id)
             val cli = cliConversation(id).cliSession
             if (cli?.agentId != CliAgent.AGY || cli.acpSessionId != expected.toString() ||
-                cli.localBinding == null || cli.needsHistorySeed || cli.historyLookup
+                cli.localBinding == null
             ) throw ConflictException("CLI session changed")
             try {
-                if (!chatService.resolveAgyRevisionSupport(id)) throw ConflictException("Unsupported Antigravity version")
+                if (!chatService.canEditAgyHistory(cliConversation(id))) throw ConflictException("CLI session changed")
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 throw cancelled
             } catch (_: Exception) {

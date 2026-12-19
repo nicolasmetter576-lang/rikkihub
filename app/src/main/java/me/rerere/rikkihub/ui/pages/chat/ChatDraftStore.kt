@@ -76,8 +76,10 @@ internal class ChatDraft(scope: CoroutineScope, val owner: Owner) {
     var deleted = false
     val main = ChatInputState()
 
-    class HistoryEdit(val nodeId: Uuid, val sessionId: String, messageId: Uuid, text: String) {
-        val input = ChatInputState(agyHistoryEditor = true).apply {
+    class HistoryEdit(val nodeId: Uuid, val sessionId: String?, messageId: Uuid, text: String) {
+        val input = ChatInputState(
+            agyHistoryLabel = if (sessionId == null) R.string.history_edit_local else R.string.history_edit_body,
+        ).apply {
             editingMessage = messageId
             setContents(listOf(UIMessagePart.Text(text)))
         }

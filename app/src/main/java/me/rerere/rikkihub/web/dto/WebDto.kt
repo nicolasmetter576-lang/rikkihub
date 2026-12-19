@@ -54,6 +54,7 @@ data class EditMessageRequest(
     val revokeAffectedCheckpoints: Boolean = false,
     val expectedNodeId: String? = null,
     val expectedAgySessionId: String? = null,
+    val expectedAffectedCheckpoints: List<String>? = null,
 )
 
 @Serializable
@@ -66,6 +67,8 @@ data class SelectMessageNodeRequest(
     val selectIndex: Int,
     val expectedCurrentId: String? = null,
     val expectedTargetId: String? = null,
+    val revokeAffectedCheckpoints: Boolean = false,
+    val expectedAffectedCheckpoints: List<String>? = null,
 )
 
 @Serializable
@@ -336,6 +339,7 @@ data class MessageDto(
     val companionRevision: me.rerere.rikkihub.data.board.CompanionRevision? = null,
     val hasCodexDetails: Boolean = false,
     val cliHistoryStatus: String? = null,
+    val isSynthetic: Boolean = false,
 )
 
 @Serializable
@@ -590,4 +594,5 @@ fun UIMessage.toDto() = MessageDto(
     companionRevision = me.rerere.rikkihub.data.board.CompanionRevision.of(this),
     hasCodexDetails = codex != null,
     cliHistoryStatus = cliHistoryStatus,
+    isSynthetic = isSynthetic,
 )

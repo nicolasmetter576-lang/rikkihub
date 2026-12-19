@@ -9,6 +9,7 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.cli.CliInput
 import me.rerere.rikkihub.data.model.CollaborationMode
 import me.rerere.rikkihub.service.MessageQueue
@@ -29,6 +30,7 @@ class TabletDraftTest {
         val edit = ChatDraft.HistoryEdit(Uuid.random(), "session", message, "Visible reply")
         draft.editHistory(edit)
         assertSame(edit.input, draft.activeInput)
+        assertEquals(R.string.history_edit_body, draft.activeInput.agyHistoryLabel)
         assertEquals(message, draft.activeInput.editingMessage)
         assertNull(draft.activeInput.editingReasoning)
         assertEquals(listOf(UIMessagePart.Text("Visible reply")), draft.activeInput.getContents())
@@ -42,6 +44,21 @@ class TabletDraftTest {
         assertNull(draft.historyEdit)
         assertSame(draft.main, draft.activeInput)
         assertEquals(original, draft.activeInput.getContents())
+    }
+
+    @Test fun localAgyEditsKeepCommandLikeTextLiteralAndOrdinaryDraftSeparate() = runBlocking {
+        val draft = ChatDraft(this, ChatDraft.Owner(Uuid.random(), Uuid.random(), 2))
+        draft.main.setMessageText("Unsent")
+        for (value in listOf("!别开门", "/restart", "  /compact", "/续写")) {
+            draft.editHistory(ChatDraft.HistoryEdit(Uuid.random(), null, Uuid.random(), "body"))
+            assertTrue(draft.activeInput.agyHistoryEditor)
+            assertEquals(R.string.history_edit_local, draft.activeInput.agyHistoryLabel)
+            draft.activeInput.setMessageText(value)
+            assertEquals(listOf(UIMessagePart.Text(value)), draft.activeInput.getContents())
+            draft.activeInput.clearInput()
+            assertSame(draft.main, draft.activeInput)
+            assertEquals("Unsent", draft.main.textContent.text.toString())
+        }
     }
 
     @Test fun roleDraftsAndDirectAttachmentsRemainSeparate() = runBlocking {

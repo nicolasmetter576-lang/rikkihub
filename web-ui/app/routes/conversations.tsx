@@ -97,7 +97,7 @@ import {
   cliCompactInput,
   cliExpectations,
   isFreehandAgy,
-  isAgyHistoryText,
+  isAgyLocalCommand,
   selectsFreehand,
   parseCliInput,
   cliOptionGroups,
@@ -196,7 +196,7 @@ interface EditingSession {
     nodeId: string;
     assistantId: string;
     generation: number;
-    sessionId: string;
+    sessionId: string | null;
   };
   conversationId: string;
   key: string;
@@ -1433,7 +1433,8 @@ const ConversationTimeline = React.memo(
                       loading={isGenerating && index === selectedNodeMessages.length - 1}
                       isLastMessage={index === selectedNodeMessages.length - 1}
                       isCliSession={isCliSession}
-                      canEditAgyHistory={canEditAgyHistory && !isGenerating && !revisionBusy && !awaitingApproval}
+                      canEditAgyHistory={canEditAgyHistory && !isGenerating && !revisionBusy && !awaitingApproval &&
+                        !isAgyLocalCommand(message, selectedNodeMessages[index + 1]?.message)}
                       assistant={assistant}
                       model={model}
                       translating={translatingIds.has(message.id)}
@@ -1929,6 +1930,7 @@ function ConversationsPageInner() {
     messageId: string;
     parts: ReturnType<typeof stripEditDraftMetadata>;
     affectedCount: number;
+    affectedIds: string[];
   } | null>(null);
   const [pendingStaleDelete, setPendingStaleDelete] = React.useState<{
     messageId: string;
@@ -2192,6 +2194,20 @@ function ConversationsPageInner() {
     [activeId, compressRunning, t],
   );
 
+  const checkAgyHistory = React.useCallback(async (sessionId: string) => {
+    const check = ++historyCheck.current;
+    const verified = await api.post<CliRuntimeSnapshot>(
+      `conversations/${activeId}/cli/history-check`, { expectedAgySessionId: sessionId }, { retry: 0 },
+    ).catch(() => null);
+    if (check !== historyCheck.current || activeCli.current !== activeId) return null;
+    if (!verified || verified.conversationId !== activeId || verified.agentId !== "builtin:agy" ||
+        !verified.canEditAgyHistory) return false;
+    await queryClient.cancelQueries({ queryKey: runtimeKey, exact: true });
+    if (check !== historyCheck.current || activeCli.current !== activeId) return null;
+    queryClient.setQueryData(runtimeKey, verified);
+    return true;
+  }, [activeId, queryClient, runtimeKey]);
+
   const handleSelectBranch = React.useCallback(
     async (nodeId: string, selectIndex: number, expected?: { expectedCurrentId: string; expectedTargetId: string }) => {
       if (!activeId) return;
@@ -2199,11 +2215,33 @@ function ConversationsPageInner() {
         toast.info(t("conversations.cli.edit_finish_first"));
         return;
       }
-      await api.post<{ status: string }>(`conversations/${activeId}/nodes/${nodeId}/select`, {
-        selectIndex, ...expected,
-      }, expected ? { retry: 0 } : undefined);
+      let revoke;
+      if (expected && detail?.id === activeId && detail.cliSession?.agentId === "builtin:agy") {
+        const affected = affectedCheckpointsForMessage(detail.messages, expected.expectedCurrentId);
+        if (affected.length > 0) {
+          const sessionId = detail.cliSession.acpSessionId;
+          const supported = canEditAgyHistory || (mayCheckAgyHistory && sessionId
+            ? await checkAgyHistory(sessionId) : false);
+          if (supported === null) return;
+          if (supported) {
+            const ids = affected.map(item => item.messages[item.selectIndex].id);
+            if (!window.confirm(t("conversations.cli.select_revoke", { count: ids.length }))) return;
+            revoke = { revokeAffectedCheckpoints: true, expectedAffectedCheckpoints: ids };
+          }
+        }
+      }
+      const path = `conversations/${activeId}/nodes/${nodeId}/select`;
+      try {
+        await api.post<{ status: string }>(path, { selectIndex, ...expected, ...revoke }, expected ? { retry: 0 } : undefined);
+      } catch (error) {
+        if (!expected || revoke || !(error instanceof ApiError) || error.errorCode !== "AGY_NATIVE_SUMMARY") throw error;
+        if (!window.confirm(t("conversations.cli.edit_revoke"))) return;
+        await api.post(path, {
+          selectIndex, ...expected, revokeAffectedCheckpoints: true, expectedAffectedCheckpoints: [],
+        }, { retry: 0 });
+      }
     },
-    [activeId, historyEditor, t],
+    [activeId, canEditAgyHistory, checkAgyHistory, detail, historyEditor, mayCheckAgyHistory, t],
   );
 
   const deleteBlocked = Boolean(detail?.isGenerating);
@@ -2331,26 +2369,20 @@ function ConversationsPageInner() {
           return;
         }
         const node = detail?.messages.find(node => node.messages[node.selectIndex]?.id === message.id);
-        const sessionId = detail?.cliSession?.acpSessionId;
+        const sessionId = detail?.cliSession?.acpSessionId ?? null;
         const text = agyEditableBody(message);
-        if (detail?.id !== activeId || !node || !sessionId || text === null) {
+        if (detail?.id !== activeId || !detail.cliSession || !node || text === null) {
           toast.error(t("conversations.cli.edit_unavailable"));
           return;
         }
-        const check = ++historyCheck.current;
         if (!canEditAgyHistory) {
-          if (!mayCheckAgyHistory) return;
-          const verified = await api.post<CliRuntimeSnapshot>(
-            `conversations/${activeId}/cli/history-check`, { expectedAgySessionId: sessionId }, { retry: 0 },
-          ).catch(() => null);
-          if (check !== historyCheck.current || activeCli.current !== activeId) return;
-          if (verified?.conversationId !== activeId || verified.agentId !== "builtin:agy" || !verified.canEditAgyHistory) {
+          if (!sessionId || !mayCheckAgyHistory) return;
+          const supported = await checkAgyHistory(sessionId);
+          if (supported === null) return;
+          if (!supported) {
             toast.error(t("conversations.cli.edit_unavailable"));
             return;
           }
-          await queryClient.cancelQueries({ queryKey: runtimeKey, exact: true });
-          if (check !== historyCheck.current || activeCli.current !== activeId) return;
-          queryClient.setQueryData(runtimeKey, verified);
         }
         const key = "edit-" + uuidv4();
         useChatInputStore.getState().setText(key, text);
@@ -2378,7 +2410,7 @@ function ConversationsPageInner() {
         textPartIndex: draft.textPartIndex,
       });
     },
-    [activeId, canEditAgyHistory, detail, isCliSession, mayCheckAgyHistory, queryClient, retained, runtimeKey, t],
+    [activeId, canEditAgyHistory, checkAgyHistory, detail, isCliSession, mayCheckAgyHistory, retained, t],
   );
 
   const handleCancelEdit = React.useCallback(() => {
@@ -2394,6 +2426,7 @@ function ConversationsPageInner() {
       messageId: string,
       strippedParts: ReturnType<typeof stripEditDraftMetadata>,
       revokeAffectedCheckpoints = false,
+      expectedAffectedCheckpoints?: string[],
     ) => {
       if (!activeId || !editingSession || editingSession.conversationId !== activeId ||
           editingSession.messageId !== messageId) throw new Error(t("conversations.cli.picker_changed"));
@@ -2402,13 +2435,13 @@ function ConversationsPageInner() {
         const node = detail?.messages.find(item => item.id === target.nodeId);
         const original = node?.messages[node.selectIndex];
         if (!canEditAgyHistory || detail?.id !== activeId || detail.assistantId !== target.assistantId ||
-            (detail.generation ?? 0) !== target.generation || target.sessionId !== detail.cliSession?.acpSessionId ||
+            (detail.generation ?? 0) !== target.generation || !detail.cliSession ||
+            target.sessionId !== (detail.cliSession.acpSessionId ?? null) ||
             !original || original.id !== messageId || agyEditableBody(original) === null) {
           throw new Error(t("conversations.cli.picker_changed"));
         }
         const part = strippedParts[0];
-        if (strippedParts.length !== 1 || part.type !== "text" || !part.text.trim() ||
-            (original.role === "USER" && !isAgyHistoryText(part.text))) {
+        if (strippedParts.length !== 1 || part.type !== "text" || !part.text.trim()) {
           throw new Error(t("conversations.cli.edit_text_only"));
         }
         const key = editingSession.key;
@@ -2423,10 +2456,15 @@ function ConversationsPageInner() {
               revokeAffectedCheckpoints,
               expectedNodeId: target.nodeId,
               expectedAgySessionId: target.sessionId,
+              ...(expectedAffectedCheckpoints ? { expectedAffectedCheckpoints } : {}),
             },
             { retry: 0 },
           );
-        } catch {
+        } catch (error) {
+          if (!revokeAffectedCheckpoints && (error as ApiError)?.errorCode === "AGY_NATIVE_SUMMARY") {
+            setPendingStaleEdit({ messageId, parts: strippedParts, affectedCount: 1, affectedIds: [] });
+            return;
+          }
           throw new Error(t("conversations.cli.edit_failed"));
         } finally {
           savingHistory.current.delete(key);
@@ -2464,6 +2502,7 @@ function ConversationsPageInner() {
         messageId: editingSession.messageId,
         parts: stripped,
         affectedCount: affected.length,
+        affectedIds: affected.map(item => item.messages[item.selectIndex].id),
       });
       return;
     }
@@ -3338,7 +3377,7 @@ function ConversationsPageInner() {
                   if (!pendingStaleEdit) return;
                   const current = pendingStaleEdit;
                   setStaleActionBusy(true);
-                  void commitEditedMessage(current.messageId, current.parts, true)
+                  void commitEditedMessage(current.messageId, current.parts, true, current.affectedIds)
                     .then(() => setPendingStaleEdit(pending => pending === current ? null : pending))
                     .catch((error) => toast.error(error instanceof Error ? error.message : String(error)))
                     .finally(() => setStaleActionBusy(false));

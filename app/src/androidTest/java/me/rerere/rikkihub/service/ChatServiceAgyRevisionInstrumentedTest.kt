@@ -95,18 +95,18 @@ class ChatServiceAgyRevisionInstrumentedTest {
             )
             val cli = ConversationCliSession(
                 agentId = CliAgent.AGY, acpSessionId = sid, profileMode = AgyProfileMode.RAW_AGY,
-                hostKey = workspace.id, agyVersion = AgyRevisionStore.VERSION,
+                hostKey = workspace.id, agyVersion = "1.6.1",
                 historyFingerprint = CliPrompts.historyFingerprint(conversation.currentMessages),
                 localBinding = chat.localAgyBinding(conversation, workspace.id, sid),
             )
             repo.insertConversation(conversation.copy(cliSession = cli))
             chat.initializeConversation(id)
             val current = chat.getConversationFlow(id).value
-            assertTrue(chat.canEditAgyHistory(id))
-            assertFalse(chat.needsAgyHistoryCheck(current))
-            assertTrue(chat.needsAgyHistoryCheck(current.copy(cliSession = cli.copy(agyVersion = null))))
-            assertTrue(chat.needsAgyHistoryCheck(current.copy(cliSession = cli.copy(agyVersion = "1.5.30"))))
-            assertFalse(chat.needsAgyHistoryCheck(current.copy(cliSession = cli.copy(acpSessionId = null))))
+            assertTrue(chat.canEditAgyHistory(current))
+            for (version in listOf(null, "1.5.30", "1.6.0", "1.6.1", "2.0.0-pre")) {
+                assertTrue(chat.usesAgyRevision(current.copy(cliSession = cli.copy(agyVersion = version))))
+            }
+            assertTrue(chat.usesAgyRevision(current.copy(cliSession = cli.copy(acpSessionId = null))))
             assertEquals(sid, current.cliSession?.acpSessionId)
             assertNotEquals(cli.localBinding, chat.localAgyBinding(current.copy(generation = current.generation + 1), workspace.id, sid))
             assertNotEquals(cli.localBinding, chat.localAgyBinding(current, workspace.id, Uuid.random().toString()))
@@ -117,7 +117,7 @@ class ChatServiceAgyRevisionInstrumentedTest {
     private suspend fun edit(source: Conversation, index: Int, text: String) {
         val node = source.messageNodes[index]
         chat.editMessage(source.id, node.currentMessage.id, listOf(UIMessagePart.Text(text)),
-            failIfMissing = true, expectedNodeId = node.id)
+            failIfMissing = true, expectedNodeId = node.id, expectedAgySessionId = source.cliSession?.acpSessionId)
     }
 
     private suspend fun read(source: Conversation, expected: List<String>): Conversation {
@@ -149,6 +149,9 @@ class ChatServiceAgyRevisionInstrumentedTest {
         }
     }
 
+    private fun replay(root: File, sid: String) =
+        AgyRevisionStore.Replay.mixed(AgyHistoryRewriter.mixedReplay(root, sid)).text
+
     private fun verifyWindow(root: File, sid: String, start: Int) {
         val trajectory = Uuid.random().toString()
         val complete = original + listOf("第一问", "第一答", "第二问", "第二答", "第三问", "第三答")
@@ -166,12 +169,12 @@ class ChatServiceAgyRevisionInstrumentedTest {
         val incorrect = entries.toMutableList().apply { this[lastIndex] = AgyHistoryRewriter.Entry(true, "不同的末答") }
         for (bad in listOf(entries.dropLast(1), entries.dropLast(2), incorrect)) {
             assertTrue(runCatching { window.merge(full, active, sid, bad) }.isFailure)
-            assertEquals(expected.take(original.size), AgyHistoryRewriter.replay(full, sid))
+            assertEquals(expected.take(original.size), replay(full, sid))
         }
         window.merge(full, active, sid, entries)
-        assertEquals(expected, AgyHistoryRewriter.replay(full, sid))
+        assertEquals(expected, replay(full, sid))
         AgyHistoryRewriter.rewrite(full, sid, entries, start + 4)
-        assertEquals(expected.drop(start + 4), AgyHistoryRewriter.replay(full, sid))
+        assertEquals(expected.drop(start + 4), replay(full, sid))
     }
 
     @Test(timeout = 60_000)
@@ -208,16 +211,16 @@ class ChatServiceAgyRevisionInstrumentedTest {
             seed(active, sid, false, trajectory, complete, start, attempts, interrupted)
             val originalLog = active.resolve("brain/$sid/.system_generated/logs/transcript_full.jsonl")
             val bytes = originalLog.readBytes()
-            val valid = name in setOf("single", "multiple", "interrupted")
+            val valid = name != "inside-prefix"
             val merged = runCatching { window.merge(full, active, sid, entries) }
             if (valid) merged.getOrThrow()
             assertEquals(name, valid, merged.isSuccess)
             assertTrue(name, originalLog.readBytes().contentEquals(bytes))
-            assertEquals(name, if (valid) expected else expected.take(original.size), AgyHistoryRewriter.replay(full, sid))
+            assertEquals(name, if (valid) expected else expected.take(original.size), replay(full, sid))
             if (valid) {
                 val changed = entries.mapIndexed { i, e -> if (i == 7) e.copy(after = "灯塔") else e }
                 AgyHistoryRewriter.rewrite(full, sid, changed, start + 3)
-                assertEquals(name, changed.drop(start + 3).map { it.assistant to it.after }, AgyHistoryRewriter.replay(full, sid))
+                assertEquals(name, changed.drop(start + 3).map { it.assistant to it.after }, replay(full, sid))
             }
         }
     }
@@ -277,13 +280,13 @@ class ChatServiceAgyRevisionInstrumentedTest {
         val prior = selected.dropLast(1).map { it.assistant to it.before }
         fun reject(name: String) {
             assertNull(name, local.completedReply(id, pending, selected))
-            assertTrue(name, runCatching { local.deliveryHistory(id, pending, prior, cursor) }.isFailure)
+            assertTrue(name, runCatching { local.deliveryHistory(id, pending, cursor) }.isFailure)
         }
         for (interrupted in listOf(false, true)) {
             for (count in 1..3) {
                 install(original.take(4), mapOf(3 to (1..count).toList()), interrupted)
                 assertEquals(original[3], local.completedReply(id, pending, selected))
-                val (before, after) = local.deliveryHistory(id, pending, prior, cursor)
+                val (before, after) = local.deliveryHistory(id, pending, cursor)
                 assertEquals(prior, before)
                 assertEquals(prior + listOf(false to original[2], true to original[3]), after)
                 assertEquals(prior, local.verifyReplayPrefix(revision, sid, checkNotNull(pending.agyRevisionProof)))
@@ -313,12 +316,13 @@ class ChatServiceAgyRevisionInstrumentedTest {
                 file.writeText(changed)
                 logs.resolve("chunks/$tag/00000000.jsonl").writeText(changed)
             }
-            reject(name)
+            if (name == "error-mismatch") assertEquals(original[3], local.completedReply(id, pending, selected))
+            else reject(name)
         }
         install(original.take(4), mapOf(3 to listOf(2)), true)
-        reject("numbering")
+        assertEquals(original[3], local.completedReply(id, pending, selected))
         install(original.take(4), mapOf(3 to listOf(1, 3)), false)
-        reject("gap")
+        assertEquals(original[3], local.completedReply(id, pending, selected))
     }
 
     @Test(timeout = 60_000)
@@ -341,7 +345,7 @@ class ChatServiceAgyRevisionInstrumentedTest {
             val checked = AgyHistoryRewriter.withCopy(data, sid, SQLiteDatabase.OPEN_READONLY) { copy ->
                 val privateFile = File(copy.db.path).canonicalFile
                 assertNotEquals(database.canonicalFile, privateFile)
-                assertEquals(expected, copy.replay().map { it.second })
+                assertEquals(expected, AgyRevisionStore.Replay.mixed(copy.steps()).text.map { it.second })
                 privateFile
             }
             assertFalse(checked.exists())
@@ -414,17 +418,37 @@ class ChatServiceAgyRevisionInstrumentedTest {
     }
 
     @Test(timeout = 60_000)
+    fun editingDialogueThatLooksLikeACommandKeepsTheTextAndTheSameSession() = runBlocking {
+        fixture { source, _ ->
+            val texts = original.toMutableList()
+            var current = source
+            for (replacement in listOf("!别开门", "/续写", "/compact")) {
+                edit(current, 2, replacement)
+                texts[2] = replacement
+                current = read(source, texts)
+                assertTrue(current.currentMessages[2].literalInput)
+            }
+            val node = current.messageNodes[2]
+            val conflict = runCatching {
+                chat.editMessage(source.id, node.currentMessage.id, listOf(UIMessagePart.Text("不能覆盖")),
+                    expectedNodeId = node.id, expectedAgySessionId = Uuid.random().toString())
+            }.exceptionOrNull()
+            assertTrue(conflict is MutationConflictException)
+            read(source, texts)
+        }
+    }
+
+    @Test(timeout = 60_000)
     fun invalidInputAndInconsistentNativeFilesPreserveBothHistories() = runBlocking {
         fixture { source, _ ->
             val before = checkNotNull(repo.getConversationById(source.id, seedBaseline = false))
             val node = source.messageNodes[2]
             for (parts in listOf(
-                listOf(UIMessagePart.Text("/compact")), listOf(UIMessagePart.Text("!echo")),
                 listOf(UIMessagePart.Text("x"), UIMessagePart.Text("y")),
                 listOf(UIMessagePart.Image("unused")),
             )) {
                 val error = runCatching {
-                    chat.editMessage(source.id, node.currentMessage.id, parts, expectedNodeId = node.id)
+                    chat.editMessage(source.id, node.currentMessage.id, parts, expectedNodeId = node.id, expectedAgySessionId = source.cliSession?.acpSessionId)
                 }.exceptionOrNull()
                 assertTrue(error is MutationConflictException)
             }
@@ -434,18 +458,9 @@ class ChatServiceAgyRevisionInstrumentedTest {
             val cli = checkNotNull(good.cliSession)
             val data = AgyProfileStore.cliDataDir(store.linux(source.id, cli))
             val chunk = data.resolve("brain/${cli.acpSessionId}/.system_generated/logs/chunks/transcript_full/00000000.jsonl")
-            val originalBytes = chunk.readBytes()
             chunk.appendText("incomplete")
-            try {
-                assertTrue(runCatching { edit(good, 3, "不应发布") }.exceptionOrNull() is MutationConflictException)
-                val stored = checkNotNull(repo.getConversationById(source.id, false))
-                assertEquals(good.revision, stored.revision)
-                assertEquals(good.cliSession, stored.cliSession)
-                assertEquals(good.currentMessages.map { it.id }, stored.currentMessages.map { it.id })
-                assertEquals(good.cliSession, chat.getConversationFlow(source.id).value.cliSession)
-            } finally {
-                chunk.writeBytes(originalBytes)
-            }
+            edit(good, 3, "正常保留")
+            read(source, original.toMutableList().apply { this[2] = "水色橙黄"; this[3] = "正常保留" })
             assertTrue(runCatching { edit(source, 2, "过时请求") }.exceptionOrNull() is MutationConflictException)
             assertTrue(runCatching { chat.deleteMessage(source.id, source.currentMessages.last().id) }
                 .exceptionOrNull() is MutationConflictException)
@@ -621,7 +636,7 @@ class ChatServiceAgyRevisionInstrumentedTest {
                 connection.execSQL("INSERT INTO steps VALUES(?,?,3,0,0,NULL,NULL,NULL,NULL,?,?)", arrayOf(index, kind, metadata, payload))
                 if (!user) {
                     connection.execSQL("INSERT INTO executor_metadata VALUES(?,?)", arrayOf(turn, number(3, index) + text(9, execution)))
-                    val request = if (interrupted) number(3, 1532) else text(2, body)
+                    val request = if (interrupted) number(3, 1532) else field(2, text(3, body))
                     val gen = field(1, request) + field(2, AgyProto.varint(index)) + text(4, execution)
                     connection.execSQL("INSERT INTO gen_metadata VALUES(?,?,?)", arrayOf(turn + failedGenerations, gen, gen.size))
                 }

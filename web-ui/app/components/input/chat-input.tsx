@@ -989,7 +989,11 @@ function ChatInputInner({
           ) : null}
           {isEditing ? (
             <div className="flex items-center justify-between rounded-xl border border-primary/30 bg-primary/5 px-3 py-2 text-xs">
-              <span className="text-primary">{t("chat.editing_tip")}</span>
+              <span className="text-primary">
+                {cliAgentId === "builtin:agy"
+                  ? t(conversation?.cliSession?.acpSessionId ? "chat.editing_agy" : "chat.editing_local")
+                  : t("chat.editing_tip")}
+              </span>
               <Button
                 type="button"
                 variant="ghost"

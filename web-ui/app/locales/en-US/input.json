@@ -135,6 +135,8 @@
     "draft_conflict": "Message sent. The new chat already has a draft. Open it from the chat list to view it.",
     "drop_to_upload": "Drop files here to upload",
     "editing_tip": "Editing message, sending will create a new branch",
+    "editing_agy": "Editing text · Attachments and tool records stay unchanged",
+    "editing_local": "Editing the local chat only · No connection to the original device",
     "cancel_edit": "Cancel Edit",
     "delete_attachment_failed": "Failed to delete attachment",
     "remove_attachment": "Remove attachment {{name}}",

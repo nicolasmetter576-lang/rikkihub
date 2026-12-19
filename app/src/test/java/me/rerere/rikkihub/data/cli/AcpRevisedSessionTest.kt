@@ -377,6 +377,105 @@ class AcpRevisedSessionTest {
         }
     })
 
+    @Test fun historicalToolsAndMediaDoNotGrantExecutionOrChangeTheTextBeingVerified() = runBlocking {
+        val agent = fixture()
+        val session = agent.session(scope)
+        session.initialize()
+        for (variant in listOf("extra", "missing", "changed", "ordinary", "future")) {
+            val opening = scope.async { runCatching { session.openRevised("same", "/workspace", empty, meta, expected) } }
+            val frame = agent.load()
+            agent.chunk(expected.first().second)
+            agent.send(buildJsonObject {
+                put("jsonrpc", "2.0")
+                put("method", "session/update")
+                putJsonObject("params") {
+                    put("sessionId", "same")
+                    putJsonObject("update") {
+                        put("sessionUpdate", "user_message_chunk")
+                        putJsonObject("content") {
+                            put("type", "resource_link")
+                            put("uri", "file:///workspace/outline.txt")
+                        }
+                    }
+                }
+            })
+            agent.tool("tool_call")
+            agent.tool("tool_call_update")
+            if (variant == "future") agent.tool("another_event")
+            if (variant != "missing") agent.chunk(if (variant == "changed") "stale" else expected.last().second, true)
+            if (variant == "extra") agent.chunk("unexpected", true)
+            agent.finish(frame)
+            val result = withTimeout(5_000L) { opening.await() }
+            assertEquals(variant, variant in setOf("ordinary", "future"), result.isSuccess)
+            if (result.isSuccess) session.closeSession("same")
+            assertTrue(agent.received.isEmpty())
+        }
+    }
+
+    @Test fun aVisibleTransportNoticeAndASilentRetryDoNotDisplaceTheNextSelectedTurn() = runBlocking {
+        fun field(n: Int, bytes: ByteArray) =
+            AgyProto.varint(n * 8 + 2) + AgyProto.varint(bytes.size) + bytes
+        fun step(i: Int, kind: Int, data: ByteArray) =
+            AgyHistoryRewriter.Step(i, kind, JsonObject(emptyMap()), AgyProto(data))
+        fun part(text: String) = field(3, field(1, text.encodeToByteArray()))
+        val history = AgyRevisionStore.Replay.mixed(listOf(
+            step(0, 14, field(19, part("第一问"))),
+            step(1, 17, field(24, field(3, field(1, "网络中断".encodeToByteArray())))),
+            step(2, 14, field(19, part("!别开门") + part("[File: notes]"))),
+            step(3, 17, field(24, field(3, field(2, "EOF".encodeToByteArray())))),
+            step(4, 15, field(20, field(1, "选中的回答".encodeToByteArray()))),
+        ))
+        val agent = fixture()
+        val session = agent.session(scope)
+        session.initialize()
+        for (notice in listOf(null, "step-1", "step-4", "step-7")) {
+            val opening = scope.async { runCatching { session.openRevised("same", "/workspace", empty, meta, history) } }
+            val frame = agent.load()
+            agent.chunk("第一问")
+            if (notice != null) agent.chunk("\n⚠ network unavailable\n", true, step = notice)
+            agent.chunk("!别开门")
+            agent.chunk("[File: notes]")
+            agent.chunk("选中的回答", true, step = "step-4")
+            agent.finish(frame)
+            val result = withTimeout(5_000L) { opening.await() }
+            assertEquals(notice, notice == null || notice == "step-1", result.isSuccess)
+            if (result.isSuccess) session.closeSession("same")
+            assertTrue(agent.received.isEmpty())
+        }
+    }
+
+    @Test fun anImageOnlyFollowupCanOnlyResumeItsOwnAnswerWhenTheUserChunkIsOmitted() = runBlocking {
+        fun field(n: Int, bytes: ByteArray) =
+            AgyProto.varint(n * 8 + 2) + AgyProto.varint(bytes.size) + bytes
+        fun text(n: Int, value: String) = field(n, value.encodeToByteArray())
+        val steps = listOf(
+            14 to field(19, field(3, text(1, "question"))),
+            15 to field(20, text(1, "first")),
+            14 to field(19, field(9, byteArrayOf(8, 1))),
+            15 to field(20, text(1, "after image")),
+        ).mapIndexed { i, (kind, data) ->
+            AgyHistoryRewriter.Step(i, kind, JsonObject(emptyMap()), AgyProto(data))
+        }
+        val history = AgyRevisionStore.Replay.mixed(steps, physical = 2)
+        val agent = fixture()
+        val session = agent.session(scope)
+        session.initialize()
+        for (answer in listOf(null, "stale continuation", "\n\nafter image")) {
+            val opening = scope.async { runCatching {
+                session.openRevised("same", "/workspace", empty, meta, history, allowAdditional = true)
+            } }
+            val frame = agent.load()
+            agent.chunk("question")
+            agent.chunk("first", true)
+            if (answer != null) agent.chunk(answer, true, step = "step-3")
+            agent.finish(frame)
+            val result = withTimeout(5_000L) { opening.await() }
+            assertEquals(answer == "\n\nafter image", result.isSuccess)
+            if (result.isSuccess) session.closeSession("same")
+            assertTrue(agent.received.isEmpty())
+        }
+    }
+
     @Test fun additionalTurnsCannotReplaceOrExtendAnySealedMessage() = runBlocking {
         val agent = fixture()
         val session = agent.session(scope)
@@ -409,7 +508,7 @@ class AcpRevisedSessionTest {
             }
             agent.finish(frame)
             val result = withTimeout(5_000L) { opening.await() }
-            assertEquals(variant, variant in setOf("appended", "multiple"), result.isSuccess)
+            assertEquals(variant, variant in setOf("appended", "multiple", "tool-in-prefix", "before-prompt"), result.isSuccess)
             assertEquals(variant, result.isSuccess, session.channel("same")?.isOpen == true)
             if (result.isSuccess) session.closeSession("same")
             assertTrue(agent.received.isEmpty())
@@ -423,7 +522,7 @@ class AcpRevisedSessionTest {
         val awaitingCatalog = CompletableDeferred<Unit>()
         val blocker = CompletableDeferred<Unit>()
         val loading = scope.async {
-            session.openRevised("same", "/workspace", empty, meta, expected) {
+            session.openRevised("same", "/workspace", empty, meta, AgyRevisionStore.Replay.plain(expected)) {
                 awaitingCatalog.complete(Unit)
                 blocker.await()
             }
@@ -440,11 +539,22 @@ class AcpRevisedSessionTest {
         assertTrue(agent.received.isEmpty())
     }
 
-    @Test fun unsupportedClientsDoNotReceiveAnyOpenRequest() = runBlocking {
-        for (agent in listOf(fixture("1.5.31"), fixture(load = false), fixture("1.6.1"))) {
+    @Test fun loadingDependsOnTheSessionCapabilityAndReplayInsteadOfTheVersionLabel() = runBlocking {
+        val unavailable = fixture(load = false)
+        val blocked = unavailable.session(scope)
+        blocked.initialize()
+        assertTrue(runCatching { blocked.openRevised("same", "/workspace", empty, meta, expected) }.isFailure)
+        assertTrue(unavailable.received.isEmpty())
+        for (version in listOf("1.5.31", "1.6.1", "preview")) {
+            val agent = fixture(version)
             val session = agent.session(scope)
             session.initialize()
-            assertTrue(runCatching { session.openRevised("same", "/workspace", empty, meta, expected) }.isFailure)
+            val opening = scope.async { session.openRevised("same", "/workspace", empty, meta, expected) }
+            val frame = agent.load()
+            agent.chunk(expected[0].second)
+            agent.chunk(expected[1].second, true)
+            agent.finish(frame)
+            assertEquals(AcpOpenResult.Resumed("same"), withTimeout(5_000L) { opening.await() }.result)
             assertTrue(agent.received.isEmpty())
         }
     }
@@ -500,7 +610,7 @@ class AcpRevisedSessionTest {
             for (bad in invalid) {
                 bridge.updateTurnContext(bad)
                 assertTrue(runCatching {
-                    withTimeout(1_000L) { bridge.openRevisedMcp(session, "same", "/workspace", meta, expected) }
+                    withTimeout(1_000L) { bridge.openRevisedMcp(session, "same", "/workspace", meta, AgyRevisionStore.Replay.plain(expected)) }
                 }.isFailure)
                 assertTrue(agent.received.isEmpty())
             }
@@ -510,7 +620,7 @@ class AcpRevisedSessionTest {
                 tools["rk__echo"] = tool("string")
                 bridge.updateTurnContext(context)
                 val opening = scope.async { runCatching {
-                    bridge.openRevisedMcp(session, "same", "/workspace", meta, expected,
+                    bridge.openRevisedMcp(session, "same", "/workspace", meta, AgyRevisionStore.Replay.plain(expected),
                         allowAdditional = variant in setOf("stale-prefix", "missing-followup", "valid"))
                 } }
                 val frame = agent.load()

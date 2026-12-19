@@ -23,7 +23,11 @@ internal fun List<MessageNode>.withoutLocalCommands(): List<MessageNode> {
 }
 
 internal fun Conversation.cliHistoryMessages(): List<UIMessage> =
-    if (cliSession?.agentId == CliAgent.AGY) activeHistory() else currentMessages
+    when {
+        cliSession?.agentId != CliAgent.AGY -> currentMessages
+        cliSession.agyRevision == null -> activeHistory()
+        else -> copy(messageNodes = messageNodes.withoutLocalCommands()).activeHistory()
+    }
 
 /** The last complete exchange stays verbatim. Local terminal cards do not count as an agy turn. */
 internal fun Conversation.cliSummaryRange(): List<MessageNode> {

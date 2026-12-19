@@ -1,187 +1,147 @@
 package me.rerere.rikkihub.data.cli
 
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.longOrNull
-import java.io.ByteArrayOutputStream
 
+/** The native input contains both rendered text and an ordered list of text and opaque parts. */
 internal object AgyHistoryText {
-    private val inputFields = setOf(2, 3, 4, 12, 13, 18, 19)
-    private val userLog = setOf("step_index", "source", "type", "status", "created_at", "content")
-    private val answerLog = userLog + setOf("model", "input_tokens", "cache_read_tokens", "output_tokens", "thinking")
+    class Revision(val data: ByteArray, val logged: String)
 
-    class Revision(private val field: Int, val data: ByteArray, val logged: String) {
-        // Build the working step from verified fields only. The source envelope may
-        // carry opaque fields that do not belong to a user-selected text version.
-        fun step(metadata: ByteArray): ByteArray = ByteArrayOutputStream(metadata.size + data.size + 16).apply {
-            write(1 shl 3)
-            write(if (field == 20) 15 else 14)
-            write(4 shl 3)
-            write(3)
-            bytes(5, metadata)
-            bytes(field, data)
-        }.toByteArray()
+    fun replay(payload: AgyProto, assistant: Boolean, previousUser: AgyHistoryRewriter.Entry? = null): String {
+        if (assistant) return payload.message(20)?.text(1).orEmpty()
+        val message = requireNotNull(payload.message(19))
+        if (previousUser == null) return message.text(2).orEmpty()
+        val text = bodyParts(message.messages(3), previousUser)
+        locate(text.filterNotNull(), previousUser.before)
+        return previousUser.before
     }
 
-    private fun ByteArrayOutputStream.bytes(number: Int, value: ByteArray) {
-        write(AgyProto.varint((number shl 3) or 2))
-        write(AgyProto.varint(value.size))
-        write(value)
-    }
-
-    private const val PREFIX = "<USER_REQUEST>\n"
-    private const val SUFFIX = "\n</USER_REQUEST>\n<ADDITIONAL_METADATA>"
-
-    fun replay(
-        payload: AgyProto,
-        row: JsonObject,
-        assistant: Boolean,
-        appended: Boolean = false,
-        previousUser: String? = null,
-    ): String {
-        require(appended || "thinking" !in row)
-        val message = checkMessage(payload, row, assistant, publicVersion = appended)
-        if (assistant) {
-            if (appended) require(message.number(12) == 2L)
-            return requireNotNull(message.text(1))
+    // A file reference can also be a plain text block in ACP. Identify the user's
+    // actual spans by their saved order instead of trying to parse the file label.
+    private fun bodyParts(parts: List<AgyProto>, entry: AgyHistoryRewriter.Entry): List<String?> {
+        val text = parts.map { it.text(1) }
+        if (entry.originalTextParts.size < 2) return text
+        val result = MutableList<String?>(parts.size) { null }
+        var index = parts.lastIndex
+        for (span in entry.originalTextParts.asReversed()) {
+            while (index >= 0 && text[index] != span) index--
+            if (index < 0) return text
+            result[index--] = span
         }
-        val text = requireNotNull(message.text(2))
-        val parts = blocks(message)
-        require(text == parts.joinToString(""))
-        loggedBody(requireNotNull(row.str("content")), text)
-        if (previousUser == null) return text
-        val start = locate(text, parts, previousUser)
-        return text.substring(start, start + previousUser.length)
+        return result
     }
 
-    private fun checkMessage(
-        payload: AgyProto,
-        row: JsonObject,
-        assistant: Boolean,
-        publicVersion: Boolean,
-    ): AgyProto {
-        require((if (assistant) answerLog else userLog).containsAll(row.keys))
-        val field = if (assistant) 20 else 19
-        require(payload.number(1) == (if (assistant) 15L else 14L) && payload.number(4) == 3L)
-        val envelope = payload.fields()
-        val extended = assistant && 158 in envelope
-        require(envelope == if (extended) setOf(1, 4, 5, 158, 20) else setOf(1, 4, 5, field))
-        val message = requireNotNull(payload.message(field))
-        if (assistant) {
-            val fields = message.fields()
-            if (extended) {
-                // This 1.6.0 Neon text envelope has a distinct model number. Keep
-                // the check local to this exact shape, never infer it from the label.
-                if ("thinking" in row) {
-                    require(fields == setOf(1, 3, 6, 8, 11, 12, 14, 15))
-                    require(message.hasSingleNonEmptyField(3) && message.hasSingleNonEmptyField(11))
-                } else require(fields == setOf(1, 6, 8, 12, 14, 15))
-                require(row.str("source") == "MODEL" && row.str("type") == "PLANNER_RESPONSE" &&
-                    row.str("status") == "DONE")
-                require(payload.message(158) != null && message.message(6) != null && message.message(15) != null)
-            } else {
-                require(fields.all { it == 1 || it == 3 || it == 8 || it == 11 || it == 12 || it == 14 })
-                require((3 in fields) == ("thinking" in row) && (11 in fields) == (3 in fields))
-            }
-            if (14 in fields) {
-                require(publicVersion && message.hasSingleNonEmptyField(14) && message.number(12) == 2L)
-                val metadata = requireNotNull(payload.message(5))
-                val usage = requireNotNull(metadata.message(9))
-                val id = requireNotNull(usage.number(1))
-                require(metadata.number(11) == id)
-                if (extended) {
-                    require(id == 1532L && row.str("model") == "gemini-4-neon-high")
-                    require((row["input_tokens"] as? JsonPrimitive)?.longOrNull == (usage.number(2) ?: 0L))
-                    require((row["output_tokens"] as? JsonPrimitive)?.longOrNull == (usage.number(3) ?: 0L))
-                } else {
-                    val model = requireNotNull(AgyStepEvidence.model(id))
-                    require(model == row.str("model") && model.startsWith("gemini-"))
-                }
-            }
-            val logged = requireNotNull(row.str("content"))
-            require(message.text(1) == logged && message.text(8) == logged)
-        } else {
-            require(inputFields.containsAll(message.fields()))
+    private fun locate(parts: List<String>, body: String): Int {
+        require(body.isNotEmpty())
+        val text = parts.joinToString("")
+        if (text == body) return 0
+        val offsets = parts.runningFold(0) { offset, part -> offset + part.length }
+        // Context is prepended. Match the user's own block after any quotes in that context.
+        val block = parts.indexOfLast { it == body }
+        if (block >= 0) return offsets[block]
+        val boundaries = offsets.toSet()
+        var from = text.lastIndexOf(body)
+        while (from >= 0) {
+            val end = from + body.length
+            if ((from in boundaries || text.regionMatches(from - 2, "\n\n", 0, 2)) &&
+                (end in boundaries || text.startsWith("\n\n", end))) return from
+            from = text.lastIndexOf(body, from - 1)
         }
-        return message
+        throw IllegalArgumentException("The selected message has changed")
     }
 
-    private fun blocks(message: AgyProto) = message.messages(3).map {
-        require(it.fields() == setOf(1))
-        requireNotNull(it.text(1))
-    }
-
-    private fun locate(saved: String, blocks: List<String>, body: String): Int {
-        val start = saved.indexOf(body)
-        require(start >= 0 && start == saved.lastIndexOf(body))
-        val end = start + body.length
-        // ACP may split a command into multiple parts. Dice and board records can
-        // also wrap the same part with a separate paragraph on either side.
-        val boundaries = blocks.runningFold(0) { offset, block -> offset + block.length }
-        require(start in boundaries || saved.regionMatches(start - 2, "\n\n", 0, 2))
-        require(end in boundaries || saved.startsWith("\n\n", end))
-        return start
-    }
-
-    private fun displayed(value: String) = value.replace("\u200B", "").replace("\u2060", "")
-
-    private fun loggedBody(logged: String, saved: String) = when {
-        logged.startsWith(PREFIX + saved + SUFFIX) -> saved
-        logged.startsWith(PREFIX + displayed(saved) + SUFFIX) -> displayed(saved)
-        else -> throw IllegalArgumentException()
-    }
-
-    fun revise(
-        payload: AgyProto,
-        row: JsonObject,
-        entry: AgyHistoryRewriter.Entry,
-        excluded: Boolean,
-        publicVersion: Boolean = false,
-    ): Revision {
-        val message = checkMessage(payload, row, entry.assistant, publicVersion)
-        val logged = requireNotNull(row.str("content"))
+    fun revise(payload: AgyProto, row: JsonObject, entry: AgyHistoryRewriter.Entry): Revision {
         if (entry.assistant) {
-            require(logged == entry.before)
-            val text = if (excluded) "" else entry.after
-            val value = text.encodeToByteArray(throwOnInvalidSequence = true)
-            val data = if (14 in message.fields()) {
-                // A selected text version is a new ordinary text part. Never carry the
-                // original model's private reasoning or opaque text metadata into it.
-                ByteArrayOutputStream(value.size * 2 + 16).apply {
-                    bytes(1, value)
-                    bytes(8, value)
-                    write(12 shl 3)
-                    write(2)
-                }.toByteArray()
-            } else message.rewrite(1 to listOf(value), 8 to listOf(value), 3 to emptyList(), 11 to emptyList())
-            return Revision(20, data, text)
+            val answer = requireNotNull(payload.message(20))
+            require(answer.text(1) == entry.before)
+            val value = entry.after.encodeToByteArray(throwOnInvalidSequence = true)
+            val fields = mutableListOf(1 to listOf(value))
+            if (answer.text(8) == entry.before) fields.add(8 to listOf(value))
+            if (entry.before != entry.after) {
+                for (field in listOf(3, 11, 14)) fields.add(field to emptyList())
+            }
+            return Revision(answer.rewrite(*fields.toTypedArray()), entry.after)
         }
+        val message = requireNotNull(payload.message(19))
+        val saved = message.text(2).orEmpty()
+        val seeded = entry.earlier?.let { AgyProto(AgyEarlierHistory.revise(message, entry)) } ?: message
+        val revised = if (entry.before == entry.after) seeded.rewrite() else replaceBody(seeded, entry)
+        val replacement = AgyProto(revised).text(2).orEmpty()
+        return Revision(revised, logBody(row.str("content").orEmpty(), saved, replacement))
+    }
 
+    fun logBody(logged: String, before: String, after: String): String {
+        fun displayed(value: String) = value.replace("\u200B", "").replace("\u2060", "")
+        val open = "<USER_REQUEST>\n"
+        val close = "\n</USER_REQUEST>"
+        val start = logged.indexOf(open)
+        val end = logged.lastIndexOf(close)
+        if (start >= 0 && end >= start + open.length) {
+            val from = start + open.length
+            val replacement = if (logged.substring(from, end) == displayed(before) && before != displayed(before)) {
+                displayed(after)
+            } else after
+            return logged.replaceRange(from, end, replacement)
+        }
+        // For an unfamiliar envelope, only replace a complete text region outside its tags.
+        if (before.isNotEmpty() && logged == before) return after
+        if (before.isNotEmpty() && ">$before<" in logged) return logged.replaceFirst(">$before<", ">$after<")
+        return open + after + close
+    }
+
+    private fun replaceBody(message: AgyProto, entry: AgyHistoryRewriter.Entry): ByteArray {
         val saved = requireNotNull(message.text(2))
         val parts = message.messages(3)
-        val blocks = blocks(message)
-        require(blocks.joinToString("") == saved)
-        val start = locate(saved, blocks, entry.before)
-        val end = start + entry.before.length
-        val revised = saved.replaceRange(start, end, entry.after)
-        val encoded = revised.encodeToByteArray(throwOnInvalidSequence = true)
-        var position = 0
-        val edited = blocks.mapIndexed { index, text ->
-            val from = position
-            val to = position + text.length
-            position = to
-            val result = when {
-                to <= start || from >= end -> text
-                else -> text.take((start - from).coerceAtLeast(0)) +
-                    (if (from <= start) entry.after else "") +
-                    text.drop((end - from).coerceAtMost(text.length))
-            }
-            parts[index].rewrite(1 to listOf(result.encodeToByteArray(throwOnInvalidSequence = true)))
+        val text = bodyParts(parts, entry)
+        if (text.all { it == null }) {
+            require(saved == entry.before)
+            return message.rewrite(2 to listOf(entry.after.encodeToByteArray(throwOnInvalidSequence = true)))
         }
-        val data = message.rewrite(2 to listOf(encoded), 3 to edited)
-        require(AgyProto(data).messages(3).joinToString("") { requireNotNull(it.text(1)) } == revised)
-        val raw = loggedBody(logged, saved)
-        val replacement = if (saved == raw) revised else displayed(revised)
-        return Revision(19, data, PREFIX + replacement + logged.substring(PREFIX.length + raw.length))
+        val start = locate(text.filterNotNull(), entry.before)
+        val end = start + entry.before.length
+        // Switching back to a version with text on both sides of a file restores
+        // those spans in the original part slots, including any emptied by an edit.
+        var position = 0
+        val first = if (entry.textParts.size < 2) null else text.indices.firstOrNull { index ->
+            val part = text[index] ?: return@firstOrNull false
+            val match = position == start
+            position += part.length
+            match
+        }
+        val slots = if (first != null) {
+            (first..text.lastIndex).filter { it == first || text[it] == "" }.take(entry.textParts.size)
+        } else emptyList()
+        val restore = if (slots.size == entry.textParts.size &&
+            slots.joinToString("") { text[it].orEmpty() } == entry.before
+        ) slots.zip(entry.textParts).toMap() else emptyMap()
+        var offset = 0
+        var cursor = 0
+        val last = text.indexOfLast { it != null }
+        val rendered = StringBuilder()
+        val updated = parts.mapIndexed { index, part ->
+            val value = text[index] ?: return@mapIndexed part.rewrite()
+            val from = offset
+            offset += value.length
+            // Copy everything between text spans verbatim, including future attachment renderings.
+            val at = if (index == last && saved.endsWith(value)) {
+                saved.length - value.length
+            } else saved.indexOf(value, cursor)
+            require(at >= cursor)
+            rendered.append(saved, cursor, at)
+            cursor = at + value.length
+            restore[index]?.let { replacement ->
+                rendered.append(replacement)
+                return@mapIndexed part.rewrite(1 to listOf(replacement.encodeToByteArray(throwOnInvalidSequence = true)))
+            }
+            if (offset <= start || from >= end) {
+                rendered.append(value)
+                return@mapIndexed part.rewrite()
+            }
+            val changed = value.take((start - from).coerceAtLeast(0)) +
+                (if (from <= start) entry.after else "") + value.drop((end - from).coerceAtMost(value.length))
+            rendered.append(changed)
+            part.rewrite(1 to listOf(changed.encodeToByteArray(throwOnInvalidSequence = true)))
+        }
+        rendered.append(saved, cursor, saved.length)
+        return message.rewrite(2 to listOf(rendered.toString().encodeToByteArray()), 3 to updated)
     }
 }

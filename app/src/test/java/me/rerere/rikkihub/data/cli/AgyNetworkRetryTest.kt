@@ -1,92 +1,48 @@
 package me.rerere.rikkihub.data.cli
 
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import me.rerere.rikkihub.data.cli.AgyHistoryRewriter.Entry
+import me.rerere.rikkihub.data.cli.AgyHistoryRewriter.Step
 import org.junit.Test
-import kotlin.test.assertFailsWith
+import kotlin.test.assertEquals
 
 class AgyNetworkRetryTest {
-    private val reset = "API error (attempt 1): stream failed: " +
-        "read tcp 192.0.2.1:1234->192.0.2.2:443: read: connection reset by peer"
-
-    private fun number(key: Int, value: Int) = AgyProto.varint(key * 8) + AgyProto.varint(value)
-    private fun bytes(key: Int, value: ByteArray) =
-        AgyProto.varint(key * 8 + 2) + AgyProto.varint(value.size) + value
-
-    private fun message(
-        text: String = reset,
-        code: Int = 2,
-        source: Int = 5,
-        detail: ByteArray = bytes(6, byteArrayOf(1)),
-        extra: ByteArray = byteArrayOf(),
-    ): AgyProto {
-        val timestamp = bytes(1, number(1, 1))
-        val meta = timestamp + number(3, source) + bytes(8, number(1, 1)) +
-            bytes(12, byteArrayOf(1)) + bytes(20, byteArrayOf(2)) +
-            bytes(26, byteArrayOf(3)) + bytes(35, byteArrayOf(4))
-        val error = bytes(2, text.encodeToByteArray()) + detail + number(7, code)
-        val body = bytes(3, error) + number(6, 4)
-        return AgyProto(number(1, 17) + number(4, 3) + bytes(5, meta) + bytes(24, body) + extra)
-    }
-
-    private fun row(text: String = reset) = buildJsonObject {
-        put("step_index", 1)
-        put("created_at", "2026-01-01T00:00:01Z")
-        put("source", "SYSTEM")
-        put("type", "ERROR_MESSAGE")
-        put("status", "DONE")
-        put("error_code", 2)
-        put("error", text)
-    }
-
     @Test
-    fun `the exact transport diagnostic must match its position in the retry sequence`() {
-        for (attempt in 1..3) {
-            val text = reset.replace("attempt 1", "attempt $attempt")
-            AgyHistoryRewriter.verifyRetry(message(text), row(text), attempt)
-            assertFailsWith<IllegalArgumentException> {
-                AgyHistoryRewriter.verifyRetry(message(text), row(text), attempt - 1)
+    fun repeatedPromptsUseTheirOwnExplicitTurnAcrossBackgroundInputAndRetries() {
+        val network = listOf("EOF", "i/o timeout", "TLS handshake timeout", "broken pipe", "context deadline exceeded")
+        val steps = mutableListOf<Step>()
+        fun add(kind: Int, author: Int, error: String? = null) {
+            val log = buildJsonObject {
+                put("source", if (author == 4) "USER_EXPLICIT" else "SYSTEM")
+                put("model", "vendor/next")
+                if (error != null) {
+                    put("error_code", listOf(522, 524, 909, 13, 2)[network.indexOf(error)])
+                    put("error", error)
+                }
+            }
+            val payload = AgyProto(byteArrayOf(42, 2, 24, author.toByte()))
+            steps.add(Step(steps.size, kind, log, payload))
+        }
+        val expected = buildList {
+            repeat(19) { i ->
+                add(steps.size)
+                add(14, 4)
+                add(17, 5, network[i % network.size])
+                add(14, 5)
+                add(9988, 5)
+                add(15, 2)
             }
         }
-        for (text in listOf(
-            "API error (attempt 1): access denied",
-            reset.replace("connection reset by peer", "permission denied"),
-            reset.replace("attempt 1", "attempt 01"),
-            reset.replace("stream failed:", "stream failed:\n"),
-            "tool execution reported $reset",
-        )) {
-            assertFailsWith<IllegalArgumentException> { AgyHistoryRewriter.verifyRetry(message(text), row(text), 1) }
-        }
-    }
-
-    @Test
-    fun `an unknown error field or divergent log cannot disappear as a network retry`() {
-        for ((index, candidate) in listOf(
-            message(text = reset.replace("1234", "1235")),
-            message(source = 4),
-            message(code = 3),
-            message(detail = bytes(6, byteArrayOf())),
-            message(detail = bytes(6, byteArrayOf(1)) + bytes(6, byteArrayOf(2))),
-            message(detail = number(6, 1)),
-            message(extra = bytes(7, byteArrayOf(1))),
-        ).withIndex()) {
-            assertFailsWith<IllegalArgumentException>("step $index") {
-                AgyHistoryRewriter.verifyRetry(candidate, row(), 1)
+        val users = steps.filter { it.explicitUser }
+        assertEquals(expected, users.map { it.index })
+        for (turn in expected.indices) {
+            val entries = expected.indices.flatMap { index ->
+                listOf(Entry(false, "继续", if (index == turn) "!继续写第 $index 章" else "继续"), Entry(true, "答"))
             }
-        }
-        for ((field, value) in mapOf(
-            "error_code" to JsonPrimitive("2"),
-            "source" to JsonPrimitive("MODEL"),
-            "status" to JsonPrimitive("FAILED"),
-            "type" to JsonPrimitive("GENERIC"),
-            "content" to JsonPrimitive("text"),
-            "tool_calls" to JsonPrimitive("actions"),
-        )) {
-            assertFailsWith<IllegalArgumentException>(field) {
-                AgyHistoryRewriter.verifyRetry(message(), JsonObject(row() + (field to value)), 1)
-            }
+            val target = AgyMixedHistory.locate(steps, users, entries)
+            assertEquals(listOf(expected[turn]), target.keys.toList())
+            assertEquals(entries[turn * 2], target.values.single())
         }
     }
 }

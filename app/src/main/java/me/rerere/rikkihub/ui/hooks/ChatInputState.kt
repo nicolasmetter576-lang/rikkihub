@@ -1,6 +1,7 @@
 package me.rerere.rikkihub.ui.hooks
 
 import android.net.Uri
+import androidx.annotation.StringRes
 import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.runtime.getValue
@@ -12,7 +13,8 @@ import me.rerere.rikkihub.data.cli.CliInput
 import me.rerere.rikkihub.service.DRAFT_QUOTE_PREFIX
 import kotlin.uuid.Uuid
 
-class ChatInputState(internal val agyHistoryEditor: Boolean = false) {
+class ChatInputState(@StringRes internal val agyHistoryLabel: Int? = null) {
+    internal val agyHistoryEditor get() = agyHistoryLabel != null
     internal var savingHistoryEdit by mutableStateOf(false)
     val textContent = TextFieldState()
     internal var importedArguments by mutableStateOf<Pair<List<Uri>, String?>?>(null)

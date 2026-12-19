@@ -135,6 +135,8 @@
     "draft_conflict": "消息已发送。新会话中已有草稿，请从会话列表打开查看。",
     "drop_to_upload": "拖拽文件到这里上传",
     "editing_tip": "正在编辑消息，发送后会创建新分支",
+    "editing_agy": "编辑正文，保留附件和工具记录",
+    "editing_local": "仅改本地聊天，不连接原设备",
     "cancel_edit": "取消编辑",
     "delete_attachment_failed": "删除附件失败",
     "remove_attachment": "移除附件 {{name}}",

@@ -54,24 +54,23 @@ export function isUnsupportedWebCliInput(text: string): boolean {
   return parsed.kind === "local" && parsed.command !== "/restart";
 }
 
-export function isAgyHistoryText(value: string): boolean {
-  const text = value.trimStart();
-  if (!text || text.startsWith("!")) return false;
-  const head = text.split(/\s/, 1)[0];
-  return !head.startsWith("/") || head.length === 1 || head.includes("/", 1);
+export function isAgyLocalCommand(message: MessageDto, next?: MessageDto): boolean {
+  const result = message.role === "USER" ? next : message;
+  return !!result?.parts.length && result.parts.every(
+    part => part.type === "tool" && parseAcpMetadata(part)?.local === true,
+  );
 }
 
 export function agyEditableBody(message: MessageDto): string | null {
-  if (message.isContextCheckpoint || message.stopReason || message.companionRevision ||
+  if (message.isContextCheckpoint || message.isSynthetic || message.companionRevision ||
       (message.role !== "USER" && message.role !== "ASSISTANT")) return null;
-  let body: string | null = null;
+  let body = "";
   for (const part of message.parts) {
-    if (message.role === "ASSISTANT" && part.type === "reasoning") continue;
-    if (part.type !== "text" || (message.role === "USER" && body !== null)) return null;
-    body = (body ?? "") + part.text;
+    if (part.type === "text") body += part.text;
+    // Tool progress and output stay with the original operation. Only the final answer is editable.
+    if (message.role === "ASSISTANT" && (part.type === "tool" || part.type === "server_tool")) body = "";
   }
-  if (!body?.trim() || (message.role === "USER" && !isAgyHistoryText(body))) return null;
-  return body;
+  return body.trim() ? body : null;
 }
 
 export type CliPanelSection = "status" | "model" | "mode" | "effort";

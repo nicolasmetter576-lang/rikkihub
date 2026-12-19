@@ -254,7 +254,7 @@ class AcpLocalBridge(
         id: String,
         cwd: String,
         meta: JsonObject?,
-        expected: List<Pair<Boolean, String>>?,
+        expected: AgyRevisionStore.Replay,
         allowAdditional: Boolean = false,
     ): AcpOpened {
         val turn = activeTurn
@@ -262,7 +262,7 @@ class AcpLocalBridge(
         val guard = turn.context.guardContext
         fun ownsTurn() = turn === activeTurn && turn.job.isActive && turn.context.owner?.isActive == true &&
             turn.context.sessionId?.invoke() == id && !turn.context.allowExecution
-        check(session.agent.mcpHttp && session.agent.version == "1.6.0" &&
+        check(session.agent.mcpHttp &&
             (guard == null || !guard.freehand && guard.allowedMcpToolNames == tools.keys) &&
             tools.isNotEmpty() && ownsTurn() &&
             tools.values.all { it.current() } && session.channel(id) == null
