@@ -65,6 +65,7 @@ data class UsageTag(
 class UsageAccountSlot : AbstractCoroutineContextElement(Key) {
     internal var siwcPermit: SiwcPermit? = null
     internal var codexTask: CodexTask? = null
+    internal var cliUsage: UsageAccumulator? = null
 
     @Volatile
     var accountKey: String? = null
@@ -208,7 +209,7 @@ class UsageRecorder(
                 .onSuccess {
                     accountKey?.let { key -> onAccountUsage?.invoke(key) }
                     if (quotaReadings.isNotEmpty()) onQuotaReadings?.invoke(quotaReadings)
-                    runCatching { spendGuard?.evaluate(providerSetting) }
+                    if (providerSetting !is ProviderSetting.AntigravityCli) runCatching { spendGuard?.evaluate(providerSetting) }
                         .onFailure { Log.w(TAG, "Failed to evaluate spend limit", it) }
                 }
                 .onFailure { Log.w(TAG, "Failed to record usage", it) }
@@ -228,13 +229,20 @@ class UsageRecorder(
             messages: List<UIMessage>,
             params: TextGenerationParams,
         ): TextGenerationResult {
-            spendGuard?.check(providerSetting)
+            if (providerSetting !is ProviderSetting.AntigravityCli) spendGuard?.check(providerSetting)
             val slot = UsageAccountSlot().also {
                 it.codexTask = codex
                 it.siwcPermit = tag.siwcPermit
             }
             val startedAt = clock()
-            val result = withContext(slot) { delegate.generateText(providerSetting, messages, params) }
+            val result = try {
+                withContext(slot) { delegate.generateText(providerSetting, messages, params) }
+            } finally {
+                slot.cliUsage?.let { usage ->
+                    record(tag, providerSetting, params, usage.snapshot ?: TokenUsage(), null, startedAt, usage.hasCompleteUsage)
+                }
+            }
+            if (slot.cliUsage != null) return result
             (result.usage ?: TokenUsage().takeIf { slot.quotaReadings.isNotEmpty() })?.let {
                 record(tag, providerSetting, params, it, slot.accountKey, startedAt,
                     result.hasCompleteUsage == true, slot.quotaReadings)
@@ -247,7 +255,7 @@ class UsageRecorder(
             messages: List<UIMessage>,
             params: TextGenerationParams,
         ): Flow<StreamChunk> {
-            spendGuard?.check(providerSetting)
+            if (providerSetting !is ProviderSetting.AntigravityCli) spendGuard?.check(providerSetting)
             return flow {
                 val slot = UsageAccountSlot().also {
                     it.codexTask = codex
@@ -263,9 +271,10 @@ class UsageRecorder(
                         emit(chunk)
                     }
                 } finally {
-                    (usage.snapshot ?: TokenUsage().takeIf { slot.quotaReadings.isNotEmpty() })?.let {
+                    val received = slot.cliUsage ?: usage
+                    (received.snapshot ?: TokenUsage().takeIf { slot.cliUsage != null || slot.quotaReadings.isNotEmpty() })?.let {
                         record(tag, providerSetting, params, it, slot.accountKey, startedAt,
-                            usage.hasCompleteUsage, slot.quotaReadings)
+                            received.hasCompleteUsage, slot.quotaReadings)
                     }
                 }
             }

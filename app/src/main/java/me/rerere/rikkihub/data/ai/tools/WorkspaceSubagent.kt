@@ -1,5 +1,6 @@
 package me.rerere.rikkihub.data.ai.tools
 
+import me.rerere.rikkihub.data.datastore.acceptsSavedSelection
 import me.rerere.common.prompt.PromptTexts
 import android.content.Context
 import kotlinx.serialization.json.JsonArray
@@ -536,7 +537,7 @@ internal fun availableSubagentPresetModel(settings: Settings, parentModel: Model
         (preset.modelSelection == SubagentPresetModelSelection.WORKSPACE_DEFAULT && workspaceModelId.isNullOrBlank())
     if (needsParent && parent == null) return null
     return resolveSubagentPresetModel(settings, parent ?: parentModel, workspaceModelId, preset, requiresTools)
-        ?.takeIf { it.findProvider(settings.providers, checkOverwrite = false)?.enabled == true }
+        ?.takeIf { it.findProvider(settings.providers, checkOverwrite = false).acceptsSavedSelection }
         ?.takeIf { !checkConfig || presetModelConfigConflict(it, preset) == null }
 }
 
@@ -550,6 +551,7 @@ internal fun presetWorkerAssistant(
         name = preset.name,
         promptPreset = AssistantPresets.withSystemPrompt(preamble + "\n\n" + preset.systemPrompt),
         chatModelId = model.id,
+        chatCliEffort = if (preset.modelSelection == SubagentPresetModelSelection.FIXED) preset.cliEffort else parent.chatCliEffort,
         temperature = preset.generationConfig.temperature,
         topP = preset.generationConfig.topP,
         maxTokens = preset.generationConfig.maxTokens,

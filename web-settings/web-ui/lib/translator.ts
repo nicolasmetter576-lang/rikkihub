@@ -7,6 +7,8 @@
  * 认证：同源请求自动携带 Web 会话 cookie；401 时 dispatch rikkihub:web-auth-required（与 api.ts 一致）。
  */
 
+import { createId } from "./id";
+import { cliPath } from "~/lib/cli-models";
 import api, { ApiError } from "~/services/api";
 import type { ProviderProfile, Settings } from "@overlay/types/settings";
 
@@ -20,11 +22,9 @@ const WEB_AUTH_REQUIRED_EVENT = "rikkihub:web-auth-required";
 
 // ---------- 请求 / 事件类型（与 TranslatorRoutes.kt 的 DTO 一一对应） ----------
 
-export interface TranslatorTranslateRequest {
+export interface TranslatorTranslateRequest extends LongTask {
   text: string;
   language: string;
-  /** ProviderModel.id（UUID）；省略时使用全局 translateModeId。 */
-  modelId?: string;
   /** 选区翻译不进入共享历史，Markdown 还会检查行内标记。 */
   editorFormat?: "MARKDOWN" | "PLAIN";
 }
@@ -208,22 +208,23 @@ export function listTranslatorChatModels(
   return options;
 }
 
-/** 全局默认翻译模型 id：Settings.translateModeId（types 未声明，走 index signature 收窄）。 */
 export function readTranslateModeId(settings: Settings | undefined | null): string | undefined {
-  const value = (settings as Record<string, unknown> | undefined | null)?.translateModeId;
+  const value = settings?.translateModeId;
   return typeof value === "string" && value.length > 0 ? value : undefined;
 }
 
-/** 构造请求体：模型选择等于全局默认时省略 modelId（服务端同样回落到默认）。 */
+/** 显式选择了 CLI 默认档时也要传型号，否则服务端会继承全局档位。 */
 export function buildTranslatorRequest(
   text: string,
   language: string,
   selectedModelId: string | undefined,
   defaultModelId: string | undefined,
+  cliEffort?: string | null,
 ): TranslatorTranslateRequest {
   const trimmedLanguage = language.trim();
   const request: TranslatorTranslateRequest = { text, language: trimmedLanguage };
-  if (selectedModelId && selectedModelId !== defaultModelId) {
+  if (selectedModelId && (selectedModelId !== defaultModelId || cliEffort !== undefined)) {
+    if (cliEffort !== undefined) request.cliEffort = cliEffort;
     request.modelId = selectedModelId;
   }
   return request;
@@ -272,100 +273,163 @@ async function readErrorMessage(response: Response): Promise<string> {
   return `HTTP ${response.status}`;
 }
 
-export interface StreamTranslateOptions {
-  signal?: AbortSignal;
-  /** 测试注入用；默认全局 fetch。 */
-  fetchImpl?: typeof fetch;
+export interface LongTask {
+  taskId?: string;
+  resumeFromTaskId?: string;
+  sourceVersion?: string;
+  modelId?: string | null;
+  cliEffort?: string | null;
 }
 
-/**
- * POST /api/translator/translate 的 SSE 读取。
- * - 事件经 callbacks.onEvent 分发；SSE error 事件同样走 onEvent（type=error）。
- * - 返回 Promise 在流结束 / abort / 致命错误后 resolve（不 reject 正常 abort）。
- * - AbortController.abort() 会真正断开连接 -> 服务端取消上游生成。
- */
-export async function streamTranslate(
-  request: TranslatorTranslateRequest,
-  callbacks: TranslatorStreamCallbacks,
-  options: StreamTranslateOptions = {},
-): Promise<void> {
-  const fetchImpl = options.fetchImpl ?? fetch;
-  const url = "/api/translator/translate";
+export interface LongProgress {
+  taskId: string;
+  stage: string;
+  current: number;
+  total: number;
+  completedText: string;
+  preview?: string;
+  slot?: string | null;
+  candidate?: number | null;
+  failedSegment?: number | null;
+  reason?: string | null;
+}
 
-  let response: Response;
-  try {
-    response = await fetchImpl(url, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Accept: "text/event-stream",
-      },
-      body: JSON.stringify(request),
-      signal: options.signal ?? null,
-    });
-  } catch (error) {
-    if (options.signal?.aborted || (error instanceof Error && error.name === "AbortError")) {
-      callbacks.onClose?.();
-      return;
-    }
-    callbacks.onError?.(error instanceof Error ? error : new Error(String(error)));
-    callbacks.onClose?.();
-    return;
-  }
+export interface StreamTranslateOptions {
+  signal?: AbortSignal;
+  fetchImpl?: typeof fetch;
+  onProgress?: (progress: LongProgress) => void;
+  onConnecting?: (retrying: boolean) => void;
+}
 
-  if (!response.ok) {
-    const message = await readErrorMessage(response);
-    if (response.status === 401) {
-      dispatchAuthRequired(message);
-    }
-    callbacks.onError?.(new ApiError(message, response.status));
-    callbacks.onClose?.();
-    return;
-  }
+export function newTask(kind: string, resumeFromTaskId?: string, sourceVersion?: string) {
+  return { taskId: kind + "-" + createId(), resumeFromTaskId, sourceVersion };
+}
 
-  callbacks.onOpen?.();
+export function discardTask(id?: string) {
+  if (id) return api.delete(cliPath + "/tasks/" + encodeURIComponent(id)).catch(() => undefined);
+}
 
-  const body = response.body;
-  if (!body) {
-    callbacks.onError?.(new ApiError("Response body is not readable", 0));
-    callbacks.onClose?.();
-    return;
-  }
+function retryDelay(ms: number, signal?: AbortSignal) {
+  return new Promise<void>(resolve => {
+    const finish = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", finish);
+      resolve();
+    };
+    const timer = setTimeout(finish, ms);
+    if (signal?.aborted) finish();
+    else signal?.addEventListener("abort", finish, { once: true });
+  });
+}
 
-  const reader = body.getReader();
-  const decoder = new TextDecoder();
-  const parser = createTranslatorSseParser();
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (!value) continue;
-      for (const eventItem of feedTranslatorSseBytes(parser, decoder, value)) {
-        callbacks.onEvent(eventItem);
-      }
-    }
-    // 流尾 flush 解码器里可能残留的多字节尾巴 + buffer 里的不完整块按协议丢弃
-    const tail = decoder.decode();
-    if (tail) {
-      for (const eventItem of parser
-        .feed(tail)
-        .map((block) => parseTranslatorEventData(block.event, block.data))
-        .filter((item): item is TranslatorStreamEvent => item !== undefined)) {
-        callbacks.onEvent(eventItem);
-      }
-    }
-  } catch (error) {
-    if (options.signal?.aborted || (error instanceof Error && error.name === "AbortError")) {
-      // 主动取消：不算错误
-    } else {
-      callbacks.onError?.(error instanceof Error ? error : new Error(String(error)));
-    }
-  } finally {
+// The CLI stream retains the latest snapshots but replays every prepared/candidate/slot_error event on reconnect.
+async function readTask<E extends { type: string }>(
+  url: string, request: LongTask, parse: (event: string, data: string) => E | undefined,
+  onEvent: (event: E) => void, options: StreamTranslateOptions, onOpen?: () => void,
+) {
+  const { signal, fetchImpl = fetch } = options;
+  const body = JSON.stringify(request);
+  let deadline = 0;
+  let delivered = 0;
+  let lastSnapshot = "";
+  let backoff = 300;
+  while (!signal?.aborted) {
+    if (deadline && Date.now() >= deadline) throw new Error("Stream ended early");
+    let replay = delivered;
+    let attachedAt = 0;
+    let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+    const connection = new AbortController();
+    const abort = () => connection.abort();
+    signal?.addEventListener("abort", abort, { once: true });
+    const timer = deadline ? setTimeout(() => connection.abort(), Math.max(0, deadline - Date.now())) : undefined;
     try {
-      reader.releaseLock();
-    } catch {
-      // ignore
+      const response = await fetchImpl(url, {
+        method: "POST", headers: { "Content-Type": "application/json", Accept: "text/event-stream" }, body,
+        signal: connection.signal,
+      });
+      if (!response.ok) {
+        const message = await readErrorMessage(response);
+        if (response.status === 401) dispatchAuthRequired(message);
+        throw new ApiError(message, response.status);
+      }
+      if (!response.body) throw new Error("Response body is not readable");
+      onOpen?.();
+      reader = response.body.getReader();
+      const parser = createTranslatorSseParser();
+      attachedAt = Date.now();
+      clearTimeout(timer);
+      options.onConnecting?.(false);
+      const decoder = new TextDecoder();
+      while (!signal?.aborted) {
+        const { done, value } = await reader.read();
+        if (done) throw new Error("Stream ended early");
+        for (const block of parser.feed(decoder.decode(value, { stream: true }))) {
+          if (signal?.aborted) return;
+          if (block.event === "progress") {
+            let progress: LongProgress;
+            try { progress = JSON.parse(block.data); } catch { continue; }
+            if (progress?.taskId !== request.taskId || typeof progress?.completedText !== "string") continue;
+            if (deadline && lastSnapshot === block.data) continue;
+            lastSnapshot = block.data;
+            options.onProgress?.(progress);
+          } else {
+            const event = parse(block.event, block.data);
+            if (!event) continue;
+            if (["prepared", "candidate", "slot_error"].includes(event.type)) {
+              if (replay > 0) { replay--; continue; }
+              delivered++;
+            } else if (event.type !== "done" && event.type !== "error") {
+              if (deadline && lastSnapshot === block.data) continue;
+              lastSnapshot = block.data;
+            }
+            onEvent(event);
+            if (event.type === "done" || event.type === "error") return;
+          }
+          if (deadline) {
+            deadline = 0;
+            backoff = 300;
+          }
+        }
+      }
+    } catch (error) {
+      if (signal?.aborted) return;
+      if (!request.taskId || (error instanceof ApiError && ![502, 503, 504].includes(error.code))) throw error;
+      if (!deadline || (attachedAt && Date.now() - attachedAt > 1000)) deadline = Date.now() + 15_000;
+      if (Date.now() + backoff >= deadline) throw error;
+      options.onConnecting?.(true);
+      await retryDelay(backoff, signal);
+      backoff = Math.min(1500, backoff * 2);
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", abort);
+      reader?.releaseLock();
     }
+  }
+}
+
+export async function streamWritingTask<E extends { type: string }>(
+  url: string, request: LongTask, parse: (event: string, data: string) => E | undefined,
+  onEvent: (event: E | { type: "error"; code: string; message: string }) => void, options: StreamTranslateOptions,
+) {
+  try {
+    await readTask(url, request, parse, onEvent, options);
+  } catch (error) {
+    if (!options.signal?.aborted) onEvent({ type: "error", code: error instanceof ApiError ? "HTTP_" + error.code : "NETWORK",
+      message: error instanceof Error ? error.message : String(error) });
+  } finally {
+    options.onConnecting?.(false);
+  }
+}
+
+export async function streamTranslate(
+  request: TranslatorTranslateRequest, callbacks: TranslatorStreamCallbacks, options: StreamTranslateOptions = {},
+): Promise<void> {
+  try {
+    await readTask("/api/translator/translate", request, parseTranslatorEventData, callbacks.onEvent, options, callbacks.onOpen);
+  } catch (error) {
+    if (!options.signal?.aborted) callbacks.onError?.(error instanceof Error ? error : new Error(String(error)));
+  } finally {
+    options.onConnecting?.(false);
     callbacks.onClose?.();
   }
 }

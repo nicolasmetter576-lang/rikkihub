@@ -136,6 +136,20 @@ internal fun settingsObjects(settings: Settings): Map<String, Any?> = buildMap {
     put("setting:translateVisionModelId", settings.translateVisionModelId?.toString() ?: "FOLLOW_TRANSLATE")
     put("setting:imageGenerationModelId", settings.imageGenerationModelId)
     put("setting:ocrModelId", settings.ocrModelId)
+    put("setting:titleModelId", settings.titleModelId)
+    put("setting:chatCliEffort", settings.chatCliEffort)
+    put("setting:fastCliEffort", settings.fastCliEffort)
+    put("setting:titleCliEffort", settings.titleCliEffort)
+    put("setting:translateCliEffort", settings.translateCliEffort)
+    put("setting:translateVisionCliEffort", settings.translateVisionCliEffort)
+    put("setting:ocrCliEffort", settings.ocrCliEffort)
+    put("setting:tuiqiao", settings.tuiqiao)
+    put("setting:zaizao", settings.zaizao)
+    put("setting:book", settings.book)
+    put("setting:compression", settings.compression)
+    put("setting:promptPolish", settings.promptPolish)
+    put("setting:qubagu", settings.qubagu)
+    put("setting:memoryDream", settings.memoryDream)
     put("setting:titlePrompt", settings.titlePrompt)
     put("setting:translatePrompt", settings.translatePrompt)
     put("setting:suggestionPrompt", settings.suggestionPrompt)
@@ -187,7 +201,9 @@ internal fun settingsCollections(settings: Settings): Map<String, List<Any?>> = 
     put("assistants[].chatModelId", settings.assistants.map { it.id to it.chatModelId })
     put("assistants[].workspaceId", settings.assistants.map { it.id to it.workspaceId })
     put("defaults.modelSlots", listOf(settings.chatModelId, settings.fastModelId, settings.translateModeId,
-        settings.translateVisionModelId, settings.imageGenerationModelId, settings.ocrModelId))
+        settings.translateVisionModelId, settings.imageGenerationModelId, settings.ocrModelId, settings.titleModelId,
+        settings.chatCliEffort, settings.fastCliEffort, settings.translateCliEffort, settings.translateVisionCliEffort,
+        settings.ocrCliEffort, settings.titleCliEffort))
     put("defaults.prompts", listOf(settings.titlePrompt, settings.translatePrompt, settings.suggestionPrompt,
         settings.ocrPrompt, settings.messageTitlePrompt))
     settings.providers.forEach { put("providers.${it.id}.models", it.models) }

@@ -122,6 +122,7 @@ export interface AssistantProfile {
   id: string;
   cardNote?: string;
   chatModelId?: string | null;
+  chatCliEffort?: string | null;
   reasoningLevel?: ReasoningLevel | string | null;
   enableWebSearch?: boolean;
   mcpServers?: string[];
@@ -251,7 +252,7 @@ export interface ProviderModel {
   [key: string]: unknown;
 }
 
-export type ProviderType = "openai" | "google" | "claude" | "codex" | "siwc" | "devin" | "antigravity";
+export type ProviderType = "openai" | "google" | "claude" | "codex" | "siwc" | "devin" | "antigravity" | "antigravity_cli";
 export type ClaudePromptCacheTtl = "5m" | "1h";
 export type CredentialRotationStrategy = "round_robin" | "failover";
 
@@ -361,7 +362,25 @@ export interface AntigravityProviderProfile extends ProviderProfileBase {
   clientVersion?: string;
 }
 
+export interface CliModelInfo {
+  efforts: { id: string; label: string }[];
+  defaultEffortId?: string | null;
+  vision: "UNKNOWN" | "SUPPORTED" | "UNSUPPORTED";
+  toolHandoff: boolean;
+  unavailableReason?: string | null;
+}
+
+export interface CliProvider extends ProviderProfileBase {
+  type: "antigravity_cli";
+  hostId?: string | null;
+  needsBinding: boolean;
+  refreshError?: string | null;
+  sourceRevision?: string | null;
+  catalog: Record<string, CliModelInfo>;
+}
+
 export type ProviderProfile =
+  | CliProvider
   | OpenAIProviderProfile
   | GoogleProviderProfile
   | ClaudeProviderProfile
@@ -462,6 +481,11 @@ export interface CacheKeepAliveConfig {
  * App settings (streamed via SSE)
  * @see app/src/main/java/me/rerere/rikkihub/data/datastore/PreferencesStore.kt - Settings
  */
+export interface ModelChoice {
+  modelId?: string | null;
+  cliEffort?: string | null;
+}
+
 export interface Settings {
   dynamicColor: boolean;
   themeId: string;
@@ -470,6 +494,23 @@ export interface Settings {
   displaySetting: DisplaySetting;
   favoriteModels: string[];
   chatModelId: string;
+  chatCliEffort?: string | null;
+  fastModelId?: string;
+  fastCliEffort?: string | null;
+  titleModelId?: string | null;
+  titleCliEffort?: string | null;
+  enableAutoTitle?: boolean;
+  enableDeepSeekTitle?: boolean;
+  deepSeekTitleApiKeyConfigured?: boolean;
+  translateModeId?: string;
+  translateCliEffort?: string | null;
+  translateVisionModelId?: string | null;
+  translateVisionCliEffort?: string | null;
+  ocrModelId?: string;
+  ocrCliEffort?: string | null;
+  memoryDream?: ModelChoice;
+  book?: ModelChoice;
+  compression?: ModelChoice;
   assistantId: string;
   providers: ProviderProfile[];
   assistants: AssistantProfile[];
@@ -487,14 +528,14 @@ export interface Settings {
   searchServiceSelected: number;
   cacheKeepAliveConfig?: CacheKeepAliveConfig;
   /** 去八股 settings without the rule packs (those come from /api/qubagu/config). */
-  qubagu?: { enabled?: boolean; [key: string]: unknown };
+  qubagu?: { refineModelId?: string | null; refineCliEffort?: string | null; enabled?: boolean; [key: string]: unknown };
   toolExecution?: ToolExecutionConfig;
   /** 推敲 settings as stored (null extensions = defaults); edited through /api/tuiqiao/config. */
-  tuiqiao?: { extensions?: string[] | null; [key: string]: unknown };
+  tuiqiao?: { defaultModelId?: string | null; defaultCliEffort?: string | null; roles?: (ModelChoice & { id: string; enabled: boolean; modes: string[] })[]; extensions?: string[] | null; [key: string]: unknown };
   /** 再造 settings as stored; edited through /api/zaizao/config (recent requirements also by each sent round). */
-  zaizao?: { includeAfter?: boolean; defaultType?: string; recentRequirements?: string[]; [key: string]: unknown };
+  zaizao?: ModelChoice & { includeAfter?: boolean; defaultType?: string; recentRequirements?: string[]; [key: string]: unknown };
   /** 聊天框润色 settings as stored; edited through /api/prompt-polish/config. */
-  promptPolish?: { enabled?: boolean; modelId?: string | null; includeContext?: boolean; [key: string]: unknown };
+  promptPolish?: ModelChoice & { enabled?: boolean; includeContext?: boolean; [key: string]: unknown };
   /** builtin tool id -> 用户覆盖 (名称/描述/prompt)；工作区工具启用区用它显示当前 wire 名 */
   toolOverrides?: Record<string, ToolOverride>;
   [key: string]: unknown;

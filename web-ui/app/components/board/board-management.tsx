@@ -1,3 +1,4 @@
+import { ModelPicker } from "~/components/input/model-list";
 import * as React from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { BookmarkPlus, Check, Download, Eye, LoaderCircle, Unlink } from "lucide-react";
@@ -23,6 +24,8 @@ interface Config {
   persistent: boolean;
   inherited: boolean;
   writerModelId: string | null;
+  writerCliEffort?: string | null;
+  stewardCliEffort?: string | null;
   stewardModelId: string | null;
   mainAware: boolean;
   backgroundMode: "HIDDEN" | "AMBIENT";
@@ -411,26 +414,13 @@ function BoardSettings({ data, draft, update, manage }: ManagementTools) {
   function models(field: "stewardModelId" | "writerModelId") {
     const options = field === "stewardModelId" ? data.models.filter((m) => m.tools) : data.models;
     const id = config[field];
+    const effort = field === "stewardModelId" ? "stewardCliEffort" : "writerCliEffort";
     return (
       <label className="grid min-w-0 gap-1">
         {t(`settings.${field}`)}
-        <select
-          className={selectClass}
-          value={id ?? ""}
-          onChange={(e) => change({ [field]: e.target.value || null })}
-        >
-          <option value="">{t("settings.follow")}</option>
-          {id && !options.some((m) => m.id === id) && (
-            <option disabled value={id}>
-              {t("settings.unavailable", { id })}
-            </option>
-          )}
-          {options.map((m) => (
-            <option value={m.id} key={m.id}>
-              {m.name}
-            </option>
-          ))}
-        </select>
+        <ModelPicker choice={{ modelId: id, cliEffort: config[effort] }} follow={t("settings.follow")}
+          need={field === "stewardModelId" ? "tools" : undefined} allow={m => options.some(o => o.id === m.id)}
+          onChange={({ modelId, cliEffort }) => change({ [field]: modelId, [effort]: cliEffort })} />
         {options.some((m) => m.id === id && !m.tools) && (
           <span className="text-muted-foreground">{t("settings.noTools")}</span>
         )}

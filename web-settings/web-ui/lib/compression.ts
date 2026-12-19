@@ -34,6 +34,7 @@ export interface CompressionConfig {
   templateId: string;
   summaryTokens: number;
   /** null = same as the chat model (shares its prompt cache). */
+  cliEffort?: string | null;
   modelId: string | null;
   /** The chosen compression model no longer exists; the chat model is used. */
   modelMissing: boolean;
@@ -71,6 +72,7 @@ export type CompressionConfigPatch = Partial<
     | "keepRecent"
     | "templateId"
     | "summaryTokens"
+    | "cliEffort"
     | "modelId"
     | "reviewBeforeApply"
     | "carryOriginalsMode"

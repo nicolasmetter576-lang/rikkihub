@@ -1,5 +1,8 @@
 package me.rerere.rikkihub.web.routes
 
+import me.rerere.rikkihub.data.ai.longTextKey
+import me.rerere.rikkihub.data.datastore.chatEffort
+import me.rerere.ai.provider.ProviderSetting
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.request.receive
 import io.ktor.server.response.respond
@@ -73,7 +76,7 @@ internal val ZAIZAO_UPDATE_INTERVAL = 150.milliseconds
 private val ZAIZAO_HEARTBEAT_PERIOD = 15.seconds
 
 @Serializable
-data class ZaizaoTurnDto(val type: String? = null, val requirement: String? = null, val output: String? = null)
+data class ZaizaoTurnDto(val type: String? = null, val requirement: String? = null, val output: String? = null, val taskId: String? = null)
 
 @Serializable
 data class ZaizaoHttpRequest(
@@ -88,6 +91,13 @@ data class ZaizaoHttpRequest(
     /** Drafts this round already gave (换一版): the new one must differ. */
     val avoid: List<String> = emptyList(),
     val record: Boolean? = null,
+    val modelId: String? = null,
+    val avoidTaskIds: List<String> = emptyList(),
+    val cliEffort: String? = null,
+    val taskId: String? = null,
+    val resumeFromTaskId: String? = null,
+    val sourceVersion: String? = null,
+
 )
 
 @Serializable
@@ -98,6 +108,7 @@ data class ZaizaoRangeHttpRequest(
     val end: Int? = null,
     /** "SENTENCE" / "PARAGRAPH": grow the range to the whole sentence / paragraph. */
     val expand: String? = null,
+    val modelId: String? = null,
 )
 
 @Serializable
@@ -120,6 +131,7 @@ data class ZaizaoConfigDto(
     val modelId: String? = null,
     /** 指定的模型已不存在，实际用助手模型。 */
     val modelMissing: Boolean = false,
+    val cliEffort: String? = null,
     val reasoningLevel: String = "auto",
     val temperature: Float? = null,
     val topP: Float? = null,
@@ -153,6 +165,7 @@ internal fun projectZaizaoConfig(settings: Settings): ZaizaoConfigDto {
     val config = settings.zaizao
     return ZaizaoConfigDto(
         modelId = config.modelId?.toString(),
+        cliEffort = config.cliEffort,
         modelMissing = config.modelId != null && settings.findModelById(config.modelId) == null,
         reasoningLevel = config.reasoningLevel.wireName(),
         temperature = config.temperature,
@@ -186,7 +199,7 @@ private fun selectionError(e: ZaizaoException): Nothing = throw BadRequestExcept
 )
 
 /** 第一轮之前的选区（可扩到整句 / 整段）；空或太长是 400。 */
-internal fun zaizaoRange(body: ZaizaoRangeHttpRequest): ZaizaoRangeDto {
+internal fun zaizaoRange(body: ZaizaoRangeHttpRequest, cli: Boolean = false): ZaizaoRangeDto {
     val selection = zaizaoSelection(body.fileName, body.source, body.start, body.end)
     val format = TuiqiaoFormat.of(selection.fileName)
     val grown = when (body.expand) {
@@ -196,7 +209,7 @@ internal fun zaizaoRange(body: ZaizaoRangeHttpRequest): ZaizaoRangeDto {
         else -> throw BadRequestException("Invalid 'expand'")
     }
     val range = try {
-        Zaizao.range(selection.source, grown.first, grown.last + 1)
+        Zaizao.range(selection.source, grown.first, grown.last + 1, cli)
     } catch (e: ZaizaoException) {
         selectionError(e)
     }
@@ -206,13 +219,15 @@ internal fun zaizaoRange(body: ZaizaoRangeHttpRequest): ZaizaoRangeDto {
 /** 校验请求、规整选区并拼好消息；任何问题都是 400。 */
 internal fun prepareZaizaoRequest(settings: Settings, body: ZaizaoHttpRequest): ZaizaoPrepared {
     val selection = zaizaoSelection(body.fileName, body.source, body.start, body.end)
+    val model = settings.panelModel(body.modelId)?.let { settings.findModelById(it) } ?: ZaizaoHandler.resolveModel(settings)
+    val cli = settings.isCli(model)
     val history = body.history.mapIndexed { index, turn ->
         val output = turn.output ?: throw BadRequestException("Missing 'history[$index].output'")
-        if (output.length > ZAIZAO_MAX_OUTPUT_CHARS) throw BadRequestException("'history[$index].output' is too long")
+        if (!cli && output.length > ZAIZAO_MAX_OUTPUT_CHARS) throw BadRequestException("'history[$index].output' is too long")
         ZaizaoTurn(ZaizaoRound(parseType(turn.type, "history[$index].type"), turn.requirement.orEmpty()), output)
     }
     if (body.avoid.size > Zaizao.MAX_AVOID) throw BadRequestException("At most ${Zaizao.MAX_AVOID} 'avoid' drafts")
-    if (body.avoid.any { it.length > ZAIZAO_MAX_OUTPUT_CHARS }) throw BadRequestException("'avoid' draft is too long")
+    if (!cli && body.avoid.any { it.length > ZAIZAO_MAX_OUTPUT_CHARS }) throw BadRequestException("'avoid' draft is too long")
     val request = ZaizaoRequest(
         fileName = selection.fileName,
         source = selection.source,
@@ -224,7 +239,7 @@ internal fun prepareZaizaoRequest(settings: Settings, body: ZaizaoHttpRequest): 
         avoid = body.avoid,
     )
     return try {
-        Zaizao.prepare(settings.zaizao, request)
+        Zaizao.prepare(settings.zaizao, request, cli)
     } catch (e: ZaizaoException) {
         throw BadRequestException(
             when (e.reason) {
@@ -239,7 +254,7 @@ internal fun prepareZaizaoRequest(settings: Settings, body: ZaizaoHttpRequest): 
 }
 
 private val ZAIZAO_CONFIG_KEYS = setOf(
-    "modelId", "reasoningLevel", "temperature", "topP", "maxTokens", "includeAfter", "defaultType", "prompts",
+    "modelId", "cliEffort", "reasoningLevel", "temperature", "topP", "maxTokens", "includeAfter", "defaultType", "prompts",
     "recentRequirements",
 )
 
@@ -318,7 +333,7 @@ internal fun mergeZaizaoConfig(config: ZaizaoConfig, body: JsonObject, settings:
         if (items.size > ZaizaoConfig.MAX_RECENT) throw BadRequestException("At most ${ZaizaoConfig.MAX_RECENT} recent requirements")
         result = result.copy(recentRequirements = items)
     }
-    return result
+    return result.copy(cliEffort = body.effortFor(settings, result.modelId, config.modelId, config.cliEffort))
 }
 
 private fun optionalFloat(body: JsonObject, key: String, valid: (Float) -> Boolean): Float? = when (val value = body[key]) {
@@ -338,7 +353,9 @@ fun Route.zaizaoRoutes(settingsStore: SettingsStore, handler: ZaizaoHandler) {
             } catch (_: Exception) {
                 throw BadRequestException("Invalid request body")
             }
-            call.respond(HttpStatusCode.OK, zaizaoRange(body))
+            val current = settingsStore.settingsFlow.value
+            val model = current.panelModel(body.modelId)?.let { current.findModelById(it) } ?: ZaizaoHandler.resolveModel(current)
+            call.respond(HttpStatusCode.OK, zaizaoRange(body, current.isCli(model)))
         }
         post {
             val body = try {
@@ -348,8 +365,20 @@ fun Route.zaizaoRoutes(settingsStore: SettingsStore, handler: ZaizaoHandler) {
             } catch (_: Exception) {
                 throw BadRequestException("Invalid request body")
             }
-            val settings = settingsStore.settingsFlow.value
-            val prepared = prepareZaizaoRequest(settings, body)
+            val current = settingsStore.settingsFlow.value
+            val model = current.panelModel(body.modelId)
+            val settings = if (model == null && body.cliEffort == null) current else current.copy(
+                zaizao = current.zaizao.copy(modelId = model ?: ZaizaoHandler.resolveModel(current)?.id, cliEffort = body.cliEffort))
+            val cli = settings.isCli(ZaizaoHandler.resolveModel(settings))
+            val streams = call.longStreams
+            val owner = call.longOwner
+            val draftVersion = longTextKey(body.fileName, body.source, body.start, body.end, body.sourceVersion)
+            fun draftId(id: String) = "${longTextKey(owner, id)}-$draftVersion"
+            val resolved = if (!cli) body else body.copy(
+                history = body.history.map { turn -> turn.taskId?.let { turn.copy(output = streams.draft(draftId(it))) } ?: turn },
+                avoid = body.avoid + body.avoidTaskIds.map { streams.draft(draftId(it)) },
+            )
+            val prepared = prepareZaizaoRequest(settings, resolved)
             if (body.record != false) {
                 val requirement = body.requirement.orEmpty()
                 settingsStore.update { it.copy(zaizao = it.zaizao.remember(requirement)) }
@@ -362,11 +391,17 @@ fun Route.zaizaoRoutes(settingsStore: SettingsStore, handler: ZaizaoHandler) {
                             period = ZAIZAO_HEARTBEAT_PERIOD
                             event = ServerSentEvent(comments = "hb")
                         }
-                        runZaizaoStream(
-                            prepared = prepared,
-                            progress = handler.generate(settings, prepared),
-                            sendEvent = { name, data -> send(data = data, event = name) },
-                        )
+                        val signature = longTextKey(resolved, settings.zaizao.copy(recentRequirements = emptyList()),
+                            ZaizaoHandler.resolveModel(settings)?.id,
+                            settings.chatEffort(), settings.providers.filterIsInstance<ProviderSetting.AntigravityCli>().firstOrNull()?.sourceRevision)
+                        longTextStream(cli, body.taskId, body.resumeFromTaskId, signature, body.sourceVersion) { task, write ->
+                            runZaizaoStream(prepared, handler.generate(settings, prepared, task),
+                                if (cli) Duration.INFINITE else ZAIZAO_STREAM_TIMEOUT) { name, data ->
+                                if (cli && name == "done") streams.saveDraft(draftId(task.taskId),
+                                    JsonInstant.decodeFromString<ZaizaoDoneEvent>(data).output)
+                                write(name, data)
+                            }
+                        }
                     },
                 )
             )

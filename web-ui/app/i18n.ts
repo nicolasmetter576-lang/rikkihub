@@ -1,6 +1,8 @@
 import i18n from "i18next";
 import { initReactI18next } from "react-i18next";
 
+import enUSCli from "./locales/en-US/cli.json";
+import zhCNCli from "./locales/zh-CN/cli.json";
 import enUSBoard from "./locales/en-US/board.json";
 import enUSBoardManagement from "./locales/en-US/board-management.json";
 import enUSCommon from "./locales/en-US/common.json";
@@ -55,6 +57,7 @@ function getInitialLanguage(): (typeof SUPPORTED_LANGUAGES)[number] {
 void i18n.use(initReactI18next).init({
   resources: {
     "zh-CN": {
+      cli: zhCNCli,
       board: zhCNBoard,
       boardManagement: zhCNBoardManagement,
       common: zhCNCommon,
@@ -71,6 +74,7 @@ void i18n.use(initReactI18next).init({
       workspace: { ...zhCNWorkspace, book: { ...zhCNWorkspace.book, branch: zhCNBookBranches } },
     },
     "en-US": {
+      cli: enUSCli,
       board: enUSBoard,
       boardManagement: enUSBoardManagement,
       common: enUSCommon,
@@ -91,7 +95,7 @@ void i18n.use(initReactI18next).init({
   fallbackLng: "zh-CN",
   supportedLngs: [...SUPPORTED_LANGUAGES],
   defaultNS: "common",
-  ns: ["board", "boardManagement", "common", "fileManager", "input", "markdown", "message", "page", "reading", "settings", "storage", "tavern", "translator", "workspace"],
+  ns: ["cli", "board", "boardManagement", "common", "fileManager", "input", "markdown", "message", "page", "reading", "settings", "storage", "tavern", "translator", "workspace"],
   interpolation: {
     escapeValue: false,
   },

@@ -24,6 +24,7 @@ export function subagentPresetDraft(preset: SubagentPresetDraft): SubagentPreset
     ...(preset.promptSections && { promptSections: preset.promptSections.map(({ title, content, enabled }) => ({ title, content, enabled })) }),
     category: preset.category, capabilities: [...preset.capabilities],
     enabled: preset.enabled, modelSelection: preset.modelSelection, modelId: preset.modelId,
+    ...(preset.cliEffort !== undefined && { cliEffort: preset.cliEffort }),
     generationConfig: {
       temperature: preset.generationConfig.temperature ?? null,
       topP: preset.generationConfig.topP ?? null,

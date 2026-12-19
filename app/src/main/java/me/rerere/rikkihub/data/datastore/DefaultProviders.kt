@@ -22,6 +22,8 @@ val DEFAULT_CODEX_PROVIDER_ID = Uuid.parse("7ce7e322-b995-4b0c-9d48-42e08dcfcdda
 val DEFAULT_DEVIN_PROVIDER_ID = Uuid.parse("19cdb024-3cd6-49d5-bcaf-c48dc48431b4")
 val DEFAULT_ANTIGRAVITY_PROVIDER_ID = Uuid.parse("3f9b2c71-6d4e-4a8b-9c15-7e2d0a6b8f43")
 
+val DEFAULT_ANTIGRAVITY_CLI_PROVIDER_ID = ProviderSetting.AntigravityCli.ID
+
 val DEFAULT_PROVIDERS = listOf(
     ProviderSetting.OpenAI(
         id = Uuid.parse("1eeea727-9ee5-4cae-93e6-6fb01a4d051e"),
@@ -49,6 +51,7 @@ val DEFAULT_PROVIDERS = listOf(
         enabled = false,
         builtIn = true,
     ),
+    ProviderSetting.AntigravityCli(),
     ProviderSetting.Google(
         id = Uuid.parse("6ab18148-c138-4394-a46f-1cd8c8ceaa6d"),
         name = "Gemini",
@@ -233,7 +236,7 @@ internal fun ProviderSetting.convertTo(type: KClass<out ProviderSetting>): Provi
         is ProviderSetting.Claude -> this.apiKey
         is ProviderSetting.Siwc, is ProviderSetting.Codex -> "" // OAuth, no API key
         is ProviderSetting.Devin -> "" // OAuth, no API key
-        is ProviderSetting.Antigravity -> "" // OAuth, no API key
+        is ProviderSetting.AntigravityCli, is ProviderSetting.Antigravity -> "" // OAuth, no API key
     }
     val apiKeys = when (this) {
         is ProviderSetting.OpenAI -> this.apiKeys
@@ -253,7 +256,7 @@ internal fun ProviderSetting.convertTo(type: KClass<out ProviderSetting>): Provi
         is ProviderSetting.Claude -> this.baseUrl
         is ProviderSetting.Siwc, is ProviderSetting.Codex -> "" // OAuth, no base URL
         is ProviderSetting.Devin -> "" // OAuth, no base URL
-        is ProviderSetting.Antigravity -> "" // OAuth, no base URL
+        is ProviderSetting.AntigravityCli, is ProviderSetting.Antigravity -> "" // OAuth, no base URL
     }
     val targetDefaultBaseUrl = when (type) {
         ProviderSetting.OpenAI::class -> ProviderSetting.OpenAI().baseUrl

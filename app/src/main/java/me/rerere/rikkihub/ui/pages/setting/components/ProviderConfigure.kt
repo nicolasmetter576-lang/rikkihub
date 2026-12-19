@@ -56,7 +56,7 @@ fun ProviderConfigure(
             is ProviderSetting.Claude -> ProviderConfigureClaude(provider, onEdit)
             is ProviderSetting.Siwc, is ProviderSetting.Codex -> Unit
             is ProviderSetting.Devin -> Unit
-            is ProviderSetting.Antigravity -> Unit
+            is ProviderSetting.AntigravityCli, is ProviderSetting.Antigravity -> Unit
         }
     }
 }
@@ -70,7 +70,7 @@ internal fun ProviderSetting.defaultBaseUrlForReset(): String {
             is ProviderSetting.Claude -> if (defaultProvider is ProviderSetting.Claude) return defaultProvider.baseUrl
             is ProviderSetting.Siwc, is ProviderSetting.Codex -> Unit
             is ProviderSetting.Devin -> Unit
-            is ProviderSetting.Antigravity -> Unit
+            is ProviderSetting.AntigravityCli, is ProviderSetting.Antigravity -> Unit
         }
     }
     return when (this) {
@@ -79,7 +79,7 @@ internal fun ProviderSetting.defaultBaseUrlForReset(): String {
         is ProviderSetting.Claude -> ProviderSetting.Claude().baseUrl
         is ProviderSetting.Siwc, is ProviderSetting.Codex -> "" // OAuth, no base URL
         is ProviderSetting.Devin -> "" // OAuth, no base URL
-        is ProviderSetting.Antigravity -> "" // OAuth, no base URL
+        is ProviderSetting.AntigravityCli, is ProviderSetting.Antigravity -> "" // OAuth, no base URL
     }
 }
 
@@ -91,7 +91,7 @@ internal fun ProviderSetting.resetBaseUrlToDefault(): ProviderSetting {
         is ProviderSetting.Claude -> this.copy(baseUrl = defaultBaseUrl)
         is ProviderSetting.Siwc, is ProviderSetting.Codex -> this
         is ProviderSetting.Devin -> this
-        is ProviderSetting.Antigravity -> this
+        is ProviderSetting.AntigravityCli, is ProviderSetting.Antigravity -> this
     }
 }
 
@@ -102,7 +102,7 @@ internal fun ProviderSetting.isUsingDefaultBaseUrl(): Boolean {
         is ProviderSetting.Claude -> this.baseUrl
         is ProviderSetting.Siwc, is ProviderSetting.Codex -> return true
         is ProviderSetting.Devin -> return true
-        is ProviderSetting.Antigravity -> return true
+        is ProviderSetting.AntigravityCli, is ProviderSetting.Antigravity -> return true
     }
     return baseUrl == defaultBaseUrlForReset()
 }

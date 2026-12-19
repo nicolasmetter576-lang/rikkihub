@@ -1,5 +1,16 @@
 package me.rerere.rikkihub.ui.pages.extensions.workspace
 
+import me.rerere.rikkihub.ui.components.ai.ModelSelector
+import me.rerere.rikkihub.ui.components.ai.LongTextActions
+import me.rerere.ai.provider.Model
+import me.rerere.ai.provider.ModelType
+import me.rerere.ai.provider.ProviderSetting
+import me.rerere.rikkihub.data.datastore.getCurrentChatModel
+import me.rerere.rikkihub.data.datastore.chatEffort
+import me.rerere.rikkihub.ui.context.LocalSettings
+import me.rerere.rikkihub.ui.pages.chat.cli.CliChoiceChip
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.layout.Box
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
@@ -87,6 +98,10 @@ internal fun tuiqiaoErrorText(reason: TuiqiaoException.Reason?, message: String?
 @Composable
 internal fun WorkspaceTuiqiaoSheet(
     session: WorkspaceTuiqiaoSession,
+    entry: WorkspaceTuiqiaoEntry,
+    onSelectModel: (Model, String?) -> Unit,
+    onResume: () -> Unit,
+    onRetryWithCli: (String, Model) -> Unit,
     status: WorkspaceTuiqiaoStatus,
     slotStatus: Map<String, WorkspaceTuiqiaoStatus>,
     items: List<WorkspaceTuiqiaoItem>,
@@ -102,15 +117,30 @@ internal fun WorkspaceTuiqiaoSheet(
     onReplace: (TuiqiaoCandidate) -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val settings = LocalSettings.current
+    val id = entry.prepared.modelId ?: config.defaultModelId ?: settings.getCurrentChatModel()?.id
+    val effort = when {
+        entry.prepared.modelId != null -> entry.prepared.cliEffort
+        config.defaultModelId != null -> config.defaultCliEffort
+        else -> settings.chatEffort()
+    }
+    val cli = settings.providers.filterIsInstance<ProviderSetting.AntigravityCli>().firstOrNull()
+    val available = cli?.models.orEmpty().filter { cli?.unavailableReason(it.modelId, null) == null }
+    val fallback = available.find { it.id == id }
+        ?: available.find { model -> entry.prepared.slots.any { it.role?.modelId == model.id } }
+        ?: available.firstOrNull()
     var showSettings by rememberSaveable { mutableStateOf(false) }
     var originalExpanded by remember(session) { mutableStateOf(false) }
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
         WorkspaceDraftColumn(
             Modifier.fillMaxWidth(), rememberScrollState(),
-            padding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 16.dp),
+            padding = PaddingValues(start = 12.dp, end = 12.dp, bottom = 12.dp),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(stringResource(R.string.tuiqiao_title), style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+                Text(stringResource(R.string.tuiqiao_title), style = MaterialTheme.typography.titleMedium)
+                Box(Modifier.weight(1f), contentAlignment = Alignment.CenterEnd) {
+                    ModelSelector(id, settings.providers, ModelType.CHAT, currentCliEffort = effort, onSelectWithEffort = onSelectModel)
+                }
                 IconButton(onClick = { showSettings = !showSettings }) {
                     Icon(HugeIcons.Settings03, contentDescription = stringResource(R.string.tuiqiao_settings), modifier = Modifier.size(20.dp))
                 }
@@ -148,6 +178,14 @@ internal fun WorkspaceTuiqiaoSheet(
                     Text(stringResource(R.string.tuiqiao_expand_paragraph))
                 }
             }
+            entry.pending?.let { pending ->
+                CliChoiceChip(stringResource(R.string.agy_checkpoint, pending.completed, pending.total), false, onResume)
+            }
+            entry.work?.progress?.takeIf { it.stage == "整理背景" }?.let { progress ->
+                val text = progress.completedText + progress.preview
+                if (text.isNotEmpty()) SelectionContainer { WorkspaceDraftText(text) }
+                LongTextActions(progress)
+            }
             if (status == WorkspaceTuiqiaoStatus.Loading) LinearProgressIndicator(Modifier.fillMaxWidth())
             if (items.isNotEmpty()) {
                 Text(stringResource(R.string.tuiqiao_pick_hint), style = MaterialTheme.typography.labelSmall,
@@ -157,6 +195,14 @@ internal fun WorkspaceTuiqiaoSheet(
             for (slot in session.slots) {
                 val slotState = slotStatus[slot.key] ?: WorkspaceTuiqiaoStatus.Done
                 val found = items.filter { it.slot == slot.key }
+                val progress = entry.work?.slots?.get(slot.key)
+                if (progress != null && slotState != WorkspaceTuiqiaoStatus.Done) {
+                    val partial = progress.completedText + progress.preview
+                    if (partial.isNotEmpty()) SelectionContainer { WorkspaceDraftText(partial) }
+                    LongTextActions(progress, if (slotState is WorkspaceTuiqiaoStatus.Failed) {
+                        { onRetrySlot(slot.key) }
+                    } else null)
+                }
                 found.forEach { item ->
                     TuiqiaoCandidateCard(item.candidate, slot.roleName, Modifier.testTag("tuiqiao-candidate-${index++}"),
                         onClick = { onCopy(item.candidate) }, onReplace = { onReplace(item.candidate) })
@@ -168,15 +214,17 @@ internal fun WorkspaceTuiqiaoSheet(
                         Text(stringResource(R.string.tuiqiao_loading), style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
-                    slotState is WorkspaceTuiqiaoStatus.Failed && status !is WorkspaceTuiqiaoStatus.Failed ->
-                        TuiqiaoRolePlaceholder(slot.roleName, tuiqiaoErrorText(slotState.reason, slotState.message)) {
-                            onRetrySlot(slot.key)
+                    slotState is WorkspaceTuiqiaoStatus.Failed -> {
+                        if (progress?.failedSegment == null) {
+                            TuiqiaoRolePlaceholder(slot.roleName, tuiqiaoErrorText(slotState.reason, slotState.message)) {
+                                onRetrySlot(slot.key)
+                            }
                         }
+                        if (slotState.reason == TuiqiaoException.Reason.SELECTION_TOO_LONG && fallback != null) {
+                            CliChoiceChip(stringResource(R.string.agy_role_retry), false, { onRetryWithCli(slot.key, fallback) })
+                        }
+                    }
                 }
-            }
-            if (status is WorkspaceTuiqiaoStatus.Failed) {
-                Text(tuiqiaoErrorText(status.reason, status.message), color = MaterialTheme.colorScheme.error,
-                    style = MaterialTheme.typography.bodySmall)
             }
             if (status != WorkspaceTuiqiaoStatus.Loading) {
                 TextButton(onClick = onRegenerate, modifier = Modifier.align(Alignment.End).testTag("tuiqiao-regenerate")) {

@@ -80,6 +80,7 @@ data class ProjectMember(
     val seen: Map<String, String> = emptyMap(),
     val updatedAt: Long = System.currentTimeMillis(),
     val initialSent: Boolean = false,
+    val initialCliEffort: String? = null,
 )
 
 @Serializable

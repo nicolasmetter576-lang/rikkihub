@@ -1,3 +1,4 @@
+import { discardTask, type LongProgress } from "./translator";
 /**
  * 推敲结果缓存：面板收起不丢弃（还在生成的继续生成），同一处文字再推敲先显示旧结果，「换一批」才重新请求。
  * 只在内存里（模块级），刷新页面即清空。键 = 文件身份 + 规整（去两端空白）后的原文；位置可以变。
@@ -21,6 +22,7 @@ export type TuiqiaoStatus = { kind: "loading" } | { kind: "done" } | { kind: "er
 export type TuiqiaoItem = { slot: string; candidate: TuiqiaoCandidate };
 
 export interface TuiqiaoEntryState {
+  progress?: Record<string, LongProgress>;
   prepared: TuiqiaoPrepared | null;
   items: TuiqiaoItem[];
   slotStatus: Record<string, TuiqiaoStatus>;
@@ -51,6 +53,23 @@ export class TuiqiaoEntry {
   state: TuiqiaoEntryState = { prepared: null, items: [], slotStatus: {}, overall: { kind: "loading" } };
   /** Set once the original is known; the cache key. */
   original: string | null = null;
+  private readonly tasks = new Set<string>();
+  private readonly overrides = new Map<string, Pick<TuiqiaoRequest, "slotModelId" | "slotCliEffort">>();
+
+  discard() {
+    this.abort();
+    this.tasks.forEach(id => discardTask(id));
+  }
+
+  pause() {
+    this.abort();
+    const paused = { kind: "error", code: "CANCELLED", message: "" } as const;
+    this.update({
+      overall: this.state.prepared ? { kind: "done" } : paused,
+      slotStatus: Object.fromEntries(Object.entries(this.state.slotStatus).map(([key, status]) =>
+        [key, status.kind === "loading" ? paused : status])),
+    });
+  }
   private readonly listeners = new Set<() => void>();
   private readonly controllers = new Set<AbortController>();
 
@@ -92,13 +111,23 @@ export class TuiqiaoEntry {
   run(body: TuiqiaoRequest, onlySlot?: string) {
     if (onlySlot) {
       if (this.state.slotStatus[onlySlot]?.kind === "loading") return;
+      if (body.slotModelId) {
+        this.overrides.set(onlySlot, { slotModelId: body.slotModelId, slotCliEffort: body.slotCliEffort });
+      } else if (body.resumeFromTaskId) {
+        body = { ...body, ...this.overrides.get(onlySlot) };
+      } else {
+        this.overrides.delete(onlySlot);
+      }
       this.update({
+        overall: { kind: "done" },
+        progress: body.resumeFromTaskId ? this.state.progress : Object.fromEntries(Object.entries(this.state.progress ?? {}).filter(([, p]) => p.slot !== onlySlot)),
         items: this.state.items.filter(item => item.slot !== onlySlot),
         slotStatus: { ...this.state.slotStatus, [onlySlot]: { kind: "loading" } },
       });
     }
     const controller = new AbortController();
     this.controllers.add(controller);
+    if (body.taskId) this.tasks.add(body.taskId);
     let runSlots: string[] = onlySlot ? [onlySlot] : [];
     const finish = (next: TuiqiaoStatus) => {
       const copy = { ...this.state.slotStatus };
@@ -145,7 +174,14 @@ export class TuiqiaoEntry {
           }
         }
       },
-      { signal: controller.signal },
+      { signal: controller.signal, onProgress: progress => {
+        if (controller.signal.aborted) return;
+        const key = JSON.stringify([progress.slot, progress.candidate]);
+        const next = { ...this.state.progress };
+        delete next[key];
+        next[key] = progress;
+        this.update({ progress: next });
+      } },
     );
   }
 }
@@ -204,7 +240,7 @@ export class TuiqiaoCache {
   /** 原文已被替换：丢掉这条结果并中止它的请求。 */
   remove(entry: TuiqiaoEntry) {
     for (const [key, value] of this.entries) if (value === entry) this.entries.delete(key);
-    entry.abort();
+    entry.discard();
   }
 
   private register(entry: TuiqiaoEntry) {

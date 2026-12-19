@@ -1,3 +1,9 @@
+import type { ModelChoice } from "@overlay/types/settings";
+import { useSettingsStore } from "~/stores";
+import { chatChoice, cliIssue, cliProvider, isCliModel } from "~/lib/cli-models";
+import { ModelPicker } from "~/components/input/model-list";
+import { Checkpoints, LongProgressView, ProgressLabel } from "./long-progress";
+import { newTask } from "@overlay/lib/translator";
 import * as React from "react";
 
 import { ChevronDown, ChevronUp, Settings2 } from "lucide-react";
@@ -15,7 +21,7 @@ import { tuiqiaoCache, type TuiqiaoEntry, type TuiqiaoEntryState, type TuiqiaoSt
 import {
   fetchTuiqiaoConfig,
   TUIQIAO_EXPLANATIONS,
-  TUIQIAO_MODES,
+  TUIQIAO_MODES, TUIQIAO_MAX_SELECTION_CHARS,
   updateTuiqiaoConfig,
   type TuiqiaoCandidate,
   type TuiqiaoConfig,
@@ -31,6 +37,7 @@ const noSubscribe = () => () => undefined;
 export interface TuiqiaoPanelRequest {
   /** 文件身份（工作区 + 区域 + 路径之类）：结果按它和原文缓存。 */
   fileKey: string;
+  sourceVersion?: string;
   fileName: string;
   /** Reads the current document (the request always sends the latest text). */
   getSource: () => string;
@@ -56,32 +63,52 @@ export function WorkspaceTuiqiaoPanel({
 }) {
   const { t } = useTranslation("workspace");
   const [entry, setEntry] = React.useState<TuiqiaoEntry | null>(null);
-  const { prepared, items, slotStatus, overall } = React.useSyncExternalStore(
+  const { prepared, items, slotStatus, overall, progress } = React.useSyncExternalStore(
     entry?.subscribe ?? noSubscribe,
     entry?.getState ?? (() => EMPTY_STATE),
     entry?.getState ?? (() => EMPTY_STATE),
   );
   const [config, setConfig] = React.useState<TuiqiaoConfig | null>(null);
+  const settings = useSettingsStore(s => s.settings);
+  const [choice, setChoice] = React.useState<ModelChoice>({});
+  const [minimized, setMinimized] = React.useState(false);
+  const configModel = settings?.tuiqiao;
+  const inherited = configModel?.defaultModelId ? { modelId: configModel.defaultModelId, cliEffort: configModel.defaultCliEffort } : chatChoice(settings);
+  const cli = isCliModel(settings, choice.modelId ?? inherited.modelId);
+  const provider = cliProvider(settings);
+  const cliRole = !choice.modelId && configModel?.roles?.find(r => r.enabled && isCliModel(settings, r.modelId));
+  const fallback = cli ? (choice.modelId ? choice : inherited) : cliRole || {
+    modelId: provider?.enabled ? provider.models.find(m => !cliIssue(provider, m))?.id : undefined,
+  };
+  const tooLong = React.useMemo(() => !!request && request.getSource().slice(request.start, request.end).trim().length >
+    TUIQIAO_MAX_SELECTION_CHARS, [request]);
   const [showSettings, setShowSettings] = React.useState(false);
   const [originalExpanded, setOriginalExpanded] = React.useState(false);
 
   React.useEffect(() => {
     if (!request) return;
     const source = request.getSource();
-    setEntry(
-      tuiqiaoCache.lookup(request.fileKey, source, request.start, request.end) ??
-        tuiqiaoCache.start(request.fileKey, { fileName: request.fileName, source, start: request.start, end: request.end }),
-    );
+    setChoice({});
+    setMinimized(false);
+    const cached = tuiqiaoCache.lookup(request.fileKey, source, request.start, request.end);
+    const local = isCliModel(settings, inherited.modelId) || configModel?.roles?.some(r => r.enabled && isCliModel(settings, r.modelId));
+    setEntry(cached ?? (tooLong && !local ? null : tuiqiaoCache.start(request.fileKey, {
+      fileName: request.fileName, source, start: request.start, end: request.end,
+      ...(local && newTask("tuiqiao", undefined, request.sourceVersion)),
+    })));
     setOriginalExpanded(false);
     if (!config) fetchTuiqiaoConfig().then(setConfig).catch(() => undefined);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [request]);
 
   /** A fresh request for the shown range; with [onlySlot] it re-runs that one slot of the shown entry. */
-  const rerun = (extra: { mode?: TuiqiaoMode; expand?: "SENTENCE" | "PARAGRAPH" }, onlySlot?: string) => {
+  const rerun = (extra: { mode?: TuiqiaoMode; expand?: "SENTENCE" | "PARAGRAPH" }, onlySlot?: string, rescue?: ModelChoice, resume?: string) => {
     if (!request) return;
     const range = prepared ?? request;
-    const body: TuiqiaoRequest = { fileName: request.fileName, source: request.getSource(), start: range.start, end: range.end, ...extra };
+    const body: TuiqiaoRequest = { fileName: request.fileName, source: request.getSource(), start: range.start, end: range.end, ...extra,
+      ...choice, ...(rescue?.modelId && { slotModelId: rescue.modelId, slotCliEffort: rescue.cliEffort }),
+      ...((cli || cliRole || rescue || resume) && newTask("tuiqiao", resume, request.sourceVersion)),
+    };
     if (onlySlot && entry) {
       tuiqiaoCache.retrySlot(entry, body, onlySlot);
       return;
@@ -112,6 +139,7 @@ export function WorkspaceTuiqiaoPanel({
   };
 
   const errorText = (code: string, message: string) => {
+    if (code === "CANCELLED") return t("translate.cancelled");
     const known = ["EMPTY_SELECTION", "SELECTION_TOO_LONG", "NO_MODEL", "NO_CANDIDATES", "MARKUP_BROKEN", "TIMEOUT"];
     if (known.includes(code)) return t(`tuiqiao.errors.${code}`);
     if (code === "HTTP_400" && /too long/i.test(message)) return t("tuiqiao.errors.SELECTION_TOO_LONG");
@@ -119,11 +147,18 @@ export function WorkspaceTuiqiaoPanel({
     return message || t("tuiqiao.errors.MODEL_ERROR");
   };
 
-  const loading = overall.kind === "loading" || Object.values(slotStatus).some(status => status.kind === "loading");
+  const loading = !!entry && (overall.kind === "loading" || Object.values(slotStatus).some(status => status.kind === "loading"));
   const status: TuiqiaoStatus = loading ? { kind: "loading" } : overall;
 
+  const parts = Object.values(progress ?? {});
+  const latest = parts.at(-1);
+  if (minimized && request) return <button type="button" className="w-full border-t py-2 text-sm text-primary" onClick={() => setMinimized(false)}>
+    {t("tuiqiao.title")} {latest && <ProgressLabel progress={latest} />} · {t("cli:expand")}
+  </button>;
   return (
-    <Sheet open={request !== null} onOpenChange={open => { if (!open) onClose(); }}>
+    <Sheet open={request !== null} onOpenChange={open => { if (!open) {
+      if (entry && ((loading && (cli || cliRole)) || parts.length)) setMinimized(true); else onClose();
+    } }}>
       <SheetContent side="bottom" className="max-h-[85vh] overflow-y-auto" data-testid="tuiqiao-panel">
         <div className="mx-auto flex min-h-0 w-full max-w-2xl flex-col gap-3 px-4 pb-4">
           <SheetHeader className="flex-row items-center gap-2 px-0 pr-10 pb-0">
@@ -151,6 +186,14 @@ export function WorkspaceTuiqiaoPanel({
               <Settings2 className="size-4" />
             </Button>
           </SheetHeader>
+          <div className="flex flex-wrap items-center gap-1">
+            <ModelPicker label={t("cli:temporary")} choice={choice} onChange={setChoice} disabled={loading}
+              inherited={inherited} follow={t("cli:roleRules")} className="min-w-0 flex-1 border" />
+            {loading && <Button variant="ghost" size="sm" onClick={() => entry?.pause()}>{t("zaizao.stop")}</Button>}
+            <Button variant="ghost" size="sm" onClick={() => { if (entry) tuiqiaoCache.remove(entry); setEntry(null); onClose(); }}>{t("cli:discard")}</Button>
+          </div>
+          {!entry && tooLong && !cli && !cliRole && <p className="text-xs">{t("cli:changeCli")}</p>}
+          {(cli || cliRole) && !loading && <Checkpoints kind="tuiqiao" onResume={id => rerun({}, undefined, undefined, id)} />}
           <SheetDescription className="sr-only">{t("tuiqiao.description")}</SheetDescription>
 
           {showSettings ? (
@@ -185,7 +228,7 @@ export function WorkspaceTuiqiaoPanel({
           >
             <div className="text-xs text-muted-foreground">{t("tuiqiao.original")}</div>
             <div className={cn("rw-body whitespace-pre-wrap text-sm", !originalExpanded && "line-clamp-4")} data-testid="tuiqiao-original">
-              {prepared?.original ?? ""}
+              {prepared?.original ?? request?.getSource().slice(request.start, request.end)}
             </div>
           </button>
 
@@ -209,12 +252,18 @@ export function WorkspaceTuiqiaoPanel({
             <p className="text-xs text-muted-foreground" data-testid="tuiqiao-pick-hint">{t("tuiqiao.pick_hint")}</p>
           ) : null}
 
+          {latest && (loading || latest.failedSegment) && !prepared?.slots?.some(s => s.slot === latest.slot) &&
+            <LongProgressView progress={latest} retry={!loading ? () => rerun({}, undefined, undefined, latest.taskId) : undefined} />}
           {(overall.kind === "loading" ? [] : prepared?.slots ?? []).map(slot => {
             const slotItems = items.filter(item => item.slot === slot.slot);
             const state: TuiqiaoStatus = slotStatus[slot.slot] ?? { kind: "done" };
             const roleName = slot.kind === "role" ? slot.name ?? "" : null;
             return (
               <React.Fragment key={slot.slot}>
+                {parts.filter(p => p.slot === slot.slot && (p.failedSegment || (state.kind !== "done" && !slotItems.some(i => i.candidate.text === p.completedText)))).map(p => (
+                  <LongProgressView key={p.candidate ?? "background"} progress={p}
+                    retry={state.kind !== "loading" ? () => rerun({ mode: prepared?.mode }, slot.slot, undefined, p.taskId) : undefined} />
+                ))}
                 {slotItems.map(item => {
                   const index = items.indexOf(item);
                   return (
@@ -236,7 +285,10 @@ export function WorkspaceTuiqiaoPanel({
                 {slotItems.length === 0 && state.kind === "loading" && roleName === null ? (
                   <p className="text-xs text-muted-foreground">{t("tuiqiao.loading")}</p>
                 ) : null}
-                {state.kind === "error" && overall.kind !== "error" ? (
+                {state.kind === "error" && state.code === "SELECTION_TOO_LONG" && fallback.modelId &&
+                  <Button size="sm" variant="outline" onClick={() => rerun({ mode: prepared?.mode }, slot.slot, fallback)}>
+                    {t("cli:retrySlot")}</Button>}
+                {state.kind === "error" ? (
                   <SlotPlaceholder roleName={roleName} text={errorText(state.code, state.message)} error
                     retryLabel={t("tuiqiao.retry")} onRetry={() => rerun({ mode: prepared?.mode }, slot.slot)} />
                 ) : null}
@@ -252,9 +304,9 @@ export function WorkspaceTuiqiaoPanel({
 
           {!loading ? (
             <div className="flex justify-end">
-              <Button variant="ghost" size="sm" data-testid="tuiqiao-regenerate"
+              <Button variant="ghost" size="sm" data-testid="tuiqiao-regenerate" disabled={tooLong && !cli && !cliRole}
                 onClick={() => rerun(prepared ? { mode: prepared.mode } : {})}>
-                {status.kind === "error" ? t("tuiqiao.retry") : t("tuiqiao.regenerate")}
+                {!entry ? t("cli:run") : status.kind === "error" ? t("tuiqiao.retry") : t("tuiqiao.regenerate")}
               </Button>
             </div>
           ) : null}

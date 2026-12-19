@@ -1,3 +1,5 @@
+import { ModelField } from "@overlay/components/settings/model-field";
+import { chatChoice } from "~/lib/cli-models";
 import * as React from "react";
 
 import { X } from "lucide-react";
@@ -10,10 +12,8 @@ import { Input } from "~/components/ui/input";
 import { Switch } from "~/components/ui/switch";
 import { Textarea } from "~/components/ui/textarea";
 import { extractErrorMessage } from "~/lib/error";
-import { getModelDisplayName } from "~/lib/display";
 import { useSettingsStore } from "~/stores";
 import { SettingsField, SettingsPageHeader, SettingsSegmented, SettingsSelectField } from "@overlay/components/settings/settings-ui";
-import { listChatModels } from "@overlay/lib/settings";
 import {
   fetchZaizaoConfig,
   updateZaizaoConfig,
@@ -24,7 +24,6 @@ import {
   type ZaizaoType,
 } from "@overlay/lib/zaizao";
 
-const ASSISTANT_MODEL = "__assistant__";
 
 /**
  * 再造设置（与 App「设置 → 再造」同一份配置）：模型与推理参数、是否发送后文、默认类型、三个类型的提示词、
@@ -67,46 +66,33 @@ export default function SettingsZaizaoPage() {
     );
   }
 
-  const chatModels = settings ? listChatModels(settings) : [];
-
   return (
     <div className="space-y-6">
       <SettingsPageHeader title={t("zaizao.title")} description={t("zaizao.description")} />
 
       <section className="space-y-3 rounded-xl border p-3">
         <h2 className="text-base font-semibold">{t("zaizao.model_section")}</h2>
-        <SettingsSelectField
-          label={t("zaizao.model")}
-          value={config.modelId ?? ASSISTANT_MODEL}
-          onValueChange={value => void apply({ modelId: value === ASSISTANT_MODEL ? null : value })}
-          options={[
-            { value: ASSISTANT_MODEL, label: t("zaizao.model_assistant") },
-            ...(config.modelId && !chatModels.some(({ model }) => model.id === config.modelId)
-              ? [{ value: config.modelId, label: t("zaizao.model_missing") }] : []),
-            ...chatModels.map(({ provider, model }) => ({
-              value: model.id,
-              label: `${provider.name} / ${getModelDisplayName(model.displayName, model.modelId)}`,
-            })),
-          ]}
-        />
+        <ModelField label={t("zaizao.model")} choice={config} inherited={chatChoice(settings)}
+          follow={t("zaizao.model_assistant")} onChange={choice => apply(choice)}>
+          <SettingsSelectField
+            label={t("zaizao.reasoning")}
+            value={config.reasoningLevel}
+            onValueChange={value => void apply({ reasoningLevel: value as ZaizaoConfig["reasoningLevel"] })}
+            options={ZAIZAO_REASONING_LEVELS.map(level => ({ value: level, label: t(`reasoning.${level}`) }))}
+          />
+          <div className="grid gap-3 sm:grid-cols-3">
+            <NumberField label={t("zaizao.temperature")} value={config.temperature} min={0} max={2} step={0.1} testId="zaizao-temperature"
+              valid={value => value >= 0 && value <= 2} onCommit={temperature => apply({ temperature })} />
+            <NumberField label={t("zaizao.top_p")} value={config.topP} min={0} max={1} step={0.05} testId="zaizao-top-p"
+              valid={value => value > 0 && value <= 1} onCommit={topP => apply({ topP })} />
+            <NumberField label={t("zaizao.max_tokens")} value={config.maxTokens} min={1} step={1} testId="zaizao-max-tokens"
+              valid={value => Number.isInteger(value) && value > 0} onCommit={maxTokens => apply({ maxTokens })} />
+          </div>
+          <p className="text-xs text-muted-foreground">{t("zaizao.params_hint")}</p>
+        </ModelField>
         <p className={config.modelMissing ? "text-xs text-destructive" : "text-xs text-muted-foreground"}>
           {config.modelMissing ? t("zaizao.model_missing") : t("zaizao.model_hint")}
         </p>
-        <SettingsSelectField
-          label={t("zaizao.reasoning")}
-          value={config.reasoningLevel}
-          onValueChange={value => void apply({ reasoningLevel: value as ZaizaoConfig["reasoningLevel"] })}
-          options={ZAIZAO_REASONING_LEVELS.map(level => ({ value: level, label: t(`reasoning.${level}`) }))}
-        />
-        <div className="grid gap-3 sm:grid-cols-3">
-          <NumberField label={t("zaizao.temperature")} value={config.temperature} min={0} max={2} step={0.1} testId="zaizao-temperature"
-            valid={value => value >= 0 && value <= 2} onCommit={temperature => apply({ temperature })} />
-          <NumberField label={t("zaizao.top_p")} value={config.topP} min={0} max={1} step={0.05} testId="zaizao-top-p"
-            valid={value => value > 0 && value <= 1} onCommit={topP => apply({ topP })} />
-          <NumberField label={t("zaizao.max_tokens")} value={config.maxTokens} min={1} step={1} testId="zaizao-max-tokens"
-            valid={value => Number.isInteger(value) && value > 0} onCommit={maxTokens => apply({ maxTokens })} />
-        </div>
-        <p className="text-xs text-muted-foreground">{t("zaizao.params_hint")}</p>
       </section>
 
       <section className="space-y-3 rounded-xl border p-3">

@@ -100,6 +100,8 @@ data class BoardSettings(
     val imageGenProviderId: String? = null,
     /** Optional `:mediagen` modelId string for board image generation; null = auto. */
     val imageGenModelId: String? = null,
+    val writerCliEffort: String? = null,
+    val stewardCliEffort: String? = null,
 )
 
 @Serializable

@@ -115,6 +115,7 @@ A path reads: 설정 › <page> › <item>. `##` headings are the groups on the 
   - DeepSeek 네이티브 제목 [switch]
   - 채팅 제안 활성화 [switch]
   - 사고 예산
+  - 제목 모델
 - 번역
   - 스크린샷 문자 인식
   - 비전 모델

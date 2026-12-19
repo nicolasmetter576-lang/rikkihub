@@ -1,3 +1,4 @@
+import { ModelList } from "./model-list";
 import * as React from "react";
 
 import { useMutation } from "@tanstack/react-query";
@@ -48,6 +49,7 @@ export function AssistantQuickConfigDialog({
             </Button>
           ) : null}
         </DialogHeader>
+        <ModelList className="w-full border" />
         {currentAssistant ? <PromptEntrySwitches /> : null}
       </DialogContent>
     </Dialog>

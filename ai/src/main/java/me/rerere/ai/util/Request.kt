@@ -38,6 +38,7 @@ fun ProviderSetting.mergeCustomHeaders(headers: List<CustomHeader> = emptyList()
             else -> emptySet()
         }
         is ProviderSetting.Siwc, is ProviderSetting.Codex, is ProviderSetting.Devin, is ProviderSetting.Antigravity -> emptySet()
+        is ProviderSetting.AntigravityCli -> return emptyList<CustomHeader>().toHeaders()
     }
     val names = headers.filter { it.name.isNotBlank() }.map { it.name.lowercase() }.toSet() + protocolNames
     return (customHeaders.filter { it.name.lowercase() !in names } + headers).toHeaders()

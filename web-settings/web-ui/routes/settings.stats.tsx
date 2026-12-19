@@ -190,10 +190,18 @@ function Section({ title, children }: { title?: string; children: React.ReactNod
 function SummaryCard({ report }: { report: UsageStatsReport }) {
   const { t } = useTranslation("settings");
   const total = report.total;
+  const apiAmount = { ...total };
+  for (const { kind, amount } of report.providers) {
+    if (kind !== "CLI") continue;
+    apiAmount.totalTokens -= amount.totalTokens;
+    apiAmount.promptTokens -= amount.promptTokens;
+    apiAmount.completionTokens -= amount.completionTokens;
+  }
   let costNote = t("stats.cost");
-  if (total.totalTokens > 0 && total.pricedTokens === 0) costNote = t("stats.cost_none");
-  else if (total.totalTokens > 0 && !isFullyPriced(total)) {
-    costNote = t("stats.cost_partial", { percent: formatPercent(total.pricedTokens / (total.promptTokens + total.completionTokens)) });
+  if (!apiAmount.totalTokens && total.totalTokens) costNote = t("cli:noBill");
+  else if (apiAmount.totalTokens > 0 && total.pricedTokens === 0) costNote = t("stats.cost_none");
+  else if (apiAmount.totalTokens > 0 && !isFullyPriced(apiAmount)) {
+    costNote = t("stats.cost_partial", { percent: formatPercent(total.pricedTokens / (apiAmount.promptTokens + apiAmount.completionTokens)) });
   }
   return (
     <Section>
@@ -298,7 +306,12 @@ function Bar({ value, max }: { value: number; max: number }) {
   );
 }
 
-function AmountText({ amount }: { amount: UsageAmount }) {
+function AmountText({ amount, local }: { amount: UsageAmount; local?: boolean }) {
+  const { t } = useTranslation("cli");
+  if (local) return <div className="text-right text-xs tabular-nums">
+    <p>{t("steps", { count: amount.requests })} · {t("tokens", { amount: formatTokens(amount.totalTokens) })}</p>
+    {(!!amount.incompleteRequests || !amount.totalTokens) && <p className="text-muted-foreground">{t("unreported")}</p>}
+  </div>;
   return (
     <div className="shrink-0 text-right">
       <div className="text-sm tabular-nums">{formatTokens(amount.totalTokens)}</div>
@@ -331,7 +344,7 @@ function ProvidersCard({ report, onDelete }: { report: UsageStatsReport; onDelet
 function providerLabel(provider: UsageProviderStat, t: (key: string) => string): string {
   if (provider.kind === "UNKNOWN") return t("stats.provider_unknown");
   if (provider.kind === "DELETED") return t("stats.provider_deleted");
-  return provider.name;
+  return provider.kind === "CLI" ? provider.name + " · " + t("cli:tag") : provider.name;
 }
 
 function ProviderRow({ provider, max, onDelete }: { provider: UsageProviderStat; max: number; onDelete: () => void }) {
@@ -344,7 +357,7 @@ function ProviderRow({ provider, max, onDelete }: { provider: UsageProviderStat;
         <button type="button" className="flex min-w-0 flex-1 items-center gap-2 text-left" onClick={() => setOpen(!open)}>
           {open ? <ChevronDown className="size-4 shrink-0" /> : <ChevronRight className="size-4 shrink-0" />}
           <span className="min-w-0 flex-1 truncate font-medium">{providerLabel(provider, t)}</span>
-          <AmountText amount={provider.amount} />
+          <AmountText amount={provider.amount} local={provider.kind === "CLI"} />
         </button>
         <DeleteUsageButton onClick={onDelete} />
       </div>
@@ -358,7 +371,7 @@ function ProviderRow({ provider, max, onDelete }: { provider: UsageProviderStat;
             <p className="text-xs text-muted-foreground">{t("stats.quota_note")}</p>
           ) : null}
           {provider.models.map((model) => (
-            <ModelLine key={model.key || model.name} model={model} showProvider={false} />
+            <ModelLine key={model.key || model.name} model={model} local={provider.kind === "CLI"} showProvider={false} />
           ))}
         </div>
       ) : null}
@@ -431,12 +444,12 @@ function QuotaBlock({ quota }: { quota: QuotaEstimate }) {
   );
 }
 
-function ModelLine({ model, showProvider, onDelete }: { model: UsageModelStat; showProvider: boolean; onDelete?: () => void }) {
+function ModelLine({ model, showProvider, local, onDelete }: { local?: boolean; model: UsageModelStat; showProvider: boolean; onDelete?: () => void }) {
   const { t } = useTranslation("settings");
   const sub = [
     showProvider ? model.providerName : null,
-    t("stats.requests_count", { count: formatCount(model.amount.requests) }),
-    model.priced ? null : t("stats.no_price"),
+    local ? t("cli:tag") : t("stats.requests_count", { count: formatCount(model.amount.requests) }),
+    local || model.priced ? null : t("stats.no_price"),
   ].filter(Boolean);
   return (
     <div className="flex items-center gap-2">
@@ -444,13 +457,14 @@ function ModelLine({ model, showProvider, onDelete }: { model: UsageModelStat; s
         <div className="truncate text-sm">{model.name || t("stats.model_unknown")}</div>
         <div className="truncate text-xs text-muted-foreground">{sub.join(" · ")}</div>
       </div>
-      <AmountText amount={model.amount} />
+      <AmountText amount={model.amount} local={local} />
       {onDelete ? <DeleteUsageButton onClick={onDelete} /> : null}
     </div>
   );
 }
 
 function ModelsCard({ report, onDelete }: { report: UsageStatsReport; onDelete: (deletion: StatsDeletion) => void }) {
+  const localKeys = new Set(report.providers.filter(p => p.kind === "CLI").flatMap(p => p.models.map(m => m.key)));
   const { t } = useTranslation("settings");
   const [showAll, setShowAll] = React.useState(false);
   const max = Math.max(1, ...report.models.map((m) => m.amount.totalTokens));
@@ -460,7 +474,7 @@ function ModelsCard({ report, onDelete }: { report: UsageStatsReport; onDelete: 
       {models.map((model) => (
         <div key={model.key || model.name} className="space-y-1">
           <ModelLine
-            model={model}
+            model={model} local={localKeys.has(model.key)}
             showProvider
             onDelete={() => onDelete({ kind: "model", key: model.key, name: model.name || t("stats.model_unknown") })}
           />

@@ -275,6 +275,7 @@ data class CompressionConfigDto(
     val summaryTokens: Int,
     /** null = 跟随对话模型 */
     val modelId: String? = null,
+    val cliEffort: String? = null,
     /** 指定的压缩模型已不存在，实际用对话模型 */
     val modelMissing: Boolean = false,
     val reviewBeforeApply: Boolean,
@@ -328,6 +329,7 @@ internal fun projectCompressionConfig(settings: Settings): CompressionConfigDto 
         templateId = config.templateId.takeIf { config.templateExists(it) } ?: CompressionTemplates.GENERAL,
         summaryTokens = config.summaryTokens,
         modelId = config.modelId?.toString(),
+        cliEffort = config.cliEffort,
         modelMissing = config.modelId != null && settings.findModelById(config.modelId) == null,
         reviewBeforeApply = config.reviewBeforeApply,
         carryOriginalsMode = config.carryOriginalsMode.wire(),
@@ -341,7 +343,7 @@ internal fun projectCompressionConfig(settings: Settings): CompressionConfigDto 
 }
 
 private val COMPRESSION_CONFIG_KEYS = setOf(
-    "mode", "triggerPercent", "targetPercent", "keepRecent", "templateId", "summaryTokens", "modelId",
+    "mode", "triggerPercent", "targetPercent", "keepRecent", "templateId", "summaryTokens", "modelId", "cliEffort",
     "customTemplates", "reviewBeforeApply",
     "carryOriginalsMode", "carryOriginalsCount", "carryIncludeReplies", "maxChunkRequests", "chunkTimeoutSeconds",
 )
@@ -438,7 +440,7 @@ internal fun mergeCompressionConfig(config: CompressionConfig, body: JsonObject,
         if (!result.templateExists(id)) throw BadRequestException("Unknown template '$id'")
         result = result.copy(templateId = id)
     }
-    return result
+    return result.copy(cliEffort = body.effortFor(settings, result.modelId, config.modelId, config.cliEffort))
 }
 
 internal fun ConversationCompressionOverride?.toDto() = ConversationCompressionDto(

@@ -1,5 +1,12 @@
 package me.rerere.rikkihub.ui.pages.extensions.workspace
 
+import me.rerere.rikkihub.ui.components.ai.cliRuntime
+import me.rerere.rikkihub.ui.components.ai.label
+import me.rerere.rikkihub.data.ai.tuiqiao.TuiqiaoHandler
+import me.rerere.rikkihub.data.ai.zaizao.ZaizaoHandler
+import me.rerere.rikkihub.ui.pages.chat.cli.CliChoiceChip
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import me.rerere.rikkihub.ui.components.ui.AppBarAction
 import me.rerere.rikkihub.ui.theme.LocalFinishes
 import me.rerere.hugeicons.stroke.TextFont
@@ -644,6 +651,9 @@ internal fun WorkspaceFileEditorPane(
     remotePollEnabled: Boolean = false,
     branchBar: (@Composable () -> Unit)? = null,
 ) {
+    val tuiqiaoHandler = koinInject<TuiqiaoHandler>()
+    val zaizaoHandler = koinInject<ZaizaoHandler>()
+    val runtime = cliRuntime()
     val tuiqiaoCache = koinInject<WorkspaceTuiqiaoCache>()
     val zaizaoCache = koinInject<WorkspaceZaizaoCache>()
     val settingsStore = koinInject<SettingsStore>()
@@ -772,10 +782,10 @@ internal fun WorkspaceFileEditorPane(
     val tuiqiaoEmptyMessage = stringResource(R.string.tuiqiao_error_empty)
     val tuiqiaoTooLongMessage = stringResource(R.string.tuiqiao_error_too_long, Tuiqiao.MAX_SELECTION_CHARS)
     val tuiqiaoVm: WorkspaceTuiqiaoViewModel = viewModel(key = "workspace-tuiqiao:$fileKey") {
-        WorkspaceTuiqiaoViewModel(tuiqiaoCache, settingsStore, fileKey)
+        WorkspaceTuiqiaoViewModel(tuiqiaoCache, settingsStore, fileKey, tuiqiaoHandler, runtime)
     }
     val zaizaoVm: WorkspaceZaizaoViewModel = viewModel(key = "workspace-zaizao:$fileKey") {
-        WorkspaceZaizaoViewModel(zaizaoCache, settingsStore, fileKey)
+        WorkspaceZaizaoViewModel(zaizaoCache, settingsStore, fileKey, zaizaoHandler)
     }
     val zaizaoTooLongMessage = stringResource(R.string.zaizao_error_too_long, Zaizao.MAX_SELECTION_CHARS)
     // 推敲 replaces source text, so it needs what autosave needs; only file types enabled in its settings.
@@ -925,6 +935,8 @@ internal fun WorkspaceFileEditorPane(
             replace(start, entry.liveEnd, draft.result)
             selection = TextRange(start + draft.result.length)
         }
+        entry.applied = true
+        draft.work?.let { work -> scope.launch { runtime.discardLongText(work.task.taskId, work.owner) } }
         zaizaoVm.close()
         toaster.show(tuiqiaoReplacedMessage, type = ToastType.Success)
     }
@@ -1405,6 +1417,16 @@ internal fun WorkspaceFileEditorPane(
     if (tuiqiaoSession != null) {
         WorkspaceTuiqiaoSheet(
             session = tuiqiaoSession,
+            entry = tuiqiaoVm.entry!!,
+            onResume = tuiqiaoVm::resume,
+            onRetryWithCli = tuiqiaoVm::retryWithCli,
+            onSelectModel = { model, effort ->
+                val source = textState.text.toString()
+                if (tuiqiaoSession.end > source.length ||
+                    source.substring(tuiqiaoSession.start, tuiqiaoSession.end) != tuiqiaoSession.original
+                ) toaster.show(tuiqiaoChangedMessage, type = ToastType.Error)
+                else if (tuiqiaoVm.select(source, model, effort) != null) toaster.show(tuiqiaoTooLongMessage)
+            },
             status = tuiqiaoVm.status,
             slotStatus = tuiqiaoVm.slotStatus,
             items = tuiqiaoVm.items,
@@ -1452,7 +1474,7 @@ internal fun WorkspaceFileEditorPane(
             range.collapsed || textState.text.subSequence(range.min, range.max).isBlank() ->
                 toaster.show(context.getString(R.string.workspace_translate_select), type = ToastType.Info)
             touchesLock(range.min, range.max) -> toaster.show(lockBlockedMessage, type = ToastType.Info)
-            else -> translation = WorkspaceTranslation(textState.text.toString(), range)
+            else -> translation = WorkspaceTranslation(textState.text.toString(), range, fileKey)
         }
     })
     translation?.let { session ->
@@ -1783,6 +1805,30 @@ internal fun WorkspaceFileEditorPane(
                 },
                 onTimeout = { lockUndo = null },
             )
+            val hiddenTranslation = translation?.takeIf { it.collapsed }
+            val hiddenTuiqiao = tuiqiaoVm.entry?.takeIf { !tuiqiaoVm.visible && canTuiqiao }
+            val hiddenZaizao = zaizaoVm.entry?.takeIf { !zaizaoVm.visible && canTuiqiao && it.started && !it.applied }
+            if (hiddenTranslation != null || hiddenTuiqiao != null || hiddenZaizao != null) {
+                Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    hiddenTranslation?.let { session ->
+                        CliChoiceChip(stringResource(R.string.agy_expand,
+                            session.progress?.label() ?: stringResource(R.string.translate)), false, {
+                            if (textState.text.sameTextAs(session.before)) textState.edit { selection = session.range }
+                            session.collapsed = false
+                        })
+                    }
+                    hiddenTuiqiao?.let { entry ->
+                        CliChoiceChip(stringResource(R.string.agy_expand,
+                            entry.work?.progress?.label() ?: stringResource(R.string.tuiqiao_title)), false, tuiqiaoVm::expandSheet)
+                    }
+                    hiddenZaizao?.let { entry ->
+                        val work = entry.rounds.flatMap { it.drafts }.maxByOrNull { it.seq }?.work
+                        CliChoiceChip(stringResource(R.string.agy_expand,
+                            work?.progress?.label() ?: stringResource(R.string.zaizao_title)), false, zaizaoVm::expandSheet)
+                    }
+                }
+            }
             WorkspaceEditorStatusBar(
                 fileName = fileName,
                 path = document.displayPath,

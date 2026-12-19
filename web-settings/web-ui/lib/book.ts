@@ -236,6 +236,7 @@ export interface BeatPresence {
 }
 
 export interface BookConfig {
+  cliEffort?: string | null;
   modelId?: string | null;
   modelMissing: boolean;
   reasoningLevel: string;
@@ -244,7 +245,7 @@ export interface BookConfig {
 
 export const fetchBookConfig = () => api.get<BookConfig>("book/config");
 
-export const updateBookConfig = (patch: Partial<Pick<BookConfig, "modelId" | "reasoningLevel" | "temperature">>) =>
+export const updateBookConfig = (patch: Partial<Pick<BookConfig, "modelId" | "cliEffort" | "reasoningLevel" | "temperature">>) =>
   api.put<BookConfig>("book/config", patch);
 
 /** 依次插入（每处的位置以前面几处插好为准）换成对原文的一组改动，编辑器里算一步。 */
@@ -862,7 +863,7 @@ export const bookApi = {
   writing(id: string, chapterId: string) {
     return api.get<BeatWriting>(`${notesPath(id, chapterId)}/writing`);
   },
-  writeBeats(id: string, chapterId: string, request: { beats: string[]; note?: string; modelId?: string }) {
+  writeBeats(id: string, chapterId: string, request: { beats: string[]; note?: string; modelId?: string; cliEffort?: string | null }) {
     return api.post<void>(`${notesPath(id, chapterId)}/write`, request, { retry: 0 });
   },
   splitBeats(id: string, chapterId: string) {

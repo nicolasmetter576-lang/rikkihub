@@ -1,5 +1,6 @@
 package me.rerere.rikkihub.ui.pages.chat.board
 
+import me.rerere.ai.provider.ProviderSetting
 import android.content.ClipData
 import android.content.Context
 import android.content.Intent
@@ -888,9 +889,10 @@ private fun BoardSettingsSheet(
                             .fillMaxWidth(0.83f),
                         allowClear = true,
                         modelFilter = { model, _ -> isToolCapableChatModel(model) },
-                        onSelect = { model ->
+                        currentCliEffort = settings.stewardCliEffort,
+                        onSelectWithEffort = { model, effort ->
                             val id = model.takeIf { it.modelId.isNotBlank() }?.id
-                            board.updateSettings { it.copy(stewardModelId = id?.toString()) }
+                            board.updateSettings { it.copy(stewardModelId = id?.toString(), stewardCliEffort = effort) }
                         },
                     )
                     val stewardMissing = stewardModelId != null && appSettings.findModelById(stewardModelId) == null
@@ -910,9 +912,11 @@ private fun BoardSettingsSheet(
                         modifier = Modifier.background(MaterialTheme.colorScheme.surfaceContainerHigh, RoundedCornerShape(10.dp))
                             .fillMaxWidth(0.83f),
                         allowClear = true,
-                        onSelect = { model ->
+                        modelFilter = { model, provider -> provider !is ProviderSetting.AntigravityCli || isToolCapableChatModel(model) },
+                        currentCliEffort = settings.writerCliEffort,
+                        onSelectWithEffort = { model, effort ->
                             val id = model.takeIf { it.modelId.isNotBlank() }?.id
-                            board.updateSettings { it.copy(writerModelId = id?.toString()) }
+                            board.updateSettings { it.copy(writerModelId = id?.toString(), writerCliEffort = effort) }
                         },
                     )
                     val resolvedWriterModel = writerModelId?.let { appSettings.findModelById(it) }

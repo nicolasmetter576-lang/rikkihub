@@ -11,6 +11,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.intOrNull
+import me.rerere.rikkihub.data.ai.CliLongText
+import me.rerere.rikkihub.data.ai.LongTextTask
+import me.rerere.rikkihub.data.ai.longTextKey
 import me.rerere.ai.ui.UIMessage
 import me.rerere.rikkihub.data.ai.tools.BookPromptLanguage
 import me.rerere.rikkihub.data.book.Beat
@@ -68,21 +71,34 @@ class BeatWriter(
     private val jobs = HashMap<Key, Job>()
 
     /** 按顺序写这些节拍；锁定的跳过。 */
-    fun write(key: Key, beatIds: List<String>, note: String = "", modelId: Uuid? = null): Boolean =
+    fun write(key: Key, beatIds: List<String>, note: String = "", modelId: Uuid? = null, cliEffort: String? = null): Boolean =
         start(key, BeatJobState(current = beatIds.firstOrNull(), queue = beatIds.drop(1)).takeIf { beatIds.isNotEmpty() }) {
             beatIds.forEachIndexed { index, id ->
                 set(key, BeatJobState(current = id, queue = beatIds.drop(index + 1)))
-                writeOne(key, id, note, modelId)
+                writeOne(key, id, note, modelId, cliEffort)
             }
         }
 
     /** 把还没有稿的节拍都写出来。 */
-    suspend fun writeAll(key: Key): Boolean =
-        write(key, store.notes(key.workspaceId, key.chapterId).beats.filter { it.drafts.isEmpty() && !it.locked }.map { it.id })
+    suspend fun writeAll(key: Key, modelId: Uuid? = null, cliEffort: String? = null): Boolean =
+        write(key, store.notes(key.workspaceId, key.chapterId).beats.filter { it.drafts.isEmpty() && !it.locked }.map { it.id }, modelId = modelId, cliEffort = cliEffort)
 
     fun split(key: Key): Boolean = start(key, BeatJobState(splitting = true)) {
         val (language, context) = context(key, store.notes(key.workspaceId, key.chapterId))
-        val beats = parseProposal(ai.complete(settings(), BeatPrompts.split(language, context)))
+        val current = settings()
+        val messages = BeatPrompts.split(language, context)
+        val cli = ai.cli(current, LongTextTask())
+        val beats = if (cli != null && !CliLongText.fits(messages, "")) {
+            val plan = messages.last().toRawText()
+            val proposals = cli.run(plan, longTextKey(key, language), "拆分节拍", restore = false,
+                prompt = { part, done -> listOf(messages.first(), UIMessage.user("前段提议：${done.takeLast(600)}\n${part.input}")) },
+                decode = { _, raw ->
+                    check(parseProposal(raw).isNotEmpty()) { "节拍提议不完整" }
+                    raw.trim() + "\n"
+                })
+            val combined = listOf(messages.first(), UIMessage.user("按全章顺序合并以下节拍，消除重复：\n$proposals"))
+            parseProposal(cli.ask(combined)).distinctBy { it.text }
+        } else parseProposal(ai.complete(current, messages))
         if (beats.isEmpty()) throw BookAiException(BookAiException.Reason.EMPTY_RESULT)
         set(key, BeatJobState(proposal = beats))
     }
@@ -129,7 +145,7 @@ class BeatWriter(
         return true
     }
 
-    private suspend fun writeOne(key: Key, beatId: String, note: String, modelId: Uuid?) {
+    private suspend fun writeOne(key: Key, beatId: String, note: String, modelId: Uuid?, cliEffort: String?) {
         val notes = store.notes(key.workspaceId, key.chapterId)
         val beat = notes.beats.firstOrNull { it.id == beatId }?.takeUnless { it.locked } ?: return
         val (language, context) = context(key, notes)
@@ -141,7 +157,15 @@ class BeatWriter(
             it.addDraft(beatId, BeatDraft(Uuid.random().toString(), text.trim(), model, note.trim(), System.currentTimeMillis(), basis))
         }
         try {
-            ai.stream(current, BeatPrompts.write(language, context, beat.id, note), modelId).collect { partial ->
+            val messages = BeatPrompts.write(language, context, beat.id, note)
+            val cli = ai.cli(current, LongTextTask(), modelId, cliEffort)
+            val output = if (cli != null && !CliLongText.fits(messages, "")) {
+                val request = BeatPrompts.request(language, context, beat, note)
+                val prior = messages.drop(1).joinToString("\n") { it.toRawText() }.removeSuffix(request)
+                val (background, _) = cli.background(prior, request, "", false)
+                listOf(messages.first(), UIMessage.user("【只读前文】\n$background\n\n$request"))
+            } else messages
+            ai.stream(current, output, modelId, cliEffort).collect { partial ->
                 text = partial
                 _states.update { map -> map[key]?.let { map + (key to it.copy(text = partial)) } ?: map }
             }
@@ -218,8 +242,7 @@ internal object BeatPrompts {
         var opening = background(zh, context)
         context.beats.forEachIndexed { index, beat ->
             if (beat.id == beatId) {
-                val request = ask(zh, index + 1, beat) + (if (note.isBlank()) "" else if (zh) "\n这次的要求：${note.trim()}" else "\nFor this one: ${note.trim()}")
-                messages += UIMessage.user(opening + request)
+                messages += UIMessage.user(opening + request(language, context, beat, note))
                 return messages
             }
             val text = beat.chosenDraft?.text ?: return@forEachIndexed
@@ -228,6 +251,12 @@ internal object BeatPrompts {
             opening = ""
         }
         return messages
+    }
+
+    fun request(language: BookPromptLanguage, context: BeatContext, beat: Beat, note: String): String {
+        val zh = language == BookPromptLanguage.ZH
+        return ask(zh, context.beats.indexOfFirst { it.id == beat.id } + 1, beat) +
+            (if (note.isBlank()) "" else if (zh) "\n这次的要求：${note.trim()}" else "\nFor this one: ${note.trim()}")
     }
 
     fun split(language: BookPromptLanguage, context: BeatContext): List<UIMessage> {

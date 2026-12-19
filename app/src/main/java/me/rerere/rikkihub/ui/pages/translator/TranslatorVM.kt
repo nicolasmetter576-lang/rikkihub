@@ -1,5 +1,11 @@
 package me.rerere.rikkihub.ui.pages.translator
 
+import me.rerere.rikkihub.ui.components.ai.LongTextRun
+import me.rerere.rikkihub.ui.components.ai.translationOwner
+import me.rerere.rikkihub.ui.components.ai.cliFor
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.paging.Pager
@@ -80,6 +86,7 @@ class TranslatorVM(
     /** 把译文放进输入框接着翻（例如回译核对），清掉旧译文 */
     fun useResultAsInput() {
         cancelTranslation()
+        longText = null
         _inputText.value = _translatedText.value
         _translatedText.value = ""
     }
@@ -90,6 +97,7 @@ class TranslatorVM(
 
     fun restoreHistory(entry: TranslationHistoryEntity) {
         cancelTranslation()
+        longText = null
         _emptyResult.value = false
         _inputText.value = entry.sourceText
         _translatedText.value = entry.translatedText
@@ -104,10 +112,17 @@ class TranslatorVM(
         viewModelScope.launch { historyRepository.deleteAll() }
     }
 
-    fun translate() {
+    internal var longText by mutableStateOf<LongTextRun?>(null)
+        private set
+
+    fun translate(resume: String? = null) {
         val inputText = _inputText.value
         if (inputText.isBlank()) return
 
+        val current = settings.value
+        val work = if (current.providers.cliFor(current.translateModeId) == null) null
+            else LongTextRun(current.translationOwner("translator", inputText, current.translateTargetLanguage), resume)
+        longText = work
         // 设置翻译中状态
         _emptyResult.value = false
         _translating.value = true
@@ -119,6 +134,7 @@ class TranslatorVM(
             try {
                 val result = translationRunner.translate(
                     sourceText = inputText,
+                    task = work?.task,
                     onStreamUpdate = { translatedText ->
                         if (currentJob === activeJob) _translatedText.value = translatedText
                     },
@@ -126,6 +142,7 @@ class TranslatorVM(
                         if (currentJob === activeJob) {
                             _emptyResult.value = finalText.isBlank()
                             _translatedText.value = finalText
+                            longText = null
                             _translating.value = false
                             currentJob = null
                             true

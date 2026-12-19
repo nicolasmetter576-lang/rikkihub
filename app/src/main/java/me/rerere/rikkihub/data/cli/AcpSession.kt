@@ -187,6 +187,7 @@ class AcpSession(
         val onUpdate: (JsonObject) -> Unit,
         val onPermission: suspend (AcpPermissionRequest) -> AcpPermissionOutcome,
         val record: ContextRun?,
+        val providerUsage: ((JsonObject) -> Unit)?,
     ) {
         val scope = CoroutineScope(SupervisorJob())
         @Volatile var internalError = false
@@ -597,7 +598,7 @@ class AcpSession(
         ): AcpPromptResult {
             val work = currentCoroutineContext()[WorkRun]
             if (work == null || !work.config.autoContinue || !agent.embeddedContext) {
-                return promptTurn(blocks, onUpdate, onCancel, onPermission)
+                return promptTurn(blocks, onUpdate, onCancel, onPermission = onPermission)
             }
 
             val draft = StringBuilder()
@@ -682,10 +683,18 @@ class AcpSession(
             return last.copy(usage = total)
         }
 
+        internal suspend fun providerPrompt(
+            blocks: List<JsonObject>,
+            onUpdate: (JsonObject) -> Unit,
+            onUsage: (JsonObject) -> Unit,
+            onPermission: suspend (AcpPermissionRequest) -> AcpPermissionOutcome,
+        ) = promptTurn(blocks, onUpdate, {}, onUsage, onPermission)
+
         private suspend fun promptTurn(
             blocks: List<JsonObject>,
             onUpdate: (JsonObject) -> Unit,
             onCancel: () -> Unit,
+            providerUsage: ((JsonObject) -> Unit)? = null,
             onPermission: suspend (AcpPermissionRequest) -> AcpPermissionOutcome,
         ): AcpPromptResult {
             check(isOpen) { "ACP session $sessionId is not open" }
@@ -693,8 +702,8 @@ class AcpSession(
             check(agent.embeddedContext || blocks.none { it.str("type") == "resource" }) {
                 "当前 CLI 未声明支持嵌入资料。成果已保留。"
             }
-            val record = currentCoroutineContext()[ContextRun]?.takeIf { it.source == "agy" || it.source == "cli" }
-            val current = Turn(onUpdate, onPermission, record?.takeIf { it.source == "agy" })
+            val record = currentCoroutineContext()[ContextRun]?.takeIf { providerUsage == null && (it.source == "agy" || it.source == "cli") }
+            val current = Turn(onUpdate, onPermission, record?.takeIf { it.source == "agy" }, providerUsage)
             lastPromptUsed = null
             compacted = false
             turn = current
@@ -706,13 +715,17 @@ class AcpSession(
                 record?.add("acp", "交给 CLI 的原文", params.toString(), "session/prompt")
                 // Once the write starts, retain its response even if cancellation races the IO dispatcher.
                 currentCoroutineContext().ensureActive()
-                val work = currentCoroutineContext()[WorkRun]
+                val work = currentCoroutineContext()[WorkRun]?.takeIf { providerUsage == null }
                 val delivering = work != null && blocks.any { it.obj("resource")?.str("uri") == work.resourceUri }
                 if (work != null) {
                     check(work.ledger.bind(work.task, sessionId, connectionId))
                     if (delivering) work.beforeSend()
                 }
-                val response = withContext(NonCancellable) { client.call("session/prompt", params) }
+                val response = withContext(NonCancellable) {
+                    client.call("session/prompt", params) { value ->
+                        if (providerUsage != null) (value as? JsonObject)?.obj("usage")?.let(providerUsage)
+                    }
+                }
                 try {
                     val result = response.await() as? JsonObject
                     val reason = result?.str("stopReason")
@@ -897,6 +910,7 @@ class AcpSession(
                     turn?.onUpdate?.invoke(update)
                 }
                 "usage_update" -> {
+                    turn?.providerUsage?.invoke(update.obj("usage") ?: update)
                     val used = update.long("used")
                     if (turn != null && used != null && used > 0) lastPromptUsed = used
                     _runtime.update { it.copy(usedTokens = lastPromptUsed, contextTokens = update.long("size")) }

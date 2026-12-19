@@ -1,3 +1,5 @@
+import { ModelField } from "@overlay/components/settings/model-field";
+import { isCliModel } from "~/lib/cli-models";
 import * as React from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
@@ -157,6 +159,7 @@ export function SubagentPresetEditor({ draft, immutableKey, models, onChange, on
     </label>
   );
   const config = draft.generationConfig;
+  const cli = isCliModel(useSettingsStore(s => s.settings), draft.modelId);
   const systemRole = original?.builtinKind === "BOARD_MAINTAINER";
   return (
     <form className="rounded-md border p-4" onSubmit={(event) => { event.preventDefault(); if (!busy && !stale) onSave(); }}>
@@ -173,25 +176,20 @@ export function SubagentPresetEditor({ draft, immutableKey, models, onChange, on
         {t("presets.model_mode")}
         <select className={selectClass} value={draft.modelSelection} onChange={(event) => {
           const mode = event.target.value as SubagentPresetModelSelection;
-          onChange({ ...draft, modelSelection: mode, modelId: mode === "fixed" ? draft.modelId : null });
+          onChange({ ...draft, modelSelection: mode, cliEffort: null, modelId: mode === "fixed" ? draft.modelId : null });
         }}>
           {(["workspace_default", "parent", "fixed"] as const).map((mode) => <option key={mode} value={mode}>{t(`presets.model_modes.${mode}`)}</option>)}
         </select>
       </label>
-      {draft.modelSelection === "fixed" ? (
-        <label className="grid gap-1 text-sm">
-          {t("presets.model")}
-          <select className={selectClass} value={draft.modelId ?? ""} onChange={(event) => onChange({ ...draft, modelId: event.target.value || null })}>
-            <option value="">{t("presets.select_model")}</option>
-            {invalidModel && draft.modelId ? <option value={draft.modelId}>{t("presets.unavailable_model")} ({draft.modelId})</option> : null}
-            {models.map((model) => <option key={model.value} value={model.value}>{model.label}</option>)}
-          </select>
-        </label>
-      ) : null}
-      {invalidModel ? <p role="alert" className="text-xs text-destructive">{t("presets.invalid_model_help")}</p> : null}
+      {draft.modelSelection === "fixed" && <ModelField label={t("presets.model")} choice={draft}
+        need={systemRole || draft.capabilities.length > 0 ? "tools" : undefined}
+        allow={m => models.some(o => o.value === m.id)}
+        onChange={({ modelId, cliEffort }) => onChange({ ...draft, modelId: modelId ?? null, cliEffort })} />}
+      {invalidModel ? <p role="alert" className="text-xs text-destructive">{t("presets.unavailable_model")} · {t("presets.invalid_model_help")}</p> : null}
       {modelConflict ? <p role="alert" className="text-xs text-destructive">{t("presets.model_config_conflict")}</p> : null}
       <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={draft.enabled} onChange={(event) => onChange({ ...draft, enabled: event.target.checked })} />{t("presets.enabled")}</label>
       {!systemRole ? <>
+      {cli ? <p className="text-xs text-muted-foreground">{t("cli:sampling")}</p> : <>
       <div className="grid gap-3 sm:grid-cols-3">
         {(["temperature", "topP", "maxTokens"] as const).map((key) => (
           <label key={key} className="grid gap-1 text-sm">
@@ -210,6 +208,7 @@ export function SubagentPresetEditor({ draft, immutableKey, models, onChange, on
           {(["off", "auto", "low", "medium", "high", "xhigh", "max"] as const).map((level) => <option key={level} value={level}>{t(`presets.reasoning_levels.${level}`)}</option>)}
         </select>
       </label>
+      </>}
       <div className="flex flex-wrap gap-5 text-sm">
         <label className="flex items-center gap-2"><input type="checkbox" checked={draft.acceptContext} onChange={(event) => onChange({ ...draft, acceptContext: event.target.checked })} />{t("presets.accept_context")}</label>
       </div>

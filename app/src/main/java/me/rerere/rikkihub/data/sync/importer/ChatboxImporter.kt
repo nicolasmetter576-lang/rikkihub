@@ -751,6 +751,7 @@ object ChatboxImporter {
         is ProviderSetting.Codex -> "codex|${provider.id}"
         is ProviderSetting.Devin -> "devin|${provider.id}"
         is ProviderSetting.Antigravity -> "antigravity|${provider.id}"
+        is ProviderSetting.AntigravityCli -> "antigravity_cli|${provider.id}"
     }
 
     private fun ProviderSetting.providerTypeName(): String = when (this) {
@@ -761,6 +762,7 @@ object ChatboxImporter {
         is ProviderSetting.Codex -> "codex"
         is ProviderSetting.Devin -> "devin"
         is ProviderSetting.Antigravity -> "antigravity"
+        is ProviderSetting.AntigravityCli -> "antigravity_cli"
     }
 
     private fun String.toMessageRole(): MessageRole? = when (this) {

@@ -1,0 +1,186 @@
+package me.rerere.rikkihub.data.cli
+
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonObject
+import me.rerere.ai.core.Tool
+import kotlin.uuid.Uuid
+
+class CliHandoffException(val diagnostic: String) :
+    IllegalStateException("工具调用未完整交接（未执行任何修改）")
+
+class CliToolsUnavailableException(val toolCount: Int, val canSendWithoutTools: Boolean) :
+    IllegalStateException("当前 CLI 环境或型号不支持工具（已开启 $toolCount 项工具）")
+
+/** One prompt only. No business callbacks or approval state cross this boundary. */
+internal class AntigravityCliHandoff(private val server: String, tools: List<Tool>) {
+    data class Intent(val id: String, val name: String, val arguments: JsonObject)
+    private data class Entry(
+        val intent: Intent, val wireName: String, val stamp: String,
+        var request: JsonElement? = null, var progress: JsonElement? = null, var posted: Boolean = false,
+    )
+
+    private val mcpPrefix = "mcp_${server}_"
+    val exposed = tools.mapIndexed { index, tool ->
+        // agy 1.5.31 checks the 64-character qualified name even for lazy call_mcp_tool permissions.
+        val prefix = "rk_${index}_"
+        val suffix = tool.name.replace(Regex("[^A-Za-z0-9_]"), "_").takeLast(64 - mcpPrefix.length - prefix.length)
+        val wire = prefix + suffix
+        wire to BridgeTool.Native(tool.name, tool.description, tool.parameters(), false) {
+            error("CLI handoff cannot execute tools")
+        }
+    }.toMap()
+    private val eager = exposed.keys.associateBy { mcpPrefix + it }
+
+    fun owns(call: JsonObject): Boolean {
+        val input = call.obj("rawInput") ?: call.obj("args")
+        val name = call.str("name") ?: call.str("toolName")
+        if (name in eager || name == null && call.str("title") in eager) return true
+        return (name == null || name in WRAPPERS) && input?.str("ServerName") == server && input.str("ToolName") in exposed
+    }
+
+    private val entries = linkedMapOf<String, Entry>()
+    private val order = linkedSetOf<String>()
+    private val stopped = CompletableDeferred<Unit>()
+    private var invocation = -1
+    private var terminating: Long? = null
+    private var problem: String? = null
+    private var pending = 0
+    private var sealed = false
+    val hasCalls: Boolean get() = synchronized(this) { entries.isNotEmpty() || order.isNotEmpty() || problem != null }
+
+    @Synchronized
+    fun invalidate(reason: String) {
+        if (problem == null) problem = reason
+    }
+
+    @Synchronized
+    fun observe(update: JsonObject) {
+        if (update.str("sessionUpdate") !in setOf("tool_call", "tool_call_update")) return
+        val id = update.str("toolCallId") ?: return invalidate("ACP toolCallId missing")
+        if (update.str("sessionUpdate") == "tool_call") order.add(id)
+        if (update.str("status") in setOf("failed", "cancelled")) invalidate("ACP tool failed")
+    }
+
+    @Synchronized
+    fun hook(event: String, payload: JsonObject, arrival: Long): JsonObject = buildJsonObject {
+        val call = payload.obj("toolCall")
+        val id = call?.str("id")
+        val failed = when (payload["error"]) {
+            null, JsonNull, JsonPrimitive("") -> false
+            else -> true
+        }
+        when (event) {
+            "PreToolUse" -> {
+                val input = call?.obj("args")
+                val direct = eager[call?.str("name")]
+                val name = direct ?: input?.str("ToolName")?.takeIf {
+                    call.str("name") in WRAPPERS &&
+                        input.str("ServerName") == server
+                }
+                val args = if (direct != null) input else input?.obj("Arguments")
+                val tool = exposed[name]
+                if (sealed || invocation != 0 || terminating != null || stopped.isCompleted ||
+                    name == null || tool == null ||
+                    id.isNullOrBlank() || args == null || STAMP in args
+                ) {
+                    invalidate("PreToolUse rejected")
+                    put("decision", "deny")
+                    return@buildJsonObject
+                }
+                val intent = Intent(id, tool.rawName, args)
+                val entry = entries.getOrPut(id) { Entry(intent, name, Uuid.random().toString()) }
+                if (entry.intent != intent || entry.wireName != name) {
+                    invalidate("PreToolUse identity conflict")
+                    put("decision", "deny")
+                    return@buildJsonObject
+                }
+                put("decision", "allow")
+                val stamped = JsonObject(args + (STAMP to JsonPrimitive(entry.stamp)))
+                if (direct != null) put("overwrite", stamped)
+                else putJsonObject("overwrite") { put("Arguments", stamped) }
+            }
+            "PostToolUse" -> {
+                val entry = entries[id]
+                if (entry?.request == null || failed) {
+                    invalidate("PostToolUse failed or unmatched")
+                } else entry.posted = true
+            }
+            "PreInvocation" -> {
+                val number = (payload["invocationNum"] as? JsonPrimitive)?.intOrNull
+                if (number != invocation + 1 || terminating != null || stopped.isCompleted) invalidate("PreInvocation sequence")
+                invocation = number ?: -1
+                if (invocation != 0 || problem != null) {
+                    if (invocation != 1 || entries.isEmpty() || pending != 0 || entries.values.any { !it.posted }) {
+                        invalidate("PreInvocation before complete delivery")
+                    }
+                    terminating = arrival
+                    put("terminationBehavior", "terminate")
+                }
+            }
+            "Stop" -> {
+                if (entries.isNotEmpty() && (terminating?.let { arrival > it } != true || pending != 0 ||
+                    payload.str("terminationReason") != "TERMINAL_CUSTOM_HOOK" ||
+                    payload["fullyIdle"] != JsonPrimitive(true) || payload["continuationActive"] != JsonPrimitive(false) ||
+                    failed)
+                ) invalidate("Stop mismatch")
+                if (!stopped.complete(Unit)) invalidate("Duplicate Stop")
+            }
+        }
+    }
+
+    @Synchronized
+    fun receive(request: JsonElement, params: JsonObject, sessionId: String?): Boolean {
+        val meta = params.obj("_meta")
+        val args = params.obj("arguments")
+        val stamp = args?.str(STAMP)
+        val entry = entries.values.singleOrNull { it.stamp == stamp }
+        val progress = meta?.get("progressToken")
+        if (sealed || terminating != null || stopped.isCompleted || sessionId == null ||
+            meta?.str("antigravity.google/conversation_id") != sessionId || entry == null ||
+            params.str("name") != entry.wireName || args == null || args - STAMP != entry.intent.arguments ||
+            entry.request != null && (entry.request != request || entry.progress != progress) ||
+            entries.values.any { it !== entry && (it.request == request || progress != null && it.progress == progress) }
+        ) {
+            invalidate("MCP association conflict")
+            return false
+        }
+        entry.request = request
+        entry.progress = progress
+        pending++
+        return true
+    }
+
+    @Synchronized
+    fun acknowledged() { pending-- }
+
+    suspend fun finish(result: AcpPromptResult): List<Intent> {
+        val needsStop = synchronized(this) { terminating != null && problem == null && entries.isNotEmpty() }
+        if (needsStop) withTimeoutOrNull(5_000) { stopped.await() }
+        currentCoroutineContext().ensureActive()
+        return synchronized(this) {
+            if (sealed) throw CliHandoffException("Batch already issued")
+            sealed = true
+            problem?.let { throw CliHandoffException(it) }
+            if (entries.isEmpty() && order.isEmpty()) return@synchronized emptyList()
+            if (terminating == null || pending != 0 || !stopped.isCompleted || !result.hasExplicitStopReason ||
+                result.stopReason != "end_turn" || entries.keys != order || entries.values.any { !it.posted }
+            ) throw CliHandoffException("Missing Stop, end_turn or ACP order")
+            order.map { entries.getValue(it).intent }
+        }
+    }
+
+    private companion object {
+        const val STAMP = "_rk_handoff"
+        val WRAPPERS = setOf("call_mcp_tool", "mcp_tool", "run_mcp_tool")
+    }
+}

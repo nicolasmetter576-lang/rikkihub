@@ -115,6 +115,7 @@ A path reads: 设置 › <page> › <item>. `##` headings are the groups on the 
   - DeepSeek 原生标题 [switch]
   - 启用聊天建议 [switch]
   - 思考预算
+  - 标题模型
 - 翻译
   - 截图识别方式
   - 识图模型

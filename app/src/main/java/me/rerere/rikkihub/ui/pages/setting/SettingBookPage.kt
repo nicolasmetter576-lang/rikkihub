@@ -1,5 +1,9 @@
 package me.rerere.rikkihub.ui.pages.setting
 
+import me.rerere.rikkihub.ui.components.ai.CliParameters
+import me.rerere.rikkihub.ui.components.ai.cliFor
+import me.rerere.rikkihub.data.datastore.chatEffort
+import me.rerere.rikkihub.data.datastore.getCurrentChatModel
 import me.rerere.rikkihub.ui.theme.LocalFinishes
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.PaddingValues
@@ -109,16 +113,19 @@ fun SettingBookPage(vm: SettingVM = koinViewModel()) {
                     modifier = Modifier.padding(horizontal = AppSpacing.xxs),
                     title = { Text(stringResource(R.string.zaizao_config_section_model)) },
                 ) {
+                    val activeId = config.modelId ?: settings.getCurrentChatModel()?.id
+                    val cli = settings.providers.cliFor(activeId)
                     item(
                         headlineContent = {
                             ModelSelector(
-                                modelId = config.modelId,
+                                modelId = if (cli == null) config.modelId else activeId,
                                 providers = settings.providers,
                                 type = ModelType.CHAT,
-                                allowClear = true,
-                                onSelect = { model ->
+                                allowClear = config.modelId != null,
+                                currentCliEffort = if (config.modelId == null) settings.chatEffort() else config.cliEffort,
+                                onSelectWithEffort = { model, effort ->
                                     val id = model.takeIf { it.modelId.isNotBlank() }?.id
-                                    vm.updateBook { it.copy(modelId = id) }
+                                    vm.updateBook { it.copy(modelId = id, cliEffort = effort) }
                                 },
                                 modifier = Modifier.testTag("book-model"),
                             )
@@ -131,37 +138,45 @@ fun SettingBookPage(vm: SettingVM = koinViewModel()) {
                             )
                         },
                     )
-                    item(
-                        headlineContent = { Text(stringResource(R.string.zaizao_reasoning)) },
-                        trailingContent = {
-                            ReasoningButton(
-                                reasoningLevel = config.reasoningLevel,
-                                onUpdateReasoningLevel = { level -> vm.updateBook { it.copy(reasoningLevel = level) } },
-                            )
-                        },
-                        searchKey = R.string.zaizao_reasoning,
-                    )
-                    item(
-                        headlineContent = {
-                            CommitOnDoneTextField(
-                                value = config.temperature?.toString().orEmpty(),
-                                onCommit = { text ->
-                                    val value = text.trim().toFloatOrNull()
-                                    if (text.isBlank()) vm.updateBook { it.copy(temperature = null) }
-                                    else if (value != null && value in BookConfig.MIN_TEMPERATURE..BookConfig.MAX_TEMPERATURE) {
-                                        vm.updateBook { it.copy(temperature = value) }
-                                    }
-                                },
-                                label = { Text(stringResource(R.string.zaizao_temperature)) },
-                                singleLine = true,
-                                isError = { text ->
-                                    text.isNotBlank() && text.trim().toFloatOrNull()?.let { it in BookConfig.MIN_TEMPERATURE..BookConfig.MAX_TEMPERATURE } != true
-                                },
-                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                                modifier = Modifier.fillMaxWidth().testTag("book-temperature"),
-                            )
-                        },
-                    )
+                    if (cli != null) {
+                        item(headlineContent = {
+                            CliParameters(cli, activeId, if (config.modelId == null) settings.chatEffort() else config.cliEffort) { effort ->
+                                vm.updateBook { it.copy(modelId = activeId, cliEffort = effort) }
+                            }
+                        })
+                    } else {
+                        item(
+                            headlineContent = { Text(stringResource(R.string.zaizao_reasoning)) },
+                            trailingContent = {
+                                ReasoningButton(
+                                    reasoningLevel = config.reasoningLevel,
+                                    onUpdateReasoningLevel = { level -> vm.updateBook { it.copy(reasoningLevel = level) } },
+                                )
+                            },
+                            searchKey = R.string.zaizao_reasoning,
+                        )
+                        item(
+                            headlineContent = {
+                                CommitOnDoneTextField(
+                                    value = config.temperature?.toString().orEmpty(),
+                                    onCommit = { text ->
+                                        val value = text.trim().toFloatOrNull()
+                                        if (text.isBlank()) vm.updateBook { it.copy(temperature = null) }
+                                        else if (value != null && value in BookConfig.MIN_TEMPERATURE..BookConfig.MAX_TEMPERATURE) {
+                                            vm.updateBook { it.copy(temperature = value) }
+                                        }
+                                    },
+                                    label = { Text(stringResource(R.string.zaizao_temperature)) },
+                                    singleLine = true,
+                                    isError = { text ->
+                                        text.isNotBlank() && text.trim().toFloatOrNull()?.let { it in BookConfig.MIN_TEMPERATURE..BookConfig.MAX_TEMPERATURE } != true
+                                    },
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                    modifier = Modifier.fillMaxWidth().testTag("book-temperature"),
+                                )
+                            },
+                        )
+                    }
                 }
             }
             item("guide") {

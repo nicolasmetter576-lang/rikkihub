@@ -1,5 +1,16 @@
 package me.rerere.rikkihub.ui.pages.extensions.workspace
 
+import me.rerere.rikkihub.ui.components.ai.LongTextRun
+import me.rerere.rikkihub.ui.components.ai.LongTextActions
+import me.rerere.rikkihub.ui.components.ai.PendingLongText
+import me.rerere.rikkihub.ui.components.ai.cliRuntime
+import me.rerere.rikkihub.ui.components.ai.cliFor
+import me.rerere.rikkihub.ui.components.ai.translationOwner
+import me.rerere.rikkihub.ui.components.ai.selectionLabel
+import me.rerere.rikkihub.AppScope
+import me.rerere.rikkihub.data.ai.LongTextProgress
+import me.rerere.rikkihub.data.ai.longTextKey
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
@@ -73,7 +84,9 @@ import me.rerere.rikkihub.utils.writeClipboardText
 import org.koin.compose.koinInject
 import java.util.Locale
 
-internal class WorkspaceTranslation(val before: String, val range: TextRange) {
+internal class WorkspaceTranslation(val before: String, val range: TextRange, val fileKey: String = "") {
+    var collapsed by mutableStateOf(false)
+    var progress by mutableStateOf<LongTextProgress?>(null)
     val original = before.substring(range.min, range.max)
     private val newline = when {
         "\r\n" in before -> "\r\n"
@@ -91,7 +104,8 @@ internal class WorkspaceTranslation(val before: String, val range: TextRange) {
     }
 }
 
-private class TranslationRun {
+private class TranslationRun(val work: LongTextRun) {
+    var stopped by mutableStateOf(false)
     var text by mutableStateOf("")
     var running by mutableStateOf(true)
     var error by mutableStateOf<Int?>(null)
@@ -116,19 +130,32 @@ internal fun WorkspaceTranslationSheet(
     var language by remember(session) { mutableStateOf(Locale.forLanguageTag(settings.translateTargetLanguage)) }
     var otherLanguage by remember(session) { mutableStateOf(false) }
     var modelId by remember(session) { mutableStateOf(settings.translateModeId) }
-    val selected = remember(settings, modelId) { settings.copy(translateModeId = modelId) }
+    var effort by remember(session) { mutableStateOf(settings.translateCliEffort) }
+    val selected = remember(settings, modelId, effort) { settings.copy(translateModeId = modelId, translateCliEffort = effort) }
+    val runtime = cliRuntime()
+    val appScope = koinInject<AppScope>()
+    val owner = remember(session, modelId, effort, language, settings.translatePrompt, settings.providers) {
+        selected.translationOwner(longTextKey(session.fileKey, session.before, session.range), session.original, language.toLanguageTag())
+    }
     val model = remember(selected) { selected.translationModel() }
     val picker = rememberModelListState(modelId, settings.providers, ModelType.CHAT, Model::supportsTextTranslation)
     var bilingual by remember(session) { mutableStateOf(true) }
     var applying by remember(session) { mutableStateOf(false) }
     var closing by remember(session) { mutableStateOf(false) }
-    var failedApply by remember(session, language, modelId) { mutableStateOf(false) }
-    var request by remember(session, language, modelId) { mutableStateOf<TranslationRun?>(null) }
+    var failedApply by remember(session, language, modelId, effort) { mutableStateOf(false) }
+    var request by remember(session, language, modelId, effort) { mutableStateOf<TranslationRun?>(null) }
+    fun start(resume: String? = null) {
+        failedApply = false
+        session.progress = null
+        request = TranslationRun(LongTextRun(owner, resume))
+    }
     val run = request
+    val progress = run?.work?.progress
+    LaunchedEffect(session, progress) { session.progress = progress }
     val loading = run?.running == true
     val enabled = !applying && !closing
     val error = run?.error
-    val result = run?.takeIf { !loading && error == null }?.text
+    val result = run?.takeIf { !loading && !it.stopped && error == null }?.text
     val preview = remember(result, bilingual) { result?.let { session.replacement(it, bilingual) } }
     val markupChanged = remember(result, markdown) {
         markdown && result != null && !Tuiqiao.keepsMarkup(session.original, result)
@@ -144,17 +171,14 @@ internal fun WorkspaceTranslationSheet(
 
     // Each attempt owns its snapshots. Replacing it cancels collection without letting late chunks
     // reach a different language, model or selection.
-    if (run != null && loading && !closing) LaunchedEffect(run, blocked) {
-        if (blocked != null) {
-            request = null
-            return@LaunchedEffect
-        }
+    if (run != null && loading && !closing) LaunchedEffect(run) {
         try {
             handler.translateText(
                 settings = selected,
                 sourceText = session.original,
                 targetLanguage = language,
-                sensitiveContent = true,
+                sensitiveContent = selected.providers.cliFor(modelId) == null,
+                task = run.work.task,
                 requireComplete = true,
             ).conflate().collect { run.text = it }
             if (run.text.isBlank()) run.error = R.string.floating_translate_empty_result
@@ -165,10 +189,14 @@ internal fun WorkspaceTranslationSheet(
         run.running = false
     }
 
+    if (session.collapsed) return
     fun close() {
         closing = true
         scope.launch {
             sheet.hide()
+            if (run != null && !run.running) appScope.launch {
+                runtime.discardLongText(run.work.task.taskId, run.work.owner)
+            }
             onDismiss()
         }
     }
@@ -176,9 +204,11 @@ internal fun WorkspaceTranslationSheet(
     val motion = MaterialTheme.motionScheme
     val enter = fadeIn(motion.fastEffectsSpec()) + expandVertically(motion.fastSpatialSpec(), Alignment.Top)
     val exit = fadeOut(motion.fastEffectsSpec()) + shrinkVertically(motion.fastSpatialSpec(), Alignment.Top)
-    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheet, sheetGesturesEnabled = enabled) {
+    ModalBottomSheet(onDismissRequest = {
+        if (run != null) session.collapsed = true else onDismiss()
+    }, sheetState = sheet, sheetGesturesEnabled = enabled) {
         Column(
-            Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(bottom = 12.dp),
+            Modifier.fillMaxWidth().padding(horizontal = 12.dp).padding(bottom = 12.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -186,12 +216,12 @@ internal fun WorkspaceTranslationSheet(
                 Text(stringResource(R.string.translate), style = MaterialTheme.typography.titleMedium)
                 TextButton(onClick = picker::open, enabled = enabled, modifier = Modifier.weight(1f)) {
                     Text(
-                        model?.let { it.displayName.ifBlank { it.modelId } } ?: stringResource(R.string.model_list_select_model),
+                        model?.selectionLabel(settings.providers, effort) ?: stringResource(R.string.model_list_select_model),
                         Modifier.weight(1f, fill = false), maxLines = 1, overflow = TextOverflow.Ellipsis,
                     )
                     GlyphIcon(Glyphs.Expand, null, size = 16.dp)
                 }
-                IconButton(onClick = ::close, enabled = enabled) {
+                IconButton(onClick = { if (loading) session.collapsed = true else close() }, enabled = enabled) {
                     Icon(HugeIcons.Cancel01, stringResource(R.string.cancel), Modifier.size(20.dp))
                 }
             }
@@ -202,13 +232,16 @@ internal fun WorkspaceTranslationSheet(
                     }
                 }
                 Button(
-                    enabled = enabled && blocked == null,
+                    enabled = enabled && (loading || blocked == null),
                     onClick = {
                         failedApply = false
                         when {
-                            loading -> request = null
+                            loading -> {
+                                run.stopped = true
+                                run.running = false
+                            }
                             model == null -> picker.open()
-                            else -> request = TranslationRun()
+                            else -> start()
                         }
                     },
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
@@ -253,9 +286,17 @@ internal fun WorkspaceTranslationSheet(
                     Column {
                         Text(stringResource(R.string.translation_text), style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.primary)
-                        WorkspaceDraftText(run?.text.orEmpty())
+                        SelectionContainer { WorkspaceDraftText(run?.text.orEmpty()) }
                     }
                 }
+            }
+            if (run == null && blocked == null && selected.providers.cliFor(modelId) != null) {
+                PendingLongText(owner) { start(it.taskId) }
+            }
+            if (progress != null && preview == null) {
+                LongTextActions(progress, if (!loading && blocked == null && run.work.owner == owner) {
+                    { start(progress.taskId) }
+                } else null)
             }
             AnimatedVisibility(preview != null, enter = enter, exit = exit) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End, verticalAlignment = Alignment.CenterVertically) {
@@ -279,7 +320,10 @@ internal fun WorkspaceTranslationSheet(
             }
         }
     }
-    ModelListSheet(state = picker, onSelect = { modelId = it.id })
+    ModelListSheet(state = picker, currentCliEffort = effort, onSelectWithEffort = { model, level ->
+        modelId = model.id
+        effort = level
+    })
     if (otherLanguage) OtherLanguageSheet(
         onSelect = { language = it },
         onDismiss = { otherLanguage = false },
@@ -315,7 +359,7 @@ private fun OtherLanguageSheet(onSelect: (Locale) -> Unit, onDismiss: () -> Unit
         else matches.toList()
     }
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheet) {
-        Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(bottom = 12.dp)) {
+        Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp).padding(bottom = 12.dp)) {
             OutlinedTextField(
                 value = query, onValueChange = { query = it },
                 modifier = Modifier.fillMaxWidth(), singleLine = true,

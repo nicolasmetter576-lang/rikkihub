@@ -1,5 +1,6 @@
 package me.rerere.rikkihub.ui.pages.setting
 
+import me.rerere.rikkihub.ui.components.ai.selectionLabel
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.ui.text.style.TextAlign
 import me.rerere.rikkihub.ui.components.ui.ConnectedChoiceButtons
@@ -554,7 +555,7 @@ fun SettingAssistiveBallPage(vm: SettingVM = koinViewModel()) {
         }
     }
     if (generatingQuickSend) {
-        AssistiveQuickSendDialog(settings, onDismiss = { generatingQuickSend = false }) { assistantId, modelId ->
+        AssistiveQuickSendDialog(settings, onDismiss = { generatingQuickSend = false }) { assistantId, modelId, effort ->
             val currentSettings = vm.settings.value
             val assistant = currentSettings.assistants.firstOrNull { it.id == assistantId && it.enabled }
                 ?: return@AssistiveQuickSendDialog
@@ -566,6 +567,7 @@ fun SettingAssistiveBallPage(vm: SettingVM = koinViewModel()) {
                 template = AssistivePlaceholder.SELECTION.token,
                 assistantId = assistant.id.toString(),
                 modelId = modelId?.toString(),
+                cliEffort = effort,
                 postAction = AssistivePostAction.NONE,
             )
             vm.updateAssistiveBall { latest -> latest.copy(quickInstructions = latest.quickInstructions + created) }
@@ -968,12 +970,13 @@ private fun AssistiveActionPicker(
 private fun AssistiveQuickSendDialog(
     settings: AppSettings,
     onDismiss: () -> Unit,
-    onGenerate: (assistantId: Uuid, modelId: Uuid?) -> Unit,
+    onGenerate: (assistantId: Uuid, modelId: Uuid?, effort: String?) -> Unit,
 ) {
     val enabledAssistants = settings.visibleAssistants().filter { it.enabled }
     val initialAssistant = enabledAssistants.firstOrNull { it.id == settings.assistantId } ?: enabledAssistants.firstOrNull()
     var assistantId by remember { mutableStateOf(initialAssistant?.id) }
     var modelId by remember { mutableStateOf<Uuid?>(null) }
+    var effort by remember { mutableStateOf<String?>(null) }
     var pickAssistant by remember { mutableStateOf(false) }
     val selectedAssistant = enabledAssistants.firstOrNull { it.id == (assistantId ?: initialAssistant?.id) }
     val selectedModel = modelId?.let(settings::assistiveChatModel)
@@ -1018,11 +1021,11 @@ private fun AssistiveQuickSendDialog(
                             when {
                                 modelId == null -> Text(defaultModel)
                                 selectedModel == null -> Text(rebind, color = MaterialTheme.colorScheme.error)
-                                else -> Text(selectedModel.displayName.ifBlank { selectedModel.modelId })
+                                else -> Text(selectedModel.selectionLabel(settings.providers, effort))
                             }
                         }
                         if (modelId != null) {
-                            TextButton(onClick = { modelId = null }) { Text(defaultModel) }
+                            TextButton(onClick = { modelId = null; effort = null }) { Text(defaultModel) }
                         }
                     }
                 }
@@ -1031,12 +1034,15 @@ private fun AssistiveQuickSendDialog(
         confirmButton = {
             TextButton(
                 enabled = selectedAssistant != null && (modelId == null || selectedModel != null),
-                onClick = { selectedAssistant?.let { onGenerate(it.id, modelId) } },
+                onClick = { selectedAssistant?.let { onGenerate(it.id, modelId, effort) } },
             ) { Text(stringResource(R.string.assistive_instruction_generate)) }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) } },
     )
-    ModelListSheet(models) { modelId = it.id }
+    ModelListSheet(models, currentCliEffort = effort, onSelectWithEffort = { model, level ->
+        modelId = model.id
+        effort = level
+    })
 }
 
 @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
@@ -1052,6 +1058,7 @@ private fun AssistiveInstructionEditor(
         mutableStateOf(TextFieldValue(instruction.template, TextRange(instruction.template.length)))
     }
     var assistantId by remember(instruction) { mutableStateOf(instruction.assistantId) }
+    var effort by remember(instruction) { mutableStateOf(instruction.cliEffort) }
     var modelId by remember(instruction) { mutableStateOf(instruction.modelId) }
     var postAction by remember(instruction) { mutableStateOf(instruction.postAction) }
     var pickAssistant by remember { mutableStateOf(false) }
@@ -1128,11 +1135,11 @@ private fun AssistiveInstructionEditor(
                         when {
                             modelId == null -> Text(stringResource(R.string.assistive_instruction_default_model))
                             selectedModel == null -> Text(rebind, color = MaterialTheme.colorScheme.error)
-                            else -> Text(selectedModel.displayName.ifBlank { selectedModel.modelId })
+                            else -> Text(selectedModel.selectionLabel(settings.providers, effort))
                         }
                     }
                     if (modelId != null) {
-                        TextButton(onClick = { modelId = null }) {
+                        TextButton(onClick = { modelId = null; effort = null }) {
                             Text(stringResource(R.string.assistive_instruction_default_model))
                         }
                     }
@@ -1159,12 +1166,15 @@ private fun AssistiveInstructionEditor(
                 onClick = {
                     onSave(instruction.copy(
                         name = name.trim(), template = template.text,
-                        assistantId = assistantId, modelId = modelId, postAction = postAction,
+                        assistantId = assistantId, modelId = modelId, cliEffort = effort, postAction = postAction,
                     ))
                 },
             ) { Text(stringResource(R.string.assistive_save)) }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) } },
     )
-    ModelListSheet(models) { modelId = it.id.toString() }
+    ModelListSheet(models, currentCliEffort = effort, onSelectWithEffort = { model, level ->
+        modelId = model.id.toString()
+        effort = level
+    })
 }

@@ -1,3 +1,4 @@
+import { ModelField } from "@overlay/components/settings/model-field";
 import * as React from "react";
 
 import { useQuery } from "@tanstack/react-query";
@@ -30,7 +31,7 @@ import { isUuid } from "@overlay/lib/tavern";
 import { presetExportHref, startDownload } from "@overlay/lib/characters";
 import { SamplingFields, samplingPayload } from "@overlay/components/settings/assistant-sampling";
 import { skillsApi, skillsQueryKey, type SkillSummary } from "@overlay/lib/skills";
-import { getAssistantDisplayName, getModelDisplayName } from "~/lib/display";
+import { getAssistantDisplayName } from "~/lib/display";
 import {
   hasLocalTool,
   isCreatorAssistant,
@@ -144,6 +145,7 @@ export default function SettingsAssistantDetailPage() {
         // 归一化后写回；后端按字段 presence 处理，旧客户端缺键不会清空
         localTools: normalizeLocalTools(draft.localTools) ?? [],
         chatModelId: draft.chatModelId || null,
+        chatCliEffort: draft.chatCliEffort ?? null,
         workspaceId: draft.workspaceId || null,
         temperature: draft.temperature ?? null,
         topP: draft.topP ?? null,
@@ -219,38 +221,48 @@ export default function SettingsAssistantDetailPage() {
         <SettingsField label={t("assistants.fields.name")}>
           <Input value={draft.name} onChange={(event) => updateDraft({ name: event.target.value })} />
         </SettingsField>
-        <SettingsSelectField
-          label={t("assistants.fields.chat_model")}
-          value={draft.chatModelId || "__global__"}
-          onValueChange={(value) => updateDraft({ chatModelId: value === "__global__" ? null : value })}
-          options={[
-            { value: "__global__", label: t("assistants.fields.use_global_model") },
-            ...chatModels.map(({ provider, model }) => ({
-              value: model.id,
-              label: `${provider.name} / ${getModelDisplayName(model.displayName, model.modelId)}`,
-            })),
-          ]}
-        />
-        <SettingsField label={t("assistants.fields.temperature")} hint={t("assistants.hints.temperature")}>
-          <Input
-            type="number"
-            step="0.1"
-            min={0}
-            max={2}
-            value={draft.temperature ?? ""}
-            onChange={(event) => updateDraft({ temperature: parseOptionalNumber(event.target.value) })}
+        <ModelField label={t("assistants.fields.chat_model")} choice={{ modelId: draft.chatModelId, cliEffort: draft.chatCliEffort }}
+          follow={t("assistants.fields.use_global_model")} inherited={{ modelId: settings?.chatModelId, cliEffort: settings?.chatCliEffort }}
+          onChange={({ modelId, cliEffort }) => updateDraft({ chatModelId: modelId, chatCliEffort: cliEffort })}>
+          <SettingsField label={t("assistants.fields.temperature")} hint={t("assistants.hints.temperature")}>
+            <Input
+              type="number"
+              step="0.1"
+              min={0}
+              max={2}
+              value={draft.temperature ?? ""}
+              onChange={(event) => updateDraft({ temperature: parseOptionalNumber(event.target.value) })}
+            />
+          </SettingsField>
+          <SettingsField label={t("assistants.fields.top_p")} hint={t("assistants.hints.top_p")}>
+            <Input
+              type="number"
+              step="0.05"
+              min={0}
+              max={1}
+              value={draft.topP ?? ""}
+              onChange={(event) => updateDraft({ topP: parseOptionalNumber(event.target.value) })}
+            />
+          </SettingsField>
+          <SettingsSelectField
+            label={t("assistants.fields.reasoning_level")}
+            value={(draft.reasoningLevel as ReasoningLevel | undefined) ?? "auto"}
+            onValueChange={(value) => updateDraft({ reasoningLevel: value as ReasoningLevel })}
+            options={REASONING_LEVELS.map((level) => ({
+              value: level,
+              label: t(`reasoning.${level}`),
+            }))}
           />
-        </SettingsField>
-        <SettingsField label={t("assistants.fields.top_p")} hint={t("assistants.hints.top_p")}>
-          <Input
-            type="number"
-            step="0.05"
-            min={0}
-            max={1}
-            value={draft.topP ?? ""}
-            onChange={(event) => updateDraft({ topP: parseOptionalNumber(event.target.value) })}
-          />
-        </SettingsField>
+          <SettingsField label={t("assistants.fields.max_tokens")} hint={t("assistants.hints.max_tokens")}>
+            <Input
+              type="number"
+              min={1}
+              value={draft.maxTokens ?? ""}
+              onChange={(event) => updateDraft({ maxTokens: parseOptionalNumber(event.target.value) })}
+            />
+          </SettingsField>
+          <SamplingFields draft={draft} onChange={updateDraft} />
+        </ModelField>
         <SettingsField label={t("assistants.fields.context_limit")} hint={t("assistants.hints.context_limit")}>
           <Input
             type="number"
@@ -261,24 +273,6 @@ export default function SettingsAssistantDetailPage() {
             }
           />
         </SettingsField>
-        <SettingsSelectField
-          label={t("assistants.fields.reasoning_level")}
-          value={(draft.reasoningLevel as ReasoningLevel | undefined) ?? "auto"}
-          onValueChange={(value) => updateDraft({ reasoningLevel: value as ReasoningLevel })}
-          options={REASONING_LEVELS.map((level) => ({
-            value: level,
-            label: t(`reasoning.${level}`),
-          }))}
-        />
-        <SettingsField label={t("assistants.fields.max_tokens")} hint={t("assistants.hints.max_tokens")}>
-          <Input
-            type="number"
-            min={1}
-            value={draft.maxTokens ?? ""}
-            onChange={(event) => updateDraft({ maxTokens: parseOptionalNumber(event.target.value) })}
-          />
-        </SettingsField>
-        <SamplingFields draft={draft} onChange={updateDraft} />
         {!creator ? <SettingsField label={t("workspace:collaboration.title")} hint={t("workspace:collaboration.assistant_hint")}>
           <Button variant="outline" type="button" onClick={() => setCollaborationOpen(true)}>
             {t("workspace:collaboration.edit")}

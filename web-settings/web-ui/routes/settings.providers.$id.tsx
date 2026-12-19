@@ -2,6 +2,7 @@ import * as React from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { CodexAccounts, useCodexAccounts } from "@overlay/components/settings/codex-accounts";
+import { CliProviderPage } from "@overlay/components/settings/cli-provider";
 import { ProviderSpendLimit } from "@overlay/components/settings/provider-spend-limit";
 import { useLocation, useNavigate, useParams } from "react-router";
 import { ChevronRight, Plus, RefreshCw, Trash2 } from "lucide-react";
@@ -91,7 +92,7 @@ type ProviderDraft = {
   apiKeys: ApiKeyDraftItem[];
   rotationStrategy: CredentialRotationStrategy;
   baseUrl: string;
-  type: "openai" | "google" | "claude" | "codex" | "siwc" | "devin" | "antigravity";
+  type: ProviderProfile["type"];
   chatCompletionsPath: string;
   responsesPath: string;
   useResponseApi: boolean;
@@ -181,7 +182,7 @@ export default function SettingsProviderDetailPage() {
   const modelsDev = useQuery({
     queryKey: modelsDevKey,
     queryFn: ({ signal }) => api.get<ModelsDevStatus>(modelsDevPath, { signal, retry: 0 }),
-    enabled: !!provider && !updateModelsDev.isPending,
+    enabled: !!provider && provider.type !== "antigravity_cli" && !updateModelsDev.isPending,
     retry: false,
     staleTime: 5_000,
     refetchOnWindowFocus: "always",
@@ -245,7 +246,7 @@ export default function SettingsProviderDetailPage() {
   const loadedIdRef = React.useRef<string | null>(null);
 
   React.useEffect(() => {
-    if (!provider) {
+    if (!provider || provider.type === "antigravity_cli") {
       return;
     }
     if (loadedIdRef.current !== provider.id) {
@@ -262,6 +263,7 @@ export default function SettingsProviderDetailPage() {
     }
   }, [provider]);
 
+  if (provider?.type === "antigravity_cli") return <CliProviderPage provider={provider} />;
   if (!id || !provider || !draft || draft.id !== provider.id) {
     return <p className="text-sm text-muted-foreground">{t("common.not_found")}</p>;
   }

@@ -1,3 +1,5 @@
+import { ModelField } from "@overlay/components/settings/model-field";
+import { chatChoice } from "~/lib/cli-models";
 import * as React from "react";
 
 import { ChevronDown, ChevronUp, Download, MoreVertical, Plus, Trash2, Upload } from "lucide-react";
@@ -11,15 +13,12 @@ import { Input } from "~/components/ui/input";
 import { Switch } from "~/components/ui/switch";
 import { Textarea } from "~/components/ui/textarea";
 import { extractErrorMessage } from "~/lib/error";
-import { getModelDisplayName } from "~/lib/display";
 import { useSettingsStore } from "~/stores";
 import {
   SettingsField,
   SettingsPageHeader,
   SettingsSegmented,
-  SettingsSelectField,
 } from "@overlay/components/settings/settings-ui";
-import { listChatModels } from "@overlay/lib/settings";
 import {
   QUBAGU_IMPORT_CHOICES,
   QUBAGU_LIMITS,
@@ -48,7 +47,6 @@ import {
   type QubaguTestResult,
 } from "@overlay/lib/qubagu";
 
-const REPLY_MODEL = "__reply__";
 
 function SwitchLine({
   label,
@@ -515,8 +513,6 @@ export default function SettingsQubaguPage() {
   const { config, defaults } = source;
   const fire = (patch: QubaguConfigPatch) => void apply(patch);
   const setPacks = (transform: (packs: QubaguRulePack[]) => QubaguRulePack[]) => apply({ packs: transform(config.packs) });
-  const chatModels = settings ? listChatModels(settings) : [];
-  const modelMissing = config.refineModelId !== null && !chatModels.some(({ model }) => model.id === config.refineModelId);
   const savedPrompt = config.refinePrompt ?? defaults.refinePrompt;
   const promptValue = promptDraft ?? savedPrompt;
   const ruleCount = config.packs.reduce((sum, pack) => sum + pack.rules.length, 0);
@@ -615,20 +611,9 @@ export default function SettingsQubaguPage() {
         <h2 className="text-base font-semibold">{t("qubagu.refine_section")}</h2>
         <SwitchLine label={t("qubagu.refine_auto")} hint={t("qubagu.refine_auto_hint")} checked={config.refine}
           onChange={refine => fire({ refine })} testId="qubagu-refine-auto" />
-        <SettingsSelectField
-          label={t("qubagu.refine_model")}
-          value={config.refineModelId ?? REPLY_MODEL}
-          onValueChange={value => fire({ refineModelId: value === REPLY_MODEL ? null : value })}
-          options={[
-            { value: REPLY_MODEL, label: t("qubagu.refine_model_reply") },
-            ...(modelMissing && config.refineModelId ? [{ value: config.refineModelId, label: t("qubagu.refine_model_missing") }] : []),
-            ...chatModels.map(({ provider, model }) => ({
-              value: model.id,
-              label: `${provider.name} / ${getModelDisplayName(model.displayName, model.modelId)}`,
-            })),
-          ]}
-        />
-        {modelMissing ? <p className="text-xs text-destructive">{t("qubagu.refine_model_missing")}</p> : null}
+        <ModelField label={t("qubagu.refine_model")} follow={t("qubagu.refine_model_reply")} inherited={chatChoice(settings)}
+          choice={{ modelId: config.refineModelId, cliEffort: config.refineCliEffort }}
+          onChange={({ modelId, cliEffort }) => fire({ refineModelId: modelId, refineCliEffort: cliEffort })} />
         <SettingsField label={t("qubagu.refine_prompt")} hint={t("qubagu.refine_prompt_hint")}>
           <Textarea value={promptValue} rows={8} maxLength={QUBAGU_LIMITS.refinePromptChars} data-testid="qubagu-refine-prompt"
             onChange={event => setPromptDraft(event.target.value)} />

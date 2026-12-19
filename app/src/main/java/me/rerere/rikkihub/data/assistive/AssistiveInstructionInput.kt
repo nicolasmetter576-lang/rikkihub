@@ -1,5 +1,6 @@
 package me.rerere.rikkihub.data.assistive
 
+import me.rerere.rikkihub.data.datastore.acceptsSavedSelection
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ModelType
 import me.rerere.rikkihub.data.datastore.Settings
@@ -13,7 +14,7 @@ internal fun Settings.assistiveAssistant(id: String?): Assistant? =
         ?.takeIf { it.enabled }
 
 internal fun Settings.assistiveChatModel(id: Uuid): Model? =
-    providers.asSequence().filter { it.enabled }.flatMap { it.models.asSequence() }
+    providers.asSequence().filter { it.acceptsSavedSelection }.flatMap { it.models.asSequence() }
         .firstOrNull { it.id == id && it.type == ModelType.CHAT }
 
 internal enum class AssistivePlaceholder(val token: String) {

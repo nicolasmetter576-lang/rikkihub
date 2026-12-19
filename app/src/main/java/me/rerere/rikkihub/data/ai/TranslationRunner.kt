@@ -38,7 +38,7 @@ sealed interface ScreenshotVisionOutcome {
  */
 class TranslationRunner internal constructor(
     private val readSettings: suspend () -> Settings,
-    private val streamTranslationWithPrivacy: (Settings, String, Locale, Boolean) -> Flow<String>,
+    private val streamTranslationWithPrivacy: (Settings, String, Locale, Boolean, LongTextTask?) -> Flow<String>,
     private val recordHistory: suspend (sourceText: String, translatedText: String, targetLanguage: String, modelId: Uuid) -> Unit,
     private val streamVisionTranslation: (Settings, String, Locale) -> Flow<ScreenshotVisionStreamEvent> = { _, _, _ ->
         error("Vision translation is not configured")
@@ -53,7 +53,7 @@ class TranslationRunner internal constructor(
         },
     ) : this(
         readSettings = readSettings,
-        streamTranslationWithPrivacy = { settings, sourceText, targetLanguage, _ ->
+        streamTranslationWithPrivacy = { settings, sourceText, targetLanguage, _, _ ->
             streamTranslation(settings, sourceText, targetLanguage)
         },
         recordHistory = recordHistory,
@@ -66,12 +66,13 @@ class TranslationRunner internal constructor(
         historyRepository: TranslationHistoryRepository,
     ) : this(
         readSettings = { settingsStore.settingsFlow.first { !it.init } },
-        streamTranslationWithPrivacy = { settings, sourceText, targetLanguage, sensitiveContent ->
+        streamTranslationWithPrivacy = { settings, sourceText, targetLanguage, sensitiveContent, task ->
             translationHandler.translateText(
                 settings = settings,
                 sourceText = sourceText,
                 targetLanguage = targetLanguage,
                 sensitiveContent = sensitiveContent,
+                task = task,
             )
         },
         recordHistory = { sourceText, translatedText, targetLanguage, modelId ->
@@ -103,6 +104,7 @@ class TranslationRunner internal constructor(
         onStreamUpdate: (String) -> Unit,
         beforeCommit: (finalText: String) -> Boolean = { true },
         sensitiveContent: Boolean = false,
+        task: LongTextTask? = null,
     ): TranslationResult? {
         if (sourceText.isBlank()) return null
 
@@ -111,7 +113,7 @@ class TranslationRunner internal constructor(
         val modelId = settings.translateModeId
         var finalText = ""
 
-        streamTranslationWithPrivacy(settings, sourceText, resolvedLanguage, sensitiveContent).collect { snapshot ->
+        streamTranslationWithPrivacy(settings, sourceText, resolvedLanguage, sensitiveContent, task).collect { snapshot ->
             currentCoroutineContext().ensureActive()
             finalText = snapshot
             onStreamUpdate(snapshot)

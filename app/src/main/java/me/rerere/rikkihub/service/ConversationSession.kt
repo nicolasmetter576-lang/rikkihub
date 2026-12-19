@@ -217,11 +217,18 @@ class ConversationSession(
     internal val modelOverride = mutableModelOverride.asStateFlow()
     internal val modelOverrideId: Uuid? get() = modelOverride.value
 
+    @Volatile internal var overrideEffort: String? = null
+        private set
+    @Volatile internal var pureTextModel: Uuid? = null
+
     internal data class MessageRun(
         val runId: Uuid,
         val modelOverrideId: Uuid?,
         val literalInput: Boolean,
         val postAction: AssistivePostAction,
+        val cliEffort: String? = null,
+        val cliRevision: String? = null,
+        val recovery: ChatRequestRecovery? = null,
     )
 
     @Volatile
@@ -238,13 +245,15 @@ class ConversationSession(
     }
 
     @Synchronized
-    internal fun bindModel(modelId: Uuid?) {
+    internal fun bindModel(modelId: Uuid?, effort: String? = null) {
+        overrideEffort = effort
         mutableModelOverride.value = modelId
     }
 
     @Synchronized
     internal fun beginMessageRun(message: QueuedMessage) {
-        activeMessageRun = MessageRun(message.runId, message.modelOverrideId, message.literalInput, message.postAction)
+        activeMessageRun = MessageRun(message.runId, message.modelOverrideId, message.literalInput, message.postAction,
+            message.cliEffort, message.cliRevision, message.recovery)
     }
 
     @Synchronized
@@ -272,6 +281,8 @@ class ConversationSession(
     private val refCount = AtomicInteger(0)
 
     // 处理状态（如 OCR 识别中）
+    val qubaguProgress = MutableStateFlow<me.rerere.rikkihub.data.ai.qubagu.QubaguProgress?>(null)
+    internal var activeRefine: me.rerere.rikkihub.data.ai.qubagu.QubaguRun? = null
     val processingStatus = MutableStateFlow<String?>(null)
 
     // 最近一轮正在写的助手消息，这一轮还没有输出时为空。重新生成较早的消息时它不在会话末尾，

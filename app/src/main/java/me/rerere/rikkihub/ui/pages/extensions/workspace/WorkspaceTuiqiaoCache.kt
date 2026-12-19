@@ -1,5 +1,10 @@
 package me.rerere.rikkihub.ui.pages.extensions.workspace
 
+import me.rerere.rikkihub.ui.components.ai.LongTextRun
+import me.rerere.rikkihub.data.ai.LongTextCheckpoint
+import me.rerere.rikkihub.data.ai.LongTextTask
+import me.rerere.rikkihub.data.cli.AntigravityCliRuntime
+import me.rerere.ai.provider.Model
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
@@ -22,6 +27,10 @@ import me.rerere.rikkihub.data.ai.tuiqiao.TuiqiaoPrepared
 internal class WorkspaceTuiqiaoEntry(val fileKey: String, prepared: TuiqiaoPrepared, fileName: String) {
     var session: WorkspaceTuiqiaoSession by mutableStateOf(prepared.toSession(fileName))
         private set
+    var work by mutableStateOf<LongTextRun?>(null)
+    var pending by mutableStateOf<LongTextCheckpoint?>(null)
+    internal var generate: ((TuiqiaoPrepared, LongTextTask) -> Flow<TuiqiaoEvent>)? = null
+    val overrides = mutableMapOf<String, Model>()
     val slotStatus = mutableStateMapOf<String, WorkspaceTuiqiaoStatus>()
     val items = mutableStateListOf<WorkspaceTuiqiaoItem>()
     internal var prepared: TuiqiaoPrepared = prepared
@@ -82,21 +91,42 @@ internal class WorkspaceTuiqiaoCache(
     }
 
     /** Starts a fresh 推敲 of [prepared], replacing (and cancelling) any entry for the same text. */
-    fun start(fileKey: String, fileName: String, prepared: TuiqiaoPrepared): WorkspaceTuiqiaoEntry {
+    fun start(
+        fileKey: String, fileName: String, prepared: TuiqiaoPrepared,
+        work: LongTextRun? = null,
+        runtime: AntigravityCliRuntime? = null,
+        generate: ((TuiqiaoPrepared, LongTextTask) -> Flow<TuiqiaoEvent>)? = null,
+    ): WorkspaceTuiqiaoEntry {
         entries.remove(fileKey to prepared.original)?.cancel()
         val entry = WorkspaceTuiqiaoEntry(fileKey, prepared, fileName)
         entries[fileKey to prepared.original] = entry
         evict(fileKey)
-        run(entry, prepared)
+        entry.work = work
+        entry.generate = generate
+        if (runtime != null && work != null) {
+            entry.jobs += scope.launch {
+                val pending = runtime.pendingLongText(work.owner).firstOrNull()
+                if (pending != null) entry.pending = pending else run(entry, prepared)
+            }
+        } else run(entry, prepared)
         return entry
     }
 
+    fun resume(entry: WorkspaceTuiqiaoEntry) {
+        val checkpoint = entry.pending ?: return
+        entry.pending = null
+        entry.work = LongTextRun(entry.work!!.owner, checkpoint.taskId)
+        run(entry, entry.prepared)
+    }
+
     /** Re-runs one slot of [entry]; ignored while that slot is still loading. */
-    fun retrySlot(entry: WorkspaceTuiqiaoEntry, key: String) {
+    fun retrySlot(entry: WorkspaceTuiqiaoEntry, key: String, model: Model? = null) {
         val only = entry.prepared.only(key) ?: return
         if (entry.slotStatus[key] == WorkspaceTuiqiaoStatus.Loading) return
         entry.items.removeAll { it.slot == key }
-        run(entry, only)
+        if (model != null) entry.overrides[key] = model
+        val target = entry.overrides[key]?.let { only.copy(modelId = it.id, cliEffort = null) } ?: only
+        run(entry, target, retry = model == null)
     }
 
     /** Drops [entry] (its text was replaced), cancelling what is still running. */
@@ -118,11 +148,16 @@ internal class WorkspaceTuiqiaoCache(
         entries.remove(key)?.cancel()
     }
 
-    private fun run(entry: WorkspaceTuiqiaoEntry, target: TuiqiaoPrepared) {
+    private fun run(entry: WorkspaceTuiqiaoEntry, target: TuiqiaoPrepared, retry: Boolean = false) {
         target.slots.forEach { entry.slotStatus[it.key] = WorkspaceTuiqiaoStatus.Loading }
         entry.jobs += scope.launch {
             try {
-                events(target).collect { event ->
+                val work = entry.work
+                val stream = if (work != null) {
+                    val task = if (retry) work.task.copy(resumeFromTaskId = work.task.taskId) else work.task
+                    entry.generate!!(target, task)
+                } else events(target)
+                stream.collect { event ->
                     when (event) {
                         is TuiqiaoEvent.Candidate -> entry.items += WorkspaceTuiqiaoItem(event.slot, event.candidate)
                         is TuiqiaoEvent.SlotFailed -> entry.slotStatus[event.slot] = WorkspaceTuiqiaoStatus.Failed(event.reason, event.message)

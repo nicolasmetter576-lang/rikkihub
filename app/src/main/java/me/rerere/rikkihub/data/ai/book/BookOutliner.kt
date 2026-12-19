@@ -10,6 +10,9 @@ import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.intOrNull
+import me.rerere.rikkihub.data.ai.CliLongText
+import me.rerere.rikkihub.data.ai.LongTextTask
+import me.rerere.rikkihub.data.ai.longTextKey
 import me.rerere.ai.ui.UIMessage
 import me.rerere.rikkihub.data.ai.tools.BookPromptLanguage
 import me.rerere.rikkihub.data.book.BeatMatch
@@ -38,6 +41,7 @@ data class OutlineProgress(
     val current: OutlineTask? = null,
     val error: String? = null,
     val aiError: BookAiException.Reason? = null,
+    val segment: me.rerere.rikkihub.data.ai.LongTextProgress? = null,
 ) {
     val running: Boolean get() = current != null
 }
@@ -115,9 +119,38 @@ class BookOutliner(
         val hash = entry.file?.sha256 ?: return
         val text = store.read(workspaceId, entry.path).content
         if (text.isBlank()) return
-        val messages = OutlinePrompts.extract(language(workspaceId), entry.title, text)
-        val outline = parseOutline(ai.complete(settings(), messages), text, hash) ?: throw BookAiException(BookAiException.Reason.EMPTY_RESULT)
+        val current = settings()
+        val language = language(workspaceId)
+        val messages = OutlinePrompts.extract(language, entry.title, text)
+        val id = longTextKey("outline", workspaceId, chapterId, hash)
+        val cli = ai.cli(current, LongTextTask(id, id, hash) { segment ->
+            _progress.update { map -> map[workspaceId]?.let { map + (workspaceId to it.copy(segment = segment)) } ?: map }
+        })
+        val outline = if (cli == null) parseOutline(ai.complete(current, messages), text, hash) else {
+            val output = cli.run(text, longTextKey(language, entry.title, messages.first().toRawText()), "提取情节点",
+                restore = false, prompt = { part, _ -> OutlinePrompts.extract(language, entry.title, part.input) },
+                decode = { part, raw ->
+                    val rows = jsonLines(raw)
+                    check(rows.isNotEmpty() && rows.size == raw.lines().count { it.isNotBlank() }) { "情节点格式不完整" }
+                    val section = parseOutline(raw, part.original, hash) ?: throw BookAiException(BookAiException.Reason.EMPTY_RESULT)
+                    buildString {
+                        appendLine(kotlinx.serialization.json.Json.encodeToString(mapOf("synopsis" to section.synopsis)))
+                        section.points.forEach {
+                            appendLine(kotlinx.serialization.json.Json.encodeToString(mapOf("text" to it.text, "quote" to it.quote)))
+                        }
+                    }
+                })
+            val summaries = jsonLines(output).mapNotNull { it.text("synopsis") }
+            val merged = parseOutline(output, text, hash, deduplicate = true)
+            if (summaries.size <= 1) merged else merged?.copy(synopsis = cli.ask(listOf(
+                UIMessage.system(if (language == BookPromptLanguage.ZH) "按事件顺序合并为一段全章梗概，只给出梗概。"
+                    else "Combine in order into one chapter synopsis. Output only the synopsis."),
+                UIMessage.user(summaries.joinToString("\n")),
+            )))
+        } ?: throw BookAiException(BookAiException.Reason.EMPTY_RESULT)
+        if (cli != null) check(store.open(workspaceId).entry(chapterId)?.file?.sha256 == hash) { "章节已更改，请重新提取" }
         store.editNotes(workspaceId, chapterId) { it.copy(outline = outline) }
+        cli?.discard()
         // 梗概只填空的，不盖手写的
         if (outline.synopsis.isNotBlank()) store.edit(workspaceId) { current ->
             current.manifest.updateChapter(chapterId) { if (it.synopsis.isBlank()) it.copy(synopsis = outline.synopsis) else it }
@@ -128,9 +161,21 @@ class BookOutliner(
         val notes = store.notes(workspaceId, chapterId)
         val points = notes.outline?.points.orEmpty()
         if (notes.beats.isEmpty() || points.isEmpty()) return
-        val messages = OutlinePrompts.compare(language(workspaceId), notes.beats.map { it.text }, points.map { it.text })
-        val matches = parseComparison(ai.complete(settings(), messages), notes)
-        if (matches.isEmpty()) throw BookAiException(BookAiException.Reason.EMPTY_RESULT)
+        val language = language(workspaceId)
+        val current = settings()
+        val cli = ai.cli(current, LongTextTask())
+        suspend fun compareGroup(group: ChapterNotes): List<BeatMatch> {
+            val messages = OutlinePrompts.compare(language, group.beats.map { it.text }, points.map { it.text })
+            if (cli != null && group.beats.size > 1 && !CliLongText.fits(messages, "")) {
+                val middle = group.beats.size / 2
+                return compareGroup(group.copy(beats = group.beats.take(middle))) +
+                    compareGroup(group.copy(beats = group.beats.drop(middle)))
+            }
+            val result = parseComparison(ai.complete(current, messages), group)
+            if (result.isEmpty()) throw BookAiException(BookAiException.Reason.EMPTY_RESULT)
+            return result
+        }
+        val matches = compareGroup(notes)
         val comparison = OutlineComparison(notes.comparisonBasis, System.currentTimeMillis(), matches)
         store.editNotes(workspaceId, chapterId) { it.copy(comparison = comparison) }
     }
@@ -140,14 +185,14 @@ class BookOutliner(
         private const val MAX_POINT_CHARS = 300
 
         /** 一个可用的情节点都没有就返回 null。引文换成正文里的原文；对不上的留空，不冒充有出处。 */
-        internal fun parseOutline(output: String, text: String, hash: String): ChapterOutline? {
+        internal fun parseOutline(output: String, text: String, hash: String, deduplicate: Boolean = false): ChapterOutline? {
             var synopsis = ""
             val points = jsonLines(output).mapNotNull { row ->
                 row.text("synopsis")?.trim()?.takeIf { it.isNotEmpty() && synopsis.isEmpty() }?.let { synopsis = it }
                 val point = row.text("text")?.trim()?.take(MAX_POINT_CHARS)?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
                 val quote = row.text("quote")?.let { QuoteLocator.locate(text, it) }?.let { text.substring(it.first, it.last + 1) }.orEmpty()
                 PlotPoint(BookManifest.newId(), point, quote)
-            }.take(MAX_POINTS)
+            }.let { if (deduplicate) it.distinctBy { p -> p.text to p.quote } else it }.take(MAX_POINTS)
             if (points.isEmpty()) return null
             return ChapterOutline(hash, System.currentTimeMillis(), synopsis, points)
         }

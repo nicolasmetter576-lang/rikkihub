@@ -45,10 +45,11 @@ data class UsageAmount(
     val totalTokens: Long = 0,
     val cost: Double = 0.0,
     val pricedTokens: Long = 0,
+    val incompleteRequests: Long = 0,
 ) {
     operator fun plus(o: UsageAmount) = UsageAmount(
         requests + o.requests, promptTokens + o.promptTokens, completionTokens + o.completionTokens,
-        cachedTokens + o.cachedTokens, totalTokens + o.totalTokens, cost + o.cost, pricedTokens + o.pricedTokens,
+        cachedTokens + o.cachedTokens, totalTokens + o.totalTokens, cost + o.cost, pricedTokens + o.pricedTokens, incompleteRequests + o.incompleteRequests,
     )
 
     /** 缓存是输入的子集。旧数据或上游缺报不满足这个条件时，不把异常值伪装成有效命中率。 */
@@ -451,6 +452,7 @@ class UsageStatsService(
 
         fun kindOf(setting: ProviderSetting): UsageProviderKind = when (setting) {
             is ProviderSetting.Devin -> UsageProviderKind.DEVIN
+            is ProviderSetting.AntigravityCli -> UsageProviderKind.CLI
             is ProviderSetting.Antigravity -> UsageProviderKind.ANTIGRAVITY
             is ProviderSetting.Codex -> UsageProviderKind.CODEX
             else -> UsageProviderKind.OTHER
@@ -512,12 +514,13 @@ private class ProviderCatalog(
     }
 
     fun pricingOf(row: UsageGroupRow): ModelPricing? =
-        ownersOf(row).singleOrNull()?.second?.pricing?.takeUnless { it.isEmpty }
+        ownersOf(row).singleOrNull()?.takeUnless { it.first is ProviderSetting.AntigravityCli }?.second?.pricing?.takeUnless { it.isEmpty }
 
     fun amountOf(row: UsageGroupRow): UsageAmount {
         val pricing = pricingOf(row)
         return UsageAmount(
             requests = row.requests,
+            incompleteRequests = row.incompleteRequests,
             promptTokens = row.promptTokens,
             completionTokens = row.completionTokens,
             cachedTokens = row.cachedTokens,
@@ -563,7 +566,7 @@ private class ProviderCatalog(
             providerName = providerName,
             priced = priced,
             pricingProviderId = providerId.takeIf { id ->
-                !priced && id in providersById && group.all { !isCliRow(it) && providerKey(it) == id }
+                !priced && id in providersById && providersById[id] !is ProviderSetting.AntigravityCli && group.all { !isCliRow(it) && providerKey(it) == id }
             },
             amount = group.fold(UsageAmount()) { a, r -> a + amountOf(r) },
         )

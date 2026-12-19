@@ -392,6 +392,7 @@ fun ChatFloatingPanel(
     onSend: (String) -> Boolean,
     onResumeQueue: () -> Unit,
     pickers: FloatingPanelPickers,
+    recovery: (@Composable () -> Unit)? = null,
     scrollRequest: Int = 0,
     draft: String? = null,
     onDraftChange: ((String) -> Unit)? = null,
@@ -458,6 +459,7 @@ fun ChatFloatingPanel(
             }
         }
 
+        recovery?.invoke()
         textMenu.Bar()
         CompositionLocalProvider(LocalTextContextMenuToolbarProvider provides textMenu) {
             key(state.conversationId) {
@@ -517,7 +519,7 @@ internal fun PanelPickerButton(label: String, description: String, onClick: (() 
             style = MaterialTheme.typography.labelMedium,
             color = content,
             maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
+            overflow = if (" · " in label) TextOverflow.MiddleEllipsis else TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f),
         )
         if (onClick != null) GlyphIcon(Glyphs.Expand, null, tint = content, size = 13.dp)

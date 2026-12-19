@@ -178,9 +178,10 @@ fun SettingMemoryDreamPage(
                                 providers = settings.providers,
                                 type = ModelType.CHAT,
                                 allowClear = true,
-                                onSelect = { model ->
+                                currentCliEffort = config.cliEffort,
+                                onSelectWithEffort = { model, effort ->
                                     val id = model.takeIf { it.modelId.isNotBlank() }?.id
-                                    vm.updateMemoryDream { it.copy(modelId = id) }
+                                    vm.updateMemoryDream { it.copy(modelId = id, cliEffort = effort) }
                                 },
                                 modifier = Modifier.testTag("memory-dream-model"),
                             )

@@ -1,3 +1,4 @@
+import { ModelField } from "@overlay/components/settings/model-field";
 import { requestWorkspaceEditorLeave } from "@overlay/components/workspace/use-workspace-editor-session";
 import * as React from "react";
 
@@ -20,7 +21,6 @@ import { Switch } from "~/components/ui/switch";
 import {
   ConfirmDeleteDialog,
   SettingsSegmented,
-  SettingsSelectField,
   SettingsSwitchRow,
   reportSettingsError,
 } from "@overlay/components/settings/settings-ui";
@@ -683,19 +683,9 @@ function WorkspaceDetail({ id }: { id: string }) {
                         }
                       }}
                     />
-                    <SettingsSelectField
-                      label={t("detail.subagent_model")}
-                      value={workspace.subagentModelId ?? "parent"}
-                      onValueChange={(value) => {
-                        applyPatch({
-                          subagentModelId: value === "parent" ? null : value,
-                        });
-                      }}
-                      options={[
-                        { value: "parent", label: t("detail.subagent_parent_model") },
-                        ...toolModels,
-                      ]}
-                    />
+                    <ModelField label={t("detail.subagent_model")} choice={{ modelId: workspace.subagentModelId }}
+                      follow={t("detail.subagent_parent_model")} modelOnly need="tools" allow={m => toolModels.some(o => o.value === m.id)}
+                      onChange={({ modelId }) => { applyPatch({ subagentModelId: modelId }); }} />
                     <p className="text-xs text-muted-foreground">{t("detail.subagent_model_desc")}</p>
                     <SettingsSwitchRow
                       label={t("detail.subagent_allow_context")}

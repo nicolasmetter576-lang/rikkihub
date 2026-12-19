@@ -1,3 +1,8 @@
+import type { ModelChoice } from "@overlay/types/settings";
+import { isCliModel } from "~/lib/cli-models";
+import { ModelPicker } from "~/components/input/model-list";
+import { Checkpoints, LongProgressView, ProgressLabel } from "@overlay/components/workspace/long-progress";
+import { discardTask, newTask, type LongProgress } from "@overlay/lib/translator";
 import * as React from "react";
 
 import { Check, Copy, Languages, Loader2, RotateCw, Square } from "lucide-react";
@@ -13,7 +18,7 @@ import { copyTextToClipboard } from "~/lib/clipboard";
 import { useSettingsStore } from "~/stores/settings";
 import { SettingsSegmented } from "@overlay/components/settings/settings-ui";
 import {
-  COMMON_LANGUAGE_TAGS,
+  COMMON_LANGUAGE_TAGS, TRANSLATOR_MAX_TEXT_BYTES, translatorTextByteLength,
   buildTranslatorRequest,
   isValidBcp47Tag,
   listTranslatorChatModels,
@@ -29,7 +34,8 @@ type Translation =
 
 const enter = "motion-safe:animate-in motion-safe:fade-in motion-safe:slide-in-from-bottom-1 motion-safe:duration-200";
 
-export function WorkspaceTranslatePanel({ original, markdown, blocked, onApply, onClose }: {
+export function WorkspaceTranslatePanel({ original, markdown, blocked, onApply, onClose, sourceVersion }: {
+  sourceVersion?: string;
   original: string;
   markdown: boolean;
   blocked?: string;
@@ -40,7 +46,15 @@ export function WorkspaceTranslatePanel({ original, markdown, blocked, onApply, 
   const settings = useSettingsStore(s => s.settings);
   const models = React.useMemo(() => listTranslatorChatModels(settings, provider => provider.type !== "siwc"), [settings]);
   const defaultModel = readTranslateModeId(settings);
-  const [model, setModel] = React.useState(defaultModel);
+  const [choice, setChoice] = React.useState<ModelChoice>({});
+  const model = choice.modelId ?? defaultModel;
+  const cli = isCliModel(settings, model);
+  const [progress, setProgress] = React.useState<LongProgress>();
+  const [minimized, setMinimized] = React.useState(false);
+  const [connecting, setConnecting] = React.useState(false);
+  const task = React.useRef<string | undefined>(undefined);
+  const size = React.useMemo(() => translatorTextByteLength(original), [original]);
+  const tooLong = !cli && size > TRANSLATOR_MAX_TEXT_BYTES;
   const target = settings?.translateTargetLanguage || "zh-CN";
   const [language, setLanguage] = React.useState(COMMON_LANGUAGE_TAGS.includes(target) ? target : "custom");
   const [custom, setCustom] = React.useState(language === "custom" ? target : "");
@@ -52,25 +66,34 @@ export function WorkspaceTranslatePanel({ original, markdown, blocked, onApply, 
   const active = React.useRef<AbortController | null>(null);
   const pending = result.state === "streaming";
   const ready = result.state === "done";
-  const validModel = models.some(option => option.id === model);
+  const validModel = (!choice.modelId && cli) || models.some(option => option.id === model);
   const tag = language === "custom" ? custom.trim() : language;
   const validLanguage = isValidBcp47Tag(tag);
 
   React.useLayoutEffect(() => () => active.current?.abort(), []);
   React.useEffect(() => {
-    if (blocked && pending) {
+    if (blocked && pending && !task.current) {
       active.current?.abort();
       active.current = null;
       setResult({ state: "cancelled" });
     }
   }, [blocked, pending]);
 
-  function close() {
+  function close(discard = false) {
+    if (!discard && task.current && !applying) {
+      setMinimized(true);
+      return;
+    }
+    discardTask(task.current);
     active.current?.abort();
     setOpen(false);
   }
 
-  function translate() {
+  function translate(resume?: string) {
+    const fields = cli ? newTask("selection", resume, sourceVersion) : undefined;
+    task.current = fields?.taskId;
+    if (!resume) setProgress(undefined);
+    setConnecting(false);
     const controller = new AbortController();
     active.current?.abort();
     active.current = controller;
@@ -86,7 +109,8 @@ export function WorkspaceTranslatePanel({ original, markdown, blocked, onApply, 
       message: message === "Translation stopped before completion" ? t("translate.interrupted") : message || t("translator:error.failed"),
     });
     void streamTranslate({
-      ...buildTranslatorRequest(original, tag, model, defaultModel),
+      ...buildTranslatorRequest(original, tag, model, defaultModel, cli && choice.modelId ? choice.cliEffort ?? null : undefined),
+      ...fields,
       editorFormat: markdown ? "MARKDOWN" : "PLAIN",
     }, {
       onEvent: event => {
@@ -99,7 +123,10 @@ export function WorkspaceTranslatePanel({ original, markdown, blocked, onApply, 
       onError: error => fail(error.message),
       // A dropped stream may contain partial text. Only a done event can enable Apply.
       onClose: () => fail(t("translate.interrupted")),
-    }, { signal: controller.signal });
+    }, { signal: controller.signal,
+      onConnecting: value => { if (active.current === controller) setConnecting(value); },
+      onProgress: value => { if (active.current === controller) setProgress(value); },
+    });
   }
 
   const text = pending || ready ? result.text.trim().replace(/\r\n?/g, "\n") : "";
@@ -136,7 +163,7 @@ export function WorkspaceTranslatePanel({ original, markdown, blocked, onApply, 
       const error = await onApply(preview, controller.signal);
       if (controller.signal.aborted) return;
       if (error) setApplyError(error);
-      else close();
+      else close(true);
     } catch {
       if (!controller.signal.aborted) setApplyError(t("translate.check_lock"));
     } finally {
@@ -147,6 +174,10 @@ export function WorkspaceTranslatePanel({ original, markdown, blocked, onApply, 
     }
   };
 
+  const canRun = !blocked && validModel && validLanguage && !tooLong;
+  if (minimized) return <button type="button" className="w-full border-t py-2 text-sm text-primary" onClick={() => setMinimized(false)}>
+    {progress ? <ProgressLabel progress={progress} /> : t("translator:action.translate")} · {t("cli:expand")}
+  </button>;
   return (
     <Sheet open={open} onOpenChange={next => { if (!next) close(); }}>
       <SheetContent side="bottom" data-testid="translate-panel"
@@ -178,19 +209,13 @@ export function WorkspaceTranslatePanel({ original, markdown, blocked, onApply, 
                 <SelectItem value="custom">{t("translator:language.custom")}</SelectItem>
               </SelectContent>
             </Select>
-            <Select disabled={pending || applying || !models.length} value={validModel ? model : ""} onValueChange={next => {
-              setModel(next);
-              setResult({ state: "idle" });
-            }}>
-              <SelectTrigger size="sm" className="min-w-28 flex-1" data-testid="translate-model" aria-label={t("translator:model.label")}>
-                <SelectValue placeholder={t("translate.choose_model")} />
-              </SelectTrigger>
-              <SelectContent className="max-w-[92vw] motion-reduce:animate-none!">
-                {models.map(option => <SelectItem key={option.id} value={option.id}>{option.label}</SelectItem>)}
-              </SelectContent>
-            </Select>
+            <ModelPicker testId="translate-model" label={t("translator:model.label")} choice={choice} disabled={pending || applying}
+              inherited={{ modelId: defaultModel, cliEffort: settings?.translateCliEffort }}
+              follow={t("translator:model.default_option")} className="min-w-28 flex-1 border"
+              allow={m => models.some(o => o.id === m.id)}
+              onChange={next => { setChoice(next); setResult({ state: "idle" }); }} />
           </div>
-          {!models.length && <p role="status" className="text-xs text-muted-foreground">
+          {!models.length && !validModel && <p role="status" className="text-xs text-muted-foreground">
             {settings ? t("translator:error.no_models") : t("translator:model.loading")}
           </p>}
           {language === "custom" && (
@@ -217,11 +242,17 @@ export function WorkspaceTranslatePanel({ original, markdown, blocked, onApply, 
               </div>
             </div>
           </ReadingSurface>
+          {tooLong && <p className="text-xs text-muted-foreground">{t("cli:changeCli")}</p>}
+          {connecting && pending && <p role="status" className="text-xs">{t("cli:reconnecting")}</p>}
+          {!ready && <LongProgressView progress={progress} inline={pending && hasText}
+            retry={cli && !pending && canRun ? () => translate(task.current) : undefined} />}
+          {cli && !pending && !progress && canRun && <Checkpoints kind="selection" onResume={translate} />}
           {open && blocked && <p role="alert" className={`text-sm text-destructive ${enter}`}>{blocked}</p>}
           {ready && applyError && !blocked && <p role="alert" className={`text-sm text-destructive ${enter}`}>{applyError}</p>}
           {result.state === "failed" && <p role="alert" className={`text-sm wrap-anywhere text-destructive ${enter}`}>{result.message}</p>}
           {ready && !result.keepsMarkup && <p role="alert" className={`text-sm text-destructive ${enter}`}>{t("translate.markup_changed")}</p>}
           <div className="flex flex-wrap items-center justify-end gap-2">
+            {task.current && !applying && <Button size="sm" variant="ghost" onClick={() => close(true)}>{t("cli:discard")}</Button>}
             {pending || applying ? (
               <Button size="sm" variant="outline" data-testid="translate-cancel" onClick={() => {
                 active.current?.abort();
@@ -230,8 +261,8 @@ export function WorkspaceTranslatePanel({ original, markdown, blocked, onApply, 
                 setApplying(false);
               }}><Square />{t("translator:action.cancel")}</Button>
             ) : (
-              <Button size="sm" variant={ready ? "ghost" : "default"} disabled={!!blocked || !validModel || !validLanguage}
-                data-testid="translate-run" onClick={translate}>
+              <Button size="sm" variant={ready ? "ghost" : "default"} disabled={!canRun}
+                data-testid="translate-run" onClick={() => translate()}>
                 {result.state === "idle" ? <><Languages />{t("translator:action.translate")}</> : <><RotateCw />{t("tuiqiao.retry")}</>}
               </Button>
             )}

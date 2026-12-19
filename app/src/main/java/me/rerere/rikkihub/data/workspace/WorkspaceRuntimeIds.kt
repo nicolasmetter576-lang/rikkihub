@@ -7,6 +7,7 @@ import kotlinx.serialization.json.Json
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import java.nio.file.attribute.BasicFileAttributes
 import java.util.UUID
 
 object WorkspaceRuntimeIds {
@@ -76,11 +77,20 @@ data class SharedRuntimeMeta(
             encodeDefaults = true
         }
 
+        private fun fallbackGeneration(runtimeBaseDir: File): String {
+            val shared = File(runtimeBaseDir, WorkspaceRuntimeIds.SHARED)
+            if (!shared.exists()) return "uninitialized"
+            val key = runCatching {
+                Files.readAttributes(shared.toPath(), BasicFileAttributes::class.java).fileKey()
+            }.getOrNull()
+            return (key ?: shared.canonicalPath).toString()
+        }
+
         fun read(runtimeBaseDir: File): SharedRuntimeMeta {
             val file = File(runtimeBaseDir, FILE_NAME)
-            if (!file.isFile) return SharedRuntimeMeta()
+            if (!file.isFile) return SharedRuntimeMeta(runtimeGeneration = fallbackGeneration(runtimeBaseDir))
             return runCatching { json.decodeFromString<SharedRuntimeMeta>(file.readText()) }
-                .getOrDefault(SharedRuntimeMeta())
+                .getOrElse { SharedRuntimeMeta(runtimeGeneration = fallbackGeneration(runtimeBaseDir)) }
         }
 
         fun writeAtomic(runtimeBaseDir: File, meta: SharedRuntimeMeta) {

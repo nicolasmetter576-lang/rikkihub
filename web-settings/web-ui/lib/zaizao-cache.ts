@@ -1,3 +1,5 @@
+import { discardTask, newTask, type LongProgress } from "./translator";
+import type { ModelChoice } from "@overlay/types/settings";
 /**
  * 再造会话缓存：面板收起不丢弃（还在生成的继续生成），再框选同一段原文回到原来的对话。
  * 只在内存里（模块级），刷新页面即清空。键 = 文件身份 + 规整（去两端空白）后的原文；位置可以变。
@@ -37,6 +39,8 @@ export interface ZaizaoDraft {
   result: string;
   output: string;
   status: ZaizaoStatus;
+  taskId?: string;
+  progress?: LongProgress;
 }
 
 export interface ZaizaoRound {
@@ -82,7 +86,7 @@ export function zaizaoDraftLabel(draft: Pick<ZaizaoDraft, "round" | "number">): 
 
 /** Has text and is not being written: can be copied, replaced or continued from. */
 export function zaizaoUsable(draft: ZaizaoDraft): boolean {
-  return draft.result.trim() !== "" && draft.status.kind !== "loading";
+  return draft.result.trim() !== "" && (draft.taskId ? draft.status.kind === "done" : draft.status.kind !== "loading");
 }
 
 export function zaizaoBusy(state: ZaizaoEntryState): boolean {
@@ -118,6 +122,9 @@ export function zaizaoHistory(state: ZaizaoEntryState, baseId: number | null): Z
 /** One 再造 session of one selection. The state is an immutable snapshot, ready for useSyncExternalStore. */
 export class ZaizaoEntry {
   state: ZaizaoEntryState;
+  choice: ModelChoice = {};
+  cli = false;
+  sourceVersion?: string;
   private readonly listeners = new Set<() => void>();
   private readonly controllers = new Map<number, AbortController>();
 
@@ -199,7 +206,7 @@ export class ZaizaoEntry {
   }
 
   /** Sends [requirement] as a new round on the current base; returns why not (nothing happens while busy). */
-  send(requirement: string): ZaizaoSendError | null {
+  send(requirement: string, resume?: string): ZaizaoSendError | null {
     if (this.busy) return null;
     const text = requirement.trim();
     if (!text) return "EMPTY_REQUIREMENT";
@@ -208,7 +215,7 @@ export class ZaizaoEntry {
     if (zaizaoHistory(this.state, base?.id ?? null).length + 1 > ZAIZAO_MAX_ROUNDS) return "TOO_MANY_ROUNDS";
     const round: ZaizaoRound = { number: this.state.rounds.length + 1, type: this.state.type, requirement: text, baseId: base?.id ?? null, draftIds: [] };
     this.update({ rounds: [...this.state.rounds, round], draftText: "", pinnedBase: null });
-    this.run(this.newDraft(round.number), [], true);
+    this.run(this.newDraft(round.number), [], true, resume);
     return null;
   }
 
@@ -227,7 +234,7 @@ export class ZaizaoEntry {
     const round = this.state.rounds[draft.round - 1];
     const avoid = round.draftIds.filter(id => id !== draftId).map(id => this.state.drafts[id]).filter(zaizaoUsable).map(d => d.result);
     this.patchDraft(draftId, { reasoning: "", plan: "", result: "", output: "", status: { kind: "loading" } });
-    this.run(draftId, avoid, false);
+    this.run(draftId, avoid, false, draft.taskId);
   }
 
   /** Stops what is being written; what was written so far stays. */
@@ -238,6 +245,11 @@ export class ZaizaoEntry {
       this.controllers.delete(draft.id);
       this.patchDraft(draft.id, { status: { kind: "stopped" } });
     }
+  }
+
+  discard() {
+    this.abort();
+    this.state.drafts.forEach(d => discardTask(d.taskId));
   }
 
   abort() {
@@ -258,14 +270,17 @@ export class ZaizaoEntry {
     return id;
   }
 
-  private run(draftId: number, avoid: string[], record: boolean) {
+  private run(draftId: number, avoid: string[], record: boolean, resume?: string) {
     const draft = this.state.drafts[draftId];
     const round = this.state.rounds[draft.round - 1];
     const controller = new AbortController();
     this.controllers.set(draftId, controller);
     const { fileName, source, start, end, includeAfter } = this.state;
+    const fields = this.cli ? newTask("zaizao", resume, this.sourceVersion ?? this.fileKey) : undefined;
+    this.patchDraft(draftId, { taskId: fields?.taskId, ...(!resume && { progress: undefined }) });
     void this.stream(
       {
+        ...fields, ...this.choice,
         fileName, source, start, end, includeAfter,
         history: zaizaoHistory(this.state, round.baseId),
         type: round.type,
@@ -291,7 +306,9 @@ export class ZaizaoEntry {
             break;
         }
       },
-      { signal: controller.signal },
+      { signal: controller.signal, onProgress: progress => {
+        if (!controller.signal.aborted) this.patchDraft(draftId, { progress });
+      } },
     );
   }
 }

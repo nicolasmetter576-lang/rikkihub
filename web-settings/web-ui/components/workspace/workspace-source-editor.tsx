@@ -18,13 +18,12 @@ import { writingFind } from "@overlay/lib/writing-find";
 import { writingPairs } from "@overlay/lib/writing-pairs";
 import { ReadingSurface } from "~/components/reading-surface";
 import { WorkspaceFindPanel, type FindPanelRequest } from "@overlay/components/workspace/workspace-find-panel";
-import { tuiqiaoChange, tuiqiaoEnabledFor, tuiqiaoSelectionUsable, type TuiqiaoCandidate, type TuiqiaoPrepared } from "@overlay/lib/tuiqiao";
+import { tuiqiaoChange, tuiqiaoEnabledFor, type TuiqiaoCandidate, type TuiqiaoPrepared } from "@overlay/lib/tuiqiao";
 import { WorkspaceTuiqiaoPanel, type TuiqiaoPanelRequest } from "@overlay/components/workspace/workspace-tuiqiao-panel";
 import { WorkspaceZaizaoPanel, type ZaizaoPanelRequest } from "@overlay/components/workspace/workspace-zaizao-panel";
 import { WorkspaceTranslatePanel } from "@overlay/components/workspace/workspace-translate-panel";
 import { useTranslateShortcut } from "@overlay/components/workspace/workspace-typography";
-import { TRANSLATOR_MAX_TEXT_BYTES, translatorTextByteLength } from "@overlay/lib/translator";
-import { ZAIZAO_MAX_SELECTION_CHARS, zaizaoChange } from "@overlay/lib/zaizao";
+import { zaizaoChange } from "@overlay/lib/zaizao";
 import { WEB_EDITOR_TYPOGRAPHY_DEFAULT, editorFocusMaxWidth, editorTypographyStyle, type EditorTypography } from "@overlay/lib/editor-typography";
 import { takeReveal } from "@overlay/lib/editor-reveal";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -61,11 +60,10 @@ export interface WorkspaceSourceEditorProps {
   onOpenFile?: (path: string) => void;
 }
 
-/** 选区能否再造：去掉两端空白后非空且不超过再造的上限。 */
-function zaizaoSelectionUsable(source: string, from: number, to: number): boolean {
+function selectionUsable(source: string, from: number, to: number): boolean {
   if (from < 0 || to > source.length || from >= to) return false;
   const trimmed = source.slice(from, to).trim();
-  return trimmed.length > 0 && trimmed.length <= ZAIZAO_MAX_SELECTION_CHARS;
+  return trimmed.length > 0;
 }
 
 function useDocumentDark(): boolean {
@@ -204,7 +202,6 @@ export function WorkspaceSourceEditor({
   const wrapperRef = useRef<HTMLDivElement | null>(null);
   const [selection, setSelection] = useState<{ top: number; left: number; room: number } | null>(null);
   const [tuiqiaoRequest, setTuiqiaoRequest] = useState<TuiqiaoPanelRequest | null>(null);
-  // 再造 is offered wherever 推敲 is, each button with its own selection limit (再造 allows longer selections).
   const [zaizaoRequest, setZaizaoRequest] = useState<ZaizaoPanelRequest | null>(null);
   const translateEnabled = !!workspaceSession && !readOnly;
   const showTranslateShortcut = useTranslateShortcut();
@@ -215,8 +212,8 @@ export function WorkspaceSourceEditor({
     const wrapper = wrapperRef.current;
     const selected = range.empty ? "" : view.state.doc.sliceString(range.from, range.to);
     const kinds = {
-      tuiqiao: tuiqiaoEnabled && tuiqiaoSelectionUsable(selected, 0, selected.length),
-      zaizao: tuiqiaoEnabled && zaizaoSelectionUsable(selected, 0, selected.length),
+      tuiqiao: tuiqiaoEnabled && selectionUsable(selected, 0, selected.length),
+      zaizao: tuiqiaoEnabled && selectionUsable(selected, 0, selected.length),
     };
     setSelectionKinds(previous => previous.tuiqiao === kinds.tuiqiao && previous.zaizao === kinds.zaizao ? previous : kinds);
     if (!wrapper || (!kinds.tuiqiao && !kinds.zaizao && !(translateEnabled && selected.trim()))) {
@@ -256,16 +253,18 @@ export function WorkspaceSourceEditor({
   const openTuiqiao = () => {
     const view = viewRef.current;
     const range = view?.state.selection.main;
-    if (!view || !range || !tuiqiaoEnabled || !tuiqiaoSelectionUsable(view.state.doc.toString(), range.from, range.to)) return;
+    if (!view || !range || !tuiqiaoEnabled || !selectionUsable(view.state.doc.toString(), range.from, range.to)) return;
     const name = fileName ?? "untitled.md";
-    setTuiqiaoRequest({ fileKey: tuiqiaoKey ?? name, fileName: name, getSource: () => view.state.doc.toString(), start: range.from, end: range.to });
+    setTuiqiaoRequest({ fileKey: tuiqiaoKey ?? name, fileName: name,
+      sourceVersion: JSON.stringify([tuiqiaoKey ?? name, workspaceSession?.revision]), getSource: () => view.state.doc.toString(), start: range.from, end: range.to });
   };
   const openZaizao = () => {
     const view = viewRef.current;
     const range = view?.state.selection.main;
-    if (!view || !range || !tuiqiaoEnabled || !zaizaoSelectionUsable(view.state.doc.toString(), range.from, range.to)) return;
+    if (!view || !range || !tuiqiaoEnabled || !selectionUsable(view.state.doc.toString(), range.from, range.to)) return;
     const name = fileName ?? "untitled.md";
-    setZaizaoRequest({ fileKey: tuiqiaoKey ?? name, fileName: name, getSource: () => view.state.doc.toString(), start: range.from, end: range.to });
+    setZaizaoRequest({ fileKey: tuiqiaoKey ?? name, fileName: name,
+      sourceVersion: JSON.stringify([tuiqiaoKey ?? name, workspaceSession?.revision]), getSource: () => view.state.doc.toString(), start: range.from, end: range.to });
   };
   const translationBlock = ({ view, doc, range, source, locks }: TranslationSelection) => {
     if (chapterLocked) return t("book.lock.file_locked");
@@ -293,10 +292,6 @@ export function WorkspaceSourceEditor({
     if (!original.trim()) {
       toast.info(t("translate.select_first"));
       view.focus();
-      return;
-    }
-    if (translatorTextByteLength(original) > TRANSLATOR_MAX_TEXT_BYTES) {
-      toast.info(t("translate.too_long"));
       return;
     }
     const request = { view, doc: view.state.doc, range, source: value, original, locks: inBook && !branchMode ? fileLocks.data : undefined };
@@ -497,14 +492,14 @@ export function WorkspaceSourceEditor({
 
   const writingButtons = (
     <>
-      {tuiqiaoEnabled && <button type="button" disabled={!selectionKinds.tuiqiao} data-testid="tuiqiao-toolbar"
+      {tuiqiaoEnabled && <button type="button" disabled={!!tuiqiaoRequest || !selectionKinds.tuiqiao} data-testid="tuiqiao-toolbar"
         className="rounded px-1.5 py-1 text-xs font-medium text-primary hover:bg-muted disabled:opacity-40"
         title={t("tuiqiao.hint")} onMouseDown={event => event.preventDefault()} onClick={openTuiqiao}>{t("tuiqiao.title")}</button>}
-      {tuiqiaoEnabled && <button type="button" disabled={!selectionKinds.zaizao} data-testid="zaizao-toolbar"
+      {tuiqiaoEnabled && <button type="button" disabled={!!zaizaoRequest || !selectionKinds.zaizao} data-testid="zaizao-toolbar"
         className="rounded px-1.5 py-1 text-xs font-medium text-primary hover:bg-muted disabled:opacity-40"
         title={t("zaizao.hint")} onMouseDown={event => event.preventDefault()} onClick={openZaizao}>{t("zaizao.title")}</button>}
       {translateEnabled && showTranslateShortcut && (
-        <button type="button" data-testid="translate-toolbar" className="rounded px-1.5 py-1 text-xs font-medium text-primary hover:bg-muted"
+        <button type="button" disabled={!!translateRequest} data-testid="translate-toolbar" className="rounded px-1.5 py-1 text-xs font-medium text-primary hover:bg-muted"
           title={t("translate.hint")} onMouseDown={event => event.preventDefault()} onClick={openTranslate}>{t("translator:action.translate")}</button>
       )}
     </>
@@ -692,6 +687,7 @@ export function WorkspaceSourceEditor({
     {translateRequest && (
       <WorkspaceTranslatePanel
         original={translateRequest.original}
+        sourceVersion={JSON.stringify([tuiqiaoKey, workspaceSession?.revision, translateRequest.range.from, translateRequest.range.to])}
         markdown={isMarkdownFileName(fileName)}
         blocked={translationBlock(translateRequest)}
         onApply={applyTranslation}

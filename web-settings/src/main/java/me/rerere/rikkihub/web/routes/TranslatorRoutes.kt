@@ -1,5 +1,7 @@
 package me.rerere.rikkihub.web.routes
 
+import me.rerere.rikkihub.data.ai.longTextKey
+import me.rerere.ai.provider.ProviderSetting
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.request.receive
 import io.ktor.server.response.respond
@@ -69,6 +71,11 @@ data class TranslatorTranslateRequest(
     /** ProviderModel.id（UUID 字符串）。缺省时使用全局 translateModeId。 */
     val modelId: String? = null,
     val editorFormat: TuiqiaoFormat? = null,
+    val cliEffort: String? = null,
+    val taskId: String? = null,
+    val resumeFromTaskId: String? = null,
+    val sourceVersion: String? = null,
+
 )
 
 @Serializable
@@ -126,10 +133,10 @@ internal fun parseTranslatorHistoryPage(offset: String?, limit: String?): Pair<I
 // ---------- 校验 helpers（纯函数，供单测） ----------
 
 /** 校验 text：非空、UTF-8 ≤ 32KiB。返回 trim 之前的原文（保留空白语义给模型）。 */
-internal fun validateTranslatorText(text: String?): String {
+internal fun validateTranslatorText(text: String?, cli: Boolean = false): String {
     if (text == null) throw BadRequestException("Missing 'text'")
     if (text.isBlank()) throw BadRequestException("'text' must not be empty")
-    if (text.toByteArray(Charsets.UTF_8).size > TRANSLATOR_MAX_TEXT_BYTES) {
+    if (!cli && text.toByteArray(Charsets.UTF_8).size > TRANSLATOR_MAX_TEXT_BYTES) {
         throw BadRequestException("'text' exceeds ${TRANSLATOR_MAX_TEXT_BYTES} bytes")
     }
     return text
@@ -265,15 +272,17 @@ fun Route.translatorRoutes(
             }
 
             // ---- 响应开始前的全部校验（400 在此阶段返回 JSON） ----
-            val sourceText = validateTranslatorText(request.text)
             val history = historyRepository.takeIf { request.editorFormat == null }
             val targetLocale = parseTranslatorTargetLocale(request.language)
             val settings = settingsStore.settingsFlow.value
             val model = resolveTranslatorRequestModel(settings, request.modelId)
-            validateTranslatorModelProvider(settings, model)
+            val cli = settings.isCli(model)
+            val sourceText = validateTranslatorText(request.text, cli)
+            if (!cli || !request.modelId.isNullOrBlank()) validateTranslatorModelProvider(settings, model)
 
             // per-request 覆盖只作用于传给 handler 的副本，不持久化
-            val effectiveSettings = settings.copy(translateModeId = model.id)
+            val effectiveSettings = settings.copy(translateModeId = model.id, translateCliEffort =
+                request.cliEffort ?: settings.translateCliEffort.takeIf { request.modelId.isNullOrBlank() })
             if (request.editorFormat != null && effectiveSettings.translationModel() == null) {
                 throw BadRequestException("The selected model does not support text translation")
             }
@@ -287,6 +296,8 @@ fun Route.translatorRoutes(
                     handle = {
                         serveTranslatorStream(
                             settings = effectiveSettings,
+                            request = request,
+                            cli = cli,
                             sourceText = sourceText,
                             targetLocale = targetLocale,
                             translationHandler = translationHandler,
@@ -309,6 +320,8 @@ fun Route.translatorRoutes(
 
 private suspend fun ServerSSESession.serveTranslatorStream(
     settings: Settings,
+    request: TranslatorTranslateRequest,
+    cli: Boolean,
     sourceText: String,
     targetLocale: Locale,
     translationHandler: TranslationHandler,
@@ -322,18 +335,24 @@ private suspend fun ServerSSESession.serveTranslatorStream(
         event = ServerSentEvent(comments = "hb")
     }
 
-    runTranslatorStreamCollect(
-        textFlow = translationHandler.translateText(
-            settings = settings,
-            sourceText = sourceText,
-            targetLanguage = targetLocale,
-            sensitiveContent = editorFormat != null,
-            requireComplete = editorFormat != null,
-        ),
-        sendEvent = { eventName, jsonData -> send(data = jsonData, event = eventName) },
-        markdownSource = sourceText.takeIf { editorFormat == TuiqiaoFormat.MARKDOWN },
-        onDone = onDone,
-    )
+    val signature = longTextKey(request, settings.translateModeId, settings.translateCliEffort,
+        settings.translatePrompt, settings.providers.filterIsInstance<ProviderSetting.AntigravityCli>().firstOrNull()?.sourceRevision)
+    longTextStream(cli, request.taskId, request.resumeFromTaskId, signature, request.sourceVersion) { task, write ->
+        runTranslatorStreamCollect(
+            textFlow = translationHandler.translateText(
+                settings = settings,
+                sourceText = sourceText,
+                targetLanguage = targetLocale,
+                sensitiveContent = editorFormat != null && !cli,
+                requireComplete = editorFormat != null,
+                task = task,
+            ),
+            sendEvent = write,
+            streamTimeout = if (cli) Duration.INFINITE else TRANSLATOR_STREAM_TIMEOUT,
+            markdownSource = sourceText.takeIf { editorFormat == TuiqiaoFormat.MARKDOWN },
+            onDone = onDone,
+        )
+    }
 }
 
 /**

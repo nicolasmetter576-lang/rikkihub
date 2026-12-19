@@ -23,6 +23,8 @@ import me.rerere.ai.provider.ProviderManager
 import me.rerere.ai.provider.TextRequestCapture
 import me.rerere.common.http.AcceptLanguageBuilder
 import me.rerere.rikkihub.AppScope
+import me.rerere.rikkihub.data.cli.AntigravityCliProvider
+import me.rerere.rikkihub.data.cli.AntigravityCliRuntime
 import me.rerere.rikkihub.BuildConfig
 import me.rerere.rikkihub.data.ai.AIRequestInterceptor
 import me.rerere.rikkihub.data.ai.RequestLoggingInterceptor
@@ -538,6 +540,8 @@ val dataSourceModule = module {
         )
     }
 
+    single(createdAtStart = true) { AntigravityCliRuntime(get(), get(), get(), get(), get<AppScope>()) }
+
     single {
         val codexRepository: CodexAccountRepository = get()
         val devinChatApi: DevinChatApi = get()
@@ -551,6 +555,7 @@ val dataSourceModule = module {
             context = get(),
             ccDisguiseConfigProvider = { settingsStore.settingsFlow.value.ccDisguiseConfig },
         ).also { pm ->
+            pm.registerProvider("antigravity_cli", AntigravityCliProvider(get()))
             pm.registerProvider("siwc", SiwcProvider(get()))
             pm.registerProvider(
                 "codex",

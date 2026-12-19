@@ -904,6 +904,7 @@ private fun aiProviderBaseUrl(provider: ProviderSetting): String? = when (provid
     is ProviderSetting.Siwc, is ProviderSetting.Codex,
     is ProviderSetting.Devin,
     is ProviderSetting.Antigravity,
+    is ProviderSetting.AntigravityCli,
     -> null
 }
 

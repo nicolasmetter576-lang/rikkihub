@@ -1,5 +1,17 @@
 package me.rerere.rikkihub.data.ai.qubagu
 
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.supervisorScope
+import kotlinx.coroutines.withTimeoutOrNull
+import me.rerere.ai.provider.ProviderSetting
+import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkihub.data.datastore.chatEffort
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
@@ -128,6 +140,43 @@ object QubaguRefine {
     private val THINK_BLOCK = Regex("<think>[\\s\\S]*?</think>", RegexOption.IGNORE_CASE)
 }
 
+@kotlinx.serialization.Serializable
+data class QubaguProgress(
+    val messageId: Uuid, val batch: Int, val batches: Int, val sentences: Int, val total: Int,
+    val hasTools: Boolean, val notice: String? = null, val active: Boolean = true,
+)
+
+internal class QubaguRun(val progress: MutableStateFlow<QubaguProgress?>) {
+    private var batch: Job? = null
+    @Volatile var skipped = false
+        private set
+
+    @Synchronized
+    fun skip() {
+        skipped = true
+        batch?.cancel()
+    }
+
+    suspend fun request(automatic: Boolean, block: suspend () -> String): String? = supervisorScope {
+        val pending = async(start = CoroutineStart.LAZY) {
+            withTimeoutOrNull(if (automatic) 40_000L else 180_000L) { block() }
+        }
+        synchronized(this@QubaguRun) {
+            batch = pending
+            if (skipped) pending.cancel()
+        }
+        try {
+            pending.await()
+        } catch (cancel: CancellationException) {
+            currentCoroutineContext().ensureActive()
+            if (!skipped) throw cancel
+            null
+        } finally {
+            synchronized(this@QubaguRun) { batch = null }
+        }
+    }
+}
+
 /**
  * AI 精修：本地规则找到的套话所在的句子，交给模型结合上下文重写。只发一条系统提示和一条用户消息，
  * 不带助手提示词和工具，推理关闭。模型：去八股设置里指定了且仍存在就用它，否则用 [fallback]（当前回复的模型）。
@@ -137,6 +186,79 @@ class QubaguRefiner(
     private val providerManager: ProviderManager,
     private val usageRecorder: UsageRecorder? = null,
 ) {
+    internal fun usesCli(settings: Settings, fallback: Model?): Boolean {
+        val model = settings.qubagu.refineModelId?.let { settings.findModelById(it) } ?: fallback
+        return model?.findProvider(settings.providers) is ProviderSetting.AntigravityCli
+    }
+
+    private data class Sentence(val part: Int, val original: String, val target: QubaguRefineTarget)
+
+    internal suspend fun refineMessage(
+        message: UIMessage, from: Int, settings: Settings, fallback: Model?, tag: UsageTag,
+        run: QubaguRun, automatic: Boolean,
+    ): UIMessage {
+        run.progress.value = null
+        val records = message.qubaguRecords().filter { it.part >= from }.associate { it.part to it.record }.toMutableMap()
+        val originals = records.mapValues { (index, record) ->
+            checkNotNull(record.original((message.parts[index] as UIMessagePart.Text).text))
+        }
+        val sentences = records.flatMap { (index, record) ->
+            val original = originals.getValue(index)
+            engine.refineTargets(original, record, settings.qubagu).map { Sentence(index, original, it) }
+        }
+        if (sentences.isEmpty()) {
+            if (!automatic) throw QubaguRefineException(QubaguRefineException.Reason.NOTHING_TO_REFINE)
+            return message
+        }
+        val context = message.parts.mapIndexedNotNull { index, part ->
+            originals[index] ?: (part as? UIMessagePart.Text)?.text
+        }.joinToString("\n")
+        val batches = sentences.chunked(QubaguRefine.MAX_TARGETS)
+        var notice: String? = null
+        try {
+            for ((index, batch) in batches.withIndex()) {
+                if (run.skipped) break
+                run.progress.value = QubaguProgress(message.id, index + 1, batches.size,
+                    index * QubaguRefine.MAX_TARGETS + batch.size, sentences.size, message.getTools().any { !it.isExecuted })
+                val output = try {
+                    run.request(automatic) {
+                        ask(QubaguRefine.messages(settings.qubagu, context, batch.map { it.target }), settings, fallback, tag)
+                    }
+                } catch (cancel: CancellationException) {
+                    currentCoroutineContext().ensureActive()
+                    notice = "CLI 精修已中断，其余句子已保留本地改法"
+                    break
+                } catch (error: Exception) {
+                    notice = error.message ?: "本机 CLI 不可用，其余句子已保留本地改法"
+                    break
+                }
+                if (run.skipped) break
+                if (output == null) {
+                    notice = "CLI 响应超时，其余句子已保留本地改法"
+                    if (automatic) break else continue
+                }
+                val edits = QubaguRefine.parse(output)
+                batch.forEachIndexed { number, sentence ->
+                    val rewrite = edits[number + 1] ?: return@forEachIndexed
+                    records[sentence.part] = QubaguRefine.apply(sentence.original, records.getValue(sentence.part),
+                        listOf(sentence.target), mapOf(1 to rewrite))
+                }
+            }
+        } finally {
+            run.progress.value = run.progress.value?.copy(active = false, notice = notice)
+        }
+        val result = message.copy(parts = message.parts.mapIndexed { index, part ->
+            val record = records[index]
+            if (record == null || part !is UIMessagePart.Text) part
+            else part.withQubaguRecord(originals.getValue(index), record)
+        })
+        if (!automatic && !run.skipped && result == message) {
+            if (notice != null) error(notice)
+            throw QubaguRefineException(QubaguRefineException.Reason.NO_REWRITES)
+        }
+        return result
+    }
+
     /**
      * 返回并入了改写的记录。没有可精修的句子、没有模型、模型一句能用的都没给时抛 [QubaguRefineException]；
      * 请求本身的错误原样抛出。
@@ -149,6 +271,12 @@ class QubaguRefiner(
         assistantId: Uuid? = null,
         conversationId: Uuid? = null,
     ): QubaguRecord {
+        if (usesCli(settings, fallback)) {
+            val message = UIMessage.assistant(original).copy(parts = listOf(UIMessagePart.Text(original).withQubaguRecord(original, record)))
+            val updated = refineMessage(message, 0, settings, fallback, UsageTag(UsageSource.QUBAGU, assistantId, conversationId),
+                QubaguRun(MutableStateFlow(null)), automatic = false)
+            return updated.qubaguRecords().single().record
+        }
         val config = settings.qubagu
         val targets = engine.refineTargets(original, record, config).take(QubaguRefine.MAX_TARGETS)
         if (targets.isEmpty()) throw QubaguRefineException(QubaguRefineException.Reason.NOTHING_TO_REFINE)
@@ -181,7 +309,10 @@ class QubaguRefiner(
         handler.streamText(
             providerSetting = provider,
             messages = messages,
-            params = backgroundTextGenerationParams(model, reasoningLevel = ReasoningLevel.OFF),
+            params = backgroundTextGenerationParams(model, reasoningLevel = ReasoningLevel.OFF).copy(
+                cliEffort = if (settings.qubagu.refineModelId == model.id) settings.qubagu.refineCliEffort else settings.chatEffort(),
+                cliBackground = tag.conversationId != null,
+            ),
         ).collect { conversation = chunks.handle(conversation, it) }
         return conversation.lastOrNull()?.takeIf { it.role == MessageRole.ASSISTANT }?.toText().orEmpty()
     }

@@ -115,6 +115,7 @@ A path reads: Einstellungen › <page> › <item>. `##` headings are the groups 
   - DeepSeek-Nativer Titel [switch]
   - Chat-Vorschläge aktivieren [switch]
   - Denkbudget
+  - Titelmodell
 - Übersetzung
   - Screenshot-Erkennung
   - Vision-Modell

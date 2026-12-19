@@ -1,3 +1,4 @@
+import { ModelPicker } from "~/components/input/model-list";
 import * as React from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Check, RotateCcw, UsersRound } from "lucide-react";
@@ -37,7 +38,7 @@ function Editor({ scope, id, onOpenChange, onMaterials }: Props) {
   const dispatch = useSubagents(scope, id);
   const state = dispatch.isSuccess ? dispatch.data.state : undefined;
   const generating = !!dispatch.data?.generating;
-  const modelSelect = React.useRef<HTMLSelectElement>(null);
+  const modelSelect = React.useRef<HTMLDivElement>(null);
   const roleSelect = React.useRef<HTMLSelectElement>(null);
   const pool = React.useRef<HTMLDetailsElement>(null);
   const [notice, setNotice] = React.useState<string>();
@@ -224,21 +225,19 @@ function Editor({ scope, id, onOpenChange, onMaterials }: Props) {
             <Button asChild size="sm" variant="link"><Link target="_blank" rel="noopener" to="/settings/subagent-presets">{t("dispatch.repair")}</Link></Button>)}
         </div> : null}
         {config.mode !== "SOLO" ? <>
-          <label className="flex min-h-9 items-center justify-between gap-3 text-sm">{t("collaboration.model")}
-            <select ref={modelSelect} className={selectClass} value={config.stewardModelId ?? ""}
-              onChange={(event) => apply({ stewardModelId: event.target.value || null })}>
-              <option value="">{t("collaboration.model_chat")}{followingModel ? ` · ${followingModel}` : ""}</option>
-              {!modelAvailable && config.stewardModelId ? <option value={config.stewardModelId}>{t("presets.unavailable_model")}</option> : null}
-              {models.map((model) => <option key={model.value} value={model.value}>{model.label}</option>)}
-            </select>
-          </label>
+          <div ref={modelSelect} className="flex min-h-9 items-center justify-between gap-3 text-sm">{t("collaboration.model")}
+            <ModelPicker choice={{ modelId: config.stewardModelId, cliEffort: config.stewardCliEffort }}
+              follow={[t("collaboration.model_chat"), followingModel].filter(Boolean).join(" · ")} need="tools"
+              allow={m => models.some(o => o.value === m.id)}
+              onChange={({ modelId, cliEffort }) => apply({ stewardModelId: modelId ?? null, stewardCliEffort: cliEffort })} />
+          </div>
           {!modelAvailable ? <p className="text-xs text-destructive">{t("presets.invalid_model_help")}</p> :
             companionIssue && companionIssue !== "missing" ? <p className="text-xs text-destructive">{reason(companionIssue)}</p> : null}
           {(!modelAvailable || companionIssue && companionIssue !== "missing") && <div className="flex flex-wrap gap-1">
             {config.stewardModelId && followingModel && <Button size="sm" variant="outline" type="button"
-              onClick={() => apply({ stewardModelId: null })}>{t("dispatch.follow_model", { model: followingModel })}</Button>}
+              onClick={() => apply({ stewardModelId: null, stewardCliEffort: null })}>{t("dispatch.follow_model", { model: followingModel })}</Button>}
             {models.length ? <Button type="button" size="sm" variant="link"
-              onClick={() => { modelSelect.current?.focus(); modelSelect.current?.showPicker?.(); }}>{t("dispatch.repair")}</Button> :
+              onClick={() => { modelSelect.current?.querySelector("button")?.click(); }}>{t("dispatch.repair")}</Button> :
               <Button size="sm" variant="link" asChild><Link target="_blank" rel="noopener" to="/settings/providers">{t("dispatch.repair")}</Link></Button>}
           </div>}
           {toggle("autoFollow")}

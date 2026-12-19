@@ -1,5 +1,20 @@
 package me.rerere.rikkihub.ui.floating.assistive
 
+import me.rerere.ai.provider.Model
+import me.rerere.ai.provider.ProviderSetting
+import me.rerere.rikkihub.data.ai.supportsScreenshotVision
+import me.rerere.rikkihub.data.datastore.getCurrentAssistant
+import me.rerere.rikkihub.data.datastore.chatEffort
+import me.rerere.rikkihub.data.cli.CliToolsUnavailableException
+import me.rerere.rikkihub.service.ChatRequestRecovery
+import me.rerere.rikkihub.ui.pages.chat.CliQueueStatus
+import me.rerere.rikkihub.ui.pages.chat.recoverableCause
+import me.rerere.rikkihub.ui.pages.chat.cli.CliChoiceChip
+import me.rerere.rikkihub.ui.components.ai.cliRuntime
+import me.rerere.rikkihub.ui.components.ai.cliFor
+import me.rerere.rikkihub.ui.components.ai.issue
+import me.rerere.rikkihub.ui.components.ai.selectionLabel
+import me.rerere.rikkihub.ui.components.ai.CliEfforts
 import me.rerere.rikkihub.data.ai.supportsTextTranslation
 import me.rerere.rikkihub.ui.pages.notes.NoteListState
 import me.rerere.rikkihub.data.ai.translationModel
@@ -248,7 +263,7 @@ internal class AssistiveBallWindowController(
     private enum class ScreenshotPrivacyDecision { ACCEPT, SWITCH_OFFLINE, CANCEL }
     private sealed interface ModelPickerTarget {
         data class Chat(val conversationId: Uuid, val assistantId: Uuid?) : ModelPickerTarget
-        data class Translate(val returnTo: Overlay.Translate) : ModelPickerTarget
+        data class Translate(val returnTo: Overlay.Translate, val vision: Boolean = false) : ModelPickerTarget
     }
 
     private sealed interface Overlay {
@@ -1389,7 +1404,9 @@ internal class AssistiveBallWindowController(
         lazyAutoTranslate.value.triggerFromAssistiveAction()
     }
 
-    fun startScreenshotTranslate() {
+    fun startScreenshotTranslate() = startScreenshotTranslate(null)
+
+    private fun startScreenshotTranslate(mode: ScreenshotOcrMode?) {
         if (!config.enabled || hidesOnCurrentPage()) {
             closeOverlay()
             return
@@ -1428,15 +1445,16 @@ internal class AssistiveBallWindowController(
                 if (activeScreenshotRequest === req) activeScreenshotRequest = null
                 return@launch
             }
-            executeScreenshotTranslate(req)
+            executeScreenshotTranslate(req, mode)
         }
     }
 
-    private suspend fun executeScreenshotTranslate(req: ActiveScreenshotRequest) {
+    private suspend fun executeScreenshotTranslate(req: ActiveScreenshotRequest, requested: ScreenshotOcrMode?) {
         try {
             val initialSettings = settingsStore.settingsFlow.first { !it.init }
             if (activeScreenshotRequest !== req) return
-            var mode = initialSettings.screenshotOcrMode
+            var mode = requested ?: initialSettings.screenshotOcrMode
+            val localCli = initialSettings.providers.cliFor(initialSettings.translateVisionModelId ?: initialSettings.translateModeId) != null
 
             if (mode == ScreenshotOcrMode.VISION_MODEL &&
                 !privilegeLocal.state.value.screenshotVisionPrivacyAccepted
@@ -1545,6 +1563,7 @@ internal class AssistiveBallWindowController(
                                 visionUnsupportedMessage = app.getString(R.string.screenshot_translate_vision_unsupported),
                                 truncatedMessage = app.getString(R.string.screenshot_translate_vision_truncated),
                                 protocolErrorMessage = app.getString(R.string.screenshot_translate_vision_protocol_error),
+                                localCli = localCli,
                             )
                         }
                     } finally {
@@ -2658,8 +2677,35 @@ internal class AssistiveBallWindowController(
             val command = AssistiveChatCommand.Cli(text) { clearSent(text) }
             actions.open(AssistiveRouteRequest.Chat(id, command), this)
         }
+        val settings = LocalSettings.current
+        val revision by chatService.chatModelChanges.collectAsStateWithLifecycle()
+        val effort = remember(settings, state.modelId, revision, id) {
+            if (chatService.assistiveModelOverrideId(id) != null) chatService.overrideEffort(id)
+            else settings.chatEffort(state.assistantId?.let(settings::getAssistantById) ?: settings.getCurrentAssistant())
+        }
+        val activeModel = settings.findModelById(state.modelId)
         ChatFloatingPanel(
             state = state,
+            recovery = {
+                if (!state.isCliSession) {
+                    CliQueueStatus(id.toString())
+                    val error = state.error
+                    val failure = error?.recoverableCause()
+                    if (state.failed && error != null && failure is CliToolsUnavailableException) {
+                        Text(stringResource(R.string.agy_tools_error, failure.toolCount), style = MaterialTheme.typography.bodySmall)
+                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            if (failure.canSendWithoutTools) CliChoiceChip(stringResource(R.string.agy_plain_send), false, {
+                                chatService.setPureTextWithoutTools(id, state.modelId)
+                                reportFailure { chatService.retryChatRequest(error, ChatRequestRecovery(pureTextWithoutTools = true)) }
+                            })
+                            CliChoiceChip(stringResource(R.string.agy_change), false, {
+                                overlay = Overlay.Models(ModelPickerTarget.Chat(id, state.assistantId), state.modelName, state.modelId)
+                                render()
+                            })
+                        }
+                    }
+                }
+            },
             panelHeight = panelHeight,
             opacity = opacity,
             onDismiss = ::closeOverlay,
@@ -2737,7 +2783,9 @@ internal class AssistiveBallWindowController(
                     overlay = Overlay.Assistants(fromPanel = id)
                     render()
                 },
-                modelName = state.modelName.ifBlank { stringResource(R.string.floating_models_title) },
+                modelName = activeModel?.selectionLabel(settings.providers, effort)?.let {
+                    if (chatService.pureTextModel(id) == state.modelId) it + " · " + stringResource(R.string.agy_plain) else it
+                } ?: state.modelName.ifBlank { stringResource(R.string.floating_models_title) },
                 onPickModel = if (state.isCliSession) null else {
                     {
                         hideOverlayKeyboard()
@@ -2769,8 +2817,7 @@ internal class AssistiveBallWindowController(
             Locale.forLanguageTag(settings.translateTargetLanguage)
         }
         val model = settings.translationModel()
-        val modelName = model
-            ?.let { it.displayName.ifBlank { it.modelId } }
+        val modelName = model?.selectionLabel(settings.providers, settings.translateCliEffort)
             ?: stringResource(R.string.floating_models_title)
         TranslateFloatingPanel(
             session = showing.session,
@@ -2810,8 +2857,16 @@ internal class AssistiveBallWindowController(
                     startScreenshotTranslate()
                 }
             },
+            onPickVision = {
+                hideOverlayKeyboard()
+                overlay = Overlay.Models(ModelPickerTarget.Translate(showing, vision = true), "",
+                    settings.translateVisionModelId ?: settings.translateModeId)
+                render()
+            },
             onSwitchToOfflineMode = {
-                scope.launch {
+                if (settings.providers.cliFor(settings.translateVisionModelId ?: settings.translateModeId) != null) {
+                    startScreenshotTranslate(ScreenshotOcrMode.OFFLINE_PADDLE)
+                } else scope.launch {
                     settingsStore.tryUpdate { it.copy(screenshotOcrMode = ScreenshotOcrMode.OFFLINE_PADDLE) }
                     startScreenshotTranslate()
                 }
@@ -2877,10 +2932,23 @@ internal class AssistiveBallWindowController(
     @Composable
     private fun ModelPicker(showing: Overlay.Models, bounds: BallBounds) {
         val settings = LocalSettings.current
-        val forTranslation = showing.target is ModelPickerTarget.Translate
-        val providers = settings.providers.selectableFor(ModelType.CHAT) { model, provider ->
-            !forTranslation || model.supportsTextTranslation(provider)
+        val target = showing.target
+        val forTranslation = target is ModelPickerTarget.Translate
+        val vision = (target as? ModelPickerTarget.Translate)?.vision == true
+        val effort = when (target) {
+            is ModelPickerTarget.Translate -> if (vision && settings.translateVisionModelId != null)
+                settings.translateVisionCliEffort else settings.translateCliEffort
+            is ModelPickerTarget.Chat -> with(lazyChatService.value) {
+                if (assistiveModelOverrideId(target.conversationId) != null) overrideEffort(target.conversationId)
+                else settings.chatEffort(target.assistantId?.let(settings::getAssistantById) ?: settings.getCurrentAssistant())
+            }
         }
+        fun accepts(model: Model, provider: ProviderSetting) = when {
+            vision -> model.supportsScreenshotVision(provider)
+            forTranslation -> model.supportsTextTranslation(provider)
+            else -> model.type == ModelType.CHAT
+        }
+        val providers = settings.providers.selectableFor(ModelType.CHAT, ::accepts)
         val shape = RoundedCornerShape(18.dp)
         val width = minOf(320f, bounds.width)
         Surface(
@@ -2908,25 +2976,47 @@ internal class AssistiveBallWindowController(
                             modifier = Modifier.padding(start = 12.dp, top = 8.dp, bottom = 2.dp),
                         )
                     }
-                    val models = provider.models.filter {
-                        if (forTranslation) it.supportsTextTranslation(provider) else it.type == ModelType.CHAT
+                    val cli = provider as? ProviderSetting.AntigravityCli
+                    if (cli != null) item(key = "cli-status") {
+                        Text(stringResource(R.string.agy_local), style = MaterialTheme.typography.labelSmall)
+                        if (cli.models.isEmpty() || cli.refreshError != null || cli.needsBinding) {
+                            val runtime = cliRuntime()
+                            val busy by runtime.refreshing.collectAsStateWithLifecycle()
+                            LaunchedEffect(runtime) {
+                                if (cli.refreshError == null) runCatching { runtime.ensureCatalogIfNeeded() }
+                            }
+                            CliChoiceChip(stringResource(if (busy) R.string.agy_loading else R.string.agy_configure), false, {
+                                actions.open(AssistiveRouteRequest.Open(Screen.SettingProviderDetail(cli.id.toString())), this@AssistiveBallWindowController)
+                            }, enabled = !busy)
+                            if (!busy) CliChoiceChip(stringResource(R.string.agy_check_again), false, {
+                                scope.launch { runCatching { runtime.refresh(cli.hostId) } }
+                            })
+                        }
                     }
+                    val models = provider.models.filter { accepts(it, provider) || cli != null }
                     items(models, key = { it.id.toString() }) { model ->
                         val name = model.displayName.ifBlank { model.modelId }
                         val selected = if (showing.currentModelId != null) model.id == showing.currentModelId
                         else name == showing.current
+                        val reason = cli?.issue(model.modelId, null) ?: R.string.agy_text.takeUnless { accepts(model, provider) }
                         TextButton(
                             enabled = !showing.committing,
-                            onClick = { selectPanelModel(showing, model.id) },
+                            onClick = {
+                                if (reason != null) Toast.makeText(app, reason, Toast.LENGTH_SHORT).show()
+                                else selectPanelModel(showing, model.id, effort.takeIf { selected })
+                            },
                             modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                         ) {
                             Text(
-                                name,
+                                if (reason == null) name else "$name · " + stringResource(reason),
                                 fontWeight = if (selected) FontWeight.Bold else null,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.fillMaxWidth(),
                             )
+                        }
+                        if (reason == null && cli != null) {
+                            CliEfforts(cli.catalog[model.modelId], effort, selected) { selectPanelModel(showing, model.id, it) }
                         }
                     }
                 }
@@ -2935,18 +3025,19 @@ internal class AssistiveBallWindowController(
     }
 
     /** 聊天面板按会话绑定/助手默认值改模型；翻译面板改全局翻译模型 translateModeId */
-    private fun selectPanelModel(showing: Overlay.Models, modelId: Uuid) {
+    private fun selectPanelModel(showing: Overlay.Models, modelId: Uuid, effort: String?) {
         if (showing.committing) return
         showing.committing = true
         when (val target = showing.target) {
             is ModelPickerTarget.Chat -> {
                 val chatService = lazyChatService.value
+                if (modelId != showing.currentModelId) chatService.setPureTextWithoutTools(target.conversationId, null)
                 if (chatService.assistiveModelOverrideId(target.conversationId) != null) {
-                    chatService.rebindAssistiveModel(target.conversationId, modelId)
+                    chatService.rebindAssistiveModel(target.conversationId, modelId, effort)
                     overlay = Overlay.Chat()
                     render()
                 } else if (target.assistantId != null) scope.launch {
-                    val ok = settingsStore.tryUpdate { it.withAssistantModel(target.assistantId, modelId) }
+                    val ok = settingsStore.tryUpdate { it.withAssistantModel(target.assistantId, modelId, effort) }
                     if (overlay !== showing) return@launch
                     if (ok) {
                         overlay = Overlay.Chat()
@@ -2961,9 +3052,14 @@ internal class AssistiveBallWindowController(
                 }
             }
             is ModelPickerTarget.Translate -> scope.launch {
-                val ok = settingsStore.tryUpdate { it.copy(translateModeId = modelId) }
+                val ok = settingsStore.tryUpdate {
+                    if (target.vision) it.copy(translateVisionModelId = modelId, translateVisionCliEffort = effort)
+                    else it.copy(translateModeId = modelId, translateCliEffort = effort)
+                }
                 if (overlay !== showing) return@launch
-                if (ok) {
+                if (ok && target.vision) {
+                    startScreenshotTranslate(ScreenshotOcrMode.VISION_MODEL)
+                } else if (ok) {
                     overlay = target.returnTo
                     render()
                 } else {

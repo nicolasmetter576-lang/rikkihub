@@ -4,6 +4,8 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
+import me.rerere.rikkihub.data.ai.CliLongText
+import me.rerere.rikkihub.data.ai.LongTextTask
 import me.rerere.ai.ui.UIMessage
 import me.rerere.rikkihub.data.ai.tools.BookPromptLanguage
 import me.rerere.rikkihub.data.book.BookStore
@@ -28,7 +30,16 @@ class BookAliasFinder(
         paths: List<String>,
     ): List<BookAlias> {
         val texts = paths.mapNotNull { path -> runCatching { store.read(workspaceId, path).content }.getOrNull() }
-        val output = ai.complete(settings, listOf(UIMessage.user(prompt(language, name, newName, snippets(texts, name)))))
+        val samples = snippets(texts, name)
+        fun request(items: List<String>) = listOf(UIMessage.user(prompt(language, name, newName, items)))
+        val cli = ai.cli(settings, LongTextTask())
+        suspend fun generate(items: List<String>): String {
+            if (cli == null) return ai.complete(settings, request(items))
+            if (items.size <= 1 || CliLongText.fits(request(items), "")) return cli.ask(request(items))
+            val middle = items.size / 2
+            return generate(items.take(middle)) + "\n" + generate(items.drop(middle))
+        }
+        val output = generate(samples)
         return parse(output, name) { alias -> texts.sumOf { count(it, alias) } }
     }
 

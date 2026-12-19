@@ -1,5 +1,9 @@
 package me.rerere.rikkihub.ui.pages.chat
 
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Column
+import me.rerere.ai.provider.ProviderSetting
+import me.rerere.rikkihub.service.ChatService
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.CheckList
 import me.rerere.hugeicons.stroke.Folder01
@@ -298,12 +302,22 @@ private fun ConversationItem(
                 Checkbox(checked = checked, enabled = enabled, onCheckedChange = null, modifier = Modifier.size(20.dp))
                 Spacer(Modifier.size(8.dp))
             }
-            Text(
-                text = conversation.title.ifBlank { stringResource(id = R.string.chat_page_new_message) },
-                modifier = Modifier.weight(1f),
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
+            Column(Modifier.weight(1f)) {
+                Text(
+                    text = conversation.title.ifBlank { stringResource(id = R.string.chat_page_new_message) },
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (conversation.title.isBlank()) {
+                    val failures by koinInject<ChatService>().cliTitleFailures.collectAsStateWithLifecycle()
+                    if (conversation.id in failures) {
+                        val nav = LocalNavController.current
+                        Text(stringResource(R.string.agy_untitled), Modifier.clickable(enabled = checked == null) {
+                            nav.navigate(Screen.SettingProviderDetail(ProviderSetting.AntigravityCli.ID.toString()))
+                        }, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+            }
 
             // 置顶图标
             AnimatedVisibility(conversation.isPinned) {

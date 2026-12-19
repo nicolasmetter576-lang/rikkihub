@@ -1,0 +1,62 @@
+import * as React from "react";
+import { useTranslation } from "react-i18next";
+import { useQuery } from "@tanstack/react-query";
+import { toast } from "sonner";
+import { copyTextToClipboard } from "~/lib/clipboard";
+import { cliPath } from "~/lib/cli-models";
+import api from "~/services/api";
+import { discardTask, type LongProgress } from "@overlay/lib/translator";
+
+export function ProgressLabel({ progress }: { progress: LongProgress }) {
+  const { t } = useTranslation("cli");
+  return <span role="status">{[
+    progress.candidate && t("candidate", { number: progress.candidate }),
+    t("progress", { current: progress.current, total: progress.total, stage: t(progress.stage, { defaultValue: progress.stage }) }),
+    progress.failedSegment && t("failed", { number: progress.failedSegment }),
+  ].filter(Boolean).join(" · ")}</span>;
+}
+
+export function LongProgressView({ progress, retry, inline = false }: {
+  progress?: LongProgress; retry?: () => void; inline?: boolean;
+}) {
+  const { t } = useTranslation("cli");
+  if (!progress) return null;
+  const { completedText, preview } = progress;
+  return <div className="space-y-1">
+    <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+      <ProgressLabel progress={progress} />
+      {completedText && <button type="button" className="py-1 text-primary" onClick={() =>
+        void copyTextToClipboard(completedText).then(() => toast.success(t("translator:result.copied")))
+          .catch(() => toast.error(t("translator:error.copy_failed")))}>{t("copyDone")}</button>}
+      {retry && <button type="button" className="py-1 text-primary" onClick={retry}>{t("resume")}</button>}
+    </div>
+    {!inline && (completedText || preview) && <div className="max-h-44 select-text overflow-y-auto whitespace-pre-wrap text-sm wrap-anywhere">
+      {completedText}<span className="text-muted-foreground">{preview}</span>
+    </div>}
+  </div>;
+}
+
+interface Checkpoint { taskId: string; stage: string; completed: number; total: number; updatedAt: number }
+
+export function Checkpoints({ kind, onResume }: {
+  kind: string; onResume: (id: string) => void;
+}) {
+  const { t } = useTranslation("cli");
+  const { data, refetch } = useQuery({
+    queryKey: [cliPath, "tasks"],
+    queryFn: () => api.get<Checkpoint[]>(cliPath + "/tasks"),
+    retry: false,
+  });
+  const tasks = data?.filter(task => task.taskId.startsWith(kind + "-") && task.completed > 0);
+  if (!tasks?.length) return null;
+  return <details className="text-xs text-muted-foreground">
+    <summary className="cursor-pointer">{t("saved")}</summary>
+    <p className="py-1">{t("sameSource")}</p>
+    {tasks.map(task => <div className="flex flex-wrap items-center gap-2" key={task.taskId}>
+      <span>{new Date(task.updatedAt).toLocaleString()}</span>
+      <button type="button" className="py-1 text-primary" onClick={() => onResume(task.taskId)}>
+        {t("checkpoint", { current: task.completed, total: task.total })}</button>
+      <button type="button" onClick={() => { discardTask(task.taskId)?.then(() => refetch()); }}>{t("discard")}</button>
+    </div>)}
+  </details>;
+}

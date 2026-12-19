@@ -1,5 +1,6 @@
 package me.rerere.rikkihub.ui.pages.stats
 
+import me.rerere.ai.provider.ProviderSetting
 import me.rerere.rikkihub.ui.components.ui.AppBarAction
 import me.rerere.rikkihub.ui.theme.LocalFinishes
 import me.rerere.hugeicons.stroke.Delete01
@@ -476,6 +477,10 @@ private fun ProviderRow(provider: UsageProviderStat, max: Long, onDelete: () -> 
             AmountText(provider.amount)
             DeleteUsageButton(onDelete)
         }
+        if (provider.providerId == ProviderSetting.AntigravityCli.ID.toString()) {
+            Text(cliUsageLabel(provider.amount), style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
         UsageBar(provider.amount.totalTokens, max)
         AnimatedVisibility(visible = expanded) {
             Column(
@@ -490,7 +495,7 @@ private fun ProviderRow(provider: UsageProviderStat, max: Long, onDelete: () -> 
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
-                provider.models.forEach { model -> ModelLine(model, showProvider = false, onDelete = null) }
+                provider.models.forEach { model -> ModelLine(model, showProvider = false, cli = provider.providerId == ProviderSetting.AntigravityCli.ID.toString(), onDelete = null) }
             }
         }
     }
@@ -586,6 +591,7 @@ private fun providerName(provider: UsageProviderStat): String = when {
         stringResource(R.string.stats_provider_deepseek_title)
     provider.kind == UsageProviderKind.UNKNOWN -> stringResource(R.string.stats_provider_unknown)
     provider.kind == UsageProviderKind.DELETED -> stringResource(R.string.stats_provider_deleted)
+    provider.providerId == ProviderSetting.AntigravityCli.ID.toString() -> stringResource(R.string.agy_provider)
     provider.kind == UsageProviderKind.CLI -> stringResource(R.string.stats_provider_cli)
     else -> provider.name
 }
@@ -600,7 +606,9 @@ private fun ModelsCard(report: UsageStatsReport, onDelete: (StatsDeletion) -> Un
         val max = report.models.maxOf { it.amount.totalTokens }.coerceAtLeast(1)
         models.forEach { model ->
             val name = model.name.ifBlank { stringResource(R.string.stats_model_unknown) }
-            ModelLine(model, showProvider = true, onDelete = { onDelete(StatsDeletion.Model(model.key, name)) })
+            ModelLine(model, showProvider = true, cli = report.providers.any { provider ->
+                provider.providerId == ProviderSetting.AntigravityCli.ID.toString() && provider.models.any { it.key == model.key }
+            }, onDelete = { onDelete(StatsDeletion.Model(model.key, name)) })
             UsageBar(model.amount.totalTokens, max)
         }
         if (report.models.size > 8) {
@@ -612,7 +620,14 @@ private fun ModelsCard(report: UsageStatsReport, onDelete: (StatsDeletion) -> Un
 }
 
 @Composable
-private fun ModelLine(model: UsageModelStat, showProvider: Boolean, onDelete: (() -> Unit)?) {
+private fun cliUsageLabel(amount: UsageAmount): String = buildList {
+    add(stringResource(R.string.agy_device))
+    add(stringResource(R.string.agy_steps, formatCount(amount.requests)))
+    if (amount.incompleteRequests > 0 || amount.totalTokens == 0L) add(stringResource(R.string.agy_unreported))
+}.joinToString(" · ")
+
+@Composable
+private fun ModelLine(model: UsageModelStat, showProvider: Boolean, cli: Boolean, onDelete: (() -> Unit)?) {
     val navController = LocalNavController.current
     val providerId = model.pricingProviderId
     Row(
@@ -630,8 +645,10 @@ private fun ModelLine(model: UsageModelStat, showProvider: Boolean, onDelete: ((
             )
             val sub = buildList {
                 if (showProvider) model.providerName?.let { add(it) }
-                add(stringResource(R.string.stats_requests_count, formatCount(model.amount.requests)))
-                if (!model.priced) add(stringResource(R.string.stats_no_price))
+                if (cli) add(cliUsageLabel(model.amount)) else {
+                    add(stringResource(R.string.stats_requests_count, formatCount(model.amount.requests)))
+                    if (!model.priced) add(stringResource(R.string.stats_no_price))
+                }
             }.joinToString(" · ")
             Text(sub, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
         }

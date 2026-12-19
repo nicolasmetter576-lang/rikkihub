@@ -1,6 +1,13 @@
 package me.rerere.rikkihub.data.ai.qubagu
 
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.test.runCurrent
+import me.rerere.ai.ui.ToolApprovalState
+import me.rerere.rikkihub.data.ai.UsageTag
+import me.rerere.rikkihub.data.ai.UsageSource
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.runBlocking
@@ -18,6 +25,16 @@ import me.rerere.ai.ui.StreamChunk
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkihub.data.ai.FakeContext
+import me.rerere.rikkihub.data.ai.GenerationChunk
+import me.rerere.rikkihub.data.ai.ScriptedAttempt
+import me.rerere.rikkihub.data.ai.ScriptedProvider
+import me.rerere.rikkihub.data.ai.testGenerationLoop
+import me.rerere.rikkihub.data.ai.testChatModel
+import me.rerere.rikkihub.data.ai.testProviderSetting
+import me.rerere.rikkihub.data.ai.textStepScript
+import me.rerere.rikkihub.data.ai.toolStepScript
+import me.rerere.rikkihub.data.ai.echoTool
+import kotlinx.coroutines.flow.toList
 import me.rerere.rikkihub.data.ai.transformers.TransformerContext
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.model.Assistant
@@ -50,6 +67,7 @@ class QubaguRefineTest {
         private val reply: String,
         private val failure: Exception? = null,
         private val delayMillis: Long = 0,
+        private val next: (suspend (Int) -> String)? = null,
     ) : Provider<ProviderSetting> {
         val calls = ConcurrentLinkedQueue<Call>()
 
@@ -62,7 +80,7 @@ class QubaguRefineTest {
             failure?.let { throw it }
             delay(delayMillis)
             emit(StreamChunk.TextStart(id = "t"))
-            reply.chunked(7).forEach { emit(StreamChunk.TextDelta(id = "t", text = it)) }
+            (next?.invoke(calls.size) ?: reply).chunked(7).forEach { emit(StreamChunk.TextDelta(id = "t", text = it)) }
             emit(StreamChunk.TextEnd(id = "t"))
             emit(StreamChunk.Finish(finishReason = "stop"))
         }
@@ -107,7 +125,7 @@ class QubaguRefineTest {
 
     private fun refiner(provider: ScriptProvider): QubaguRefiner {
         val context = FakeContext(Files.createTempDirectory("qubagu").toFile())
-        return QubaguRefiner(engine, ProviderManager(OkHttpClient(), context).apply { registerProvider("openai", provider) })
+        return QubaguRefiner(engine, ProviderManager(OkHttpClient(), context).apply { registerProvider("openai", provider); registerProvider("antigravity_cli", provider) })
     }
 
     private fun targets(text: String, config: QubaguConfig = base) = runBlocking {
@@ -446,5 +464,99 @@ class QubaguRefineTest {
         repeat(10) {
             assertEquals("他怔了怔。", finish(ScriptProvider("{}"), config, "他心头一震。", history = history).text)
         }
+    }
+
+    private suspend fun messageWith25(): UIMessage {
+        val parts = listOf(10, 15).map { count ->
+            val text = "他喉结滚动，没有说话。".repeat(count)
+            UIMessagePart.Text(text).withQubaguRecord(text, engine.clean(text, base))
+        }
+        return UIMessage.assistant("").copy(parts = parts + UIMessagePart.Tool("id", "write", "{}",
+            approvalState = ToolApprovalState.Pending))
+    }
+
+    private suspend fun batches(provider: ScriptProvider, local: UIMessage, run: QubaguRun): UIMessage {
+        val cli = ProviderSetting.AntigravityCli(models = listOf(replyModel))
+        return refiner(provider).refineMessage(local, 0, settings().copy(providers = listOf(cli)), replyModel,
+            UsageTag(UsageSource.QUBAGU), run, true)
+    }
+
+    @Test fun cliBatchesCrossPartsAndBadJsonKeepsGoing() = runTest {
+        val local = messageWith25()
+        val run = QubaguRun(MutableStateFlow(null))
+        val provider = ScriptProvider("") { if (it == 1) "{" else """{"1":"他抿着嘴，没有说话。"}""" }
+        val final = batches(provider, local, run)
+        assertEquals(listOf(12, 12, 1), provider.calls.map { call ->
+            call.messages.last().toText().lines().count { ". 原句：" in it }
+        })
+        assertEquals(2, final.qubaguRecords().sumOf { p -> p.record.edits.count { it.rule == QubaguRules.AI } })
+        assertEquals(25, run.progress.value!!.total)
+        assertEquals(local.getTools(), final.getTools())
+    }
+
+    @Test fun timeoutOpensCircuitImmediately() = runTest {
+        val local = messageWith25()
+        val run = QubaguRun(MutableStateFlow(null))
+        val provider = ScriptProvider("", delayMillis = 41_000)
+        assertEquals(local, batches(provider, local, run))
+        assertEquals(1, provider.calls.size)
+        assertTrue(run.progress.value!!.notice!!.contains("超时"))
+    }
+
+    @Test fun skipDuringSecondBatchPreservesFirstBatchAndPendingTool() = runTest {
+        val local = messageWith25()
+        val run = QubaguRun(MutableStateFlow(null))
+        val provider = ScriptProvider("") {
+            if (it == 2) delay(30_000)
+            """{"1":"他放下手，没有说话。"}"""
+        }
+        val pending = async { batches(provider, local, run) }
+        runCurrent()
+        assertEquals(2, run.progress.value!!.batch)
+        run.skip()
+        val final = pending.await()
+        assertEquals(2, provider.calls.size)
+        assertTrue(final.toText().contains("他放下手"))
+        assertTrue(final.toText().contains("顿了顿"))
+        assertEquals(local.getTools(), final.getTools())
+        assertTrue(final.getTools().single().isPending)
+    }
+
+    @Test fun loopPublishesLocalDraftBeforeRefiningThenStillGatesThePendingTool() = runBlocking {
+        val model = testChatModel()
+        val current = settings(base.copy(refine = true, refineModelId = ownModel.id)).copy(
+            providers = listOf(testProviderSetting(model), ProviderSetting.AntigravityCli(models = listOf(ownModel))))
+        val step = ScriptedAttempt(textStepScript("他喉结滚动，没有说话。").chunks.dropLast(1) +
+            toolStepScript("id", "echo_tool").chunks)
+        val loop = testGenerationLoop(ScriptedProvider(ArrayDeque(listOf(step))), FakeContext(Files.createTempDirectory("qbg").toFile()))
+        val order = mutableListOf<String>()
+        val run = QubaguRun(MutableStateFlow(null))
+        val provider = ScriptProvider("") {
+            order += "refine"
+            run.skip()
+            delay(1)
+            error("skipped request must not continue")
+        }
+        val refiner = refiner(provider)
+        val events = loop.generateTextObserved(
+            settings = current, model = model, assistant = assistant, messages = listOf(UIMessage.user("hi")),
+            tools = listOf(echoTool().copy(needsApproval = { order += "approval"; true })),
+            outputTransformers = listOf(QubaguOutputTransformer(engine, refiner)),
+            persistToolCheckpoint = {
+                assertTrue(it.last().toText().contains("顿了顿"))
+                assertEquals(1, it.last().getTools().size)
+                order += "local"
+            },
+            refineLocal = { local, from, publish ->
+                publish()
+                refiner.refineMessage(local, from, current, model, UsageTag(UsageSource.QUBAGU), run, true)
+            },
+        ).toList()
+        assertEquals(listOf("local", "refine", "approval"), order)
+        val final = events.filterIsInstance<GenerationChunk.Messages>().last().messages.last()
+        assertTrue(final.toText().contains("顿了顿"))
+        assertTrue(final.getTools().single().isPending)
+        assertEquals(GenerationChunk.GenerationEnd.Reason.AWAITING_APPROVAL,
+            events.filterIsInstance<GenerationChunk.GenerationEnd>().single().reason)
     }
 }

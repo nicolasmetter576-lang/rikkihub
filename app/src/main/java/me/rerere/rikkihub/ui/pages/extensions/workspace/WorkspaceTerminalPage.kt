@@ -72,11 +72,11 @@ import org.koin.compose.koinInject
 import org.koin.core.parameter.parametersOf
 
 @Composable
-fun WorkspaceTerminalPage(id: String, command: String? = null) {
+fun WorkspaceTerminalPage(id: String, command: String? = null, onBack: (() -> Unit)? = null) {
     val isStandaloneShared = id == me.rerere.rikkihub.data.workspace.WorkspaceRuntimeIds.SHARED_CLI_HOST_ID
     val runtimeManager: me.rerere.rikkihub.data.workspace.WorkspaceRuntimeManager = koinInject()
     val sharedState by runtimeManager.sharedRuntimeState.collectAsStateWithLifecycle()
-    val vm: WorkspaceDetailVM? = if (isStandaloneShared) null else koinViewModel(parameters = { parametersOf(id) })
+    val vm: WorkspaceDetailVM? = if (isStandaloneShared) null else koinViewModel(key = if (onBack == null) null else "terminal-$id", parameters = { parametersOf(id) })
     val state = vm?.state?.collectAsStateWithLifecycle()?.value
     val sessionManager: WorkspaceTerminalSessionManager = koinInject()
     val root = if (isStandaloneShared) id else state?.workspace?.root
@@ -109,6 +109,7 @@ fun WorkspaceTerminalPage(id: String, command: String? = null) {
         Scaffold { innerPadding ->
             WorkspaceTerminalContent(
                 root = root,
+                onBack = onBack,
                 state = terminalState,
                 contentPadding = innerPadding,
                 onCreateTab = { root?.let { sessionManager.createTab(it, shellCompatibilityMode) } },
@@ -160,6 +161,7 @@ fun WorkspaceTerminalPage(id: String, command: String? = null) {
 @OptIn(ExperimentalLayoutApi::class)
 private fun WorkspaceTerminalContent(
     root: String?,
+    onBack: (() -> Unit)?,
     state: WorkspaceTerminalTabsState,
     contentPadding: PaddingValues,
     onCreateTab: () -> Unit,
@@ -189,7 +191,7 @@ private fun WorkspaceTerminalContent(
                     .background(MaterialTheme.colorScheme.surface),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                BackButton()
+                BackButton(onClick = onBack)
                 Box(modifier = Modifier.weight(1f)) {
                     if (selectedTab != null) {
                         ScrollablePageTabs(state.tabs.size, selectedIndex) { index, tabModifier ->

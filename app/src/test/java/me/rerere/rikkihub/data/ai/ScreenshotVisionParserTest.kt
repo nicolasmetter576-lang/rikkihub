@@ -197,7 +197,7 @@ class ScreenshotVisionParserTest {
     }
 
     @Test
-    fun `supportsScreenshotVision and resolveScreenshotVisionModel enforce enabled owning and overwrite providers plus modalities`() {
+    fun `supportsScreenshotVision and resolveScreenshotVisionModel respect saved selections regardless of list visibility and enforce modalities`() {
         val visionModel = Model(
             modelId = "gpt-4o",
             displayName = "GPT-4o",
@@ -231,7 +231,7 @@ class ScreenshotVisionParserTest {
         assertTrue(visionModel.supportsScreenshotVision(enabledProvider))
         assertFalse(imageOnlyOutputModel.supportsScreenshotVision(enabledProvider))
         assertFalse(qwenMtModel.supportsScreenshotVision(enabledProvider))
-        assertFalse(visionModel.supportsScreenshotVision(disabledProvider))
+        assertTrue(visionModel.supportsScreenshotVision(disabledProvider))
 
         val validSettings = Settings(
             init = false,
@@ -249,7 +249,10 @@ class ScreenshotVisionParserTest {
         )
         assertEquals(visionModel.id, TranslationHandler.resolveScreenshotVisionModel(fallbackSettings).first.id)
 
-        for (badId in listOf(imageOnlyOutputModel.id, qwenMtModel.id, disabledOverwriteModel.id, disabledOwnerModel.id)) {
+        for (saved in listOf(disabledOverwriteModel, disabledOwnerModel)) {
+            assertEquals(saved.id, TranslationHandler.resolveScreenshotVisionModel(validSettings.copy(translateVisionModelId = saved.id)).first.id)
+        }
+        for (badId in listOf(imageOnlyOutputModel.id, qwenMtModel.id)) {
             val badSettings = validSettings.copy(translateVisionModelId = badId)
             val err = runCatching { TranslationHandler.resolveScreenshotVisionModel(badSettings) }.exceptionOrNull()
             assertTrue("Expected VisionModelUnsupportedException for $badId", err is VisionModelUnsupportedException)

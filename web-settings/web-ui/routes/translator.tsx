@@ -1,3 +1,8 @@
+import type { ModelChoice } from "@overlay/types/settings";
+import { isCliModel } from "~/lib/cli-models";
+import { ModelPicker } from "~/components/input/model-list";
+import { Checkpoints, LongProgressView } from "@overlay/components/workspace/long-progress";
+import { discardTask, newTask, type LongProgress } from "@overlay/lib/translator";
 import { useChatInputStore } from "~/stores";
 import * as React from "react";
 
@@ -43,7 +48,6 @@ import {
 import { SettingsSegmented } from "@overlay/components/settings/settings-ui";
 
 const CUSTOM_LANGUAGE_VALUE = "__custom__";
-const DEFAULT_MODEL_VALUE = "__default__";
 
 const REMARK_PLUGINS: StreamdownProps["remarkPlugins"] = [remarkGfm];
 // 安全渲染：不挂 rehype-raw —— 模型输出的原始 HTML 节点会被丢弃不执行；
@@ -80,7 +84,10 @@ export default function TranslatorPage() {
   const [sourceText, setSourceText] = React.useState("");
   const [languageChoice, setLanguageChoice] = React.useState<string>("en");
   const [customLanguage, setCustomLanguage] = React.useState("");
-  const [modelChoice, setModelChoice] = React.useState<string>(DEFAULT_MODEL_VALUE);
+  const [modelChoice, setModelChoice] = React.useState<ModelChoice>({});
+  const [progress, setProgress] = React.useState<LongProgress>();
+  const [connecting, setConnecting] = React.useState(false);
+  const task = React.useRef<string | undefined>(undefined);
   const [result, setResult] = React.useState("");
   const [streamText, setStreamText] = React.useState<string | null>(null);
   const [streaming, setStreaming] = React.useState(false);
@@ -150,32 +157,16 @@ export default function TranslatorPage() {
     languageChoice === CUSTOM_LANGUAGE_VALUE ? customLanguage.trim() : languageChoice;
   const languageValid = isValidBcp47Tag(targetLanguage);
   const textBytes = React.useMemo(() => translatorTextByteLength(sourceText), [sourceText]);
-  const textValid = sourceText.trim().length > 0 && textBytes <= TRANSLATOR_MAX_TEXT_BYTES;
-
-  // 选中的模型：默认项解析为全局 translateModeId；不在可选列表时合成显示项提示不可用。
-  const selectedModelId = modelChoice === DEFAULT_MODEL_VALUE ? defaultModelId : modelChoice;
-  const effectiveModelOptions = React.useMemo(() => {
-    if (!selectedModelId || modelOptions.some((option) => option.id === selectedModelId)) {
-      return modelOptions;
-    }
-    return [
-      ...modelOptions,
-      {
-        id: selectedModelId,
-        modelId: selectedModelId,
-        label: t("model.unavailable"),
-        providerName: "",
-      },
-    ];
-  }, [modelOptions, selectedModelId, t]);
-
+  const selectedModelId = modelChoice.modelId ?? defaultModelId;
+  const cli = isCliModel(settings, selectedModelId);
+  const textValid = sourceText.trim().length > 0 && (cli || textBytes <= TRANSLATOR_MAX_TEXT_BYTES);
   const hasAnyChatModel = modelOptions.length > 0;
   const canSubmit = !streaming && textValid && languageValid;
 
   const displayText = streaming ? (streamText ?? result) : result;
   const displayStreaming = streaming && streamText !== null;
 
-  const runTranslation = React.useCallback(async () => {
+  const runTranslation = React.useCallback(async (resume?: string) => {
     if (!canSubmit) return;
 
     // 新请求开始前先断掉旧请求；旧 epoch 失效后其事件全部被忽略，不会覆盖新结果。
@@ -192,13 +183,14 @@ export default function TranslatorPage() {
     setError(null);
     setCopied(false);
 
-    const request = buildTranslatorRequest(
-      sourceText,
-      targetLanguage,
-      selectedModelId,
-      defaultModelId,
-    );
-
+    const request = {
+      ...buildTranslatorRequest(sourceText, targetLanguage, selectedModelId, defaultModelId,
+        cli && modelChoice.modelId ? modelChoice.cliEffort ?? null : undefined),
+      ...(cli && newTask("translate", resume)),
+    };
+    task.current = request.taskId;
+    setConnecting(false);
+    if (!resume) setProgress(undefined);
     await streamTranslate(
       request,
       {
@@ -210,6 +202,10 @@ export default function TranslatorPage() {
           } else if (eventItem.type === "done") {
             outcomeRef.current.set(epoch, "done");
             setResult(eventItem.text);
+            setProgress(undefined);
+            discardTask(request.taskId);
+            discardTask(resume);
+            task.current = undefined;
             setStreamText(null);
             // 服务端在 done 之前已写入历史
             void reloadHistory();
@@ -239,9 +235,12 @@ export default function TranslatorPage() {
           outcomeRef.current.delete(epoch);
         },
       },
-      { signal: controller.signal },
+      { signal: controller.signal,
+        onProgress: next => { if (epochRef.current.isCurrent(epoch)) setProgress(next); },
+        onConnecting: retrying => { if (epochRef.current.isCurrent(epoch)) setConnecting(retrying); },
+      },
     );
-  }, [canSubmit, sourceText, targetLanguage, selectedModelId, defaultModelId, reloadHistory, t]);
+  }, [cli, modelChoice, canSubmit, sourceText, targetLanguage, selectedModelId, defaultModelId, reloadHistory, t]);
 
   const cancelTranslation = React.useCallback(() => {
     outcomeRef.current.set(currentEpochRef.current, "cancelled");
@@ -257,6 +256,9 @@ export default function TranslatorPage() {
     latestStreamRef.current = "";
     setStreaming(false);
     setStreamText(null);
+    discardTask(task.current);
+    task.current = undefined;
+    setProgress(undefined);
     setSourceText("");
     setResult("");
     setError(null);
@@ -271,6 +273,8 @@ export default function TranslatorPage() {
     setStreamText(null);
     setError(null);
     setCopied(false);
+    setProgress(undefined);
+    task.current = undefined;
     setSourceText(item.sourceText);
     setResult(item.translatedText);
     const common = COMMON_LANGUAGE_TAGS.includes(item.targetLanguage);
@@ -363,10 +367,10 @@ export default function TranslatorPage() {
                 <span
                   className={cn(
                     "text-muted-foreground",
-                    textBytes > TRANSLATOR_MAX_TEXT_BYTES && "text-destructive",
+                    !cli && textBytes > TRANSLATOR_MAX_TEXT_BYTES && "text-destructive",
                   )}
                 >
-                  {t("input.bytes", { count: textBytes, max: TRANSLATOR_MAX_TEXT_BYTES })}
+                  {cli ? t("cli:bytes", { count: textBytes }) : t("input.bytes", { count: textBytes, max: TRANSLATOR_MAX_TEXT_BYTES })}
                 </span>
               </div>
 
@@ -407,21 +411,10 @@ export default function TranslatorPage() {
 
               <div className="flex flex-col gap-1.5">
                 <span className="text-sm font-medium">{t("model.label")}</span>
-                <Select value={modelChoice} onValueChange={setModelChoice}>
-                  <SelectTrigger className="w-full" aria-label={t("model.label")}>
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value={DEFAULT_MODEL_VALUE}>
-                      {t("model.default_option")}
-                    </SelectItem>
-                    {effectiveModelOptions.map((option) => (
-                      <SelectItem key={option.id} value={option.id}>
-                        {option.label}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
+                <ModelPicker choice={modelChoice} onChange={setModelChoice} label={t("model.label")} className="w-full border"
+                  follow={t("model.default_option")} inherited={{ modelId: defaultModelId, cliEffort: settings?.translateCliEffort }}
+                  allow={m => modelOptions.some(o => o.id === m.id)} disabled={streaming} />
+                {cli && canSubmit && !progress && <Checkpoints kind="translate" onResume={id => void runTranslation(id)} />}
                 <span className="text-xs text-muted-foreground">{t("model.hint")}</span>
                 {!hasAnyChatModel ? (
                   <span className="text-xs text-destructive" role="status">
@@ -454,10 +447,18 @@ export default function TranslatorPage() {
             </section>
 
             {/* ---------- 右栏：结果 ---------- */}
-            <section className="flex flex-col gap-3">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-sm font-medium">{t("result.label")}</span>
-                <div className="flex items-center gap-2">
+            <section className="flex min-w-0 flex-col gap-3">
+              <header className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-sm font-medium">{t("result.label")}</span>
+                  {streaming && (
+                    <span className="inline-flex items-center gap-1 text-xs text-muted-foreground" role="status">
+                      <Loader2 className="size-3.5 motion-safe:animate-spin" />
+                      {t("action.translating")}
+                    </span>
+                  )}
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
                   <SettingsSegmented
                     value={renderMarkdown ? "markdown" : "plain"}
                     onChange={(value) => setRenderMarkdown(value === "markdown")}
@@ -477,19 +478,13 @@ export default function TranslatorPage() {
                     {copied ? t("result.copied") : t("action.copy")}
                   </Button>
                 </div>
-              </div>
+              </header>
 
               <div
-                className="relative min-h-48 flex-1 rounded-md border bg-card p-3"
+                className="min-h-48 flex-1 rounded-md border bg-card p-3"
                 aria-live="polite"
                 aria-busy={streaming}
               >
-                {streaming ? (
-                  <span className="absolute right-3 top-3 inline-flex items-center gap-1 text-xs text-muted-foreground" role="status">
-                    <Loader2 className="size-3.5 animate-spin" />
-                    {t("action.translating")}
-                  </span>
-                ) : null}
                 {displayText ? (
                   renderMarkdown ? (
                     <Streamdown
@@ -502,13 +497,16 @@ export default function TranslatorPage() {
                       {displayText}
                     </Streamdown>
                   ) : (
-                    <pre className="whitespace-pre-wrap break-words text-sm">{displayText}</pre>
+                    <pre className="whitespace-pre-wrap wrap-anywhere text-sm">{displayText}</pre>
                   )
                 ) : (
                   <p className="text-sm text-muted-foreground">{t("result.empty")}</p>
                 )}
               </div>
 
+              {connecting && <p role="status" className="text-xs text-muted-foreground">{t("cli:reconnecting")}</p>}
+              <LongProgressView progress={progress} inline={streaming && !!streamText}
+                retry={cli && canSubmit && task.current ? () => void runTranslation(task.current) : undefined} />
               {error ? (
                 <Alert variant="destructive">
                   <AlertTitle>{t("error.title")}</AlertTitle>

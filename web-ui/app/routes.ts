@@ -10,6 +10,7 @@ export default [
     route("settings/characters", "routes/settings.characters.tsx"),
     route("settings/characters/:id", "routes/settings.characters.$id.tsx"),
     route("settings/persona", "routes/settings.persona.tsx"),
+    route("settings/models", "routes/settings.models.tsx"),
     route("settings/providers", "routes/settings.providers.tsx"),
     route("settings/providers/:id", "routes/settings.providers.$id.tsx"),
     route("settings/extensions", "routes/settings.extensions.tsx"),

@@ -1,5 +1,6 @@
 package me.rerere.rikkihub.ui.pages.extensions.workspace
 
+import me.rerere.rikkihub.data.ai.zaizao.ZaizaoHandler
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -21,6 +22,7 @@ internal class WorkspaceZaizaoViewModel(
     private val cache: WorkspaceZaizaoCache,
     private val settingsStore: SettingsStore,
     private val fileKey: String,
+    private val handler: ZaizaoHandler,
 ) : ViewModel() {
     var entry: WorkspaceZaizaoEntry? by mutableStateOf(null)
         private set
@@ -33,13 +35,14 @@ internal class WorkspaceZaizaoViewModel(
     /** Shows 再造 for `source[start, end)`: the kept session for this text, else a new one. Returns why the selection is unusable. */
     fun open(fileName: String, source: String, start: Int, end: Int): ZaizaoException.Reason? {
         val range = try {
-            Zaizao.range(source, start, end)
+            Zaizao.range(source, start, end, cli = true)
         } catch (e: ZaizaoException) {
             return e.reason
         }
         val config = settingsStore.settingsFlow.value.zaizao
         entry = cache.lookup(fileKey, source, range)
             ?: cache.create(fileKey, fileName, source, range, config.includeAfter, config.defaultType)
+        entry?.handler = handler
         visible = true
         return null
     }
@@ -57,7 +60,7 @@ internal class WorkspaceZaizaoViewModel(
         if (current.started || !current.matches(source)) return null
         val grown = grow(current.liveStart, current.liveEnd, current.format)
         val range = try {
-            Zaizao.range(source, grown.first, grown.last + 1)
+            Zaizao.range(source, grown.first, grown.last + 1, cli = true)
         } catch (e: ZaizaoException) {
             return e.reason
         }
@@ -67,6 +70,9 @@ internal class WorkspaceZaizaoViewModel(
                 it.draftText = current.draftText
             }
         cache.remove(current)
+        next.handler = handler
+        next.modelId = current.modelId
+        next.effort = current.effort
         entry = next
         return null
     }
@@ -98,6 +104,8 @@ internal class WorkspaceZaizaoViewModel(
     }
 
     /** Hides the sheet; the session stays in the cache (also after replacing, so undo + select again finds it). */
+    fun expandSheet() { visible = true }
+
     fun close() {
         visible = false
     }

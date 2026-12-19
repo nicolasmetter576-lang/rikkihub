@@ -1,5 +1,8 @@
 package me.rerere.rikkihub.web.routes
 
+import me.rerere.rikkihub.data.ai.longTextKey
+import me.rerere.rikkihub.data.datastore.chatEffort
+import me.rerere.ai.provider.ProviderSetting
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.request.receive
 import io.ktor.server.response.respond
@@ -52,7 +55,13 @@ internal val PROMPT_POLISH_STREAM_TIMEOUT = 180.seconds
 private val PROMPT_POLISH_HEARTBEAT_PERIOD = 15.seconds
 
 @Serializable
-data class PromptPolishHttpRequest(val text: String? = null, val conversationId: String? = null)
+data class PromptPolishHttpRequest(
+    val text: String? = null, val conversationId: String? = null, val modelId: String? = null,
+    val cliEffort: String? = null,
+    val taskId: String? = null,
+    val resumeFromTaskId: String? = null,
+    val sourceVersion: String? = null,
+)
 
 @Serializable
 data class PromptPolishTextEvent(val text: String)
@@ -66,6 +75,7 @@ data class PromptPolishConfigDto(
     val modelId: String? = null,
     /** 指定的模型已不存在，实际用助手模型。 */
     val modelMissing: Boolean = false,
+    val cliEffort: String? = null,
     /** 自定义提示词（null = 内置默认）。 */
     val prompt: String? = null,
     val defaultPrompt: String = PromptPolish.DEFAULT_PROMPT,
@@ -82,6 +92,7 @@ internal fun projectPromptPolishConfig(settings: Settings): PromptPolishConfigDt
     return PromptPolishConfigDto(
         enabled = config.enabled,
         modelId = config.modelId?.toString(),
+        cliEffort = config.cliEffort,
         modelMissing = config.modelId != null && settings.findModelById(config.modelId) == null,
         prompt = config.prompt?.takeIf { it.isNotBlank() },
         includeContext = config.includeContext,
@@ -90,10 +101,10 @@ internal fun projectPromptPolishConfig(settings: Settings): PromptPolishConfigDt
 }
 
 /** 校验请求；任何问题都是 400。返回规整后的文本和会话 id。 */
-internal fun parsePromptPolishRequest(body: PromptPolishHttpRequest): Pair<String, Uuid?> {
+internal fun parsePromptPolishRequest(body: PromptPolishHttpRequest, cli: Boolean = false): Pair<String, Uuid?> {
     val text = body.text ?: throw BadRequestException("Missing 'text'")
     try {
-        PromptPolish.validateInput(text)
+        PromptPolish.validateInput(text, cli)
     } catch (e: PromptPolishException) {
         throw BadRequestException(
             if (e.reason == PromptPolishException.Reason.INPUT_TOO_LONG) "'text' is too long" else "'text' is empty"
@@ -105,7 +116,7 @@ internal fun parsePromptPolishRequest(body: PromptPolishHttpRequest): Pair<Strin
     return text to conversationId
 }
 
-private val PROMPT_POLISH_CONFIG_KEYS = setOf("enabled", "modelId", "prompt", "includeContext", "contextMessages")
+private val PROMPT_POLISH_CONFIG_KEYS = setOf("enabled", "cliEffort", "modelId", "prompt", "includeContext", "contextMessages")
 
 internal fun mergePromptPolishConfig(config: PromptPolishConfig, body: JsonObject, settings: Settings): PromptPolishConfig {
     val unknown = body.keys - PROMPT_POLISH_CONFIG_KEYS
@@ -157,7 +168,7 @@ internal fun mergePromptPolishConfig(config: PromptPolishConfig, body: JsonObjec
         }
         result = result.copy(contextMessages = count)
     }
-    return result
+    return result.copy(cliEffort = body.effortFor(settings, result.modelId, config.modelId, config.cliEffort))
 }
 
 fun Route.promptPolishRoutes(
@@ -174,8 +185,12 @@ fun Route.promptPolishRoutes(
             } catch (_: Exception) {
                 throw BadRequestException("Invalid request body")
             }
-            val (text, conversationId) = parsePromptPolishRequest(body)
-            val settings = settingsStore.settingsFlow.value
+            val current = settingsStore.settingsFlow.value
+            val model = current.panelModel(body.modelId)
+            val settings = if (model == null && body.cliEffort == null) current else current.copy(
+                promptPolish = current.promptPolish.copy(modelId = model ?: PromptPolish.resolveModel(current)?.id, cliEffort = body.cliEffort))
+            val cli = settings.isCli(PromptPolish.resolveModel(settings))
+            val (text, conversationId) = parsePromptPolishRequest(body, cli)
             val context: List<UIMessage> = if (settings.promptPolish.includeContext && conversationId != null) {
                 conversationRepo.getConversationById(conversationId, seedBaseline = false)?.currentMessages.orEmpty()
             } else {
@@ -189,10 +204,13 @@ fun Route.promptPolishRoutes(
                             period = PROMPT_POLISH_HEARTBEAT_PERIOD
                             event = ServerSentEvent(comments = "hb")
                         }
-                        runPromptPolishStream(
-                            results = handler.polish(settings, text, context, conversationId),
-                            sendEvent = { name, data -> send(data = data, event = name) },
-                        )
+                        val signature = longTextKey(body, settings.promptPolish, PromptPolish.resolveModel(settings)?.id,
+                            PromptPolish.buildPrompt(settings.promptPolish, "", context),
+                            settings.chatEffort(), settings.providers.filterIsInstance<ProviderSetting.AntigravityCli>().firstOrNull()?.sourceRevision)
+                        longTextStream(cli, body.taskId, body.resumeFromTaskId, signature, body.sourceVersion) { task, write ->
+                            runPromptPolishStream(handler.polish(settings, text, context, conversationId, task),
+                                if (cli) Duration.INFINITE else PROMPT_POLISH_STREAM_TIMEOUT, write)
+                        }
                     },
                 )
             )

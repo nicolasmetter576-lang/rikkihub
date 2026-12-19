@@ -1,5 +1,6 @@
 package me.rerere.rikkihub.data.ai.tools
 
+import me.rerere.rikkihub.data.datastore.acceptsSavedSelection
 import android.content.Context
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
@@ -229,8 +230,8 @@ internal class SpecialistRuntime(
                 nextDefaults.modelId?.let { id ->
                     val model = requireNotNull(route.settings.findModelById(Uuid.parse(id)))
                     require(model.type == me.rerere.ai.provider.ModelType.CHAT &&
-                        model.findProvider(route.settings.providers)?.enabled == true &&
-                        model.findProvider(route.settings.providers, checkOverwrite = false)?.enabled == true)
+                        model.findProvider(route.settings.providers).acceptsSavedSelection &&
+                        model.findProvider(route.settings.providers, checkOverwrite = false).acceptsSavedSelection)
                 }
                 current.copy(genericDefaults = nextDefaults, followWorkspaceDefaults = false)
             }
@@ -350,6 +351,7 @@ internal class SpecialistRuntime(
             modelSelection = if (genericDefaults.modelId == null) SubagentPresetModelSelection.PARENT
                 else SubagentPresetModelSelection.FIXED,
             modelId = genericDefaults.modelId,
+            cliEffort = genericDefaults.cliEffort,
             acceptContext = genericDefaults.allowContext,
         )
         val oldApiDirectory = if (directWorkspace && cli == null) issued.roles.mapNotNull { it.libraryPresetId }.toSet() else emptySet()
@@ -488,8 +490,8 @@ internal class SpecialistRuntime(
                 }
                 entry.model?.let { model ->
                     check(latest.findModelById(model.id) == model)
-                    check(model.findProvider(latest.providers)?.enabled == true &&
-                        model.findProvider(latest.providers, checkOverwrite = false)?.enabled == true &&
+                    check(model.findProvider(latest.providers).acceptsSavedSelection &&
+                        model.findProvider(latest.providers, checkOverwrite = false).acceptsSavedSelection &&
                         model.findProvider(latest.providers) == model.findProvider(settings.providers))
                 }
                 val freshAccess = if (source === textAgent && entry.model?.let(::isToolCapableChatModel) == false) {
@@ -749,6 +751,7 @@ internal class SpecialistRuntime(
                         cwd = route.conversation.workspaceCwd.takeIf { snapshot != null },
                         harnessMinimal = snapshot != null && scope.workspace?.harnessMinimal == true,
                         allowContext = entry.allowContext,
+                        subagentCliEffort = source.cliEffort,
                         subagentModelId = if (source.key == WorkspaceSubagentPresets.DEFAULT_AGENT) source.modelId
                             else scope.workspace?.takeIf { it.id == route.assistant.subagents.legacyWorkspaceId }?.subagentModelId,
                         args = args,

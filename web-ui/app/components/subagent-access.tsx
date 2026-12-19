@@ -1,3 +1,4 @@
+import { ModelPicker } from "~/components/input/model-list";
 import * as React from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
@@ -71,7 +72,7 @@ function GenericSubagentForm({ id }: { id: string }) {
   });
   if (query.isPending) return <div role="progressbar" />;
   if (!state || query.isError) return <p role="alert">{t("dispatch.load_failed")}</p>;
-  const defaults = {
+  const { cliEffort, ...defaults } = {
     modelId: null, allowContext: false, requireApproval: false,
     webSearch: true, webRead: true, externalRead: true, memoryRead: false, memoryWrite: false,
     ...state.defaults,
@@ -85,15 +86,10 @@ function GenericSubagentForm({ id }: { id: string }) {
     </label>
     <label className="flex items-center justify-between gap-3">
       {t("dispatch.model")}
-      <select className="h-9 min-w-0 max-w-[60%] truncate rounded-md border bg-background px-3"
-        value={fixed ?? ""} onChange={(event) => mutation.mutate({
-          action: "defaults", defaults: { ...defaults, modelId: event.target.value || null },
-        })}>
-        <option value="">{t("detail.subagent_parent_model")}</option>
-        {fixed && !models.some((model) => model.value === fixed) &&
-          <option value={fixed} disabled>{t("presets.unavailable_model")}</option>}
-        {models.map((model) => <option key={model.value} value={model.value}>{model.label}</option>)}
-      </select>
+      <ModelPicker choice={{ modelId: fixed, cliEffort }} follow={t("detail.subagent_parent_model")}
+        allow={m => models.some(o => o.value === m.id)} onChange={({ modelId, cliEffort: nextEffort }) => mutation.mutate({
+          action: "defaults", defaults: { ...defaults, modelId: modelId ?? null, cliEffort: modelId ? nextEffort ?? null : null },
+        })} />
     </label>
     {(["allowContext", "requireApproval", "webSearch", "webRead", "externalRead", "memoryRead", "memoryWrite"] as const).map((field) => (
       <label key={field} className="flex min-h-9 items-center justify-between gap-2">

@@ -55,7 +55,7 @@ fun Route.installWebSettingsRoutes(
     assistantPresetRoutes(settingsStore)
     memoryRoutes(settingsStore, memoryRepo, memoryScheduler)
     if (skillManager != null) skillRoutes(skillManager) { settingsStore.settingsFlow.value.assistants }
-    providerRoutes(settingsStore, providerManager)
+    providerRoutes(settingsStore, providerManager, chatService)
     extensionRoutes(settingsStore)
     tavernLibraryRoutes(settingsStore)
     diceRoutes(settingsStore)
@@ -80,6 +80,7 @@ fun Route.installWebSettingsRoutes(
     editorTypographyRoutes(settingsStore)
     if (editorFonts != null) fontRoutes(editorFonts, settingsStore)
     if (chatService != null) {
+        cliConversationRoutes(chatService, settingsStore, conversationRepo)
         storageRoutes(filesManager, conversationRepo, settingsStore, chatService)
         if (favoriteRepo != null) favoriteRoutes(favoriteRepo, conversationRepo, chatService)
         compressRoutes(chatService, conversationRepo, settingsStore)

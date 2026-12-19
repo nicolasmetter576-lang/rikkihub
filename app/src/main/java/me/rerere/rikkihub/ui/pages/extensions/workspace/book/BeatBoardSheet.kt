@@ -222,9 +222,9 @@ internal fun BeatBoardSheet(
         )
     }
     requesting?.let { beat ->
-        RequestDialog(onDismiss = { requesting = null }) { note, model ->
+        RequestDialog(onDismiss = { requesting = null }) { note, model, effort ->
             requesting = null
-            vm.write(beat.id, note, model)
+            vm.write(beat.id, note, model, effort)
         }
     }
     job?.proposal?.let { proposal ->
@@ -396,10 +396,11 @@ private fun BeatCard(
 }
 
 @Composable
-private fun RequestDialog(onDismiss: () -> Unit, onConfirm: (String, Uuid?) -> Unit) {
+private fun RequestDialog(onDismiss: () -> Unit, onConfirm: (String, Uuid?, String?) -> Unit) {
     val settings = LocalSettings.current
     var note by remember { mutableStateOf("") }
     var model by remember { mutableStateOf<Uuid?>(null) }
+    var effort by remember { mutableStateOf<String?>(null) }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(stringResource(R.string.book_beats_rewrite)) },
@@ -417,12 +418,16 @@ private fun RequestDialog(onDismiss: () -> Unit, onConfirm: (String, Uuid?) -> U
                     providers = settings.providers,
                     type = ModelType.CHAT,
                     allowClear = true,
-                    onSelect = { picked -> model = picked.takeIf { it.modelId.isNotBlank() }?.id },
+                    currentCliEffort = effort,
+                    onSelectWithEffort = { picked, level ->
+                        model = picked.takeIf { it.modelId.isNotBlank() }?.id
+                        effort = level
+                    },
                 )
                 Text(stringResource(R.string.book_beats_model_hint), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         },
-        confirmButton = { TextButton(onClick = { onConfirm(note, model) }, modifier = Modifier.testTag("beat-request-confirm")) { Text(stringResource(R.string.book_beats_write)) } },
+        confirmButton = { TextButton(onClick = { onConfirm(note, model, effort) }, modifier = Modifier.testTag("beat-request-confirm")) { Text(stringResource(R.string.book_beats_write)) } },
         dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.common_cancel)) } },
     )
 }

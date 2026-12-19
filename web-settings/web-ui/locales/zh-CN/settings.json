@@ -48,6 +48,7 @@
     "stop": "停止"
   },
   "nav": {
+    "models": "默认模型",
     "title": "设置",
     "back_to_chat": "返回聊天",
     "assistants": "助手",
@@ -514,6 +515,7 @@
     "max": "最大"
   },
   "provider_types": {
+    "antigravity_cli": "Antigravity CLI",
     "openai": "OpenAI",
     "google": "Google",
     "claude": "Claude",

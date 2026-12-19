@@ -1,5 +1,6 @@
 package me.rerere.rikkihub.ui.components.message
 
+import me.rerere.rikkihub.data.ai.qubagu.QubaguProgress
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -60,6 +61,8 @@ class QubaguActions(
     val setApplied: (message: UIMessage, part: Int?, edit: Int?, applied: Boolean) -> Unit,
     val scan: (UIMessage) -> Unit,
     val refine: (UIMessage) -> Unit,
+    val progress: QubaguProgress? = null,
+    val skip: () -> Unit = {},
 )
 
 val LocalQubaguActions = compositionLocalOf<QubaguActions?> { null }

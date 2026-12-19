@@ -12,10 +12,10 @@ import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "
 import { Textarea } from "~/components/ui/textarea";
 import { copyTextToClipboard } from "~/lib/clipboard";
 import { extractErrorMessage } from "~/lib/error";
-import { getModelDisplayName } from "~/lib/display";
+import type { ModelChoice } from "@overlay/types/settings";
 import { cn } from "~/lib/utils";
 import { useSettingsStore } from "~/stores/settings";
-import { SettingsSelectField } from "@overlay/components/settings/settings-ui";
+import { ModelField } from "@overlay/components/settings/model-field";
 import { BeatEditor } from "@overlay/components/workspace/workspace-book-outline";
 import {
   bookApi,
@@ -25,9 +25,9 @@ import {
   type BeatProposal,
   type BookBeat,
 } from "@overlay/lib/book";
-import { listChatModels } from "@overlay/lib/settings";
+import { chatChoice } from "~/lib/cli-models";
 
-const DEFAULT_MODEL = "default";
+
 
 /** 节拍面板：一章拆成节拍逐个生成、逐个重写，满意了写进正文。改正文由 [onInsert] / [onReplace] 在编辑器里做，可撤销。 */
 export function WorkspaceBeatsPanel({
@@ -117,8 +117,8 @@ export function WorkspaceBeatsPanel({
   const plain = beats.map((beat) => ({ id: beat.id, text: beat.text, words: beat.words }));
   const saveBeats = (next: Array<{ id?: string; text: string; words: number }>) =>
     run(() => bookApi.saveBeats(workspaceId, chapterId, next));
-  const write = (ids: string[], note = "", modelId?: string) =>
-    run(() => bookApi.writeBeats(workspaceId, chapterId, { beats: ids, note, modelId }));
+  const write = (ids: string[], note = "", modelId?: string, cliEffort?: string | null) =>
+    run(() => bookApi.writeBeats(workspaceId, chapterId, { beats: ids, note, modelId, cliEffort }));
   const insert = (ids: string[], cursor?: number) =>
     run(async () => {
       const source = getText();
@@ -346,9 +346,9 @@ export function WorkspaceBeatsPanel({
                 {requesting === beat.id ? (
                   <RequestForm
                     onCancel={() => setRequesting(null)}
-                    onWrite={(note, modelId) => {
+                    onWrite={(note, modelId, cliEffort) => {
                       setRequesting(null);
-                      void write([beat.id], note, modelId);
+                      void write([beat.id], note, modelId, cliEffort);
                     }}
                   />
                 ) : null}
@@ -435,32 +435,22 @@ function RequestForm({
   onWrite,
 }: {
   onCancel: () => void;
-  onWrite: (note: string, modelId?: string) => void;
+  onWrite: (note: string, modelId?: string, cliEffort?: string | null) => void;
 }) {
   const { t } = useTranslation("workspace");
   const settings = useSettingsStore((s) => s.settings);
   const [note, setNote] = React.useState("");
-  const [model, setModel] = React.useState(DEFAULT_MODEL);
+  const [model, setModel] = React.useState<ModelChoice>({});
   return (
     <div className="space-y-2 border-t pt-2">
       <Textarea value={note} rows={2} placeholder={t("book.beats_note")} onChange={(e) => setNote(e.target.value)} />
-      <SettingsSelectField
-        label={t("book.beats_model")}
-        value={model}
-        onValueChange={setModel}
-        options={[
-          { value: DEFAULT_MODEL, label: t("book.beats_model_default") },
-          ...(settings ? listChatModels(settings) : []).map(({ provider, model: item }) => ({
-            value: item.id,
-            label: `${provider.name} / ${getModelDisplayName(item.displayName, item.modelId)}`,
-          })),
-        ]}
-      />
+      <ModelField label={t("book.beats_model")} choice={model} follow={t("book.beats_model_default")}
+        inherited={settings?.book?.modelId ? settings.book : chatChoice(settings)} onChange={setModel} />
       <div className="flex justify-end gap-2">
         <Button size="sm" variant="ghost" onClick={onCancel}>
           {t("book.cancel")}
         </Button>
-        <Button size="sm" onClick={() => onWrite(note, model === DEFAULT_MODEL ? undefined : model)}>
+        <Button size="sm" onClick={() => onWrite(note, model.modelId ?? undefined, model.cliEffort)}>
           {t("book.beats_write")}
         </Button>
       </div>

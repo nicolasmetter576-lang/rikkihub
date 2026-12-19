@@ -1,5 +1,13 @@
 package me.rerere.rikkihub.ui.pages.extensions.workspace
 
+import me.rerere.rikkihub.ui.components.ai.LongTextRun
+import me.rerere.rikkihub.ui.components.ai.cliFor
+import kotlin.uuid.Uuid
+import me.rerere.rikkihub.data.ai.tuiqiao.TuiqiaoHandler
+import me.rerere.rikkihub.data.cli.AntigravityCliRuntime
+import me.rerere.ai.provider.Model
+import me.rerere.rikkihub.data.ai.longTextKey
+import me.rerere.rikkihub.data.datastore.chatEffort
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -47,6 +55,8 @@ internal class WorkspaceTuiqiaoViewModel(
     private val cache: WorkspaceTuiqiaoCache,
     private val settingsStore: SettingsStore,
     private val fileKey: String,
+    private val handler: TuiqiaoHandler,
+    private val runtime: AntigravityCliRuntime,
 ) : ViewModel() {
     var entry: WorkspaceTuiqiaoEntry? by mutableStateOf(null)
         private set
@@ -63,7 +73,10 @@ internal class WorkspaceTuiqiaoViewModel(
      * Shows 推敲 for `source[start, end)`: the kept result when this text was refined before (and no
      * explicit [mode] is asked for), else a new request. Returns the rejection when the selection is unusable.
      */
-    fun open(fileName: String, source: String, start: Int, end: Int, mode: TuiqiaoMode? = null, fresh: Boolean = false): TuiqiaoException.Reason? {
+    fun open(
+        fileName: String, source: String, start: Int, end: Int, mode: TuiqiaoMode? = null,
+        fresh: Boolean = false, modelId: Uuid? = null, effort: String? = null,
+    ): TuiqiaoException.Reason? {
         if (!fresh && mode == null) {
             cache.lookup(fileKey, source, start, end)?.let { kept ->
                 show(kept)
@@ -71,12 +84,22 @@ internal class WorkspaceTuiqiaoViewModel(
             }
         }
         val request = TuiqiaoRequest(fileName, source, start, end, mode)
+        val settings = settingsStore.settingsFlow.value
         val next = try {
-            TuiqiaoPreparer.prepare(settingsStore.settingsFlow.value.tuiqiao, request)
+            TuiqiaoPreparer.prepare(settings, request, modelId = modelId, cliEffort = effort)
         } catch (e: TuiqiaoException) {
             return e.reason
         }
-        show(cache.start(fileKey, fileName, next))
+        val routes = next.slots.map { slot ->
+            val id = TuiqiaoHandler.resolveModel(settings, slot.role, modelId)?.id
+            listOf(id, slot.role?.cliEffort, settings.providers.cliFor(id)?.sourceRevision)
+        }
+        val owner = longTextKey("tuiqiao", fileKey, source, next.start, next.end, next.mode, routes, effort,
+            settings.tuiqiao.defaultCliEffort, settings.chatEffort(), next.slots.map { it.prompt })
+        val generator = handler
+        show(cache.start(fileKey, fileName, next, LongTextRun(owner), runtime.takeUnless { fresh }) { target, task ->
+            generator.events(settings, target, task)
+        })
         return null
     }
 
@@ -90,10 +113,23 @@ internal class WorkspaceTuiqiaoViewModel(
         entry?.let { cache.retrySlot(it, key) }
     }
 
+    fun retryWithCli(key: String, model: Model) {
+        entry?.let { cache.retrySlot(it, key, model) }
+    }
+
+    fun resume() { entry?.let(cache::resume) }
+    fun expandSheet() { visible = true }
+
+    fun select(source: String, model: Model, effort: String?): TuiqiaoException.Reason? {
+        val current = session ?: return null
+        return open(current.fileName, source, current.start, current.end, current.mode, true, model.id, effort)
+    }
+
     /** 换一批 / another level: always a new request for the shown range. */
     fun regenerate(source: String, mode: TuiqiaoMode? = null) {
         val current = session ?: return
-        open(current.fileName, source, current.start, current.end, mode ?: current.mode, fresh = true)
+        open(current.fileName, source, current.start, current.end, mode ?: current.mode, fresh = true,
+            modelId = entry?.prepared?.modelId, effort = entry?.prepared?.cliEffort)
     }
 
     fun expandToSentence(source: String) = expand(source) { s, e, format -> Tuiqiao.expandToSentence(source, s, e, format) }
@@ -105,7 +141,7 @@ internal class WorkspaceTuiqiaoViewModel(
         val current = session ?: return
         if (current.end > source.length || source.substring(current.start, current.end) != current.original) return
         val range = grow(current.start, current.end, current.format)
-        open(current.fileName, source, range.first, range.last + 1, fresh = true)
+        open(current.fileName, source, range.first, range.last + 1, fresh = true, modelId = entry?.prepared?.modelId, effort = entry?.prepared?.cliEffort)
     }
 
     fun updateConfig(transform: (TuiqiaoConfig) -> TuiqiaoConfig) {
@@ -114,6 +150,7 @@ internal class WorkspaceTuiqiaoViewModel(
 
     /** The shown text was replaced: its result no longer applies anywhere. */
     fun consumed() {
+        entry?.work?.let { work -> viewModelScope.launch { runtime.discardLongText(work.task.taskId, work.owner) } }
         entry?.let(cache::remove)
         entry = null
         visible = false

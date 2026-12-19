@@ -1,3 +1,5 @@
+import { ModelField } from "@overlay/components/settings/model-field";
+import { chatChoice, choiceDetails } from "~/lib/cli-models";
 import * as React from "react";
 
 import { ArrowDown, ArrowUp, Pencil, Trash2, X } from "lucide-react";
@@ -9,11 +11,9 @@ import { Input } from "~/components/ui/input";
 import { Switch } from "~/components/ui/switch";
 import { Textarea } from "~/components/ui/textarea";
 import { extractErrorMessage } from "~/lib/error";
-import { getModelDisplayName } from "~/lib/display";
 import { cn } from "~/lib/utils";
 import { useSettingsStore } from "~/stores";
-import { SettingsField, SettingsPageHeader, SettingsSelectField } from "@overlay/components/settings/settings-ui";
-import { listChatModels } from "@overlay/lib/settings";
+import { SettingsField, SettingsPageHeader } from "@overlay/components/settings/settings-ui";
 import {
   fetchTuiqiaoConfig,
   TUIQIAO_EXPLANATIONS,
@@ -26,7 +26,6 @@ import {
   type TuiqiaoRole,
 } from "@overlay/lib/tuiqiao";
 
-const ASSISTANT_MODEL = "__assistant__";
 
 type RoleDraft = Omit<TuiqiaoRole, "id" | "modelMissing"> & { id?: string };
 
@@ -67,11 +66,12 @@ export default function SettingsTuiqiaoPage() {
     );
   }
 
-  const chatModels = settings ? listChatModels(settings) : [];
+  const fallback = { modelId: config.defaultModelId, cliEffort: config.defaultCliEffort };
+  const inherited = fallback.modelId ? fallback : chatChoice(settings);
+  const follows = fallback.modelId ? t("cli:useTuiqiao") : t("tuiqiao.model_assistant");
   const modelLabel = (role: TuiqiaoRole) => {
-    if (!role.modelId) return t("tuiqiao.model_assistant");
-    const found = chatModels.find(({ model }) => model.id === role.modelId);
-    return found ? getModelDisplayName(found.model.displayName, found.model.modelId) : t("tuiqiao.model_assistant");
+    const { label } = choiceDetails(settings, role.modelId ? role : inherited, key => t("cli:" + key, { defaultValue: key }));
+    return role.modelId ? label : [follows, label].filter(Boolean).join(" · ");
   };
   const saveRoles = (roles: TuiqiaoRole[]) => apply({ roles: tuiqiaoRolesPatch(roles) });
   const move = (index: number, delta: number) => {
@@ -111,6 +111,9 @@ export default function SettingsTuiqiaoPage() {
       <SettingsPageHeader title={t("tuiqiao.title")} description={t("tuiqiao.description")} />
 
       <section className="space-y-3 rounded-xl border p-3">
+        <ModelField label={t("cli:tuiqiao")} choice={fallback} inherited={chatChoice(settings)}
+          follow={t("tuiqiao.model_assistant")} onChange={({ modelId, cliEffort }) =>
+            apply({ defaultModelId: modelId, defaultCliEffort: cliEffort })} />
         <h2 className="text-base font-semibold">{t("tuiqiao.candidates")}</h2>
         <div className="flex flex-wrap items-center gap-2">
           <span className="w-24 text-sm text-muted-foreground">{t("tuiqiao.count")}</span>
@@ -199,21 +202,9 @@ export default function SettingsTuiqiaoPage() {
                 })}
               </div>
             </div>
-            <SettingsSelectField
-              label={t("tuiqiao.role_model")}
-              value={editing.draft.modelId ?? ASSISTANT_MODEL}
-              onValueChange={value => setEditing({ ...editing, draft: { ...editing.draft, modelId: value === ASSISTANT_MODEL ? null : value } })}
-              options={[
-                { value: ASSISTANT_MODEL, label: t("tuiqiao.model_assistant") },
-                ...(editing.draft.modelId && !chatModels.some(({ model }) => model.id === editing.draft.modelId)
-                  ? [{ value: editing.draft.modelId, label: t("tuiqiao.model_missing") }] : []),
-                ...chatModels.map(({ provider, model }) => ({
-                  value: model.id,
-                  label: `${provider.name} / ${getModelDisplayName(model.displayName, model.modelId)}`,
-                })),
-              ]}
-            />
-            <p className="text-xs text-muted-foreground">{t("tuiqiao.role_model_hint")}</p>
+            <ModelField label={t("tuiqiao.role_model")} choice={editing.draft} inherited={inherited}
+              follow={follows} onChange={({ modelId, cliEffort }) => setEditing({ ...editing,
+                draft: { ...editing.draft, modelId: modelId ?? null, cliEffort } })} />
             <div className="flex items-center justify-between">
               <span className="text-sm">{t("tuiqiao.enabled")}</span>
               <Switch checked={editing.draft.enabled}

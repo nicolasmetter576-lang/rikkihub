@@ -1,5 +1,7 @@
 package me.rerere.rikkihub.ui.components.creator
 
+import me.rerere.rikkihub.data.datastore.acceptsSavedSelection
+import me.rerere.rikkihub.ui.components.ai.selectionLabel
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -55,7 +57,7 @@ internal fun ColumnScope.SkillSession(
     val nav = LocalNavController.current
     val settings = LocalSettings.current
     val providers = settings.providers
-    fun ProviderSetting.available() = enabled && this !is ProviderSetting.Siwc
+    fun ProviderSetting.available() = acceptsSavedSelection && this !is ProviderSetting.Siwc
     val picker = rememberModelListState(Uuid.parseOrNull(input.modelId), providers, ModelType.CHAT) { model, provider ->
         provider.available() && isToolCapableChatModel(model) && model.findProvider(providers)?.available() == true
     }
@@ -63,8 +65,9 @@ internal fun ColumnScope.SkillSession(
     val provider = model?.findProvider(providers)
     val route = if (model != null && provider != null && provider.available() && isToolCapableChatModel(model) &&
         model.findProvider(providers, checkOverwrite = false)?.available() == true
-    ) "${provider.name} · ${model.displayName.ifBlank { model.modelId }}" else null
-    val destination = route ?: stringResource(R.string.model_list_select_model)
+    ) "${provider.name} · ${model.selectionLabel(providers, input.cliEffort)}" else null
+    val destination = route ?: model?.takeIf { provider is ProviderSetting.AntigravityCli }
+        ?.selectionLabel(providers, input.cliEffort) ?: stringResource(R.string.model_list_select_model)
     val editable = launcher.editing || record == null || record.status in setOf("draft", "error", "stopped")
     val conflicted = launcher.conflicted(record)
     val busy = launcher.busy
@@ -140,7 +143,9 @@ internal fun ColumnScope.SkillSession(
                 Text(destination, maxLines = 2, overflow = TextOverflow.Ellipsis)
             }
         }
-        ModelListSheet(picker) { launcher.update(input.copy(modelId = it.id.toString())) }
+        ModelListSheet(picker, currentCliEffort = input.cliEffort, onSelectWithEffort = { selected, effort ->
+            launcher.update(input.copy(modelId = selected.id.toString(), cliEffort = effort))
+        })
         if (input.quote.isNotEmpty()) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Text(

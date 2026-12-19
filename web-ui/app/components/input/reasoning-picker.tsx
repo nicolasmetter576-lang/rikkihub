@@ -1,3 +1,5 @@
+import { CliParameters, saveAssistantChoice } from "./cli-catalog";
+import { chatChoice } from "~/lib/cli-models";
 import * as React from "react";
 
 import { useMutation } from "@tanstack/react-query";
@@ -120,7 +122,7 @@ export function ReasoningPickerButton({
 }: ReasoningPickerButtonProps) {
   const { t } = useTranslation("input");
   const { settings, currentAssistant } = useCurrentAssistant();
-  const { currentModel } = useCurrentModel();
+  const { currentModel, currentProvider } = useCurrentModel();
 
   const canUse = Boolean(settings && currentAssistant && !disabled);
   const canReasoning = isReasoningModel(currentModel);
@@ -213,6 +215,18 @@ export function ReasoningPickerButton({
   const localPreset = reasoningPresets.find((p) => p.key === localLevel) ?? reasoningPresets[1];
 
   if (!canReasoning) return null;
+  if (currentProvider?.type === "antigravity_cli" && currentAssistant) {
+    return <Popover {...popoverProps}>
+      <PopoverTrigger asChild>
+        <Button type="button" variant="ghost" disabled={!canUse}
+          className={cn("h-auto min-h-20 flex-col gap-2 rounded-xl bg-muted px-1 py-3 text-xs font-normal", className)}>
+          <Brain className="size-6" />{t("cli:effort")}
+        </Button>
+      </PopoverTrigger>
+      <PopoverContent><CliParameters choice={chatChoice(settings, currentAssistant)}
+        onChange={choice => { void saveAssistantChoice(currentAssistant.id, choice); popoverProps.onOpenChange(false); }} /></PopoverContent>
+    </Popover>;
+  }
 
   return (
     <Popover {...popoverProps}>
