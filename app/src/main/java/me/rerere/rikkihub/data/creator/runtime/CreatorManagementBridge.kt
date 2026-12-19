@@ -1,5 +1,6 @@
 package me.rerere.rikkihub.data.creator.runtime
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -9,7 +10,11 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonPrimitive
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkihub.data.datastore.Settings
+import me.rerere.rikkihub.data.files.SkillFrontmatterParser
+import me.rerere.rikkihub.data.files.SkillManager
 import me.rerere.rikkihub.data.ai.tools.WorkspaceSubagentPresets
+import me.rerere.rikkihub.data.creator.session.CreatorCanonicalizer
 import me.rerere.rikkihub.data.creator.session.CreatorGetChangeStatusInput
 import me.rerere.rikkihub.data.creator.session.CreatorObjectKind
 import me.rerere.rikkihub.data.creator.session.CreatorOperation
@@ -18,6 +23,7 @@ import me.rerere.rikkihub.data.creator.session.CreatorProposeUndoInput
 import me.rerere.rikkihub.data.creator.storage.CreatorReadDomain
 import me.rerere.rikkihub.data.management.adapters.SettingsBatchCommand
 import me.rerere.rikkihub.data.management.adapters.SettingsBatchStepException
+import me.rerere.rikkihub.data.management.adapters.SettingsDomainAdapter
 import me.rerere.rikkihub.data.management.adapters.SettingsDomainCommand
 import me.rerere.rikkihub.data.management.adapters.subagent.SubagentCollections
 import me.rerere.rikkihub.data.management.ports.ManagementCommand
@@ -121,11 +127,13 @@ class CreatorManagementBridge(
         // 1. Decode every operation.
         val rejected = mutableListOf<Rejection>()
         val decoded = sortedMapOf<Int, ManagementCommand>()
-        val creates = operations.indices.filter { isSettingsCreate(operations[it]) }.toSet()
+        val creates = operations.indices.flatMapTo(hashSetOf()) { creationLabels(it, operations[it]) }
+        val modelOwners = mutableMapOf<String, String>()
         operations.forEachIndexed { index, op ->
             try {
-                checkReferences(index, op, creates)
-                decoded[index] = CreatorCommandDecoder.decode(op, ctx)
+                val resolved = withModelProvider(index, op, ctx, modelOwners)
+                checkReferences(index, resolved, creates)
+                decoded[index] = CreatorCommandDecoder.decode(resolved, ctx)
             } catch (e: CreatorCommandRejected) {
                 rejected += Rejection(index, e.code, e.message.orEmpty().take(400), hintFor(e.code, op))
             } catch (e: IllegalArgumentException) {
@@ -208,8 +216,7 @@ class CreatorManagementBridge(
             "BAD_COMMAND", "BAD_INPUT", "FORBIDDEN_FIELD", "INVALID", "INVALID_VALUE" ->
                 "Call creator_describe {kind:\"$kind\", command:\"${op.command}\"} for the exact format and an example."
             "NOT_FOUND", "UNKNOWN_OBJECT" -> "Call creator_list_objects {kind:\"$kind\"} for valid ids (ids are UUIDs, not names)."
-            "BAD_REFERENCE" -> "\"\$n\" may only name a Create/Clone of assistants, tags, quick messages, prompt library entries, " +
-                "lorebooks, providers or models that comes EARLIER in the same operations list."
+            "BAD_REFERENCE" -> "Use an earlier creation in this list. For a bulk creation name its item, e.g. \$0[1]."
             "TOKEN_CONFLICT", "STALE_READSET", "STALE_EPOCH" -> "The data changed meanwhile: read the object again and resend."
             "RESERVED_ID" -> "The creator assistant and its conversations cannot be managed."
             "LEASE_BUSY" -> "The object is busy (e.g. a conversation is generating); try again later."
@@ -222,32 +229,234 @@ class CreatorManagementBridge(
         }
     }
 
-    private fun isSettingsCreate(op: CreatorOperation): Boolean {
-        val kind = CreatorObjectKind.parse(op.kind) ?: return false
-        val command = op.command.trim().lowercase()
-        return kind in REFERENCEABLE && (command == "create" || command == "clone" || command == "createtag")
-    }
-
-    /** `"$n"` in an id position must name an earlier Create/Clone of a Settings object. */
-    private fun checkReferences(index: Int, op: CreatorOperation, creates: Set<Int>) {
-        val settingsKind = CreatorObjectKind.parse(op.kind) in SETTINGS_KINDS
-        fun check(value: String?) {
-            val n = value?.let { LABEL.matchEntire(it) }?.groupValues?.get(1)?.toIntOrNull() ?: return
-            if (!settingsKind) throw CreatorCommandRejected("BAD_REFERENCE",
-                "\"$value\": objects created in this call exist only after approval; send this operation in a later turn, " +
-                    "after the user approved, using the real id")
-            if (n >= index || n !in creates) throw CreatorCommandRejected("BAD_REFERENCE",
-                "\"$value\" does not name a Create/Clone earlier in this call")
+    /** Only ID positions can refer to earlier operations. In a prompt or a regex, "$0" is text. */
+    internal fun groups(operations: List<CreatorOperation>, settings: Settings): List<Map<Int, CreatorOperation>> {
+        val parents = IntArray(operations.size) { it }
+        fun root(index: Int): Int {
+            var i = index
+            while (parents[i] != i) i = parents[i]
+            return i
         }
-        check(op.targetId)
-        fun walk(key: String?, e: JsonElement) {
-            when (e) {
-                is JsonObject -> e.forEach { (k, v) -> walk(k, v) }
-                is JsonArray -> e.forEach { walk(key, it) }
-                is JsonPrimitive -> if (e.isString && key != null && ID_KEY.matches(key)) check(e.content)
+        fun link(index: Int, dependency: Int) {
+            val a = root(index)
+            val b = root(dependency)
+            parents[maxOf(a, b)] = minOf(a, b)
+        }
+        val modified = mutableMapOf<Pair<CreatorObjectKind, String>, Int>()
+        val createdSkills = mutableMapOf<String, Int>()
+        val createdLabels = mutableMapOf<String, Int>()
+        val providers = settings.providers.associate { provider ->
+            provider.id.toString() to provider.models.mapTo(mutableSetOf()) { it.id }
+        }
+        val slots = mapOf("CHAT" to settings.chatModelId, "FAST" to settings.fastModelId,
+            "TRANSLATE" to settings.translateModeId, "IMAGE_GENERATION" to settings.imageGenerationModelId,
+            "OCR" to settings.ocrModelId)
+        operations.forEachIndexed { index, op ->
+            val kind = CreatorObjectKind.parse(op.kind) ?: return@forEachIndexed
+            val command = op.command.trim().lowercase()
+            if (kind == CreatorObjectKind.SKILL && command in setOf("create", "createskill", "createbuiltinoverride")) {
+                val md = (op.params["skillMd"] as? JsonPrimitive)?.contentOrNull
+                val name = md?.let { SkillFrontmatterParser.parse(it)["name"] } ?: op.targetId
+                if (name != null) createdSkills[SkillManager.userKey(name)] = index
+            }
+            visitIds(op) { value -> createdLabels[value]?.let { link(index, it) } }
+            for (label in creationLabels(index, op)) createdLabels[label] = index
+            val fields = op.params["fields"] as? JsonObject ?: op.params
+            if (kind == CreatorObjectKind.ASSISTANT) {
+                (fields["enabledSkills"] as? JsonArray)?.forEach { value ->
+                    createdSkills[(value as? JsonPrimitive)?.contentOrNull]?.let { link(index, it) }
+                }
+            }
+            if (kind in SETTINGS_KINDS && command !in setOf("clone", "create", "bind", "unbind")) {
+                op.targetId?.takeIf { it.isNotBlank() }?.let { target ->
+                    modified.put(kind to target, index)?.let { link(index, it) }
+                }
+            }
+            if (command == "delete" && (kind == CreatorObjectKind.PROVIDER || kind == CreatorObjectKind.MODEL_DEFINITION)) {
+                val affected = if (kind == CreatorObjectKind.PROVIDER) providers[op.targetId].orEmpty()
+                    else setOfNotNull(op.targetId?.let(Uuid::parseOrNull))
+                if (affected.isEmpty()) return@forEachIndexed
+                operations.take(index).forEachIndexed { i, previous ->
+                    val prior = previous.params["fields"] as? JsonObject ?: previous.params
+                    val oldModel = when (CreatorObjectKind.parse(previous.kind)) {
+                        CreatorObjectKind.DEFAULT_SLOT ->
+                            slots[((previous.params["slot"] as? JsonPrimitive)?.contentOrNull ?: previous.targetId)?.uppercase()]
+                        CreatorObjectKind.ASSISTANT -> {
+                            val owner = settings.assistants.find { it.id.toString() == previous.targetId }
+                            when {
+                                "chatModelId" in prior -> owner?.chatModelId
+                                previous.command.equals("SetCollaboration", true) ->
+                                    owner?.collaboration?.stewardModelId?.let(Uuid::parseOrNull)
+                                else -> null
+                            }
+                        }
+                        else -> null
+                    }
+                    if (oldModel != null && oldModel in affected) link(index, i)
+                }
             }
         }
-        walk(null, op.params)
+        return operations.indices.groupBy(::root).values.map { ids -> ids.associateWith(operations::get) }
+    }
+
+    internal fun executionSteps(group: Map<Int, CreatorOperation>): List<Map<Int, CreatorOperation>> {
+        val steps = mutableListOf<MutableMap<Int, CreatorOperation>>()
+        var settings: MutableMap<Int, CreatorOperation>? = null
+        for ((index, op) in group) {
+            if (CreatorObjectKind.parse(op.kind) in SETTINGS_KINDS) {
+                val current = settings ?: linkedMapOf<Int, CreatorOperation>().also { steps += it; settings = it }
+                current[index] = op
+            } else {
+                steps += linkedMapOf(index to op)
+                settings = null
+            }
+        }
+        return steps
+    }
+
+    internal fun resolveIds(operation: CreatorOperation, ids: Map<String, String>): CreatorOperation {
+        if (ids.isEmpty()) return operation
+        val skillTarget = CreatorObjectKind.parse(operation.kind) == CreatorObjectKind.SKILL
+        return mapIds(operation) { value ->
+            val resolved = ids[value] ?: return@mapIds value
+            // Skill operations use the frontmatter name, while an assistant stores a selection key.
+            if (skillTarget) resolved.removePrefix("user:") else resolved
+        }
+    }
+
+    /** Hash each decoded command independently. A reference follows the earlier creation even if
+     * an unrelated action moved to another group or a different index on regeneration. */
+    internal suspend fun operationKeys(operations: List<CreatorOperation>): List<String> {
+        val rt = runtime()
+        val ctx = decodeContext(rt)
+        val labels = mutableMapOf<String, String>()
+        val counts = mutableMapOf<String, Int>()
+        val modelOwners = mutableMapOf<String, String>()
+        return operations.mapIndexed { index, operation ->
+            val normalized = resolveIds(withModelProvider(index, operation, ctx, modelOwners), labels)
+            val body = try {
+                val command = CreatorCommandDecoder.decode(normalized, ctx)
+                json.parseToJsonElement(rt.encodeCommand(command))
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // Invalid operations still get their own failure result and can be corrected independently.
+                json.encodeToJsonElement(CreatorOperation.serializer(), normalized.copy(expectedToken = null))
+            }
+            val digest = CreatorCanonicalizer.canonicalDigest(body)
+            val key = "$digest:${counts.merge(digest, 1, Int::plus)}"
+            for (label in creationLabels(index, operation)) {
+                labels[label] = "@$key" + label.removePrefix("\$$index")
+            }
+            key
+        }
+    }
+
+    internal suspend fun planGroup(group: Map<Int, CreatorOperation>, source: Provenance): ManagementRuntime.PlannedCommand {
+        val rt = runtime()
+        val ctx = decodeContext(rt)
+        val creates = group.flatMapTo(hashSetOf()) { (index, operation) -> creationLabels(index, operation) }
+        val modelOwners = mutableMapOf<String, String>()
+        val commands = group.map { (index, operation) ->
+            val resolved = withModelProvider(index, operation, ctx, modelOwners)
+            checkReferences(index, resolved, creates)
+            CreatorCommandDecoder.decode(resolved, ctx)
+        }
+        val command = commands.singleOrNull() ?: SettingsBatchCommand(
+            commands.map { it as SettingsDomainCommand }, group.keys.map { "$" + it },
+        )
+        return rt.plan(command, source)
+    }
+
+    // A model created earlier in this transaction cannot yet be found by providerOfModel.
+    private fun withModelProvider(
+        index: Int,
+        op: CreatorOperation,
+        context: CreatorDecodeContext,
+        owners: MutableMap<String, String>,
+    ): CreatorOperation {
+        if (CreatorObjectKind.parse(op.kind) != CreatorObjectKind.MODEL_DEFINITION) return op
+        val provider = (op.params["providerId"] as? JsonPrimitive)?.contentOrNull
+            ?: op.targetId?.let { owners[it] ?: context.providerOfModel(it) } ?: return op
+        for (label in creationLabels(index, op)) owners[label] = provider
+        if ("providerId" in op.params) return op
+        return op.copy(params = JsonObject(op.params + ("providerId" to JsonPrimitive(provider))))
+    }
+
+    private fun visitIds(op: CreatorOperation, visit: (String) -> Unit) {
+        mapIds(op) { value -> visit(value); value }
+    }
+
+    // Only visit declared ID positions. For example ASSISTANT.tags holds IDs, CHARACTER.tags
+    // contains free text, and MODEL_DEFINITION.modelId is the provider's literal wire name.
+    private fun mapIds(op: CreatorOperation, resolve: (String) -> String): CreatorOperation {
+        val kind = CreatorObjectKind.parse(op.kind)
+        val nested = kind in NESTED_KINDS
+        fun target(value: String): String {
+            if (!nested || '/' !in value) return resolve(value)
+            return resolve(value.substringBefore('/')) + "/" + resolve(value.substringAfter('/'))
+        }
+        fun field(key: String, value: JsonElement): JsonElement {
+            val reference = when (kind) {
+                CreatorObjectKind.ASSISTANT -> key in SettingsDomainAdapter.ASSISTANT_ID_FIELDS
+                CreatorObjectKind.DEFAULT_SLOT, CreatorObjectKind.SUBAGENT_PRESET -> key == "modelId"
+                CreatorObjectKind.CHARACTER -> key == "extraBookIds" || key == "embeddedBookId"
+                CreatorObjectKind.CONVERSATION -> key in CONVERSATION_IDS
+                CreatorObjectKind.LOREBOOK -> key == "copyFrom"
+                else -> false
+            }
+            return if (reference) SettingsDomainAdapter.mapIdValues(value, resolve) else value
+        }
+        fun item(row: JsonObject): JsonObject = JsonObject(row.mapValues { (key, value) ->
+            when {
+                key == "id" -> SettingsDomainAdapter.mapIdValues(value, ::target)
+                key == "fields" && value is JsonObject -> JsonObject(value.mapValues { field(it.key, it.value) })
+                else -> field(key, value)
+            }
+        })
+        val params = JsonObject(op.params.mapValues { (key, value) ->
+            when {
+                key == "config" && value is JsonObject && op.command.trim().equals("SetCollaboration", true) ->
+                    JsonObject(value.mapValues { (k, v) ->
+                        if (k in COLLABORATION_IDS) SettingsDomainAdapter.mapIdValues(v, resolve) else v
+                    })
+                value is JsonObject && (key == "fields" ||
+                    kind == CreatorObjectKind.SUBAGENT_PRESET && (key == "draft" || key == "patch")) -> item(value)
+                kind in SETTINGS_KINDS && value is JsonArray && (key == "items" || key == "patches") ->
+                    JsonArray(value.map { if (it is JsonObject) item(it) else it })
+                key in TARGET_IDS -> SettingsDomainAdapter.mapIdValues(value, ::target)
+                key in PARAMETER_IDS || kind == CreatorObjectKind.SKILL && (key == "skillName" || key == "fromName") ->
+                    SettingsDomainAdapter.mapIdValues(value, resolve)
+                else -> field(key, value)
+            }
+        })
+        return op.copy(targetId = op.targetId?.let(::target), params = params)
+    }
+
+    private fun creationLabels(index: Int, op: CreatorOperation): List<String> {
+        val kind = CreatorObjectKind.parse(op.kind) ?: return emptyList()
+        val command = op.command.trim().lowercase()
+        val creates = when (kind) {
+            CreatorObjectKind.SUBAGENT_PRESET -> command in setOf("create", "createlibrarypreset", "createlocalpreset")
+            CreatorObjectKind.CONVERSATION -> command == "create" || command == "createordinaryconversation"
+            CreatorObjectKind.SKILL -> command in setOf("create", "createskill", "createbuiltinoverride")
+            CreatorObjectKind.ASSISTANT -> command in setOf("create", "clone", "createtag")
+            else -> command == "create" || command == "clone"
+        }
+        if (!creates) return emptyList()
+        val items = op.params["items"] as? JsonArray
+        return if (kind in SETTINGS_KINDS && items != null) items.indices.map { "\$$index[$it]" }
+            else listOf("\$$index")
+    }
+
+    /** References crossing a store boundary have already been replaced with their committed IDs. */
+    private fun checkReferences(index: Int, op: CreatorOperation, creates: Set<String>) {
+        val settingsKind = CreatorObjectKind.parse(op.kind) in SETTINGS_KINDS
+        visitIds(op) { value ->
+            val n = LABEL.matchEntire(value)?.groupValues?.get(1)?.toIntOrNull() ?: return@visitIds
+            if (!settingsKind || n >= index || value !in creates) throw CreatorCommandRejected("BAD_REFERENCE",
+                "'$value' does not name a Create/Clone earlier in this call")
+        }
     }
 
     private suspend fun decodeContext(rt: ManagementRuntime): CreatorDecodeContext {
@@ -367,16 +576,18 @@ class CreatorManagementBridge(
         const val MAX_VALUE = 2000
         private const val MAX_LISTED = 30
 
-        private val LABEL = Regex("^\\$(\\d+)$")
-        /** Keys whose string values are object ids (where `"$n"` references are allowed). */
-        private val ID_KEY = Regex("^(assistantId|bookId|modelId|chatModelId|targetId|providerId|tags|lorebookIds|diceIds|modeInjectionIds|quickMessageIds|mcpServers|orderedIds|moveToAssistantId|workspaceId|workspaceIds|presetId|orderedPresetIds)$")
+        private val LABEL = Regex("^\\$(\\d+)(?:\\[\\d+\\])?$")
+        private val NESTED_KINDS = setOf(CreatorObjectKind.LOREBOOK_ENTRY, CreatorObjectKind.PRESET_ENTRY, CreatorObjectKind.REGEX_SCRIPT)
+        private val TARGET_IDS = setOf("id", "targetId", "orderedIds", "ids")
+        private val PARAMETER_IDS = setOf("assistantId", "bookId", "providerId", "workspaceId", "workspaceIds",
+            "presetId", "orderedPresetIds", "nodeId", "messageId")
+        private val CONVERSATION_IDS = setOf("assistantId", "moveToAssistantId", "folderId", "characterId",
+            "lorebookIds", "modeInjectionIds", "diceIds")
+        private val COLLABORATION_IDS = setOf("fusionSpecialistId", "stewardModelId", "enabledSpecialistIds")
 
         private val SETTINGS_KINDS = setOf(CreatorObjectKind.ASSISTANT, CreatorObjectKind.ASSISTANT_TAG,
             CreatorObjectKind.QUICK_MESSAGE, CreatorObjectKind.MODE_INJECTION, CreatorObjectKind.LOREBOOK, CreatorObjectKind.DICE,
             CreatorObjectKind.PROVIDER, CreatorObjectKind.MODEL_DEFINITION, CreatorObjectKind.DEFAULT_SLOT, CreatorObjectKind.PROMPT,
             CreatorObjectKind.LOREBOOK_ENTRY, CreatorObjectKind.PRESET_ENTRY, CreatorObjectKind.REGEX_SCRIPT, CreatorObjectKind.TAVERN_SETTINGS)
-        /** Kinds whose Create/Clone can be named by a later operation of the same call (`"$n"`). */
-        private val REFERENCEABLE = SETTINGS_KINDS - CreatorObjectKind.DEFAULT_SLOT - CreatorObjectKind.PROMPT -
-            CreatorObjectKind.LOREBOOK_ENTRY - CreatorObjectKind.PRESET_ENTRY - CreatorObjectKind.REGEX_SCRIPT - CreatorObjectKind.TAVERN_SETTINGS
     }
 }

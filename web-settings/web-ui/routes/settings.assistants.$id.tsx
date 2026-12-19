@@ -1,7 +1,7 @@
 import { ModelField } from "@overlay/components/settings/model-field";
 import * as React from "react";
 
-import { useQuery } from "@tanstack/react-query";
+import { useAssistantSkills } from "~/hooks/use-assistant-skills";
 import { Link, useLocation, useNavigate, useParams } from "react-router";
 import { Copy, Download, Plus, Trash2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
@@ -29,12 +29,11 @@ import { AssistantMemoryPanel } from "@overlay/components/settings/assistant-mem
 import { AssistantPromptSection } from "@overlay/components/tavern/assistant-prompt-section";
 import { isUuid } from "@overlay/lib/tavern";
 import { presetExportHref, startDownload } from "@overlay/lib/characters";
-import { SamplingFields, samplingPayload } from "@overlay/components/settings/assistant-sampling";
-import { skillsApi, skillsQueryKey, type SkillSummary } from "@overlay/lib/skills";
+import { SamplingFields } from "@overlay/components/settings/assistant-sampling";
+import { skillTitle, type SkillSummary } from "@overlay/lib/skills";
 import { getAssistantDisplayName } from "~/lib/display";
 import {
   hasLocalTool,
-  isCreatorAssistant,
   isDefaultAssistant,
   listChatModels,
   LOCAL_TOOL_TYPES,
@@ -59,9 +58,23 @@ function asIdList(value: unknown): string[] {
   return [];
 }
 
+interface FieldEdit {
+  value: unknown;
+  removed?: unknown[];
+}
+
+function difference(items: unknown[], exclude: unknown[]) {
+  const keys = new Set(exclude.map((item) => JSON.stringify(item)));
+  return items.filter((item) => !keys.has(JSON.stringify(item)));
+}
+
 export default function SettingsAssistantDetailPage() {
-  const { t } = useTranslation("settings");
   const { id } = useParams();
+  return <AssistantEditor key={id} id={id} />;
+}
+
+function AssistantEditor({ id }: { id?: string }) {
+  const { t } = useTranslation("settings");
   const location = useLocation();
   const navigate = useNavigate();
   const settings = useSettingsStore((state) => state.settings);
@@ -69,7 +82,7 @@ export default function SettingsAssistantDetailPage() {
   const locationAssistant = (location.state as { assistant?: AssistantProfile } | null)?.assistant;
   const assistant = storeAssistant ?? (locationAssistant?.id === id ? locationAssistant : undefined);
 
-  const [draft, setDraft] = React.useState<AssistantProfile | null>(null);
+  const [edits, setEdits] = React.useState<Record<string, FieldEdit>>({});
   const [saving, setSaving] = React.useState(false);
   const [cloning, setCloning] = React.useState(false);
   const [collaborationOpen, setCollaborationOpen] = React.useState(false);
@@ -80,9 +93,7 @@ export default function SettingsAssistantDetailPage() {
   const [tagCreating, setTagCreating] = React.useState(false);
   const [tagDeleteTarget, setTagDeleteTarget] = React.useState<AssistantTag | null>(null);
   const [tagDeleting, setTagDeleting] = React.useState(false);
-  const loadedIdRef = React.useRef<string | null>(null);
-  const skills = useQuery({ queryKey: skillsQueryKey, queryFn: skillsApi.list });
-
+  const { skills, selected, toggle } = useAssistantSkills(assistant);
   React.useEffect(() => {
     let cancelled = false;
     api
@@ -98,71 +109,72 @@ export default function SettingsAssistantDetailPage() {
     };
   }, []);
 
-  React.useEffect(() => {
-    if (!assistant) {
-      return;
-    }
-    if (loadedIdRef.current === assistant.id) {
-      return;
-    }
-    loadedIdRef.current = assistant.id;
-    setDraft({
-      ...assistant,
-      tags: asIdList(assistant.tags),
-      mcpServers: asIdList(assistant.mcpServers),
-      libraryEntryIds: asIdList(assistant.libraryEntryIds),
-      lorebookIds: asIdList(assistant.lorebookIds),
-      diceIds: asIdList(assistant.diceIds),
-      quickMessageIds: asIdList(assistant.quickMessageIds),
-      localTools: normalizeLocalTools(assistant.localTools),
-      enabledSkills: safeStringArray(assistant.enabledSkills),
-    });
-  }, [assistant]);
-
-  if (!id || !assistant || !draft) {
+  if (!id || !assistant) {
     return <p className="text-sm text-muted-foreground">{t("common.not_found")}</p>;
+  }
+
+  const latest: AssistantProfile = {
+    ...assistant,
+    tags: asIdList(assistant.tags),
+    mcpServers: asIdList(assistant.mcpServers),
+    libraryEntryIds: asIdList(assistant.libraryEntryIds),
+    lorebookIds: asIdList(assistant.lorebookIds),
+    diceIds: asIdList(assistant.diceIds),
+    quickMessageIds: asIdList(assistant.quickMessageIds),
+    localTools: normalizeLocalTools(assistant.localTools) ?? [],
+  };
+  // Reapply only unsaved edits over each incoming settings snapshot.
+  const draft = { ...latest };
+  for (const [key, edit] of Object.entries(edits)) {
+    if (edit.removed) {
+      const kept = difference(latest[key] as unknown[], edit.removed);
+      draft[key] = [...kept, ...difference(edit.value as unknown[], kept)];
+    } else {
+      draft[key] = edit.value;
+    }
   }
 
   const chatModels = listChatModels(settings);
   // The length the assistant's chat model can take (its own model, or the global default), shown next to the context option.
   const effectiveModelId = draft.chatModelId || settings?.chatModelId;
   const modelContextLength = chatModels.find(({ model }) => model.id === effectiveModelId)?.model.contextLength ?? null;
-  const creator = isCreatorAssistant(assistant.id);
-  const defaultLocked = isDefaultAssistant(assistant.id) || creator;
+  const defaultLocked = isDefaultAssistant(assistant.id);
 
   const updateDraft = (patch: Partial<AssistantProfile>) => {
-    setDraft((current) => (current ? { ...current, ...patch } : current));
+    setEdits((current) => {
+      const next = { ...current };
+      for (const [key, value] of Object.entries(patch)) {
+        const base = latest[key];
+        if (Array.isArray(value) && Array.isArray(base)) {
+          next[key] = { value: difference(value, base), removed: difference(base, value) };
+        } else if ((value ?? null) === (base ?? null) && !saving) {
+          delete next[key];
+        } else {
+          next[key] = { value: value ?? null };
+        }
+      }
+      return next;
+    });
   };
 
   const save = async () => {
     setSaving(true);
     try {
-      const saved = await api.put<AssistantProfile>(`assistants/${assistant.id}`, {
-        ...draft,
-        // 模板在「提示词模板」页单独设置；带回页面打开时的旧值会覆盖别处的选择
-        promptTemplateId: undefined,
-        collaboration: undefined,
-        // 归一化后写回；后端按字段 presence 处理，旧客户端缺键不会清空
-        localTools: normalizeLocalTools(draft.localTools) ?? [],
-        chatModelId: draft.chatModelId || null,
-        chatCliEffort: draft.chatCliEffort ?? null,
-        workspaceId: draft.workspaceId || null,
-        temperature: draft.temperature ?? null,
-        topP: draft.topP ?? null,
-        maxTokens: draft.maxTokens ?? null,
-        ...samplingPayload(draft),
+      const changes: Record<string, unknown> = {};
+      const removed: Record<string, unknown[]> = {};
+      for (const [key, edit] of Object.entries(edits)) {
+        changes[key] = edit.value;
+        if (edit.removed) removed[key] = edit.removed;
+      }
+      const saved = await api.patch<AssistantProfile>(`assistants/${assistant.id}`, { changes, removed });
+      useSettingsStore.setState((state) => {
+        const settings = state.settings;
+        if (!settings?.assistants.includes(assistant)) return state;
+        return { settings: { ...settings, assistants: settings.assistants.map((item) => item === assistant ? saved : item) } };
       });
-      setDraft({
-        ...saved,
-        tags: asIdList(saved.tags),
-        mcpServers: asIdList(saved.mcpServers),
-        libraryEntryIds: asIdList(saved.libraryEntryIds),
-        lorebookIds: asIdList(saved.lorebookIds),
-        diceIds: asIdList(saved.diceIds),
-        quickMessageIds: asIdList(saved.quickMessageIds),
-        localTools: normalizeLocalTools(saved.localTools),
-        enabledSkills: safeStringArray(saved.enabledSkills),
-      });
+      setEdits((current) => Object.fromEntries(
+        Object.entries(current).filter(([key, edit]) => edit !== edits[key]),
+      ));
       toast.success(t("common.saved"));
     } catch (error) {
       reportSettingsError(error, t("common.save_failed"));
@@ -182,7 +194,7 @@ export default function SettingsAssistantDetailPage() {
               <Download className="size-4" />
               {t("assistants.export_preset")}
             </Button>
-            {creator ? null : <Button
+            <Button
               type="button"
               variant="outline"
               disabled={cloning}
@@ -201,7 +213,7 @@ export default function SettingsAssistantDetailPage() {
             >
               <Copy className="size-4" />
               {cloning ? t("common.cloning") : t("common.clone")}
-            </Button>}
+            </Button>
             <Button
               type="button"
               variant="destructive"
@@ -273,18 +285,14 @@ export default function SettingsAssistantDetailPage() {
             }
           />
         </SettingsField>
-        {!creator ? <SettingsField label={t("workspace:collaboration.title")} hint={t("workspace:collaboration.assistant_hint")}>
+        <SettingsField label={t("workspace:collaboration.title")} hint={t("workspace:collaboration.assistant_hint")}>
           <Button variant="outline" type="button" onClick={() => setCollaborationOpen(true)}>
             {t("workspace:collaboration.edit")}
           </Button>
           <CollaborationSettingsDialog scope="assistants" id={assistant.id}
             open={collaborationOpen} onOpenChange={setCollaborationOpen} />
-        </SettingsField> : null}
-        {creator ? (
-          <SettingsField label={t("assistants.fields.workspace")} hint={t("assistants.hints.creator_no_workspace")}>
-            <span className="text-sm text-muted-foreground">{t("assistants.fields.no_workspace")}</span>
-          </SettingsField>
-        ) : <SettingsSelectField
+        </SettingsField>
+        <SettingsSelectField
           label={t("assistants.fields.workspace")}
           value={draft.workspaceId || "__none__"}
           onValueChange={(value) => updateDraft({ workspaceId: value === "__none__" ? null : value })}
@@ -295,7 +303,7 @@ export default function SettingsAssistantDetailPage() {
               label: workspace.name,
             })),
           ]}
-        />}
+        />
         {draft.enableTimeReminder ? (
           <SettingsField
             label={t("assistants.fields.time_reminder_interval")}
@@ -499,15 +507,11 @@ export default function SettingsAssistantDetailPage() {
         }))}
       />
 
-      <AssistantSkillsField
-        skills={skills.data}
-        selected={draft.enabledSkills ?? []}
-        onChange={(enabledSkills) => updateDraft({ enabledSkills })}
-      />
+      <AssistantSkillsField skills={skills} selected={selected} onChange={toggle} />
 
       <div className="flex flex-col gap-2">
         <span className="text-sm font-medium">{t("assistants.local_tools.title")}</span>
-        {!creator && <GenericSubagentSettings key={assistant.id} id={assistant.id} />}
+        <GenericSubagentSettings key={assistant.id} id={assistant.id} />
         <p className="text-xs text-muted-foreground">{t("assistants.local_tools.hint")}</p>
         <div className="flex flex-col gap-1 rounded-md border p-2">
           {LOCAL_TOOL_TYPES.map((toolType) => {
@@ -544,7 +548,7 @@ export default function SettingsAssistantDetailPage() {
         loading={deleting}
         onConfirm={async () => {
           if (defaultLocked) {
-            toast.error(t(creator ? "assistants.cannot_delete_creator" : "assistants.cannot_delete_default"));
+            toast.error(t("assistants.cannot_delete_default"));
             return;
           }
           setDeleting(true);
@@ -611,7 +615,6 @@ export default function SettingsAssistantDetailPage() {
   );
 }
 
-/** Skills enabled for this assistant; saved with the rest of the page (PUT carries `enabledSkills`). */
 export function AssistantSkillsField({
   skills,
   selected,
@@ -619,7 +622,7 @@ export function AssistantSkillsField({
 }: {
   skills: SkillSummary[] | undefined;
   selected: string[];
-  onChange: (next: string[]) => void;
+  onChange: (name: string, enabled: boolean) => void;
 }) {
   const { t } = useTranslation("settings");
   return (
@@ -642,16 +645,13 @@ export function AssistantSkillsField({
               <Checkbox
                 className="mt-0.5"
                 checked={selected.includes(skill.name)}
-                onCheckedChange={(value) =>
-                  onChange(
-                    value === true
-                      ? [...selected.filter((name) => name !== skill.name), skill.name]
-                      : selected.filter((name) => name !== skill.name),
-                  )
-                }
+                onCheckedChange={(value) => onChange(skill.name, value === true)}
               />
               <span className="min-w-0">
-                <span className="block truncate">{skill.name}</span>
+                <span className="block truncate">
+                  {skill.builtin && <span className="mr-1 text-xs text-muted-foreground">{t("skills.badge_builtin")}</span>}
+                  {skillTitle(skill, t("tool_execution.category_creator"))}
+                </span>
                 {skill.description ? (
                   <span className="block line-clamp-1 text-xs text-muted-foreground">{skill.description}</span>
                 ) : null}

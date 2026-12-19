@@ -1,4 +1,7 @@
 import * as React from "react";
+import { useQuery } from "@tanstack/react-query";
+import api from "~/services/api";
+import { useSettingsStore } from "~/stores";
 import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
 import {
@@ -250,6 +253,13 @@ function getToolTitle(toolName: string, args: unknown, t: TFunction): string {
 
   if (toolName === TOOL_NAMES.SCRAPE_WEB) return t("tool_part.scrape_web");
   if (toolName === TOOL_NAMES.GET_TIME_INFO) return t("tool_part.get_time_info");
+  if (toolName === "creator_list_objects") return t("configuration.list_title");
+  if (toolName === "creator_describe") return t("configuration.describe_title");
+  if (toolName === "creator_preview_change") return t("configuration.apply_title");
+  if (toolName === "creator_get_change_status") return t("configuration.status_title");
+  if (toolName === "creator_propose_undo") return t("configuration.undo");
+  if (toolName === "creator_read_object") return t("configuration.read_title");
+  if (toolName === "creator_test_provider") return t("configuration.test_title");
 
   if (toolName === TOOL_NAMES.CLIPBOARD) {
     if (action === CLIPBOARD_ACTIONS.READ) return t("tool_part.clipboard_read");
@@ -1122,6 +1132,47 @@ export function AskUserToolPart({ tool, loading, onToolApproval, isFirst, isLast
   );
 }
 
+function ConfigurationRequest({ read, args, pending, submit }: {
+  read: boolean;
+  args: unknown;
+  pending: boolean;
+  submit: (approved: boolean, reason: string) => Promise<void>;
+}) {
+  const { t } = useTranslation("message");
+  const id = getStringField(args, "id");
+  const { data } = useQuery({
+    queryKey: ["conversation-title", id],
+    queryFn: ({ signal }) => api.get<{ title: string }>(`conversations/${encodeURIComponent(id!)}/title`, { signal }),
+    enabled: read && !!id,
+    retry: false,
+  });
+  const count = isRecord(args) ? Number(args.lastMessages) : 0;
+  const providerId = getStringField(args, "providerId");
+  const provider = useSettingsStore((state) => state.settings?.providers.find((item) => item.id === providerId));
+  const model = getStringField(args, "model");
+  const target = provider?.models.find((item) => item.id === model)?.modelId ?? model;
+  return (
+    <div className="select-text text-sm wrap-anywhere">
+      {read ? t("configuration.read_scope", { name: data?.title || id, count }) : (
+        <>
+          {t("configuration.test_target", {
+            provider: provider?.name || providerId, model: target || t("configuration.first_model"),
+          })}
+          <p className="max-h-36 overflow-auto whitespace-pre-wrap">{getStringField(args, "message")}</p>
+        </>
+      )}
+      <div className="flex flex-wrap justify-end gap-2 pt-1">
+        <Button type="button" variant="outline" disabled={pending} size="sm" onClick={() => void submit(false, "")}>
+          {t(read ? "configuration.skip_read" : "configuration.skip_test")}
+        </Button>
+        <Button type="button" disabled={pending} size="sm" onClick={() => void submit(true, "")}>
+          {read ? t("configuration.read", { count }) : t("configuration.test")}
+        </Button>
+      </div>
+    </div>
+  );
+}
+
 export function ToolPart({
   conversationId,
   messageId,
@@ -1224,6 +1275,8 @@ export function ToolPart({
   }, [acpMeta, args, command, isAcp, isCommand, t, tool]);
   const isPending = !uncertain && !background && tool.output.length === 0 && tool.approvalState.type === "pending";
   const isDenied = tool.approvalState.type === "denied";
+  const readRequest = tool.toolName === "creator_read_object";
+  const configurationRequest = isPending && (readRequest || tool.toolName === "creator_test_provider");
   const deniedReason =
     tool.approvalState.type === "denied" ? (tool.approvalState.reason ?? "") : "";
   const commandResult = isCommand && (
@@ -1289,6 +1342,7 @@ export function ToolPart({
     isCodemode ||
     isSubagent ||
     isDenied ||
+    configurationRequest ||
     (isPending && (inlineDenyOpen || isCommand)) ||
     hasMediaOutput;
 
@@ -1381,7 +1435,7 @@ export function ToolPart({
           )
         }
         extra={
-          isPending && !isCodemode && !isCommand && onToolApproval ? (
+          isPending && !configurationRequest && !isCodemode && !isCommand && onToolApproval ? (
             <div className="flex items-center gap-1">
               <Button onClick={handleDenyClick} size="icon-xs" type="button" variant="secondary" disabled={submittingApproval}>
                 <X className="h-3.5 w-3.5" />
@@ -1405,6 +1459,9 @@ export function ToolPart({
       >
         {hasExtraContent && (
           <div className="space-y-1">
+            {configurationRequest && onToolApproval && (
+              <ConfigurationRequest read={readRequest} args={args} pending={submittingApproval} submit={submitApproval} />
+            )}
             {isCommand && isPending && (
               <>
                 <pre className="max-h-48 select-text overflow-auto whitespace-pre-wrap rounded bg-muted/40 p-2 text-xs wrap-anywhere">

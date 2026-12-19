@@ -52,7 +52,6 @@ import me.rerere.rikkihub.data.board.SafeApplyPlan
 import me.rerere.rikkihub.data.board.apply
 import me.rerere.rikkihub.data.board.boardContentHash
 import me.rerere.rikkihub.data.board.listAvailableBoardImageGenModels
-import me.rerere.rikkihub.data.creator.definition.CreatorAssistantDefinition
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.db.entity.BoardEntity
@@ -500,7 +499,7 @@ internal fun Route.boardHomeRoutes(
         val folder = draft.folderId?.toUuid("folder")
         val destination = boardLibraryOperation { services.destination(repository, request, locale) }
         val settings = settingsStore.settingsFlow.value
-        if (assistant != settings.assistantId || CreatorAssistantDefinition.isCreator(assistant) ||
+        if (assistant != settings.assistantId ||
             settings.assistants.none { it.id == assistant && it.enabled }
         ) sourceChangedConflict()
 

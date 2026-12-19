@@ -94,7 +94,6 @@ import me.rerere.hugeicons.stroke.PencilEdit01
 import me.rerere.rikkihub.ui.pages.search.MessageSearchContent
 import me.rerere.rikkihub.ui.pages.search.SearchVM
 import me.rerere.rikkihub.R
-import me.rerere.rikkihub.ui.components.creator.visibleAssistants
 import me.rerere.rikkihub.Screen
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.datastore.getCurrentAssistant
@@ -201,7 +200,7 @@ fun ChatDrawerContent(
                 type = if (partial) ToastType.Warning else ToastType.Success,
                 duration = if (result.action == DrawerBatchAction.Delete) 6.seconds else 3.seconds,
                 action = if (result.action == DrawerBatchAction.Delete && result.succeeded.isNotEmpty()) {
-                    ToastAction(context.getString(R.string.history_page_undo)) {
+                    ToastAction(context.getString(R.string.history_restore_chat)) {
                         drawerVm.undoDelete(result) { failed ->
                             toaster.show(context.getString(R.string.drawer_undo_failed, failed), ToastType.Warning)
                         }
@@ -831,7 +830,7 @@ private fun ChatDrawerBody(
 
     // 移动到助手 Bottom Sheet
     if (dialog == DrawerDialog.Assistant) {
-        val assistants = settings.visibleAssistants()
+        val assistants = settings.assistants
         val bottomSheetState = rememberBottomSheetState(initialValue = SheetValue.Hidden)
         ModalBottomSheet(
             onDismissRequest = {

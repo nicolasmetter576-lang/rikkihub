@@ -7,7 +7,6 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
-import me.rerere.rikkihub.data.creator.definition.CreatorAssistantDefinition
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.files.FilesManager
@@ -72,7 +71,6 @@ class AssistantVM(
         viewModelScope.launch {
             settingsStore.tryUpdate { latest ->
                 val source = latest.assistants.find { it.id == assistant.id } ?: return@tryUpdate latest
-                if (CreatorAssistantDefinition.isCreator(source.id)) return@tryUpdate latest
                 val copiedAssistant = source.copy(
                     id = kotlin.uuid.Uuid.random(),
                     name = "${source.name} (Clone)",

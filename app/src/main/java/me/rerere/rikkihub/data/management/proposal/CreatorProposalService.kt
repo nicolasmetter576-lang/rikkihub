@@ -87,6 +87,20 @@ class CreatorProposalService(
         return permit
     }
 
+    internal suspend fun claimConfiguration(planned: Proposal): Proposal {
+        val claimed = store.updateProposal(planned.proposalId) { current ->
+            val proposal = checkNotNull(current)
+            check(proposal.runId?.startsWith("config:") == true && proposal.canonicalDigest == planned.canonicalDigest)
+            verifyDigest(proposal)
+            if (proposal.status != ProposalStatus.PENDING_APPROVAL)
+                throw ProposalServiceError.NotApplicableState(proposal.proposalId, proposal.status)
+            proposal.copy(status = ProposalStatus.APPLYING, applyStartedAtMillis = nowMillis())
+        }
+        appendJournal(claimed, JournalPhase.PROPOSAL_CLAIMED)
+        audit.append(event(claimed, AuditKind.APPLY_CLAIMED))
+        return claimed
+    }
+
     suspend fun claimApprovedForApply(permit: NativeProposalApproval): Proposal {
         val gateStatus = gate.status()
         if (gateStatus is WriteGateStatus.Disabled)

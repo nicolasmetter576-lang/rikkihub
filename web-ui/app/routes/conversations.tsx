@@ -71,13 +71,11 @@ import {
   laterCheckpointsForCheckpointMessage,
   revokeContextRecord,
 } from "@overlay/lib/compression";
-import { CreatorProposalsButton } from "~/components/creator-proposals";
-import { CreatorSkillProvider } from "~/components/creator-skill";
 import { ConversationNotices } from "~/components/conversation-notices";
 import { conversationSizeInfo, lastContextTokens } from "~/lib/conversation-size";
-import { isCreatorConversation } from "~/lib/creator-proposals";
 import { MessageParts } from "~/components/message/message-part";
 import { ChatMessage } from "~/components/message/chat-message";
+import { useConfigurationResults } from "~/components/message/configuration-result";
 import { ConversationLockCard, useConversationLockCards } from "@overlay/components/workspace/conversation-lock-card";
 import { WorkspaceImageProvider } from "~/components/markdown/workspace-image-context";
 import { workspaceImageContext } from "~/lib/workspace-image";
@@ -1329,6 +1327,7 @@ const ConversationTimeline = React.memo(
     conversationAssistantId,
     translatingIds,
     contentClassName,
+    onQuote,
     onEdit,
     onDelete,
     onFork,
@@ -1357,6 +1356,7 @@ const ConversationTimeline = React.memo(
     conversationAssistantId: string | null;
     translatingIds: ReadonlySet<string>;
     contentClassName?: string;
+    onQuote: (text: string) => void;
     onEdit?: (message: MessageDto) => void | Promise<void>;
     onDelete: (messageId: string) => Promise<void>;
     onFork: (messageId: string) => Promise<void>;
@@ -1381,6 +1381,7 @@ const ConversationTimeline = React.memo(
   }) => {
     const { t } = useTranslation("page");
     const visible = Boolean(activeId) && !detailLoading && !detailError;
+    const results = useConfigurationResults(activeId);
     const canQuickJump = visible && selectedNodeMessages.length > 1 && selectedNodeMessages.length <= MAX_QUICK_JUMP_ITEMS;
     const assistant = React.useMemo(() => {
       if (!settings || !conversationAssistantId) return null;
@@ -1474,6 +1475,10 @@ const ConversationTimeline = React.memo(
                   <PreviewMessageContext value={`${activeId}:${message.id}`}>
                     <ChatMessage
                       conversationId={activeId}
+                      result={results ? results.get(message.id) ?? null : undefined}
+                      resultVersion={results && node.messages.length > 1 && !results.has(message.id)
+                        ? node.messages.reduce((last, version, i) => results.has(version.id) ? i : last, -1) : -1}
+                      onQuote={onQuote}
                       node={node}
                       message={message}
                       loading={isGenerating && index === selectedNodeMessages.length - 1}
@@ -1869,7 +1874,7 @@ function ConversationsPageInner() {
     select: items => items.find(item => item.id === currentAssistant?.workspaceId),
   }).data;
   // A workspace-specific Antigravity default can exist without an assistant-wide default.
-  const checkHomeCli = isNewChat && !isCreatorConversation(currentAssistantId) &&
+  const checkHomeCli = isNewChat &&
     !!currentAssistantId && !!(homeDefault || (currentAssistant?.workspaceId &&
       (!homeWorkspace || homeWorkspace.mode === "freehand")));
   const homeCli = useQuery({
@@ -2235,7 +2240,7 @@ function ConversationsPageInner() {
           );
           return;
         }
-        throw error;
+        toast.error(t("conversations.approval_failed"), { description: extractErrorMessage(error, "") });
       }
     },
     [activeId, compressRunning, t],
@@ -2369,12 +2374,13 @@ function ConversationsPageInner() {
   const showDeleteUndo = React.useCallback((conversationId: string, token: string) => {
     toast(t("conversations.cli.removed"), {
       action: {
-        label: t("conversations.context_records.undo"),
+        label: t("message:configuration.restore_message"),
         onClick: () => { void api.post(`conversations/${conversationId}/messages/restore/${token}`, {}, { retry: 0 })
-          .catch(() => toast.error(t("conversations.cli.delete_failed"))); },
+          .then(() => queryClient.invalidateQueries({ queryKey: ["configuration-results", conversationId] }))
+          .catch((error) => toast.error(extractErrorMessage(error, t("message:configuration.restore_failed")))); },
       },
     });
-  }, [t]);
+  }, [queryClient, t]);
   const handleDeleteMessage = React.useCallback(
     async (messageId: string) => {
       if (!activeId) return;
@@ -2724,10 +2730,19 @@ function ConversationsPageInner() {
         return;
       }
       try {
-        await api.delete<Record<string, never>>(`conversations/${conversationId}`, {
-          searchParams: discard ? { deleteDocuments: true, generation, revision } : undefined,
-          parseJson: (raw) => (raw ? JSON.parse(raw) : {}),
+        const deleted = await api.delete<{ generation: string }>(`conversations/${conversationId}`, {
+          searchParams: discard
+            ? { includeRestore: true, deleteDocuments: true, generation, revision }
+            : { includeRestore: true },
           retry: 0,
+        });
+        toast.success(t("common:conversation_sidebar.delete_success"), {
+          action: {
+            label: t("message:configuration.restore_chat"),
+            onClick: () => { void api.post(`conversations/${conversationId}/restore`, deleted, { retry: 0 })
+              .then(() => refreshList())
+              .catch((error) => toast.error(extractErrorMessage(error, t("message:configuration.restore_failed")))); },
+          },
         });
       } catch (error) {
         if (!(error instanceof ApiError && error.code === 409)) throw error;
@@ -2866,7 +2881,7 @@ function ConversationsPageInner() {
   const canDesktopBoardSplit = !isMobile && !focusActive && !(workspaceId && narrowWithWorkspace);
 
   const boardConversationId =
-    activeId && detail?.id === activeId && !isCreatorConversation(detail.assistantId)
+    activeId && detail?.id === activeId
       ? activeId
       : undefined;
   const boardPathIds = React.useMemo(
@@ -2885,6 +2900,9 @@ function ConversationsPageInner() {
     }
     return parts.join("|");
   }, [selectedNodeMessages]);
+
+  const quoteRef = React.useRef<((text: string) => void) | null>(null);
+  const handleQuote = React.useCallback((text: string) => quoteRef.current?.(text), []);
 
   const handleBoardFill = React.useCallback(
     (text: string): boolean => {
@@ -2974,7 +2992,7 @@ function ConversationsPageInner() {
 
   const board = useBoard({
     conversationId: boardConversationId,
-    home: isNewChat && currentAssistantId && !isCreatorConversation(currentAssistantId)
+    home: isNewChat && currentAssistantId
       ? { key: homeDraftId, start: startBoard }
       : undefined,
     pathIds: boardPathIds,
@@ -3163,7 +3181,7 @@ function ConversationsPageInner() {
   const contextBusy = syncing || changing || !!detail?.isGenerating || !!(queue?.messages.length ?? detail?.queueSize) ||
     compressRunning || compressState?.status === "awaiting_review";
   const companion = useCompanion(
-    activeId && detail?.id === activeId && !isCreatorConversation(detail.assistantId) ? activeId : undefined,
+    activeId && detail?.id === activeId ? activeId : undefined,
     selectedNodeMessages.at(-1)?.message.id,
     detail?.isGenerating ?? false,
   );
@@ -3196,6 +3214,7 @@ function ConversationsPageInner() {
                 translatingIds={translatingIds}
                 canEditAgyHistory={canEditAgyHistory || mayCheckAgyHistory}
                 onEdit={!isCliSession || canEditAgyHistory || mayCheckAgyHistory ? handleStartEdit : undefined}
+                onQuote={handleQuote}
                 onDelete={handleDeleteMessage}
                 onFork={handleForkMessage}
                 onRegenerate={handleRegenerate}
@@ -3273,11 +3292,6 @@ function ConversationsPageInner() {
                 } catch (error) { toast.error(extractErrorMessage(error, t("cli:retry"))); }
               }}>{t("cli:resetRetry")}</button>}
         </>}
-        {activeId && !isNewChat && isCreatorConversation(detail?.assistantId) ? (
-          <div className="flex justify-end pb-1">
-            <CreatorProposalsButton conversationId={activeId} />
-          </div>
-        ) : null}
         {activeId ? (
           <ConversationQueuePanel
             key={activeId}
@@ -3343,6 +3357,7 @@ function ConversationsPageInner() {
           </div>
         )}
         <ChatInput
+          quoteRef={quoteRef}
           value={inputText}
           attachments={inputAttachments}
           conversation={detail}
@@ -3715,7 +3730,7 @@ function ConversationsPageInner() {
   const pickerAssistantId = isNewChat ? currentAssistantId : detail?.id === routeId ? detail?.assistantId : null;
   const hasHistory = !!detail?.messages.length;
   const picker: React.ComponentProps<typeof CliPicker> | undefined =
-    pickerAssistantId && !isCreatorConversation(pickerAssistantId) ? {
+    pickerAssistantId ? {
       assistantId: pickerAssistantId,
       conversationId: activeId ?? undefined,
       agentId: effectiveAgent,
@@ -3890,7 +3905,6 @@ function ConversationsPageInner() {
   );
 
   return (
-    <CreatorSkillProvider conversation={activeId && detail?.id === activeId ? detail : null} onLegacy={handleAssistantChange}>
     <WorkspaceImageProvider value={workspaceImages}>
     <SidebarProvider
       open={sidebarOpen}
@@ -4141,6 +4155,5 @@ function ConversationsPageInner() {
       </SidebarInset>
     </SidebarProvider>
     </WorkspaceImageProvider>
-    </CreatorSkillProvider>
   );
 }

@@ -192,7 +192,7 @@ class TabletDirectoryInstrumentedTest {
         val files = koin.get<FilesManager>()
         val a = Conversation.ofId(Uuid.random(), assistantId = Uuid.random(), newConversation = true)
         val b = a.copy(id = Uuid.random(), assistantId = Uuid.random())
-        val store = runBlocking(Dispatchers.Main) { ChatDraftStore(files, koin.get()).apply { retain = true } }
+        val store = runBlocking(Dispatchers.Main) { ChatDraftStore(files, koin.get(), koin.get(), koin.get()) }
         val attachment = runBlocking { files.createChatMarkdownAttachments(listOf("draft.md" to "draft text")).single() }
         try {
             files.attachmentLeases.release(attachment.file.relativePath)
@@ -230,6 +230,8 @@ class TabletDirectoryInstrumentedTest {
                 assertTrue(attachment.part !in restored.main.getContents())
                 assertEquals("Other draft", restored.companion(CollaborationMode.TRINE, null).textContent.text.toString())
                 assertEquals("Keep this target", restored.material.instructions)
+                restored.main.clearInput()
+                store.release(a, restored, companion = true)
             }
         } finally {
             store.viewModelScope.cancel()

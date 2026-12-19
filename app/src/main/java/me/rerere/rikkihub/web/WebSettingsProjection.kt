@@ -151,7 +151,7 @@ fun projectSettingsForWeb(settings: Settings, canUseSiwc: Boolean = false): Json
     return buildJsonObject {
         for ((key, value) in projected) put(key, value)
         put("canUseSiwc", canUseSiwc)
-        // 助手、提示词库、酒馆设置照原生数据下发（预设 JSON、库条目 JSON）。创造助手和普通助手一样可见。
+        // 助手、提示词库、酒馆设置照原生数据下发（预设 JSON、库条目 JSON）。
         val projectedAssistants = (tree["assistants"] as? JsonArray)?.let { array ->
             JsonArray(array.map { element -> projectAssistantTree(element.jsonObject) })
         } ?: projectAssistantListForWeb(settings.assistants)

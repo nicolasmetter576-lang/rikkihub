@@ -2,6 +2,7 @@ package me.rerere.rikkihub.web.routes
 
 import androidx.core.net.toUri
 import io.ktor.http.HttpStatusCode
+import io.ktor.server.application.ApplicationCall
 import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.contentOrNull
@@ -9,6 +10,7 @@ import io.ktor.server.request.receive
 import io.ktor.server.response.respond
 import io.ktor.server.routing.Route
 import io.ktor.server.routing.delete
+import io.ktor.server.routing.patch
 import io.ktor.server.routing.post
 import io.ktor.server.routing.put
 import io.ktor.server.routing.route
@@ -27,7 +29,6 @@ import me.rerere.rikkihub.web.ConflictException
 import me.rerere.rikkihub.web.NotFoundException
 import me.rerere.rikkihub.web.projectAssistantForWeb
 import me.rerere.rikkihub.web.projectAssistantListForWeb
-import me.rerere.rikkihub.data.creator.definition.CreatorAssistantDefinition
 import me.rerere.rikkihub.web.dto.AssistantTagRequest
 import me.rerere.rikkihub.web.dto.CreateAssistantRequest
 import me.rerere.rikkihub.web.dto.ReorderIdsRequest
@@ -65,22 +66,11 @@ fun Route.assistantRoutes(
             )
         }
 
-        put("/{id}") {
-            val id = call.parameters["id"].toUuid("assistantId")
-            // Read the raw object first: `localTools` must be handled by field
-            // presence, because decoding straight into Assistant would silently
-            // substitute the Kotlin default (empty list) when an older client
-            // omits the key, clobbering the assistant's enabled tools.
-            val rawBody = try {
-                call.receive<JsonObject>()
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                throw BadRequestException("Invalid assistant payload")
-            }
-            val (incoming, localTools) = parseAssistantUpdate(rawBody)
+        suspend fun ApplicationCall.saveAssistant(body: JsonObject, removed: Assistant? = null) {
+            val id = parameters["id"].toUuid("assistantId")
+            val (incoming, localTools) = parseAssistantUpdate(body)
             // Names deleted meanwhile are dropped rather than rejected (the same race the app prunes).
-            val enabledSkills = parseEnabledSkillsField(rawBody)?.let { requested ->
+            val enabledSkills = parseEnabledSkillsField(body)?.let { requested ->
                 val available = availableSkillNames?.invoke() ?: return@let requested
                 requested.filterTo(LinkedHashSet()) { it in available }
             }
@@ -89,12 +79,14 @@ fun Route.assistantRoutes(
             settingsStore.update { current ->
                 existing = current.assistants.find { it.id == id } ?: throw NotFoundException("Assistant not found")
                 val merged = mergeAssistant(
-                    existing, incoming, localTools, presentKeys = rawBody.keys, enabledSkills = enabledSkills,
+                    existing, incoming, localTools, presentKeys = body.keys, enabledSkills = enabledSkills, removed = removed,
                 )
-                rawBody.effortFor(current, merged.chatModelId, existing.chatModelId, existing.chatCliEffort, "chatCliEffort")
-                validateAssistantWritable(merged, current)
+                body.effortFor(current, merged.chatModelId, existing.chatModelId, existing.chatCliEffort, "chatCliEffort")
+                // PATCH contains only edited values and newly selected members. Old, unrelated
+                // references must not block an edit, including when an extension was removed.
+                validateAssistantWritable(if (removed == null) merged else incoming, current)
                 // 原样带回已存的值不算重新选择：模板删掉后引用仍保留，不能因此挡住别的字段的保存
-                stored = withPromptTemplateChoice(merged, incoming, existing, rawBody.keys)
+                stored = withPromptTemplateChoice(merged, incoming, existing, body.keys)
                 val chosenTemplate = stored.promptTemplateId
                 if (chosenTemplate != null && chosenTemplate != existing.promptTemplateId &&
                     findPromptTemplate(current, chosenTemplate) == null
@@ -104,7 +96,25 @@ fun Route.assistantRoutes(
             if (existing.useGlobalMemory != stored.useGlobalMemory || existing.enableMemory != stored.enableMemory) {
                 memoryScheduler?.onAssistantMemoryScopeChanged(id, existing.memoryId, stored.memoryId)
             }
-            call.respond(HttpStatusCode.OK, projectAssistantForWeb(stored))
+            respond(HttpStatusCode.OK, projectAssistantForWeb(stored))
+        }
+
+        put("/{id}") {
+            val body = try {
+                call.receive<JsonObject>()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                throw BadRequestException("Invalid assistant payload")
+            }
+            call.saveAssistant(body)
+        }
+
+        patch("/{id}") {
+            val patch = call.receive<JsonObject>()
+            val changes = patch["changes"] as? JsonObject ?: throw BadRequestException("Missing assistant changes")
+            val removed = patch["removed"] as? JsonObject ?: throw BadRequestException("Missing removed selections")
+            call.saveAssistant(changes, parseAssistantUpdate(removed).first)
         }
 
         // Chat-page skill picker: only enabledSkills changes, applied to the latest stored assistant
@@ -201,9 +211,6 @@ fun Route.assistantRoutes(
             if (isDefaultAssistant(id)) {
                 throw BadRequestException("Cannot delete default assistant")
             }
-            if (CreatorAssistantDefinition.isCreator(id)) {
-                throw BadRequestException("Cannot delete the creator assistant")
-            }
             val settings = settingsStore.settingsFlow.value
             val existing = settings.assistants.find { it.id == id }
                 ?: throw NotFoundException("Assistant not found")
@@ -222,9 +229,6 @@ fun Route.assistantRoutes(
 
         post("/{id}/clone") {
             val id = call.parameters["id"].toUuid("assistantId")
-            if (CreatorAssistantDefinition.isCreator(id)) {
-                throw BadRequestException("The creator assistant cannot be cloned")
-            }
             lateinit var cloned: Assistant
             settingsStore.update { current ->
                 val existing = current.assistants.find { it.id == id } ?: throw NotFoundException("Assistant not found")

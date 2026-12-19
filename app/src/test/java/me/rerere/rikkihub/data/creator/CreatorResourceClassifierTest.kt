@@ -8,7 +8,7 @@ import org.junit.Test
 import kotlin.uuid.Uuid
 
 /**
- * F6 隐藏/拒绝钩子的负向断言：保留 assistantId、creator_* wire 名、
+ * F6 隐藏/拒绝钩子的负向断言：保留 assistantId、配置工具固定名称、
  * creator:// scheme 命中；普通 id/名不命中。
  */
 class CreatorResourceClassifierTest {
@@ -36,6 +36,8 @@ class CreatorResourceClassifierTest {
     fun `creator wire names flagged`() {
         assertTrue(CreatorResourceClassifier.isCreatorResource("tool", "creator_list_objects"))
         assertTrue(CreatorResourceClassifier.isCreatorWireName("creator_propose_undo"))
+        assertFalse(CreatorResourceClassifier.isCreatorWireName("creator_notes"))
+        assertFalse(CreatorResourceClassifier.isCreatorWireName("mcp__server__creator_propose_undo"))
     }
 
     @Test

@@ -5,6 +5,7 @@ import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.datastore.preservingAssistantCollaboration
+import me.rerere.rikkihub.data.management.adapters.skills.SkillCollections
 import me.rerere.rikkihub.data.model.*
 import kotlin.uuid.Uuid
 
@@ -35,10 +36,13 @@ internal object SettingsRecoverySnapshots {
     }
 
     fun capture(settings: Settings, targets: Set<String>): JsonObject {
-        val raw = json.encodeToJsonElement(Settings.serializer(), settings).jsonObject
+        val raw by lazy { json.encodeToJsonElement(Settings.serializer(), settings).jsonObject }
         return JsonObject(targets.associateWith { target ->
             val owner = collaborationOwner(target)
             when {
+                target == SkillCollections.BINDINGS -> buildJsonObject {
+                    settings.assistants.forEach { put(it.id.toString(), json.encodeToJsonElement(it.enabledSkills)) }
+                }
                 owner != null -> settings.assistants.firstOrNull { it.id == owner }?.collaboration?.let {
                     json.encodeToJsonElement(CollaborationConfig.serializer(), it)
                 } ?: JsonNull
@@ -58,6 +62,7 @@ internal object SettingsRecoverySnapshots {
 
     fun restore(current: Settings, snapshot: JsonObject): Settings {
         val grants = mutableMapOf<Uuid, CollaborationConfig?>()
+        val bindings = snapshot[SkillCollections.BINDINGS]?.jsonObject
         val raw = json.encodeToJsonElement(Settings.serializer(), current).jsonObject.toMutableMap()
         var providers = snapshot[PROVIDERS]?.let { json.decodeFromJsonElement(providerList, it) } ?: current.providers
         snapshot.forEach { (target, value) ->
@@ -69,6 +74,7 @@ internal object SettingsRecoverySnapshots {
                 return@forEach
             }
             when {
+            target == SkillCollections.BINDINGS -> Unit
             target in collections -> raw[collections.getValue(target)] = value
             parentOf(target) != null -> raw[parentOf(target)!!] = value
             target in scalars -> raw[scalars.getValue(target)] = value
@@ -83,9 +89,13 @@ internal object SettingsRecoverySnapshots {
         val restored = json.decodeFromJsonElement(Settings.serializer(), JsonObject(raw))
             .preservingAssistantCollaboration(current)
             .copy(providers = providers, readEpoch = current.readEpoch, readRevision = current.readRevision)
-        if (grants.isEmpty()) return restored
+        if (grants.isEmpty() && bindings == null) return restored
         return restored.copy(assistants = restored.assistants.map {
-            if (it.id in grants) it.copy(collaboration = grants[it.id]) else it
+            val keys = bindings?.get(it.id.toString())
+            it.copy(
+                collaboration = if (it.id in grants) grants[it.id] else it.collaboration,
+                enabledSkills = if (keys != null) json.decodeFromJsonElement<Set<String>>(keys) else it.enabledSkills,
+            )
         })
     }
 

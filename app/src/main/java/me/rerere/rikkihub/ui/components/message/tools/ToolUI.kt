@@ -122,6 +122,8 @@ object ToolUIRegistry {
         CalendarQueryToolUI,
         CalendarCreateToolUI,
         UseSkillToolUI,
+        ConfigurationRequestToolUI(BuiltinToolIds.CREATOR_READ_OBJECT),
+        ConfigurationRequestToolUI(BuiltinToolIds.CREATOR_TEST_PROVIDER),
         RecentChatsToolUI,
         ConversationSearchToolUI,
         EditFileToolUI,

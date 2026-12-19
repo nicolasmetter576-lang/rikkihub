@@ -20,7 +20,7 @@ import org.w3c.dom.Element
 class RikkihubGuideSkillTest {
     private val root: File = generateSequence(File(System.getProperty("user.dir") ?: ".").absoluteFile) { it.parentFile }
         .first { File(it, "settings.gradle.kts").isFile }
-    private val skillDir = File(root, "app/src/main/assets/builtin_skills/${CreatorAssistantDefinition.GUIDE_SKILL}")
+    private val skillDir = File(root, "app/src/main/assets/builtin_skills/rikkihub-guide")
     private val files = skillDir.walkTopDown().filter { it.isFile }.sortedBy { it.path }.toList()
     private fun rel(file: File) = file.relativeTo(skillDir).invariantSeparatorsPath
 
@@ -72,7 +72,7 @@ class RikkihubGuideSkillTest {
     @Test
     fun `the skill is named and versioned so the app can find it and new features cannot skip it`() {
         val front = SkillFrontmatterParser.parse(File(skillDir, "SKILL.md").readText())
-        assertEquals(CreatorAssistantDefinition.GUIDE_SKILL, front["name"])
+        assertEquals(skillDir.name, front["name"])
         assertTrue("description is required", !front["description"].isNullOrBlank())
         val guide = front["rikkihub-version"].orEmpty().split('.').map { it.toInt() }
         val app = Regex("""versionName = "(\d+)\.(\d+)""").find(File(root, "app/build.gradle.kts").readText())!!
@@ -151,9 +151,10 @@ class RikkihubGuideSkillTest {
     }
 
     @Test
-    fun `only the creator assistant has the guide switched on by default`() {
+    fun `the guide and configuration skills are opt-in without a fixed creator assistant`() {
         assertTrue(Assistant().enabledSkills.isEmpty())
-        assertTrue(Settings().assistants.filterNot { CreatorAssistantDefinition.isCreator(it.id) }.none { CreatorAssistantDefinition.GUIDE_SKILL in it.enabledSkills })
-        assertTrue(CreatorAssistantDefinition.GUIDE_SKILL in CreatorAssistantDefinition.defaultAssistant().enabledSkills)
+        val assistants = Settings().assistants
+        assertTrue(assistants.none { CreatorAssistantDefinition.isCreator(it.id) })
+        assertTrue(assistants.none { skillDir.name in it.enabledSkills || SkillManager.CONFIGURATION in it.enabledSkills })
     }
 }

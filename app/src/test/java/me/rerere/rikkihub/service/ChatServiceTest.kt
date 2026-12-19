@@ -21,7 +21,7 @@ import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkihub.data.ai.GenerationChunk
 import me.rerere.rikkihub.data.ai.tools.shouldUseExternalWebSearch
 import me.rerere.rikkihub.data.board.BoardSettings
-import me.rerere.rikkihub.data.creator.definition.CreatorAssistantDefinition
+import me.rerere.rikkihub.data.files.SkillManager
 import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.data.model.CollaborationConfig
 import me.rerere.rikkihub.data.model.CollaborationMode
@@ -70,15 +70,11 @@ class ChatServiceTest {
     }
 
     @Test
-    fun `creator remains isolated after moving in a configured conversation`() {
+    fun `configuration skill preserves collaboration after moving a configured conversation`() {
         val config = CollaborationConfig(mode = CollaborationMode.TRINE, enabledSpecialistIds = setOf("writer"))
-        val creator = Assistant(id = CreatorAssistantDefinition.ID, collaboration = config)
-        val chat = Conversation(assistantId = creator.id, messageNodes = emptyList(), collaborationOverride = config)
-        val resolved = chat.resolveCollaboration(creator, BoardSettings())
-        assertEquals(CollaborationMode.SOLO, resolved.mode)
-        assertFalse(resolved.mainAware)
-        assertFalse(resolved.autoFollow)
-        assertEquals(emptySet<String>(), resolved.enabledSpecialistIds)
+        val assistant = Assistant(enabledSkills = setOf(SkillManager.CONFIGURATION))
+        val chat = Conversation(assistantId = assistant.id, messageNodes = emptyList(), collaborationOverride = config)
+        assertEquals(config, chat.resolveCollaboration(assistant, BoardSettings()))
     }
 
     @Test

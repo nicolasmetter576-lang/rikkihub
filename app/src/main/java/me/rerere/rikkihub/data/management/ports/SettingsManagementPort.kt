@@ -6,7 +6,9 @@ import kotlinx.serialization.json.JsonObject
 import me.rerere.rikkihub.data.creator.session.CreatorCanonicalizer
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.datastore.SettingsStore
+import me.rerere.rikkihub.data.files.SkillManager
 import me.rerere.rikkihub.data.management.adapters.SettingsCollectionInterpreter
+import me.rerere.rikkihub.data.management.adapters.skills.SkillStoreOp
 import me.rerere.rikkihub.data.management.common.*
 import me.rerere.rikkihub.data.mutation.ExpectedVersions
 import me.rerere.rikkihub.data.mutation.MutationActor
@@ -60,13 +62,16 @@ class SettingsManagementPort(
                             me.rerere.rikkihub.data.management.recovery.SettingsRecoverySnapshots.restore(current, snapshot)
                                 .also { SettingsCollectionInterpreter.checkRemovedModels(current, it) }
                         }
-                        is me.rerere.rikkihub.data.management.adapters.skills.SkillStoreOp.CascadeEnabledSkillsRename ->
+                        is SkillStoreOp.CascadeEnabledSkillsRename -> {
+                            val oldKey = SkillManager.userKey(op.fromName)
+                            val newKey = SkillManager.userKey(op.toName)
                             current.copy(assistants = current.assistants.map { assistant ->
-                                if (op.fromName !in assistant.enabledSkills) assistant
+                                if (oldKey !in assistant.enabledSkills) assistant
                                 else assistant.copy(enabledSkills = assistant.enabledSkills.mapTo(LinkedHashSet()) {
-                                    if (it == op.fromName) op.toName else it
+                                    if (it == oldKey) newKey else it
                                 })
                             })
+                        }
                         else -> SettingsCollectionInterpreter.apply(current, op, authorizedImageUris)
                     }
                 }
@@ -83,7 +88,8 @@ class SettingsManagementPort(
 
     internal suspend fun receiptFor(operationId: String, refs: Set<ObjectRef>): StoreReceipt? {
         val receipt = settingsStore.receiptFor(operationId) ?: return null
-        val tokens = refs.filterNot { it.id.startsWith("collection:") }.mapNotNull { ref ->
+        // Legacy skill renames stored the file reference on their settings step.
+        val tokens = refs.filterNot { it.id.startsWith("collection:") || it.domain == ManagementDomain.USER_SKILL }.mapNotNull { ref ->
             receipt.afterTokens[objectKey(ref)]?.let(MutationToken::decode)?.let {
                 TokenRef(ref, VersionToken(it.epoch, it.generation, it.revision))
             }

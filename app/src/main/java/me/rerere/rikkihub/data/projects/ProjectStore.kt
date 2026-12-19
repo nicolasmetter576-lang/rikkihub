@@ -23,7 +23,6 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.decodeFromStream
 import kotlinx.serialization.json.encodeToStream
 import me.rerere.rikkihub.R
-import me.rerere.rikkihub.data.creator.definition.CreatorAssistantDefinition
 import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.datastore.findModelById
 import me.rerere.rikkihub.data.datastore.getAssistantById
@@ -405,7 +404,7 @@ class ProjectStore(
             val config = settings.settingsFlow.value
             val assignments = drafts.map { item ->
                 val source = requireNotNull(config.getAssistantById(item.assistantId))
-                require(source.enabled && !CreatorAssistantDefinition.isCreator(source.id))
+                require(source.enabled)
                 require(item.modelId == null || config.findModelById(item.modelId) != null)
                 val assistant = if (item.workspaceId == source.workspaceId) source else {
                     source.withWorkspace(item.workspaceId).copy(

@@ -76,7 +76,6 @@ import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.board.WorkAttempt
 import me.rerere.rikkihub.data.board.WorkLedger
-import me.rerere.rikkihub.data.creator.definition.CreatorAssistantDefinition
 import me.rerere.rikkihub.data.board.WorkOperation
 import me.rerere.rikkihub.data.board.WorkStage
 import me.rerere.rikkihub.data.board.WorkTask
@@ -480,7 +479,7 @@ internal fun ColumnScope.TransferDocument(
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     val toaster = LocalToaster.current
-    val assistants = settings.assistants.filter { it.enabled && !CreatorAssistantDefinition.isCreator(it.id) }
+    val assistants = settings.assistants.filter { it.enabled }
     var assistant by remember { mutableStateOf(assistants.find { it.id == settings.assistantId }?.id ?: assistants.firstOrNull()?.id) }
     val selectedAssistant = assistant ?: return Hint(stringResource(R.string.work_empty))
     val chats by remember(assistant) { repository.getConversationsOfAssistant(selectedAssistant) }.collectAsStateWithLifecycle(emptyList())

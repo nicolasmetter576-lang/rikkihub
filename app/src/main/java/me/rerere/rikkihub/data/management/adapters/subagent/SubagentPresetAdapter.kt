@@ -79,7 +79,7 @@ class SubagentPresetAdapter : ManagementDomainAdapter {
     private fun inverse(snap: SubagentReadModel.Snapshot, command: ManagementCommand): SubagentPresetCommand? =
         when (command) {
             is SubagentPresetCommand.PatchLibraryPreset -> snap.libraryPreset(command.presetId)?.let {
-                command.copy(patch = it.beforePatch())
+                command.copy(patch = it.toPresetPatch())
             }
             is SubagentPresetCommand.DeleteLibraryPreset -> snap.libraryPreset(command.presetId)?.let {
                 SubagentPresetCommand.RestoreLibraryPreset(it.id, JsonInstant.encodeToString(it), snap.linkedWorkspaces(it.id))
@@ -90,7 +90,7 @@ class SubagentPresetAdapter : ManagementDomainAdapter {
             is SubagentPresetCommand.ReorderLibrary -> command.copy(orderedPresetIds = snap.libraryPresets.map { it.id })
             is SubagentPresetCommand.PatchLocalPreset ->
                 snap.workspacePresets[command.workspaceId]?.find { it.id == command.presetId }?.let {
-                    command.copy(patch = it.beforePatch())
+                    command.copy(patch = it.toPresetPatch())
                 }
             is SubagentPresetCommand.DeleteLocalPreset ->
                 snap.workspacePresets[command.workspaceId]?.find { it.id == command.presetId }?.let {
@@ -103,13 +103,6 @@ class SubagentPresetAdapter : ManagementDomainAdapter {
             )
             else -> null
         }
-
-    private fun WorkspaceSubagentPreset.beforePatch() = SubagentPresetPatch(
-        name = name, description = description, systemPrompt = systemPrompt, enabled = enabled,
-        modelSelection = modelSelection, modelId = modelId, clearModelId = modelId == null,
-        generationConfig = generationConfig, acceptContext = acceptContext, maxSteps = maxSteps,
-        category = category, capabilities = capabilities,
-    )
 
     override fun needsRecyclePayload(command: ManagementCommand) = command is SubagentPresetCommand
 
@@ -530,3 +523,10 @@ class SubagentPresetAdapter : ManagementDomainAdapter {
             "category=${p.category} capabilities=${p.capabilities} acceptContext=${p.acceptContext}" +
             if (p.legacyWorkspaceAccess) " legacyWorkspaceAccess=true" else ""
 }
+
+internal fun WorkspaceSubagentPreset.toPresetPatch() = SubagentPresetPatch(
+    name = name, description = description, systemPrompt = systemPrompt, enabled = enabled,
+    modelSelection = modelSelection, modelId = modelId, clearModelId = modelId == null,
+    generationConfig = generationConfig, acceptContext = acceptContext, maxSteps = maxSteps,
+    category = category, capabilities = capabilities,
+)

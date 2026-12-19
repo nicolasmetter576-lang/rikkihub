@@ -215,9 +215,11 @@ object ConversationCommandApplier {
             assistantId = assistantId,
             folderId = folderId,
             modeInjectionIds = command.modeInjectionIds?.let {
-                validatedIds(it, context.modeInjectionIds, "mode injection")
+                validatedIds(it, context.modeInjectionIds, "mode injection", current.modeInjectionIds)
             } ?: current.modeInjectionIds,
-            lorebookIds = command.lorebookIds?.let { validatedIds(it, context.lorebookIds, "lorebook") } ?: current.lorebookIds,
+            lorebookIds = command.lorebookIds?.let {
+                validatedIds(it, context.lorebookIds, "lorebook", current.lorebookIds)
+            } ?: current.lorebookIds,
             diceIds = command.diceIds?.let { validatedIds(it, context.diceIds, "dice") } ?: current.diceIds,
             tavernMetadata = command.tavernMetadata?.let {
                 me.rerere.rikkihub.data.ai.tavern.TavernConversationState.mergeMetadata(current.tavernMetadata, it)
@@ -269,9 +271,16 @@ object ConversationCommandApplier {
         return cwd
     }
 
-    private fun validatedIds(ids: Set<String>, known: Set<Uuid>, label: String): Set<Uuid> =
-        ids.map(Uuid::parse).toSet().also { parsed ->
-            require(parsed.size <= 256) { "Too many $label references" }
-            require(known.containsAll(parsed)) { "Unknown $label" }
-        }
+    private fun validatedIds(
+        ids: Set<String>,
+        known: Set<Uuid>,
+        label: String,
+        current: Set<Uuid> = emptySet(),
+    ): Set<Uuid> {
+        val parsed = ids.mapTo(linkedSetOf(), Uuid::parse)
+        val added = parsed - current
+        require(parsed.size <= 256 || added.isEmpty()) { "Too many $label references" }
+        require(known.containsAll(added)) { "Unknown $label" }
+        return parsed
+    }
 }

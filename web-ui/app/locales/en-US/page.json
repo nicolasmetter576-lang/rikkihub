@@ -930,6 +930,7 @@
       "open_compress": "Compress context",
       "pill": "Context usage"
     },
+    "approval_failed": "Could not confirm your decision. Check your connection and retry if the request is still pending.",
     "approval_already_handled": "This approval request was already handled or is no longer pending.",
     "approval_script_changed": "The script content changed before approval; please refresh and review again.",
     "stale": {

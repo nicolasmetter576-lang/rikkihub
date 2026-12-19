@@ -46,6 +46,9 @@ import me.rerere.rikkihub.data.cli.AgyProfileMode
 import me.rerere.rikkihub.data.cli.AgyTranscriptTrace
 import me.rerere.rikkihub.data.cli.CliAgent
 import me.rerere.rikkihub.data.cli.CliPermissionMode
+import me.rerere.rikkihub.data.creator.CreatorAction
+import me.rerere.rikkihub.data.creator.CreatorResult
+import me.rerere.rikkihub.data.creator.CreatorSkillService
 import me.rerere.rikkihub.data.datastore.findModelById
 import me.rerere.rikkihub.data.datastore.getAssistantById
 import me.rerere.rikkihub.data.siwc.SiwcPermit
@@ -133,6 +136,7 @@ fun Route.conversationRoutes(
     filesDir: File? = null,
     filesManager: FilesManager? = null,
     workspaceRepository: WorkspaceRepository? = null,
+    creatorSkill: CreatorSkillService? = null,
 ) {
     suspend fun ApplicationCall.planPermit(id: Uuid): SiwcPermit? {
         val conversation = chatService.getConversationIfLoaded(id) ?: conversationRepo.managedRow(id) ?: return null
@@ -345,7 +349,23 @@ fun Route.conversationRoutes(
             } catch (_: MutationConflictException) {
                 throw ConflictException("Conversation changed")
             }
-            call.respond(HttpStatusCode.NoContent)
+            if (call.request.queryParameters["includeRestore"] == "true") {
+                call.respond(mapOf("generation" to (conversation.generation + 1).toString()))
+            } else {
+                call.respond(HttpStatusCode.NoContent)
+            }
+        }
+
+        post("/{id}/restore") {
+            val id = call.parameters["id"].toUuid("conversation id")
+            val generation = call.receive<JsonObject>()["generation"]?.jsonPrimitive?.longOrNull
+                ?: throw BadRequestException("Missing deleted conversation generation")
+            try {
+                chatService.restoreConversation(id, generation)
+            } catch (_: MutationConflictException) {
+                throw ConflictException("Conversation changed or no longer available")
+            }
+            call.respond(mapOf("status" to "restored"))
         }
 
         // POST /api/conversations/{id}/pin - Toggle pinned status
@@ -367,6 +387,14 @@ fun Route.conversationRoutes(
 
             chatService.generateTitle(uuid, conversation, force = true)
             call.respond(HttpStatusCode.Accepted, mapOf("status" to "accepted"))
+        }
+
+        get("/{id}/title") {
+            val id = call.parameters["id"].toUuid("conversation id")
+            val conversation = conversationRepo.managedRow(id)?.takeIf { it.deletedAt == null }
+                ?: throw NotFoundException("Conversation not found")
+            call.response.header(HttpHeaders.CacheControl, "no-store")
+            call.respond(mapOf("title" to conversation.title))
         }
 
         // POST /api/conversations/{id}/title - Update conversation title
@@ -714,6 +742,36 @@ fun Route.conversationRoutes(
             call.respond(HttpStatusCode.Created, ForkConversationResponse(conversationId = fork.id.toString()))
         }
 
+        if (creatorSkill != null) {
+            fun CreatorResult.forDisplay() = copy(items = items.map { item ->
+                item.copy(diff = item.diff.map { line ->
+                    line.copy(before = null, after = line.after.takeUnless { line.secret })
+                })
+            })
+            route("/{id}/configuration-results") {
+                get {
+                    val id = call.parameters["id"].toUuid("conversation id")
+                    call.response.header(HttpHeaders.CacheControl, "no-store")
+                    call.respond(creatorSkill.results(id).map { it.forDisplay() })
+                }
+                post {
+                    val id = call.parameters["id"].toUuid("conversation id")
+                    val action = call.receive<CreatorAction>()
+                    if (action.conversationId != id.toString()) throw BadRequestException("Conversation mismatch")
+                    val result = try {
+                        creatorSkill.act(action)
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (e: IllegalStateException) {
+                        throw ConflictException(e.message ?: "Change unavailable")
+                    } catch (e: IllegalArgumentException) {
+                        throw BadRequestException("Invalid configuration action")
+                    }
+                    call.respond(result.forDisplay())
+                }
+            }
+        }
+
         // DELETE /api/conversations/{id}/messages/{messageId} - Delete a message
         delete("/{id}/messages/{messageId}") {
             val uuid = call.parameters["id"].toUuid("conversation id")
@@ -753,7 +811,7 @@ fun Route.conversationRoutes(
         post("/{id}/messages/restore/{token}") {
             val uuid = call.parameters["id"].toUuid("conversation id")
             chatService.initializeConversation(uuid)
-            chatService.undoAgyDeletion(uuid, call.parameters["token"].toUuid("deletion id"))
+            chatService.undoMessageDeletion(uuid, call.parameters["token"].toUuid("deletion id"))
             call.respond(HttpStatusCode.OK, mapOf("status" to "restored"))
         }
 

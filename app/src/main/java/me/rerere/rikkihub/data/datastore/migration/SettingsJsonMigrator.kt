@@ -111,6 +111,11 @@ object SettingsJsonMigrator {
                 root["defaultCliPermissionMode"] = JsonPrimitive("ask")
             }
 
+            if ("skillKeyVersion" !in root) {
+                (root["assistants"] as? JsonArray)?.let { root["assistants"] = migrateLegacySkillNames(it) }
+                root["skillKeyVersion"] = JsonPrimitive(1)
+            }
+
             JsonInstant.encodeToString(JsonObject(root))
         }.onFailure {
             Log.e(TAG, "migrate: Failed to migrate settings JSON, using original", it)

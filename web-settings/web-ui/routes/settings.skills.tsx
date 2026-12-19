@@ -1,5 +1,4 @@
 import * as React from "react";
-import { CreatorSkillProvider, CreatorSkillRow } from "~/components/creator-skill";
 
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "react-router";
@@ -20,6 +19,7 @@ import {
 } from "~/components/ui/dialog";
 import { Input } from "~/components/ui/input";
 import { Textarea } from "~/components/ui/textarea";
+import { useSettingsStore } from "~/stores";
 import { extractErrorMessage } from "~/lib/error";
 import { cn } from "~/lib/utils";
 import {
@@ -35,6 +35,7 @@ import {
   invalidSkillDirsQueryKey,
   skillBadges,
   skillDetailHref,
+  skillTitle,
   skillErrorCode,
   skillsApi,
   skillsQueryKey,
@@ -56,11 +57,14 @@ export function skillErrorMessage(t: TFunction, error: unknown, fallback: string
 
 export function SkillBadges({ skill }: { skill: SkillSummary }) {
   const { t } = useTranslation("settings");
+  const enabledByAssistants = useSettingsStore((state) =>
+    state.settings?.assistants.filter((assistant) => assistant.enabledSkills?.includes(skill.name)).length,
+  ) ?? skill.enabledByAssistants;
   return (
     <>
-      {skillBadges(skill).map((badge) => (
+      {skillBadges({ ...skill, enabledByAssistants }).map((badge) => (
         <Badge key={badge} variant={badge === "enabled_by" ? "outline" : "secondary"}>
-          {t(`skills.badge_${badge}`, { count: skill.enabledByAssistants })}
+          {t(`skills.badge_${badge}`, { count: enabledByAssistants })}
         </Badge>
       ))}
     </>
@@ -76,7 +80,7 @@ export function SkillListView({ skills, query }: { skills: SkillSummary[]; query
       </p>
     );
   }
-  const visible = filterSkills(skills, query);
+  const visible = filterSkills(skills, query, t("tool_execution.category_creator"));
   if (visible.length === 0) {
     return (
       <p className="px-1 py-6 text-center text-sm text-muted-foreground">{t("skills.no_match")}</p>
@@ -88,7 +92,7 @@ export function SkillListView({ skills, query }: { skills: SkillSummary[]; query
         <SettingsListCard
           key={skill.name}
           href={skillDetailHref(skill.name)}
-          title={skill.name}
+          title={skillTitle(skill, t("tool_execution.category_creator"))}
           description={skill.description || undefined}
           badges={<SkillBadges skill={skill} />}
         />
@@ -183,7 +187,7 @@ export default function SettingsSkillsPage() {
     try {
       const imported = await importWithOverwriteConfirm(run, confirmOverwrite);
       if (imported === null) return false;
-      toast.success(t("skills.imported", { names: imported.join(", ") }));
+      toast.success(t("skills.imported", { names: imported.map((name) => name.replace(/^user:/, "")).join(", ") }));
       return true;
     } catch (error) {
       toast.error(skillErrorMessage(t, error, t("common.create_failed")));
@@ -271,10 +275,6 @@ export default function SettingsSkillsPage() {
         </Button>
       </div>
 
-      {["rikkihub-creator", t("common:creator_skill.name"), t("common:creator_skill.alias")].some(label =>
-        label.toLowerCase().includes(query.trim().toLowerCase())) && (
-        <CreatorSkillProvider><CreatorSkillRow /></CreatorSkillProvider>
-      )}
       {skills.isPending ? (
         <p className="text-sm text-muted-foreground">{t("common.loading")}</p>
       ) : null}

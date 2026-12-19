@@ -188,49 +188,71 @@ internal fun mergeAssistant(
     localTools: List<LocalToolOption>? = null,
     presentKeys: Set<String>? = null,
     enabledSkills: Set<String>? = null,
+    // PATCH lists only additions in incoming. A null removed means the original full PUT contract.
+    removed: Assistant? = null,
 ): Assistant {
     fun present(key: String) = presentKeys == null || key in presentKeys
+    fun update(key: String) = removed == null || present(key)
+    fun <T> selection(current: Set<T>, added: Set<T>, deleted: Set<T>): Set<T> =
+        if (added.isEmpty() && deleted.isEmpty()) current else (current - deleted) + added
+    fun <T> listSelection(current: List<T>, added: List<T>, deleted: List<T>): List<T> =
+        if (added.isEmpty() && deleted.isEmpty()) current else (current - deleted.toSet()) + (added - current.toSet())
+
     return existing.withWorkspace(if (present("workspaceId")) incoming.workspaceId else existing.workspaceId).copy(
-        localTools = localTools ?: existing.localTools,
-        enabledSkills = enabledSkills ?: existing.enabledSkills,
-        name = incoming.name,
+        localTools = if (removed == null) localTools ?: existing.localTools
+            else listSelection(existing.localTools, localTools.orEmpty(), removed.localTools),
+        enabledSkills = if (removed == null) enabledSkills ?: existing.enabledSkills
+            else selection(existing.enabledSkills, enabledSkills.orEmpty(), removed.enabledSkills),
+        name = if (update("name")) incoming.name else existing.name,
         // 旧版网页不带这个键时保持原样
         enabled = if (present("enabled")) incoming.enabled else existing.enabled,
-        tags = incoming.tags,
+        tags = if (removed == null) incoming.tags
+            else listSelection(existing.tags, incoming.tags, removed.tags),
         chatModelId = if (present("chatModelId")) incoming.chatModelId else existing.chatModelId,
         chatCliEffort = when {
             present("chatCliEffort") -> incoming.chatCliEffort
             present("chatModelId") && incoming.chatModelId != existing.chatModelId -> null
             else -> existing.chatCliEffort
         },
-        temperature = incoming.temperature,
-        topP = incoming.topP,
-        contextMessageLimit = incoming.contextMessageLimit,
-        streamOutput = incoming.streamOutput,
-        reasoningLevel = incoming.reasoningLevel,
-        maxTokens = incoming.maxTokens,
-        messageTemplate = incoming.messageTemplate,
-        allowConversationSystemPrompt = incoming.allowConversationSystemPrompt,
-        allowConversationPromptInjection = incoming.allowConversationPromptInjection,
+        temperature = if (update("temperature")) incoming.temperature else existing.temperature,
+        topP = if (update("topP")) incoming.topP else existing.topP,
+        contextMessageLimit = if (update("contextMessageLimit")) incoming.contextMessageLimit else existing.contextMessageLimit,
+        streamOutput = if (update("streamOutput")) incoming.streamOutput else existing.streamOutput,
+        reasoningLevel = if (update("reasoningLevel")) incoming.reasoningLevel else existing.reasoningLevel,
+        maxTokens = if (update("maxTokens")) incoming.maxTokens else existing.maxTokens,
+        messageTemplate = if (update("messageTemplate")) incoming.messageTemplate else existing.messageTemplate,
+        allowConversationSystemPrompt = if (update("allowConversationSystemPrompt")) incoming.allowConversationSystemPrompt else existing.allowConversationSystemPrompt,
+        allowConversationPromptInjection = if (update("allowConversationPromptInjection")) incoming.allowConversationPromptInjection else existing.allowConversationPromptInjection,
         // 旧版网页不带这个键，不能拿默认值（关）盖掉
         tavernMode = if (present("tavernMode")) incoming.tavernMode else existing.tavernMode,
         enableMessageTitle = if (present("enableMessageTitle")) incoming.enableMessageTitle else existing.enableMessageTitle,
-        mcpServers = incoming.mcpServers,
-        lorebookIds = incoming.lorebookIds,
+        mcpServers = if (removed == null) incoming.mcpServers
+            else selection(existing.mcpServers, incoming.mcpServers, removed.mcpServers),
+        lorebookIds = if (removed == null) incoming.lorebookIds
+            else selection(existing.lorebookIds, incoming.lorebookIds, removed.lorebookIds),
         // 旧版网页不带这个键，不能拿默认值清掉选好的骰子
-        diceIds = if (present("diceIds")) incoming.diceIds else existing.diceIds,
-        quickMessageIds = incoming.quickMessageIds,
-        enableWebSearch = incoming.enableWebSearch,
-        useAssistantAvatar = incoming.useAssistantAvatar,
-        enableMemory = incoming.enableMemory,
-        useGlobalMemory = incoming.useGlobalMemory,
+        diceIds = when {
+            removed != null -> selection(existing.diceIds, incoming.diceIds, removed.diceIds)
+            present("diceIds") -> incoming.diceIds
+            else -> existing.diceIds
+        },
+        quickMessageIds = if (removed == null) incoming.quickMessageIds
+            else selection(existing.quickMessageIds, incoming.quickMessageIds, removed.quickMessageIds),
+        enableWebSearch = if (update("enableWebSearch")) incoming.enableWebSearch else existing.enableWebSearch,
+        useAssistantAvatar = if (update("useAssistantAvatar")) incoming.useAssistantAvatar else existing.useAssistantAvatar,
+        enableMemory = if (update("enableMemory")) incoming.enableMemory else existing.enableMemory,
+        useGlobalMemory = if (update("useGlobalMemory")) incoming.useGlobalMemory else existing.useGlobalMemory,
         // 旧版网页不带这个键，不能拿默认值覆盖用户关掉的设置
         autoConsolidateMemory = if (present("autoConsolidateMemory")) incoming.autoConsolidateMemory else existing.autoConsolidateMemory,
-        enableRecentChatsReference = incoming.enableRecentChatsReference,
-        enableTimeReminder = incoming.enableTimeReminder,
-        timeReminderIntervalMinutes = incoming.timeReminderIntervalMinutes,
+        enableRecentChatsReference = if (update("enableRecentChatsReference")) incoming.enableRecentChatsReference else existing.enableRecentChatsReference,
+        enableTimeReminder = if (update("enableTimeReminder")) incoming.enableTimeReminder else existing.enableTimeReminder,
+        timeReminderIntervalMinutes = if (update("timeReminderIntervalMinutes")) incoming.timeReminderIntervalMinutes else existing.timeReminderIntervalMinutes,
         // 提示词预设和提示词库引用：请求里没有这两个键（旧页面）就保持原样，不拿默认值盖掉
-        libraryEntryIds = if (present("libraryEntryIds")) incoming.libraryEntryIds else existing.libraryEntryIds,
+        libraryEntryIds = when {
+            removed != null -> selection(existing.libraryEntryIds, incoming.libraryEntryIds, removed.libraryEntryIds)
+            present("libraryEntryIds") -> incoming.libraryEntryIds
+            else -> existing.libraryEntryIds
+        },
         promptPreset = if (present("promptPreset")) mergePromptPreset(existing.promptPreset, incoming.promptPreset) else existing.promptPreset,
         // 采样参数：键不在请求里就保持原样（旧页面不带），在则按请求（null = 不发送）
         topK = if (present("topK")) incoming.topK else existing.topK,

@@ -12,13 +12,7 @@ class ReservedAssistantIdException(
     val id: Uuid,
 ) : IllegalStateException("Assistant id $id is reserved and cannot be managed as an ordinary assistant")
 
-/**
- * 保留助手身份登记（2.8.0）。
- *
- * 创造助手是 `Settings.assistants` 的固定成员，可以像普通助手一样被选择和配置；
- * 这里的"普通"只针对**管理链**：创造助手提出的提案不能读取/修改创造助手自身，
- * 也不能管理创造助手的会话（[requireOrdinaryAssistantId] / [sanitizeOrdinaryAssistants]）。
- */
+/** 旧助手已删除，保留其 ID 防止导入或管理操作重新创建它。 */
 class AssistantRegistry {
 
     companion object {

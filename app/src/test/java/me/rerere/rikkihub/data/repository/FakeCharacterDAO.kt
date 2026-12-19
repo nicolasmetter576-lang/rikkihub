@@ -50,9 +50,9 @@ internal class FakeCharacterDAO : CharacterDAO {
         return 1
     }
 
-    override suspend fun delete(id: String): Int {
+    override suspend fun delete(id: String, expectedRevision: Long?): Int {
         val before = rows.value.size
-        rows.value = rows.value.filterNot { it.id == id }
+        rows.value = rows.value.filterNot { it.id == id && (expectedRevision == null || it.revision == expectedRevision) }
         return before - rows.value.size
     }
 

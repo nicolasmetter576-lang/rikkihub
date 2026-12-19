@@ -625,7 +625,6 @@ internal fun InjectionQuickConfigSheet(
                     onDismiss()
                     navController.navigate(Screen.Prompts(tab = tab))
                 },
-                onOpenCreator = onDismiss,
                 onNavigateToSkills = {
                     onDismiss()
                     navController.navigate(Screen.Skills)

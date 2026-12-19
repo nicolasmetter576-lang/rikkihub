@@ -1,4 +1,5 @@
 import api, { ApiError } from "~/services/api";
+import type { AssistantProfile } from "@overlay/types/settings";
 
 /** Same shapes as SkillRoutes.kt. */
 export interface SkillSummary {
@@ -79,9 +80,11 @@ export const skillsApi = {
       { url, overwrite },
       { timeout: 120_000 },
     ),
-  /** Chat-page picker: replaces only this assistant's enabled skills on the server's latest copy. */
-  setAssistantSkills: (assistantId: string, enabledSkills: string[]) =>
-    api.put<unknown>(`assistants/${encodeURIComponent(assistantId)}/skills`, { enabledSkills }),
+  setAssistantSkill: (assistantId: string, name: string, enabled: boolean) =>
+    api.patch<AssistantProfile>(`assistants/${encodeURIComponent(assistantId)}`, {
+      changes: enabled ? { enabledSkills: [name] } : {},
+      removed: enabled ? {} : { enabledSkills: [name] },
+    }),
 };
 
 export function skillDownloadUrl(name: string, path: string): string {
@@ -102,12 +105,18 @@ export function skillBadges(skill: SkillSummary): SkillBadge[] {
   return badges;
 }
 
-export function filterSkills(skills: SkillSummary[], query: string): SkillSummary[] {
+export function skillTitle(skill: Pick<SkillSummary, "name" | "builtin">, configuration: string) {
+  if (!skill.builtin) return skill.name.replace(/^user:/, "");
+  return skill.name === "builtin:rikkihub-creator" ? configuration : skill.name;
+}
+
+export function filterSkills(skills: SkillSummary[], query: string, configuration = ""): SkillSummary[] {
   const needle = query.trim().toLowerCase();
   if (!needle) return skills;
   return skills.filter(
     (skill) =>
-      skill.name.toLowerCase().includes(needle) || skill.description.toLowerCase().includes(needle),
+      skill.name.toLowerCase().includes(needle) || skill.description.toLowerCase().includes(needle) ||
+      skillTitle(skill, configuration).toLowerCase().includes(needle),
   );
 }
 

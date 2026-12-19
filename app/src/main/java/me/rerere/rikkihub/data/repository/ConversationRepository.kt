@@ -52,6 +52,7 @@ import me.rerere.rikkihub.data.files.FileFolders
 import me.rerere.rikkihub.data.files.FilesManager
 import me.rerere.rikkihub.data.model.CollaborationConfig
 import me.rerere.rikkihub.data.model.Conversation
+import me.rerere.rikkihub.data.creator.definition.CreatorAssistantDefinition
 import me.rerere.rikkihub.data.model.Folder
 import me.rerere.rikkihub.data.model.localFileUrls
 import me.rerere.rikkihub.data.model.SubagentPolicy
@@ -77,6 +78,15 @@ class ConversationRepository(
     private val clearFreehand: (String) -> Unit = {},
 ) {
     private val revisions = noBackupDir?.let(::AgyRevisionStore)
+    private val localChatRoot = noBackupDir
+
+    private fun forgetLocalChatData(id: String) {
+        val root = localChatRoot ?: return
+        for (category in listOf("configuration-results", "chat-drafts")) {
+            val folder = root.resolve(category).resolve(id)
+            if (folder.exists()) me.rerere.workspace.WorkspaceSafeDelete.deleteTreeNoFollow(folder)
+        }
+    }
 
     companion object {
         private const val TAG = "ConversationRepository"
@@ -646,6 +656,7 @@ class ConversationRepository(
      * ids). A deleted conversation with that id is replaced by the imported copy; a live one is not.
      */
     suspend fun importConversation(conversation: Conversation) {
+        if (CreatorAssistantDefinition.isCreator(conversation.assistantId)) return
         val id = conversation.id.toString()
         // Grants belong to a live turn. Keep the marker so a same-name external tool cannot claim the call.
         val grantKey = "rk_collaboration_grant"
@@ -695,7 +706,10 @@ class ConversationRepository(
                 if (replaced) replacement = conversationDAO.getConversationByIdIncludingDeleted(id)
             }
             clearFreehand(id)
-            if (replaced) me.rerere.rikkihub.service.ContextJournal.purgeReplacement(id)
+            if (replaced) {
+                me.rerere.rikkihub.service.ContextJournal.purgeReplacement(id)
+                forgetLocalChatData(id)
+            }
         } finally {
             finishBaselineWrite(id, mySeq, committed = false, nextBaseline = null)
         }
@@ -761,6 +775,11 @@ class ConversationRepository(
         if (receipt.phase != "JOINED") return receipt
         val owner = dao.get(receipt.afterToken) ?: return receipt.copy(phase = "DISPATCHING")
         return receipt.copy(phase = owner.phase, afterToken = owner.afterToken)
+    }
+
+    internal suspend fun removeManagementReceipts(operationIds: Set<String>) {
+        val keys = operationIds.flatMap { listOf(it, "mgmt:$it") }
+        keys.chunked(SQL_IN_CHUNK).forEach { database.operationReceiptDao().deleteManagementReceipts(it) }
     }
 
     /** Retention rows for managed upload files a command stopped referencing (never immediate deletion). */
@@ -1323,6 +1342,7 @@ class ConversationRepository(
         }
         if (!database.inTransaction()) {
             me.rerere.rikkihub.service.ContextJournal.purge(expiredIds)
+            expiredIds.forEach(::forgetLocalChatData)
             cleanupCompanionMaterials(expiredIds)
             for (id in expiredIds) clearAgyData(id)
             if (candidateLogs.isNotEmpty()) cleanupOrphanSubagentLogs(candidateLogs)
@@ -1367,6 +1387,7 @@ class ConversationRepository(
         if (!database.inTransaction()) {
             if (conversationDAO.getConversationByIdIncludingDeleted(id) == null) {
                 me.rerere.rikkihub.service.ContextJournal.purge(listOf(id))
+                forgetLocalChatData(id)
                 clearAgyData(id)
             }
             cleanupCompanionMaterials(listOf(id))

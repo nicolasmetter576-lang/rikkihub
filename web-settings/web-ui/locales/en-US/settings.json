@@ -115,7 +115,6 @@
     "disabled_badge": "Disabled",
     "delete_confirm": "Delete assistant \"{{name}}\"? Its conversations and memories will also be removed.",
     "cannot_delete_default": "The default assistant cannot be deleted",
-    "cannot_delete_creator": "The creator cannot be deleted",
     "create_name_placeholder": "Assistant name (optional)",
     "move_up": "Move up",
     "move_down": "Move down",
@@ -218,8 +217,7 @@
       "seed": "0 or more, leave empty to not send",
       "sampling_desc": "Not sent unless filled in (SillyTavern presets bring these). Each service uses only the ones it knows: OpenAI-compatible servers get all of them, Claude only Top K, Gemini Top K, both penalties and the seed.",
       "time_reminder_interval": "At least 1 minute",
-      "message_template": "Default {{ '{{ message }}' }}",
-      "creator_no_workspace": "The creator cannot be bound to a workspace."
+      "message_template": "Default {{ '{{ message }}' }}"
     },
     "memory": {
       "title": "Memory",
@@ -594,7 +592,7 @@
     "category_memory": "Memory",
     "category_conversation": "Conversations",
     "category_skills": "Skills",
-    "category_creator": "Creator"
+    "category_creator": "Configure RikkiHub"
   },
   "skills": {
     "title": "Skills",

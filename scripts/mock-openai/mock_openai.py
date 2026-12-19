@@ -5,11 +5,11 @@ POST /v1/chat/completions (stream or not):
   * If the conversation's last user text contains "[[script:NAME]]", replies follow
     the scripted turn list SCRIPTS[NAME] (tool calls then text), keyed by how many
     assistant tool rounds already happened in the request.
-  * Step args may say "{{provider:NAME}}" / "{{proposal:TEXT}}": the id of a PROVIDER / APPLIED proposal
+  * Step args may say "{{provider:NAME}}" / "{{proposal:TEXT}}": the id of a PROVIDER / applied change
     found in an earlier creator tool result of the same request (creator_provider_* scripts).
   * "[[mock:auth_echo_401]]" in the last user text: HTTP 401 whose message quotes the Authorization header.
-  * "[[probe:creator]]" replies with the creator tool names sent and whether a
-    <creator_proposal_updates> note with an APPLIED result was in the request.
+  * "[[probe:creator]]" replies with the available configuration tools and how many
+    applied changes were reported in the tool results.
   * A 推敲 (tuiqiao) prompt ("需要推敲的原文：") gets N JSON lines rewriting the selection
     (N from "只输出 N 行"; markup kept). Put "[[tuiqiao:broken]]" in the document to get
     candidates with the Markdown markers stripped, "[[tuiqiao:plain]]" for plain lines,
@@ -360,15 +360,17 @@ SCRIPTS = {
     "mermaid": [
         {"text": "Diagram:\n\n```mermaid\ngraph TD\n    A[Start] --> B{Check}\n    B -->|yes| C[Export]\n    B -->|no| D[Retry]\n```\n"},
     ],
-    # creator: list quick messages, then propose creating one, then finish
+    # creator: list quick messages, then create and bind one for the current assistant
     "creator_create_qm": [
         {"tool": "creator_list_objects", "args": {"kind": "QUICK_MESSAGE"}},
         {"tool": "creator_preview_change", "args": {"operations": [
             {"kind": "QUICK_MESSAGE", "command": "Create",
-             "params": {"fields": {"title": "Mock greeting", "content": "Hello from the creator smoke test"}}}]}},
-        {"text": "I proposed creating the quick message. Please review and approve it."},
+             "params": {"fields": {"title": "Mock greeting", "content": "Hello from the creator smoke test"}}},
+            {"kind": "QUICK_MESSAGE", "command": "Bind", "targetId": "$0",
+             "params": {"assistantId": "current"}}]}},
+        {"text": "Greeting request finished."},
     ],
-    # creator: look up a format, then propose two Settings changes in one call (one combined proposal)
+    # creator: look up a format, then make two independent settings changes in one call
     "creator_batch": [
         {"tool": "creator_describe", "args": {"kind": "MODE_INJECTION"}},
         {"tool": "creator_preview_change", "args": {"operations": [
@@ -377,9 +379,9 @@ SCRIPTS = {
             {"kind": "MODE_INJECTION", "command": "Create",
              "params": {"fields": {"name": "Mock batch mode", "content": "Be brief.",
                                    "libraryAnchor": "AFTER_SYSTEM", "role": "USER"}}}]}},
-        {"text": "I proposed both changes. Please review and approve them."},
+        {"text": "Batch request finished."},
     ],
-    # creator: a lorebook with bulk entries, a global regex script and tavern settings in one proposal
+    # creator: a lorebook with bulk entries, a global regex script and tavern settings in one call
     "creator_native_book": [
         {"tool": "creator_describe", "args": {"kind": "LOREBOOK_ENTRY"}},
         {"tool": "creator_preview_change", "args": {"operations": [
@@ -392,7 +394,7 @@ SCRIPTS = {
                 "scriptName": "Mock cat to dog", "findRegex": "/cat/g", "replaceString": "dog", "placement": [2], "markdownOnly": True}}},
             {"kind": "TAVERN_SETTINGS", "command": "Patch", "targetId": "tavern", "params": {"fields": {
                 "worldInfo": {"world_info_depth": 5}, "authorsNote": {"prompt": "Keep it light.", "depth": 2}}}}]}},
-        {"text": "I proposed the lorebook, its entries, the regex script and the settings. Please review and approve."},
+        {"text": "Lorebook, regex and settings request finished."},
     ],
     # creator: search and read what the previous script created
     "creator_native_read": [
@@ -410,7 +412,7 @@ SCRIPTS = {
                 "personality": "calm, dry", "scenario": "{{char}} is waiting for {{user}} at the pier.",
                 "first_mes": "Climb aboard, {{user}}.", "tags": ["mock", "boat"], "alternate_greetings": ["Mind the rope."],
                 "depth_prompt": {"prompt": "[{{char}} checks the horizon.]", "depth": 2, "role": "system"}}}}]}},
-        {"text": "I proposed the character. Please review and approve it."},
+        {"text": "Character request finished."},
     ],
     "creator_character_patch": [
         {"tool": "creator_list_objects", "args": {"kind": "CHARACTER", "filter": "pilot"}},
@@ -418,9 +420,9 @@ SCRIPTS = {
         {"tool": "creator_preview_change", "args": {"operations": [
             {"kind": "CHARACTER", "command": "Patch", "targetId": "{{character:Mock Pilot}}", "params": {"fields": {
                 "personality": "calm, dry, a little superstitious", "fav": True}}}]}},
-        {"text": "I proposed the change. Please review and approve it."},
+        {"text": "Character update finished."},
     ],
-    # creator: create a provider pointing back at this mock, plus its model, in one proposal
+    # creator: create a provider pointing back at this mock, plus its model, in one call
     "creator_provider": [
         {"tool": "creator_describe", "args": {"kind": "PROVIDER"}},
         {"tool": "creator_preview_change", "args": {"operations": [
@@ -429,12 +431,13 @@ SCRIPTS = {
                 "apiKey": "sk-mock-relay-key-123456", "customHeaders": [{"name": "X-Mock", "value": "hdr-secret-1"}]}}},
             {"kind": "MODEL_DEFINITION", "command": "Create", "params": {"providerId": "$0", "fields": {
                 "modelId": "mock-chat", "displayName": "Mock relay chat", "abilities": ["TOOL"]}}}]}},
-        {"text": "I proposed the Mock relay provider with one model. Please approve it."},
+        {"text": "Provider and model request finished."},
     ],
-    # creator (after approval): find the provider, send a test message, read it back
+    # creator: find the provider, list models, explicitly send one test message and read it back
     "creator_provider_test": [
         {"tool": "creator_list_objects", "args": {"kind": "PROVIDER", "filter": "Mock relay"}},
-        {"tool": "creator_test_provider", "args": {"providerId": "{{provider:Mock relay}}", "message": "ping from creator", "listModels": True}},
+        {"tool": "creator_test_provider", "args": {"providerId": "{{provider:Mock relay}}", "listModels": True}},
+        {"tool": "creator_test_provider", "args": {"providerId": "{{provider:Mock relay}}", "message": "ping from creator", "explicitRequest": True}},
         {"tool": "creator_read_object", "args": {"kind": "PROVIDER", "id": "{{provider:Mock relay}}"}},
         {"text": "Tested the Mock relay provider."},
     ],
@@ -444,19 +447,19 @@ SCRIPTS = {
         {"tool": "creator_preview_change", "args": {"operations": [
             {"kind": "PROVIDER", "command": "Patch", "targetId": "{{provider:Mock relay}}", "params": {"fields": {
                 "name": "Mock relay 2", "apiKey": "sk-mock-relay-key-NEW-789", "customHeaders": [{"name": "X-Mock"}]}}}]}},
-        {"text": "I proposed the new key. Please approve it."},
+        {"text": "Key update finished."},
     ],
-    # creator: undo the applied key change (a new proposal the user approves)
+    # creator: undo the applied key change
     "creator_provider_undo": [
         {"tool": "creator_get_change_status", "args": {}},
         {"tool": "creator_propose_undo", "args": {"proposalId": "{{proposal:Mock relay 2}}"}},
-        {"text": "I proposed undoing the key change."},
+        {"text": "Undo request finished."},
     ],
     # creator: a test the server rejects (its error quotes the key, which must come back masked), then a delete
     "creator_provider_fail": [
         {"tool": "creator_list_objects", "args": {"kind": "PROVIDER", "filter": "Mock relay"}},
         {"tool": "creator_test_provider", "args": {"providerId": "{{provider:Mock relay}}", "model": "mock-chat",
-                                                   "message": "[[mock:auth_echo_401]]"}},
+                                                   "message": "[[mock:auth_echo_401]]", "explicitRequest": True}},
         {"tool": "creator_preview_change", "args": {"operations": [
             {"kind": "PROVIDER", "command": "Delete", "targetId": "{{provider:Mock relay}}"}]}},
         {"text": "Tried to delete it."},
@@ -679,10 +682,29 @@ def zaizao_reply(messages):
     return reply
 
 
+def tool_results(messages):
+    for message in reversed(messages):
+        if message.get("role") != "tool":
+            continue
+        try:
+            result = json.loads(_message_text(message))
+        except ValueError:
+            continue
+        if isinstance(result, dict):
+            yield result
+
+
+def applied_changes(messages):
+    for result in tool_results(messages):
+        for item in result.get("items") or []:
+            if isinstance(item, dict) and item.get("status") == "applied" and item.get("proposalId"):
+                yield item
+
+
 def resolve_refs(step, messages):
     """In step args: "{{provider:NAME}}" -> id of the first PROVIDER whose title starts with NAME in an earlier
-    creator_list_objects result; "{{proposal:TEXT}}" -> id of the first APPLIED proposal whose summary contains
-    TEXT in an earlier creator_get_change_status list."""
+    creator_list_objects result; "{{proposal:TEXT}}" -> id of the most recent applied change with TEXT
+    in its title, reported by creator_get_change_status or creator_preview_change."""
     if step.get("book_branch_path"):
         for message in reversed(messages):
             if message.get("role") == "user":
@@ -696,43 +718,27 @@ def resolve_refs(step, messages):
                     return {**step, "args": {**step["args"], "path": match[1]}}
         return {"text": "book_contents 没有返回平行稿路径。"}
 
-    def results():
-        for m in messages:
-            if m.get("role") != "tool":
-                continue
-            try:
-                yield json.loads(m.get("content") or "")
-            except (TypeError, ValueError):
-                continue
-    def provider_id(name):
-        for result in results():
-            for item in result.get("items", []) if isinstance(result, dict) else []:
-                if item.get("kind") == "PROVIDER" and item.get("title", "").startswith(name):
-                    return item["id"]
+    def object_id(kind, name):
+        for result in tool_results(messages):
+            if result.get("kind") == kind:
+                for item in result["items"]:
+                    if item["title"].startswith(name):
+                        return item["id"]
         return "missing-" + name
-    def character_id(name):
-        for result in results():
-            for item in result.get("items", []) if isinstance(result, dict) else []:
-                if item.get("kind") == "CHARACTER" and item.get("title", "").startswith(name):
-                    return item["id"]
-        return "missing-" + name
-    def proposal_id(text):
-        for result in results():
-            for item in result if isinstance(result, list) else []:
-                if item.get("status") == "APPLIED" and text in item.get("summary", ""):
-                    return item["proposalId"]
-        return "missing-" + text
+
     def walk(v):
         if isinstance(v, dict):
             return {k: walk(x) for k, x in v.items()}
         if isinstance(v, list):
             return [walk(x) for x in v]
         if isinstance(v, str) and v.startswith("{{provider:") and v.endswith("}}"):
-            return provider_id(v[len("{{provider:"):-2])
+            return object_id("PROVIDER", v[len("{{provider:"):-2])
         if isinstance(v, str) and v.startswith("{{character:") and v.endswith("}}"):
-            return character_id(v[len("{{character:"):-2])
+            return object_id("CHARACTER", v[len("{{character:"):-2])
         if isinstance(v, str) and v.startswith("{{proposal:") and v.endswith("}}"):
-            return proposal_id(v[len("{{proposal:"):-2])
+            title = v[len("{{proposal:"):-2]
+            return next((item["proposalId"] for item in applied_changes(messages) if title in item["title"]),
+                        "missing-" + title)
         return v
     return walk(step) if "args" in step else step
 
@@ -1320,15 +1326,9 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(401, {"error": {"message": f"invalid key: {self.headers.get('Authorization')}",
                                               "type": "invalid_request_error"}})
         if step is None and "[[probe:creator]]" in text:
-            # Reports what the app sent: the creator tool names and whether a proposal update note arrived.
             names = sorted(t.get("function", {}).get("name", "") for t in req.get("tools", []))
-            def content(m):
-                c = m.get("content")
-                return c if isinstance(c, str) else " ".join(p.get("text", "") for p in (c or []) if isinstance(p, dict))
-            notes = [content(m) for m in messages if m.get("role") == "user"
-                     and content(m).lstrip().startswith("<creator_proposal_updates>")]
-            updates = "present" if any("APPLIED" in n for n in notes) else "absent"
-            step = {"text": f"probe tools={','.join(n for n in names if n.startswith('creator_'))}; updates={updates}"}
+            applied = {item["proposalId"] for item in applied_changes(messages)}
+            step = {"text": f"probe tools={','.join(n for n in names if n.startswith('creator_'))}; applied={len(applied)}"}
         if step is None:
             step = compress_reply(messages, text)
         if step is None and "[[overflow]]" in text and not any(

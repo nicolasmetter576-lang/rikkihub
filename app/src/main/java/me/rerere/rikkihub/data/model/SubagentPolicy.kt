@@ -4,7 +4,6 @@ import kotlinx.serialization.Serializable
 import me.rerere.rikkihub.data.ai.tools.BuiltinToolIds
 import me.rerere.rikkihub.data.ai.tools.SpecialistCapability
 import me.rerere.rikkihub.data.ai.tools.resolveWorkspaceToolApproval
-import me.rerere.rikkihub.data.creator.definition.CreatorAssistantDefinition
 import me.rerere.rikkihub.data.db.entity.WorkspaceEntity
 import me.rerere.rikkihub.utils.JsonInstant
 
@@ -101,14 +100,12 @@ private fun Conversation.legacyGenericEnabled(assistant: Assistant, mode: Collab
 }
 
 internal fun Conversation.specialistDispatch(assistant: Assistant): Boolean {
-    if (CreatorAssistantDefinition.isCreator(assistantId) || CreatorAssistantDefinition.isCreator(assistant.id)) return false
     val mode = dispatchMode(assistant)
     return subagents.specialistOverride(mode) ?: assistant.subagents.specialistOverride(mode) ?:
         !legacySoloRestricted(assistant)
 }
 
 fun Conversation.allowsGenericSubagent(assistant: Assistant): Boolean {
-    if (CreatorAssistantDefinition.isCreator(assistantId) || CreatorAssistantDefinition.isCreator(assistant.id)) return false
     if (dispatchMode(assistant) == CollaborationMode.TRINE) return false
     return assistant.subagents.genericToolEnabled ?: CollaborationMode.entries.all { legacyGenericEnabled(assistant, it) }
 }

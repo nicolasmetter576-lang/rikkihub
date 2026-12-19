@@ -109,6 +109,7 @@ class RikkihubApp : Application(), SingletonImageLoader.Factory {
         ComposeFoundationFlags.isSmartSelectionEnabled = false
         // 「记录请求」开关（默认开启）在任何网络请求之前恢复用户的选择
         me.rerere.rikkihub.data.ai.RequestLoggingPreference.restore(this)
+        DatabaseUtil.setCursorWindowSize(32 * 1024 * 1024)
         // Restore files and settings before eager Koin singletons or workers can access them.
         try {
             val restored = runBlocking(Dispatchers.IO) {
@@ -127,15 +128,13 @@ class RikkihubApp : Application(), SingletonImageLoader.Factory {
             workManagerFactory()
             modules(appModule, viewModelModule, dataSourceModule, repositoryModule)
         }
+        startManagementRecovery()
         me.rerere.rikkihub.service.ContextMaintenance.install(this, get<AppScope>())
         ModelRegistry.installCatalog(get<ModelsDevUpdater>()::loadInitial)
         // Pending restore is installed before Koin or this asynchronous package prewarm.
         prewarmBuiltinSkills()
         this.createNotificationChannel()
         get<AssistiveKeepAliveCoordinator>()
-
-        // set cursor window size to 32MB
-        DatabaseUtil.setCursorWindowSize(32 * 1024 * 1024)
 
         // install crash handler
         CrashHandler.install(this)
@@ -201,12 +200,6 @@ class RikkihubApp : Application(), SingletonImageLoader.Factory {
         // 间隔/上限重算、上下文复核）；幂等。保活任务只在真实请求开始侧建立，进程死即全停。
         startClaudeLife()
 
-        // 管理链启动屏障：先同步恢复持久 fence 并安装普通写准入，再异步撤销旧批准/对账回执。
-        startManagementRecovery()
-
-        // 2.7.x 独立创造会话 → 普通会话（一次性；失败保留旧文件下次重试）
-        migrateCreatorTranscript()
-
         // Increment launch count
         incrementLaunchCount()
 
@@ -236,16 +229,6 @@ class RikkihubApp : Application(), SingletonImageLoader.Factory {
         }
     }
 
-    private fun migrateCreatorTranscript() {
-        get<AppScope>().launch(Dispatchers.IO) {
-            runCatching {
-                get<me.rerere.rikkihub.data.creator.storage.CreatorTranscriptMigration>().migrate()
-            }.onFailure {
-                Log.e(TAG, "migrateCreatorTranscript failed", it)
-            }
-        }
-    }
-
     private fun startManagementRecovery() {
         val runtime = get<me.rerere.rikkihub.data.management.runtime.ManagementRuntime>()
         try {
@@ -255,11 +238,16 @@ class RikkihubApp : Application(), SingletonImageLoader.Factory {
             Log.e(TAG, "Management fence restore failed", failure)
         }
         get<AppScope>().launch(Dispatchers.IO) {
+            // 旧专属库及面板均独立于管理链。绝不能清空共享的 management 目录。
+            for (name in listOf("creator_skill", "creator_vault")) {
+                val dir = File(noBackupFilesDir, name)
+                if (dir.exists() && !dir.deleteRecursively()) Log.w(TAG, "Legacy data cleanup incomplete: $name")
+            }
             try {
                 runtime.ensureStarted()
-                // The mutation base is open only once fences are restored and every
-                // interrupted proposal has been reconciled from the stores' receipts.
-                me.rerere.rikkihub.data.management.runtime.ManagementReadiness.mutationBaseAccepted = true
+                if (File(noBackupFilesDir, "configuration-results").isDirectory) {
+                    get<me.rerere.rikkihub.data.creator.CreatorSkillService>().recover()
+                }
                 runCatching {
                     me.rerere.rikkihub.data.db.StorageMaintenanceCoordinator.runPostRecoveryPruners(getKoin())
                 }.onFailure {
@@ -582,7 +570,7 @@ class RikkihubApp : Application(), SingletonImageLoader.Factory {
                             delay(10_000L)
                             runCatching {
                                 me.rerere.rikkihub.data.db.StorageMaintenanceCoordinator
-                                    .runPassiveWalCheckpoint(this@RikkihubApp, getKoin())
+                                    .runPassiveWalCheckpoint(getKoin())
                             }.onFailure {
                                 if (it is kotlinx.coroutines.CancellationException) throw it
                                 Log.w(TAG, "Passive WAL checkpoint failed", it)

@@ -1,5 +1,8 @@
 package me.rerere.rikkihub.ui.pages.chat
 
+import android.app.Application
+import android.util.AtomicFile
+import android.util.Log
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -26,6 +29,10 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
 import androidx.compose.runtime.snapshotFlow
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
@@ -33,6 +40,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkihub.AppScope
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.RouteActivity
 import me.rerere.rikkihub.ui.context.LocalASRState
@@ -44,6 +52,9 @@ import me.rerere.rikkihub.data.model.CollaborationMode
 import me.rerere.rikkihub.data.model.Conversation
 import me.rerere.rikkihub.data.repository.ConversationRepository
 import me.rerere.rikkihub.ui.hooks.ChatInputState
+import me.rerere.rikkihub.utils.JsonInstant
+import me.rerere.workspace.WorkspaceSafeDelete
+import java.io.File
 import kotlin.uuid.Uuid
 
 internal suspend fun FilesManager.maintainDraftLeases(attachments: () -> List<String>) {
@@ -72,7 +83,12 @@ internal suspend fun FilesManager.maintainDraftLeases(attachments: () -> List<St
 internal val Conversation.draftOwner get() = ChatDraft.Owner(id, assistantId, generation)
 
 internal class ChatDraft(scope: CoroutineScope, val owner: Owner) {
+    @Serializable
     data class Owner(val id: Uuid, val assistant: Uuid, val generation: Long)
+    @Serializable
+    data class Saved(val owner: Owner, val input: ChatInputState.Draft, val blank: Conversation?)
+
+    var saved: Saved? = null
     var deleted = false
     val main = ChatInputState()
 
@@ -119,16 +135,57 @@ internal class ChatDraft(scope: CoroutineScope, val owner: Owner) {
         ?: material.instructions.take(64)
 }
 
-// One per Activity. No ChatVM, Activity, saved-state Bundle, or live conversation subscription is retained here.
+// In-memory editors and companion drafts remain scoped to their Activity.
 internal class ChatDraftStore(
     private val files: FilesManager,
     repository: ConversationRepository,
+    application: Application,
+    private val appScope: AppScope,
 ) : ViewModel() {
+    private companion object {
+        // A new Activity can open the same chat while the last one is still flushing its draft.
+        val disk = Dispatchers.IO.limitedParallelism(1)
+    }
+
+    private val directory = application.noBackupFilesDir.resolve("chat-drafts")
     private val open = mutableStateMapOf<ChatDraft.Owner, ChatDraft>()
     private val kept = mutableStateMapOf<ChatDraft.Owner, ChatDraft>()
     private val role = mutableSetOf<ChatDraft.Owner>()
-    var retain = false
     var requestedAssistant: Pair<Uuid, Uuid>? = null
+
+    private fun file(owner: ChatDraft.Owner): File =
+        directory.resolve("${owner.id}/${owner.assistant}.${owner.generation}.json")
+
+    private val restored = viewModelScope.async {
+        val saved = withContext(disk) {
+            directory.listFiles().orEmpty().flatMap { chat ->
+                chat.listFiles { f -> f.extension == "json" }.orEmpty().mapNotNull { source ->
+                    try {
+                        val bytes = AtomicFile(source).readFully()
+                        JsonInstant.decodeFromString<ChatDraft.Saved>(bytes.decodeToString())
+                            .takeIf { file(it.owner) == source }
+                    } catch (e: Exception) {
+                        Log.w("ChatDraft", "Could not read a draft: ${e.javaClass.simpleName}")
+                        null
+                    }
+                }
+            }
+        }
+        if (saved.isEmpty()) return@async
+        val rows = repository.getActiveConversationSummaries(saved.map { it.owner.id.toString() })
+        for (entry in saved) {
+            val key = entry.owner
+            val row = rows[key.id.toString()]
+            if (row == null && (entry.blank == null || repository.isSoftDeleted(key.id))) continue
+            if (row != null && row.generation != key.generation) continue
+            if (key in open || key in kept) continue
+            kept[key] = ChatDraft(viewModelScope, key).apply {
+                main.restoreDraft(entry.input)
+                if (row == null) blank = entry.blank?.copy(newConversation = true, generation = key.generation)
+                this.saved = entry
+            }
+        }
+    }
 
     init {
         viewModelScope.launch {
@@ -136,6 +193,7 @@ internal class ChatDraftStore(
                 kept.keys.removeAll { it.id == id }
                 role.removeAll { it.id == id }
                 open.values.filter { it.owner.id == id }.forEach { it.deleted = true }
+                appScope.launch(disk) { WorkspaceSafeDelete.deleteTreeNoFollow(directory.resolve(id.toString())) }
             }
         }
         viewModelScope.launch {
@@ -148,13 +206,19 @@ internal class ChatDraftStore(
         }
     }
 
+    suspend fun prepare(id: Uuid): Conversation? {
+        restored.await()
+        return unsent(id)
+    }
+
     fun unsent(id: Uuid): Conversation? = kept.values.firstNotNullOfOrNull { it.blank?.takeIf { chat -> chat.id == id } }
 
     fun acquire(chat: Conversation): ChatDraft {
         val key = chat.draftOwner
-        return open.getOrPut(key) { kept.remove(key) ?: ChatDraft(viewModelScope, key) }.also {
-            it.owners++
-            it.blank = null
+        return open.getOrPut(key) { kept.remove(key) ?: ChatDraft(viewModelScope, key) }.also { draft ->
+            draft.owners++
+            draft.blank = null
+            draft.main.onDraftCleared = { persist(draft, null) }
         }
     }
 
@@ -162,7 +226,8 @@ internal class ChatDraftStore(
         val key = draft.owner
         if (--draft.owners > 0) return
         open.remove(key)
-        if ((!retain && draft.historyEdit == null) || draft.deleted || key.generation != chat.generation) return
+        if (draft.deleted || key.generation != chat.generation) return
+        save(chat, draft)
         if (companion) role.add(key) else role.remove(key)
         if (!draft.hasContent()) return
         draft.blank = chat.takeIf { it.newConversation && it.revision == 0L && it.draftOwner == key }
@@ -170,6 +235,46 @@ internal class ChatDraftStore(
         draft.material.addition = null
         draft.material.prepared = null
         kept[key] = draft
+    }
+
+    fun save(chat: Conversation, draft: ChatDraft) {
+        if (draft.main.isEditing() || draft.owner.generation != chat.generation || chat.deletedAt != null) return
+        val owner = draft.owner
+        val next = draft.main.draftValue()?.let { input ->
+            val blank = chat.takeIf { it.newConversation && it.revision == 0L && it.draftOwner == owner }
+            ChatDraft.Saved(owner, input, blank)
+        }
+        persist(draft, next)
+    }
+
+    private fun persist(draft: ChatDraft, next: ChatDraft.Saved?) {
+        if (draft.deleted || draft.saved == next) return
+        val previous = draft.saved
+        draft.saved = next
+        appScope.launch(disk) {
+            val target = AtomicFile(file(draft.owner))
+            try {
+                if (next == null) {
+                    target.delete()
+                    target.baseFile.parentFile?.delete()
+                } else {
+                    val bytes = JsonInstant.encodeToString(next).encodeToByteArray()
+                    val output = target.startWrite()
+                    try {
+                        output.write(bytes)
+                        target.finishWrite(output)
+                    } catch (e: Exception) {
+                        target.failWrite(output)
+                        throw e
+                    }
+                }
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main.immediate) {
+                    if (draft.saved === next) draft.saved = previous
+                }
+                Log.w("ChatDraft", "Could not save a draft: ${e.javaClass.simpleName}")
+            }
+        }
     }
 
     fun showingCompanion(chat: Conversation) = chat.draftOwner in role

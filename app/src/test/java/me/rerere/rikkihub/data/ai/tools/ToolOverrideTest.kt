@@ -80,6 +80,18 @@ class ToolOverrideTest {
             BuiltinToolIds.ASK_USER,
             resolveBuiltinToolId(BuiltinToolIds.ASK_USER, overrides),
         )
+
+        val conflict = mapOf(
+            dummyTool.name to ToolOverride(name = " creator_preview_change "),
+            BuiltinToolIds.ASK_USER to ToolOverride(name = dummyTool.name),
+            BuiltinToolIds.GET_TIME_INFO to ToolOverride(name = "creator_notes"),
+        )
+        val emitted = dummyTool.applyBuiltinOverride(conflict).name
+        assertEquals("eval_javascript_2", emitted)
+        assertEquals(dummyTool.name, resolveBuiltinToolId(emitted, conflict))
+        assertEquals(BuiltinToolIds.ASK_USER, resolveBuiltinToolId(dummyTool.name, conflict))
+        assertEquals(BuiltinToolIds.GET_TIME_INFO, resolveBuiltinToolId("creator_notes", conflict))
+        assertEquals(BuiltinToolIds.CREATOR_PREVIEW_CHANGE, resolveBuiltinToolId("creator_preview_change", conflict))
     }
 
     @Test

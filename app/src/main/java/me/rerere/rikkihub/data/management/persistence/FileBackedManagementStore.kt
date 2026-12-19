@@ -19,19 +19,17 @@ import me.rerere.rikkihub.data.management.recovery.RecyclePayloadMeta
 import me.rerere.rikkihub.data.management.recovery.RecycleStore
 import me.rerere.rikkihub.utils.JsonInstant
 import java.io.File
+import java.nio.file.Files
 import kotlin.io.encoding.Base64
 
 /**
- * `filesDir/creator_management/` 聚合后端。
- *
- * 持久化独立于 Vault（Vault 缺失/损坏也能重建 fence）；
- * 目录整体由 `CreatorBackupScope` 类排除出普通备份（mutation 接线时消费）。
+ * `noBackupFilesDir/management/` 聚合后端。
  *
  * 布局：proposals/、journal/、audit/、participation/、fences/、recycle/。
  * 全部原子写（tmp+force+rename）或 append+force；读容忍尾部截断。
  */
 class FileBackedManagementStore(
-    rootDir: File,
+    private val rootDir: File,
     private val cipher: PayloadCipher = NoopPayloadCipher(),
     private val nowMillis: () -> Long = System::currentTimeMillis,
 ) : ManagementProposalStore, ManagementJournal, ManagementAuditLog,
@@ -63,23 +61,24 @@ class FileBackedManagementStore(
         return File(proposalsDir, "$proposalId.json")
     }
 
-    // The new panel retains full review text. Keep legacy JSON readable without rewriting older proposals.
+    // Keep existing encrypted skill envelopes and the older plain JSON readable during migration.
     private suspend fun writeProposal(proposal: Proposal) {
         val file = proposalFile(proposal.proposalId)
-        if (proposal.runId?.startsWith("skill:") != true) {
-            io.writeAtomic(file, Proposal.serializer(), proposal)
-            return
+        val prefix = when {
+            proposal.runId?.startsWith("config:") == true -> "config:1:"
+            proposal.runId?.startsWith("skill:") == true -> "skill:1:"
+            else -> return io.writeAtomic(file, Proposal.serializer(), proposal)
         }
         check(cipher.available) { "Encrypted review storage unavailable" }
         val bytes = cipher.encrypt(JsonInstant.encodeToString(proposal).encodeToByteArray())
-        io.writeAtomicText(file, "skill:1:" + Base64.encode(bytes))
+        io.writeAtomicText(file, prefix + Base64.encode(bytes))
     }
 
     private suspend fun readProposal(file: File): Proposal? = withContext(Dispatchers.IO) {
         if (!file.isFile) return@withContext null
         val text = file.readText()
-        val decoded = if (text.startsWith("skill:1:")) {
-            cipher.decrypt(Base64.decode(text.removePrefix("skill:1:"))).decodeToString()
+        val decoded = if (text.startsWith("skill:1:") || text.startsWith("config:1:")) {
+            cipher.decrypt(Base64.decode(text.substringAfter(":1:"))).decodeToString()
         } else text
         JsonInstant.decodeFromString<Proposal>(decoded).also { require(it.proposalId == file.nameWithoutExtension) }
     }
@@ -103,6 +102,33 @@ class FileBackedManagementStore(
     override suspend fun deleteProposal(proposalId: String) {
         proposalMutex.withLock { proposalFile(proposalId).delete() }
     }
+
+    /** 仅在启动对账后使用。提案最后删，中断后仍能按原归属核对并继续清理。 */
+    internal suspend fun removeRetiredRecords(proposalIds: Set<String>, operationIds: Set<String>, extraPayloads: List<String>) =
+        withContext(Dispatchers.IO) {
+            val hashes = operationIds.mapTo(hashSetOf()) { sha256Hex(it) }
+            val payloads = proposalIds + extraPayloads + hashes.map { "settings-$it" }
+            recycleMutex.withLock {
+                for (key in payloads) {
+                    Files.deleteIfExists(recycleMetaFile(key).toPath())
+                    Files.deleteIfExists(recycleBodyFile(key).toPath())
+                }
+            }
+            participationMutex.withLock {
+                for (hash in hashes) {
+                    for (kind in StoreKind.entries) Files.deleteIfExists(File(participationDir, "${kind.name}-$hash.json").toPath())
+                    Files.deleteIfExists(File(rootDir, "receipts/files/$hash.json").toPath())
+                    Files.deleteIfExists(File(rootDir, "receipts/board_assets/$hash.json").toPath())
+                }
+            }
+            journalLedger.rewrite { it.proposalId !in proposalIds }
+            auditCapacityMutex.withLock {
+                cachedAuditCount = auditLedger.rewrite { it.proposalId !in proposalIds }
+            }
+            proposalMutex.withLock {
+                for (id in proposalIds) Files.deleteIfExists(proposalFile(id).toPath())
+            }
+        }
 
     /** 锁内读-改-写（状态机转移需要原子比较当前状态）。 */
     override suspend fun updateProposal(

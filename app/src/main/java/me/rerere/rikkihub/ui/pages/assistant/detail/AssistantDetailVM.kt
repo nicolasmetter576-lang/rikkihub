@@ -207,18 +207,20 @@ class AssistantDetailVM(
         // 写入必须活到 VM 销毁之后（CommitOnDoneTextField 在 onDispose 提交）。
         // 页面提交的是整份助手：以页面读取时的助手为基线算出这次改了哪些字段，只把这些
         // 字段写到最新的助手上。快速输入时基线可能落后于最新值，按字段合并不会冲突丢字，
-        // 也不会把别处（网页端、创造助手）刚改的其他字段改回旧值。
+        // 也不会把别处（网页端、配置技能）刚改的其他字段改回旧值。
         // 文件清理只在提交成功后、且无其他引用时进行。
+        val old = this.assistant.value
+        if (old.id != assistant.id || old == assistant) return
         appScope.launch {
-            val base = settingsStore.settingsFlow.value
-            if (base.init) return@launch
-            val old = base.assistants.find { it.id == assistant.id } ?: return@launch
-            if (old == assistant) return@launch
             var replaced: Pair<Assistant, Assistant>? = null
             val committed = settingsStore.tryUpdate { latest ->
                 val current = latest.assistants.find { it.id == assistant.id } ?: return@tryUpdate latest
                 val merged = mergeObjectEdits(Assistant.serializer(), old, assistant, current)
-                    .let { it.copy(collaboration = current.collaboration, subagents = current.withWorkspace(it.workspaceId).subagents) }
+                    .let { it.copy(
+                        enabledSkills = current.enabledSkills,
+                        collaboration = current.collaboration,
+                        subagents = current.withWorkspace(it.workspaceId).subagents,
+                    ) }
                 replaced = current to merged
                 latest.copy(assistants = latest.assistants.map { if (it.id == assistant.id) merged else it })
             }

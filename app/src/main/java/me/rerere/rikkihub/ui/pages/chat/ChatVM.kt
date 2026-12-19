@@ -16,6 +16,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.core.net.toUri
@@ -24,6 +25,8 @@ import androidx.lifecycle.viewModelScope
 import com.google.firebase.analytics.FirebaseAnalytics
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -112,7 +115,6 @@ class ChatVM internal constructor(
     var chatListInitialized by mutableStateOf(false) // 聊天列表是否已经滚动到底部
 
     private var currentDraft by mutableStateOf<ChatDraft?>(null)
-    private var keepDraftOnCliSwitch = false
     internal val ready get() = currentDraft != null
     internal val draft get() = currentDraft!!
     internal var showingCompanion = false
@@ -202,8 +204,12 @@ class ChatVM internal constructor(
         viewModelScope.launch {
             val requested = drafts.requestedAssistant?.takeIf { it.first == _conversationId }
             if (requested != null) drafts.requestedAssistant = null
-            chatService.prepareChat(_conversationId, characterId, requested?.second, drafts.unsent(_conversationId))
-            conversation.map { it.draftOwner }.distinctUntilChanged().collect {
+            val unsent = drafts.prepare(_conversationId)?.takeIf { saved ->
+                (requested == null || requested.second == saved.assistantId) &&
+                    settingsStore.settingsSnapshot().getAssistantById(saved.assistantId) != null
+            }
+            chatService.prepareChat(_conversationId, characterId, requested?.second, unsent)
+            conversation.map { it.draftOwner }.distinctUntilChanged().collectLatest {
                 val chat = conversation.value
                 currentDraft?.let { prior ->
                     promptPolisher.cancel()
@@ -214,6 +220,10 @@ class ChatVM internal constructor(
                 showingCompanion = drafts.showingCompanion(chat)
                 promptPolisher = polisherFor(next.main)
                 currentDraft = next
+                snapshotFlow { next.main.draftValue() }.collectLatest { value ->
+                    if (value != null) delay(250)
+                    drafts.save(conversation.value, next)
+                }
             }
         }
     }
@@ -235,13 +245,7 @@ class ChatVM internal constructor(
         voiceSession.stop()
         currentDraft?.let {
             promptPolisher.cancel()
-            val previous = drafts.retain
-            try {
-                drafts.retain = previous || keepDraftOnCliSwitch
-                drafts.release(conversation.value, it, showingCompanion)
-            } finally {
-                drafts.retain = previous
-            }
+            drafts.release(conversation.value, it, showingCompanion)
         }
         super.onCleared()
         // 移除对话引用
@@ -391,7 +395,9 @@ class ChatVM internal constructor(
         val failure = when (error) {
             is ConversationBusyException -> IllegalStateException(context.getString(R.string.history_edit_busy), error)
             is me.rerere.rikkihub.data.mutation.MutationConflictException ->
-                if (error.message == context.getString(R.string.agy_revision_unavailable)) error
+                if (error.message == context.getString(R.string.agy_revision_unavailable) ||
+                    error.message == context.getString(R.string.history_restore_expired)
+                ) error
                 else IllegalStateException(context.getString(R.string.history_edit_changed), error)
             else -> error
         }
@@ -661,7 +667,7 @@ class ChatVM internal constructor(
                 if (undo != null) onUndo?.invoke {
                     viewModelScope.launch {
                         try {
-                            chatService.undoAgyDeletion(id, undo)
+                            chatService.undoMessageDeletion(id, undo)
                         } catch (e: CancellationException) {
                             throw e
                         } catch (e: Exception) {
@@ -924,7 +930,6 @@ class ChatVM internal constructor(
             return null
         }
         val newId = Uuid.random()
-        keepDraftOnCliSwitch = true
         drafts.requestedAssistant = newId to current.assistantId
         val usesShared = assistant?.workspaceId == null
         chatService.prepareNewCliConversation(newId, agentId?.let {

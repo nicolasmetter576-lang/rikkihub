@@ -3,6 +3,7 @@ package me.rerere.rikkihub.data.ai.tools
 import kotlinx.serialization.Serializable
 import me.rerere.ai.core.Tool
 import me.rerere.common.prompt.PromptTexts
+import me.rerere.rikkihub.data.creator.definition.CreatorToolNamespace
 import me.rerere.rikkihub.utils.toLocalString
 import java.time.LocalDate
 import java.time.OffsetDateTime
@@ -205,10 +206,11 @@ fun resolveBuiltinToolId(
     name: String,
     overrides: Map<String, ToolOverride> = emptyMap(),
 ): String {
-    if (name in BuiltinToolCatalog.ids) return name
-    overrides.entries.firstOrNull { it.value.name == name && BuiltinToolCatalog[it.key]?.resolvedName(overrides) == name }
-        ?.let { return it.key }
-    return name
+    if (overrides.isEmpty() || BuiltinToolCatalog[name]?.resolvedName(overrides) == name) return name
+    return overrides.entries.firstOrNull { (key, value) ->
+        val alias = value.name?.trim() ?: return@firstOrNull false
+        (alias == name || CreatorToolNamespace.isCreatorWireName(alias)) && BuiltinToolCatalog[key]?.resolvedName(overrides) == name
+    }?.key ?: name
 }
 
 /** Stable local fingerprint of request-build overrides, not request contents or provider wire. */

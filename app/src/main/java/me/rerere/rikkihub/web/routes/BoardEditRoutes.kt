@@ -28,7 +28,6 @@ import me.rerere.rikkihub.data.board.BoardRevisionSource
 import me.rerere.rikkihub.data.board.boardContentHash
 import me.rerere.rikkihub.data.board.editableFields
 import me.rerere.rikkihub.data.board.expandUserOpsWithOrphanCleanup
-import me.rerere.rikkihub.data.creator.definition.CreatorAssistantDefinition
 import me.rerere.rikkihub.data.model.Conversation
 import me.rerere.rikkihub.data.repository.BoardRepository
 import me.rerere.rikkihub.data.repository.BoardView
@@ -63,7 +62,7 @@ internal class WebBoardAccess(private val chat: ChatService, private val convers
         chat.getConversationIfLoaded(id) ?: conversations.getConversationById(id, seedBaseline = false)
 
     suspend fun read(id: Uuid): WebBoardSource {
-        val conversation = loadConversation(id)?.takeUnless { CreatorAssistantDefinition.isCreator(it.assistantId) }
+        val conversation = loadConversation(id)
             ?: throw NotFoundException("Conversation not found")
         val path = conversation.currentMessages.map { it.id.toString() }
         val view = repository.getView(id.toString(), conversation.assistantId.toString(), path)

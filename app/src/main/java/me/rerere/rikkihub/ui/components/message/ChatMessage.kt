@@ -114,7 +114,6 @@ import me.rerere.rikkihub.data.ai.qubagu.qubaguRecords
 import me.rerere.rikkihub.data.ai.tavern.ActivationRecord
 import me.rerere.rikkihub.data.ai.tavern.TavernRegexes
 import me.rerere.rikkihub.data.ai.tavern.TavernRuntime
-import me.rerere.rikkihub.ui.components.creator.LocalCreatorSkill
 import me.rerere.rikkihub.ui.context.LocalToaster
 import me.rerere.rikkihub.Screen
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -205,6 +204,7 @@ fun ChatMessage(
     onRegenerate: () -> Unit,
     onEdit: () -> Unit,
     onShare: () -> Unit,
+    onQuote: ((String) -> Boolean)? = null,
     onDelete: () -> Unit,
     onUpdate: (MessageNode) -> Unit,
     isFavorite: Boolean = false,
@@ -422,21 +422,20 @@ fun ChatMessage(
     if (selectingReply && tablet != null) ReplySelection(tablet, message, assistant) { selectingReply = false }
     val scope = rememberCoroutineScope()
     if (showActionsSheet) {
-        val creator = LocalCreatorSkill.current
         val runtime = koinInject<TavernRuntime>()
         val depth = LocalMessageDepthFromEnd.current
         val character = LocalActiveCharacter.current
         val currentSettings = LocalSettings.current
         val toaster = LocalToaster.current
         ChatMessageActionsSheet(
-            onConfigure = if (creator != null && !loading && creator.conversationId == conversationId?.toString()) ({
+            onQuote = if (onQuote != null && !loading) ({
                 scope.launch {
                     val scripts = TavernRegexes(runtime)
                     val text = message.parts.filterIsInstance<UIMessagePart.Text>().map { part ->
                         scripts.display(message.displayTextOf(part), message.role, depth, currentSettings, assistant, character = character)
                     }.filter { it.isNotBlank() }.joinToString("\n\n")
                     if (text.isBlank()) toaster.show(context.getString(R.string.no_text_content_to_copy))
-                    else creator.open(quote = text)
+                    else onQuote(text)
                 }
             }) else null,
             onWriteSelection = if (writable) ({ selectingReply = true }) else null,
@@ -519,6 +518,7 @@ fun ChatMessage(
     if (showSelectCopySheet) {
         ChatMessageCopySheet(
             message = message,
+            onQuote = onQuote,
             onDismissRequest = {
                 showSelectCopySheet = false
             }

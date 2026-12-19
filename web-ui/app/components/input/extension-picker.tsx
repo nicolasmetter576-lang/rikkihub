@@ -1,14 +1,12 @@
 import { AppearanceIcon } from "~/components/appearance-icon";
 import * as React from "react";
 
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation } from "@tanstack/react-query";
 import { LoaderCircle, PackageIcon } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Link } from "react-router";
 
 import { useCurrentAssistant } from "~/hooks/use-current-assistant";
-import { CreatorSkillContext } from "~/hooks/use-creator-skill";
-import { CreatorSkillRow } from "~/components/creator-skill";
 import { usePickerPopover } from "~/hooks/use-picker-popover";
 import { getDisplayName } from "~/lib/display";
 import { extractErrorMessage } from "~/lib/error";
@@ -20,7 +18,8 @@ import type { ConversationDto } from "~/types";
 import { Button } from "~/components/ui/button";
 import { Checkbox } from "~/components/ui/checkbox";
 import { Popover, PopoverContent, PopoverTitle, PopoverTrigger } from "~/components/ui/popover";
-import { skillsApi, skillsQueryKey, toggleSkillName } from "@overlay/lib/skills";
+import { skillTitle } from "@overlay/lib/skills";
+import { useAssistantSkills } from "~/hooks/use-assistant-skills";
 import { entryDepth, entryPlacement, isUuid, libraryAnchor, libraryEnabled } from "@overlay/lib/tavern";
 import { diceEnabled, dicePosition, diceRoll, formatRoll } from "@overlay/lib/dice";
 import type { Dice } from "@overlay/types/settings";
@@ -30,6 +29,7 @@ import { PickerErrorAlert } from "./picker-error-alert";
 
 export interface ExtensionPickerButtonProps {
   disabled?: boolean;
+  isGenerating?: boolean;
   isCliSession?: boolean;
   className?: string;
   conversationId?: string | null;
@@ -118,6 +118,7 @@ const EMPTY_ID_LIST: string[] = [];
 
 export function ExtensionPickerButton({
   disabled = false,
+  isGenerating = false,
   isCliSession = false,
   className,
   conversationId = null,
@@ -129,8 +130,6 @@ export function ExtensionPickerButton({
 }: ExtensionPickerButtonProps) {
   const { t } = useTranslation("input");
   const { settings, currentAssistant: fallback } = useCurrentAssistant();
-  const creator = React.useContext(CreatorSkillContext);
-  const activity = creator?.status?.enabled ? creator.activity : null;
   const currentAssistant = conversationId ? settings?.assistants.find(item => item.id === assistantId) : fallback;
   const draftModeInjectionIds = useChatInputStore(
     React.useCallback(
@@ -159,20 +158,7 @@ export function ExtensionPickerButton({
 
   const canUse = Boolean(settings && currentAssistant && !disabled);
   const { error, setError, popoverProps } = usePickerPopover(canUse);
-  const queryClient = useQueryClient();
-  // Skills live on disk, not in settings; the list refreshes on focus like the settings page.
-  const skillsQuery = useQuery({
-    queryKey: skillsQueryKey,
-    queryFn: skillsApi.list,
-    enabled: Boolean(settings && currentAssistant),
-    staleTime: 30_000,
-  });
-  const skills = skillsQuery.data ?? [];
-  const skillNameSet = React.useMemo(() => new Set(skills.map((skill) => skill.name)), [skills]);
-  const selectedSkillNames = React.useMemo(
-    () => safeStringArray(currentAssistant?.enabledSkills).filter((name) => skillNameSet.has(name)),
-    [currentAssistant?.enabledSkills, skillNameSet],
-  );
+  const { skills = [], selected: selectedSkillNames, toggle } = useAssistantSkills(currentAssistant);
 
   const modeInjections = React.useMemo(
     () => getLibraryItems(settings?.promptLibrary),
@@ -285,28 +271,7 @@ export function ExtensionPickerButton({
     onSuccess: () => setError(null),
   });
 
-  const updateSkillsMutation = useMutation({
-    mutationFn: ({
-      assistantId,
-      enabledSkills,
-    }: {
-      assistantId: string;
-      enabledSkills: string[];
-      key: string;
-    }) => skillsApi.setAssistantSkills(assistantId, enabledSkills),
-    onError: (updateError) => {
-      setError(extractErrorMessage(updateError, t("injection.skills_update_failed")));
-    },
-    onSuccess: () => {
-      setError(null);
-      void queryClient.invalidateQueries({ queryKey: skillsQueryKey, exact: true });
-    },
-  });
-
-  const isUpdating =
-    updateAssistantExtensionsMutation.isPending ||
-    updateConversationInjectionsMutation.isPending ||
-    updateSkillsMutation.isPending;
+  const isUpdating = updateAssistantExtensionsMutation.isPending || updateConversationInjectionsMutation.isPending;
 
   /** The prompt library entries, lorebooks and dice the chat uses: the conversation's own selection, or the assistant's. */
   const updatePromptInjections = React.useCallback(
@@ -383,15 +348,6 @@ export function ExtensionPickerButton({
     [canUse, currentAssistant, dice, diceIdSet, selectedDiceIds, updatePromptInjections],
   );
 
-  const handleToggleSkill = (name: string, checked: boolean) => {
-    if (!canUse || !currentAssistant) return;
-    updateSkillsMutation.mutate({
-      assistantId: currentAssistant.id,
-      enabledSkills: toggleSkillName(selectedSkillNames, skillNameSet, name, checked),
-      key: `skill:${name}`,
-    });
-  };
-
   return (
     <Popover open={popoverProps.open} onOpenChange={open => {
       if (open) setActiveTab("skills");
@@ -400,18 +356,18 @@ export function ExtensionPickerButton({
       <PopoverTrigger asChild>
         <Button
           type="button"
-          aria-label={activity ? `${t("injection.title")} · ${t(`common:creator_skill.state.${activity}`)}` : t("injection.title")}
+          aria-label={t("injection.title")}
           title={t("injection.title")}
           variant="ghost"
           size="sm"
           disabled={!canUse || isUpdating}
           className={cn(
             "group/extensions h-8 rounded-full px-2 text-muted-foreground hover:text-foreground motion-reduce:transition-none",
-            (selectedCount > 0 || activity) && "text-primary hover:bg-primary/10",
+            selectedCount > 0 && "text-primary hover:bg-primary/10",
             className,
           )}
         >
-          {isUpdating || activity === "running" ? (
+          {isUpdating ? (
             <LoaderCircle className="size-4 animate-spin motion-reduce:animate-none" />
           ) : (
             <AppearanceIcon slot="tool/box" fallback={PackageIcon}
@@ -471,15 +427,11 @@ export function ExtensionPickerButton({
           </div>
 
           <div ref={tabContent} className="max-h-64 overflow-y-auto">
-            {currentTab === "skills" && <CreatorSkillRow onOpen={() => popoverProps.onOpenChange(false)} />}
             {currentTab === "skills" ? (
               skills.length > 0 ? (
                 <div className="space-y-2">
                   {skills.map((skill) => {
                     const checked = selectedSkillNames.includes(skill.name);
-                    const switching =
-                      updateSkillsMutation.isPending &&
-                      updateSkillsMutation.variables?.key === `skill:${skill.name}`;
 
                     return (
                       <label
@@ -489,19 +441,16 @@ export function ExtensionPickerButton({
                           checked && "bg-primary/5",
                         )}
                       >
-                        {switching ? (
-                          <LoaderCircle className="size-4 animate-spin" />
-                        ) : (
-                          <Checkbox
-                            checked={checked}
-                            disabled={disabled || isUpdating}
-                            onCheckedChange={(nextChecked) => {
-                              handleToggleSkill(skill.name, Boolean(nextChecked));
-                            }}
-                          />
-                        )}
+                        <Checkbox
+                          checked={checked}
+                          disabled={disabled}
+                          onCheckedChange={(nextChecked) => toggle(skill.name, nextChecked === true)}
+                        />
                         <div className="min-w-0">
-                          <div className="truncate text-sm font-medium">{skill.name}</div>
+                          <div className="truncate text-sm font-medium">
+                            {skill.builtin && <span className="mr-1 text-xs text-muted-foreground">{t("settings:skills.badge_builtin")}</span>}
+                            {skillTitle(skill, t("settings:tool_execution.category_creator"))}
+                          </div>
                           {skill.description ? (
                             <div className="text-muted-foreground mt-0.5 line-clamp-1 text-xs">
                               {skill.description}
@@ -553,7 +502,7 @@ export function ExtensionPickerButton({
                         ) : (
                           <Checkbox
                             checked={checked}
-                            disabled={disabled || isUpdating}
+                            disabled={disabled || isGenerating || isUpdating}
                             onCheckedChange={(nextChecked) => {
                               handleToggleModeInjection(item.id, Boolean(nextChecked));
                             }}
@@ -607,7 +556,7 @@ export function ExtensionPickerButton({
                         ) : (
                           <Checkbox
                             checked={checked}
-                            disabled={disabled || isUpdating}
+                            disabled={disabled || isGenerating || isUpdating}
                             onCheckedChange={(nextChecked) => {
                               handleToggleDice(item.id, Boolean(nextChecked));
                             }}
@@ -658,7 +607,7 @@ export function ExtensionPickerButton({
                       ) : (
                         <Checkbox
                           checked={checked}
-                          disabled={disabled || isUpdating}
+                          disabled={disabled || isGenerating || isUpdating}
                           onCheckedChange={(nextChecked) => {
                             handleToggleLorebook(item.id, Boolean(nextChecked));
                           }}

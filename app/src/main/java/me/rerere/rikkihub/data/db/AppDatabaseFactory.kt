@@ -9,6 +9,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import me.rerere.rikkihub.data.creator.storage.removeLegacyCreatorData
 import me.rerere.rikkihub.data.db.fts.SimpleDictManager
 import me.rerere.rikkihub.data.db.fts.createMessageFtsTables
 import me.rerere.rikkihub.data.db.migrations.Migration_6_7
@@ -80,6 +81,8 @@ internal object AppDatabaseFactory {
                         }
                     }
                     createMessageFtsTables(db)
+                    // 首次后台开库时还会处理旧版本已暂存的备份。首条业务查询不会看到旧会话。
+                    db.removeLegacyCreatorData()
                 }
             })
         }

@@ -4,6 +4,9 @@ import me.rerere.rikkihub.ui.theme.Appearance
 import me.rerere.rikkihub.ui.theme.fromStorage
 import me.rerere.rikkihub.data.ai.ProviderSpendLimit
 import android.content.Context
+import kotlinx.coroutines.currentCoroutineContext
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
 import android.util.Log
 import androidx.datastore.core.CorruptionException
 import androidx.datastore.core.DataStore
@@ -75,15 +78,13 @@ import me.rerere.rikkihub.data.assistive.AssistiveBallConfig
 import me.rerere.rikkihub.data.cli.CliAgentDefaultConfig
 import me.rerere.rikkihub.data.cli.CliPermissionMode
 import me.rerere.rikkihub.data.datastore.migration.PreferenceStoreV10Migration
+import me.rerere.rikkihub.data.datastore.migration.PreferenceStoreV11Migration
 import me.rerere.rikkihub.data.datastore.migration.PreferenceStoreV9Migration
-import me.rerere.rikkihub.data.datastore.migration.PreferenceStoreV8Migration
 import me.rerere.rikkihub.data.model.AssistantPresets
 import me.rerere.rikkihub.data.model.LibraryEntryMeta
 import me.rerere.rikkihub.data.model.PromptEntrySerializer
 import me.rerere.rikkihub.data.model.TavernSettings
-import me.rerere.rikkihub.data.model.mainPromptText
 import me.rerere.rikkihub.data.model.withLibraryMeta
-import me.rerere.rikkihub.data.model.withMainPromptText
 import me.rerere.tavern.core.PromptRole
 import me.rerere.tavern.prompt.PromptEntry
 import me.rerere.rikkihub.data.mutation.ExpectedVersions
@@ -167,9 +168,9 @@ private val Context.settingsStore by preferencesDataStore(
             PreferenceStoreV5Migration(),
             PreferenceStoreV6Migration(),
             PreferenceStoreV7Migration(context),
-            PreferenceStoreV8Migration(),
             PreferenceStoreV9Migration(),
             PreferenceStoreV10Migration(),
+            PreferenceStoreV11Migration(),
         )
     }
 )
@@ -382,7 +383,7 @@ class SettingsStore private constructor(
         // Uses the same DataStore singleton without starting settings flows or requiring Koin.
         internal suspend fun restoreBeforeInitialization(context: Context, settings: Settings) {
             require(!settings.init) { "Cannot restore uninitialized settings" }
-            persistSettings(context.settingsStore, settings)
+            persistSettings(context.settingsStore, settings.withAssistantDefaults())
         }
 
         private suspend fun persistSettings(
@@ -749,9 +750,6 @@ class SettingsStore private constructor(
         return ledger.seed(normalized) != ledger
     }
 
-    internal var hadCreatorAssistant: Boolean = false
-        private set
-
     /** Normalization and legacy baseline publication happen before any consumer. */
     private suspend fun ensureInitialized() {
         if (initialized) { mutationRuntime.ensureReady(); return }
@@ -759,7 +757,6 @@ class SettingsStore private constructor(
             if (initialized) return@withLock
             mutationRuntime.ensureReady()
             val prefs = dataStore.data.withSettingsReadRetry().first()
-            hadCreatorAssistant = prefs[ASSISTANTS]?.contains(CreatorAssistantDefinition.ID.toString()) == true
             launchCounter.ensureSeeded { prefs[LAUNCH_COUNT] }
             if (needsBootstrapWrite(prefs)) {
                 updateMutex.withLock {
@@ -830,6 +827,14 @@ class SettingsStore private constructor(
         }
     }
 
+    // Capture generated IDs and normalized fields from the exact edit that will publish the receipt.
+    internal class BeforeCommit(
+        val operationId: String,
+        val capture: suspend (Settings, Settings) -> Unit,
+    ) : AbstractCoroutineContextElement(Key) {
+        companion object Key : CoroutineContext.Key<BeforeCommit>
+    }
+
     /**
      * The receipt is committed INSIDE the DataStore edit. A lost reply or a crash
      * after the edit cannot re-apply the operation. Fingerprints bind stable IDs
@@ -860,6 +865,7 @@ class SettingsStore private constructor(
     ): MutationOutcome {
         require(operationId.isNotBlank() && operationId.length <= 512)
         ensureInitialized()
+        val hook = currentCoroutineContext()[BeforeCommit]?.takeIf { it.operationId == operationId }
         var outcome = MutationOutcome.APPLIED
         updateMutex.withLock {
             var publication: Settings? = null
@@ -880,9 +886,6 @@ class SettingsStore private constructor(
                     .stamped(ledger, epoch)
                 val proposed = block(base).let { if (replaceAll) it else it.reconcileCliEfforts(base) }
                 require(!proposed.init) { "Cannot update dummy settings" }
-                require(proposed.toolOverrides.values.none { it.name?.startsWith("creator_") == true }) {
-                    "Reserved tool namespace is unavailable"
-                }
                 PromptTemplateCodec.check(proposed.promptTemplates, PromptRegistry.data)?.let {
                     throw IllegalArgumentException(it)
                 }
@@ -893,7 +896,7 @@ class SettingsStore private constructor(
                     val beforeIds = base.assistants.map { it.id }.toSet()
                     (base.deletedAssistantIds + (beforeIds - afterIds) + proposed.deletedAssistantIds) - afterIds
                 }
-                val next = proposed.copy(deletedAssistantIds = deleted - CreatorAssistantDefinition.ID)
+                val next = proposed.copy(deletedAssistantIds = deleted)
                     .withDefaultBackfill().normalizedForPersistence().copy(readRevision = -1, readEpoch = -1)
                 val cleanBase = base.copy(readRevision = -1, readEpoch = -1)
                 cleanBaseRef = cleanBase
@@ -914,6 +917,7 @@ class SettingsStore private constructor(
                 }.associateWith { nextLedger.collections[it] ?: 0L }
                 val committed = SettingsOperationReceipt(operationId, requestFingerprint,
                     System.currentTimeMillis(), epoch, afterTokens, changedCollections)
+                hook?.capture(cleanBase, next)
                 persistSettingsIn(preferences, next, cleanBase)
                 preferences[SETTINGS_MUTATION_LEDGER] = JsonInstant.encodeToString(
                     nextLedger.copy(receipts = retainedReceipts(ledger.receipts, committed, actor, requestFingerprint)))
@@ -980,6 +984,19 @@ class SettingsStore private constructor(
     internal suspend fun receiptFor(operationId: String): SettingsOperationReceipt? {
         ensureInitialized()
         return readLedger(dataStore.data.first()).receipts[operationId]
+    }
+
+    internal suspend fun removeManagementReceipts(operationIds: Set<String>) {
+        ensureInitialized()
+        updateMutex.withLock {
+            dataStore.edit { preferences ->
+                val ledger = readLedger(preferences)
+                val retained = ledger.receipts - operationIds
+                if (retained.size != ledger.receipts.size) {
+                    preferences[SETTINGS_MUTATION_LEDGER] = JsonInstant.encodeToString(ledger.copy(receipts = retained))
+                }
+            }
+        }
     }
 
     /**
@@ -1228,7 +1245,7 @@ class SettingsStore private constructor(
     }
 
     private fun Settings.withDefaultBackfill(): Settings {
-        val it = this
+        val it = withAssistantDefaults()
         val baseProviders = it.providers.ifEmpty { DEFAULT_PROVIDERS }
         val missingProviders = DEFAULT_PROVIDERS.filter { defaultProvider ->
             baseProviders.none { existing -> existing.id == defaultProvider.id }
@@ -1240,14 +1257,6 @@ class SettingsStore private constructor(
         }
         val providers = combinedProviders.mapPreservingIdentity(::backfillBuiltInProviderMeta)
 
-        val missingAssistants = DEFAULT_ASSISTANTS.filterNot { default -> default.id in this.deletedAssistantIds }
-            .filter { defaultAssistant -> it.assistants.none { existing -> existing.id == defaultAssistant.id } }
-        val assistants = if (missingAssistants.isEmpty()) {
-            it.assistants
-        } else {
-            it.assistants + missingAssistants.map { d -> d.copy() }
-        }
-
         val baseTtsProviders = it.ttsProviders.ifEmpty { DEFAULT_TTS_PROVIDERS }
         val missingTtsProviders = DEFAULT_TTS_PROVIDERS.filter { defaultTTSProvider ->
             baseTtsProviders.none { provider -> provider.id == defaultTTSProvider.id }
@@ -1258,40 +1267,12 @@ class SettingsStore private constructor(
             baseTtsProviders + missingTtsProviders.map { d -> d.copyProvider() }
         }
 
-        val backfilled = if (providers === it.providers && assistants === it.assistants && ttsProviders === it.ttsProviders) {
+        return if (providers === it.providers && ttsProviders === it.ttsProviders) {
             it
         } else {
-            it.copy(
-                providers = providers,
-                assistants = assistants,
-                ttsProviders = ttsProviders,
-            )
+            it.copy(providers = providers, ttsProviders = ttsProviders)
         }
-        return backfilled.withCreatorAssistant()
     }
-
-    /**
-     * 创造助手不可删除：缺失即补回列表首位（不看 deletedAssistantIds）。
-     * 系统提示词仍是某个旧版默认文本（用户没改过）时换成当前默认；改过的保持不动。
-     */
-    private fun Settings.withCreatorAssistant(): Settings =
-        if (assistants.any { CreatorAssistantDefinition.isCreator(it.id) }) {
-            val upgraded = assistants.mapPreservingIdentity { assistant ->
-                if (!CreatorAssistantDefinition.isCreator(assistant.id)) return@mapPreservingIdentity assistant
-                // 只有还是单个 main 条目（用户没拆开排版过）才按旧默认文本整体替换
-                val onlyMain = assistant.promptPreset.layout().entries.count { it.marker != true && it.identifier != "jailbreak" } <= 1
-                if (!onlyMain) {
-                    assistant
-                } else {
-                    val currentMain = assistant.mainPromptText
-                    val nextMain = CreatorAssistantDefinition.upgradedSystemPrompt(currentMain)
-                    if (nextMain == currentMain) assistant else assistant.withMainPromptText(nextMain)
-                }
-            }
-            if (upgraded === assistants) this else copy(assistants = upgraded)
-        } else {
-            copy(assistants = listOf(CreatorAssistantDefinition.defaultAssistant()) + assistants)
-        }
 
     private fun Settings.normalizedForPersistence(): Settings {
         val settings = this
@@ -1364,18 +1345,12 @@ class SettingsStore private constructor(
         val assistants = settings.assistants
             .distinctByPreservingIdentity { it.id }
             .mapPreservingIdentity { assistant ->
-                // 创造助手不能绑定工作区或启用协作（App/Web/导入/恢复统一兜底）
-                val creator = CreatorAssistantDefinition.isCreator(assistant.id)
-                val workspaceId = if (creator) null else assistant.workspaceId
-                val collaboration = if (creator) null else assistant.collaboration
                 val mcpServers = assistant.mcpServers.retainAllPreservingIdentity(validMcpServerIds)
                 val libraryEntryIds = assistant.libraryEntryIds.retainAllPreservingIdentity(validLibraryEntryIds)
                 val lorebookIds = assistant.lorebookIds.retainAllPreservingIdentity(validLorebookIds)
                 val quickMessageIds = assistant.quickMessageIds.retainAllPreservingIdentity(validQuickMessageIds)
                 val diceIds = assistant.diceIds.retainAllPreservingIdentity(validDiceIds)
-                if (workspaceId == assistant.workspaceId &&
-                    collaboration === assistant.collaboration &&
-                    mcpServers === assistant.mcpServers &&
+                if (mcpServers === assistant.mcpServers &&
                     libraryEntryIds === assistant.libraryEntryIds &&
                     lorebookIds === assistant.lorebookIds &&
                     quickMessageIds === assistant.quickMessageIds &&
@@ -1384,8 +1359,6 @@ class SettingsStore private constructor(
                     assistant
                 } else {
                     assistant.copy(
-                        workspaceId = workspaceId,
-                        collaboration = collaboration,
                         mcpServers = mcpServers,
                         libraryEntryIds = libraryEntryIds,
                         lorebookIds = lorebookIds,
@@ -1515,7 +1488,6 @@ class SettingsStore private constructor(
         config: CollaborationConfig?,
         expectedSource: Assistant? = null,
     ) {
-        require(!CreatorAssistantDefinition.isCreator(assistantId)) { "Collaboration unavailable for creator" }
         mutate { current ->
             val latest = requireNotNull(current.getAssistantById(assistantId)) { "Unknown assistant" }
             if (expectedSource != null && latest.collaboration != expectedSource.collaboration) {
@@ -1718,6 +1690,11 @@ data class Settings(
     val cliHistoryPrompt: CliHistoryPrompt = CliHistoryPrompt(),
     val sponsorAlertDismissedAt: Int = 0,
 ) {
+    // 备份暂存和最终安装都要读 settings.json，记录技能名已转换，避免再次添加 user:。
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    @kotlinx.serialization.EncodeDefault
+    private val skillKeyVersion: Int = 1
+
     companion object {
         const val SHARED_CLI_WORKSPACE_AUTO = "auto"
 
@@ -1991,12 +1968,27 @@ fun Settings.getCurrentChatModel(): Model? {
     return findModelById(this.getCurrentAssistant().chatModelId ?: this.chatModelId)
 }
 
-fun Settings.getCurrentAssistant(): Assistant {
-    return this.assistants.find { it.id == assistantId }
-        // 选中的助手不存在时优先回落到普通助手，而不是排在首位的创造助手
-        ?: this.assistants.firstOrNull { !CreatorAssistantDefinition.isCreator(it.id) }
-        ?: this.assistants.first()
+internal fun Settings.withAssistantDefaults(): Settings {
+    val legacyId = CreatorAssistantDefinition.ID
+    val ordinary = if (assistants.any { it.id == legacyId }) assistants.filterNot { it.id == legacyId } else assistants
+    val missing = DEFAULT_ASSISTANTS.filter { default ->
+        default.id !in deletedAssistantIds && ordinary.none { it.id == default.id }
+    }
+    val available = when {
+        missing.isNotEmpty() -> ordinary + missing.map { it.copy() }
+        // 有的旧安装只剩固定助手，且已删除所有默认助手。新建普通助手，保留原删除记录。
+        ordinary.isEmpty() -> listOf(Assistant())
+        else -> ordinary
+    }
+    val selected = if (assistantId == legacyId || ordinary.isEmpty() && available.none { it.id == assistantId }) {
+        available.first().id
+    } else assistantId
+    if (available === assistants && selected == assistantId && legacyId !in deletedAssistantIds) return this
+    return copy(assistants = available, assistantId = selected, deletedAssistantIds = deletedAssistantIds - legacyId)
 }
+
+fun Settings.getCurrentAssistant(): Assistant =
+    assistants.find { it.id == assistantId } ?: assistants.first()
 
 fun Settings.getAssistantById(id: Uuid): Assistant? {
     return this.assistants.find { it.id == id }

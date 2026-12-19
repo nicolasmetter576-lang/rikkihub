@@ -230,8 +230,8 @@ class WebSettingsProjectionTest {
     }
 
     @Test
-    fun `the creator assistant is projected like any other assistant`() {
-        val creatorId = me.rerere.rikkihub.data.creator.definition.CreatorAssistantDefinition.ID
+    fun `a user assistant named creator is projected like any other assistant`() {
+        val creatorId = Uuid.random()
         val settings = Settings(
             assistants = listOf(Assistant(name = "ordinary"), Assistant(id = creatorId, name = "creator")),
             assistantId = creatorId,

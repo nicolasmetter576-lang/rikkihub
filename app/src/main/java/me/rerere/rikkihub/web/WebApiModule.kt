@@ -40,7 +40,6 @@ import me.rerere.rikkihub.web.routes.assetsRoutes
 import me.rerere.rikkihub.web.routes.boardRoutes
 import me.rerere.rikkihub.web.routes.boardRuntimePublicRoutes
 import me.rerere.rikkihub.web.routes.conversationRoutes
-import me.rerere.rikkihub.web.routes.creatorSkillRoutes
 import me.rerere.rikkihub.web.routes.eventsRoutes
 import me.rerere.rikkihub.web.routes.filesRoutes
 import me.rerere.rikkihub.web.routes.folderRoutes
@@ -86,7 +85,6 @@ fun Application.configureWebApi(
     translationHistoryRepo: me.rerere.rikkihub.data.repository.TranslationHistoryRepository? = null,
     memoryScheduler: me.rerere.rikkihub.data.ai.MemoryConsolidationScheduler? = null,
     tavernRuntime: me.rerere.rikkihub.data.ai.tavern.TavernRuntime? = null,
-    managementRuntime: me.rerere.rikkihub.data.management.runtime.ManagementRuntime? = null,
     characterRepository: me.rerere.rikkihub.data.repository.CharacterRepository? = null,
     characterService: me.rerere.rikkihub.data.character.CharacterService? = null,
     usageStats: me.rerere.rikkihub.web.routes.WebUsageStats? = null,
@@ -201,7 +199,6 @@ fun Application.configureWebApi(
                     translationHistoryRepo = translationHistoryRepo,
                     memoryScheduler = memoryScheduler,
                     tavernRuntime = tavernRuntime,
-                    managementRuntime = managementRuntime,
                     characterRepository = characterRepository,
                     characterService = characterService,
                     usageStats = usageStats,
@@ -258,7 +255,6 @@ private fun Route.installApiRoutes(
     translationHistoryRepo: me.rerere.rikkihub.data.repository.TranslationHistoryRepository? = null,
     memoryScheduler: me.rerere.rikkihub.data.ai.MemoryConsolidationScheduler? = null,
     tavernRuntime: me.rerere.rikkihub.data.ai.tavern.TavernRuntime? = null,
-    managementRuntime: me.rerere.rikkihub.data.management.runtime.ManagementRuntime? = null,
     characterRepository: me.rerere.rikkihub.data.repository.CharacterRepository? = null,
     characterService: me.rerere.rikkihub.data.character.CharacterService? = null,
     usageStats: me.rerere.rikkihub.web.routes.WebUsageStats? = null,
@@ -286,6 +282,7 @@ private fun Route.installApiRoutes(
         filesDir = filesManager.filesDir(),
         filesManager = filesManager,
         workspaceRepository = workspaceRepository,
+        creatorSkill = creatorSkill,
     )
     collaborationRoutes(chatService, settingsStore, conversationRepo, workspaceRepository)
     companionRoutes(chatService, conversationRepo, filesManager, workspaceRepository)
@@ -296,9 +293,7 @@ private fun Route.installApiRoutes(
         acpSessionManager = acpSessionManager,
     )
     folderRoutes(chatService, folderRepo, settingsStore)
-    if (creatorSkill != null) creatorSkillRoutes(creatorSkill, conversationRepo)
     eventsRoutes(chatService, conversationRepo, folderRepo, settingsStore, workspaceRepository, subagentPresetRepository = subagentPresetRepository,
-        creatorProposalChanges = managementRuntime?.proposalChanges,
         creatorSkill = creatorSkill,
         acpSessionManager = acpSessionManager,
         boardChanges = boardChanges)
@@ -324,7 +319,6 @@ private fun Route.installApiRoutes(
         translationHistoryRepo = translationHistoryRepo,
         memoryScheduler = memoryScheduler,
         tavernRuntime = tavernRuntime,
-        managementRuntime = managementRuntime,
         characterRepository = characterRepository,
         characterService = characterService,
         usageStats = usageStats,

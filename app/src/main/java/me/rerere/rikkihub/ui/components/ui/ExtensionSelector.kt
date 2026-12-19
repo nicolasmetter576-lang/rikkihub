@@ -34,8 +34,6 @@ import me.rerere.rikkihub.ui.components.ai.LorebooksContent
 import me.rerere.rikkihub.ui.components.ai.PromptLibraryContent
 import me.rerere.rikkihub.ui.components.ai.DiceContent
 import me.rerere.rikkihub.ui.components.ai.SkillsContent
-import me.rerere.rikkihub.ui.components.creator.CreatorSkillRow
-import me.rerere.rikkihub.ui.components.creator.LocalCreatorSkill
 import org.koin.compose.koinInject
 
 
@@ -56,7 +54,6 @@ fun ExtensionSelector(
     onUpdateConversation: ((Conversation) -> Unit)? = null,
     onNavigateToPrompts: (tab: Int) -> Unit = {},
     onNavigateToSkills: () -> Unit = {},
-    onOpenCreator: () -> Unit = {},
 ) {
     val skillManager: SkillManager = koinInject()
     var skills by remember { mutableStateOf<List<SkillMetadata>>(emptyList()) }
@@ -202,32 +199,18 @@ fun ExtensionSelector(
                 }
 
                 ExtensionTab.SKILLS -> {
-                    Column(modifier = Modifier.fillMaxSize()) {
-                        LocalCreatorSkill.current?.let { CreatorSkillRow(it, onOpenCreator) }
-                        if (skills.isNotEmpty()) {
-                            SkillsContent(
-                                skills = skills,
-                                enabledSkills = assistant.enabledSkills,
-                                onToggle = { name, checked ->
-                                    val newSkills = if (checked) {
-                                        assistant.enabledSkills + name
-                                    } else {
-                                        assistant.enabledSkills - name
-                                    }
-                                    onUpdate(assistant.copy(enabledSkills = newSkills))
-                                },
-                                onManage = onNavigateToSkills,
-                                modifier = Modifier.weight(1f),
-                            )
-                        } else {
-                            Box(modifier = Modifier.weight(1f)) {
-                                ExtensionEmptyState(
-                                    message = stringResource(R.string.extension_selector_skills_empty),
-                                    buttonText = stringResource(R.string.extension_selector_go_to_skills),
-                                    onAction = onNavigateToSkills,
-                                )
-                            }
-                        }
+                    if (skills.isNotEmpty()) {
+                        SkillsContent(
+                            skills = skills,
+                            assistant = assistant,
+                            onManage = onNavigateToSkills,
+                        )
+                    } else {
+                        ExtensionEmptyState(
+                            message = stringResource(R.string.extension_selector_skills_empty),
+                            buttonText = stringResource(R.string.extension_selector_go_to_skills),
+                            onAction = onNavigateToSkills,
+                        )
                     }
                 }
             }

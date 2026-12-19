@@ -164,7 +164,11 @@ class ConversationDomainAdapter : ManagementDomainAdapter {
             }
             is ConversationMutationCommand.PatchMetadata -> {
                 cmd.moveToAssistantId?.let(::requireOrdinaryAssistant)
-                requireReferences(cmd.modeInjectionIds, cmd.lorebookIds, cmd.diceIds)
+                requireReferences(
+                    cmd.modeInjectionIds?.minus(view["modeInjectionIds"]?.jsonArray.orEmpty().map { it.jsonPrimitive.content }),
+                    cmd.lorebookIds?.minus(view["lorebookIds"]?.jsonArray.orEmpty().map { it.jsonPrimitive.content }),
+                    cmd.diceIds,
+                )
                 cmd.title?.let { diff += DiffLine("conversation[$id].title", view["title"]?.jsonPrimitive?.contentOrNull, it) }
                 cmd.isPinned?.let { diff += DiffLine("conversation[$id].isPinned", view["isPinned"].toString(), it.toString()) }
                 cmd.moveToAssistantId?.let { diff += DiffLine("conversation[$id].assistantId", assistantId, it) }

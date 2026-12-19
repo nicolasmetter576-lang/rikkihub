@@ -39,7 +39,6 @@ import me.rerere.rikkihub.data.cli.AcpLocalBridge
 import me.rerere.rikkihub.data.cli.AcpParts
 import me.rerere.rikkihub.data.ai.UsageRecorder
 import me.rerere.rikkihub.data.ai.UsageSource
-import me.rerere.rikkihub.data.creator.definition.CreatorAssistantDefinition
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.datastore.findProvider
@@ -143,7 +142,6 @@ class BoardWorker(
     }
 
     private suspend fun resolveExecution(job: Job): Execution {
-        check(!CreatorAssistantDefinition.isCreator(job.assistantId)) { "创造助手不可使用看板协作" }
         val board = repository.getBoard(job.boardId) ?: error(collaborationStatus.boardMissing)
         check(!board.locked) { collaborationStatus.boardLocked }
         val settings = board.decodeSettings()
@@ -351,7 +349,7 @@ class BoardWorker(
     }
 
     internal suspend fun prepareFusion(job: Job): FusionDraft {
-        require(job.playerOnly && !CreatorAssistantDefinition.isCreator(job.assistantId))
+        require(job.playerOnly)
         return FusionDraft(job, draft(job, model = null))
     }
 

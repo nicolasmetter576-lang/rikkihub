@@ -86,6 +86,7 @@ import type { ConversationDto, UIMessagePart, UploadFilesResponseDto } from "~/t
 export { isUnsupportedWebCliInput, parseCliInput };
 
 export interface ChatInputProps {
+  quoteRef?: React.Ref<(text: string) => void>;
   value: string;
   attachments: UIMessagePart[];
   suggestions?: string[];
@@ -370,6 +371,7 @@ function hasFilesInDataTransfer(dataTransfer: DataTransfer | null): boolean {
 }
 
 function ChatInputInner({
+  quoteRef,
   value,
   attachments,
   suggestions = [],
@@ -570,6 +572,22 @@ function ChatInputInner({
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps -- 只在 value 更新后应用一次
   }, [value]);
+
+  React.useImperativeHandle(quoteRef, () => (text: string) => {
+    const textarea = textareaRef.current;
+    if (!textarea || textarea.readOnly) {
+      toast.info(t("message:configuration.input_busy"));
+      return;
+    }
+    const offset = textarea.selectionEnd;
+    const before = value.slice(0, offset);
+    const after = value.slice(offset);
+    const quote = text.split(/\r\n?|\n/).map((line) => `> ${line}`).join("\n");
+    const inserted = `${before && !before.endsWith("\n") ? "\n" : ""}${quote}\n\n`;
+    const next = before + inserted + after;
+    pendingCaretRef.current = before.length + inserted.length;
+    onValueChange(next);
+  }, [onValueChange, t, value]);
 
   const isEmpty = value.trim().length === 0 && attachments.length === 0;
 
@@ -1416,7 +1434,8 @@ function ChatInputInner({
                 conversationDiceIds={conversation?.diceIds}
                 draftKey={draftKey}
                 isCliSession={isCliSession}
-                disabled={!canSwitchModel}
+                disabled={!ready || disabled || uploading || submitting}
+                isGenerating={isGenerating}
               />
               {!isCliSession ? (
                 <TavernPickerButton conversationId={conversation?.id ?? null} disabled={!canSwitchModel} />

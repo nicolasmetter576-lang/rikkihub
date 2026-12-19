@@ -115,7 +115,6 @@
     "disabled_badge": "已停用",
     "delete_confirm": "确定删除助手「{{name}}」吗？该助手的会话和记忆也会被删除。",
     "cannot_delete_default": "默认助手不能删除",
-    "cannot_delete_creator": "创造助手不能删除",
     "create_name_placeholder": "助手名称（可选）",
     "move_up": "上移",
     "move_down": "下移",
@@ -218,8 +217,7 @@
       "seed": "0 或更大，留空表示不发送",
       "sampling_desc": "不填就不发送（酒馆预设会带进来）。各服务只取自己认识的：OpenAI 兼容服务全部，Claude 只取 Top K，Gemini 取 Top K、两个惩罚和种子。",
       "time_reminder_interval": "至少 1 分钟",
-      "message_template": "默认 {{ '{{ message }}' }}",
-      "creator_no_workspace": "创造助手不能绑定工作区。"
+      "message_template": "默认 {{ '{{ message }}' }}"
     },
     "memory": {
       "title": "记忆",
@@ -594,7 +592,7 @@
     "category_memory": "记忆",
     "category_conversation": "会话",
     "category_skills": "技能",
-    "category_creator": "创造助手"
+    "category_creator": "配置 RikkiHub"
   },
   "skills": {
     "title": "技能",

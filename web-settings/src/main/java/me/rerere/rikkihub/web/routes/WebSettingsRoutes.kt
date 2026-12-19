@@ -33,7 +33,6 @@ fun Route.installWebSettingsRoutes(
     translationHistoryRepo: me.rerere.rikkihub.data.repository.TranslationHistoryRepository? = null,
     memoryScheduler: me.rerere.rikkihub.data.ai.MemoryConsolidationScheduler? = null,
     tavernRuntime: me.rerere.rikkihub.data.ai.tavern.TavernRuntime? = null,
-    managementRuntime: me.rerere.rikkihub.data.management.runtime.ManagementRuntime? = null,
     characterRepository: me.rerere.rikkihub.data.repository.CharacterRepository? = null,
     characterService: me.rerere.rikkihub.data.character.CharacterService? = null,
     usageStats: WebUsageStats? = null,
@@ -63,7 +62,6 @@ fun Route.installWebSettingsRoutes(
     if (characterRepository != null && characterService != null) {
         characterRoutes(settingsStore, characterRepository, characterService, chatService)
     }
-    if (managementRuntime != null) creatorProposalRoutes(managementRuntime)
     cacheKeepAliveRoutes(settingsStore)
     toolExecutionRoutes(settingsStore)
     promptTemplateRoutes(settingsStore)

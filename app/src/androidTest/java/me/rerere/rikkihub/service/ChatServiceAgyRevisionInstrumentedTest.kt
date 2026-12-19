@@ -465,7 +465,7 @@ class ChatServiceAgyRevisionInstrumentedTest {
             val last = good.currentMessages.last().id
             val undo = checkNotNull(chat.deleteMessage(source.id, last, deleteVersion = false, expectedSelection = last))
             assertFalse(checkNotNull(repo.getConversationById(source.id, false)).currentMessages.any { it.id == last })
-            chat.undoAgyDeletion(source.id, undo)
+            chat.undoMessageDeletion(source.id, undo)
             assertEquals(last, checkNotNull(repo.getConversationById(source.id, false)).currentMessages.last().id)
         }
     }

@@ -144,7 +144,7 @@ class SettingsGatewayIntegrationTest {
         }
     }
 
-    @Test(timeout = 30_000) fun creatorAssistantCannotBeTargetedButBindingCleanupCoversIt() = runBlocking<Unit> {
+    @Test(timeout = 30_000) fun retiredAssistantIdCannotBeTargetedOrRevivedByBindingCleanup() = runBlocking<Unit> {
         fixture { f ->
             val creator = me.rerere.rikkihub.data.creator.definition.CreatorAssistantDefinition.ID
             assertThrows(me.rerere.rikkihub.data.creator.definition.ReservedAssistantIdException::class.java) {
@@ -152,26 +152,21 @@ class SettingsGatewayIntegrationTest {
                     SettingsAction.Patch(creator.toString(), mapOf("name" to JsonPrimitive("hijacked"))))) }
             }
             f.apply(create()); val id = f.settings.settingsSnapshot().quickMessages.single().id
-            // The user binds the quick message to the creator through the ordinary settings UI.
-            f.settings.update { current -> current.copy(assistants = current.assistants.map {
-                if (it.id == creator) it.copy(quickMessageIds = setOf(id)) else it
-            }) }
             val deleted = f.apply(SettingsDomainCommand("settings.quickMessages", SettingsAction.Delete(id.toString())))
             assertEquals(ProposalStatus.APPLIED, deleted.status)
-            assertTrue(f.settings.settingsSnapshot().assistants.single { it.id == creator }.quickMessageIds.isEmpty())
+            assertTrue(f.settings.settingsSnapshot().assistants.none { it.id == creator })
         }
     }
 
-    @Test(timeout = 30_000) fun assistantReorderKeepsHiddenCreatorInPlace() = runBlocking<Unit> {
+    @Test(timeout = 30_000) fun assistantReorderDoesNotReinsertTheRetiredAssistant() = runBlocking<Unit> {
         fixture { f ->
             val creator = me.rerere.rikkihub.data.creator.definition.CreatorAssistantDefinition.ID.toString()
             val before = f.settings.settingsSnapshot().assistants.map { it.id.toString() }
-            assertEquals(creator, before.first())
-            val ordinary = before.filterNot { it == creator }
-            assertTrue(ordinary.size >= 2)
-            val applied = f.apply(SettingsDomainCommand("settings.assistants", SettingsAction.Reorder(ordinary.reversed())))
+            assertFalse(creator in before)
+            assertTrue(before.size >= 2)
+            val applied = f.apply(SettingsDomainCommand("settings.assistants", SettingsAction.Reorder(before.reversed())))
             assertEquals(ProposalStatus.APPLIED, applied.status)
-            assertEquals(listOf(creator) + ordinary.reversed(), f.settings.settingsSnapshot().assistants.map { it.id.toString() })
+            assertEquals(before.reversed(), f.settings.settingsSnapshot().assistants.map { it.id.toString() })
         }
     }
 

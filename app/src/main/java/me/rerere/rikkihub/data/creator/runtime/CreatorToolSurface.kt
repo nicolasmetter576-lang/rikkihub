@@ -20,15 +20,6 @@ import me.rerere.rikkihub.data.creator.storage.CreatorReadDomain
 import me.rerere.rikkihub.utils.JsonInstant
 import kotlin.uuid.Uuid
 
-/**
- * 创造助手的 `creator_*` 工具。
- *
- * 会话助手为创造助手时由 `ChatToolFactory` 装配；描述与系统提示词来自
- * `BuiltinToolCatalog`（CREATOR 分类，可在「设置-工具」覆盖）。执行直接进入
- * 读取面 [CreatorReadDomain]、结构说明 [CreatorSchemaCatalog]、管理链 [CreatorManagementBridge]
- * 与提供商测试 [CreatorProviderTester]（只读，不经提案）；
- * 提案归属当前会话（`sessionId` = 会话 ID），批准只在原生提案面板。
- */
 class CreatorToolSurface(
     internal val readDomain: CreatorReadDomain,
     internal val bridge: CreatorManagementBridge,
@@ -132,6 +123,14 @@ class CreatorToolSurface(
         ToolIds.READ_OBJECT -> InputSchema.Obj(
             properties = buildJsonObject {
                 put("kind", enumParam("object kind", CreatorObjectKind.entries.map { it.name }))
+                put("fields", buildJsonObject {
+                    put("type", "array")
+                    put("items", stringParam("Name of a field to read"))
+                })
+                put("offset", integerParam("Optional character offset for one text field, starting at 0."))
+                put("length", integerParam("Optional page length for one text field. Continue at nextOffset. Omit for the complete field."))
+                put("lastMessages", integerParam("Number of selected messages from a conversation. Omit to read no message text."))
+                put("explicitRequest", explicitRequest())
                 put("id", stringParam("id from creator_list_objects. DEFAULT_SLOT/PROMPT: the slot name. " +
                     "SKILL: the skill name (reads SKILL.md) or \"<skill name>/<path>\" for another file"))
             },
@@ -155,10 +154,7 @@ class CreatorToolSurface(
                 put("operations", buildJsonObject {
                     put("type", "array")
                     put("minItems", 1)
-                    put("maxItems", CreatorManagementBridge.MAX_OPERATIONS_PER_CALL)
-                    put("description", "ALL changes for this request, in order. Settings changes (assistants, tags, " +
-                        "quick messages, prompt library entries, lorebooks and their entries, prompt entries, regex scripts, tavern settings, providers, models, default slots, prompts) become one proposal; " +
-                        "a later operation may reference an object created by an earlier one as \"\$<index>\".")
+                    put("description", "Apply the requested operations. For a reference use the earlier creation index, e.g. $0.")
                     put("items", buildJsonObject {
                         put("type", "object")
                         put("properties", buildJsonObject {
@@ -178,31 +174,37 @@ class CreatorToolSurface(
         )
         ToolIds.GET_CHANGE_STATUS -> InputSchema.Obj(
             properties = buildJsonObject {
-                put("proposalId", stringParam("optional; omit to list every proposal of this conversation"))
+                put("proposalId", stringParam("Omit to list recent changes in this conversation"))
             },
             required = emptyList(),
         )
         ToolIds.TEST_PROVIDER -> InputSchema.Obj(
             properties = buildJsonObject {
-                put("providerId", stringParam("PROVIDER id (a saved provider; one in a pending proposal exists only after approval)"))
+                put("explicitRequest", explicitRequest())
+                put("providerId", stringParam("Saved PROVIDER id"))
                 put("model", stringParam("optional: a MODEL_DEFINITION id or the provider's model name (e.g. gpt-4o-mini); " +
                     "default = the provider's first chat model"))
                 put("message", stringParam("optional test message, default \"hello\""))
                 put("listModels", buildJsonObject {
                     put("type", "boolean")
-                    put("description", "optional: also fetch the model names the service offers")
+                    put("description", "If true, only fetch model names. No test message is sent.")
                 })
             },
             required = listOf("providerId"),
         )
         ToolIds.PROPOSE_UNDO -> InputSchema.Obj(
             properties = buildJsonObject {
-                put("proposalId", stringParam("an APPLIED proposal of this conversation"))
+                put("proposalId", stringParam("An applied change in this conversation"))
                 put("auditRef", stringParam("optional audit reference"))
             },
             required = listOf("proposalId"),
         )
         else -> InputSchema.Obj(properties = JsonObject(emptyMap()), required = emptyList())
+    }
+
+    private fun explicitRequest() = buildJsonObject {
+        put("type", "boolean")
+        put("description", "True only if the user specifically requested this conversation excerpt or this test message. Otherwise the app will ask.")
     }
 
     private fun stringParam(desc: String): JsonObject = buildJsonObject {

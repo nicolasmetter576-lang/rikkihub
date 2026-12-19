@@ -28,7 +28,6 @@ import me.rerere.rikkihub.data.ai.prompts.DEFAULT_TRANSLATION_PROMPT
 import me.rerere.rikkihub.data.ai.tools.WorkspaceSubagentPreset
 import me.rerere.rikkihub.data.ai.tools.WorkspaceSubagentPresets
 import me.rerere.rikkihub.data.creator.definition.AssistantRegistry
-import me.rerere.rikkihub.data.creator.definition.CreatorAssistantDefinition
 import me.rerere.rikkihub.data.creator.session.CreatorCanonicalizer
 import me.rerere.rikkihub.data.creator.session.CreatorListObjectsInput
 import me.rerere.rikkihub.data.creator.session.CreatorListObjectsOutput
@@ -190,7 +189,7 @@ class CreatorReadDomain(
     private fun noteFor(kind: CreatorObjectKind, empty: Boolean): String? = when {
         kind in SUB_OBJECT_KINDS && !empty -> "Ids are <parentId>/<childId>. Start the filter with a parent id (a lorebook / assistant id, or global for " +
             "regex scripts) to list only its objects, then add text to search titles, keywords and content."
-        kind == CreatorObjectKind.ASSISTANT -> "The creator assistant itself is not listed and cannot be changed."
+        kind == CreatorObjectKind.ASSISTANT -> "For this assistant use the current assistant ID supplied by RikkiHub."
         kind == CreatorObjectKind.SKILL -> "Built-in skills are read-only; change one with SKILL CreateBuiltinOverride."
         kind == CreatorObjectKind.BOARD_PRESET || kind == CreatorObjectKind.BOARD_SKIN || kind == CreatorObjectKind.BOARD_BLUEPRINT ->
             "Built-in items are read-only: Patch on a built-in id creates a new user copy by default (or pass overrideBuiltin:true to override); Delete removes user items only."
@@ -359,7 +358,33 @@ class CreatorReadDomain(
     // ------------------------------------------------------------------ read
 
     /** `creator_read_object`。 */
-    suspend fun read(kind: CreatorObjectKind, id: String): DetailResult {
+    suspend fun read(
+        kind: CreatorObjectKind,
+        id: String,
+        fields: Set<String>? = null,
+        lastMessages: Int? = null,
+    ): DetailResult {
+        val detail = readDetail(kind, id, lastMessages)
+        if (detail !is DetailResult.Ok) return detail
+        val raw = detail.output
+        val content = if (fields == null || fields.isEmpty() || raw.contentJson !is JsonObject) raw.contentJson
+            else JsonObject(raw.contentJson.filterKeys { it in fields })
+        val readOnly = if (fields == null) raw.readOnly else raw.readOnly?.let { data ->
+            JsonObject(data.filterKeys { it in fields && it != "nodes" || it == "nodes" && (lastMessages ?: 0) > 0 })
+        }
+        val text = content.toString()
+        val truncated = fields == null && text.length > MAX_READ_CHARS
+        return DetailResult.Ok(raw.copy(
+            digest = CreatorCanonicalizer.canonicalDigest(content),
+            contentJson = if (truncated) JsonPrimitive(text.take(MAX_READ_CHARS)) else content,
+            truncated = truncated,
+            readOnly = readOnly?.takeIf { it.isNotEmpty() },
+            refs = raw.refs?.takeIf { fields == null || "refs" in fields },
+            hint = if (truncated) "Requested fields exceed $MAX_READ_CHARS characters. Request fewer fields." else raw.hint,
+        ))
+    }
+
+    private suspend fun readDetail(kind: CreatorObjectKind, id: String, lastMessages: Int?): DetailResult {
         val settings = settingsProvider()
         return try {
             when (kind) {
@@ -387,7 +412,7 @@ class CreatorReadDomain(
                 CreatorObjectKind.PROMPT -> readPrompt(settings, id.uppercase())
                 CreatorObjectKind.SUBAGENT_PRESET -> readSubagent(id)
                 CreatorObjectKind.SKILL -> readSkill(id)
-                CreatorObjectKind.CONVERSATION -> readConversation(settings, id)
+                CreatorObjectKind.CONVERSATION -> readConversation(settings, id, lastMessages)
                 CreatorObjectKind.CHARACTER -> readCharacter(settings, id)
                 CreatorObjectKind.BOARD_PRESET -> readBoardAsset(kind, BoardAssetKind.PRESET, id)
                 CreatorObjectKind.BOARD_SKIN -> readBoardAsset(kind, BoardAssetKind.SKIN, id)
@@ -425,16 +450,9 @@ class CreatorReadDomain(
         kind: CreatorObjectKind, id: String, content: JsonElement,
         readOnly: JsonObject? = null, refs: Map<String, String>? = null, hint: String? = null,
     ): DetailResult {
-        val digest = CreatorCanonicalizer.canonicalDigest(content)
-        val text = content.toString()
-        val truncated = text.length > MAX_READ_CHARS
         return DetailResult.Ok(CreatorReadObjectOutput(
-            kind = kind.name, id = id, digest = digest,
-            contentJson = if (truncated) JsonPrimitive(text.take(MAX_READ_CHARS)) else content,
-            truncated = truncated,
-            readOnly = readOnly,
-            refs = refs?.takeIf { it.isNotEmpty() },
-            hint = if (truncated) "Content exceeds $MAX_READ_CHARS characters and was cut; do not send it back as a whole field." else hint,
+            kind = kind.name, id = id, digest = "", contentJson = content,
+            readOnly = readOnly, refs = refs?.takeIf { it.isNotEmpty() }, hint = hint,
         ))
     }
 
@@ -469,7 +487,7 @@ class CreatorReadDomain(
 
     private suspend fun readAssistant(settings: Settings, id: String): DetailResult {
         if (AssistantRegistry.isReservedAssistantId(id)) return DetailResult.Missing("RESERVED",
-            "the creator assistant (you) cannot be read or changed through these tools; the user edits it in the app")
+            "This legacy assistant no longer exists.")
         val content = writable(settings, "settings.assistants", id) ?: return missing(CreatorObjectKind.ASSISTANT, id)
         val assistant = settings.assistants.first { it.id.toString() == id }
         val refs = buildMap {
@@ -505,7 +523,7 @@ class CreatorReadDomain(
     ): DetailResult {
         val content = writable(settings, collection, id) ?: return missing(kind, id)
         val users = settings.assistants.filter { id in bound(it) }
-            .map { if (CreatorAssistantDefinition.isCreator(it.id)) "${it.name} (creator)" else it.name }
+            .map { it.name }
         return ok(kind, id, content, readOnly = JsonObject(mapOf("boundToAssistants" to names(users)) + extraReadOnly),
             hint = if (kind == CreatorObjectKind.LOREBOOK) "The entries are LOREBOOK_ENTRY objects (ids \"$id/<uid>\"): " +
                 "list kind=LOREBOOK_ENTRY with filter \"$id <text>\" to search them." else null)
@@ -527,7 +545,7 @@ class CreatorReadDomain(
             SettingsCollectionInterpreter.collectionJson(settings, collection)
         } catch (e: Exception) {
             return if (AssistantRegistry.isReservedAssistantId(parent)) DetailResult.Missing("RESERVED",
-                "the creator assistant (you) cannot be read or changed through these tools; the user edits it in the app")
+                "This legacy assistant no longer exists.")
             else missing(kind, id)
         }
         val index = views.indexOfFirst { it["id"]?.jsonPrimitive?.contentOrNull == child }
@@ -589,7 +607,7 @@ class CreatorReadDomain(
                 "apiKey, apiKeys${if (provider is ProviderSetting.Google) ", privateKey, serviceAccounts" else ""} and header values are write-only: send a " +
                     "new value to replace one, never ask to see it. customHeaders entries without value keep their stored value. ") +
                 "Use this id as params.providerId when creating a MODEL_DEFINITION; " +
-                "check the connection with creator_test_provider once a change is applied.")
+                "use creator_test_provider only if the user asks for a test.")
     }
 
     private fun readModel(settings: Settings, id: String): DetailResult {
@@ -707,7 +725,7 @@ class CreatorReadDomain(
                 "TAVERN_SETTINGS regexAllowed lists readOnly.regexSource. Characters are removed by the user in Settings › Characters.")
     }
 
-    private suspend fun readConversation(settings: Settings, id: String): DetailResult {
+    private suspend fun readConversation(settings: Settings, id: String, lastMessages: Int?): DetailResult {
         val port = port()
         val view = port.readObjectJson(ConversationCollections.TREE, id) ?: return missing(CreatorObjectKind.CONVERSATION, id)
         val assistantId = view["assistantId"]?.jsonPrimitive?.contentOrNull
@@ -715,9 +733,15 @@ class CreatorReadDomain(
             "creator conversations cannot be read or managed")
         val content = JsonObject(view.filterKeys { it in setOf("title", "isPinned", "folderId", "customSystemPrompt",
             "workspaceCwd", "modeInjectionIds", "lorebookIds", "diceIds", "tavernMetadata", "characterId") })
-        val nodes = view["nodes"]?.jsonArray.orEmpty().map { it.jsonObject }.map { node ->
+        val all = view["nodes"]?.jsonArray.orEmpty()
+        val nodes = (lastMessages?.let { all.takeLast(it) } ?: all).map { it.jsonObject }.map { node ->
             val select = node["selectIndex"]?.jsonPrimitive?.intOrNull ?: 0
             val candidates = node["candidates"]?.jsonArray.orEmpty().map { it.jsonObject }
+            if (lastMessages != null) return@map JsonObject(mapOf(
+                "nodeId" to (node["id"] ?: node["nodeId"] ?: JsonNull),
+                "selectIndex" to JsonPrimitive(select),
+                "selected" to (candidates.getOrNull(select) ?: JsonNull),
+            ))
             JsonObject(mapOf(
                 "nodeId" to (node["id"] ?: JsonNull),
                 "selectIndex" to JsonPrimitive(select),
@@ -735,7 +759,7 @@ class CreatorReadDomain(
         }
         // Keep the newest nodes within budget; older ones are counted, not sent.
         var kept = nodes
-        while (kept.isNotEmpty() && JsonArray(kept).toString().length > MAX_READ_CHARS - 4096) kept = kept.drop(maxOf(1, kept.size / 8))
+        while (lastMessages == null && kept.isNotEmpty() && JsonArray(kept).toString().length > MAX_READ_CHARS - 4096) kept = kept.drop(maxOf(1, kept.size / 8))
         val readOnly = JsonObject(mapOf(
             "assistantId" to JsonPrimitive(assistantId),
             "assistantName" to JsonPrimitive(settings.assistants.firstOrNull { it.id.toString() == assistantId }?.name ?: "?"),

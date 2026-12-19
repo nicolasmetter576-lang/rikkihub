@@ -30,8 +30,9 @@ class UsageSourcesInstrumentedTest {
         val settings = koin.get<SettingsStore>()
         val previous = settings.settingsSnapshot()
         val model = Model(modelId = "mock-chat")
+        val mockPort = androidx.test.platform.app.InstrumentationRegistry.getArguments().getString("mockPort") ?: "18080"
         val provider = ProviderSetting.OpenAI(name = "Usage source test", apiKey = "mock-key",
-            baseUrl = "http://10.0.2.2:18080/v1", models = listOf(model))
+            baseUrl = "http://10.0.2.2:$mockPort/v1", models = listOf(model))
         val assistant = Assistant(name = "Usage source test", chatModelId = model.id)
         val chat = koin.get<ChatService>()
         val repo = koin.get<ConversationRepository>()

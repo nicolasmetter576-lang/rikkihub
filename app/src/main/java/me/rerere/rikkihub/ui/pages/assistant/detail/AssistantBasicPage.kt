@@ -49,7 +49,6 @@ import me.rerere.ai.provider.ModelType
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.cli.CliAgent
 import me.rerere.rikkihub.data.cli.CliPermissionMode
-import me.rerere.rikkihub.data.creator.definition.CreatorAssistantDefinition
 import me.rerere.rikkihub.ui.pages.chat.cli.CliChoiceChip
 import me.rerere.rikkihub.data.db.entity.WorkspaceEntity
 import me.rerere.rikkihub.data.model.Assistant
@@ -176,28 +175,26 @@ internal fun AssistantBasicContent(
                 }
             )
 
-            if (!CreatorAssistantDefinition.isCreator(assistant.id)) {
-                var showCollaboration by remember(assistant.id) { mutableStateOf(false) }
-                HorizontalDivider()
-                FormItem(
-                    modifier = Modifier.padding(8.dp),
-                    label = { Text(stringResource(R.string.collab_title)) },
-                    description = { Text(stringResource(R.string.collab_default_scope)) },
-                    tail = {
-                        TextButton(onClick = { showCollaboration = true }) {
-                            Text(assistant.collaboration?.mode?.label ?: stringResource(R.string.collab_auto_mode))
-                        }
-                    },
+            var showCollaboration by remember(assistant.id) { mutableStateOf(false) }
+            HorizontalDivider()
+            FormItem(
+                modifier = Modifier.padding(8.dp),
+                label = { Text(stringResource(R.string.collab_title)) },
+                description = { Text(stringResource(R.string.collab_default_scope)) },
+                tail = {
+                    TextButton(onClick = { showCollaboration = true }) {
+                        Text(assistant.collaboration?.mode?.label ?: stringResource(R.string.collab_auto_mode))
+                    }
+                },
+            )
+            if (showCollaboration) {
+                val library by rememberSpecialistLibrary()
+                CollaborationSheet(
+                    assistant = assistant,
+                    library = library,
+                    onDismiss = { showCollaboration = false },
+                    onSave = { vm.updateCollaboration(assistant, it) },
                 )
-                if (showCollaboration) {
-                    val library by rememberSpecialistLibrary()
-                    CollaborationSheet(
-                        assistant = assistant,
-                        library = library,
-                        onDismiss = { showCollaboration = false },
-                        onSave = { vm.updateCollaboration(assistant, it) },
-                    )
-                }
             }
 
             HorizontalDivider()
@@ -228,28 +225,20 @@ internal fun AssistantBasicContent(
                 },
                 modifier = Modifier.padding(8.dp),
             ) {
-                if (CreatorAssistantDefinition.isCreator(assistant.id)) {
-                    Text(
-                        stringResource(R.string.assistant_page_creator_no_workspace),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                } else {
-                    val selectedWorkspace = workspaces.find { it.id == assistant.workspaceId?.toString() }
-                    Select(
-                        options = listOf<WorkspaceEntity?>(null) + workspaces,
-                        selectedOption = selectedWorkspace,
-                        onOptionSelected = { workspace ->
-                            onUpdate(
-                                assistant.withWorkspace(workspace?.id?.let { Uuid.parse(it) })
-                            )
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                        optionToString = { workspace ->
-                            workspace?.name ?: stringResource(R.string.workspace_no_binding)
-                        },
-                    )
-                }
+                val selectedWorkspace = workspaces.find { it.id == assistant.workspaceId?.toString() }
+                Select(
+                    options = listOf<WorkspaceEntity?>(null) + workspaces,
+                    selectedOption = selectedWorkspace,
+                    onOptionSelected = { workspace ->
+                        onUpdate(
+                            assistant.withWorkspace(workspace?.id?.let { Uuid.parse(it) })
+                        )
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    optionToString = { workspace ->
+                        workspace?.name ?: stringResource(R.string.workspace_no_binding)
+                    },
+                )
             }
 
             val defaultCliId = assistant.defaultCliAgentId

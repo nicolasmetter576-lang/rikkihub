@@ -256,7 +256,7 @@ test("assistant page lists skills as checkboxes with the saved selection", () =>
   assert.match(boxes[1], /aria-checked="true"/);
 });
 
-test("extension picker toggle sends only enabledSkills to the assistant skills endpoint", async () => {
+test("extension picker toggle changes just one skill on the selected assistant", async () => {
   const available = new Set(["a", "b", "c"]);
   // Names that no longer exist are dropped; order is kept; the toggled name goes last.
   assert.deepEqual(toggleSkillName(["gone", "b"], available, "a", true), ["b", "a"]);
@@ -264,17 +264,17 @@ test("extension picker toggle sends only enabledSkills to the assistant skills e
   assert.deepEqual(toggleSkillName(["a"], available, "a", true), ["a"]);
 
   const calls: Array<{ url: string; body: unknown }> = [];
-  const realPut = api.put;
-  api.put = (async (url: string, body?: unknown) => {
+  const realPatch = api.patch;
+  api.patch = (async (url: string, body?: unknown) => {
     calls.push({ url, body });
     return {};
-  }) as typeof api.put;
+  }) as typeof api.patch;
   try {
-    await skillsApi.setAssistantSkills("a1/x", ["b", "a"]);
+    await skillsApi.setAssistantSkill("a1/x", "a", true);
   } finally {
-    api.put = realPut;
+    api.patch = realPatch;
   }
-  assert.deepEqual(calls, [{ url: "assistants/a1%2Fx/skills", body: { enabledSkills: ["b", "a"] } }]);
+  assert.deepEqual(calls, [{ url: "assistants/a1%2Fx", body: { changes: { enabledSkills: ["a"] }, removed: {} } }]);
 });
 
 test("skill strings exist in both languages", () => {

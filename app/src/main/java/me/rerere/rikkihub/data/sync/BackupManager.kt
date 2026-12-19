@@ -24,6 +24,8 @@ import me.rerere.rikkihub.data.cli.CliAgent
 import me.rerere.rikkihub.data.datastore.cliModelIdentity
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.datastore.SettingsStore
+import me.rerere.rikkihub.data.creator.storage.removeLegacyCreatorData
+import me.rerere.rikkihub.data.datastore.withAssistantDefaults
 import me.rerere.rikkihub.data.datastore.migration.SettingsJsonMigrator
 import me.rerere.rikkihub.data.datastore.migration.TAVERN_CONVERSATION_ASSISTANTS_SQL
 import me.rerere.rikkihub.data.db.AppDatabase
@@ -336,6 +338,7 @@ class BackupManager(
                         // Reject unsupported schemas before publishing; run supported old migrations on the copy.
                         val room = openStagedDatabase(stagedDatabase)
                         try {
+                            room.openHelper.writableDatabase.removeLegacyCreatorData()
                             WorkArchive(room).verifyContents()
                             WorkLedger(room).freezeOnStart()
                             // PendingRestore rotates the local binding generation even for SNAPSHOT and UNDO.
@@ -360,7 +363,8 @@ class BackupManager(
                     if (settingsFile.exists()) {
                         val migrated = SettingsJsonMigrator.migrate(settingsFile.readText(), tavernAssistantIds)
                         val restored = json.decodeFromString<Settings>(migrated)
-                        val settings = restored.copy(appearance = restored.appearance.fromStorage()).portableCliSettings()
+                        val settings = restored.copy(appearance = restored.appearance.fromStorage())
+                            .withAssistantDefaults().portableCliSettings()
                         require(!settings.init) { "Backup contains uninitialized settings" }
                         val referenced = ReadingFiles.references(settings)
                         readingImages.forEach { file ->
@@ -537,6 +541,8 @@ class BackupManager(
                 }
             },
             clearDirectoriesOnDatabaseRestore = listOf(
+                File(context.noBackupFilesDir, "configuration-results"),
+                File(context.noBackupFilesDir, "chat-drafts"),
                 File(context.noBackupFilesDir, me.rerere.rikkihub.data.workspace.WorkspaceRemoteSecretStore.SECRETS_DIR_NAME),
             ),
         )

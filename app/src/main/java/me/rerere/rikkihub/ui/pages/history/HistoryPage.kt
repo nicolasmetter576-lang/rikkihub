@@ -97,7 +97,7 @@ fun HistoryPage(vm: HistoryVM = koinViewModel()) {
 
     val snackMessageDeleted = stringResource(R.string.history_page_conversation_deleted)
     val snackMessageDeletedMany = stringResource(R.string.history_page_conversations_deleted)
-    val snackMessageUndo = stringResource(R.string.history_page_undo)
+    val snackMessageUndo = stringResource(R.string.history_restore_chat)
     val conflict = stringResource(R.string.work_conflict)
     fun delete(targets: List<Conversation>, discard: Boolean) {
         if (targets.isEmpty()) return

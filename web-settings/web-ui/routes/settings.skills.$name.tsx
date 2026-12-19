@@ -28,6 +28,8 @@ import { formatBytes } from "@overlay/lib/storage-utils";
 import {
   normalizeNewSkillFilePath,
   SKILL_MD,
+  skillDetailHref,
+  skillTitle,
   skillDownloadUrl,
   skillErrorCode,
   skillFileRows,
@@ -245,7 +247,7 @@ export default function SettingsSkillDetailPage() {
     <div className="space-y-4">
       <BackLink />
       <SettingsPageHeader
-        title={listing.name}
+        title={skillTitle(listing, t("tool_execution.category_creator"))}
         description={summary?.description}
         actions={
           <div className="flex flex-wrap gap-2">
@@ -255,10 +257,11 @@ export default function SettingsSkillDetailPage() {
                 disabled={busy}
                 onClick={() =>
                   void run(async () => {
-                    await skillsApi.override(name);
+                    const { imported } = await skillsApi.override(name);
                     toast.success(t("skills.detail.copied"));
                     setEditor(null);
                     refreshListing();
+                    if (imported[0] !== name) void navigate(skillDetailHref(imported[0]));
                   }, t("common.create_failed"))
                 }
               >
@@ -457,7 +460,7 @@ export default function SettingsSkillDetailPage() {
           summary?.overridesBuiltin
             ? "skills.detail.delete_override_confirm"
             : "skills.detail.delete_skill_confirm",
-          { name },
+          { name: skillTitle(listing, t("tool_execution.category_creator")) },
         )}
         loading={busy}
         onConfirm={() =>

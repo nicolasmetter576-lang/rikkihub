@@ -68,6 +68,10 @@ interface OperationReceiptDAO {
         return deleted
     }
 
+    // 一次移除多段对话的引用还会为每段写入 <operationId>#<index>。
+    @Query("DELETE FROM operation_receipts WHERE substr(operation_id, 1, instr(operation_id || '#', '#') - 1) IN (:ids)")
+    suspend fun deleteManagementReceipts(ids: List<String>)
+
     @Query("DELETE FROM operation_receipts WHERE operation_id = :operationId")
     suspend fun delete(operationId: String): Int
 }

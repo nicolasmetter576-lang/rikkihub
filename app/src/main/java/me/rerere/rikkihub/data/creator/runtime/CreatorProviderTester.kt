@@ -44,9 +44,7 @@ data class CreatorTestProviderOutput(
 )
 
 /**
- * `creator_test_provider`: one test message (and optionally the remote model list) through a SAVED
- * provider, with the same request parameters as the provider page's connection test. Read-only: it
- * changes no settings, so it needs no proposal. Secrets of the provider are masked in error texts.
+ * Lists models or sends one message through a saved provider. Looking up names never sends a message.
  */
 class CreatorProviderTester(
     private val settingsProvider: suspend () -> Settings,
@@ -60,9 +58,7 @@ class CreatorProviderTester(
     }
 
     /** The app's providers, as the connection test on the provider page calls them. */
-    class ManagerClient(private val manager: ProviderManager, private val sensitive: Boolean = false) : Client {
-        internal fun privateProbe() = ManagerClient(manager, sensitive = true)
-
+    class ManagerClient(private val manager: ProviderManager) : Client {
         override suspend fun generate(provider: ProviderSetting, model: Model, message: String): String {
             val result = manager.getProviderByType(provider).generateText(
                 providerSetting = provider,
@@ -72,7 +68,7 @@ class CreatorProviderTester(
                     customHeaders = model.customHeaders,
                     customBody = model.customBodies,
                     reasoningLevel = ReasoningLevel.AUTO,
-                    sensitiveContent = sensitive,
+                    sensitiveContent = true,
                 ),
             )
             return result.message.parts.filterIsInstance<UIMessagePart.Text>().joinToString("") { it.text }
@@ -89,71 +85,53 @@ class CreatorProviderTester(
         val input = runCatching { JsonInstant.decodeFromJsonElement<CreatorTestProviderInput>(args) }.getOrNull()
             ?: return CreatorToolSurface.unavailableJson("BAD_INPUT", "expected {providerId, model?, message?, listModels?}")
         val provider = settingsProvider().providers.firstOrNull { it.id.toString() == input.providerId.trim() }
-            ?: return CreatorToolSurface.unavailableJson("NOT_FOUND", "no saved provider with id '${input.providerId}'. " +
-                "A provider in a proposal exists only after the user approves it; list kind=PROVIDER for ids")
-        val message = input.message?.trim().orEmpty().ifEmpty { "hello" }
-        if (message.length > MAX_MESSAGE_CHARS) return CreatorToolSurface.unavailableJson("BAD_INPUT",
-            "message must be at most $MAX_MESSAGE_CHARS characters")
+            ?: return CreatorToolSurface.unavailableJson("NOT_FOUND", "No saved provider with id '${input.providerId}'. List kind=PROVIDER for saved ids.")
         val secrets = secretsOf(provider)
-        val notes = mutableListOf<String>()
-        if (!provider.enabled) notes += "This provider is disabled, so its models are hidden in the app until it is enabled."
-
-        var remote: List<String>? = null
-        var remoteCount: Int? = null
-        var remoteError: String? = null
         if (input.listModels) {
             if (confirm != null && !confirm(provider, null, "")) {
                 return CreatorToolSurface.unavailableJson("DENIED", "Model lookup was not authorized.")
             }
-            try {
+            val result = CreatorTestProviderOutput(provider.id.toString(), provider.name)
+            return encode(try {
                 val models = withTimeout(listTimeoutMillis) { client.listModels(provider) }.map { it.modelId }.distinct()
-                remote = models.take(MAX_REMOTE_MODELS)
-                remoteCount = models.size
+                result.copy(remoteModels = models, remoteModelCount = models.size)
             } catch (e: TimeoutCancellationException) {
-                remoteError = "Timed out after ${listTimeoutMillis / 1000}s"
+                result.copy(remoteModelsError = "Timed out after ${listTimeoutMillis / 1000}s")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
-                remoteError = describe(e, secrets)
-            }
-            // In the skill, looking up model names never implicitly sends a billable message.
-            if (confirm != null) return encode(CreatorTestProviderOutput(
-                provider.id.toString(), provider.name, remoteModels = remote,
-                remoteModelCount = remoteCount, remoteModelsError = remoteError,
-            ))
+                result.copy(remoteModelsError = describe(e, secrets))
+            })
         }
 
+        val message = input.message.orEmpty().ifEmpty { "hello" }
         val model = resolveModel(provider, input.model)
-        if (model == null) {
-            if (input.listModels) return encode(CreatorTestProviderOutput(provider.id.toString(), provider.name,
-                remoteModels = remote, remoteModelCount = remoteCount, remoteModelsError = remoteError,
-                note = (notes + "No message sent: the provider has no chat model; pass model (a model name) to send one.").joinToString(" ")))
-            return CreatorToolSurface.unavailableJson("NO_MODEL", "this provider has no chat model yet; pass model " +
+            ?: return CreatorToolSurface.unavailableJson("NO_MODEL", "this provider has no chat model yet; pass model " +
                 "(a model name such as gpt-4o-mini, or listModels:true to see what the service offers)")
-        }
         if (model.type != ModelType.CHAT) return CreatorToolSurface.unavailableJson("BAD_INPUT",
             "'${model.modelId}' is a ${model.type.name} model; only chat models can be sent a test message")
+        val notes = mutableListOf<String>()
+        if (!provider.enabled) notes += "This provider is disabled, so its models are hidden in the app until it is enabled."
         if (provider.models.none { it.id == model.id }) notes += "'${model.modelId}' is not in this provider's model list yet."
 
         if (confirm != null && !confirm(provider, model, message)) {
             return CreatorToolSurface.unavailableJson("DENIED", "Test message was not authorized.")
         }
-        val sender = if (confirm != null && client is ManagerClient) client.privateProbe() else client
         val started = System.currentTimeMillis()
         val (ok, reply, error) = try {
-            val text = withTimeout(messageTimeoutMillis) { sender.generate(provider, model, message) }
-            Triple(true, mask(text, secrets).let { if (it.length > MAX_REPLY_CHARS) it.take(MAX_REPLY_CHARS) + "…[cut]" else it }, null)
-        } catch (e: TimeoutCancellationException) {
-            Triple(false, null, "Timed out after ${messageTimeoutMillis / 1000}s")
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Throwable) {
-            Triple(false, null, describe(e, secrets))
+            val text = withTimeout(messageTimeoutMillis) { client.generate(provider, model, message) }
+            Triple(true, mask(text, secrets), null)
+        } catch (e: Exception) {
+            if (e is CancellationException && e !is TimeoutCancellationException) throw e
+            if (e is TimeoutCancellationException || e is java.io.IOException) {
+                notes += "No reply received. The provider may have billed this message. Do not resend automatically."
+            }
+            val error = if (e is TimeoutCancellationException) "Timed out after ${messageTimeoutMillis / 1000}s" else describe(e, secrets)
+            Triple(false, null, error)
         }
         return encode(CreatorTestProviderOutput(
             providerId = provider.id.toString(), providerName = provider.name, ok = ok, model = model.modelId,
             latencyMs = System.currentTimeMillis() - started, reply = reply, error = error,
-            remoteModels = remote, remoteModelCount = remoteCount, remoteModelsError = remoteError,
             note = notes.joinToString(" ").ifEmpty { null },
         ))
     }
@@ -165,7 +143,7 @@ class CreatorProviderTester(
         return provider.models.firstOrNull { it.id.toString() == wanted }
             ?: provider.models.firstOrNull { it.modelId == wanted }
             ?: provider.models.firstOrNull { it.modelId.equals(wanted, ignoreCase = true) }
-            ?: Model(modelId = wanted.take(1024), displayName = wanted.take(1024))
+            ?: Model(modelId = wanted, displayName = wanted)
     }
 
     private fun describe(e: Throwable, secrets: List<String>): String =
@@ -174,10 +152,7 @@ class CreatorProviderTester(
     private fun encode(output: CreatorTestProviderOutput) = JsonInstant.encodeToString(CreatorTestProviderOutput.serializer(), output)
 
     companion object {
-        const val MAX_MESSAGE_CHARS = 2000
-        const val MAX_REPLY_CHARS = 1000
         const val MAX_ERROR_CHARS = 600
-        const val MAX_REMOTE_MODELS = 200
 
         internal fun secretsOf(provider: ProviderSetting): List<String> {
             val keys = when (provider) {

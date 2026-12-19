@@ -220,7 +220,6 @@ import me.rerere.rikkihub.service.CompressStatus
 import me.rerere.rikkihub.service.CompressOrigin
 import me.rerere.rikkihub.service.CompressErrorCodes
 import me.rerere.rikkihub.service.CompressRejectedException
-import me.rerere.rikkihub.ui.components.creator.visibleAssistants
 import me.rerere.rikkihub.ui.context.LocalSettings
 import me.rerere.rikkihub.ui.floating.ChatFloatingPanel
 import me.rerere.rikkihub.ui.floating.ChatFloatingStrip
@@ -2198,7 +2197,7 @@ internal class AssistiveBallWindowController(
                 is Overlay.Models -> ModelPicker(showing, bounds)
                 is Overlay.CodemodeReview -> CodemodeReviewOverlay(showing, bounds)
                 is Overlay.Assistants -> {
-                    val assistants = LocalSettings.current.visibleAssistants()
+                    val assistants = LocalSettings.current.assistants
                     val shape = RoundedCornerShape(18.dp)
                     val width = minOf(320f, bounds.width)
                     Surface(

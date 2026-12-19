@@ -39,7 +39,6 @@ import me.rerere.rikkihub.utils.JsonInstant
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import me.rerere.rikkihub.data.model.mainPromptText
-import me.rerere.rikkihub.data.model.withMainPromptText
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -410,33 +409,5 @@ class CreatorToolsIntegrationTest {
                 throw AssertionError("${kind.name} ${command.name}: ${it.message}", it)
             })
         }
-    }
-
-    @Test fun legacyDefaultPromptIsUpgradedButEditedOnesAreKept() {
-        val legacy = CreatorAssistantDefinition.LEGACY_SYSTEM_PROMPTS
-        assertEquals(7, legacy.size)
-        assertEquals(legacy.size, legacy.distinct().size)
-        assertFalse(CreatorAssistantDefinition.SYSTEM_PROMPT in legacy)
-        // 2.9.0 – 2.21.x still listed the COMPRESS slot; 2.22.0 – 2.27.0 had read-only providers; 2.28.0 – 2.32.0 folded the SillyTavern objects.
-        assertTrue(legacy[1].contains("OCR, COMPRESS)"))
-        assertTrue(legacy[2].contains("Read-only references for looking up ids: providers [PROVIDER]"))
-        assertTrue(legacy[3].contains("Mode injections [MODE_INJECTION] (模式注入)"))
-        assertFalse(legacy[4].contains("Dice [DICE]"))
-        assertTrue(legacy[5].contains("Dice [DICE]"))
-        assertTrue(legacy[5].contains("Sub-agent presets [SUBAGENT_PRESET]"))
-        assertTrue(CreatorAssistantDefinition.SYSTEM_PROMPT.contains("SetCollaboration"))
-        assertTrue(CreatorAssistantDefinition.SYSTEM_PROMPT.contains("PRESET_ENTRY") && CreatorAssistantDefinition.SYSTEM_PROMPT.contains("LOREBOOK_ENTRY"))
-        legacy.forEach { assertEquals(CreatorAssistantDefinition.SYSTEM_PROMPT, CreatorAssistantDefinition.upgradedSystemPrompt(it)) }
-        val edited = legacy.last() + "\nUse short answers."
-        assertEquals(edited, CreatorAssistantDefinition.upgradedSystemPrompt(edited))
-        assertEquals("my own", CreatorAssistantDefinition.upgradedSystemPrompt("my own"))
-    }
-
-    @Test(timeout = 60_000) fun settingsLoadUpgradesAnUneditedCreatorPrompt() = test {
-        val legacy = CreatorAssistantDefinition.LEGACY_SYSTEM_PROMPTS.last()
-        f.settings.update { s -> s.copy(assistants = s.assistants.map {
-            if (CreatorAssistantDefinition.isCreator(it.id)) it.withMainPromptText(legacy) else it }) }
-        val creator = f.settings.settingsSnapshot().assistants.single { CreatorAssistantDefinition.isCreator(it.id) }
-        assertEquals(CreatorAssistantDefinition.SYSTEM_PROMPT, creator.mainPromptText)
     }
 }

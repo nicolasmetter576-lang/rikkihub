@@ -22,11 +22,6 @@ import me.rerere.rikkihub.data.ai.tavern.TavernRuntime
 import me.rerere.rikkihub.data.creator.definition.AssistantRegistry
 import me.rerere.rikkihub.data.creator.runtime.CreatorToolSurface
 import me.rerere.rikkihub.data.creator.storage.CreatorReadDomain
-import me.rerere.rikkihub.data.creator.storage.CreatorTranscriptStore
-import me.rerere.rikkihub.data.creator.vault.CreatorDatabase
-import me.rerere.rikkihub.data.creator.vault.CreatorDatabaseFactory
-import me.rerere.rikkihub.data.creator.vault.CreatorVault
-import me.rerere.rikkihub.data.creator.vault.CreatorVaultKeyStore
 import me.rerere.rikkihub.data.event.AppEventBus
 import me.rerere.rikkihub.data.workspace.WorkspaceLegacySessionInvalidation
 import me.rerere.rikkihub.data.workspace.AndroidWorkspaceDeviceStorage
@@ -324,7 +319,6 @@ val appModule = module {
             generationLoop = get(),
             persistentBashSessionManager = get(),
             qubagu = Qubagu(get<TavernRuntime>().regexFactory),
-            creatorToolSurface = get(),
             creatorSkill = get(),
             bookStore = get(),
             filesManager = get(),
@@ -339,22 +333,12 @@ val appModule = module {
     // ---- 创造域 ----
 
     single { AssistantRegistry() }
-    single { me.rerere.rikkihub.data.creator.runtime.CreatorSkillEngine(get(), get(), get(), get()) }
     single {
         me.rerere.rikkihub.data.creator.CreatorSkillService(
-            context = get(), scope = get(), settings = get(), conversations = get(),
-            engine = get(), management = lazy { get() },
-            onDisabled = { get<ChatService>().stopCreatorSessions() },
+            context = get(), scope = get(), settings = get(), conversations = get(), surface = get(),
+            management = lazy { get() }, characters = get(), chat = lazy { get() },
         )
     }
-
-    single<CreatorDatabase> { CreatorDatabaseFactory.create(get()) }
-
-    single { CreatorVault(database = get()) }
-
-    single<me.rerere.rikkihub.data.creator.vault.CreatorStore> { get<CreatorVault>() }
-
-    single { CreatorVaultKeyStore(context = get()) }
 
     single {
         CreatorToolSurface(
@@ -364,13 +348,6 @@ val appModule = module {
                 settingsProvider = { get<me.rerere.rikkihub.data.datastore.SettingsStore>().settingsFlow.value },
                 client = me.rerere.rikkihub.data.creator.runtime.CreatorProviderTester.ManagerClient(get()),
             ),
-        )
-    }
-
-    single {
-        CreatorTranscriptStore(
-            dir = java.io.File(CreatorDatabaseFactory.vaultDir(get()), "transcripts"),
-            json = get(),
         )
     }
 
@@ -395,15 +372,6 @@ val appModule = module {
                     )
                 }
             },
-        )
-    }
-
-    single {
-        val conversations = get<me.rerere.rikkihub.data.repository.ConversationRepository>()
-        me.rerere.rikkihub.data.creator.storage.CreatorTranscriptMigration(
-            transcripts = get(),
-            conversationExists = { conversations.existsConversationById(it) },
-            insertConversation = { conversations.insertConversation(it) },
         )
     }
 
@@ -618,7 +586,6 @@ val appModule = module {
             translationHistoryRepo = get(),
             memoryScheduler = get(),
             tavernRuntime = get(),
-            managementRuntime = get(),
             creatorSkill = get(),
             characterRepository = get(),
             characterService = get(),

@@ -139,7 +139,7 @@ fun Route.skillRoutes(skillManager: SkillManager, assistants: () -> List<Assista
         get {
             val skills = withContext(Dispatchers.IO) { skillManager.listSkills() to skillManager.builtinSkillNames() }
             val assistants = assistants()
-            call.respond(skills.first.sortedBy { it.name.lowercase() }.map { skill ->
+            call.respond(skills.first.sortedBy { it.displayName.lowercase() }.map { skill ->
                 SkillDto(
                     name = skill.name,
                     description = skill.description,
@@ -160,14 +160,14 @@ fun Route.skillRoutes(skillManager: SkillManager, assistants: () -> List<Assista
             }
             writeLock.withLock {
                 withContext(Dispatchers.IO) {
-                    if (skillManager.findSkill(name) != null) {
+                    if (skillManager.findSkill(SkillManager.userKey(name)) != null) {
                         throw CodedApiException(HttpStatusCode.Conflict, SkillImportException.CODE_EXISTS, "A skill named $name already exists")
                     }
                     skillManager.saveSkill(name, newSkillTemplate(name, description))
                         ?: throw CodedApiException(HttpStatusCode.InternalServerError, SkillImportException.CODE_SAVE_FAILED, "Failed to save skill")
                 }
             }
-            call.respond(HttpStatusCode.Created, SkillImportResponse(listOf(name)))
+            call.respond(HttpStatusCode.Created, SkillImportResponse(listOf(SkillManager.userKey(name))))
         }
 
         post("/import") {
@@ -211,10 +211,10 @@ fun Route.skillRoutes(skillManager: SkillManager, assistants: () -> List<Assista
             post("/override") {
                 val skill = requireSkill(skillManager, call.parameters["name"])
                 if (!skill.isBuiltin) throw BadRequestException("Only builtin skills can be copied for editing")
-                writeLock.withLock {
+                val copy = writeLock.withLock {
                     withContext(Dispatchers.IO) { skillManager.copyBuiltinToUser(skill.name) }
                 } ?: throw CodedApiException(HttpStatusCode.Conflict, "SKILL_CHANGED", "Skill changed; reload and retry")
-                call.respond(HttpStatusCode.Created, SkillImportResponse(listOf(skill.name)))
+                call.respond(HttpStatusCode.Created, SkillImportResponse(listOf(copy.name)))
             }
 
             get("/files") {
@@ -245,7 +245,7 @@ fun Route.skillRoutes(skillManager: SkillManager, assistants: () -> List<Assista
                 requireWritable(skillManager, skill)
                 val path = normalizeSkillPath(call.request.queryParameters["path"])
                 val request = readWorkspaceFileWriteRequest(call)
-                if (path == "SKILL.md") validateSkillMarkdown(request.content, skill.name)
+                if (path == "SKILL.md") validateSkillMarkdown(request.content, skill.displayName)
                 val revision = writeLock.withLock {
                     withContext(Dispatchers.IO) {
                         val target = skillManager.resolveSkillFile(skill, path)

@@ -52,7 +52,7 @@ internal object NativeCollections {
     private val ASSISTANT_REGEX = Regex("^settings\\.assistants\\.($UUID_RE)\\.regexScripts$")
 
     /** Collection ids of the form `settings.<lorebooks|assistants>.<label>.<part>` that may name an object created earlier in the batch. */
-    val NESTED_LABEL = Regex("^settings\\.(lorebooks|assistants|providers)\\.(\\$\\d+)\\.(entries|presetEntries|regexScripts|models)$")
+    val NESTED_LABEL = Regex("^settings\\.(lorebooks|assistants|providers)\\.(\\$\\d+(?:\\[\\d+\\])?)\\.(entries|presetEntries|regexScripts|models)$")
 
     fun isNative(collectionId: String): Boolean = resolve(collectionId) != null
 

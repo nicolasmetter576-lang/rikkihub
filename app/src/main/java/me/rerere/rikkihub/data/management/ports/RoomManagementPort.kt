@@ -50,6 +50,7 @@ interface RoomManagementBackend {
 
     // receipts (operation_receipts table)
     suspend fun receiptAfter(operationId: String): String?
+    suspend fun removeManagementReceipts(operationIds: Set<String>)
     suspend fun writeReceipt(operationId: String, objectKey: String, after: String)
 
     // subagent presets
@@ -158,12 +159,11 @@ class RoomManagementPort(
         "busy" to (busy?.let(::JsonPrimitive) ?: JsonNull),
     )
 
-    /** Plain text only; tool/server-tool/media candidates are visible as non-text and never editable. */
     private fun treeJson(c: Conversation) = JsonArray(c.messageNodes.map { node ->
         conversationNodeJson(node.id.toString(), node.selectIndex, node.messages.map { message ->
-            val plain = message.parts.all { it is UIMessagePart.Text }
+            val parts = message.parts.filterIsInstance<UIMessagePart.Text>()
             Triple(message.id.toString(), message.role.name,
-                if (plain) message.parts.joinToString("\n") { (it as UIMessagePart.Text).text } else null)
+                parts.takeIf { it.isNotEmpty() }?.joinToString("\n") { it.text })
         })
     })
 
@@ -246,23 +246,31 @@ class RoomManagementPort(
             } catch (e: me.rerere.rikkihub.data.ai.tools.SubagentPresetConflictException) {
                 throw ConcurrencyConflict(op.objectRefs.firstOrNull(), null, null, null)
             }
-            val after = op.objectRefs.mapNotNull { ref -> currentToken(ref)?.let { TokenRef(ref, it) } }.toMutableList()
-            if (op is SubagentPresetStoreOp) {
-                // Deletion leaves no object token. Keep the affected collections as undo baselines.
-                for (entry in expected.filterIsInstance<ReadSetEntry.Collection>()) {
-                    val ref = ObjectRef(ManagementDomain.SUBAGENT_PRESET, "collection:${entry.collectionId}")
-                    val token = if (entry.collectionId == SubagentCollections.LIBRARY)
-                        entry.expected.copy(revision = entry.expected.revision + 1)
-                    else collectionToken(entry.collectionId)
-                    after += TokenRef(ref, token)
-                }
-            }
-            val receipt = StoreReceipt(operationId, store, System.currentTimeMillis(), after,
-                operationFingerprint = fingerprint, storageEpoch = backend.epoch())
-            backend.writeReceipt(receiptId(operationId), op.objectRefs.joinToString(",") { it.toString() },
-                JsonInstant.encodeToString(StoreReceipt.serializer(), receipt))
-            receipt
+            recordReceipt(op, operationId, expected)
         }
+
+    private suspend fun recordReceipt(
+        op: StoreOperation,
+        operationId: String,
+        expected: List<ReadSetEntry>,
+    ): StoreReceipt {
+        val after = op.objectRefs.mapNotNull { ref -> currentToken(ref)?.let { TokenRef(ref, it) } }.toMutableList()
+        if (op is SubagentPresetStoreOp) {
+            // Deletion leaves no object token. Keep the affected collections as undo baselines.
+            for (entry in expected.filterIsInstance<ReadSetEntry.Collection>()) {
+                val ref = ObjectRef(ManagementDomain.SUBAGENT_PRESET, "collection:${entry.collectionId}")
+                val token = if (entry.collectionId == SubagentCollections.LIBRARY)
+                    entry.expected.copy(revision = entry.expected.revision + 1)
+                else collectionToken(entry.collectionId)
+                after += TokenRef(ref, token)
+            }
+        }
+        val receipt = StoreReceipt(operationId, store, System.currentTimeMillis(), after,
+            operationFingerprint = fingerprint(op), storageEpoch = backend.epoch())
+        backend.writeReceipt(receiptId(operationId), op.objectRefs.joinToString(",") { it.toString() },
+            JsonInstant.encodeToString(StoreReceipt.serializer(), receipt))
+        return receipt
+    }
 
     private suspend fun execute(op: StoreOperation, operationId: String) {
         when (op) {
@@ -271,34 +279,72 @@ class RoomManagementPort(
                 backend.applyConversationCommand(Uuid.parse(op.conversationId), expectedVersion,
                     operationId, op.command, op.hostIds)
             }
-            is ConversationRefStripOp -> {
-                val removed = op.removedId
-                val targets = when (val scope = op.scope) {
-                    is RefScope.ByIds -> scope.ids
-                    RefScope.AllOrdinary -> backend.referenceRows().map { it.id }
-                }
-                for ((index, id) in targets.sorted().withIndex()) {
-                    val row = backend.conversationRow(Uuid.parse(id)) ?: continue
-                    if (row.deletedAt != null) continue
-                    val patch = when (op.field) {
-                        RefField.LOREBOOK_IDS -> {
-                            if (row.lorebookIds.none { it.toString() == removed }) continue
-                            ConversationMutationCommand.PatchMetadata(
-                                lorebookIds = row.lorebookIds.map { it.toString() }.filterNot { it == removed }.toSet())
-                        }
-                        RefField.MODE_INJECTION_IDS -> {
-                            if (row.modeInjectionIds.none { it.toString() == removed }) continue
-                            ConversationMutationCommand.PatchMetadata(
-                                modeInjectionIds = row.modeInjectionIds.map { it.toString() }.filterNot { it == removed }.toSet())
-                        }
-                    }
-                    backend.applyConversationCommand(row.id, ConversationVersion(0, row.generation, row.revision),
-                        "$operationId#$index", patch, ConversationHostIds())
-                }
-            }
+            is ConversationRefStripOp -> stripReferences(op, operationId)
             is CharacterStoreOp -> executeCharacter(op)
             else -> throw IllegalArgumentException("Unknown Room operation")
         }
+    }
+
+    private suspend fun stripReferences(
+        op: ConversationRefStripOp,
+        operationId: String,
+        original: Map<String, VersionToken>? = null,
+        removals: List<ConversationRefStripOp> = listOf(op),
+    ) {
+        val targets = when (val scope = op.scope) {
+            is RefScope.ByIds -> scope.ids
+            RefScope.AllOrdinary -> backend.referenceRows().map { it.id }
+        }
+        val epoch = backend.epoch()
+        for ((index, id) in targets.sorted().withIndex()) {
+            val rowOperation = "$operationId#$index"
+            if (backend.receiptAfter(rowOperation) != null) continue
+            val row = backend.conversationRow(Uuid.parse(id)) ?: continue
+            if (row.deletedAt != null) continue
+            if (original != null) {
+                val baseline = original.getValue(id)
+                if (baseline.epoch != epoch || baseline.generation != row.generation) continue
+            }
+            val removed = removals.filter { candidate ->
+                candidate.field == op.field && (candidate === op || id in (candidate.scope as? RefScope.ByIds)?.ids.orEmpty())
+            }.mapTo(hashSetOf()) { it.removedId }
+            val ids = when (op.field) {
+                RefField.LOREBOOK_IDS -> row.lorebookIds
+                RefField.MODE_INJECTION_IDS -> row.modeInjectionIds
+            }
+            val kept = ids.mapTo(linkedSetOf()) { it.toString() } - removed
+            if (kept.size == ids.size) continue
+            val patch = when (op.field) {
+                RefField.LOREBOOK_IDS -> ConversationMutationCommand.PatchMetadata(lorebookIds = kept)
+                RefField.MODE_INJECTION_IDS -> ConversationMutationCommand.PatchMetadata(modeInjectionIds = kept)
+            }
+            backend.applyConversationCommand(row.id, ConversationVersion(0, row.generation, row.revision),
+                rowOperation, patch, ConversationHostIds())
+        }
+    }
+
+    /** Each row is committed with its own receipt, even if the final step receipt was never written. */
+    internal suspend fun referenceProgress(op: ConversationRefStripOp, operationId: String): List<TokenRef>? {
+        val ids = (op.scope as? RefScope.ByIds)?.ids ?: return null
+        val epoch = backend.epoch()
+        return ids.sorted().mapIndexedNotNull { index, id ->
+            val after = backend.receiptAfter("$operationId#$index") ?: return@mapIndexedNotNull null
+            val (generation, revision) = after.split(':').map { it.toLong() }
+            TokenRef(ObjectRef(ManagementDomain.CONVERSATION, id), VersionToken(epoch, generation, revision))
+        }
+    }
+
+    /** Finish only the frozen references of a committed settings deletion, preserving subsequent row edits. */
+    internal suspend fun finishReferenceRemoval(
+        op: ConversationRefStripOp,
+        operationId: String,
+        original: Map<String, VersionToken>,
+        removals: List<ConversationRefStripOp>,
+    ): OperationFact = mutex.withLock {
+        if (op.scope !is RefScope.ByIds || backend.receiptAfter(receiptId(operationId)) != null)
+            return@withLock reconcile(op, operationId)
+        stripReferences(op, operationId, original, removals)
+        OperationFact(OperationFactStatus.APPLIED, recordReceipt(op, operationId, emptyList()))
     }
 
     private suspend fun executeCharacter(op: CharacterStoreOp) {
@@ -390,6 +436,16 @@ class RoomManagementPort(
                 op.objectRefs.map { TokenRef(it, VersionToken(backend.epoch(), generation, revision)) },
                 operationFingerprint = fingerprint(op), storageEpoch = backend.epoch())
             return OperationFact(OperationFactStatus.APPLIED, receipt)
+        }
+        if (op is ConversationRefStripOp && op.scope is RefScope.ByIds) {
+            val completed = checkNotNull(referenceProgress(op, operationId))
+            if (completed.isEmpty()) return OperationFact(OperationFactStatus.NOT_APPLIED)
+            if (completed.size == op.scope.ids.size) {
+                return OperationFact(OperationFactStatus.APPLIED, StoreReceipt(
+                    operationId, store, System.currentTimeMillis(), completed,
+                    operationFingerprint = fingerprint(op), storageEpoch = backend.epoch(),
+                ))
+            }
         }
         // Multi-row/derived Room writes without a management receipt: the outcome cannot be
         // proven either way from a missing row, so recovery must review it natively.

@@ -381,25 +381,56 @@ class SettingsDomainAdapter(override val domain: ManagementDomain) : ManagementD
         const val MAX_TRANSACTION_OPS = 64
         const val MAX_BULK = 200
 
-        /**
-         * Replaces string values equal to the label of an earlier Create/Clone with its host-allocated id.
-         * Other strings (including "$5" written as text) stay untouched; the creator bridge validates
-         * references in id positions before planning.
-         */
+        internal val ASSISTANT_ID_FIELDS = setOf(
+            "tags", "chatModelId", "workspaceId", "mcpServers", "enabledSkills", "modeInjectionIds",
+            "lorebookIds", "diceIds", "quickMessageIds", "copyFrom",
+        )
+
+        internal fun mapIdValues(value: JsonElement, resolve: (String) -> String): JsonElement = when (value) {
+            is JsonArray -> JsonArray(value.map { mapIdValues(it, resolve) })
+            is JsonPrimitive -> if (value.isString) JsonPrimitive(resolve(value.content)) else value
+            is JsonObject -> value
+        }
+
+        /** Resolve the references only. A prompt, replacement pattern or provider's model name may literally be "$0". */
         internal fun resolveLabels(command: SettingsDomainCommand, assigned: Map<String, String>): SettingsDomainCommand {
             if (assigned.isEmpty()) return command
-            val strict = SettingsCollectionInterpreter.strictJson
-            val element = strict.encodeToJsonElement(SettingsDomainCommand.serializer(), command)
-            fun walk(e: JsonElement): JsonElement = when (e) {
-                is JsonObject -> JsonObject(e.mapValues { walk(it.value) })
-                is JsonArray -> JsonArray(e.map(::walk))
-                is JsonPrimitive -> if (e.isString) assigned[e.content]?.let(::JsonPrimitive) ?: e else e
+            fun id(raw: String) = assigned[raw] ?: raw
+            val nested = NativeCollections.NESTED_LABEL.matchEntire(command.collectionId)
+            val collection = if (nested == null) command.collectionId else {
+                val (parent, label, child) = nested.destructured
+                "settings.$parent.${id(label)}.$child"
             }
-            val resolved = strict.decodeFromJsonElement(SettingsDomainCommand.serializer(), walk(element))
-            // The models / entries / prompt entries / regex scripts of a parent created earlier in the batch: "settings.lorebooks.$0.entries".
-            val match = NativeCollections.NESTED_LABEL.matchEntire(resolved.collectionId) ?: return resolved
-            val id = assigned[match.groupValues[2]] ?: return resolved
-            return resolved.copy(collectionId = "settings.${match.groupValues[1]}.$id.${match.groupValues[3]}")
+            fun fields(values: Map<String, JsonElement>) = values.mapValues { (key, value) ->
+                if (collection == "settings.assistants" && key in ASSISTANT_ID_FIELDS ||
+                    collection == "settings.lorebooks" && key == "copyFrom"
+                ) mapIdValues(value, ::id) else value
+            }
+            val resolved = when (val action = command.action) {
+                is SettingsAction.Create -> action.copy(fields = fields(action.fields))
+                is SettingsAction.CreateMany -> action.copy(items = action.items.map(::fields))
+                is SettingsAction.Patch -> action.copy(id = id(action.id), fields = fields(action.fields))
+                is SettingsAction.PatchMany -> action.copy(patches = action.patches.map {
+                    it.copy(id = id(it.id), fields = fields(it.fields))
+                })
+                is SettingsAction.Delete -> action.copy(id = id(action.id))
+                is SettingsAction.DeleteMany -> action.copy(ids = action.ids.map(::id))
+                is SettingsAction.Reorder -> action.copy(orderedIds = action.orderedIds.map(::id))
+                is SettingsAction.Clone -> action.copy(id = id(action.id))
+                is SettingsAction.BindAssistant -> action.copy(assistantId = id(action.assistantId), targetId = id(action.targetId))
+                is SettingsAction.SetField -> if (action.fieldId.startsWith("settings.defaults.slot.")) {
+                    action.copy(value = mapIdValues(action.value, ::id))
+                } else action
+                is SettingsAction.ResetPrompt -> action
+                is SettingsAction.SetCollaboration -> action.copy(id = id(action.id), config = action.config?.let { config ->
+                    config.copy(
+                        fusionSpecialistId = config.fusionSpecialistId?.let(::id),
+                        stewardModelId = config.stewardModelId?.let(::id),
+                        enabledSpecialistIds = config.enabledSpecialistIds?.mapTo(linkedSetOf(), ::id),
+                    )
+                })
+            }
+            return command.copy(collectionId = collection, action = resolved)
         }
 
         fun collectionLabel(collection: String): String = when {

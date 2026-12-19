@@ -930,6 +930,7 @@
       "open_compress": "压缩上下文",
       "pill": "上下文构成"
     },
+    "approval_failed": "未能确认提交结果。请检查连接，若仍在等待，可重试。",
     "approval_already_handled": "该审批请求已在其他端处理或已失效，页面状态将自动同步。",
     "approval_script_changed": "脚本内容在审批前已发生变化，请刷新后再确认。",
     "stale": {

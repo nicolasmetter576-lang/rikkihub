@@ -15,8 +15,6 @@ import {
   reportSettingsError,
 } from "@overlay/components/settings/settings-ui";
 import { getAssistantDisplayName } from "~/lib/display";
-import { useCreatorSkillStatus } from "~/hooks/use-creator-skill";
-import { isCreatorConversation } from "~/lib/creator-proposals";
 import { isDefaultAssistant } from "@overlay/lib/settings";
 import { promptPreviewText } from "@overlay/lib/tavern";
 import { presetApi } from "@overlay/lib/characters";
@@ -31,9 +29,7 @@ const NO_ASSISTANTS: AssistantProfile[] = [];
 export default function SettingsAssistantsPage() {
   const { t } = useTranslation("settings");
   const navigate = useNavigate();
-  const allAssistants = useSettingsStore((state) => state.settings?.assistants) ?? NO_ASSISTANTS;
-  const { data: creator, isError } = useCreatorSkillStatus();
-  const assistants = creator?.legacyVisible || isError ? allAssistants : allAssistants.filter(a => !isCreatorConversation(a.id));
+  const assistants = useSettingsStore((state) => state.settings?.assistants) ?? NO_ASSISTANTS;
   const [params, setParams] = useSearchParams();
   const [createOpen, setCreateOpen] = React.useState(() => params.get("new") === "1");
   React.useEffect(() => {
@@ -74,10 +70,8 @@ export default function SettingsAssistantsPage() {
     if (index < 0 || target < 0 || target >= assistants.length) {
       return;
     }
-    const ids = allAssistants.map((item) => item.id);
-    const from = ids.indexOf(assistant.id);
-    const to = ids.indexOf(assistants[target].id);
-    [ids[from], ids[to]] = [ids[to], ids[from]];
+    const ids = assistants.map((item) => item.id);
+    [ids[index], ids[target]] = [ids[target], ids[index]];
     setMoving(assistant.id);
     try {
       await api.put("assistants/order", { ids });
@@ -138,7 +132,6 @@ export default function SettingsAssistantsPage() {
                   {assistant.enabled === false ? (
                     <Badge variant="outline">{t("assistants.disabled_badge")}</Badge>
                   ) : null}
-                  {isCreatorConversation(assistant.id) && <Badge variant="outline">{t("common:creator_skill.legacy")}</Badge>}
                 </>
               }
               actions={

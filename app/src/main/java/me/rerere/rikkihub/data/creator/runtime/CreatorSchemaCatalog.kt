@@ -202,25 +202,25 @@ object CreatorSchemaCatalog {
             "SOLO uses specialists on demand. FUSION assigns one enabled library specialist by fusionSpecialistId, defaulting to the archivist. " +
             "In TRINE only the steward delegates. For stewardModelId choose a tool-capable chat model ID or null to follow the main chat. " +
             "enabledSpecialistIds is a list of global specialist IDs, [] for none, null to follow library enablement. " +
-            "Use SUBAGENT_PRESET to find IDs. A newly proposed specialist must be approved before assignment. " +
+            "Use SUBAGENT_PRESET to find IDs. Use the returned ID after creating a specialist. " +
             "companionSubagents allows the companion to delegate temporary work. allowRedispatch controls further delegation. " +
             "peerMessaging, activeWake, autoWake and autoContinue are separate choices. Preserve existing permissions. " +
             "In SOLO mainAware controls requests to update the board. In other modes it controls companion contact. " +
-            "Explain mainAware and autoFollow before requesting approval.",
+            "When changing mainAware or autoFollow, explain how the change affects chat.",
     )
 
     private val docs: Map<CreatorObjectKind, Doc> = mapOf(
         CreatorObjectKind.ASSISTANT to Doc(
             summary = "An assistant (助手): a persona the user chats with — name, system prompt, model, parameters, " +
                 "and which lorebooks, quick messages, prompt library entries (MODE_INJECTION), tags, MCP servers, skills and tools it uses. " +
-                "The creator assistant (you) is not listed and cannot be changed.",
+                "Use the current assistant ID when the user asks to change your saved configuration.",
             fields = assistantFields,
             commands = listOf(
                 collaborationCommand("ASSISTANT"),
                 Command("Create", "{fields: {<field>: value, ...}} — unspecified fields take their defaults",
                     """{"kind":"ASSISTANT","command":"Create","params":{"fields":{"name":"English Tutor","systemPrompt":"You are a patient English tutor. Correct my mistakes gently.","temperature":0.7,"presetMessages":[{"role":"assistant","parts":[{"type":"$TEXT_PART","text":"Hi! What would you like to practise today?"}]}]}}}"""),
                 Command("Patch", "targetId + {fields: {only the fields you change}}",
-                    """{"kind":"ASSISTANT","command":"Patch","targetId":"<assistant id>","params":{"fields":{"systemPrompt":"New persona text","lorebookIds":["<lorebook id>"]}}}"""),
+                    """{"kind":"ASSISTANT","command":"Patch","targetId":"<assistant id>","params":{"fields":{"name":"Conversation tutor","lorebookIds":["<lorebook id>"]}}}"""),
                 Command("Clone", "targetId + {name}", """{"kind":"ASSISTANT","command":"Clone","targetId":"<assistant id>","params":{"name":"Tutor (copy)"}}"""),
                 Command("Delete", "targetId", """{"kind":"ASSISTANT","command":"Delete","targetId":"<assistant id>"}""",
                     note = "Deleting an assistant does not delete its conversations."),
@@ -593,8 +593,8 @@ object CreatorSchemaCatalog {
                     "separated by commas or new lines (they are used in turn).",
                 "customHeaders replaces the whole list; an entry without value keeps that header's stored value.",
                 "codex, devin and antigravity are built-in providers that sign in from the app: only name and enabled can be patched.",
-                "Nothing is saved until the user approves. After that, check the connection with creator_test_provider " +
-                    "{providerId, model}; add listModels:true to see the model names the service offers.",
+                "For an explicitly requested connection test use creator_test_provider " +
+                    "{providerId, model}. A separate listModels:true call only fetches the remote model names.",
             ),
         ),
         CreatorObjectKind.BOARD_PRESET to Doc(
@@ -615,7 +615,7 @@ object CreatorSchemaCatalog {
                 "panelDefaults: {type?: \"component\"|\"free\", pinned?, collapsed?, background?, bare?, dockOnly?, tray?}",
                 "template: object — declarative component JSON tree (supports \${params.<key>}, \${t.<key>}, and \$ifParam AST)",
                 "dockFallback: object|string|null — optional compact status-bar tree",
-                "htmlTemplate / dockHtmlTemplate: string|null — optional FREE-panel HTML (triggers Q10 HIGH risk individual review)",
+                "htmlTemplate / dockHtmlTemplate: string|null — optional FREE-panel HTML",
             ),
             commands = listOf(
                 Command("Create", "{spec: {id, category, name, template, ...}}",
@@ -633,7 +633,7 @@ object CreatorSchemaCatalog {
                 "Prefer pure declarative component trees (column, row, grid, card, list, text, divider, bar, gauge, chip, kv, tags, image, button, timeline, items, tabs, map, icon, slots, stat, check_item, secret_box, collapse, media_frame, clock, artifact, graph, messenger, corkboard, radar, initiative, dice_log, ambient).",
                 "Map presets (category=\"map\") are validated with BoardMap: square/hex layers check cols, rows, rules, fill tokens/safe CSS and fog; free canvas layers (grid.type=\"free\") check worldBounds, vectors and fog.",
                 "External URLs (http:, https:, javascript:, file:) are rejected; use asset:<name> or offline icon packs.",
-                "Any custom script (panelDefaults.type=\"free\", htmlTemplate, dockHtmlTemplate, or type=\"html\" node) is flagged HIGH risk (Q10) and must be individually reviewed by the user.",
+                "Any custom script (panelDefaults.type=\"free\", htmlTemplate, dockHtmlTemplate, or type=\"html\" node) must match the requested panel behavior.",
             ),
         ),
         CreatorObjectKind.BOARD_SKIN to Doc(
@@ -686,8 +686,8 @@ object CreatorSchemaCatalog {
                     """{"kind":"BOARD_BLUEPRINT","command":"Delete","targetId":"blueprint.expedition_starter"}"""),
             ),
             notes = listOf(
-                "Every ops batch is parsed via BoardOp.parseList and dry-run applied against an empty BoardSnapshot before proposing.",
-                "Any FREE panel, raw HTML dock, or html component node triggers Q10 HIGH risk individual review.",
+                "Every ops batch is parsed via BoardOp.parseList and dry-run applied against an empty BoardSnapshot before saving.",
+                "Keep unrelated panel content intact.",
             ),
         ),
         CreatorObjectKind.MCP_SERVER to Doc(

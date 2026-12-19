@@ -47,7 +47,6 @@ import me.rerere.rikkihub.data.cli.AcpLocalBridge
 import me.rerere.rikkihub.data.cli.AgySpecialistPreview
 import me.rerere.rikkihub.data.cli.CliAgent
 import me.rerere.rikkihub.data.cli.CliPermissionMode
-import me.rerere.rikkihub.data.creator.definition.CreatorAssistantDefinition
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.datastore.findModelById
@@ -78,7 +77,7 @@ import kotlin.uuid.Uuid
 internal const val GENERIC_EXPERT_ID = "00000000-0000-0000-0000-000000000000"
 
 internal fun CompanionRoute.canIssueWorker(dispatch: Boolean, delegatedBy: String?): Boolean = when {
-    legacyBoard || CreatorAssistantDefinition.isCreator(assistant.id) -> false
+    legacyBoard -> false
     delegatedBy == "subagent" || delegatedBy?.startsWith("expert:") == true -> config.allowRedispatch
     dispatch -> mode != CollaborationMode.SOLO && config.companionSubagents
     else -> mode != CollaborationMode.TRINE && conversation.allowsGenericSubagent(assistant)
@@ -960,9 +959,7 @@ internal class SpecialistRuntime(
         stillCurrent: suspend () -> Boolean,
         block: suspend (List<Tool>) -> T,
     ): T {
-        if (route.legacyBoard || route.mode == CollaborationMode.SOLO ||
-            CreatorAssistantDefinition.isCreator(route.assistant.id)
-        ) return block(emptyList())
+        if (route.legacyBoard || route.mode == CollaborationMode.SOLO) return block(emptyList())
         val settings = settingsStore.settingsFlow.value
         val role = route.specialist
         val allowed = if (route.mode == CollaborationMode.TRINE) setOf(SpecialistCapability.MEMORY_READ)

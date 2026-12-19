@@ -44,8 +44,8 @@ class SkillReadModel(private val read: ManagementReadPort, private val epoch: Lo
             objectTokens[name] ?: VersionToken(epoch, 0, 0)
     }
 
-    suspend fun snapshot(): Snapshot {
-        val ids = read.snapshotIds(SkillCollections.CATALOG)
+    suspend fun snapshot(names: Set<String>): Snapshot {
+        val ids = read.snapshotIds(SkillCollections.CATALOG).filter { it in names }
         val entries = ids.map { id ->
             val json = read.readObjectJson(SkillCollections.CATALOG, id)
                 ?: throw ProposalServiceError.DomainError(ProposalErrorCode.UNKNOWN_OBJECT,

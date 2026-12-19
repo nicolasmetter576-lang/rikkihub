@@ -1,6 +1,7 @@
 package me.rerere.rikkihub.data.management.runtime
 
 import android.util.Log
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.Json
@@ -26,6 +27,7 @@ import me.rerere.rikkihub.data.management.adapters.subagent.SubagentPresetComman
 import me.rerere.rikkihub.data.management.audit.ManagementAuditLog
 import me.rerere.rikkihub.data.management.common.ManagementDomain
 import me.rerere.rikkihub.data.management.common.ObjectRef
+import me.rerere.rikkihub.data.management.common.ReadSetEntry
 import me.rerere.rikkihub.data.management.coordinator.DomainLeaseRegistry
 import me.rerere.rikkihub.data.management.coordinator.EvidenceBasedWriteGate
 import me.rerere.rikkihub.data.management.coordinator.ManagementDomainAdapter
@@ -44,6 +46,9 @@ import me.rerere.rikkihub.data.management.ports.CompensationResult
 import me.rerere.rikkihub.data.management.ports.CompensationStatus
 import me.rerere.rikkihub.data.management.ports.CompositeManagementReadPort
 import me.rerere.rikkihub.data.management.ports.ConversationCommandOp
+import me.rerere.rikkihub.data.management.ports.ConversationRefStripOp
+import me.rerere.rikkihub.data.management.ports.RefField
+import me.rerere.rikkihub.data.management.ports.RefScope
 import me.rerere.rikkihub.data.management.ports.HostIdAllocator
 import me.rerere.rikkihub.data.management.ports.ManagementCommand
 import me.rerere.rikkihub.data.management.ports.OperationFact
@@ -81,6 +86,7 @@ import me.rerere.rikkihub.data.mutation.MutationDomain
 import me.rerere.rikkihub.data.mutation.MutationFencedException
 import me.rerere.rikkihub.data.mutation.MutationRuntime
 import me.rerere.rikkihub.data.model.Conversation
+import me.rerere.rikkihub.data.model.promptLibraryIds
 import me.rerere.rikkihub.data.repository.ConversationRepository
 import me.rerere.rikkihub.data.repository.SubagentPresetRepository
 import me.rerere.rikkihub.data.repository.WorkspaceRepository
@@ -90,20 +96,11 @@ import kotlin.uuid.Uuid
 
 private const val TAG = "ManagementRuntime"
 
-/**
- * The single assembly of the management chain:
- * planner adapters → [CreatorProposalService] (frozen digest, native one-shot approval,
- * atomic claim) → [ManagementMutationCoordinator] (lease, fence, per-step receipts,
- * reconciliation) → store gateways (Settings DataStore, Room, user Skills files).
- *
- * There is no model-facing commit: only [approveAndApply] (called from the native
- * review screen with an in-process review handle) can start business writes.
- */
 class ManagementRuntime(
     private val root: File,
-    settingsStore: SettingsStore,
+    private val settingsStore: SettingsStore,
     private val mutationRuntime: MutationRuntime,
-    roomBackend: RoomManagementBackend,
+    private val roomBackend: RoomManagementBackend,
     skillsBackend: SkillsBackend,
     private val cipher: PayloadCipher,
     /** Write gate input; see [EvidenceBasedWriteGate]. */
@@ -170,7 +167,7 @@ class ManagementRuntime(
      * Startup barrier: restore durable fences, revoke every unconsumed
      * approval, turn APPLYING into NEEDS_RECOVERY, then reconcile from the owning
      * stores' receipts. Only proposals whose every step is proven applied become
-     * APPLIED; everything else keeps its fences until a native review.
+     * APPLIED. Leave unverified writes fenced until the next reconciliation.
      */
     @Volatile private var protectionInstalled = false
 
@@ -189,39 +186,154 @@ class ManagementRuntime(
             installStartupProtection()
             refreshEpoch()
             proposals.invalidateApprovalsAfterRestart()
-            for (proposal in store.listAll().filter { it.status == ProposalStatus.NEEDS_RECOVERY }) {
-                runCatching { reconcileRecovered(proposal) }
-                    .onFailure { Log.w(TAG, "reconcile ${proposal.proposalId} failed", it) }
+            val retired = mutableListOf<Proposal>()
+            val fenced = fences.fencedRefs().mapTo(hashSetOf()) { it.proposalId }
+            for (proposal in store.listAll()) {
+                val legacy = proposal.isLegacyCreatorRecord()
+                try {
+                    // A full database restore discards the local reply records. Never replay a
+                    // pending step against an imported conversation with the same UUID.
+                    if (proposal.lostConfigurationOwner()) {
+                        if (proposal.proposalId in fenced) fences.release(proposal.proposalId)
+                        retired += proposal
+                        continue
+                    }
+                    if (proposal.status == ProposalStatus.NEEDS_RECOVERY) {
+                        if (!reconcileRecovered(proposal, legacy)) continue
+                    } else if (proposal.proposalId in fenced && (proposal.isTerminal || legacy)) {
+                        releaseRecovered(proposal)
+                    }
+                    if (legacy) retired += proposal
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    Log.w(TAG, "reconcile ${proposal.proposalId} failed", failure)
+                }
             }
+            if (retired.isNotEmpty()) {
+                val operationIds = buildSet {
+                    for (proposal in retired) for (step in proposal.steps) {
+                        val key = "${proposal.proposalId}/${step.stepId}"
+                        add(key)
+                        add("$key/compensate")
+                    }
+                }
+                val payloads = retired.filter { it.runId?.startsWith("config:undo:") == true }
+                    .flatMap { it.steps }.mapNotNull { step ->
+                        (StoreOperationCodec.decode(step.opJson) as? SettingsRestoreOp)?.payloadRef
+                            ?.takeIf { it.startsWith("skill-undo-") }
+                    }
+                settingsStore.removeManagementReceipts(operationIds + retired.map { "config:undo:${it.proposalId}" })
+                roomBackend.removeManagementReceipts(operationIds)
+                store.removeRetiredRecords(retired.mapTo(hashSetOf()) { it.proposalId }, operationIds, payloads)
+            }
+            // A retry from the first tool call must also open the gate after a failed app startup.
+            ManagementReadiness.mutationBaseAccepted = true
             started = true
         }
     }
 
-    private suspend fun reconcileRecovered(proposal: Proposal) {
-        val facts = proposal.steps.map { step ->
+    private fun Proposal.isLegacyCreatorRecord(): Boolean = when {
+        runId?.startsWith("config:") == true -> false
+        runId?.startsWith("skill:") == true -> true
+        sessionId == "c0ae7a11-7a3d-4b2e-9f1a-2c4e5d6b7a91" -> true // 2.7 专属会话
+        // 2.8 起固定助手只用会话 UUID 和随机运行 UUID。即使会话早已删除，也能识别原提案。
+        else -> definitionVersion in 1..3 && Uuid.parseOrNull(sessionId) != null &&
+            runId != null && Uuid.parseOrNull(runId) != null
+    }
+
+    private fun Proposal.lostConfigurationOwner(): Boolean {
+        val run = runId?.takeIf { it.startsWith("config:") } ?: return false
+        val dir = File(root.parentFile, "configuration-results/$sessionId")
+        return if (run.startsWith("config:undo:")) dir.listFiles { file -> file.extension == "cfg" }.isNullOrEmpty()
+        else !File(dir, "${run.removePrefix("config:")}.cfg").isFile
+    }
+
+    private suspend fun reconcileRecovered(proposal: Proposal, legacy: Boolean): Boolean {
+        val operations = proposal.steps.map { StoreOperationCodec.decode(it.opJson) }
+        val ids = proposal.steps.map { "${proposal.proposalId}/${it.stepId}" }
+        val facts = operations.mapIndexed { index, op ->
+            val gateway = gateways.getValue(op.store)
+            val id = ids[index]
+            // No application may start until its participation is durable. In particular a file
+            // that happens to match a queued operation must never be moved during recovery.
+            val noIntent = proposal.steps[index].receipt == null && gateway.readParticipation(id) == null
+            when {
+                noIntent && op.store == StoreKind.USER_FILES -> OperationFact(OperationFactStatus.NOT_APPLIED)
+                op is SettingsTransactionOp && settingsStore.receiptFor("$id/compensate") != null ->
+                    OperationFact(OperationFactStatus.NOT_APPLIED)
+                else -> {
+                    val fact = gateway.reconcile(op, id)
+                    if (noIntent && fact.status == OperationFactStatus.UNKNOWN && op !is ConversationRefStripOp)
+                        OperationFact(OperationFactStatus.NOT_APPLIED) else fact
+                }
+            }
+        }.toMutableList()
+        val removals = operations.filterIsInstance<ConversationRefStripOp>()
+        val finishReferences = proposal.runId?.startsWith("config:") == true && removals.isNotEmpty() &&
+            operations.first() is SettingsTransactionOp && facts.first().status == OperationFactStatus.APPLIED
+        if (finishReferences) {
+            val settings = settingsStore.settingsSnapshot()
+            val existingBooks = settings.lorebooks.mapTo(hashSetOf()) { it.id.toString() }
+            val existingPrompts = settings.promptLibraryIds().mapTo(hashSetOf()) { it.toString() }
+            val missing = removals.filter { op ->
+                when (op.field) {
+                    RefField.LOREBOOK_IDS -> op.removedId !in existingBooks
+                    RefField.MODE_INJECTION_IDS -> op.removedId !in existingPrompts
+                }
+            }
+            val original = proposal.readSet.entries.filterIsInstance<ReadSetEntry.Object>()
+                .filter { it.ref.domain == ManagementDomain.CONVERSATION }.associate { it.ref.id to it.expected }
+            for ((index, op) in operations.withIndex()) {
+                if (op !is ConversationRefStripOp || facts[index].status == OperationFactStatus.APPLIED) continue
+                if (op !in missing) return false
+                facts[index] = roomPort.finishReferenceRemoval(op, ids[index], original, missing)
+            }
+        }
+        // In old requests each committed row has its own atomic receipt. Partial effects are
+        // preserved, but the remaining rows must not be changed by migration.
+        val unknown = facts.indices.filter { facts[it].status == OperationFactStatus.UNKNOWN }
+        for (index in unknown) {
+            val op = operations[index] as? ConversationRefStripOp ?: return false
+            if (!legacy || op.scope !is RefScope.ByIds) return false
+            val written = roomPort.referenceProgress(op, ids[index]) ?: return false
+            if (written.isEmpty() || written.size == op.scope.ids.size) return false
+        }
+        val applied = facts.all { it.status == OperationFactStatus.APPLIED }
+        val reason = when {
+            applied -> "RECONCILED_FROM_RECEIPTS"
+            facts.all { it.status == OperationFactStatus.NOT_APPLIED } -> "RECONCILED_NO_EFFECT"
+            legacy -> "RETIRED_PARTIAL_EFFECT"
+            operations.size == 2 && operations[0] is SkillStoreOp.RenameSkillTree &&
+                (operations[1] is SkillStoreOp.CascadeEnabledSkillsRename || operations[1] is SettingsRestoreOp) &&
+                facts[0].status == OperationFactStatus.APPLIED -> {
+                val receipt = checkNotNull(facts[0].receipt)
+                val result = skillsPort.compensate(operations[0], "${receipt.operationId}/compensate", receipt.afterTokens)
+                if (result.status != CompensationStatus.APPLIED) return false
+                "RECONCILED_COMPENSATED"
+            }
+            else -> return false
+        }
+        store.updateProposal(proposal.proposalId) { current ->
+            checkNotNull(current).copy(
+                status = if (applied) ProposalStatus.APPLIED else ProposalStatus.FAILED,
+                statusReason = reason,
+                completedAtMillis = nowMillis(),
+                steps = current.steps.mapIndexed { index, step -> step.copy(receipt = facts[index].receipt ?: step.receipt) },
+            )
+        }
+        val phase = if (applied) JournalPhase.PROPOSAL_APPLIED else JournalPhase.PROPOSAL_FAILED
+        store.append(JournalEntry(nowMillis(), nowMillis(), proposal.proposalId, phase, payload = reason))
+        releaseRecovered(proposal)
+        return true
+    }
+
+    private suspend fun releaseRecovered(proposal: Proposal) {
+        for (step in proposal.steps) {
             val op = StoreOperationCodec.decode(step.opJson)
-            gateways[op.store]?.reconcile(op, "${proposal.proposalId}/${step.stepId}")?.status ?: OperationFactStatus.UNKNOWN
+            gateways.getValue(op.store).releaseParticipation("${proposal.proposalId}/${step.stepId}")
         }
-        if (facts.isNotEmpty() && facts.all { it == OperationFactStatus.APPLIED }) {
-            store.updateProposal(proposal.proposalId) { current ->
-                checkNotNull(current).copy(status = ProposalStatus.APPLIED, statusReason = "RECONCILED_FROM_RECEIPTS",
-                    completedAtMillis = nowMillis())
-            }
-            store.append(JournalEntry(nowMillis(), nowMillis(), proposal.proposalId, JournalPhase.PROPOSAL_APPLIED,
-                payload = "reconciled"))
-            proposal.steps.forEach { step ->
-                val op = StoreOperationCodec.decode(step.opJson)
-                gateways[op.store]?.releaseParticipation("${proposal.proposalId}/${step.stepId}")
-            }
-            fences.release(proposal.proposalId)
-        } else if (facts.isNotEmpty() && facts.all { it == OperationFactStatus.NOT_APPLIED }) {
-            // Provably no business effect: terminal FAILED without effect, fences released.
-            store.updateProposal(proposal.proposalId) { current ->
-                checkNotNull(current).copy(status = ProposalStatus.FAILED, statusReason = "RECONCILED_NO_EFFECT",
-                    completedAtMillis = nowMillis())
-            }
-            fences.release(proposal.proposalId)
-        }
+        fences.release(proposal.proposalId)
     }
 
     /**
@@ -329,7 +441,7 @@ class ManagementRuntime(
         return proposal
     }
 
-    private fun encodeCommand(command: ManagementCommand): String {
+    internal fun encodeCommand(command: ManagementCommand): String {
         val json = kotlinx.serialization.json.Json { encodeDefaults = true }
         return when (command) {
             is me.rerere.rikkihub.data.management.adapters.SettingsBatchCommand ->
@@ -498,7 +610,7 @@ class ManagementRuntime(
     val proposalChanges: kotlinx.coroutines.flow.Flow<String> get() = proposalChangeSignals
 
     private fun announce(proposal: Proposal) {
-        if (proposal.runId?.startsWith("skill:") != true) proposalChangeSignals.tryEmit(proposal.sessionId)
+        if (proposal.runId?.startsWith("skill:") != true && proposal.runId?.startsWith("config:") != true) proposalChangeSignals.tryEmit(proposal.sessionId)
     }
 
     // ---------------------------------------------------------------- native approval
@@ -510,7 +622,12 @@ class ManagementRuntime(
         return proposals.nativeReview(proposalId)
     }
 
-    /** The only business-write entry: exact native approval → atomic claim → coordinator. */
+    internal suspend fun applyConfiguration(proposal: Proposal): Proposal {
+        ensureStarted()
+        val claimed = proposals.claimConfiguration(proposal)
+        return coordinator.applyClaimed(claimed.proposalId, adapter(claimed.commandDomain))
+    }
+
     suspend fun approveAndApply(review: NativeProposalReview): Proposal {
         ensureStarted()
         refreshEpoch()
@@ -739,6 +856,8 @@ class AppRoomManagementBackend(
     }
 
     override suspend fun receiptAfter(operationId: String): String? = conversations.operationReceipt(operationId)?.afterToken
+    override suspend fun removeManagementReceipts(operationIds: Set<String>) =
+        conversations.removeManagementReceipts(operationIds)
     override suspend fun writeReceipt(operationId: String, objectKey: String, after: String) =
         conversations.writeManagementReceipt(operationId, objectKey, after)
 

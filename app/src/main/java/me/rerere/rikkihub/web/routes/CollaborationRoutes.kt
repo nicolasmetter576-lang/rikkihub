@@ -21,7 +21,6 @@ import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.jsonObject
 import me.rerere.rikkihub.data.board.CompanionRoute
 import me.rerere.rikkihub.data.datastore.Settings
-import me.rerere.rikkihub.data.creator.definition.CreatorAssistantDefinition
 import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.datastore.getAssistantById
 import me.rerere.rikkihub.data.db.entity.BoardEntity
@@ -41,7 +40,6 @@ import me.rerere.rikkihub.service.ChatService
 import me.rerere.rikkihub.utils.JsonInstant
 import me.rerere.rikkihub.web.BadRequestException
 import me.rerere.rikkihub.web.ConflictException
-import me.rerere.rikkihub.web.ForbiddenException
 import me.rerere.rikkihub.web.NotFoundException
 import java.util.UUID
 import kotlin.uuid.Uuid
@@ -101,7 +99,6 @@ internal fun Route.collaborationRoutes(
     workspaces: WorkspaceRepository? = null,
 ) {
     fun assistant(id: Uuid): Assistant {
-        if (CreatorAssistantDefinition.isCreator(id)) throw ForbiddenException("Collaboration unavailable for creator")
         return settings.settingsFlow.value.getAssistantById(id) ?: throw NotFoundException("Assistant not found")
     }
 
@@ -238,7 +235,6 @@ internal fun Route.subagentRoutes(
             if (chatId != null && edit?.action == "defaults" || chatId == null && edit?.action == "inherit") {
                 throw BadRequestException("Invalid subagent settings scope")
             }
-            if (CreatorAssistantDefinition.isCreator(owner)) throw ForbiddenException("Collaboration unavailable for creator")
             val generating = chatId != null && chat.getGenerationJobStateFlow(id).first() != null
             if (generating && edit != null) throw ConflictException("Generation in progress")
             val state = try {

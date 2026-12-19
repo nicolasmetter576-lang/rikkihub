@@ -95,7 +95,7 @@ internal fun creatorSkillReview(
                     provider.effectiveApiKeyEntries().any { it.key.isNotBlank() })
                 add(DiffLine(tr("凭据去向", "Credential destination"), null, if (carries)
                     tr("请求将向新地址发送已保存的凭据或请求头，请核对地址。", "Requests will send saved credentials or headers to the new endpoint.")
-                else tr("请核对新地址及其接收的请求。", "Check the destination before applying.")))
+                else tr("已更新请求地址。", "Request destination updated.")))
             }
         }
         for (step in proposal.steps) {
@@ -106,8 +106,8 @@ internal fun creatorSkillReview(
                     is BoardAssetStoreOp.Delete -> op.previousJson
                 }
                 val after = (op as? BoardAssetStoreOp.Put)?.json
-                require(listOfNotNull(before, after).none(CreatorSkillEngine::containsCredential))
-                add(DiffLine("${op.kind.wire} · ${op.id}", before, after))
+                val secret = listOfNotNull(before, after).any(CreatorSkillEngine::containsCredential)
+                add(DiffLine("${op.kind.wire} · ${op.id}", before.takeUnless { secret }, after.takeUnless { secret }, secret))
             }
         }
     }

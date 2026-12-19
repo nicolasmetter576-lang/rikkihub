@@ -15,14 +15,14 @@ import {
   Layers,
   RefreshCw,
   Repeat,
-  SlidersHorizontal,
+  Quote,
   Star,
   Trash2,
   Zap,
 } from "lucide-react";
 
 import { useSettingsStore } from "~/stores";
-import { CreatorQuoteContext } from "~/hooks/use-creator-skill";
+import { ConfigurationChanges, RecordedConfiguration, type ConfigurationResult } from "./configuration-result";
 import type {
   AssistantProfile,
   MessageDto,
@@ -61,6 +61,9 @@ import { ChatMessageTranslation, TranslateActionsButton } from "./chat-message-t
 import { MessageParts } from "./message-part";
 
 interface ChatMessageProps {
+  result?: ConfigurationResult | null;
+  resultVersion?: number;
+  onQuote?: (text: string) => void;
   conversationId?: string;
   node: MessageNodeDto;
   message: MessageDto;
@@ -323,6 +326,8 @@ const ChatMessageActionsRow = React.memo(
     canEditAgyHistory = false,
     alignRight,
     confirmRegeneration,
+    onQuote,
+    resultVersion = -1,
     onEdit,
     onRegenerate,
     onSelectBranch,
@@ -342,6 +347,8 @@ const ChatMessageActionsRow = React.memo(
     canEditAgyHistory?: boolean;
     alignRight: boolean;
     confirmRegeneration?: boolean;
+    onQuote?: ChatMessageProps["onQuote"];
+    resultVersion: number;
     onEdit?: (message: MessageDto) => void | Promise<void>;
     onRegenerate?: (messageId: string) => void | Promise<void>;
     onSelectBranch?: ChatMessageProps["onSelectBranch"];
@@ -360,11 +367,11 @@ const ChatMessageActionsRow = React.memo(
     const [confirmRelated, setConfirmRelated] = React.useState(false);
     const [forking, setForking] = React.useState(false);
     const [favoriting, setFavoriting] = React.useState(false);
-    const configureQuote = React.useContext(CreatorQuoteContext);
+    const quoting = React.useRef(false);
     const [citation, setCitation] = React.useState<{ text: string; selected: boolean } | null>(null);
 
     const captureSelection = (event: React.SyntheticEvent<HTMLButtonElement>) => {
-      if (!configureQuote) return;
+      if (!onQuote) return;
       const selection = window.getSelection();
       const bubble = event.currentTarget.closest("[data-message-role]")?.querySelector("[data-message-bubble]");
       const parts = Array.from(bubble?.querySelectorAll<HTMLElement>(':scope > [data-part="text"]') ?? []);
@@ -492,6 +499,7 @@ const ChatMessageActionsRow = React.memo(
       <div
         className={cn(
           "flex w-full items-center gap-1",
+          resultVersion >= 0 && "flex-wrap",
           alignRight ? "justify-end" : "justify-start",
         )}
       >
@@ -627,11 +635,14 @@ const ChatMessageActionsRow = React.memo(
               <AppearanceIcon slot="action/ellipsis" fallback={Ellipsis} className="size-3.5" />
             </Button>
           </DropdownMenuTrigger>
-          <DropdownMenuContent align={alignRight ? "end" : "start"}>
-            {configureQuote && citation && (
-              <DropdownMenuItem onSelect={() => configureQuote(citation.text)}>
-                <SlidersHorizontal className="size-3.5" />
-                {t(citation.selected ? "common:creator_skill.selection" : "common:creator_skill.message")}
+          <DropdownMenuContent align={alignRight ? "end" : "start"} onCloseAutoFocus={(event) => {
+            if (quoting.current) event.preventDefault();
+            quoting.current = false;
+          }}>
+            {onQuote && citation && (
+              <DropdownMenuItem onSelect={() => { quoting.current = true; onQuote(citation.text); }}>
+                <Quote className="size-3.5" />
+                {t(citation.selected ? "configuration.quote_selection" : "configuration.quote_message")}
               </DropdownMenuItem>
             )}
             {onOpenContextUsage && <DropdownMenuItem onSelect={() => onOpenContextUsage(message.id)}>
@@ -681,6 +692,12 @@ const ChatMessageActionsRow = React.memo(
             )}
           </DropdownMenuContent>
         </DropdownMenu>
+        {canSwitchBranch && resultVersion >= 0 && (
+          <Button type="button" size="sm" variant="ghost" className="text-primary" disabled={actionDisabled}
+            onClick={() => void handleSwitchBranch(resultVersion)}>
+            {t("configuration.view_reply", { version: resultVersion + 1 })}
+          </Button>
+        )}
         {confirmRelated && onOpenContextUsage && (
           <Dialog open onOpenChange={setConfirmRelated}>
             <DialogContent>
@@ -762,6 +779,7 @@ export const ChatMessage = React.memo(
     node,
     message,
     loading = false,
+    result,
     isLastMessage = false,
     confirmRegeneration,
     isCliSession = false,
@@ -769,6 +787,8 @@ export const ChatMessage = React.memo(
     assistant,
     model,
     translating = false,
+    onQuote,
+    resultVersion = -1,
     onEdit,
     onRegenerate,
     onSelectBranch,
@@ -787,7 +807,7 @@ export const ChatMessage = React.memo(
     const diceResults = React.useMemo(() => (isUser ? diceResultsOfParts(message.parts) : null), [isUser, message.parts]);
     const historyStatus = message.role === "ASSISTANT" && message.cliHistoryStatus !== "action" &&
       message.cliHistoryStatus !== "stale" && message.cliHistoryStatus !== "unsent" ? message.cliHistoryStatus : null;
-    const hasMessageContent = message.parts.some(hasRenderablePart) || Boolean(message.stopReason || historyStatus);
+    const hasMessageContent = message.parts.some(hasRenderablePart) || Boolean(message.stopReason || historyStatus || result);
     const showActions = isLastMessage ? !loading : hasMessageContent;
     const citationUrlMap = React.useMemo(() => buildCitationUrlMap(message.parts), [message.parts]);
     const handleClickCitation = React.useCallback(
@@ -845,6 +865,9 @@ export const ChatMessage = React.memo(
                 onToolApproval={onToolApproval}
                 onClickCitation={handleClickCitation}
               />
+
+              {result && <ConfigurationChanges key={message.id} result={result} />}
+              {result === null && message.role === "ASSISTANT" && <RecordedConfiguration parts={message.parts} />}
 
               <ChatMessageTranslation
                 translation={message.translation}
@@ -906,6 +929,8 @@ export const ChatMessage = React.memo(
               canEditAgyHistory={canEditAgyHistory}
               alignRight={isUser}
               confirmRegeneration={confirmRegeneration}
+              onQuote={onQuote}
+              resultVersion={resultVersion}
               onEdit={onEdit}
               onRegenerate={onRegenerate}
               onSelectBranch={onSelectBranch}

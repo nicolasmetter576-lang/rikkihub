@@ -67,11 +67,7 @@ import me.rerere.rikkihub.data.files.SkillMetadata
 import me.rerere.rikkihub.Screen
 import me.rerere.rikkihub.ui.components.nav.BackButton
 import me.rerere.rikkihub.ui.components.ui.RikkaConfirmDialog
-import me.rerere.rikkihub.data.creator.definition.CreatorAssistantDefinition
 import me.rerere.rikkihub.data.datastore.getCurrentAssistant
-import me.rerere.rikkihub.ui.components.creator.CreatorSkillRow
-import me.rerere.rikkihub.ui.components.creator.rememberCreatorSkill
-import me.rerere.rikkihub.ui.context.LocalSettings
 import me.rerere.rikkihub.ui.context.LocalNavController
 import me.rerere.rikkihub.ui.context.LocalToaster
 import me.rerere.rikkihub.ui.theme.CustomColors
@@ -99,13 +95,10 @@ fun SkillsPage() {
     var deleteTarget by remember { mutableStateOf<SkillMetadata?>(null) }
     var invalidDeleteTarget by remember { mutableStateOf<InvalidSkillDir?>(null) }
     var searchQuery by rememberSaveable { mutableStateOf("") }
-    val filteredSkills = remember(skills, searchQuery) { filterSkills(skills, searchQuery) }
-    val creator = rememberCreatorSkill(LocalSettings.current.getCurrentAssistant())
-    val showCreator = listOf(
-        stringResource(R.string.creator_skill_title),
-        CreatorAssistantDefinition.defaultName(),
-        "rikkihub-creator",
-    ).any { it.contains(searchQuery.trim(), ignoreCase = true) }
+    val configurationLabel = stringResource(R.string.creator_skill_title) + " " + stringResource(R.string.creator_skill_hint)
+    val filteredSkills = remember(skills, searchQuery, configurationLabel) {
+        filterSkills(skills, searchQuery, configurationLabel)
+    }
     val filteredInvalidDirs = remember(invalidSkillDirs, searchQuery) {
         invalidSkillDirs.filter { it.dirName.contains(searchQuery.trim(), ignoreCase = true) }
     }
@@ -178,9 +171,7 @@ fun SkillsPage() {
                 }
             }
 
-            if (showCreator) {
-                item(key = "creator-skill") { CreatorSkillRow(creator) }
-            } else if (skills.isNotEmpty() && filteredSkills.isEmpty()) {
+            if (skills.isNotEmpty() && filteredSkills.isEmpty()) {
                 item(key = "skills-search-empty") {
                     Text(
                         text = stringResource(R.string.skills_page_search_no_result),
@@ -290,7 +281,7 @@ fun SkillsPage() {
         },
         onDismiss = { deleteTarget = null },
     ) {
-        Text(stringResource(R.string.skills_page_delete_message, deleteTarget?.name ?: ""))
+        Text(stringResource(R.string.skills_page_delete_message, deleteTarget?.displayName ?: ""))
     }
 
     RikkaConfirmDialog(
@@ -405,11 +396,11 @@ private fun SkillCard(
                 verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
                 Text(
-                    text = skill.name,
+                    text = skillTitle(skill),
                     style = MaterialTheme.typography.titleSmallEmphasized,
                 )
                 Text(
-                    text = skill.description,
+                    text = skillDescription(skill),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 2,

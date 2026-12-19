@@ -53,7 +53,7 @@ import me.rerere.hugeicons.stroke.Edit01
 import me.rerere.hugeicons.stroke.FavouriteCircle
 import me.rerere.hugeicons.stroke.GitFork
 import me.rerere.hugeicons.stroke.FolderOpen
-import me.rerere.hugeicons.stroke.Puzzle
+import me.rerere.hugeicons.stroke.ArrowTurnBackward
 import me.rerere.hugeicons.stroke.Share04
 import me.rerere.hugeicons.stroke.StopCircle
 import me.rerere.hugeicons.stroke.TextFont
@@ -266,7 +266,7 @@ fun ChatMessageActionsSheet(
     onEditTitle: (() -> Unit)? = null,
     onSaveDocument: (() -> Unit)? = null,
     onWriteSelection: (() -> Unit)? = null,
-    onConfigure: (() -> Unit)? = null,
+    onQuote: (() -> Unit)? = null,
     onDismissRequest: () -> Unit
 ) {
     ModalBottomSheet(
@@ -303,9 +303,9 @@ fun ChatMessageActionsSheet(
             if (hasTextContent && onSaveDocument != null) add(MessageSheetAction(
                 HugeIcons.FolderOpen, stringResource(R.string.work_save), onSaveDocument, testTag = "message-action-save-work",
             ))
-            if (hasTextContent && onConfigure != null) add(MessageSheetAction(
-                HugeIcons.Puzzle, stringResource(R.string.creator_skill_use_message), onConfigure,
-                testTag = "message-action-configure",
+            if (hasTextContent && onQuote != null) add(MessageSheetAction(
+                HugeIcons.ArrowTurnBackward, stringResource(R.string.message_quote), onQuote,
+                testTag = "message-action-quote",
             ))
             add(MessageSheetAction(HugeIcons.Share04, stringResource(R.string.share), onShare))
             add(MessageSheetAction(HugeIcons.GitFork, stringResource(R.string.create_fork), onFork))

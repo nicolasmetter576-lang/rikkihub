@@ -409,7 +409,7 @@ internal fun ProjectView.NewChats(task: ProjectTask) {
     val settings by koinInject<SettingsStore>().settingsFlow.collectAsStateWithLifecycle()
     val repo = koinInject<WorkspaceRepository>()
     val spaces by remember(repo) { repo.listFlow() }.collectAsStateWithLifecycle(emptyList())
-    val assistants = settings.assistants.filter { it.enabled && !CreatorAssistantDefinition.isCreator(it.id) }
+    val assistants = settings.assistants.filter { it.enabled }
     val source = assistants.firstOrNull { it.id == settings.assistantId } ?: assistants.firstOrNull() ?: return
     fun newDraft() = ProjectStore.NewChat("", "", "", source.id, null, source.workspaceId, null, false)
     val context = LocalContext.current

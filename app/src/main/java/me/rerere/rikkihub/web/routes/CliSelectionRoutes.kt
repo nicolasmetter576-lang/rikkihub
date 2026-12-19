@@ -20,7 +20,6 @@ import me.rerere.rikkihub.data.db.entity.WorkspaceEntity
 import me.rerere.rikkihub.data.db.entity.WorkspaceMode
 import me.rerere.rikkihub.data.cli.CliAgent
 import me.rerere.rikkihub.data.cli.CliPermissionMode
-import me.rerere.rikkihub.data.creator.definition.CreatorAssistantDefinition
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.datastore.getAssistantById
@@ -174,9 +173,7 @@ internal fun Route.cliSelectionRoutes(
     suspend fun source(assistantId: Uuid, conversationId: Uuid?): CliSource {
         val settings = store.settingsFlow.value
         val assistant = settings.getAssistantById(assistantId)?.takeIf { it.enabled } ?: cliChanged()
-        if (CreatorAssistantDefinition.isCreator(assistantId) ||
-            conversationId == null && settings.assistantId != assistantId
-        ) cliChanged()
+        if (conversationId == null && settings.assistantId != assistantId) cliChanged()
         val conversation = conversationId?.let { id ->
             // The lightweight row has no message nodes, even when the conversation has history.
             val current = chat.getConversationIfLoaded(id)?.takeIf { conversations.existsConversationById(id) }

@@ -119,7 +119,6 @@ import me.rerere.rikkihub.data.cli.AgyProfileMode
 import me.rerere.rikkihub.data.cli.CliAgent
 import me.rerere.rikkihub.data.db.entity.BoardRevisionEntity
 import me.rerere.rikkihub.data.db.entity.BoardEntity
-import me.rerere.rikkihub.data.creator.definition.CreatorAssistantDefinition
 import me.rerere.rikkihub.data.datastore.getAssistantById
 import me.rerere.rikkihub.data.model.CollaborationMode
 import me.rerere.rikkihub.data.model.Conversation
@@ -206,7 +205,6 @@ class ChatBoard(
     val collaborationConfigured get() = selectedMode.value != null
     val designMode get() = selectedMode.value ?: CollaborationMode.TRINE
     val solo get() = designMode == CollaborationMode.SOLO
-    val canMaintain get() = !CreatorAssistantDefinition.isCreator(assistantId)
     private var pendingRequest by mutableStateOf<Uuid?>(null)
     val requesting get() = pendingRequest == conversationId
     private var retryTask: Pair<String, String>? = null
@@ -1467,7 +1465,7 @@ class ChatBoard(
         designRetry: Boolean = false,
         onReady: () -> Unit,
     ) {
-        if (requesting || saving || !canMaintain || !viewLoaded) return
+        if (requesting || saving || !viewLoaded) return
         val expected = conversation()
         val oldBoard = original?.board?.id
         val path = currentPath()

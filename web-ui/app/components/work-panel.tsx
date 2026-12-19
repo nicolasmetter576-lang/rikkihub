@@ -15,7 +15,6 @@ import { Textarea } from "~/components/ui/textarea";
 import { failedStage, readWorkVersion, retryLabel, taskRows, useStopPress, type WorkController, type WorkDetail, type WorkTab, type WorkTask, type WorkVersion } from "~/hooks/use-work";
 import { copyTextToClipboard } from "~/lib/clipboard";
 import { cn } from "~/lib/utils";
-import { isCreatorConversation } from "~/lib/creator-proposals";
 import { attemptRecords, readWorkContext, readWorkEntry, readWorkLog } from "~/lib/work-records";
 import { useSettingsStore } from "~/stores/settings";
 import api from "~/services/api";
@@ -443,7 +442,7 @@ function VersionDialog({ id, work, view, redirect }: { work: WorkController; id:
   const document = version?.kind === "DOCUMENT";
   const settings = useSettingsStore(store => store.settings);
   const [forward, setForward] = React.useState(!!redirect);
-  const assistants = settings?.assistants.filter(item => item.enabled !== false && !isCreatorConversation(item.id)) ?? [];
+  const assistants = settings?.assistants.filter(item => item.enabled !== false) ?? [];
   const [assistant, setAssistant] = React.useState(settings?.assistantId ?? "");
   const [filter, setFilter] = React.useState("");
   const [target, setTarget] = React.useState("");

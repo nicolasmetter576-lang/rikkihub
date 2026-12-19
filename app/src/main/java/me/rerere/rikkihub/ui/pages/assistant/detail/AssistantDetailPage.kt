@@ -71,7 +71,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import me.rerere.rikkihub.R
-import me.rerere.rikkihub.data.creator.definition.CreatorAssistantDefinition
 import me.rerere.rikkihub.Screen
 import me.rerere.rikkihub.data.character.PresetPorting
 import me.rerere.rikkihub.data.model.promptPreviewText
@@ -116,7 +115,6 @@ fun AssistantDetailPage(id: String) {
     val workspaces by vm.workspaces.collectAsStateWithLifecycle()
     val skills by vm.skills.collectAsStateWithLifecycle()
     val workspace = workspaces.find { it.id == assistant.workspaceId?.toString() }
-    val creator = CreatorAssistantDefinition.isCreator(assistant.id)
     val sharedCliReady = if (assistant.defaultCliAgentId != null && assistant.workspaceId == null) {
         val repository = koinInject<WorkspaceRepository>()
         val runtime by koinInject<WorkspaceRuntimeManager>().sharedRuntimeState.collectAsStateWithLifecycle()
@@ -203,7 +201,7 @@ fun AssistantDetailPage(id: String) {
         },
         containerColor = LocalFinishes.current.linen
     ) { innerPadding ->
-        val itemCount = if (creator) 8 else 9
+        val itemCount = 9
         BoxWithConstraints(
             Modifier.padding(innerPadding).padding(horizontal = AppSpacing.sm, vertical = AppSpacing.xs).fillMaxSize(),
         ) {
@@ -327,11 +325,9 @@ fun AssistantDetailPage(id: String) {
                             R.string.assistant_detail_workspace,
                             workspace?.name ?: stringResource(R.string.assistant_page_workspace_unbound),
                         )
-                        val basic = when {
-                            creator -> model
-                            cli != null -> "CLI ${CliAgent.find(settings, cli)?.name ?: cli} · $binding · $model"
-                            else -> "$model · $binding"
-                        }
+                        val basic = if (cli != null) {
+                            "CLI ${CliAgent.find(settings, cli)?.name ?: cli} · $binding · $model"
+                        } else "$model · $binding"
                         Link(
                             Glyphs.AssistantBasic, Screen.AssistantBasic(id),
                             if (assistant.enabled) basic else stringResource(R.string.assistant_page_disabled_tag) + " · " + basic,
@@ -389,20 +385,18 @@ fun AssistantDetailPage(id: String) {
                             Glyphs.AssistantTools, Screen.AssistantLocalTool(id),
                             stringResource(R.string.assistant_detail_active_count, assistant.localTools.distinct().size),
                         )
-                        if (!creator) {
-                            if (!paired) CardGroupDivider()
-                            val subagentModel = assistant.subagents.genericDefaultsFor(workspace).modelId
-                            Link(
-                                Glyphs.AssistantSpecialists, Screen.AssistantGenericSubagent(id),
-                                if (defaultChat.allowsGenericSubagent(assistant)) {
-                                    stringResource(
-                                        R.string.assistant_detail_active_model,
-                                        if (subagentModel == null) stringResource(R.string.collab_follow_model)
-                                        else modelName(Uuid.parseOrNull(subagentModel), assistant.subagents.genericDefaultsFor(workspace).cliEffort),
-                                    )
-                                } else stringResource(R.string.assistant_detail_memory_off),
-                            )
-                        }
+                        if (!paired) CardGroupDivider()
+                        val subagentModel = assistant.subagents.genericDefaultsFor(workspace).modelId
+                        Link(
+                            Glyphs.AssistantSpecialists, Screen.AssistantGenericSubagent(id),
+                            if (defaultChat.allowsGenericSubagent(assistant)) {
+                                stringResource(
+                                    R.string.assistant_detail_active_model,
+                                    if (subagentModel == null) stringResource(R.string.collab_follow_model)
+                                    else modelName(Uuid.parseOrNull(subagentModel), assistant.subagents.genericDefaultsFor(workspace).cliEffort),
+                                )
+                            } else stringResource(R.string.assistant_detail_memory_off),
+                        )
                     }
                     if (paired) {
                         Layout(content = links, modifier = Modifier.fillMaxSize()) { items, limits ->

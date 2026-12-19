@@ -54,10 +54,7 @@ import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.LookTop
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.Screen
-import me.rerere.rikkihub.data.creator.definition.CreatorAssistantDefinition
 import me.rerere.rikkihub.data.datastore.Settings
-import me.rerere.rikkihub.ui.components.creator.LocalCreatorSkill
-import me.rerere.rikkihub.ui.components.creator.visibleAssistants
 import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.ui.components.ui.UIAvatar
 import me.rerere.rikkihub.ui.context.LocalNavController
@@ -158,15 +155,9 @@ private fun AssistantPickerSheet(
     var editingSlot by remember { mutableStateOf<Pair<Uuid, Boolean>?>(null) }
 
     // 停用的助手不列（正在用的除外），再按选中的标签过滤
-    val creator = LocalCreatorSkill.current
-    val assistants = settings.visibleAssistants()
-    val skillTitle = stringResource(R.string.creator_skill_title)
-    val filteredAssistants = remember(assistants, currentAssistant.id, selectedTagIds, query, skillTitle, creator) {
-        assistants.map { assistant ->
-            if (creator != null && CreatorAssistantDefinition.isCreator(assistant.id)) {
-                assistant.copy(cardNote = listOf(skillTitle, assistant.cardNote).filter { it.isNotBlank() }.joinToString(" · "))
-            } else assistant
-        }.filter { assistant ->
+    val assistants = settings.assistants
+    val filteredAssistants = remember(assistants, currentAssistant.id, selectedTagIds, query) {
+        assistants.filter { assistant ->
             (assistant.enabled || assistant.id == currentAssistant.id) &&
                 (query.isBlank() || assistant.name.contains(query, true) || assistant.cardNote.contains(query, true)) &&
                 (selectedTagIds.isEmpty() || assistant.tags.any { tagId -> tagId in selectedTagIds })
@@ -245,12 +236,7 @@ private fun AssistantPickerSheet(
                 selectedAssistantId = currentAssistant.id,
                 dragEnabled = selectedTagIds.isEmpty() && query.isBlank(),
                 showDisabledBadge = false,
-                onClickAssistant = { assistant ->
-                    if (creator != null && CreatorAssistantDefinition.isCreator(assistant.id)) {
-                        onDismiss()
-                        creator.open()
-                    } else onAssistantSelected(assistant)
-                },
+                onClickAssistant = onAssistantSelected,
                 onOpenMenu = { slot ->
                     editingSlot = slot.assistant.id to slot.autoExpanded
                 },

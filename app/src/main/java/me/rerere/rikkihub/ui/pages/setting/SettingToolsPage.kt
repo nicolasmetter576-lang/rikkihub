@@ -254,7 +254,8 @@ fun SettingToolDetailPage(id: String, vm: SettingVM = koinViewModel()) {
                 )
             }
             if (spec.isTool && spec.renamable) {
-                val reserved = name.isNotBlank() && name.trim() != spec.resolvedName(settings.toolOverrides)
+                val resolvedName = spec.resolvedName(settings.toolOverrides)
+                val reserved = name.isNotBlank() && name.trim() != resolvedName
                 OutlinedTextField(
                     value = name,
                     onValueChange = {
@@ -273,7 +274,7 @@ fun SettingToolDetailPage(id: String, vm: SettingVM = koinViewModel()) {
                 )
                 if (reserved) {
                     Text(
-                        stringResource(R.string.setting_page_tools_reserved_name, spec.defaultName),
+                        stringResource(R.string.setting_page_tools_reserved_name, resolvedName),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.error,
                     )
@@ -426,7 +427,7 @@ private fun categoryTitle(category: BuiltinToolCategory): String = when (categor
     BuiltinToolCategory.MEMORY -> stringResource(R.string.setting_page_tools_category_memory)
     BuiltinToolCategory.CONVERSATION -> stringResource(R.string.setting_page_tools_category_conversation)
     BuiltinToolCategory.SKILLS -> stringResource(R.string.setting_page_tools_category_skills)
-    BuiltinToolCategory.CREATOR -> stringResource(R.string.setting_page_tools_category_creator)
+    BuiltinToolCategory.CREATOR -> stringResource(R.string.creator_skill_title)
     BuiltinToolCategory.BOARD -> stringResource(R.string.setting_page_tools_category_board)
     BuiltinToolCategory.COLLABORATION -> stringResource(R.string.setting_page_tools_category_collaboration)
 }

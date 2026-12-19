@@ -89,7 +89,7 @@ internal fun CharacterRecord.webJson(settings: Settings): JsonObject = buildJson
 /** 网页端编辑用的字段：全部文字字段、标签、备选开场白、深度提示词。 */
 internal fun CharacterCard.editableFields(): JsonObject = CardPatch.editableFields(this)
 
-/** 把网页端发来的改动叠在卡上；规则同创造助手（[CardPatch]），不合规的 400。 */
+/** 把网页端发来的改动叠在卡上；规则同 [CardPatch]，不合规的 400。 */
 internal fun CharacterCard.withWebPatch(patch: JsonObject): CharacterCard = try {
     CardPatch.apply(this, JsonObject(patch - "expectedRevision"))
 } catch (e: CardPatchException) {

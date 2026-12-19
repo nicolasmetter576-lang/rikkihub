@@ -64,6 +64,10 @@ sealed interface SkillStoreOp : StoreOperation {
         val newName: String,
         override val objectRefs: List<ObjectRef>,
         override val summaryKey: String = "skill.rename_tree",
+        @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+        val originalNameToken: String? = null,
+        @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+        val originalDigest: String? = null,
     ) : SkillStoreOp
 
     /** 删除用户树（builtin 不在删除面内）。 */
@@ -93,6 +97,8 @@ sealed interface SkillStoreOp : StoreOperation {
 /** read-set collectionId 约定。 */
 object SkillCollections {
     const val CATALOG = "files.skills.catalog"
+    const val USER_DIRECTORIES = "files.skills.userDirectories"
+    const val BINDINGS = "settings.assistants[].enabledSkills"
     fun manifest(name: String) = "files.skill.$name.manifest"
     fun file(skillName: String, path: String) = "files.skill.$skillName.file.$path"
     fun content(dirName: String, path: String) = "files.skillFile.$dirName.$path"

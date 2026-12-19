@@ -48,13 +48,13 @@ test("both locales explicitly describe Android-native and manual export scope", 
   assert.match(zh.assistants.local_tools.chart_display.desc, /不新增浏览器图表渲染/);
 });
 
-test("existing assistant detail uses shared list and explicit assistant PUT only", () => {
+test("existing assistant detail uses shared list and saves only edited assistant fields", () => {
   const route = source("../app/overlay/routes/settings.assistants.$id.tsx");
   assert.ok(route.includes("LOCAL_TOOL_TYPES.map((toolType)"));
   assert.ok(route.includes("checked={enabled}"));
   assert.ok(route.includes("localTools: toggleLocalToolOption(draft.localTools, toolType, checked === true)"));
   assert.ok(route.includes("localTools: normalizeLocalTools(assistant.localTools)"));
-  assert.ok(route.includes("localTools: normalizeLocalTools(draft.localTools) ?? []"));
-  assert.ok(route.includes("api.put<AssistantProfile>(`assistants/${assistant.id}`"));
-  assert.doesNotMatch(route, /api\.put[^\n]*["`]settings/);
+  assert.ok(route.includes("removed: difference(base, value)"));
+  assert.ok(route.includes("api.patch<AssistantProfile>(`assistants/${assistant.id}`, { changes, removed }"));
+  assert.doesNotMatch(route, /api\.(put|patch)[^\n]*["`]settings/);
 });

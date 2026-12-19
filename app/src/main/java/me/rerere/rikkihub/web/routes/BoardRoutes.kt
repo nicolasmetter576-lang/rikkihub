@@ -57,7 +57,6 @@ import me.rerere.rikkihub.data.board.compileAdvanceTurnOp
 import me.rerere.rikkihub.data.board.compilePatchItemOp
 import me.rerere.rikkihub.data.board.resolveEntityMapActions
 import me.rerere.rikkihub.data.board.validatePlayerStatePatch
-import me.rerere.rikkihub.data.creator.definition.CreatorAssistantDefinition
 import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.datastore.getAssistantById
 import me.rerere.rikkihub.data.model.Assistant
@@ -505,12 +504,11 @@ internal fun Route.boardRoutes(
             }
 
             val convKey = id.toString()
-            val canMaintain = !CreatorAssistantDefinition.isCreator(conversation.assistantId)
             val maintaining = steward != null && (
                 convKey in steward.running.value || steward.activity.value[convKey] != null
                 )
             val generating = isConversationGenerating(id)
-            val stale = if (steward == null || !canMaintain || view.board.locked || maintaining || generating) {
+            val stale = if (steward == null || view.board.locked || maintaining || generating) {
                 false
             } else {
                 val lastAssistantIdx = messages.indexOfLast { it.role == MessageRole.ASSISTANT }
@@ -573,7 +571,7 @@ internal fun Route.boardRoutes(
                             trayView = view.layout.trayView,
                         ),
                         status = WebBoardStatusDto(
-                            canMaintain = canMaintain,
+                            canMaintain = true,
                             maintaining = maintaining,
                             stale = stale,
                         ),

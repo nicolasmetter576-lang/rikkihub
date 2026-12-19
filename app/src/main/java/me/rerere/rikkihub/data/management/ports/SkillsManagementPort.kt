@@ -8,6 +8,7 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import me.rerere.rikkihub.data.files.SkillFrontmatterParser
 import me.rerere.rikkihub.data.management.adapters.skills.SkillCollections
 import me.rerere.rikkihub.data.management.adapters.skills.SkillPathRules
 import me.rerere.rikkihub.data.management.adapters.skills.SkillStoreOp
@@ -87,22 +88,35 @@ class SkillsManagementPort(
         val out = mutableListOf<Triple<String, String, Boolean>>()
         val base = dir.toPath()
         Files.walk(base).use { stream ->
-            stream.filter { it != base }.limit(MAX_FILES.toLong() + 1).forEach { path ->
+            stream.filter { it != base }.forEach { path ->
                 val rel = base.relativize(path).toString().replace(File.separatorChar, '/')
                 when {
                     Files.isSymbolicLink(path) -> out += Triple(rel, "symlink", false)
-                    Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS) -> out += Triple(rel, "", true)
-                    else -> out += Triple(rel, sha256(Files.readAllBytes(path)), false)
+                    Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS) -> out += Triple("$rel/", "", true)
+                    else -> {
+                        val digest = MessageDigest.getInstance("SHA-256")
+                        Files.newInputStream(path).use { input ->
+                            val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+                            while (true) {
+                                val size = input.read(buffer)
+                                if (size < 0) break
+                                digest.update(buffer, 0, size)
+                            }
+                        }
+                        out += Triple(rel, digest.digest().toHexString(), false)
+                    }
                 }
             }
         }
-        require(out.size <= MAX_FILES) { "Skill tree exceeds $MAX_FILES entries" }
         return out.sortedBy { it.first }
     }
 
     // ---------------------------------------------------------------- read projection
 
     suspend fun snapshotIds(collectionId: String): List<String> = withContext(Dispatchers.IO) {
+        if (collectionId == SkillCollections.USER_DIRECTORIES) return@withContext backend.locked {
+            backend.userRoot.list().orEmpty().toList()
+        }
         require(collectionId == SkillCollections.CATALOG) { "Unknown Skills collection" }
         catalog().map { it.name }
     }
@@ -113,12 +127,10 @@ class SkillsManagementPort(
             val rest = id.removePrefix("file:")
             val dirName = rest.substringBefore('/')
             val path = rest.substringAfter('/', "")
-            val entry = catalog().firstOrNull { it.dir.name == dirName } ?: return@withContext null
+            val entry = catalog().filter { it.dir.name == dirName }.minByOrNull { it.builtin } ?: return@withContext null
             val file = resolveInside(entry.dir, path) ?: return@withContext null
             if (!Files.isRegularFile(file.toPath(), LinkOption.NOFOLLOW_LINKS)) return@withContext null
-            val bytes = file.readBytes()
-            require(bytes.size <= MAX_FILE_BYTES) { "Skill file exceeds the read budget" }
-            return@withContext JsonObject(mapOf("content" to JsonPrimitive(bytes.toString(Charsets.UTF_8))))
+            return@withContext JsonObject(mapOf("content" to JsonPrimitive(file.readText())))
         }
         val entry = catalog().firstOrNull { it.name == id } ?: return@withContext null
         val files = manifest(entry.dir)
@@ -185,12 +197,16 @@ class SkillsManagementPort(
                     throw ConcurrencyConflict(null, entry.collectionId, entry.expected, collectionToken(entry.collectionId))
             }
             withContext(Dispatchers.IO) { backend.locked { execute(op) } }
-            val after = op.objectRefs.mapNotNull { ref -> currentToken(ref)?.let { TokenRef(ref, it) } }
-            val receipt = StoreReceipt(operationId, store, System.currentTimeMillis(), after,
-                operationFingerprint = fingerprint, storageEpoch = backend.epoch())
-            backend.writeReceipt(operationId, JsonInstant.encodeToString(StoreReceipt.serializer(), receipt))
-            receipt
+            recordReceipt(op, operationId)
         }
+
+    private suspend fun recordReceipt(op: SkillStoreOp, operationId: String): StoreReceipt {
+        val after = op.objectRefs.mapNotNull { ref -> currentToken(ref)?.let { TokenRef(ref, it) } }
+        val receipt = StoreReceipt(operationId, store, System.currentTimeMillis(), after,
+            operationFingerprint = RoomManagementPort.fingerprint(op), storageEpoch = backend.epoch())
+        backend.writeReceipt(operationId, JsonInstant.encodeToString(StoreReceipt.serializer(), receipt))
+        return receipt
+    }
 
     private fun userDir(dirName: String): File {
         require(SkillPathRules.validateDirName(dirName) && !dirName.startsWith(".")) { "Invalid skill directory" }
@@ -215,10 +231,9 @@ class SkillsManagementPort(
 
     private fun writeAtomic(target: File, content: String) {
         val bytes = content.toByteArray(Charsets.UTF_8)
-        require(bytes.size <= MAX_FILE_BYTES) { "Skill file exceeds the size limit" }
         val parent = requireNotNull(target.parentFile)
         if (!parent.exists()) check(parent.mkdirs()) { "Cannot create skill directory" }
-        val temp = File.createTempFile(".${target.name}-", ".tmp", parent)
+        val temp = File.createTempFile(".skill-", ".tmp", parent)
         try {
             temp.outputStream().use { out -> out.write(bytes); out.fd.sync() }
             Files.move(temp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
@@ -235,22 +250,14 @@ class SkillsManagementPort(
         when (op) {
             is SkillStoreOp.PublishTree -> {
                 require(op.files.containsKey("SKILL.md")) { "A skill tree requires SKILL.md" }
-                require(op.files.size <= MAX_FILES)
                 val target = userDir(op.dirName)
                 val root = backend.userRoot.canonicalFile.also { if (!it.exists()) check(it.mkdirs()) }
                 val staging = Files.createTempDirectory(root.toPath(), ".skill-mgmt-staging-").toFile()
-                var backup: File? = null
                 try {
                     op.files.forEach { (path, content) -> writeAtomic(requireFile(staging, path), content) }
-                    if (target.exists()) {
-                        backup = Files.createTempDirectory(root.toPath(), ".skill-mgmt-backup-").toFile().also { it.delete() }
-                        Files.move(target.toPath(), backup.toPath(), StandardCopyOption.ATOMIC_MOVE)
-                    }
-                    Files.move(staging.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE)
-                    backup?.let(::deleteTree)
-                } catch (e: Exception) {
-                    if (backup != null && !target.exists()) Files.move(backup.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE)
-                    throw e
+                    // Unregistered directories can contain drafts. Publishing must never replace them.
+                    val destination = if (target.exists()) userDir(java.util.UUID.randomUUID().toString()) else target
+                    Files.move(staging.toPath(), destination.toPath())
                 } finally {
                     if (staging.exists()) deleteTree(staging)
                 }
@@ -263,8 +270,13 @@ class SkillsManagementPort(
             is SkillStoreOp.DeleteFile -> {
                 require(SkillPathRules.normalize(op.path) != "SKILL.md") { "Deleting SKILL.md is a whole-skill delete" }
                 val file = requireFile(userDir(op.dirName), op.path)
-                require(Files.isRegularFile(file.toPath(), LinkOption.NOFOLLOW_LINKS)) { "Not a regular file" }
-                Files.delete(file.toPath())
+                if (op.summaryKey == "skill.rmdir" && file.name == ".keep") {
+                    if (file.isFile && file.length() == 0L) Files.delete(file.toPath())
+                    Files.delete(file.toPath().parent)
+                } else {
+                    require(Files.isRegularFile(file.toPath(), LinkOption.NOFOLLOW_LINKS)) { "Not a regular file" }
+                    Files.delete(file.toPath())
+                }
             }
             is SkillStoreOp.RenamePath -> {
                 val dir = userDir(op.dirName)
@@ -279,9 +291,11 @@ class SkillsManagementPort(
                 val from = userDir(op.fromDir)
                 val to = userDir(op.toDir)
                 require(from.isDirectory && (op.fromDir == op.toDir || !to.exists())) { "Rename source missing or target exists" }
-                val skillMd = File(from, "SKILL.md")
-                writeAtomic(skillMd, renameFrontmatter(skillMd.readText(), op.newName))
-                if (op.fromDir != op.toDir) Files.move(from.toPath(), to.toPath(), StandardCopyOption.ATOMIC_MOVE)
+                val original = requireFile(from, "SKILL.md").readText()
+                if (op.originalDigest != null) check(sha256(original.encodeToByteArray()) == op.originalDigest) { "Skill changed before rename" }
+                val renamed = renameFrontmatter(original, op.newName)
+                if (from != to) Files.move(from.toPath(), to.toPath())
+                writeAtomic(requireFile(to, "SKILL.md"), renamed)
             }
             is SkillStoreOp.DeleteTree -> deleteTree(userDir(op.dirName).also { require(it.isDirectory) { "User skill missing" } })
             is SkillStoreOp.CascadeEnabledSkillsRename -> throw IllegalArgumentException("Settings cascade routed to wrong store")
@@ -294,12 +308,68 @@ class SkillsManagementPort(
             return if (receipt.operationFingerprint == RoomManagementPort.fingerprint(op))
                 OperationFact(OperationFactStatus.APPLIED, receipt) else OperationFact(OperationFactStatus.UNKNOWN)
         }
-        // File operations are not transactional with the receipt; a missing receipt is not proof.
-        return OperationFact(OperationFactStatus.UNKNOWN)
+        require(op is SkillStoreOp && op.store == store)
+        return mutex.withLock {
+            val status = withContext(Dispatchers.IO) { backend.locked { fileOutcome(op) } }
+            if (status == OperationFactStatus.APPLIED) OperationFact(status, recordReceipt(op, operationId))
+            else OperationFact(status)
+        }
     }
 
-    override suspend fun compensate(op: StoreOperation, operationId: String, afterTokens: List<TokenRef>): CompensationResult =
-        CompensationResult(CompensationStatus.FAILED, reason = "Skill file steps require a reviewed recovery proposal")
+    private fun fileOutcome(op: SkillStoreOp): OperationFactStatus {
+        val applied = when (op) {
+            is SkillStoreOp.RenameSkillTree -> return reconcileRename(op, undo = false)
+            is SkillStoreOp.PublishTree -> {
+                val name = op.objectRefs.single().id.removePrefix("skill:")
+                val dir = catalog().firstOrNull { !it.builtin && it.name == name }?.dir
+                    ?: return OperationFactStatus.NOT_APPLIED
+                op.files.all { (path, text) -> requireFile(dir, path).let { it.isFile && it.readText() == text } }
+            }
+            is SkillStoreOp.PutFile -> requireFile(userDir(op.dirName), op.path).let { it.isFile && it.readText() == op.content }
+            is SkillStoreOp.DeleteFile -> {
+                val file = requireFile(userDir(op.dirName), op.path)
+                if (op.summaryKey == "skill.rmdir") !file.toPath().parent.toFile().exists() else !file.exists()
+            }
+            is SkillStoreOp.RenamePath -> {
+                val root = userDir(op.dirName)
+                !requireFile(root, op.fromPath).exists() && requireFile(root, op.toPath).exists()
+            }
+            is SkillStoreOp.DeleteTree -> !userDir(op.dirName).exists()
+            is SkillStoreOp.CascadeEnabledSkillsRename -> error("Settings cascade routed to wrong store")
+        }
+        return if (applied) OperationFactStatus.APPLIED else OperationFactStatus.NOT_APPLIED
+    }
+
+    // Moving the directory precedes the atomic SKILL.md edit. An old header in the destination
+    // means the move alone completed, including after an interrupted compensation.
+    private fun reconcileRename(op: SkillStoreOp.RenameSkillTree, undo: Boolean): OperationFactStatus {
+        val from = userDir(op.fromDir)
+        val to = userDir(op.toDir)
+        val oldName = op.objectRefs.first().id.removePrefix("skill:")
+        val dir = if (from.isDirectory) from else to
+        if (!dir.isDirectory) return OperationFactStatus.UNKNOWN
+        val file = requireFile(dir, "SKILL.md")
+        val text = file.readText()
+        val name = SkillFrontmatterParser.parse(text)["name"]
+        if (name == oldName && dir == from) return OperationFactStatus.NOT_APPLIED
+        if (name != oldName && name != op.newName) return OperationFactStatus.UNKNOWN
+        val original = if (name == oldName) text else text.replaceRange(
+            SkillFrontmatterParser.nameRange(text), op.originalNameToken ?: JsonPrimitive(oldName).toString())
+        if (op.originalDigest != null && sha256(original.encodeToByteArray()) != op.originalDigest) return OperationFactStatus.UNKNOWN
+        if (name == op.newName && !undo) return OperationFactStatus.APPLIED
+        if (name != oldName) writeAtomic(file, original)
+        if (dir != from) Files.move(dir.toPath(), from.toPath())
+        return OperationFactStatus.NOT_APPLIED
+    }
+
+    override suspend fun compensate(op: StoreOperation, operationId: String, afterTokens: List<TokenRef>): CompensationResult {
+        if (op !is SkillStoreOp.RenameSkillTree) return CompensationResult(CompensationStatus.FAILED)
+        return mutex.withLock {
+            val status = withContext(Dispatchers.IO) { backend.locked { reconcileRename(op, undo = true) } }
+            if (status == OperationFactStatus.NOT_APPLIED) CompensationResult(CompensationStatus.APPLIED, recordReceipt(op, operationId))
+            else CompensationResult(CompensationStatus.SKIPPED_TOKEN_MISMATCH)
+        }
+    }
 
     override suspend fun writeParticipation(record: ParticipationRecord) {
         require(record.store == store)
@@ -314,9 +384,6 @@ class SkillsManagementPort(
     }
 
     companion object {
-        const val MAX_FILES = 512
-        const val MAX_FILE_BYTES = 1024 * 1024
-
         fun sha256(bytes: ByteArray): String =
             MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
 
@@ -324,15 +391,7 @@ class SkillsManagementPort(
 
         /** Replace the frontmatter `name:` value; the body and other keys stay byte-identical. */
         fun renameFrontmatter(content: String, newName: String): String {
-            require(newName.isNotBlank() && newName.length <= 64 && newName.none { it == '\n' || it == '\r' })
-            val lines = content.split('\n').toMutableList()
-            require(lines.firstOrNull()?.trimEnd() == "---") { "SKILL.md has no frontmatter" }
-            val end = lines.drop(1).indexOfFirst { it.trimEnd() == "---" }.takeIf { it >= 0 }?.plus(1)
-                ?: throw IllegalArgumentException("Unterminated frontmatter")
-            val nameLine = (1 until end).firstOrNull { lines[it].trimStart().startsWith("name:") }
-                ?: throw IllegalArgumentException("Frontmatter has no name")
-            lines[nameLine] = "name: $newName"
-            return lines.joinToString("\n")
+            return content.replaceRange(SkillFrontmatterParser.nameRange(content), JsonPrimitive(newName).toString())
         }
     }
 }

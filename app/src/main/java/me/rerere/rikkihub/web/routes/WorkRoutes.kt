@@ -27,7 +27,6 @@ import me.rerere.rikkihub.data.board.WorkVersion
 import me.rerere.rikkihub.data.board.actions
 import me.rerere.rikkihub.data.board.diagnose
 import me.rerere.rikkihub.data.board.workErrorCode
-import me.rerere.rikkihub.data.creator.definition.CreatorAssistantDefinition
 import me.rerere.rikkihub.data.repository.ConversationRepository
 import me.rerere.rikkihub.service.ChatService
 import me.rerere.rikkihub.web.BadRequestException
@@ -261,7 +260,6 @@ internal fun Route.workRoutes(
         get("/targets") {
             call.response.header(HttpHeaders.CacheControl, "private, no-store")
             val assistant = call.request.queryParameters["assistantId"].toUuid("assistant id")
-            if (CreatorAssistantDefinition.isCreator(assistant)) throw BadRequestException("Invalid recipient")
             val chats = conversations.getConversationsOfAssistant(assistant).first()
             call.respond(chats.map { TargetChat(it.id.toString(), it.title, WorkLedger.Recipient(it)) })
         }

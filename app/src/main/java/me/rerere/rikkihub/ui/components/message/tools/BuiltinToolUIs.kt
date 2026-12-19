@@ -15,6 +15,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import me.rerere.rikkihub.ui.components.ui.Card
 import androidx.compose.material3.CardDefaults
 import me.rerere.rikkihub.ui.components.ui.FilledTonalIconButton
@@ -25,6 +26,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
@@ -45,6 +48,7 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.longOrNull
+import me.rerere.ai.provider.ModelType
 import me.rerere.common.http.jsonArrayOrNull
 import me.rerere.common.http.jsonObjectOrNull
 import me.rerere.highlight.CodeHighlightText
@@ -69,9 +73,14 @@ import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.event.AppEvent
 import me.rerere.rikkihub.data.event.AppEventBus
 import me.rerere.rikkihub.Screen
+import me.rerere.rikkihub.data.ai.tools.BuiltinToolIds
 import me.rerere.rikkihub.data.ai.tools.MemoryToolNames
+import me.rerere.rikkihub.data.files.SkillManager
+import me.rerere.rikkihub.data.repository.ConversationRepository
 import me.rerere.rikkihub.data.repository.MemoryRepository
 import me.rerere.rikkihub.ui.context.LocalNavController
+import me.rerere.rikkihub.ui.context.LocalSettings
+import me.rerere.rikkihub.ui.components.message.ConfigurationPermissionActions
 import me.rerere.rikkihub.ui.components.richtext.MarkdownBlock
 import me.rerere.rikkihub.ui.components.ui.Favicon
 import me.rerere.rikkihub.ui.components.ui.FaviconRow
@@ -418,9 +427,61 @@ object UseSkillToolUI : ToolUIRenderer {
 
     @Composable
     override fun title(context: ToolUIContext): String {
-        val skillName = context.arguments.getStringContent("name") ?: ""
+        val name = context.arguments.getStringContent("name").orEmpty()
+        val skillName = if (name == SkillManager.CONFIGURATION) stringResource(R.string.creator_skill_title)
+            else name.removePrefix("user:")
         val path = context.arguments.getStringContent("path")
         return if (path != null) "Skill: $skillName / $path" else "Skill: $skillName"
+    }
+}
+
+internal class ConfigurationRequestToolUI(override val toolName: String) : ToolUIRenderer {
+    override val rendersOwnPendingActions = true
+
+    @Composable
+    override fun title(context: ToolUIContext): String =
+        if (context.tool.isPending) stringResource(R.string.creator_skill_title) else super.title(context)
+
+    override fun hasSummary(context: ToolUIContext) = context.tool.isPending
+
+    @Composable
+    override fun Summary(context: ToolUIContext) {
+        if (!context.tool.isPending) return
+        val args = context.arguments
+        val read = toolName == BuiltinToolIds.CREATOR_READ_OBJECT
+        val request = if (read) {
+            val repository = koinInject<ConversationRepository>()
+            val id = args.getStringContent("id").orEmpty()
+            val title by produceState("", id) {
+                value = repository.getActiveConversationSummaries(listOf(id))[id]?.title.orEmpty()
+            }
+            stringResource(
+                R.string.configuration_read_request,
+                title.ifBlank { stringResource(R.string.favorite_page_untitled_conversation) },
+                args.getStringContent("lastMessages").orEmpty(),
+            )
+        } else {
+            val providerId = args.getStringContent("providerId")?.trim()
+            val provider = LocalSettings.current.providers.firstOrNull { it.id.toString() == providerId }
+            val model = args.getStringContent("model")?.trim().orEmpty()
+            val target = if (model.isBlank()) provider?.models?.firstOrNull { it.type == ModelType.CHAT }
+                else provider?.models?.firstOrNull { it.id.toString() == model }
+            stringResource(
+                R.string.configuration_test_request,
+                provider?.name ?: stringResource(R.string.stats_provider_unknown),
+                target?.modelId ?: model.ifBlank { stringResource(R.string.stats_model_unknown) },
+            )
+        }
+        Column(Modifier.fillMaxWidth()) {
+            SelectionContainer {
+                Text(request, style = MaterialTheme.typography.bodyMedium)
+            }
+            context.onToolApproval?.let { respond ->
+                ConfigurationPermissionActions(toolName, args.getStringContent("lastMessages")) { allow ->
+                    respond(allow, "")
+                }
+            }
+        }
     }
 }
 

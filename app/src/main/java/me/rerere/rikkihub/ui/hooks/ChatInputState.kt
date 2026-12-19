@@ -8,6 +8,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.text.TextRange
+import kotlinx.serialization.Serializable
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkihub.data.cli.CliInput
 import me.rerere.rikkihub.service.DRAFT_QUOTE_PREFIX
@@ -20,8 +21,9 @@ class ChatInputState(@StringRes internal val agyHistoryLabel: Int? = null) {
     internal var historyIndex by mutableStateOf(0)
     val textContent get() = historyFields[historyIndex]
     internal var importedArguments by mutableStateOf<Pair<List<Uri>, String?>?>(null)
+    internal var onDraftCleared: (() -> Unit)? = null
     internal var savingSketch by mutableStateOf(false)
-    private var quoteInserted = false
+    private var quoteInserted by mutableStateOf(false)
     internal val containsQuote get() = quoteInserted && DRAFT_QUOTE_PREFIX in textContent.text
     private var attachments by mutableStateOf(listOf<UIMessagePart>())
     private var materialTargets by mutableStateOf(emptyMap<String, String>())
@@ -46,6 +48,29 @@ class ChatInputState(@StringRes internal val agyHistoryLabel: Int? = null) {
     val directAttachments: List<UIMessagePart> get() = messageContent.filter { materialTarget(it) != null }
     var editingMessage by mutableStateOf<Uuid?>(null)
 
+    @Serializable
+    internal data class Draft(
+        val text: String,
+        val selectionStart: Int,
+        val selectionEnd: Int,
+        val quoted: Boolean,
+        val attachments: List<UIMessagePart>,
+        val targets: Map<String, String>,
+    )
+
+    internal fun draftValue(): Draft? {
+        if (isEditing() || textContent.text.isEmpty() && attachments.isEmpty()) return null
+        val selection = textContent.selection
+        return Draft(textContent.text.toString(), selection.start, selection.end, containsQuote, attachments, materialTargets)
+    }
+
+    internal fun restoreDraft(draft: Draft) {
+        historyFields = listOf(TextFieldState(draft.text, TextRange(draft.selectionStart, draft.selectionEnd)))
+        quoteInserted = draft.quoted
+        attachments = draft.attachments
+        materialTargets = draft.targets
+    }
+
     /** 编辑中的消息允许改思考内容时不为 null，见 [setContents] */
     var editingReasoning by mutableStateOf<TextFieldState?>(null)
         private set
@@ -62,6 +87,7 @@ class ChatInputState(@StringRes internal val agyHistoryLabel: Int? = null) {
         editingReasoning = null
         editingParts = null
         editingAttachmentUrls = emptySet()
+        onDraftCleared?.invoke()
     }
 
     fun isEditing() = editingMessage != null

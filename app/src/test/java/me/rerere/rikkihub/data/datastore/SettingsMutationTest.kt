@@ -1,6 +1,7 @@
 package me.rerere.rikkihub.data.datastore
 
-import me.rerere.rikkihub.data.model.mainPromptText
+import me.rerere.rikkihub.data.creator.definition.CreatorAssistantDefinition
+import me.rerere.rikkihub.data.model.Assistant
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.datastore.preferences.core.edit
 import kotlinx.coroutines.CancellationException
@@ -169,17 +170,20 @@ class SettingsMutationTest {
         }
     }
 
-    @Test fun defaultAssistantDeletionAndEmptyOrdinaryListPersist() = runBlocking<Unit> {
+    @Test fun deletingAllDefaultsKeepsAnOrdinaryAssistantWithoutRestoringDeletedIds() = runBlocking<Unit> {
         fixture { store ->
-            val creator = me.rerere.rikkihub.data.creator.definition.CreatorAssistantDefinition.ID
-            val ids = store.settingsSnapshot().assistants.map { it.id }.toSet() - creator
-            store.update { it.copy(assistants = emptyList()) }
-            // Only the creator (not deletable) remains; the ordinary list stays empty.
+            val ids = store.settingsSnapshot().assistants.map { it.id }.toSet()
+            val legacy = Assistant(id = CreatorAssistantDefinition.ID, name = "renamed")
+            store.update { it.copy(assistants = listOf(legacy), assistantId = legacy.id) }
             val saved = store.settingsSnapshot()
-            assertEquals(listOf(creator), saved.assistants.map { it.id })
+            val fallback = saved.assistants.single()
+            assertEquals(fallback.id, saved.assistantId)
+            assertTrue(fallback.enabledSkills.isEmpty())
+            assertNotEquals(legacy.id, fallback.id)
+            assertFalse(fallback.id in ids)
             assertTrue(saved.deletedAssistantIds.containsAll(ids))
             store.update { it.copy(titlePrompt = "unrelated") }
-            assertEquals(listOf(creator), store.settingsSnapshot().assistants.map { it.id })
+            assertEquals(listOf(fallback), store.settingsSnapshot().assistants)
         }
     }
 
@@ -217,46 +221,32 @@ class SettingsMutationTest {
         }
     }
 
-    @Test fun creatorAssistantIsAlwaysPresentSelectableAndNeverBoundToAWorkspace() = runBlocking<Unit> {
+    @Test fun importedCreatorIsRemovedByIdAndTheOrdinaryAssistantIsSelected() = runBlocking<Unit> {
         fixture { store ->
-            val creatorId = me.rerere.rikkihub.data.creator.definition.CreatorAssistantDefinition.ID
+            val legacy = Assistant(id = CreatorAssistantDefinition.ID, name = "renamed")
+            val ordinary = Assistant(name = "创造助手", workspaceId = Uuid.random())
             val initial = store.settingsSnapshot()
-            val creator = initial.assistants.first()
-            assertEquals(creatorId, creator.id)
-            assertEquals(me.rerere.rikkihub.data.creator.definition.CreatorAssistantDefinition.SYSTEM_PROMPT, creator.mainPromptText)
-            assertTrue(creator.localTools.isEmpty())
-
-            // Selectable like any other assistant.
-            store.updateAssistant(creatorId)
-            assertEquals(creatorId, store.settingsSnapshot().assistantId)
-
-            // A workspace binding (App, Web or import) is dropped on persistence.
-            store.update { current -> current.copy(assistants = current.assistants.map {
-                if (it.id == creatorId) it.copy(workspaceId = Uuid.random(), name = "renamed") else it
-            }) }
-            store.settingsSnapshot().assistants.single { it.id == creatorId }.let {
-                assertNull(it.workspaceId)
-                assertEquals("renamed", it.name)
-            }
-
-            // Deleting it brings it back, and it does not stay in deletedAssistantIds.
-            store.update { current -> current.copy(assistants = current.assistants.filterNot { it.id == creatorId }) }
-            val after = store.settingsSnapshot()
-            assertEquals(1, after.assistants.count { it.id == creatorId })
-            assertFalse(creatorId in after.deletedAssistantIds)
+            assertTrue(initial.assistants.none { it.id == legacy.id })
+            store.replaceForImport(initial.copy(assistants = listOf(legacy, ordinary), assistantId = legacy.id))
+            val saved = store.settingsSnapshot()
+            assertEquals(ordinary.id, saved.assistantId)
+            assertEquals(ordinary.name, saved.getCurrentAssistant().name)
+            assertEquals(ordinary.workspaceId, saved.getCurrentAssistant().workspaceId)
+            assertFalse(saved.assistants.any { it.id == legacy.id })
+            assertFalse(legacy.id in saved.deletedAssistantIds)
         }
     }
 
     @Test fun currentAssistantFallbackPrefersAnOrdinaryAssistant() = runBlocking<Unit> {
         fixture { store ->
             val settings = store.settingsSnapshot().copy(assistantId = Uuid.random())
-            assertFalse(me.rerere.rikkihub.data.creator.definition.CreatorAssistantDefinition.isCreator(settings.getCurrentAssistant().id))
+            assertFalse(CreatorAssistantDefinition.isCreator(settings.getCurrentAssistant().id))
         }
     }
 
     @Test fun legacyObjectsHaveStableInitialTokens() = runBlocking<Unit> {
         fixture { store ->
-            val assistant = store.settingsSnapshot().assistants.first { !me.rerere.rikkihub.data.creator.definition.CreatorAssistantDefinition.isCreator(it.id) }
+            val assistant = store.settingsSnapshot().assistants.first { !CreatorAssistantDefinition.isCreator(it.id) }
             val token = checkNotNull(store.currentSettingsToken("assistant:${assistant.id}"))
             // Fresh Preferences has no assistants: startup publishes defaults as
             // newly created objects. Persisted legacy objects are seeded at zero.
@@ -348,13 +338,16 @@ class SettingsMutationTest {
         }
     }
 
-    @Test fun untrustedSnapshotsAndReservedToolNamesCannotBeInstalled() = runBlocking<Unit> {
+    @Test fun untrustedSnapshotsAreRejectedAndToolNamesAreStoredVerbatim() = runBlocking<Unit> {
         fixture { store ->
             assertThrows(MutationConflictException::class.java) { runBlocking { store.update(Settings()) } }
-            assertThrows(IllegalArgumentException::class.java) {
-                runBlocking { store.update { it.copy(toolOverrides = mapOf("ordinary" to
-                    ToolOverride(name = "creator_list_objects"))) } }
-            }
+            val overrides = mapOf(
+                "eval_javascript" to ToolOverride(name = "creator_notes"),
+                "ask_user" to ToolOverride(name = "creator_list_objects"),
+            )
+            store.update { it.copy(toolOverrides = overrides) }
+            store.update { it.copy(titlePrompt = "unrelated") }
+            assertEquals(overrides, store.settingsSnapshot().toolOverrides)
         }
     }
 

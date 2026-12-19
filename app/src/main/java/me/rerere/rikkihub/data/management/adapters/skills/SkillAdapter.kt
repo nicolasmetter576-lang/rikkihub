@@ -1,8 +1,7 @@
 package me.rerere.rikkihub.data.management.adapters.skills
 
 import me.rerere.rikkihub.data.files.SkillFrontmatterParser
-import me.rerere.rikkihub.data.management.adapters.AdapterBudget
-import me.rerere.rikkihub.data.management.adapters.reject
+import me.rerere.rikkihub.data.files.SkillManager
 import me.rerere.rikkihub.data.management.adapters.rejectConflict
 import me.rerere.rikkihub.data.management.adapters.rejectForbidden
 import me.rerere.rikkihub.data.management.adapters.rejectInvalid
@@ -13,13 +12,12 @@ import me.rerere.rikkihub.data.management.common.ObjectRef
 import me.rerere.rikkihub.data.management.common.ReadSet
 import me.rerere.rikkihub.data.management.common.ReadSetEntry
 import me.rerere.rikkihub.data.management.common.RetentionNote
-import me.rerere.rikkihub.data.management.common.RiskLevel
+import me.rerere.rikkihub.data.management.common.VersionToken
 import me.rerere.rikkihub.data.management.coordinator.ManagementDomainAdapter
 import me.rerere.rikkihub.data.management.coordinator.PlanContext
 import me.rerere.rikkihub.data.management.coordinator.PlannedMutation
 import me.rerere.rikkihub.data.management.ports.ManagementCommand
 import me.rerere.rikkihub.data.management.ports.StoreOperation
-import me.rerere.rikkihub.data.management.proposal.ProposalErrorCode
 
 /**
  * 用户 Skills 域 adapter（`ManagementDomainAdapter` 实现）。
@@ -37,11 +35,25 @@ class SkillAdapter : ManagementDomainAdapter {
 
     override suspend fun plan(ctx: PlanContext, command: ManagementCommand): PlannedMutation {
         require(command is SkillCommand) { "SkillAdapter only handles SkillCommand" }
-        val snap = SkillReadModel(ctx.read, ctx.storageEpoch).snapshot()
         val reader = SkillReadModel(ctx.read, ctx.storageEpoch)
+        val names = when (command) {
+            is SkillCommand.CreateSkill -> setOfNotNull(frontmatterName(command.skillMd))
+            is SkillCommand.RenameSkill -> setOf(command.fromName, command.toName)
+            is SkillCommand.CreateBuiltinOverride -> setOf(command.skillName)
+            is SkillCommand.PatchTextFile -> setOf(command.skillName)
+            is SkillCommand.CreateFile -> setOf(command.skillName)
+            is SkillCommand.DeleteFile -> setOf(command.skillName)
+            is SkillCommand.RenameFile -> setOf(command.skillName)
+            is SkillCommand.CreateDirectory -> setOf(command.skillName)
+            is SkillCommand.DeleteDirectory -> setOf(command.skillName)
+            is SkillCommand.RenameDirectory -> setOf(command.skillName)
+            is SkillCommand.DeleteSkill -> setOf(command.skillName)
+            is SkillCommand.RestoreSkill -> setOf(command.skillName)
+        }
+        val snap = reader.snapshot(names)
         val plan = when (command) {
             is SkillCommand.CreateSkill -> planCreateSkill(ctx, command, snap)
-            is SkillCommand.CreateBuiltinOverride -> planCreateOverride(command, snap)
+            is SkillCommand.CreateBuiltinOverride -> planCreateOverride(ctx, command, snap)
             is SkillCommand.PatchTextFile -> planPatchFile(command, snap)
             is SkillCommand.CreateFile -> planCreateFile(command, snap)
             is SkillCommand.DeleteFile -> planDeleteFile(command, snap)
@@ -49,9 +61,9 @@ class SkillAdapter : ManagementDomainAdapter {
             is SkillCommand.CreateDirectory -> planCreateDir(command, snap)
             is SkillCommand.DeleteDirectory -> planDeleteDir(command, snap)
             is SkillCommand.RenameDirectory -> planRenameDir(command, snap)
-            is SkillCommand.RenameSkill -> planRenameSkill(command, snap)
+            is SkillCommand.RenameSkill -> planRenameSkill(ctx, command, snap, reader)
             is SkillCommand.DeleteSkill -> planDeleteSkill(command, snap)
-            is SkillCommand.RestoreSkill -> planRestoreSkill(command, snap)
+            is SkillCommand.RestoreSkill -> planRestoreSkill(ctx, command, snap)
         }
         if (!ctx.skillReview) return plan
         suspend fun original(entry: SkillCatalogEntry, path: String): String? {
@@ -64,7 +76,7 @@ class SkillAdapter : ManagementDomainAdapter {
         val details = buildList {
             for (op in plan.steps) when (op) {
                 is SkillStoreOp.PublishTree -> {
-                    val builtin = snap.builtinEntry(op.dirName)
+                    val builtin = snap.builtinEntry(op.objectRefs.single().id.removePrefix("skill:"))
                     for ((path, text) in op.files) add(DiffLine("${op.dirName}/$path", builtin?.let { original(it, path) }, text))
                 }
                 is SkillStoreOp.PutFile -> {
@@ -113,13 +125,19 @@ class SkillAdapter : ManagementDomainAdapter {
 
     // ---- 计划 ---------------------------------------------------------------------
 
-    private fun planCreateSkill(
+    private suspend fun availableDirectory(ctx: PlanContext, requested: String): String {
+        val occupied = ctx.read.snapshotIds(SkillCollections.USER_DIRECTORIES).toSet()
+        val base = requested.takeIf { SkillPathRules.validateDirName(it) && !it.startsWith('.') } ?: "skill"
+        if (base !in occupied) return base
+        return generateSequence(2) { it + 1 }.map { n ->
+            "${base.take(63 - n.toString().length)}-$n"
+        }.first { it !in occupied }
+    }
+
+    private suspend fun planCreateSkill(
         ctx: PlanContext, cmd: SkillCommand.CreateSkill, snap: SkillReadModel.Snapshot,
     ): PlannedMutation {
-        if (!SkillPathRules.validateDirName(cmd.dirName))
-            rejectInvalid("invalid skill directory name '${cmd.dirName}': 1..64 characters, no / or \\")
-        if (snap.entries.any { it.dirName == cmd.dirName })
-            rejectConflict("directory '${cmd.dirName}' already exists")
+        val dir = availableDirectory(ctx, cmd.dirName)
         val name = frontmatterName(cmd.skillMd)
             ?: rejectInvalid("SKILL.md must declare a non-blank frontmatter 'name'")
         if (snap.effective(name) != null)
@@ -130,19 +148,19 @@ class SkillAdapter : ManagementDomainAdapter {
             readSet = ReadSet(listOf(
                 ReadSetEntry.Collection(SkillCollections.CATALOG, snap.catalogToken))),
             steps = listOf<StoreOperation>(SkillStoreOp.PublishTree(
-                dirName = cmd.dirName,
-                files = mapOf("SKILL.md" to cmd.skillMd) + cmd.files,
+                dirName = dir,
+                files = cmd.files + ("SKILL.md" to cmd.skillMd),
                 objectRefs = listOf(ref))),
             diffSummary = listOf(DiffLine("skills.catalog['$name']", null,
-                "dir='${cmd.dirName}' files=${cmd.files.size + 1}")),
+                "dir='$dir' files=${cmd.files.size + 1}")),
             risk = cmd.risk(), retention = RetentionNote(),
             cascadeTargets = emptyList(), requiresEnhancedConfirm = false,
-            hostAssignedIds = emptyMap(),
+            hostAssignedIds = mapOf("new0" to SkillManager.userKey(name)),
         )
     }
 
-    private fun planCreateOverride(
-        cmd: SkillCommand.CreateBuiltinOverride, snap: SkillReadModel.Snapshot,
+    private suspend fun planCreateOverride(
+        ctx: PlanContext, cmd: SkillCommand.CreateBuiltinOverride, snap: SkillReadModel.Snapshot,
     ): PlannedMutation {
         val builtin = snap.builtinEntry(cmd.skillName)
             ?: rejectNotFound("no builtin skill named '${cmd.skillName}'")
@@ -158,8 +176,8 @@ class SkillAdapter : ManagementDomainAdapter {
                 ReadSetEntry.Object(ref, snap.token(cmd.skillName)),
                 ReadSetEntry.Collection(SkillCollections.CATALOG, snap.catalogToken))),
             steps = listOf(SkillStoreOp.PublishTree(
-                dirName = cmd.skillName,
-                files = mapOf("SKILL.md" to cmd.skillMd) + cmd.files,
+                dirName = availableDirectory(ctx, cmd.skillName),
+                files = cmd.files + ("SKILL.md" to cmd.skillMd),
                 objectRefs = listOf(ref))),
             diffSummary = listOf(
                 DiffLine("skills.catalog['${cmd.skillName}'].origin", "builtin", "user override"),
@@ -177,8 +195,6 @@ class SkillAdapter : ManagementDomainAdapter {
         if (!SkillPathRules.validatePath(cmd.path)) rejectInvalid("invalid path '${cmd.path}': use a relative path inside the skill like ref/notes.md: no leading /, no .., no backslash, at most 512 characters")
         val file = entry.file(cmd.path) ?: rejectNotFound("file ${cmd.path} not found")
         if (file.isDirectory) rejectInvalid("path is a directory")
-        if (cmd.newContent.length > AdapterBudget.MAX_FILE_CHARS)
-            reject(ProposalErrorCode.BUDGET_EXCEEDED, "file exceeds ${AdapterBudget.MAX_FILE_CHARS} chars")
         if (cmd.path == "SKILL.md") {
             val newName = frontmatterName(cmd.newContent)
             if (newName != entry.name)
@@ -202,8 +218,6 @@ class SkillAdapter : ManagementDomainAdapter {
         val entry = snap.userEntry(cmd.skillName) ?: return userRequired(cmd.skillName, snap)
         if (!SkillPathRules.validatePath(cmd.path)) rejectInvalid("invalid path '${cmd.path}': use a relative path inside the skill like ref/notes.md: no leading /, no .., no backslash, at most 512 characters")
         if (entry.file(cmd.path) != null) rejectConflict("file ${cmd.path} already exists")
-        if (cmd.content.length > AdapterBudget.MAX_FILE_CHARS)
-            reject(ProposalErrorCode.BUDGET_EXCEEDED, "file exceeds size limit")
         val ref = ObjectRef(domain, "file:${entry.name}/${cmd.path}")
         return PlannedMutation(
             readSet = ReadSet(listOf(
@@ -287,7 +301,8 @@ class SkillAdapter : ManagementDomainAdapter {
         val entry = snap.userEntry(cmd.skillName) ?: return userRequired(cmd.skillName, snap)
         val norm = SkillPathRules.normalize(cmd.path)
         entry.file("$norm/") ?: rejectNotFound("directory not found")
-        val children = entry.files.filter { it.path.startsWith("$norm/") && it.path != "$norm/" }
+        val children = entry.files.filter { it.path.startsWith("$norm/") && it.path != "$norm/" &&
+            !(it.path == "$norm/.keep" && it.sizeBytes == 0L) }
         if (children.isNotEmpty()) rejectInvalid("directory is not empty (${children.size} entries)")
         val ref = ObjectRef(domain, "dir:${entry.name}/$norm")
         return PlannedMutation(
@@ -329,28 +344,40 @@ class SkillAdapter : ManagementDomainAdapter {
         )
     }
 
-    private fun planRenameSkill(cmd: SkillCommand.RenameSkill, snap: SkillReadModel.Snapshot): PlannedMutation {
+    private suspend fun planRenameSkill(
+        ctx: PlanContext, cmd: SkillCommand.RenameSkill, snap: SkillReadModel.Snapshot, reader: SkillReadModel,
+    ): PlannedMutation {
         val entry = snap.userEntry(cmd.fromName) ?: return userRequired(cmd.fromName, snap)
-        if (!SkillPathRules.validateDirName(cmd.toName)) rejectInvalid("invalid new name '${cmd.toName}': 1..64 characters, no / or \\")
+        if (cmd.toName.isBlank()) rejectInvalid("A skill needs a name")
         if (snap.effective(cmd.toName) != null)
             rejectConflict("name '${cmd.toName}' is already in use")
         val fromRef = ObjectRef(domain, "skill:${cmd.fromName}")
         val toRef = ObjectRef(domain, "skill:${cmd.toName}")
+        val text = reader.fileContent(entry.dirName, "SKILL.md") ?: rejectNotFound("SKILL.md missing")
+        val settings = ctx.read.atomicSettingsSnapshot()
+        val oldKey = SkillManager.userKey(cmd.fromName)
+        val affected = settings.settings.assistants.filter { oldKey in it.enabledSkills }
+            .map { ObjectRef(ManagementDomain.ASSISTANT, it.id.toString()) }
+        val bindings = settings.collections[SkillCollections.BINDINGS]
+            ?: VersionToken(settings.epoch, 0, 0)
+        val dir = if (cmd.toName == entry.dirName) entry.dirName else availableDirectory(ctx, cmd.toName)
         return PlannedMutation(
             readSet = ReadSet(listOf(
                 ReadSetEntry.Object(fromRef, snap.token(entry.name)),
+                ReadSetEntry.Collection(SkillCollections.BINDINGS, bindings),
                 ReadSetEntry.Collection(SkillCollections.CATALOG, snap.catalogToken))),
-            steps = listOf(
-                SkillStoreOp.RenameSkillTree(entry.dirName, cmd.toName, cmd.toName,
-                    listOf(fromRef, toRef)),
-                SkillStoreOp.CascadeEnabledSkillsRename(cmd.fromName, cmd.toName, listOf(fromRef)),
-            ),
+            steps = buildList {
+                add(SkillStoreOp.RenameSkillTree(entry.dirName, dir, cmd.toName, listOf(fromRef, toRef),
+                    originalNameToken = text.substring(SkillFrontmatterParser.nameRange(text)),
+                    originalDigest = entry.skillMd?.digest))
+                if (affected.isNotEmpty()) add(SkillStoreOp.CascadeEnabledSkillsRename(cmd.fromName, cmd.toName, affected))
+            },
             diffSummary = listOf(
                 DiffLine("skills.catalog.name", cmd.fromName, cmd.toName),
                 DiffLine("assistants[].enabledSkills", "'${cmd.fromName}'", "'${cmd.toName}'"),
             ),
             risk = cmd.risk(), retention = RetentionNote(),
-            cascadeTargets = listOf(ObjectRef(ManagementDomain.ASSISTANT, "enabledSkills")),
+            cascadeTargets = affected,
             requiresEnhancedConfirm = true,
             hostAssignedIds = emptyMap(),
         )
@@ -377,13 +404,11 @@ class SkillAdapter : ManagementDomainAdapter {
         )
     }
 
-    private fun planRestoreSkill(cmd: SkillCommand.RestoreSkill, snap: SkillReadModel.Snapshot): PlannedMutation {
+    private suspend fun planRestoreSkill(ctx: PlanContext, cmd: SkillCommand.RestoreSkill, snap: SkillReadModel.Snapshot): PlannedMutation {
         if (snap.effective(cmd.skillName) != null)
             rejectConflict("skill '${cmd.skillName}' still exists")
         if (!SkillPathRules.validateDirName(cmd.snapshot.dirName))
             rejectInvalid("invalid snapshot directory name")
-        if (snap.entries.any { it.dirName == cmd.snapshot.dirName })
-            rejectConflict("directory '${cmd.snapshot.dirName}' is occupied")
         // builtin 版本匹配：删除时遮蔽的 builtin 已变化 → CONFLICT，不自动重遮蔽。
         cmd.snapshot.shadowedBuiltinRevision?.let { deletedAt ->
             val current = snap.entries.firstOrNull { it.name == cmd.skillName && it.isBuiltin }
@@ -402,7 +427,7 @@ class SkillAdapter : ManagementDomainAdapter {
         return PlannedMutation(
             readSet = ReadSet(listOf(
                 ReadSetEntry.Collection(SkillCollections.CATALOG, snap.catalogToken))),
-            steps = listOf(SkillStoreOp.PublishTree(cmd.snapshot.dirName, cmd.snapshot.files, listOf(ref))),
+            steps = listOf(SkillStoreOp.PublishTree(availableDirectory(ctx, cmd.snapshot.dirName), cmd.snapshot.files, listOf(ref))),
             diffSummary = listOf(DiffLine("skills.catalog['${cmd.skillName}']", null,
                 "restored ${cmd.snapshot.files.size} files")),
             risk = cmd.risk(), retention = RetentionNote(),
@@ -424,12 +449,8 @@ class SkillAdapter : ManagementDomainAdapter {
         SkillFrontmatterParser.parse(content)["name"]?.takeIf { it.isNotBlank() }
 
     private fun validateFiles(files: Map<String, String>) {
-        if (files.size > AdapterBudget.MAX_TARGETS)
-            reject(ProposalErrorCode.BUDGET_EXCEEDED, "too many files")
-        files.forEach { (path, content) ->
+        files.keys.forEach { path ->
             if (!SkillPathRules.validatePath(path)) rejectInvalid("invalid path '$path'")
-            if (content.length > AdapterBudget.MAX_FILE_CHARS)
-                reject(ProposalErrorCode.BUDGET_EXCEEDED, "file '$path' too large")
         }
     }
 }

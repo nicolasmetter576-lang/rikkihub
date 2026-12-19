@@ -4,7 +4,9 @@ import org.yaml.snakeyaml.DumperOptions
 import org.yaml.snakeyaml.LoaderOptions
 import org.yaml.snakeyaml.Yaml
 import org.yaml.snakeyaml.constructor.SafeConstructor
+import org.yaml.snakeyaml.nodes.MappingNode
 import org.yaml.snakeyaml.nodes.Node
+import org.yaml.snakeyaml.nodes.ScalarNode
 import org.yaml.snakeyaml.nodes.Tag
 import org.yaml.snakeyaml.representer.Representer
 
@@ -32,6 +34,17 @@ object SkillFrontmatterParser {
         if (!content.startsWith("---")) return content
         val endRange = findFrontmatterEndRange(content) ?: return content
         return content.substring(endRange.last + 1).trimStart('\r', '\n')
+    }
+
+    /** SnakeYAML marks use Unicode code points, Kotlin string ranges use UTF-16 offsets. */
+    internal fun nameRange(content: String): IntRange {
+        val end = requireNotNull(findFrontmatterEndRange(content)) { "Unterminated skill header" }
+        val header = content.substring(3, end.first)
+        val mapping = createYaml().compose(header.reader()) as MappingNode
+        val value = mapping.value.single { (it.keyNode as? ScalarNode)?.value == "name" }.valueNode
+        val start = header.offsetByCodePoints(0, value.startMark.index)
+        val limit = header.offsetByCodePoints(0, value.endMark.index)
+        return 3 + start until 3 + start + header.substring(start, limit).trimEnd('\r', '\n').length
     }
 
     /** 把 [values] 写成 frontmatter 接在 [body] 前面，[parse] 和 [extractBody] 能原样读回来 */

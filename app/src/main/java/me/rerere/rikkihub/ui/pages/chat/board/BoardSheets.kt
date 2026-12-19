@@ -855,30 +855,28 @@ private fun BoardSettingsSheet(
                 TextButton(onClick = { flushPending(); board.sheet = BoardSheet.CATALOG }) { Text(stringResource(R.string.board_add_panel)) }
                 TextButton(onClick = { flushPending(); board.sheet = BoardSheet.SKINS }) { Text(stringResource(R.string.board_lab_kind_skin)) }
             }
-            if (board.canMaintain) {
-                Row(
-                    Modifier.fillMaxWidth().heightIn(min = 44.dp).clickable {
-                        flushPending()
-                        board.returnFromCollaboration = true
-                        board.sheet = null
-                        onOpenCollaboration()
-                    }, verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(stringResource(R.string.collab_title), style = MaterialTheme.typography.titleSmall)
-                    val mode = when {
-                        !board.collaborationConfigured -> stringResource(R.string.board_legacy_steward)
-                        board.designMode == CollaborationMode.SOLO -> stringResource(R.string.collab_board_solo)
-                        board.designMode == CollaborationMode.FUSION -> stringResource(R.string.collab_assistant)
-                        else -> stringResource(R.string.board_steward_title)
-                    }
-                    Spacer(Modifier.weight(1f))
-                    Text("$mode ›", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+            Row(
+                Modifier.fillMaxWidth().heightIn(min = 44.dp).clickable {
+                    flushPending()
+                    board.returnFromCollaboration = true
+                    board.sheet = null
+                    onOpenCollaboration()
+                }, verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(stringResource(R.string.collab_title), style = MaterialTheme.typography.titleSmall)
+                val mode = when {
+                    !board.collaborationConfigured -> stringResource(R.string.board_legacy_steward)
+                    board.designMode == CollaborationMode.SOLO -> stringResource(R.string.collab_board_solo)
+                    board.designMode == CollaborationMode.FUSION -> stringResource(R.string.collab_assistant)
+                    else -> stringResource(R.string.board_steward_title)
                 }
+                Spacer(Modifier.weight(1f))
+                Text("$mode ›", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
             }
             val appSettings = LocalSettings.current
             BoardSettingsSection(R.string.board_maintenance_options, showModels) { showModels = !showModels }
             if (showModels) {
-                if (!board.collaborationConfigured && board.canMaintain) {
+                if (!board.collaborationConfigured) {
                     val stewardModelId = settings.stewardModelId?.let { runCatching { Uuid.parse(it) }.getOrNull() }
                     Text(stringResource(R.string.board_steward_model), style = MaterialTheme.typography.labelLarge)
                     ModelSelector(
@@ -902,7 +900,7 @@ private fun BoardSettingsSheet(
                         color = if (stewardMissing) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
-                if (board.canMaintain && board.designMode != CollaborationMode.FUSION) {
+                if (board.designMode != CollaborationMode.FUSION) {
                     val writerModelId = settings.writerModelId?.let { runCatching { Uuid.parse(it) }.getOrNull() }
                     Text(stringResource(R.string.board_writer_model), style = MaterialTheme.typography.labelLarge)
                     ModelSelector(
@@ -1007,7 +1005,7 @@ private fun BoardSettingsSheet(
                         color = MaterialTheme.colorScheme.error,
                     )
                 }
-                if (board.canMaintain && board.designMode != CollaborationMode.FUSION) {
+                if (board.designMode != CollaborationMode.FUSION) {
                     OutlinedTextField(
                         value = instructions,
                         onValueChange = { instructions = it },
@@ -1085,7 +1083,7 @@ private fun BoardSettingsSheet(
                     switchItem(settings.dockCollapseWithIme, { v -> board.updateSettings { it.copy(dockCollapseWithIme = v) } }) {
                         Text(stringResource(R.string.board_dock_ime))
                     }
-                    if (!board.collaborationConfigured && board.canMaintain) {
+                    if (!board.collaborationConfigured) {
                         switchItem(
                             settings.mainAware,
                             { v -> board.updateSettings { it.copy(mainAware = v) } },
@@ -1398,7 +1396,7 @@ private fun BoardLogSheet(board: ChatBoard, view: BoardView) {
     ModalBottomSheet(onDismissRequest = board::returnToParent) {
         Row(Modifier.fillMaxWidth().padding(end = AppSpacing.sm), verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.weight(1f)) { SheetTitle(stringResource(R.string.board_log)) }
-            if (board.canMaintain) BoardMaintenanceButton(board)
+            BoardMaintenanceButton(board)
         }
         if (entries.isEmpty()) {
             Text(

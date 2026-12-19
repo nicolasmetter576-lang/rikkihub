@@ -81,7 +81,7 @@ class SkillDetailVM(
                 }
                 if (relativePath == "SKILL.md") {
                     val name = SkillFrontmatterParser.parse(content)["name"]
-                    if (name != skillName) {
+                    if (name != selection.displayName) {
                         withContext(resultDispatcher) { onResult(SaveError.NameChanged) }
                         return@launch
                     }

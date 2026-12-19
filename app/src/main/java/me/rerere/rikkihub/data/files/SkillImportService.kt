@@ -101,7 +101,7 @@ class SkillImportService(
         if (!skillManager.saveSkillFileBytesAtomically(name, fileContents)) {
             throw SkillImportException(SkillImportException.CODE_SAVE_FAILED, "保存失败")
         }
-        return name
+        return SkillManager.userKey(name)
     }
 
     private fun downloadBounded(url: String, limits: SkillImportLimits): ByteArray? {
@@ -190,7 +190,7 @@ class SkillImportService(
             if (!skillManager.saveSkillFileBytesAtomically(name, skillFiles)) {
                 throw SkillImportException(SkillImportException.CODE_SAVE_FAILED, "保存失败：$name")
             }
-            importedNames += name
+            importedNames += SkillManager.userKey(name)
         }
         return importedNames.distinct()
     }
@@ -198,7 +198,7 @@ class SkillImportService(
     /** With [overwrite] off, an existing user skill of the same name is a conflict (builtins are not). */
     private fun checkConflicts(names: List<String>, overwrite: Boolean) {
         if (overwrite) return
-        val existing = skillManager.listSkills().filterNot { it.isBuiltin }.map { it.name }.toSet()
+        val existing = skillManager.listSkills().filterNot { it.isBuiltin }.map { it.displayName }.toSet()
         val conflicts = names.distinct().filter { it in existing }
         if (conflicts.isNotEmpty()) {
             throw SkillImportException(SkillImportException.CODE_EXISTS, "已存在同名技能：${conflicts.joinToString()}", conflicts)

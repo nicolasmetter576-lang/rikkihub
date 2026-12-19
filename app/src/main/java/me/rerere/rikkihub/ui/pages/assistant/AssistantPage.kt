@@ -53,8 +53,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import me.rerere.rikkihub.R
-import me.rerere.rikkihub.data.creator.definition.CreatorAssistantDefinition
-import me.rerere.rikkihub.ui.components.creator.visibleAssistants
 import me.rerere.rikkihub.Screen
 import me.rerere.rikkihub.data.datastore.DEFAULT_ASSISTANTS_IDS
 import me.rerere.rikkihub.data.datastore.Settings
@@ -121,7 +119,7 @@ fun AssistantPage(vm: AssistantVM = koinViewModel()) {
     var configSlot by remember { mutableStateOf<Pair<Uuid, Boolean>?>(null) }
 
     // 根据搜索关键词和选中的标签过滤助手
-    val assistants = settings.visibleAssistants()
+    val assistants = settings.assistants
     val filteredAssistants = remember(assistants, selectedTagIds, searchQuery) {
         assistants.filter { assistant ->
             val matchesSearch = searchQuery.isBlank() ||
@@ -475,11 +473,8 @@ private fun AssistantActionSheet(
                 colors = ListItemDefaults.colors(containerColor = Color.Transparent)
             )
 
-            // 创造助手不可克隆/删除（克隆出来不带创造工具；删除后会被设置自动补回）
-            val isCreator = CreatorAssistantDefinition.isCreator(assistant.id)
-
             // 克隆选项
-            if (!isCreator) CompactListItem(
+            CompactListItem(
                 headlineContent = { Text(stringResource(R.string.assistant_page_clone)) },
                 leadingContent = {
                     Icon(
@@ -494,7 +489,7 @@ private fun AssistantActionSheet(
             )
 
             // 删除选项（仅非默认助手显示）
-            if (assistant.id !in DEFAULT_ASSISTANTS_IDS && !isCreator) {
+            if (assistant.id !in DEFAULT_ASSISTANTS_IDS) {
                 CompactListItem(
                     headlineContent = {
                         Text(

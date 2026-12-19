@@ -4,7 +4,6 @@ import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonIgnoreUnknownKeys
 import me.rerere.rikkihub.data.board.BoardSettings
-import me.rerere.rikkihub.data.creator.definition.CreatorAssistantDefinition
 
 @Serializable
 enum class CollaborationMode { SOLO, FUSION, TRINE }
@@ -32,9 +31,6 @@ data class CollaborationConfig(
 )
 
 fun Conversation.resolveCollaboration(assistant: Assistant, boardSettings: BoardSettings?): CollaborationConfig {
-    if (CreatorAssistantDefinition.isCreator(assistantId) || CreatorAssistantDefinition.isCreator(assistant.id)) {
-        return CollaborationConfig(mainAware = false, autoFollow = false, enabledSpecialistIds = emptySet())
-    }
     return collaborationOverride ?: assistant.collaboration ?: boardSettings?.let {
         CollaborationConfig(
             mode = CollaborationMode.TRINE,

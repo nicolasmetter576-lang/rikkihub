@@ -22,7 +22,6 @@ import { toast } from "sonner";
 import { useReading } from "~/components/reading-controller";
 import { Button } from "~/components/ui/button";
 import { CollaborationSettingsDialog } from "~/components/collaboration-settings";
-import { isCreatorAssistant } from "@overlay/lib/settings";
 import {
   Dialog,
   DialogContent,
@@ -340,7 +339,6 @@ export function ConversationSettingsMenu({
   const [promptDialogOpen, setPromptDialogOpen] = React.useState(false);
   const [cwdDialogOpen, setCwdDialogOpen] = React.useState(false);
   const [collaborationOpen, setCollaborationOpen] = React.useState(false);
-  const allowCollaboration = !isCreatorAssistant(conversation.assistantId);
 
   const allowSystemPrompt = assistant?.allowConversationSystemPrompt === true;
   const hasWorkspace = Boolean(workspaceId);
@@ -368,10 +366,6 @@ export function ConversationSettingsMenu({
     (conversation.cliSession == null || conversation.cliSession.agentId === "builtin:agy") &&
     Boolean(onOpenCompress || onOpenContextRecords || onOpenContextUsage || onClearContext);
 
-  if (!allowSystemPrompt && !hasWorkspace && !hasContextMenu && !allowCollaboration && !reading.library) {
-    return null;
-  }
-
   return (
     <>
       <DropdownMenu open={menuOpen} onOpenChange={setMenuOpen}>
@@ -394,12 +388,10 @@ export function ConversationSettingsMenu({
           }}>
             <BookOpen className="size-4" />{t("reading:title")}
           </DropdownMenuItem>}
-          {allowCollaboration ? (
-            <DropdownMenuItem onSelect={() => setCollaborationOpen(true)}>
-              <UsersRound className="size-4" />
-              <span className="min-w-0 flex-1 truncate">{t("workspace:collaboration.title")}</span>
-            </DropdownMenuItem>
-          ) : null}
+          <DropdownMenuItem onSelect={() => setCollaborationOpen(true)}>
+            <UsersRound className="size-4" />
+            <span className="min-w-0 flex-1 truncate">{t("workspace:collaboration.title")}</span>
+          </DropdownMenuItem>
           {allowSystemPrompt ? (
             <DropdownMenuItem
               onSelect={() => {
@@ -513,8 +505,8 @@ export function ConversationSettingsMenu({
         </DropdownMenuContent>
       </DropdownMenu>
 
-      {allowCollaboration ? <CollaborationSettingsDialog scope="conversations" id={conversation.id}
-        open={collaborationOpen} onMaterials={onMaterials} onOpenChange={setCollaborationOpen} /> : null}
+      <CollaborationSettingsDialog scope="conversations" id={conversation.id}
+        open={collaborationOpen} onMaterials={onMaterials} onOpenChange={setCollaborationOpen} />
 
       {allowSystemPrompt ? (
         <SystemPromptDialog

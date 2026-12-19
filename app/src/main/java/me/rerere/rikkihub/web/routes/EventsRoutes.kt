@@ -51,8 +51,6 @@ fun Route.eventsRoutes(
     settingsStore: SettingsStore,
     workspaceRepository: WorkspaceRepository,
     subagentPresetRepository: SubagentPresetRepository? = null,
-    /** Creator conversation ids whose proposals changed; pushed as the `creator_proposals` event. */
-    creatorProposalChanges: kotlinx.coroutines.flow.Flow<String>? = null,
     acpSessionManager: AcpSessionManager? = null,
     boardChanges: kotlinx.coroutines.flow.Flow<Unit>? = null,
     creatorSkill: me.rerere.rikkihub.data.creator.CreatorSkillService? = null,
@@ -145,14 +143,8 @@ fun Route.eventsRoutes(
         val presetEvents = subagentPresetRepository?.libraryFlow()?.map {
             EventPayload(event = "subagent_presets_update", json = "{\"timestamp\":${System.currentTimeMillis()}}")
         } ?: emptyFlow()
-        val creatorEvents = creatorProposalChanges?.map { conversationId ->
-            EventPayload(event = "creator_proposals", json = buildString { append("{\"conversationId\":\""); append(conversationId); append("\"}") })
-        } ?: emptyFlow()
-        val skillEvents = creatorSkill?.state?.transform { state ->
-            if (state.revision > 0) {
-                emit(EventPayload("creator_skill_changed", "{}"))
-                delay(200)
-            }
+        val skillEvents = creatorSkill?.revision?.map {
+            EventPayload("configuration_results", "{}")
         } ?: emptyFlow()
         val cliRuntimeEvents = acpSessionManager?.state
             ?.flatMapLatest { processState ->
@@ -237,7 +229,6 @@ fun Route.eventsRoutes(
             folderEvents,
             workspaceEvents,
             presetEvents,
-            creatorEvents,
             skillEvents,
             cliRuntimeEvents ?: emptyFlow(),
             sharedRuntimeEvents,

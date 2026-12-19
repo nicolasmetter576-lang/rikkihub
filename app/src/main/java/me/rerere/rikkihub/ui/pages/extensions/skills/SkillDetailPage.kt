@@ -46,6 +46,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.util.fastForEach
 import me.rerere.rikkihub.R
+import me.rerere.rikkihub.data.files.SkillManager
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.composables.icons.lucide.ChevronDown
 import com.composables.icons.lucide.ChevronRight
@@ -77,7 +78,8 @@ fun SkillDetailPage(skillName: String) {
     var deleteTarget by remember { mutableStateOf<SkillFile?>(null) }
     val deleteFailedMsg = stringResource(R.string.skill_detail_page_delete_failed)
     val saveReadOnlyMsg = stringResource(R.string.skill_detail_page_save_read_only)
-    val saveNameLockedMsg = stringResource(R.string.skill_detail_page_name_locked, skillName)
+    val title = skill?.let { skillTitle(it) }.orEmpty()
+    val saveNameLockedMsg = stringResource(R.string.skill_detail_page_name_locked, title)
     val saveFailedMsg = stringResource(R.string.skill_detail_page_save_failed)
     fun saveErrorText(error: SkillDetailVM.SaveError) = when (error) {
         SkillDetailVM.SaveError.ReadOnly -> saveReadOnlyMsg
@@ -98,7 +100,7 @@ fun SkillDetailPage(skillName: String) {
     Scaffold(
         topBar = {
             AppTopBar(
-                title = { Text(skillName) },
+                title = { Text(title) },
                 navigationIcon = { BackButton() },
             )
         },
@@ -123,7 +125,8 @@ fun SkillDetailPage(skillName: String) {
         ) {
             if (skill?.isBuiltin == true) {
                 Text(
-                    stringResource(R.string.skill_detail_page_builtin_notice),
+                    stringResource(if (skillName == SkillManager.CONFIGURATION) R.string.configuration_builtin_notice
+                        else R.string.skill_detail_page_builtin_notice),
                     modifier = Modifier.padding(16.dp),
                     style = MaterialTheme.typography.bodySmall,
                 )

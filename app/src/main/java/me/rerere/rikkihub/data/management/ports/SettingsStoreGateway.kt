@@ -3,6 +3,8 @@ package me.rerere.rikkihub.data.management.ports
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.*
+import me.rerere.rikkihub.data.management.adapters.skills.SkillCollections
+import me.rerere.rikkihub.data.management.adapters.skills.SkillStoreOp
 import me.rerere.rikkihub.data.management.common.*
 import me.rerere.rikkihub.data.management.persistence.ParticipationStore
 import me.rerere.rikkihub.data.management.recovery.RecycleStore
@@ -109,7 +111,7 @@ class SettingsStoreGateway(
             }.toSet()
         }
         is SettingsRestoreOp -> captured.getValue(op.payloadRef).keys
-        is me.rerere.rikkihub.data.management.adapters.skills.SkillStoreOp.CascadeEnabledSkillsRename -> setOf("settings.assistants")
+        is SkillStoreOp.CascadeEnabledSkillsRename -> setOf(SkillCollections.BINDINGS)
         else -> throw IllegalArgumentException("Unknown Settings operation")
     }
 

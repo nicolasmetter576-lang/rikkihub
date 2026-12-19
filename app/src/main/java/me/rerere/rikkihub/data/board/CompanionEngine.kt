@@ -119,7 +119,6 @@ import me.rerere.rikkihub.data.ai.tools.presetModelConfigConflict
 import me.rerere.rikkihub.data.ai.tools.presetWorkerAssistant
 import me.rerere.rikkihub.data.datastore.findProvider
 import me.rerere.rikkihub.data.repository.SubagentPresetRepository
-import me.rerere.rikkihub.data.creator.definition.CreatorAssistantDefinition
 import me.rerere.rikkihub.data.model.AssistantPresets
 import me.rerere.rikkihub.data.model.Conversation
 import me.rerere.rikkihub.data.model.MessageNode
@@ -328,7 +327,7 @@ class CompanionEngine(
         dao.observeSteward(conversationId.toString())
 
     internal suspend fun route(conversation: Conversation, settings: Settings? = null): CompanionRoute? {
-        if (conversation.deletedAt != null || CreatorAssistantDefinition.isCreator(conversation.assistantId)) return null
+        if (conversation.deletedAt != null) return null
         val board = boards.effectiveBoardId(conversation.id.toString(), conversation.assistantId.toString())?.let { boards.getBoard(it) }
         val presets = try {
             library?.list()?.presets.orEmpty()

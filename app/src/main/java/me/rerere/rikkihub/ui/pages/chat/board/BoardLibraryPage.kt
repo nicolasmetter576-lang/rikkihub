@@ -1615,7 +1615,7 @@ internal fun BoardCatalogSheet(
                             Icon(if (showSearch) HugeIcons.Cancel01 else HugeIcons.Search01, stringResource(if (showSearch) R.string.chat_find_close else R.string.history_page_search))
                         }
                         IconButton(onClick = onDismiss) {
-                            Icon(HugeIcons.Cancel01, stringResource(R.string.creator_review_close))
+                            Icon(HugeIcons.Cancel01, stringResource(R.string.workspace_terminal_close))
                         }
                     }
                     CategoryFilters(

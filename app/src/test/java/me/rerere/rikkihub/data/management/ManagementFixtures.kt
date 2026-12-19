@@ -70,6 +70,9 @@ internal class FakeManagementRoom(private val epochSource: suspend () -> Long) :
         return ConversationVersion(0, next.generation, next.revision)
     }
     override suspend fun receiptAfter(operationId: String) = receipts[operationId]
+    override suspend fun removeManagementReceipts(operationIds: Set<String>) {
+        receipts.keys.removeAll { it.removePrefix("mgmt:").substringBefore('#') in operationIds }
+    }
     override suspend fun writeReceipt(operationId: String, objectKey: String, after: String) { receipts[operationId] = after }
     val characters = linkedMapOf<Uuid, CharacterRecord>()
     override suspend fun characterIds() = characters.keys.map { it.toString() }

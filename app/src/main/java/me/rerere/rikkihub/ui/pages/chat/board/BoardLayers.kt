@@ -1197,7 +1197,7 @@ private fun BoardTrayContent(
                     ) {
                         Box(Modifier.size(7.dp).background(MaterialTheme.colorScheme.error, CircleShape))
                     }
-                    board.stale && board.canMaintain -> Box(
+                    board.stale -> Box(
                         Modifier
                             .size(28.dp)
                             .clip(CircleShape)
@@ -1377,7 +1377,7 @@ private fun BoardFocusContent(
                     secondary = stringResource(R.string.board_dismiss) to board::dismissElsewhere,
                 )
             }
-            if (!editing && view != null && board.solo && board.canMaintain && !board.updating && board.soloResultHere) {
+            if (!editing && view != null && board.solo && !board.updating && board.soloResultHere) {
                 val engine: CompanionEngine = koinInject()
                 val results by engine.soloResults.collectAsState()
                 val problems by engine.problems.collectAsState()
@@ -1499,7 +1499,7 @@ private fun BoardFocusContent(
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f).padding(horizontal = 4.dp),
                         )
-                        if (board.canMaintain) BoardMaintenanceButton(board)
+                        BoardMaintenanceButton(board)
                         IconButton(onClick = { board.sheet = BoardSheet.CATALOG }, modifier = Modifier.size(42.dp)) {
                             Icon(HugeIcons.Add01, contentDescription = stringResource(R.string.board_add_panel))
                         }
@@ -1755,40 +1755,38 @@ internal fun BoardCreatePane(
                 )
             }
         }
-        if (board.canMaintain) {
-            item {
-                if (mode == CollaborationMode.SOLO) {
-                    OutlinedTextField(
-                        value = requirements,
-                        onValueChange = { requirements = it },
-                        label = { Text(stringResource(R.string.collab_design_requirements)) },
-                        modifier = Modifier.fillMaxWidth(),
-                        enabled = !busy,
-                        singleLine = true,
-                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                        keyboardActions = KeyboardActions(onSend = { design() }),
+        item {
+            if (mode == CollaborationMode.SOLO) {
+                OutlinedTextField(
+                    value = requirements,
+                    onValueChange = { requirements = it },
+                    label = { Text(stringResource(R.string.collab_design_requirements)) },
+                    modifier = Modifier.fillMaxWidth(),
+                    enabled = !busy,
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                    keyboardActions = KeyboardActions(onSend = { design() }),
+                )
+            }
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = MaterialTheme.colorScheme.primaryContainer,
+                modifier = Modifier.fillMaxWidth().clickable(enabled = !busy, onClick = ::design),
+            ) {
+                Column(Modifier.padding(AppSpacing.sm)) {
+                    Text(designTitle, style = MaterialTheme.typography.titleSmall)
+                    Text(
+                        stringResource(when (mode) {
+                            CollaborationMode.SOLO -> R.string.collab_design_solo
+                            CollaborationMode.FUSION -> R.string.collab_design_fusion
+                            CollaborationMode.TRINE -> R.string.board_design_hint
+                        }),
+                        style = MaterialTheme.typography.bodySmall,
                     )
-                }
-                Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = MaterialTheme.colorScheme.primaryContainer,
-                    modifier = Modifier.fillMaxWidth().clickable(enabled = !busy, onClick = ::design),
-                ) {
-                    Column(Modifier.padding(AppSpacing.sm)) {
-                        Text(designTitle, style = MaterialTheme.typography.titleSmall)
-                        Text(
-                            stringResource(when (mode) {
-                                CollaborationMode.SOLO -> R.string.collab_design_solo
-                                CollaborationMode.FUSION -> R.string.collab_design_fusion
-                                CollaborationMode.TRINE -> R.string.board_design_hint
-                            }),
-                            style = MaterialTheme.typography.bodySmall,
-                        )
-                        if (board.requesting) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                UpdatingMark()
-                                Text(stringResource(R.string.board_design_progress), Modifier.padding(start = 6.dp))
-                            }
+                    if (board.requesting) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            UpdatingMark()
+                            Text(stringResource(R.string.board_design_progress), Modifier.padding(start = 6.dp))
                         }
                     }
                 }

@@ -125,13 +125,6 @@ export function isDefaultAssistant(id: string): boolean {
   return DEFAULT_ASSISTANT_ID_SET.has(id);
 }
 
-/** 创造助手（App 端 CreatorAssistantDefinition.ID）：不可删除/克隆，不能绑定工作区。 */
-export const CREATOR_ASSISTANT_ID = "c0ae7a11-7a3d-4b2e-9f1a-2c4e5d6b7a90";
-
-export function isCreatorAssistant(id: string): boolean {
-  return id === CREATOR_ASSISTANT_ID;
-}
-
 export function isBuiltInProvider(id: string): boolean {
   return BUILTIN_PROVIDER_ID_SET.has(id);
 }

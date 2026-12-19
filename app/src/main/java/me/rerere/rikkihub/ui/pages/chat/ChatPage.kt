@@ -100,6 +100,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import me.rerere.rikkihub.ui.components.ui.toast.ToastType
 import me.rerere.rikkihub.ui.components.ui.toast.ToastAction
 import dev.chrisbanes.haze.hazeSource
@@ -140,12 +141,7 @@ import me.rerere.rikkihub.ui.pages.extensions.workspace.book.turnCards
 import me.rerere.rikkihub.data.model.CollaborationMode
 import me.rerere.rikkihub.data.board.BundledBoardInfo
 import me.rerere.rikkihub.data.cli.CliAgent
-import me.rerere.rikkihub.data.creator.definition.CreatorAssistantDefinition
-import me.rerere.rikkihub.data.creator.definition.CreatorToolNamespace
 import me.rerere.rikkihub.ui.components.richtext.LocalChatWorkspaceId
-import me.rerere.rikkihub.ui.components.creator.CreatorProposalsButton
-import me.rerere.rikkihub.ui.components.creator.LocalCreatorSkill
-import me.rerere.rikkihub.ui.components.creator.rememberCreatorSkill
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.datastore.getAssistantById
 import me.rerere.ai.provider.ProviderSetting
@@ -260,7 +256,6 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, ch
         parameters = { parametersOf(id.toString(), characterId, drafts) },
     )
     val draftHost = LocalTablet.current
-    if (draftHost?.enabled == true) SideEffect { drafts.retain = true }
     if (!vm.ready) return
     val filesManager: FilesManager = koinInject()
     val navController = LocalNavController.current
@@ -269,6 +264,10 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, ch
     val setting by vm.settings.collectAsStateWithLifecycle()
     val conversation by vm.conversation.collectAsStateWithLifecycle()
     if (conversation.draftOwner != vm.draft.owner) return
+    val draft = vm.draft
+    LifecycleResumeEffect(draft) {
+        onPauseOrDispose { drafts.save(vm.conversation.value, draft) }
+    }
     if (draftHost == null || draftHost.activeChatId == id) {
         LaunchedEffect(vm, conversation.assistantId) { vm.activate() }
     }
@@ -385,12 +384,14 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, ch
     }
 
     // 初始化输入状态（处理传入的 files 和 text 参数）
+    var imported by rememberSaveable(id, files, text) { mutableStateOf(false) }
     LaunchedEffect(inputState, files, text) {
         val arguments = files to text
         // Recreating the page must not recopy an attachment and drop its direct-only destination.
-        if (vm.argumentsConsumed || inputState.importedArguments == arguments) {
+        if (imported || vm.argumentsConsumed || inputState.importedArguments == arguments) {
             inputState.importedArguments = arguments
             vm.argumentsConsumed = true
+            imported = true
             return@LaunchedEffect
         }
         if (files.isNotEmpty()) {
@@ -421,6 +422,7 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, ch
         }
         inputState.importedArguments = arguments
         vm.argumentsConsumed = true
+        imported = true
     }
 
     val chatListState = rememberLazyListState()
@@ -507,15 +509,11 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, ch
         }
         val handleDismissError = remember(vm) { { id: Uuid -> vm.dismissError(id) } }
         val handleClearAllErrors = remember(vm) { { vm.clearAllErrors() } }
-        val creatorSkill = rememberCreatorSkill(assistant, conversation, currentChatModel) {
-            drawerOpen = false
-        }
         CompositionLocalProvider(
             LocalChatWorkspaceId provides workspaceId,
             LocalActiveCharacter provides activeCharacter,
             LocalQubaguActions provides qubaguActions,
             LocalDiceActions provides diceActions,
-            LocalCreatorSkill provides creatorSkill,
         ) {
             Box(Modifier.fillMaxSize()) {
                 Box(Modifier.fillMaxSize().absolutePadding(left = if (rail) 58.dp else 0.dp)) {
@@ -630,7 +628,7 @@ private fun ChatPageContent(
     val route = remember(conversation, assistant, board.view?.board, library, setting) {
         CompanionRoute(conversation, assistant, board.view?.board, library?.presets.orEmpty(), setting)
     }
-    val collaborationAllowed = !CreatorAssistantDefinition.isCreator(conversation.assistantId) && assistant.id == conversation.assistantId
+    val collaborationAllowed = assistant.id == conversation.assistantId
     val showCompanion = collaborationAllowed && board.viewLoaded && route.mode != CollaborationMode.SOLO
     val companionTitle = if (route.mode == CollaborationMode.FUSION) {
         route.specialist?.name ?: stringResource(R.string.collab_assistant)
@@ -1421,7 +1419,8 @@ private fun ChatPageContent(
         { undo: () -> Unit ->
             toaster.show(
                 context.getString(R.string.history_message_deleted),
-                action = ToastAction(context.getString(R.string.history_page_undo), undo),
+                duration = 6.seconds,
+                action = ToastAction(context.getString(R.string.history_restore_message), undo),
             )
         }
     }
@@ -1622,6 +1621,14 @@ private fun ChatPageContent(
         } else {
             loadingJob?.isCancelled == true || inputState.savingSketch
         }
+    val cliQuote = if (stewardViewActive) stewardBackend is CompanionEngine.StewardBackend.Agy else cliEnabled
+    val insertQuote = remember(conversation.id, activeInput, cliQuote, boardInputBusy, toaster, context) {
+        { text: String ->
+            val inserted = latestConversation.id == conversation.id && !boardInputBusy && activeInput.insertQuote(text, cliQuote)
+            if (!inserted) toaster.show(context.getString(R.string.tablet_wait), type = ToastType.Info)
+            inserted
+        }
+    }
     val boardRecipient = remember(
         board, conversation.assistantId, conversation.generation, boardToCompanion, activeInput,
         if (boardToCompanion) recipient else null,
@@ -1713,7 +1720,6 @@ private fun ChatPageContent(
                     title = conversation.title,
                     assistant = assistant,
                     cliAgentId = conversation.cliSession?.agentId,
-                    creatorConversation = conversation.takeIf { CreatorAssistantDefinition.isCreator(it.assistantId) },
                     bigScreen = bigScreen,
                     onOpenDrawer = onOpenDrawer,
                     previewMode = previewMode,
@@ -2275,6 +2281,7 @@ private fun ChatPageContent(
                             onDelete = handleDelete,
                             onUpdateMessage = handleUpdateMessage,
                             onClickSuggestion = handleClickSuggestion,
+                            onQuote = insertQuote,
                             onTranslate = handleTranslate,
                             onClearTranslation = handleClearTranslation,
                             onJumpToMessage = handleJumpToMessage,
@@ -2295,16 +2302,7 @@ private fun ChatPageContent(
                             workspaceCwdScoped = conversation.workspaceCwdScoped,
                             onDismiss = { onPreviewFile(null) },
                             onQuote = { quoteText ->
-                                val cliQuote = if (stewardViewActive) {
-                                    stewardBackend is CompanionEngine.StewardBackend.Agy
-                                } else {
-                                    conversation.cliSession != null
-                                }
-                                if (!boardInputBusy && activeInput.insertQuote(quoteText, cliQuote)) {
-                                    onPreviewFile(null)
-                                } else {
-                                    toaster.show(context.getString(R.string.tablet_wait), type = ToastType.Info)
-                                }
+                                if (insertQuote(quoteText)) onPreviewFile(null)
                             },
                             onOpenEditor = { relativePath, reveal ->
                                 onPreviewFile(null)
@@ -3098,7 +3096,6 @@ private fun TopBar(
     title: String,
     assistant: Assistant,
     cliAgentId: String?,
-    creatorConversation: Conversation?,
     onOpenDrawer: () -> Unit,
     bigScreen: Boolean,
     previewMode: Boolean,
@@ -3227,22 +3224,6 @@ private fun TopBar(
                 }
             }
             AssistiveBallTopBarButton(enabled = !settings.init)
-
-            if (creatorConversation != null) {
-                // 刷新键：已执行的 creator_* 调用数（新提案只会由它们产生）
-                val creatorCalls = remember(creatorConversation.messageNodes) {
-                    creatorConversation.messageNodes.sumOf { node ->
-                        node.currentMessage.parts.count { part ->
-                            part is UIMessagePart.Tool && part.isExecuted &&
-                                CreatorToolNamespace.isCreatorWireName(part.toolName)
-                        }
-                    }
-                }
-                CreatorProposalsButton(
-                    conversationId = creatorConversation.id.toString(),
-                    refreshKey = creatorCalls,
-                )
-            }
 
             // 工作区文件改由右边缘滑动打开；这个位置给工作区 CLI
             if (workspaceBound || cliAgentId != null) {

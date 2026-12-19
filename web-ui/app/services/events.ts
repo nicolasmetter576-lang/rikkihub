@@ -26,8 +26,7 @@ export interface SharedRuntimeUpdateEvent {
 }
 export const EVENT_SUBAGENT_PRESETS_UPDATE = "subagent_presets_update";
 export interface SubagentPresetsUpdateEvent { timestamp: number; }
-export const EVENT_CREATOR_PROPOSALS = "creator_proposals";
-export interface CreatorProposalsEvent { conversationId: string; }
+export const EVENT_CONFIGURATION_RESULTS = "configuration_results";
 export const EVENT_BOARD_CHANGED = "board_changed";
 export interface BoardChangedEvent { revision: number; }
 

@@ -3,6 +3,9 @@ package me.rerere.rikkihub.data.files
 import android.content.Context
 import android.util.Log
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
+import kotlin.uuid.Uuid
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import me.rerere.rikkihub.data.datastore.SettingsStore
@@ -35,6 +38,11 @@ class SkillManager internal constructor(
     )
     companion object {
         private const val TAG = "SkillManager"
+        const val CONFIGURATION = "builtin:rikkihub-creator"
+
+        // A literal user name must round-trip even when it looks like an internal selection key.
+        fun userKey(name: String): String =
+            if (name == CONFIGURATION || name.startsWith("user:")) "user:$name" else name
     }
 
     fun getSkillsDir(): File {
@@ -94,11 +102,21 @@ class SkillManager internal constructor(
     }
 
     /** Copies a builtin skill into user storage so it can be edited; the copy overrides the builtin. */
-    fun copyBuiltinToUser(name: String): SkillMetadata? {
-        val selection = findSkill(name)?.takeIf { it.isBuiltin } ?: return null
-        val files = listSkillFiles(selection) ?: return null
-        if (!saveSkillFileBytesAtomically(name, files.associate { it.path to it.file.readBytes() })) return null
-        return findSkill(name)?.takeUnless { it.isBuiltin }
+    fun copyBuiltinToUser(name: String): SkillMetadata? = BuiltinSkillPublisher.locked(filesRoot) {
+        val selection = findSkill(name)?.takeIf { it.isBuiltin } ?: return@locked null
+        val files = listSkillFiles(selection) ?: return@locked null
+        val copy = if (name == CONFIGURATION) {
+            val base = selection.skillDir.name
+            generateSequence(1) { it + 1 }.map { if (it == 1) base else "$base-$it" }
+                .first { findSkill(it) == null && !File(getSkillsDir(), it).exists() }
+        } else name
+        val contents = files.associate { file ->
+            file.path to if (copy != name && file.path == "SKILL.md") {
+                file.file.readText().replaceFirst("name: ${selection.skillDir.name}", "name: $copy").toByteArray()
+            } else file.file.readBytes()
+        }
+        if (!saveSkillFileBytesAtomically(copy, contents)) return@locked null
+        findSkill(copy)?.takeUnless { it.isBuiltin }
     }
 
     /** Revalidate origin AND directory; never turn a stale user selection into a builtin edit. */
@@ -133,8 +151,7 @@ class SkillManager internal constructor(
         if (!saveSkillFileBytesAtomically(name, mapOf("SKILL.md" to content.toByteArray()))) {
             return null
         }
-        val skillDir = resolveUserTarget(name) ?: return null
-        return parseSkillFile(skillDir.resolve("SKILL.md"), skillDir)
+        return findSkill(userKey(name))?.takeUnless { it.isBuiltin }
     }
 
     suspend fun deleteSkill(name: String, expected: SkillMetadata? = null): Boolean = withContext(Dispatchers.IO) {
@@ -224,47 +241,42 @@ class SkillManager internal constructor(
     }
 
     fun saveSkillFileBytesAtomically(skillName: String, files: Map<String, ByteArray>): Boolean {
-        val skillsDir = getSkillsDir()
-        val targetDir = resolveUserTarget(skillName) ?: return false
-        val stagingDir = createTempSkillDir(skillsDir, "staging") ?: return false
-        var backupDir: File? = null
-
+        val root = getSkillsDir()
+        val staging = createTempSkillDir(root, "staging") ?: return false
         try {
             for ((relativePath, content) in files) {
-                val target = SkillPaths.resolveSkillFile(stagingDir, relativePath) ?: return false
+                val target = SkillPaths.resolveSkillFile(staging, relativePath) ?: return false
                 target.parentFile?.mkdirs()
                 target.writeBytes(content)
             }
-
-            if (!stagingDir.resolve("SKILL.md").exists()) return false
-
-            if (targetDir.exists()) {
-                backupDir = createTempSkillDir(skillsDir, "backup") ?: return false
-                if (!targetDir.renameTo(backupDir)) return false
-            }
-
-            if (!stagingDir.renameTo(targetDir)) {
-                if (backupDir != null && !targetDir.exists()) {
-                    backupDir.renameTo(targetDir)
+            if (!staging.resolve("SKILL.md").isFile) return false
+            return BuiltinSkillPublisher.locked(filesRoot) {
+                val existing = listCatalog(root, false).firstOrNull { it.name == userKey(skillName) }
+                if (existing == null) {
+                    // A directory without a valid SKILL.md can still contain the user's original files.
+                    val preferred = SkillPaths.resolveSkillDir(root, skillName) ?: return@locked false
+                    val target = if (preferred.name.startsWith(".") || Files.exists(preferred.toPath(), NOFOLLOW_LINKS)) {
+                        root.resolve(Uuid.random().toString())
+                    } else preferred
+                    Files.move(staging.toPath(), target.toPath())
+                } else {
+                    val backup = createTempSkillDir(root, "backup") ?: return@locked false
+                    if (!existing.skillDir.renameTo(backup)) return@locked false
+                    try {
+                        Files.move(staging.toPath(), existing.skillDir.toPath())
+                    } catch (e: Exception) {
+                        backup.renameTo(existing.skillDir)
+                        throw e
+                    }
+                    deleteUserTree(backup)
                 }
-                return false
+                true
             }
-
-            backupDir?.let { deleteUserTree(it) }
-            return true
         } catch (e: Exception) {
             Log.w(TAG, "saveSkillFilesAtomically: Failed to save $skillName", e)
-            if (backupDir != null && !targetDir.exists()) {
-                backupDir.renameTo(targetDir)
-            }
             return false
         } finally {
-            if (stagingDir.exists()) {
-                deleteUserTree(stagingDir)
-            }
-            if (backupDir?.exists() == true && targetDir.exists()) {
-                deleteUserTree(backupDir)
-            }
+            if (staging.exists()) deleteUserTree(staging)
         }
     }
 
@@ -282,12 +294,6 @@ class SkillManager internal constructor(
         return SkillPaths.resolveSkillFile(selection.skillDir, relativePath)
     }
 
-    // Imports/new skills always publish to USER storage, including explicit builtin overrides.
-    private fun resolveUserTarget(name: String): File? {
-        val user = listCatalog(getSkillsDir(), false).firstOrNull { it.name == name }
-        return user?.skillDir ?: SkillPaths.resolveSkillDir(getSkillsDir(), name)
-    }
-
     private fun createTempSkillDir(skillsRoot: File, suffix: String): File? = runCatching {
         // Do not put an untrusted metadata name into a filesystem path. Unique and hidden.
         java.nio.file.Files.createTempDirectory(skillsRoot.toPath(), ".skill-$suffix-").toFile()
@@ -300,7 +306,11 @@ class SkillManager internal constructor(
             val name = frontmatter["name"]?.takeIf { it.isNotBlank() } ?: return null
             val description = frontmatter["description"]?.takeIf { it.isNotBlank() } ?: return null
             SkillMetadata(
-                name = name,
+                name = when {
+                    !builtin -> userKey(name)
+                    skillDir.name == "rikkihub-creator" && name == skillDir.name -> CONFIGURATION
+                    else -> name
+                },
                 description = description,
                 compatibility = frontmatter["compatibility"],
                 skillDir = skillDir,
@@ -320,6 +330,11 @@ data class SkillMetadata(
     val skillDir: File,
     val isBuiltin: Boolean = false,
 ) {
+    val displayName: String get() = when {
+        !isBuiltin -> name.removePrefix("user:")
+        name == SkillManager.CONFIGURATION -> skillDir.name
+        else -> name
+    }
     val skillFile: File get() = skillDir.resolve("SKILL.md")
 }
 

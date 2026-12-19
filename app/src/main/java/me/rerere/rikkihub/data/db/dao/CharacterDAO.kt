@@ -61,8 +61,8 @@ interface CharacterDAO {
         localSettings: String,
     ): Int
 
-    @Query("DELETE FROM characters WHERE id = :id")
-    suspend fun delete(id: String): Int
+    @Query("DELETE FROM characters WHERE id = :id AND (:expectedRevision IS NULL OR revision = :expectedRevision)")
+    suspend fun delete(id: String, expectedRevision: Long? = null): Int
 
     @Query("SELECT COUNT(*) FROM conversationentity WHERE character_id = :id AND deleted_at IS NULL")
     suspend fun conversationCount(id: String): Int

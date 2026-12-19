@@ -11,11 +11,9 @@ import kotlinx.coroutines.withContext
 import io.requery.android.database.sqlite.SQLiteDatabase
 import io.requery.android.database.sqlite.SQLiteDatabaseConfiguration
 import me.rerere.rikkihub.data.ai.MemoryConsolidationScheduler
-import me.rerere.rikkihub.data.creator.vault.CreatorDatabase
-import me.rerere.rikkihub.data.creator.vault.CreatorDatabaseFactory
-import me.rerere.rikkihub.data.creator.vault.CreatorVault
 import me.rerere.rikkihub.data.db.dao.OperationReceiptDAO
 import me.rerere.rikkihub.data.db.dao.UsageRecordDAO
+import me.rerere.rikkihub.data.management.common.sha256Hex
 import me.rerere.rikkihub.data.management.persistence.FileBackedManagementStore
 import me.rerere.rikkihub.data.management.proposal.ProposalStatus
 import me.rerere.rikkihub.data.management.recovery.ManagementRetentionPolicy
@@ -38,7 +36,7 @@ internal interface DataVersionObserver : AutoCloseable {
 
 /**
  * 数据库与管理目录后台低优维护协调器：
- * 1. [runPostRecoveryPruners]：在 `ManagementRuntime.ensureStarted()` 恢复对账完成后，统一保护未决提案并裁剪五处过期账本/快照；
+ * 1. [runPostRecoveryPruners]：在 `ManagementRuntime.ensureStarted()` 恢复对账完成后，统一保护未决提案并裁剪过期账本/快照；
  * 2. [runPassiveWalCheckpoint]：常态切后台时执行非阻塞 `PRAGMA wal_checkpoint(PASSIVE)` + `PRAGMA optimize`；
  * 3. [runTruncateWalCheckpointIfEligible]：WAL 超阈值且无生成/备份/悬浮球面板交互时，执行 `PRAGMA wal_checkpoint(TRUNCATE)` 并联动刷新未变快照锚点。
  */
@@ -47,7 +45,6 @@ object StorageMaintenanceCoordinator {
     internal const val RECEIPT_RETENTION_MILLIS = 30L * DAY_MILLIS
     internal const val QUOTA_SNAPSHOT_RETENTION_MILLIS = 90L * DAY_MILLIS
     internal const val MAIN_WAL_TRUNCATE_THRESHOLD_BYTES = 8L * 1024 * 1024
-    internal const val VAULT_WAL_TRUNCATE_THRESHOLD_BYTES = 512L * 1024
 
     private val checkpointMutex = Mutex()
     private val prunerMutex = Mutex()
@@ -120,17 +117,6 @@ object StorageMaintenanceCoordinator {
                     }
                 }
 
-                val context = koin.getOrNull<Context>()
-                val vaultExistsOnDisk = context == null || CreatorDatabaseFactory.vaultFile(context).isFile
-                if (vaultExistsOnDisk) {
-                    val creatorVault = koin.getOrNull<CreatorVault>()
-                    if (creatorVault != null) {
-                        runIsolated("CreatorVault.pruneExpiredAt") {
-                            creatorVault.pruneExpiredAt(nowMillis, protectedIds.toList())
-                        }
-                    }
-                }
-
                 if (managementStore != null) {
                     runIsolated("ManagementAuditLog.pruneBefore") {
                         managementStore.pruneBefore(
@@ -157,10 +143,7 @@ object StorageMaintenanceCoordinator {
         }
     }
 
-    suspend fun runPassiveWalCheckpoint(
-        context: Context,
-        koin: Koin,
-    ) = withContext(Dispatchers.IO) {
+    suspend fun runPassiveWalCheckpoint(koin: Koin) = withContext(Dispatchers.IO) {
         if (koin.getOrNull<BackupManager>()?.isBusy == true) return@withContext
         if (!checkpointMutex.tryLock()) return@withContext
         try {
@@ -171,17 +154,6 @@ object StorageMaintenanceCoordinator {
                     val db = appDatabase.openHelper.writableDatabase
                     db.query("PRAGMA wal_checkpoint(PASSIVE)").use { it.moveToFirst() }
                     db.query("PRAGMA optimize").use { it.moveToFirst() }
-                }
-            }
-
-            if (CreatorDatabaseFactory.vaultFile(context).isFile) {
-                val creatorDb = koin.getOrNull<CreatorDatabase>()
-                if (creatorDb != null && creatorDb.isOpen) {
-                    runIsolated("CreatorDatabase passive checkpoint & optimize") {
-                        val db = creatorDb.openHelper.writableDatabase
-                        db.query("PRAGMA wal_checkpoint(PASSIVE)").use { it.moveToFirst() }
-                        db.query("PRAGMA optimize").use { it.moveToFirst() }
-                    }
                 }
             }
         } finally {
@@ -199,16 +171,12 @@ object StorageMaintenanceCoordinator {
         val mainWalFile = File(mainDbFile.path + "-wal")
         val mainEligible = mainWalFile.isFile && mainWalFile.length() >= MAIN_WAL_TRUNCATE_THRESHOLD_BYTES
 
-        val vaultDbFile = CreatorDatabaseFactory.vaultFile(context)
-        val vaultWalFile = File(vaultDbFile.path + "-wal")
-        val vaultEligible = vaultWalFile.isFile && vaultWalFile.length() >= VAULT_WAL_TRUNCATE_THRESHOLD_BYTES
-
-        if (!mainEligible && !vaultEligible) return@withContext
+        if (!mainEligible) return@withContext
         if (!checkpointMutex.tryLock()) return@withContext
         try {
             if (!isIdleForTruncateCheckpoint(koin)) return@withContext
 
-            if (mainEligible && mainWalFile.length() >= MAIN_WAL_TRUNCATE_THRESHOLD_BYTES) {
+            if (mainWalFile.length() >= MAIN_WAL_TRUNCATE_THRESHOLD_BYTES) {
                 val appDatabase = koin.getOrNull<AppDatabase>()
                 if (appDatabase != null) {
                     runIsolated("AppDatabase truncate checkpoint") {
@@ -260,17 +228,6 @@ object StorageMaintenanceCoordinator {
                     }
                 }
             }
-
-            if (vaultEligible && vaultWalFile.length() >= VAULT_WAL_TRUNCATE_THRESHOLD_BYTES) {
-                val creatorDb = koin.getOrNull<CreatorDatabase>()
-                if (creatorDb != null) {
-                    runIsolated("CreatorDatabase truncate checkpoint") {
-                        creatorDb.openHelper.writableDatabase
-                            .query("PRAGMA wal_checkpoint(TRUNCATE)")
-                            .use { it.moveToFirst() }
-                    }
-                }
-            }
         } finally {
             checkpointMutex.unlock()
         }
@@ -290,6 +247,8 @@ object StorageMaintenanceCoordinator {
                 val prefix = record.operationId.substringBefore('/')
                 if (prefix.isNotBlank()) add(prefix)
                 add(record.operationId)
+                add("mgmt:${record.operationId}")
+                add("settings-${sha256Hex(record.operationId)}")
             }
         }
     }

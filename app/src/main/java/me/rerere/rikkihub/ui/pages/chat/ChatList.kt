@@ -118,7 +118,9 @@ import me.rerere.rikkihub.service.ContextJournal
 import me.rerere.rikkihub.ui.components.message.ChatMessage
 import me.rerere.rikkihub.ui.components.message.LocalIsCliSession
 import me.rerere.rikkihub.ui.components.message.LocalMessageDepthFromEnd
+import me.rerere.rikkihub.ui.components.message.MessageConfiguration
 import me.rerere.rikkihub.ui.components.message.WorkspacePreviewRequest
+import me.rerere.rikkihub.ui.components.message.configurationResults
 import me.rerere.rikkihub.ui.components.ui.ErrorCardsDisplay
 import me.rerere.rikkihub.ui.components.ui.AlertDialog
 import me.rerere.rikkihub.ui.components.ui.ListSelectableItem
@@ -159,6 +161,7 @@ fun ChatList(
     onDelete: (UIMessage) -> Unit = {},
     onUpdateMessage: (MessageNode, MessageNode) -> Unit = { _, _ -> },
     onClickSuggestion: (String) -> Unit = {},
+    onQuote: ((String) -> Boolean)? = null,
     onTranslate: ((UIMessage, java.util.Locale) -> Unit)? = null,
     onClearTranslation: (UIMessage) -> Unit = {},
     onJumpToMessage: (Int) -> Unit = {},
@@ -245,6 +248,7 @@ fun ChatList(
                     onDelete = onDelete,
                     onUpdateMessage = onUpdateMessage,
                     onClickSuggestion = onClickSuggestion,
+                    onQuote = onQuote,
                     onTranslate = onTranslate,
                     onClearTranslation = onClearTranslation,
                     animatedVisibilityScope = this@AnimatedContent,
@@ -306,6 +310,7 @@ private fun ChatListNormal(
     onDelete: (UIMessage) -> Unit,
     onUpdateMessage: (MessageNode, MessageNode) -> Unit,
     onClickSuggestion: (String) -> Unit,
+    onQuote: ((String) -> Boolean)?,
     onTranslate: ((UIMessage, java.util.Locale) -> Unit)?,
     onClearTranslation: (UIMessage) -> Unit,
     animatedVisibilityScope: AnimatedVisibilityScope,
@@ -443,6 +448,7 @@ private fun ChatListNormal(
         companion.observeReports(conversation.id)
     }.collectAsStateWithLifecycle(emptyList())
     val byReply = remember(reviews) { reviews.groupBy { it.anchor } }
+    val configuration = configurationResults(conversation.id)
     val turnScope = androidx.compose.runtime.rememberCoroutineScope()
     val modelsById = remember(settings.providers) {
         buildMap<Uuid, Model> {
@@ -664,6 +670,7 @@ private fun ChatListNormal(
                                 onFork = handleItemFork,
                                 onDelete = handleItemDelete,
                                 onShare = handleItemShare,
+                                onQuote = onQuote,
                                 onUpdate = handleItemUpdate,
                                 isFavorite = node.isFavorite,
                                 onToggleFavorite = handleItemToggleFavorite,
@@ -688,6 +695,9 @@ private fun ChatListNormal(
                         }
                     }
                     if (!selecting && node.currentMessage.role == me.rerere.ai.core.MessageRole.ASSISTANT) {
+                        if (configuration.isNotEmpty()) {
+                            MessageConfiguration(node, configuration) { updated -> latestOnUpdateMessage(node, updated) }
+                        }
                         CompanionReviews(
                             conversation, node, replyMessageId, byReply[node.currentMessage.id.toString()].orEmpty(),
                             loading, acceptsCompanionReport, onOpenCompanion, companion,

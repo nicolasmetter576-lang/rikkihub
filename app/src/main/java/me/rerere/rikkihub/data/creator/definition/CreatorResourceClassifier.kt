@@ -6,7 +6,7 @@ import kotlin.uuid.Uuid
  * 创造资源统一隐藏/拒绝分类。
  *
  * 供 Web 路由与 mutation 写入面复用：所有"是否创造资源"判定收敛到
- * 这里——保留 assistantId、`creator_` wire 名、`creator://` scheme。
+ * 这里——保留 assistantId、配置工具固定名称、`creator://` scheme。
  * 判定不区分「保留」与「不存在」：对外一律 404/拒绝，不泄露资源存在性。
  */
 object CreatorResourceClassifier {

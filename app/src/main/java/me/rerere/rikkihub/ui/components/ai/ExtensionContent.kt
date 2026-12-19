@@ -11,6 +11,22 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.semantics.Role
+import kotlinx.coroutines.launch
+import me.rerere.rikkihub.AppScope
+import me.rerere.rikkihub.data.datastore.SettingsStore
+import me.rerere.rikkihub.data.model.Assistant
+import me.rerere.rikkihub.ui.components.ui.toast.ToastType
+import me.rerere.rikkihub.ui.context.LocalToaster
+import me.rerere.rikkihub.ui.pages.extensions.skills.skillDescription
+import me.rerere.rikkihub.ui.pages.extensions.skills.skillTitle
+import org.koin.compose.koinInject
+import java.io.IOException
 import me.rerere.rikkihub.ui.theme.AppIcon as Icon
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
@@ -206,34 +222,59 @@ fun DiceContent(
 @Composable
 fun SkillsContent(
     skills: List<SkillMetadata>,
-    enabledSkills: Set<String>,
-    onToggle: (String, Boolean) -> Unit,
+    assistant: Assistant,
     modifier: Modifier = Modifier,
     onManage: (() -> Unit)? = null,
 ) {
+    val store = koinInject<SettingsStore>()
+    val scope = koinInject<AppScope>()
+    val toaster = LocalToaster.current
+    val saveFailed = stringResource(R.string.settings_write_unavailable)
+    val assistantId = assistant.id
     LazyColumn(
         modifier = modifier.fillMaxSize(),
         verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
         items(skills, key = { it.skillDir.absolutePath }, contentType = { "skill" }) { skill ->
+            val name = skill.name
+            val description = skillDescription(skill)
+            var pending by remember(assistantId, name) { mutableStateOf<Boolean?>(null) }
+            var version by remember(assistantId, name) { mutableIntStateOf(0) }
+            val checked = pending ?: (name in assistant.enabledSkills)
             CompactListItem(
-                headlineContent = { Text(skill.name) },
-                supportingContent = if (skill.description.isNotBlank()) {
+                modifier = Modifier.toggleable(checked, role = Role.Switch) { enabled ->
+                    pending = enabled
+                    val request = ++version
+                    scope.launch {
+                        try {
+                            store.tryUpdate { latest ->
+                                latest.copy(assistants = latest.assistants.map { current ->
+                                    if (current.id != assistantId) current else current.copy(
+                                        enabledSkills = if (enabled) current.enabledSkills + name else current.enabledSkills - name,
+                                    )
+                                })
+                            }
+                        } catch (_: IOException) {
+                            toaster.show(saveFailed, type = ToastType.Error)
+                        } finally {
+                            if (version == request) pending = null
+                        }
+                    }
+                },
+                headlineContent = {
+                    val title = skillTitle(skill)
+                    Text(if (skill.isBuiltin) stringResource(R.string.skills_builtin_title, title) else title)
+                },
+                supportingContent = if (description.isNotBlank()) {
                     {
                         Text(
-                            text = skill.description,
+                            text = description,
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
                         )
                     }
                 } else null,
-                trailingContent = {
-                    Switch(
-                        contentDescription = skill.name,
-                        checked = enabledSkills.contains(skill.name),
-                        onCheckedChange = { checked -> onToggle(skill.name, checked) }
-                    )
-                },
+                trailingContent = { Switch(checked = checked, onCheckedChange = null) },
                 colors = ListItemDefaults.colors(containerColor = Color.Transparent),
             )
         }

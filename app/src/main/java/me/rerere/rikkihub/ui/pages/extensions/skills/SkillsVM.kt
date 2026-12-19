@@ -84,8 +84,9 @@ class SkillsVM(
                     }
                 val importedNames = importService.importFile(fileName, bytes)
                 refresh()
+                val labels = _skills.value.associate { it.name to it.displayName }
                 withContext(Dispatchers.Main) {
-                    onResult(true, importedNames.joinToString())
+                    onResult(true, importedNames.joinToString { labels[it] ?: it })
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -100,7 +101,8 @@ class SkillsVM(
             try {
                 val name = importService.importGitHub(repoUrl)
                 refresh()
-                withContext(Dispatchers.Main) { onResult(true, name) }
+                val label = _skills.value.firstOrNull { it.name == name }?.displayName ?: name
+                withContext(Dispatchers.Main) { onResult(true, label) }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: SkillImportException) {

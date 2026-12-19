@@ -143,9 +143,9 @@ class CharacterRepository(
     }
 
     /** 删除角色和它的文件。绑定它的会话不动（读取时按“没有角色”处理）。 */
-    suspend fun delete(id: Uuid): Boolean = withContext(Dispatchers.IO) {
-        val removed = dao.delete(id.toString()) > 0
-        directory(id).deleteRecursively()
+    suspend fun delete(id: Uuid, expectedRevision: Long? = null): Boolean = withContext(Dispatchers.IO) {
+        val removed = dao.delete(id.toString(), expectedRevision) > 0
+        if (removed || expectedRevision == null) directory(id).deleteRecursively()
         removed
     }
 

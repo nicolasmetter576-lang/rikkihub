@@ -14,10 +14,7 @@ import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 
 /**
- * creator_management 文件后端的原子写原语：
- * tmp 文件（同目录）→ FileChannel.force → rename。读路径对尾部截断宽容
- * （append-only 日志到首个坏行止）。该目录整体排除普通备份
- * （CreatorBackupScope 排除清单 + mutation 请求）。
+ * 管理记录原子写入同目录临时文件，强制落盘后重命名。只容忍追加日志尾行截断。
  */
 internal class AtomicFileIO(private val json: Json = JsonInstant) {
 

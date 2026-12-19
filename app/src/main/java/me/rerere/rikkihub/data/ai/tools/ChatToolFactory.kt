@@ -37,7 +37,6 @@ import me.rerere.rikkihub.data.ai.transformers.WorkspaceReminderTransformer
 import me.rerere.rikkihub.data.board.BoardAgyHost
 import me.rerere.rikkihub.data.board.BoardWorker
 import me.rerere.rikkihub.data.board.CompanionRoute
-import me.rerere.rikkihub.data.creator.definition.CreatorAssistantDefinition
 import me.rerere.rikkihub.data.creator.definition.CreatorToolNamespace
 import me.rerere.rikkihub.data.creator.runtime.CreatorToolSurface
 import me.rerere.rikkihub.data.datastore.Settings
@@ -101,10 +100,6 @@ class ChatToolFactory(
      * outcome_unknown）。集成方如需替换整条准入链可注入其他实现。
      */
     private val workspaceToolRunner: WorkspaceToolRunner = WorkspaceGateToolRunner(workspaceRuntimeGate),
-    /**
-     * 创造助手的 `creator_*` 工具；会话助手为创造助手时追加。null（测试）时不追加。
-     */
-    private val creatorToolSurface: CreatorToolSurface? = null,
     /** 作品模式工作区的作品工具；null（测试）时不追加。 */
     private val bookStore: BookStore? = null,
     /** 文件管理器（供 Codemode 暂存图片提交聊天附件；null 时跳过）。 */
@@ -116,7 +111,7 @@ class ChatToolFactory(
     private val boardWorker: BoardWorker? = null,
     private val projects: ProjectStore? = null,
     private val workVault: WorkVault? = null,
-    private val creatorSkill: me.rerere.rikkihub.data.creator.CreatorSkillService? = null,
+    internal val creatorSkill: me.rerere.rikkihub.data.creator.CreatorSkillService? = null,
 ) {
     private val workspaceReminderTransformer = WorkspaceReminderTransformer(workspaceRepository)
     internal val approvals = SpecialistApprovals()
@@ -160,29 +155,12 @@ class ChatToolFactory(
      * applyBuiltinOverrides（Override 名恰为另一 builtin ID 时会按别人 spec
      * 重写 name/schema/prompt，身份与 wire 名错位）。
      */
-    internal val creatorEnabled: Boolean get() = creatorSkill?.state?.value?.enabled != false
-
-    suspend fun requireCreatorEnabled(assistant: Assistant) {
-        if (CreatorAssistantDefinition.isCreator(assistant.id)) creatorSkill?.requireEnabled()
-    }
-
-    /** Extra input transformers of a creator conversation (proposal status notes); empty otherwise. */
-    fun creatorInputTransformers(
-        assistant: Assistant,
-        conversationId: kotlin.uuid.Uuid,
-    ): List<me.rerere.rikkihub.data.ai.transformers.InputMessageTransformer> =
-        creatorToolSurface
-            ?.takeIf { CreatorAssistantDefinition.isCreator(assistant.id) && creatorEnabled }
-            ?.let { listOf(it.proposalReminder(conversationId)) }
-            .orEmpty()
-
     suspend fun createSnapshot(
         settings: Settings,
         assistant: Assistant,
         model: Model,
         workspaceCwd: String? = null,
         workspace: WorkspaceEntity? = null,
-        /** 创造助手会话的 ID：提案归属；创造助手且非 null 时追加 `creator_*` 工具。 */
         conversationId: kotlin.uuid.Uuid? = null,
         /** 会话开关：开且选了非根 cwd 时，模型只看得到该目录。 */
         workspaceCwdScoped: Boolean = false,
@@ -195,6 +173,7 @@ class ChatToolFactory(
         /** 可选的当前工具卡片读口（供 Codemode 读取落盘 `CodemodeApprovalGrant`）。 */
         readCurrentToolPart: ((messageId: String?, partIndex: Int) -> UIMessagePart.Tool?)? = null,
         conversation: Conversation? = null,
+        requestEnd: Int? = null,
         readOnly: Boolean = false,
         disabledTools: Set<String> = emptySet(),
         dispatchCurrent: () -> Boolean = { true },
@@ -231,8 +210,6 @@ class ChatToolFactory(
                 )
             }
         }
-        val legacyCreator = CreatorAssistantDefinition.isCreator(assistant.id)
-        requireCreatorEnabled(assistant)
         // 技能与 workspace 元数据每轮只取一次（调用方可在构造工具前预取复用）
         val allSkills = if (readOnly) skillManager.listSkillsReadOnly() else skillManager.listSkills()
         // 绑定归属权威：assistant.workspaceId。传入的 workspace 实体不参与授权，
@@ -247,7 +224,7 @@ class ChatToolFactory(
         }
         val legacyBoard = collaboration == null && boundBoard != null
         val canDispatch = !legacyBoard && (conversation?.canDispatchSubagents(assistant)
-            ?: !CreatorAssistantDefinition.isCreator(assistant.id))
+            ?: true)
         val allowGeneric = canDispatch && (conversation?.allowsGenericSubagent(assistant) ?: true)
         val allowNamed = canDispatch && (collaboration == null || collaboration.mode == CollaborationMode.SOLO) &&
             (conversation?.specialistDispatch(assistant) ?: true)
@@ -543,26 +520,12 @@ class ChatToolFactory(
         }
         val workspaceTools = (workspaceSlice?.tools ?: emptyList()).applyBuiltinConcurrency(settings.toolExecution)
 
-        val creatorTools = creatorToolSurface
-            ?.takeIf { conversationId != null && CreatorAssistantDefinition.isCreator(assistant.id) }
-            ?.tools(conversationId!!)
-            ?.map { tool ->
-                tool.copy(
-                    execute = { args ->
-                        creatorSkill?.requireEnabled()
-                        tool.execute(args)
-                    },
-                    executeWithContext = tool.executeWithContext?.let { execute ->
-                        { args, ctx ->
-                            creatorSkill?.requireEnabled()
-                            execute(args, ctx)
-                        }
-                    },
-                )
-            }
-            ?.applyBuiltinConcurrency(settings.toolExecution)
-            ?.applyBuiltinOverrides(overrides, nonWorkspacePlaceholders + CreatorToolSurface.placeholders(), texts = toolTexts)
-            .orEmpty()
+        val creatorTools = if (conversation != null && creatorSkill != null &&
+            availableSkillTools.any { it.isBuiltin && it.name == SkillManager.CONFIGURATION }
+        ) {
+            configurationTools(conversation, assistant, requestEnd, settings, toolTexts, cli = false)
+                .filterNot { it.name in disabledTools }
+        } else emptyList()
 
         val project = projects?.projectAccess(conversation)
         val projectTools = if (project == null || conversation == null) emptyList() else {
@@ -580,9 +543,6 @@ class ChatToolFactory(
             val finalWorkspaceToolNames = ordinaryTools.mapNotNull { tool ->
                 tool.workspaceIdentity?.let { it.stableId to tool.name }
             }.toMap()
-            ordinaryTools.forEach { tool ->
-                CreatorToolNamespace.requireOrdinaryWireName(tool.name)
-            }
             val tools = ordinaryTools + creatorTools + projectTools
             checkForbiddenNameConflicts(tools, workspaceSlice?.forbidden)
             val toolCategories = buildMap {
@@ -590,7 +550,8 @@ class ChatToolFactory(
                 workspaceTools.forEach { put(it.name, ToolCategory.WORKSPACE) }
                 skillTools.forEach { put(it.name, ToolCategory.SKILLS) }
                 mcpToolList.forEach { put(it.name, ToolCategory.MCP) }
-                (creatorTools + projectTools).forEach { put(it.name, ToolCategory.LOCAL) }
+                creatorTools.forEach { put(it.name, ToolCategory.SKILLS) }
+                projectTools.forEach { put(it.name, ToolCategory.LOCAL) }
             }
             return ChatToolSnapshot(
                 tools = tools,
@@ -605,7 +566,7 @@ class ChatToolFactory(
                     availableToolNames = finalWorkspaceToolNames,
                 ),
                 isCurrent = {
-                    (!legacyCreator || creatorEnabled) && dispatchCurrent() && project?.current() != false && (workspaceSlice?.isCurrent?.invoke() ?: true) &&
+                    dispatchCurrent() && project?.current() != false && (workspaceSlice?.isCurrent?.invoke() ?: true) &&
                         settingsStore.settingsFlow.value.toolOverrides == overrides &&
                         mcpManager.getLiveTools(assistant) == mcpRawEntries
                 },
@@ -629,7 +590,7 @@ class ChatToolFactory(
                 ?: tool.name
 
         fun isBClass(stableId: String): Boolean = stableId in CODEMODE_B_CLASS_IDS ||
-            stableId.startsWith(CreatorToolNamespace.PREFIX)
+            CreatorToolNamespace.isCreatorWireName(stableId)
 
         fun isCClass(stableId: String): Boolean = stableId == BuiltinToolIds.EVAL_JAVASCRIPT
 
@@ -785,9 +746,6 @@ class ChatToolFactory(
             addAll(topMcpTools)
             if (codemodeTool != null) add(codemodeTool)
         }
-        ordinaryTools.forEach { tool ->
-            CreatorToolNamespace.requireOrdinaryWireName(tool.name)
-        }
         val tools = ordinaryTools + creatorTools + projectTools
         checkForbiddenNameConflicts(tools, workspaceSlice.forbidden)
 
@@ -848,7 +806,8 @@ class ChatToolFactory(
             topSkillTools.forEach { put(it.name, ToolCategory.SKILLS) }
             topMcpTools.forEach { put(it.name, ToolCategory.MCP) }
             if (codemodeTool != null) put(codemodeTool.name, ToolCategory.WORKSPACE)
-            (creatorTools + projectTools).forEach { put(it.name, ToolCategory.LOCAL) }
+            creatorTools.forEach { put(it.name, ToolCategory.SKILLS) }
+                projectTools.forEach { put(it.name, ToolCategory.LOCAL) }
         }
         return ChatToolSnapshot(
             tools = tools,
@@ -862,7 +821,7 @@ class ChatToolFactory(
             ),
             workspaceCapabilities = updatedCaps,
             isCurrent = {
-                (!legacyCreator || creatorEnabled) && dispatchCurrent() && project?.current() != false && workspaceSlice.isCurrent() &&
+                dispatchCurrent() && project?.current() != false && workspaceSlice.isCurrent() &&
                     settingsStore.settingsFlow.value.toolOverrides == overrides &&
                     mcpManager.getLiveTools(assistant) == mcpRawEntries
             },
@@ -939,6 +898,22 @@ class ChatToolFactory(
         )
     }
 
+    private fun configurationTools(
+        conversation: Conversation,
+        assistant: Assistant,
+        end: Int?,
+        settings: Settings,
+        texts: PromptTexts,
+        cli: Boolean,
+    ): List<Tool> = checkNotNull(creatorSkill).tools(conversation, assistant, end, cli)
+        .applyBuiltinOverrides(settings.toolOverrides, builtinToolPlaceholders() + CreatorToolSurface.placeholders(), texts = texts)
+        .map { tool ->
+            if (tool.name != BuiltinToolIds.CREATOR_PREVIEW_CHANGE) tool else tool.copy(
+                description = tool.description +
+                    " Current assistant ID: ${assistant.id}. Current conversation ID: ${conversation.id}.",
+            )
+        }
+
     internal suspend fun vaultTools(conversation: Conversation) = workVault?.tools(conversation.id.toString()).orEmpty()
 
     /**
@@ -950,6 +925,7 @@ class ChatToolFactory(
         settings: Settings,
         assistant: Assistant,
         bridgeSkills: List<SkillMetadata>,
+        configurationChat: Conversation? = null,
     ): List<Tool> {
         val nonPseudoLocal = assistant.localTools.filter { it !is LocalToolOption.PseudoIo }
         return buildList {
@@ -970,6 +946,9 @@ class ChatToolFactory(
                         savePacks = { packs -> settingsStore.update { it.copy(qubagu = it.qubagu.copy(packs = packs)) } },
                     ),
                 )
+            }
+            if (configurationChat != null && creatorSkill != null && SkillManager.CONFIGURATION in assistant.enabledSkills) {
+                addAll(configurationTools(configurationChat, assistant, null, settings, settings.promptTexts(assistant), cli = true))
             }
             if (bridgeSkills.isNotEmpty()) {
                 addAll(

@@ -38,7 +38,6 @@ import me.rerere.rikkihub.ui.pages.setting.subagent.SubagentLibraryVM
 import me.rerere.rikkihub.ui.pages.share.handler.ShareHandlerVM
 import me.rerere.rikkihub.ui.pages.translator.TranslatorVM
 import org.koin.core.module.dsl.viewModel
-import me.rerere.rikkihub.ui.components.creator.CreatorProposalsVM
 import org.koin.core.module.dsl.viewModelOf
 import me.rerere.rikkihub.ui.pages.files.FileManagerVM
 import org.koin.dsl.module
@@ -70,7 +69,6 @@ val viewModelModule = module {
     viewModelOf(::SubagentLibraryVM)
     viewModelOf(::DebugVM)
     viewModelOf(::FileManagerVM)
-    viewModelOf(::CreatorProposalsVM)
     viewModelOf(::HistoryVM)
     viewModelOf(::AssistantVM)
     viewModel<AssistantDetailVM> {

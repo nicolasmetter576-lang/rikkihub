@@ -247,11 +247,12 @@ class CreatorProviderToolsTest {
         assertEquals("echo gpt-saved: ping", ok.str("reply"))
         assertEquals(provider.id, client.sent.single().first.id)
 
-        // By model name not yet in the list, plus the remote model list.
-        val named = call(ToolIds.TEST_PROVIDER, """{"providerId":"${provider.id}","model":"gpt-new","listModels":true}""")
+        val names = call(ToolIds.TEST_PROVIDER, """{"providerId":"${provider.id}","model":"gpt-new","listModels":true}""")
+        assertEquals("""["gpt-a","gpt-b"]""", names.getValue("remoteModels").toString())
+        assertEquals(1, client.sent.size)
+        val named = call(ToolIds.TEST_PROVIDER, """{"providerId":"${provider.id}","model":"gpt-new"}""")
         assertEquals("gpt-new", named.str("model"))
         assertEquals("hello", client.sent.last().third)
-        assertEquals("""["gpt-a","gpt-b"]""", named.getValue("remoteModels").toString())
         assertTrue(named.str("note").contains("not in this provider's model list"))
 
         // Errors are reported with every stored key masked.
@@ -270,7 +271,7 @@ class CreatorProviderToolsTest {
     @Test(timeout = 60_000) fun testMessagesNeedASavedProviderAndAChatModel() = test {
         val pending = call(ToolIds.TEST_PROVIDER, """{"providerId":"${Uuid.random()}"}""")
         assertEquals("NOT_FOUND", pending.str("reason"))
-        assertTrue(pending.str("error").contains("after the user approves"))
+        assertTrue(pending.str("error").contains("kind=PROVIDER"))
         val empty = ProviderSetting.Claude(name = "Empty", models = listOf(Model(modelId = "img", type = ModelType.IMAGE)))
         addProvider(empty)
         assertEquals("NO_MODEL", call(ToolIds.TEST_PROVIDER, """{"providerId":"${empty.id}"}""").str("reason"))

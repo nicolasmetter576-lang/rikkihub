@@ -18,14 +18,14 @@ import me.rerere.rikkihub.data.ai.AutoCompressMode
 import me.rerere.rikkihub.data.ai.CarryOriginalsMode
 import me.rerere.rikkihub.data.ai.CompressionConfig
 import me.rerere.rikkihub.data.ai.tools.local.LocalToolOption
+import me.rerere.rikkihub.data.creator.CreatorAction
+import me.rerere.rikkihub.data.creator.CreatorSkillService
 import me.rerere.rikkihub.data.creator.definition.CreatorAssistantDefinition
 import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.datastore.findProvider
 import me.rerere.rikkihub.data.datastore.getCurrentAssistant
 import me.rerere.rikkihub.data.datastore.getCurrentChatModel
-import me.rerere.rikkihub.data.management.common.ManagementDomain
-import me.rerere.rikkihub.data.management.proposal.ProposalStatus
-import me.rerere.rikkihub.data.management.proposal.commandDomains
+import me.rerere.rikkihub.data.files.SkillManager
 import me.rerere.rikkihub.data.management.runtime.ManagementReadiness
 import me.rerere.rikkihub.data.management.runtime.ManagementRuntime
 import me.rerere.rikkihub.data.model.Assistant
@@ -68,8 +68,9 @@ class LocalMockEndToEndTest {
         val repo = koin.get<ConversationRepository>()
         val model = Model(modelId = "mock-chat", displayName = "Mock chat", contextLength = contextLength,
             abilities = listOf(ModelAbility.TOOL))
+        val mockPort = androidx.test.platform.app.InstrumentationRegistry.getArguments().getString("mockPort") ?: "18080"
         val provider = ProviderSetting.OpenAI(
-            name = "Local mock", apiKey = "mock-key", baseUrl = "http://10.0.2.2:18080/v1", models = listOf(model),
+            name = "Local mock", apiKey = "mock-key", baseUrl = "http://10.0.2.2:$mockPort/v1", models = listOf(model),
         )
         val selected = assistant.copy(chatModelId = model.id)
         val before = settings.settingsSnapshot()
@@ -84,13 +85,6 @@ class LocalMockEndToEndTest {
                             it?.status != CompressStatus.RUNNING && it?.status != CompressStatus.AWAITING_REVIEW
                         }
                     }
-                }
-            },
-            {
-                if (CreatorAssistantDefinition.isCreator(selected.id)) {
-                    val management = koin.get<ManagementRuntime>()
-                    management.list().filter { it.sessionId == id.toString() && it.status == ProposalStatus.PENDING_APPROVAL }
-                        .forEach { management.cancel(it.proposalId) }
                 }
             },
             {
@@ -130,9 +124,7 @@ class LocalMockEndToEndTest {
                     enableSuggestion = false,
                     compression = config,
                     assistantId = selected.id,
-                    assistants = if (CreatorAssistantDefinition.isCreator(selected.id)) {
-                        s.assistants.map { if (it.id == selected.id) selected else it }
-                    } else s.assistants + selected,
+                    assistants = s.assistants + selected,
                 )
             }
             val ready = withTimeout(10_000) {
@@ -268,58 +260,72 @@ class LocalMockEndToEndTest {
         val repo = koin.get<ConversationRepository>()
         chat.sendMessage(id, listOf(UIMessagePart.Text(prompt)))
         awaitReply(id, 90_000) {
-            done(repo.getConversationById(id)?.currentMessages?.flatMap { it.parts }.orEmpty())
+            val reply = repo.getConversationById(id)?.currentMessages?.lastOrNull()
+            reply?.role == MessageRole.ASSISTANT && done(reply.parts) && chat.getGenerationJobStateFlow(id).first() == null
         }
     }
 
-    @Test(timeout = 180_000) fun creatorConversationProposesAndOnlyNativeApprovalApplies() = runBlocking {
+    @Test(timeout = 180_000) fun creatorSkillAppliesAndUndoesFromTheOriginalReply() = runBlocking {
         requireRealReadiness()
-        withMock(assistant = CreatorAssistantDefinition.defaultAssistant()) { _, _, id ->
-            val management = koin.get<ManagementRuntime>()
+        val assistant = Assistant(name = "Local mock", enabledSkills = setOf(SkillManager.CONFIGURATION))
+        withMock(assistant = assistant) { _, repo, id ->
+            val service = koin.get<CreatorSkillService>()
             val initial = settings.settingsSnapshot().quickMessages
-            creatorTurn(id, "please add a greeting [[script:creator_create_qm]]") { parts ->
-                parts.filterIsInstance<UIMessagePart.Text>().any { it.text.contains("Please review and approve") }
+            creatorTurn(id, "please add a greeting and enable it for yourself [[script:creator_create_qm]]") { parts ->
+                parts.filterIsInstance<UIMessagePart.Text>().any { it.text.contains("Greeting request finished") }
             }
-            assertTrue("the model turn must not apply anything", settings.settingsSnapshot().quickMessages == initial)
-            val proposal = management.list().single { it.sessionId == id.toString() && it.status == ProposalStatus.PENDING_APPROVAL }
-            createdIds += proposal.hostAssignedIds.values
-            val (_, review) = management.review(proposal.proposalId)
-            val applied = management.approveAndApply(review)
-            assertEquals(ProposalStatus.APPLIED, applied.status)
-            assertTrue(settings.settingsSnapshot().quickMessages.any { it.id.toString() in createdIds && it.title == "Mock greeting" })
+            val after = settings.settingsSnapshot()
+            val added = after.quickMessages.filter { it.title == "Mock greeting" && it !in initial }
+            createdIds += added.map { it.id.toString() }
+            assertTrue(added.single().id in after.getCurrentAssistant().quickMessageIds)
+            val result = service.results(id).single()
+            assertEquals(repo.getConversationById(id)!!.currentMessages.last().id.toString(), result.messageId)
+            assertEquals(listOf("applied"), result.items.map { it.status })
+
+            settings.update { s ->
+                s.copy(assistants = s.assistants.map {
+                    if (it.id == assistant.id) it.copy(enabledSkills = emptySet()) else it
+                })
+            }
+            val undone = service.act(CreatorAction(id.toString(), result.messageId, result.revision, "undo"))
+            assertEquals(listOf("undone"), undone.items.map { it.status })
+            val restored = settings.settingsSnapshot()
+            assertEquals(initial, restored.quickMessages)
+            assertFalse(added.single().id in restored.getCurrentAssistant().quickMessageIds)
+            assertTrue(restored.getCurrentAssistant().enabledSkills.isEmpty())
         }
     }
 
-    @Test(timeout = 240_000) fun creatorBatchIsOneProposalAndItsResultReachesTheModel() = runBlocking {
+    @Test(timeout = 240_000) fun creatorBatchAppliesIndependentChangesAndReportsResultsToTheModel() = runBlocking {
         requireRealReadiness()
-        withMock(assistant = CreatorAssistantDefinition.defaultAssistant()) { _, repo, id ->
-            val management = koin.get<ManagementRuntime>()
+        val assistant = Assistant(name = "Local mock", enabledSkills = setOf(SkillManager.CONFIGURATION))
+        withMock(assistant = assistant) { _, repo, id ->
+            val initial = settings.settingsSnapshot()
             creatorTurn(id, "set up a greeting and a brief mode [[script:creator_batch]]") { parts ->
-                parts.filterIsInstance<UIMessagePart.Text>().any { it.text.contains("Please review and approve") }
+                parts.filterIsInstance<UIMessagePart.Text>().any { it.text.contains("Batch request finished") }
             }
-            // Two Settings operations in one call are one proposal, approved once.
-            val proposal = management.list().single { it.sessionId == id.toString() && it.status == ProposalStatus.PENDING_APPROVAL }
-            createdIds += proposal.hostAssignedIds.values
-            assertEquals(setOf(ManagementDomain.QUICK_MESSAGE, ManagementDomain.MODE_INJECTION), proposal.commandDomains().toSet())
-            assertEquals(ProposalStatus.APPLIED, management.approveAndApply(management.review(proposal.proposalId).second).status)
             val after = settings.settingsSnapshot()
-            assertTrue(after.quickMessages.any { it.id.toString() in createdIds && it.title == "Mock batch greeting" })
-            val entry = after.promptLibrary.single { it.identifier in createdIds && it.name == "Mock batch mode" }
-            assertEquals(me.rerere.tavern.core.PromptRole.USER, entry.role)
+            val messages = after.quickMessages.filter { it.title == "Mock batch greeting" && it !in initial.quickMessages }
+            val entries = after.promptLibrary.filter { it.name == "Mock batch mode" && it !in initial.promptLibrary }
+            createdIds += messages.map { it.id.toString() }
+            createdIds += entries.map { it.identifier }
+            assertEquals(1, messages.size)
+            assertEquals(me.rerere.tavern.core.PromptRole.USER, entries.single().role)
+            val result = koin.get<CreatorSkillService>().results(id).single()
+            assertEquals(listOf("applied", "applied"), result.items.map { it.status })
 
-            // The next request carries the creator tools and a note that the proposal was applied.
             creatorTurn(id, "[[probe:creator]]") { parts ->
                 parts.filterIsInstance<UIMessagePart.Text>().any { it.text.startsWith("probe tools=") }
             }
             val probe = repo.getConversationById(id)!!.currentMessages.last()
                 .parts.filterIsInstance<UIMessagePart.Text>().joinToString { it.text }
-            assertEquals(probe, "probe tools=${CreatorAssistantDefinition.ToolIds.ALL.sorted().joinToString(",")}; updates=present", probe)
+            assertEquals(probe, "probe tools=${CreatorAssistantDefinition.ToolIds.ALL.sorted().joinToString(",")}; applied=2", probe)
         }
     }
 
     @Test(timeout = 120_000) fun creatorConversationCannotRunUndeclaredTool() = runBlocking {
         requireRealReadiness()
-        withMock(assistant = CreatorAssistantDefinition.defaultAssistant()) { _, repo, id ->
+        withMock(assistant = Assistant(name = "Local mock", enabledSkills = setOf(SkillManager.CONFIGURATION))) { _, repo, id ->
             creatorTurn(id, "[[script:creator_forged_tool]]") { parts ->
                 parts.filterIsInstance<UIMessagePart.Text>().any { it.text.contains("done") }
             }

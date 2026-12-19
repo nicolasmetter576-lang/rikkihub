@@ -32,7 +32,6 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil3.compose.AsyncImage
 import kotlinx.coroutines.launch
 import me.rerere.rikkihub.R
-import me.rerere.rikkihub.ui.components.creator.visibleAssistants
 import me.rerere.rikkihub.ui.context.LocalNavController
 import me.rerere.rikkihub.ui.context.LocalTablet
 import me.rerere.rikkihub.utils.base64Encode
@@ -51,7 +50,7 @@ fun ShareHandlerPage(text: String, image: String?) {
     val scope = rememberCoroutineScope()
     val navController = LocalNavController.current
     val tablet = LocalTablet.current
-    val assistants = settings.visibleAssistants()
+    val assistants = settings.assistants
     var opening by remember { mutableStateOf(false) }
     Scaffold(
         topBar = {

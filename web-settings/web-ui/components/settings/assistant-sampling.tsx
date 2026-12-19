@@ -34,13 +34,6 @@ export function parseSamplingValue(field: SamplingField, text: string): number |
   return field.integer ? Math.trunc(parsed) : parsed;
 }
 
-/** The values to send when saving: every sampling key explicitly, so clearing a field clears it on the server too. */
-export function samplingPayload(draft: AssistantProfile): Record<SamplingKey, number | null> {
-  const out = {} as Record<SamplingKey, number | null>;
-  for (const field of SAMPLING_FIELDS) out[field.key] = draft[field.key] ?? null;
-  return out;
-}
-
 export function SamplingFields({
   draft,
   onChange,

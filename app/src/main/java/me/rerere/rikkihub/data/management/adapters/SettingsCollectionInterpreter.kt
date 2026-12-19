@@ -41,13 +41,19 @@ object SettingsCollectionInterpreter {
     val diceFields = setOf("name", "enabled", "roll", "position", "tag", "outcomes")
 
     /** The checks the dice editor makes, worded for the model. */
-    private fun validateDice(dice: Dice) {
-        require(dice.name.length <= 1024) { "name must be at most 1024 characters" }
-        require(dice.outcomes.all { it.label.length <= 1024 && it.prompt.length <= 64 * 1024 }) {
-            "an outcome label must be at most 1024 characters and a prompt at most 65536"
-        }
+    private fun validateDice(dice: Dice, before: Dice?) {
+        val rollChanged = dice.roll != before?.roll
+        val outcomesChanged = dice.outcomes != before?.outcomes
+        if (!rollChanged && !outcomesChanged && dice.tag == before.tag) return
         val bounds = if (DiceRules.isValidRoll(dice.roll)) DiceRules.bounds(dice.roll).let { "${it.first}..${it.last}" } else null
-        val problems = DiceRules.validate(dice).map { problem ->
+        val problems = DiceRules.validate(dice).filter { problem ->
+            when (problem) {
+                DiceProblem.InvalidTag -> dice.tag != before?.tag
+                DiceProblem.InvalidRoll -> rollChanged
+                DiceProblem.TooManyOutcomes, is DiceProblem.OutcomeOverlap -> outcomesChanged
+                is DiceProblem.OutcomeOutOfRange -> outcomesChanged || rollChanged
+            }
+        }.map { problem ->
             when (problem) {
                 DiceProblem.InvalidTag -> "tag '${dice.tag}' is not a valid XML tag name (letters, digits, _ - .; starts with a letter or _; at most ${DiceRules.MAX_TAG_LENGTH} characters)"
                 DiceProblem.InvalidRoll -> "roll is out of range (range: min <= max, both within ±${DiceRules.MAX_RANGE_VALUE}, " +
@@ -191,20 +197,19 @@ object SettingsCollectionInterpreter {
 
     private fun applyCollection(settings: Settings, op: SettingsCollectionOp, authorizedImageUris: Set<String>): Settings = when (op.collectionId) {
         "settings.quickMessages" -> settings.copy(quickMessages = patchList(settings.quickMessages,
-            QuickMessage.serializer(), setOf("title", "content"), op.patch, { QuickMessage(id = Uuid.parse(it)) }) {
-                require(it.title.length <= 1024) { "title must be at most 1024 characters" }
-                require(it.content.length <= 64 * 1024) { "content must be at most 65536 characters" }
-            })
+            QuickMessage.serializer(), setOf("title", "content"), op.patch, { QuickMessage(id = Uuid.parse(it)) }))
         DICE -> settings.copy(dice = patchList(settings.dice, Dice.serializer(), diceFields, op.patch,
             { Dice(id = Uuid.parse(it)) }, validate = ::validateDice))
         "settings.assistants" -> settings.copy(assistants = patchList(settings.assistants,
             Assistant.serializer(), assistantFields, op.patch, { Assistant(id = Uuid.parse(it)) },
-            validate = { validateAssistant(it, settings, authorizedImageUris) },
+            validate = { next, previous -> validateAssistant(next, previous, settings, authorizedImageUris) },
             encode = ::assistantView,
             decode = { current, json -> assistantFrom(settings, current, json) },
             normalize = { LenientEnums.normalize(it, Assistant.serializer().descriptor).jsonObject }))
         "settings.assistantTags" -> settings.copy(assistantTags = patchList(settings.assistantTags,
-            Tag.serializer(), setOf("name"), op.patch, { Tag(id = Uuid.parse(it), name = "") }) { require(it.name.length in 1..1024) })
+            Tag.serializer(), setOf("name"), op.patch, { Tag(id = Uuid.parse(it), name = "") }) { tag, _ ->
+                require(tag.name.isNotEmpty()) { "Tag name cannot be empty" }
+            })
         PROVIDERS -> settings.copy(providers = patchProviders(settings.providers, op.patch))
             .also { checkRemovedModels(settings, it) }
         else -> NativeCollections.resolve(op.collectionId)?.let { applyNative(settings, it, op.patch) } ?: run {
@@ -250,7 +255,7 @@ object SettingsCollectionInterpreter {
         if (collection.singleton && patch !is CollectionPatch.PatchFields) rejectForbidden("${collection.label} cannot be created, deleted or reordered; patch them")
         val new = patchList(old, JsonObject.serializer(), allowed, patch,
             create = { id -> collection.create(settings, id) },
-            encode = { it }, decode = { _, json -> json }, normalize = { it }, validate = {})
+            encode = { it }, decode = { _, json -> json }, normalize = { it })
         return collection.write(settings, new, old)
     }
 
@@ -259,9 +264,6 @@ object SettingsCollectionInterpreter {
         NativeCollections.resolve(collectionId)?.nextId?.invoke(settings)
 
     private val ASSISTANT_VIEW_ONLY = setOf("modeInjectionIds", "promptOptions", "presetExtra", "systemPrompt", "copyFrom", "fromPreset")
-
-    /** Largest SillyTavern preset (as JSON text) one operation may carry. */
-    const val MAX_PRESET_CHARS = 1_000_000
 
     private fun assistantFrom(settings: Settings, current: Assistant, json: JsonObject): Assistant {
         val ids = strictJson.decodeFromJsonElement(
@@ -283,7 +285,6 @@ object SettingsCollectionInterpreter {
         }
         (json["fromPreset"] as? JsonObject)?.let { preset ->
             if (json["copyFrom"] != null || json["systemPrompt"] != null) rejectInvalid("fromPreset brings the whole prompt: do not combine it with copyFrom or systemPrompt")
-            if (preset.toString().length > MAX_PRESET_CHARS) rejectInvalid("fromPreset must be at most $MAX_PRESET_CHARS characters")
             val imported = try {
                 PresetPorting.import(preset, out.name).assistant
             } catch (e: PresetFormatException) {
@@ -373,6 +374,15 @@ object SettingsCollectionInterpreter {
             })
         }
         val raw = objectJson(ProviderSetting.serializer(), base).toMutableMap()
+        if (base is ProviderSetting.OpenAI) {
+            val url = fields["baseUrl"] ?: raw.getValue("baseUrl")
+            for (key in listOf("chatCompletionsPath", "responsesPath")) {
+                val path = (fields[key] as? JsonPrimitive)?.takeIf { it.isString }?.content ?: continue
+                if (changesOrigin(url, JsonPrimitive(url.jsonPrimitive.content + path)) && !path.startsWith('/')) {
+                    fields[key] = JsonPrimitive("/$path")
+                }
+            }
+        }
         val destinationChanged = !creating && (type != previousType || "baseUrl" in fields) &&
             changesOrigin(objectJson(ProviderSetting.serializer(), current)["baseUrl"], fields["baseUrl"] ?: raw["baseUrl"])
         if (destinationChanged) {
@@ -384,7 +394,6 @@ object SettingsCollectionInterpreter {
         val allowed = providerFields(type)
         val unknown = fields.keys.filterNot { it in allowed }
         if (unknown.isNotEmpty()) rejectForbidden("Field(s) $unknown cannot be set on a $type provider; writable fields: ${allowed.sorted()}")
-        require(fields.size <= 64 && fields.toString().length <= 256 * 1024) { "At most 64 fields and 256 KiB per change" }
         fields["customHeaders"]?.let { fields["customHeaders"] = mergeHeaders(it, if (destinationChanged) emptyList() else existingHeaders) }
         if ("apiKey" in fields && "apiKeys" !in fields && type in creatableProviderTypes) {
             fields["apiKeys"] = JsonArray(emptyList())
@@ -415,7 +424,6 @@ object SettingsCollectionInterpreter {
     /** `[{name, value?}]`: an entry without value keeps the stored value of that header. */
     private fun mergeHeaders(value: JsonElement, existing: List<CustomHeader>): JsonArray {
         val rows = value as? JsonArray ?: rejectInvalid("customHeaders must be an array of {name, value}")
-        require(rows.size <= 64) { "at most 64 customHeaders" }
         return JsonArray(rows.map { row ->
             val o = row as? JsonObject ?: rejectInvalid("customHeaders must be an array of {name, value}")
             val extra = o.keys - setOf("name", "value")
@@ -435,66 +443,21 @@ object SettingsCollectionInterpreter {
     /** Checks the fields in [touched] (null = every field, for a new provider). */
     private fun validateProvider(p: ProviderSetting, touched: Set<String>?) {
         fun check(field: String, block: () -> Unit) { if (touched == null || field in touched) block() }
-        check("name") { require(p.name.isNotBlank() && p.name.length <= 1024) { "name must be 1..1024 characters" } }
+        check("name") { require(p.name.isNotBlank()) { "name must not be blank" } }
         check("customHeaders") {
-            require(p.customHeaders.map { it.name.lowercase() }.distinct().size == p.customHeaders.size) { "customHeaders names must not repeat" }
             p.customHeaders.forEach { h ->
-                require(h.name.length <= 256 && HTTP_TOKEN.matches(h.name)) { "customHeaders: '${h.name.take(64)}' is not a valid header name" }
-                require(h.value.length <= 8192 && h.value.none { it == '\r' || it == '\n' }) {
-                    "customHeaders: the value of '${h.name}' must be one line of at most 8192 characters"
-                }
+                require(HTTP_TOKEN.matches(h.name)) { "customHeaders: '${h.name.take(64)}' is not a valid header name" }
+                require(h.value.none { it == '\r' || it == '\n' }) { "customHeaders: '${h.name}' must be a single line" }
             }
         }
-        check("balanceOption") {
-            require(p.balanceOption.apiPath.length <= 1024 && p.balanceOption.resultPath.length <= 1024) {
-                "balanceOption paths must be at most 1024 characters"
+        check("baseUrl") {
+            val url = when (p) {
+                is ProviderSetting.OpenAI -> p.baseUrl
+                is ProviderSetting.Google -> p.baseUrl
+                is ProviderSetting.Claude -> p.baseUrl
+                else -> return@check
             }
-        }
-        fun url(value: String) = check("baseUrl") {
-            val uri = runCatching { java.net.URI(value) }.getOrNull()
-            require(value.length <= 2048 && uri != null && uri.scheme?.lowercase() in setOf("http", "https") && !uri.host.isNullOrBlank()) {
-                "baseUrl must be an http(s) address such as https://api.example.com/v1 (got '${value.take(200)}')"
-            }
-        }
-        fun path(name: String, value: String) = check(name) {
-            require(value.startsWith("/") && value.length <= 1024) { "$name must start with / (at most 1024 characters)" }
-        }
-        fun key(name: String, value: String) = check(name) {
-            require(value.length <= 64 * 1024) { "$name must be at most 65536 characters" }
-        }
-        fun text(name: String, value: String) = check(name) {
-            require(value.length <= 1024) { "$name must be at most 1024 characters" }
-        }
-        fun apiKeyPool(entries: List<ApiKeyEntry>) = check("apiKeys") {
-            require(entries.size <= 200) { "apiKeys must have at most 200 entries" }
-            entries.forEach { entry ->
-                require(entry.key.length <= 64 * 1024) { "apiKeys[].key must be at most 65536 characters" }
-                require(entry.label.length <= 256) { "apiKeys[].label must be at most 256 characters" }
-            }
-        }
-        when (p) {
-            is ProviderSetting.OpenAI -> {
-                url(p.baseUrl); key("apiKey", p.apiKey); apiKeyPool(p.apiKeys)
-                path("chatCompletionsPath", p.chatCompletionsPath); path("responsesPath", p.responsesPath)
-            }
-            is ProviderSetting.Google -> {
-                url(p.baseUrl); key("apiKey", p.apiKey); apiKeyPool(p.apiKeys); key("privateKey", p.privateKey)
-                text("serviceAccountEmail", p.serviceAccountEmail); text("location", p.location); text("projectId", p.projectId)
-                check("serviceAccounts") {
-                    require(p.serviceAccounts.size <= 200) { "serviceAccounts must have at most 200 entries" }
-                    p.serviceAccounts.forEach { acc ->
-                        require(acc.privateKey.length <= 64 * 1024) { "serviceAccounts[].privateKey must be at most 65536 characters" }
-                        require(acc.projectId.length <= 1024 && acc.serviceAccountEmail.length <= 1024) {
-                            "serviceAccounts[] projectId/serviceAccountEmail must be at most 1024 characters"
-                        }
-                        require(acc.location.length <= 256 && acc.label.length <= 256) {
-                            "serviceAccounts[] location/label must be at most 256 characters"
-                        }
-                    }
-                }
-            }
-            is ProviderSetting.Claude -> { url(p.baseUrl); key("apiKey", p.apiKey); apiKeyPool(p.apiKeys) }
-            else -> Unit
+            require(url.toHttpUrlOrNull() != null) { "baseUrl must be an HTTP or HTTPS address" }
         }
     }
 
@@ -511,30 +474,31 @@ object SettingsCollectionInterpreter {
         encode: (T) -> JsonObject = { objectJson(serializer, it) },
         decode: (T, JsonObject) -> T = { _, json -> strictJson.decodeFromJsonElement(serializer, json) },
         normalize: (JsonObject) -> JsonObject = { LenientEnums.normalize(it, serializer.descriptor).jsonObject },
-        validate: (T) -> Unit,
+        validate: (T, T?) -> Unit = { _, _ -> },
     ): List<T> {
         fun id(item: T) = encode(item).getValue("id").jsonPrimitive.content
         fun merge(current: T, fields: Map<String, JsonElement>): T {
             val unknown = fields.keys.filterNot { it in allowed }
             if (unknown.isNotEmpty()) rejectForbidden("Field(s) $unknown cannot be set; writable fields: ${allowed.sorted()}")
-            require(fields.size <= 64 && fields.toString().length <= 256 * 1024) { "At most 64 fields and 256 KiB per change" }
             val json = normalize(JsonObject(encode(current) + fields))
-            val decoded = try {
+            return try {
                 decode(current, json)
             } catch (e: kotlinx.serialization.SerializationException) {
                 rejectInvalid("Field value has the wrong shape: ${describeSerializationError(e)}")
             }
-            return decoded.also(validate)
         }
         return when (patch) {
             is CollectionPatch.Create -> {
                 require(initial.none { id(it) == patch.id }) { "Object already exists" }
                 val created = merge(create(patch.id), patch.fields)
+                validate(created, null)
                 initial + created
             }
             is CollectionPatch.PatchFields -> {
                 require(initial.any { id(it) == patch.id }) { "Object not found" }
-                initial.map { if (id(it) == patch.id) merge(it, patch.fields) else it }
+                initial.map { item ->
+                    if (id(item) == patch.id) merge(item, patch.fields).also { validate(it, item) } else item
+                }
             }
             is CollectionPatch.Remove -> {
                 require(patch.ids.isNotEmpty() && patch.ids.distinct().size == patch.ids.size) { "Nothing (or a duplicate) to remove" }
@@ -575,7 +539,6 @@ object SettingsCollectionInterpreter {
             }
         }
         val value = op.value.jsonPrimitive.also { require(it.isString) { "text must be a string" } }.content
-        require(value.length <= 64 * 1024) { "text must be at most 65536 characters" }
         return when (op.fieldId) {
             "settings.defaults.prompt.TITLE" -> s.copy(titlePrompt = value)
             "settings.defaults.prompt.TRANSLATE" -> s.copy(translatePrompt = value)
@@ -585,52 +548,78 @@ object SettingsCollectionInterpreter {
         }
     }
 
-    // 保留助手（创造助手）不能被直接指定为目标（SettingsDomainAdapter.objectBaseline / Bind 拒绝）；
-    // 这里不再拒绝，删除快捷消息/世界书/模式注入/标签时可以顺带解除它上面的绑定。
-    private fun validateAssistant(a: Assistant, s: Settings, authorizedImageUris: Set<String>) {
-        require(a.name.length <= 1024) { "name must be at most 1024 characters" }
-        require(a.mainPromptText.length <= 64 * 1024) { "the main prompt entry must be at most 65536 characters" }
-        require(a.promptPreset.layout().entries.size <= NativeCollections.MAX_PRESET_ENTRIES) {
-            "an assistant's prompt holds at most ${NativeCollections.MAX_PRESET_ENTRIES} entries"
+    private fun validateAssistant(a: Assistant, before: Assistant?, s: Settings, authorizedImageUris: Set<String>) {
+        if (a.promptPreset != before?.promptPreset) {
+            require(a.promptPreset.layout().entries.size <= NativeCollections.MAX_PRESET_ENTRIES) {
+                "an assistant's prompt holds at most ${NativeCollections.MAX_PRESET_ENTRIES} entries"
+            }
         }
-        require(a.messageTemplate.length <= 64 * 1024) { "messageTemplate must be at most 65536 characters" }
-        require(a.contextMessageLimit in 0..100_000) { "contextMessageLimit must be 0..100000" }
-        require(a.timeReminderIntervalMinutes in 1..525_600) { "timeReminderIntervalMinutes must be 1..525600" }
-        require(a.maxTokens == null || a.maxTokens in 1..1_000_000) { "maxTokens must be null or 1..1000000" }
-        require(a.temperature == null || a.temperature.isFinite() && a.temperature in 0f..2f) { "temperature must be null or 0..2" }
-        require(a.topP == null || a.topP.isFinite() && a.topP in 0f..1f) { "topP must be null or 0..1" }
-        require(a.topK == null || a.topK in 1..100_000) { "topK must be null or 1..100000" }
-        require(a.frequencyPenalty == null || a.frequencyPenalty.isFinite() && a.frequencyPenalty in -2f..2f) { "frequencyPenalty must be null or -2..2" }
-        require(a.presencePenalty == null || a.presencePenalty.isFinite() && a.presencePenalty in -2f..2f) { "presencePenalty must be null or -2..2" }
-        require(a.repetitionPenalty == null || a.repetitionPenalty.isFinite() && a.repetitionPenalty in 0.01f..3f) { "repetitionPenalty must be null or 0.01..3" }
-        require(a.minP == null || a.minP.isFinite() && a.minP in 0f..1f) { "minP must be null or 0..1" }
-        require(a.topA == null || a.topA.isFinite() && a.topA in 0f..1f) { "topA must be null or 0..1" }
-        require(a.seed == null || a.seed >= 0) { "seed must be null or 0 or more" }
-        require(a.backgroundOpacity.isFinite() && a.backgroundOpacity in 0f..1f) { "backgroundOpacity must be 0..1" }
-        missingRefs("tags", a.tags, s.assistantTags.map { it.id }, "ASSISTANT_TAG")
-        missingRefs("quickMessageIds", a.quickMessageIds, s.quickMessages.map { it.id }, "QUICK_MESSAGE")
-        missingRefs("lorebookIds", a.lorebookIds, s.lorebooks.map { it.id }, "LOREBOOK")
-        missingRefs("diceIds", a.diceIds, s.dice.map { it.id }, "DICE")
-        missingRefs("modeInjectionIds", a.libraryEntryIds, s.promptLibraryIds().toList(), "MODE_INJECTION")
-        missingRefs("mcpServers", a.mcpServers, s.mcpServers.map { it.id }, "MCP_SERVER")
-        require(a.chatModelId == null || s.providers.flatMap { it.models }.any { it.id == a.chatModelId && it.type == ModelType.CHAT }) {
+        if (a.contextMessageLimit != before?.contextMessageLimit) require(a.contextMessageLimit >= 0) { "contextMessageLimit must be non-negative" }
+        if (a.timeReminderIntervalMinutes != before?.timeReminderIntervalMinutes) {
+            require(a.timeReminderIntervalMinutes in 1..525_600) { "timeReminderIntervalMinutes must be 1..525600" }
+        }
+        if (a.maxTokens != before?.maxTokens) {
+            require(a.maxTokens == null || a.maxTokens > 0) { "maxTokens must be null or positive" }
+        }
+        if (a.temperature != before?.temperature) {
+            require(a.temperature == null || a.temperature.isFinite() && a.temperature in 0f..2f) { "temperature must be null or 0..2" }
+        }
+        if (a.topP != before?.topP) {
+            require(a.topP == null || a.topP.isFinite() && a.topP in 0f..1f) { "topP must be null or 0..1" }
+        }
+        if (a.topK != before?.topK) {
+            require(a.topK == null || a.topK in 1..100_000) { "topK must be null or 1..100000" }
+        }
+        if (a.frequencyPenalty != before?.frequencyPenalty) {
+            require(a.frequencyPenalty == null || a.frequencyPenalty.isFinite() && a.frequencyPenalty in -2f..2f) { "frequencyPenalty must be null or -2..2" }
+        }
+        if (a.presencePenalty != before?.presencePenalty) {
+            require(a.presencePenalty == null || a.presencePenalty.isFinite() && a.presencePenalty in -2f..2f) { "presencePenalty must be null or -2..2" }
+        }
+        if (a.repetitionPenalty != before?.repetitionPenalty) {
+            require(a.repetitionPenalty == null || a.repetitionPenalty.isFinite() && a.repetitionPenalty in 0.01f..3f) { "repetitionPenalty must be null or 0.01..3" }
+        }
+        if (a.minP != before?.minP) {
+            require(a.minP == null || a.minP.isFinite() && a.minP in 0f..1f) { "minP must be null or 0..1" }
+        }
+        if (a.topA != before?.topA) {
+            require(a.topA == null || a.topA.isFinite() && a.topA in 0f..1f) { "topA must be null or 0..1" }
+        }
+        if (a.seed != before?.seed) {
+            require(a.seed == null || a.seed >= 0) { "seed must be null or 0 or more" }
+        }
+        if (a.backgroundOpacity != before?.backgroundOpacity) {
+            require(a.backgroundOpacity.isFinite() && a.backgroundOpacity in 0f..1f) { "backgroundOpacity must be 0..1" }
+        }
+        missingRefs("tags", a.tags - before?.tags.orEmpty(), s.assistantTags.map { it.id }, "ASSISTANT_TAG")
+        missingRefs("quickMessageIds", a.quickMessageIds - before?.quickMessageIds.orEmpty(), s.quickMessages.map { it.id }, "QUICK_MESSAGE")
+        missingRefs("lorebookIds", a.lorebookIds - before?.lorebookIds.orEmpty(), s.lorebooks.map { it.id }, "LOREBOOK")
+        missingRefs("diceIds", a.diceIds - before?.diceIds.orEmpty(), s.dice.map { it.id }, "DICE")
+        missingRefs("modeInjectionIds", a.libraryEntryIds - before?.libraryEntryIds.orEmpty(), s.promptLibraryIds().toList(), "MODE_INJECTION")
+        missingRefs("mcpServers", a.mcpServers - before?.mcpServers.orEmpty(), s.mcpServers.map { it.id }, "MCP_SERVER")
+        require(a.chatModelId == null || a.chatModelId == before?.chatModelId || s.providers.any { provider ->
+            provider.models.any { it.id == a.chatModelId && it.type == ModelType.CHAT }
+        }) {
             "chatModelId '${a.chatModelId}' is not a CHAT model id (list MODEL_DEFINITION for ids; null = use the default chat model)"
         }
-        require(a.presetMessages.size <= 100) { "at most 100 presetMessages" }
-        require(a.presetMessages.all { msg -> msg.parts.all { it is UIMessagePart.Text && it.metadata.isNullOrEmpty() } &&
-            msg.annotations.isEmpty() && msg.usage == null && msg.modelId == null && msg.translation == null &&
-            msg.modelSnapshot == null && msg.lastUsage == null && msg.stepCount == null &&
-            msg.generationTimeMs == null && !msg.isContextCheckpoint && msg.stopReason == null &&
-            msg.finishedAt == null && msg.role != MessageRole.TOOL }) { "presetMessages must be plain text messages (role USER, ASSISTANT or SYSTEM)" }
+        if (a.presetMessages != before?.presetMessages) {
+            val retained = before?.presetMessages.orEmpty().toSet()
+            require(a.presetMessages.all { msg ->
+                msg in retained || msg.parts.all { it is UIMessagePart.Text && it.metadata.isNullOrEmpty() } &&
+                    msg.annotations.isEmpty() && msg.usage == null && msg.modelId == null && msg.translation == null &&
+                    msg.modelSnapshot == null && msg.lastUsage == null && msg.stepCount == null &&
+                    msg.generationTimeMs == null && !msg.isContextCheckpoint && msg.stopReason == null &&
+                    msg.finishedAt == null && msg.role != MessageRole.TOOL
+            }) { "New preset messages must be plain text (role USER, ASSISTANT or SYSTEM)" }
+        }
         // Managed image IDs are resolved by the native planner, never arbitrary host URIs.
-        val before = s.assistants.firstOrNull { it.id == a.id }
         require(a.avatar !is Avatar.Image || a.avatar == before?.avatar || a.avatar.url in authorizedImageUris) {
             "Avatar requires an authorized managed image"
         }
         require(a.background == null || a.background == before?.background || a.background in authorizedImageUris) {
             "Background requires an authorized managed image"
         }
-        if (a.avatar is Avatar.Emoji) require(a.avatar.content.length in 1..64) { "avatar emoji content must be 1..64 characters" }
+        if (a.avatar != before?.avatar && a.avatar is Avatar.Emoji) require(a.avatar.content.isNotEmpty()) { "Empty avatar emoji" }
     }
 
     private fun missingRefs(field: String, ids: Collection<Uuid>, known: List<Uuid>, kind: String) {
@@ -646,20 +635,25 @@ object SettingsCollectionInterpreter {
             .replace(Regex("([a-z][a-z0-9_]*\\.)+([A-Z][A-Za-z0-9_]*(\\.[A-Z][A-Za-z0-9_]*)*)")) { it.groupValues[2] }
             .trim().take(400)
 
-    private fun validateModel(m: Model) {
-        require(m.modelId.isNotBlank() && m.modelId.length <= 1024) { "modelId (the provider's model name) is required, at most 1024 characters" }
-        require(m.contextLength in 1..MAX_MODEL_CONTEXT_LENGTH) { "contextLength must be 1..$MAX_MODEL_CONTEXT_LENGTH tokens" }
-        require(m.displayName.length <= 1024) { "displayName must be at most 1024 characters" }
-        m.pricing?.let { p ->
+    private fun validateModel(m: Model, before: Model?) {
+        if (m.modelId != before?.modelId) require(m.modelId.isNotBlank()) { "modelId (the provider's model name) is required" }
+        if (m.contextLength != before?.contextLength) {
+            require(m.contextLength in 1..MAX_MODEL_CONTEXT_LENGTH) { "contextLength must be 1..$MAX_MODEL_CONTEXT_LENGTH tokens" }
+        }
+        m.pricing?.takeIf { it != before?.pricing }?.let { p ->
             require(listOfNotNull(p.input, p.output, p.cachedInput).all { it.isFinite() && it in 0.0..1_000_000.0 }) {
                 "pricing values are per million tokens and must be 0..1000000"
             }
         }
-        require(m.inputModalities.isNotEmpty() && m.outputModalities.isNotEmpty()) { "inputModalities and outputModalities must not be empty" }
-        require(m.inputModalities.distinct().size == m.inputModalities.size && m.outputModalities.distinct().size == m.outputModalities.size) {
-            "modalities must not repeat"
+        if (m.inputModalities != before?.inputModalities) {
+            require(m.inputModalities.isNotEmpty() && m.inputModalities.distinct().size == m.inputModalities.size) { "Invalid inputModalities" }
         }
-        require(m.abilities.distinct().size == m.abilities.size) { "abilities must not repeat" }
-        require(m.type == ModelType.CHAT || m.tools.isEmpty()) { "only CHAT models can have tools" }
+        if (m.outputModalities != before?.outputModalities) {
+            require(m.outputModalities.isNotEmpty() && m.outputModalities.distinct().size == m.outputModalities.size) { "Invalid outputModalities" }
+        }
+        if (m.abilities != before?.abilities) require(m.abilities.distinct().size == m.abilities.size) { "abilities must not repeat" }
+        if (m.type != before?.type || m.tools != before.tools) {
+            require(m.type == ModelType.CHAT || m.tools.isEmpty()) { "only CHAT models can have tools" }
+        }
     }
 }

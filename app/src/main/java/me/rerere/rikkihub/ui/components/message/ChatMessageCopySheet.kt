@@ -47,14 +47,14 @@ import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Cancel01
 import me.rerere.hugeicons.stroke.Copy01
 import me.rerere.rikkihub.R
-import me.rerere.rikkihub.ui.components.creator.LocalCreatorSkill
 import me.rerere.rikkihub.utils.copyMessageToClipboard
 
-private object ConfigureSelectionKey
+private object QuoteSelectionKey
 
 @Composable
 fun ChatMessageCopySheet(
     message: UIMessage,
+    onQuote: ((String) -> Boolean)? = null,
     onDismissRequest: () -> Unit
 ) {
     val context = LocalContext.current
@@ -117,7 +117,6 @@ fun ChatMessageCopySheet(
             val textParts =
                 message.parts.filterIsInstance<UIMessagePart.Text>().map { it.copy(text = message.displayTextOf(it)) }.filter { it.text.isNotBlank() }
 
-            val creator = LocalCreatorSkill.current
             if (textParts.isEmpty()) {
                 // No text content available
                 Column(
@@ -134,10 +133,10 @@ fun ChatMessageCopySheet(
                         textAlign = TextAlign.Center
                     )
                 }
-            } else if (creator != null) {
+            } else if (onQuote != null) {
                 val text = remember(textParts) { textParts.joinToString("\n\n") { it.text } }
                 val field = remember(text) { TextFieldState(text) }
-                val label = stringResource(R.string.creator_skill_use_selection)
+                val label = stringResource(R.string.message_quote)
                 BasicTextField(
                     state = field,
                     readOnly = true,
@@ -145,11 +144,8 @@ fun ChatMessageCopySheet(
                     modifier = Modifier.weight(1f).fillMaxWidth().appendTextContextMenuComponents {
                         val range = field.selection
                         selectedReplyText(text, range.start, range.end)?.takeIf { it.isNotBlank() }?.let { selected ->
-                            item(key = ConfigureSelectionKey, label = label) {
-                                if (field.selection == range) {
-                                    onDismissRequest()
-                                    creator.open(quote = selected)
-                                }
+                            item(key = QuoteSelectionKey, label = label) {
+                                if (field.selection == range && onQuote(selected)) onDismissRequest()
                                 close()
                             }
                         }
