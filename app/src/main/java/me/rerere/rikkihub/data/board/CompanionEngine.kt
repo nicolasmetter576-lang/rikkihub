@@ -1,5 +1,7 @@
 package me.rerere.rikkihub.data.board
 
+import me.rerere.rikkihub.data.datastore.acceptsSavedSelection
+import me.rerere.rikkihub.data.datastore.chatEffort
 import android.database.sqlite.SQLiteConstraintException
 import android.util.Log
 import me.rerere.rikkihub.service.WorkRun
@@ -366,8 +368,8 @@ class CompanionEngine(
         }
         val model = route.apiModel
             ?: return StewardBackend.Unavailable(if (route.fixedModelId == null) collaborationStatus.chooseModel else collaborationStatus.modelMissing, "model")
-        if (model.findProvider(route.settings.providers, checkOverwrite = false)?.enabled != true ||
-            route.apiProvider?.enabled != true
+        if (!model.findProvider(route.settings.providers, checkOverwrite = false).acceptsSavedSelection ||
+            !route.apiProvider.acceptsSavedSelection
         ) {
             return StewardBackend.Unavailable(collaborationStatus.providerDisabled(model.displayName), "provider")
         }
@@ -1616,6 +1618,7 @@ class CompanionEngine(
             ?: stripWorkerAssistant(assistant).copy(reasoningLevel = ReasoningLevel.AUTO)).copy(
             promptPreset = AssistantPresets.withSystemPrompt(system),
             chatModelId = apiModel.id,
+            chatCliEffort = if (route.fixedModelId != null) route.config.stewardCliEffort else route.settings.chatEffort(assistant),
             workspaceId = null,
             tavernMode = false,
             streamOutput = true,

@@ -1,3 +1,5 @@
+import { ModelField } from "@overlay/components/settings/model-field";
+import { chatChoice } from "~/lib/cli-models";
 import * as React from "react";
 
 import { useTranslation } from "react-i18next";
@@ -7,10 +9,8 @@ import { Button } from "~/components/ui/button";
 import { Switch } from "~/components/ui/switch";
 import { Textarea } from "~/components/ui/textarea";
 import { extractErrorMessage } from "~/lib/error";
-import { getModelDisplayName } from "~/lib/display";
 import { useSettingsStore } from "~/stores";
 import { SettingsField, SettingsPageHeader, SettingsSelectField } from "@overlay/components/settings/settings-ui";
-import { listChatModels } from "@overlay/lib/settings";
 import {
   fetchPromptPolishConfig,
   updatePromptPolishConfig,
@@ -18,7 +18,6 @@ import {
   type PromptPolishConfigPatch,
 } from "@overlay/lib/prompt-polish";
 
-const ASSISTANT_MODEL = "__assistant__";
 
 /** 润色设置（与 App「设置 → 润色」同一份配置）：模型、对话上下文、润色提示词。 */
 export default function SettingsPromptPolishPage() {
@@ -49,6 +48,7 @@ export default function SettingsPromptPolishPage() {
                       ...state.settings.promptPolish,
                       enabled: next.enabled,
                       modelId: next.modelId,
+                      cliEffort: next.cliEffort,
                       includeContext: next.includeContext,
                     },
                   },
@@ -70,7 +70,6 @@ export default function SettingsPromptPolishPage() {
     );
   }
 
-  const chatModels = settings ? listChatModels(settings) : [];
   const savedPrompt = config.prompt ?? config.defaultPrompt;
   const promptValue = promptDraft ?? savedPrompt;
   const promptDirty = promptDraft !== undefined && promptDraft !== savedPrompt;
@@ -98,20 +97,8 @@ export default function SettingsPromptPolishPage() {
         <>
           <section className="space-y-3 rounded-xl border p-3">
         <h2 className="text-base font-semibold">{t("prompt_polish.model_section")}</h2>
-        <SettingsSelectField
-          label={t("prompt_polish.model")}
-          value={config.modelId ?? ASSISTANT_MODEL}
-          onValueChange={value => void apply({ modelId: value === ASSISTANT_MODEL ? null : value })}
-          options={[
-            { value: ASSISTANT_MODEL, label: t("prompt_polish.model_assistant") },
-            ...(config.modelId && !chatModels.some(({ model }) => model.id === config.modelId)
-              ? [{ value: config.modelId, label: t("prompt_polish.model_missing") }] : []),
-            ...chatModels.map(({ provider, model }) => ({
-              value: model.id,
-              label: `${provider.name} / ${getModelDisplayName(model.displayName, model.modelId)}`,
-            })),
-          ]}
-        />
+        <ModelField label={t("prompt_polish.model")} choice={config} inherited={chatChoice(settings)}
+          follow={t("prompt_polish.model_assistant")} onChange={choice => apply(choice)} />
         <p className={config.modelMissing ? "text-xs text-destructive" : "text-xs text-muted-foreground"}>
           {config.modelMissing ? t("prompt_polish.model_missing") : t("prompt_polish.model_hint")}
         </p>

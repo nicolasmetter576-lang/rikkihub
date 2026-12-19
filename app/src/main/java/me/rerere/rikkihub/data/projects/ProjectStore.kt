@@ -375,6 +375,7 @@ class ProjectStore(
                 if (current != null) current.copy(signature = name) else ProjectMember(
                     conversationId = id, generation = row.generation, chatCreatedAt = row.createAt, taskId = taskId, signature = name,
                     initialModelId = s.member(id)?.initialModelId,
+                    initialCliEffort = s.member(id)?.initialCliEffort,
                 )
             }
             val next = reduced.copy(members = members)
@@ -394,6 +395,7 @@ class ProjectStore(
         val workspaceId: Uuid?,
         val mode: CollaborationMode?,
         val start: Boolean,
+        val cliEffort: String? = null,
     )
 
     internal suspend fun createChats(taskId: String, drafts: List<NewChat>): List<String> {
@@ -419,6 +421,7 @@ class ProjectStore(
                     conversationId = conversation.id.toString(), taskId = taskId, generation = conversation.generation,
                     chatCreatedAt = conversation.createAt.toEpochMilli(),
                     signature = item.signature, duty = item.duty, brief = item.brief, initialModelId = item.modelId?.toString(),
+                    initialCliEffort = item.cliEffort.takeIf { item.modelId != null },
                 )
                 if (item.start) starts += member
                 Triple(conversation, member, assistant.takeUnless { it.id == item.assistantId })

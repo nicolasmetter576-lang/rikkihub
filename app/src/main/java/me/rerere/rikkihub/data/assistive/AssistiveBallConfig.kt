@@ -65,6 +65,7 @@ data class AssistiveQuickInstruction(
     val assistantId: String? = null,
     val modelId: String? = null,
     val postAction: AssistivePostAction = AssistivePostAction.NONE,
+    val cliEffort: String? = null,
 )
 
 @Serializable

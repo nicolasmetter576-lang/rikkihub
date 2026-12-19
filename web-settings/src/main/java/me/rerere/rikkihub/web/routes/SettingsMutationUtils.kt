@@ -197,7 +197,12 @@ internal fun mergeAssistant(
         // 旧版网页不带这个键时保持原样
         enabled = if (present("enabled")) incoming.enabled else existing.enabled,
         tags = incoming.tags,
-        chatModelId = incoming.chatModelId,
+        chatModelId = if (present("chatModelId")) incoming.chatModelId else existing.chatModelId,
+        chatCliEffort = when {
+            present("chatCliEffort") -> incoming.chatCliEffort
+            present("chatModelId") && incoming.chatModelId != existing.chatModelId -> null
+            else -> existing.chatCliEffort
+        },
         temperature = incoming.temperature,
         topP = incoming.topP,
         contextMessageLimit = incoming.contextMessageLimit,
@@ -364,6 +369,8 @@ internal data class ProviderUpdateDraft(
     val serviceAccounts: List<VertexServiceAccountDraft>? = null,
     /** null when absent → preserve stored rotationStrategy. */
     val rotationStrategy: CredentialRotationStrategy? = null,
+    val namePresent: Boolean = true,
+    val enabledPresent: Boolean = true,
 )
 
 /** Read a credential slot: absent → preserve; null or ""+valueConfigured → preserve; else literal. */
@@ -652,6 +659,8 @@ internal fun parseProviderUpdate(raw: JsonObject): ProviderUpdateDraft {
         apiKeys = apiKeys,
         serviceAccounts = serviceAccounts,
         rotationStrategy = rotationStrategy,
+        namePresent = "name" in raw,
+        enabledPresent = "enabled" in raw,
     )
 }
 
@@ -682,6 +691,7 @@ internal fun mergeProviderOverwrite(
     JsonNull -> null
     is JsonObject -> {
         val draft = parseProviderUpdate(overwriteElement)
+        if (draft.incoming is ProviderSetting.AntigravityCli) throw BadRequestException("CLI is a local provider")
         val base = existing ?: draft.incoming
         mergeProvider(base, draft)
     }
@@ -853,6 +863,10 @@ internal fun mergeProvider(
             )
         }
 
+        is ProviderSetting.AntigravityCli -> existing.copy(
+            enabled = if (draft.enabledPresent) incoming.enabled else existing.enabled,
+            name = if (draft.namePresent) incoming.name else existing.name,
+        )
         is ProviderSetting.Siwc -> existing.copy(enabled = incoming.enabled, name = incoming.name)
 
         is ProviderSetting.Codex -> {
@@ -922,6 +936,9 @@ internal fun parseModelUpdate(raw: JsonObject): ModelUpdateDraft {
     val customHeaders = parseHeaderDraftList(raw, "customHeaders")
     val customBodies = parseBodyDraftList(raw, "customBodies")
     val providerOverwrite = if (raw.containsKey("providerOverwrite")) raw["providerOverwrite"] else null
+    if ((providerOverwrite as? JsonObject)?.get("type") == JsonPrimitive("antigravity_cli")) {
+        throw BadRequestException("CLI is a local provider")
+    }
     // Credential slots are reconstructed by the merge, not the incoming decode —
     // masked entries are sanitized to decode-legal placeholders first.
     val incoming = try {
@@ -1095,4 +1112,90 @@ internal fun parseUuidList(ids: List<String>, name: String = "ids"): List<Uuid> 
 internal fun requireModel(provider: ProviderSetting, modelId: Uuid): Model {
     return provider.models.find { it.id == modelId }
         ?: throw me.rerere.rikkihub.web.NotFoundException("Model not found")
+}
+
+internal fun JsonObject.optionalChatModel(key: String, settings: Settings, previous: Uuid?): Uuid? {
+    val value = get(key) ?: return previous
+    if (value == JsonNull) return null
+    val id = (value as? JsonPrimitive)?.takeIf { it.isString }?.content.toUuid(key)
+    if (id != previous && settings.findModelById(id)?.type != me.rerere.ai.provider.ModelType.CHAT) {
+        throw BadRequestException("Unknown chat model")
+    }
+    return id
+}
+
+internal fun JsonObject.effortFor(
+    settings: Settings, modelId: Uuid?, previousId: Uuid?, previousEffort: String?, field: String = "cliEffort",
+): String? {
+    val value = get(field) ?: return previousEffort.takeIf { modelId == previousId }
+    if (value == JsonNull) return null
+    val effort = (value as? JsonPrimitive)?.takeIf { it.isString }?.content ?: throw BadRequestException("Invalid $field")
+    if (modelId == previousId && effort == previousEffort) return effort
+    val provider = settings.providers.filterIsInstance<ProviderSetting.AntigravityCli>().firstOrNull()
+    val native = provider?.models?.find { it.id == modelId }?.modelId
+    if (native == null || provider.catalog[native]?.efforts?.none { it.id == effort } != false) {
+        throw BadRequestException("思考档位已下架，请改用此型号默认档")
+    }
+    return effort
+}
+
+internal fun Settings.withCliSlot(slot: String, id: String?, body: JsonObject, reset: Boolean = false): Settings {
+    fun change(old: Uuid?, oldEffort: String?, save: (Uuid?, String?) -> Settings): Settings {
+        if (reset) {
+            val provider = providers.filterIsInstance<ProviderSetting.AntigravityCli>().firstOrNull()
+            val model = provider?.models?.firstOrNull { it.id == old } ?: throw BadRequestException("请选择本机 CLI 型号")
+            return save(old, provider.resetUnavailableEffort(model.modelId, oldEffort))
+        }
+        val model = body.optionalChatModel("modelId", this, old)
+        return save(model, body.effortFor(this, model, old, oldEffort))
+    }
+    fun required(model: Uuid?) = model ?: throw BadRequestException("Missing modelId")
+    return when (slot) {
+        "chat" -> change(chatModelId, chatCliEffort) { model, effort -> copy(chatModelId = required(model), chatCliEffort = effort) }
+        "fast" -> change(fastModelId, fastCliEffort) { model, effort -> copy(fastModelId = required(model), fastCliEffort = effort) }
+        "title" -> change(titleModelId, titleCliEffort) { model, effort -> copy(titleModelId = model, titleCliEffort = effort) }
+        "translate" -> change(translateModeId, translateCliEffort) { model, effort ->
+            copy(translateModeId = required(model), translateCliEffort = effort)
+        }
+        "translateVision" -> change(translateVisionModelId, translateVisionCliEffort) { model, effort ->
+            copy(translateVisionModelId = model, translateVisionCliEffort = effort)
+        }
+        "ocr" -> change(ocrModelId, ocrCliEffort) { model, effort -> copy(ocrModelId = required(model), ocrCliEffort = effort) }
+        "tuiqiao" -> change(tuiqiao.defaultModelId, tuiqiao.defaultCliEffort) { model, effort ->
+            copy(tuiqiao = tuiqiao.copy(defaultModelId = model, defaultCliEffort = effort))
+        }
+        "role" -> {
+            val role = tuiqiao.roles.firstOrNull { it.id.toString() == id } ?: throw BadRequestException("Unknown role")
+            change(role.modelId, role.cliEffort) { model, effort ->
+                copy(tuiqiao = tuiqiao.copy(roles = tuiqiao.roles.map {
+                    if (it.id == role.id) it.copy(modelId = model, cliEffort = effort) else it
+                }))
+            }
+        }
+        "assistant" -> {
+            val assistant = assistants.firstOrNull { it.id.toString() == id } ?: throw BadRequestException("Unknown assistant")
+            change(assistant.chatModelId, assistant.chatCliEffort) { model, effort ->
+                copy(assistants = assistants.map { if (it.id == assistant.id) it.copy(chatModelId = model, chatCliEffort = effort) else it })
+            }
+        }
+        "qubagu" -> change(qubagu.refineModelId, qubagu.refineCliEffort) { model, effort ->
+            copy(qubagu = qubagu.copy(refineModelId = model, refineCliEffort = effort))
+        }
+        "zaizao" -> change(zaizao.modelId, zaizao.cliEffort) { model, effort ->
+            copy(zaizao = zaizao.copy(modelId = model, cliEffort = effort))
+        }
+        "promptPolish" -> change(promptPolish.modelId, promptPolish.cliEffort) { model, effort ->
+            copy(promptPolish = promptPolish.copy(modelId = model, cliEffort = effort))
+        }
+        "book" -> change(book.modelId, book.cliEffort) { model, effort ->
+            copy(book = book.copy(modelId = model, cliEffort = effort))
+        }
+        "memoryDream" -> change(memoryDream.modelId, memoryDream.cliEffort) { model, effort ->
+            copy(memoryDream = memoryDream.copy(modelId = model, cliEffort = effort))
+        }
+        "compression" -> change(compression.modelId, compression.cliEffort) { model, effort ->
+            copy(compression = compression.copy(modelId = model, cliEffort = effort))
+        }
+        else -> throw BadRequestException("Unknown model slot")
+    }
 }

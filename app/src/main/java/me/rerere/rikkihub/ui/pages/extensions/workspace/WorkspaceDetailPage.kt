@@ -1381,16 +1381,6 @@ private fun WorkspaceSubagentGroup(
     val settings = LocalSettings.current
     val selectedId = workspace?.subagentModelId
         ?.let { runCatching { Uuid.parse(it) }.getOrNull() }
-    val toolProviders = remember(settings.providers) {
-        settings.providers.map { provider ->
-            provider.copyProvider(
-                models = provider.models.filter {
-                    it.type == ModelType.CHAT && ModelAbility.TOOL in it.abilities
-                },
-            )
-        }
-    }
-
     CardGroup(
         modifier = modifier,
         title = {
@@ -1407,7 +1397,8 @@ private fun WorkspaceSubagentGroup(
                     Text(stringResource(R.string.workspace_detail_subagent_model_desc))
                     ModelSelector(
                         modelId = selectedId,
-                        providers = toolProviders,
+                        providers = settings.providers,
+                        modelFilter = { model, _ -> ModelAbility.TOOL in model.abilities },
                         type = ModelType.CHAT,
                         allowClear = true,
                         onSelect = { model ->

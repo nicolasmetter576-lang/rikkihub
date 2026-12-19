@@ -1,5 +1,7 @@
 package me.rerere.rikkihub.ui.pages.extensions.workspace
 
+import me.rerere.rikkihub.data.datastore.acceptsSavedSelection
+import me.rerere.rikkihub.ui.components.ai.selectionLabel
 import me.rerere.rikkihub.ui.components.ui.AppBarAction
 import me.rerere.rikkihub.ui.theme.LocalFinishes
 import androidx.compose.material3.LocalContentColor
@@ -321,9 +323,6 @@ internal fun WorkspaceSubagentPresetEditor(
         mutableStateOf(preset.generationConfig != SubagentPresetGenerationConfig() ||
             preset.maxSteps != SUBAGENT_DEFAULT_STEPS)
     }
-    val modelProviders = settings.providers.filter { it.enabled }.map { provider ->
-        provider.copyProvider(models = provider.models.filter { it.type == ModelType.CHAT && (!systemRole || isToolCapableChatModel(it)) })
-    }
     val reference = when (preset.modelSelection) {
         SubagentPresetModelSelection.PARENT -> null
         SubagentPresetModelSelection.WORKSPACE_DEFAULT -> workspace?.subagentModelId
@@ -337,7 +336,7 @@ internal fun WorkspaceSubagentPresetEditor(
         preset.modelSelection == SubagentPresetModelSelection.PARENT ||
             (preset.modelSelection == SubagentPresetModelSelection.WORKSPACE_DEFAULT && reference == null) ->
             stringResource(R.string.workspace_subagent_preset_runtime_model)
-        modelAvailable -> selectedModel?.let { it.displayName.ifBlank { it.modelId } }.orEmpty()
+        modelAvailable -> selectedModel?.selectionLabel(settings.providers, preset.cliEffort).orEmpty()
         else -> stringResource(R.string.workspace_subagent_preset_model_unavailable, reference.orEmpty())
     }
     val canSave = !busy && !conflict && !corrupt && !saveBlocked && error == null && !duplicateKey
@@ -394,12 +393,17 @@ internal fun WorkspaceSubagentPresetEditor(
             onSelect = { selection -> onChange { it.copy(preset = it.preset.copy(
                 modelSelection = selection,
                 modelId = it.preset.modelId.takeIf { selection == SubagentPresetModelSelection.FIXED },
+                cliEffort = it.preset.cliEffort.takeIf { selection == SubagentPresetModelSelection.FIXED },
             )) } },
         )
         if (preset.modelSelection == SubagentPresetModelSelection.FIXED) {
             ModelSelector(
-                modelId = selectedId, providers = modelProviders, type = ModelType.CHAT,
-                onSelect = { model -> onChange { it.copy(preset = it.preset.copy(modelId = model.id.toString())) } },
+                modelId = selectedId, providers = settings.providers, type = ModelType.CHAT,
+                modelFilter = { model, _ -> !systemRole || isToolCapableChatModel(model) },
+                currentCliEffort = preset.cliEffort,
+                onSelectWithEffort = { model, effort ->
+                    onChange { it.copy(preset = it.preset.copy(modelId = model.id.toString(), cliEffort = effort)) }
+                },
             )
         }
         Text(modelPreview, style = MaterialTheme.typography.bodySmall,
@@ -794,8 +798,8 @@ internal fun workspaceSubagentPresetKnownModelUnavailable(
     val model = settings.findModelById(runCatching { Uuid.parse(reference) }.getOrNull()) ?: return true
     val requiresTools = preset.builtinKind != null || workspace?.let { declaredWorkspaceToolIds(it).any(preset::allowsWorkspaceTool) } == true
     return model.type != ModelType.CHAT || requiresTools && !isToolCapableChatModel(model) ||
-        model.findProvider(settings.providers, checkOverwrite = false)?.enabled != true ||
-        model.findProvider(settings.providers)?.enabled != true ||
+        !model.findProvider(settings.providers, checkOverwrite = false).acceptsSavedSelection ||
+        !model.findProvider(settings.providers).acceptsSavedSelection ||
         presetModelConfigConflict(model, preset) != null
 }
 

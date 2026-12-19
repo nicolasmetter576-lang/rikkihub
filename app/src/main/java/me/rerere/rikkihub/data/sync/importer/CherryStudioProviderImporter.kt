@@ -133,6 +133,7 @@ object CherryStudioProviderImporter {
             is ProviderSetting.Codex -> "codex|${provider.id}"
             is ProviderSetting.Devin -> "devin|${provider.id}"
             is ProviderSetting.Antigravity -> "antigravity|${provider.id}"
+            is ProviderSetting.AntigravityCli -> "antigravity_cli|${provider.id}"
         }
     }
 }

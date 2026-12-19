@@ -1,5 +1,6 @@
 package me.rerere.rikkihub.ui.pages.setting
 
+import me.rerere.rikkihub.ui.pages.setting.components.AntigravityCliProviderConfigure
 import me.rerere.rikkihub.ui.components.ui.FilledTonalIconButton
 import androidx.compose.material3.IconButtonDefaults
 import me.rerere.rikkihub.ui.components.ui.PageTabs
@@ -233,7 +234,7 @@ fun SettingProviderDetailPage(id: Uuid, openModels: Boolean = false, vm: Setting
                 },
                 actions = {
                     if (provider !is ProviderSetting.Siwc && provider !is ProviderSetting.Codex && provider !is ProviderSetting.Devin &&
-                        provider !is ProviderSetting.Antigravity
+                        provider !is ProviderSetting.Antigravity && provider !is ProviderSetting.AntigravityCli
                     ) {
                         val shareSheetState = rememberShareSheetState()
                         ShareSheet(shareSheetState)
@@ -249,7 +250,7 @@ fun SettingProviderDetailPage(id: Uuid, openModels: Boolean = false, vm: Setting
             )
         },
         bottomBar = {
-            BottomTabs {
+            if (provider !is ProviderSetting.AntigravityCli) BottomTabs {
                 BottomTab(
                     selected = pager.currentPage == 0,
                     label = { Text(stringResource(id = R.string.setting_provider_page_configuration)) },
@@ -273,6 +274,16 @@ fun SettingProviderDetailPage(id: Uuid, openModels: Boolean = false, vm: Setting
             }
         }
     ) {
+        if (provider is ProviderSetting.AntigravityCli) {
+            AntigravityCliProviderConfigure(settings, provider, Modifier.padding(it).consumeWindowInsets(it)) { change ->
+                vm.updateSettings { latest ->
+                    latest.copy(providers = latest.providers.map { item ->
+                        if (item.id == id && item is ProviderSetting.AntigravityCli) change(item) else item
+                    })
+                }
+            }
+            return@Scaffold
+        }
         HorizontalPager(
             state = pager,
             modifier = Modifier

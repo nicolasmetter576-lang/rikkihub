@@ -199,10 +199,14 @@ private suspend fun ApplicationCall.subagentEdit(): SubagentEdit = try {
             require(body.keys == setOf("action", "revision", "defaults"))
             val defaults = body.getValue("defaults").jsonObject
             val flags = setOf("webSearch", "webRead", "externalRead", "memoryRead", "memoryWrite")
-            require(defaults.keys - flags == setOf("modelId", "allowContext", "requireApproval"))
+            require(defaults.keys - flags - "cliEffort" == setOf("modelId", "allowContext", "requireApproval"))
             val model = defaults.getValue("modelId") as JsonPrimitive
             require(model == JsonNull || model.isString && Uuid.parseOrNull(model.content) != null)
-            for (name in defaults.keys - "modelId") {
+            defaults["cliEffort"]?.let { effort ->
+                val value = effort as JsonPrimitive
+                require(value == JsonNull || value.isString)
+            }
+            for (name in defaults.keys - "modelId" - "cliEffort") {
                 val flag = defaults.getValue(name) as JsonPrimitive
                 require(!flag.isString && flag.booleanOrNull != null)
             }

@@ -1,3 +1,5 @@
+import { ModelField } from "@overlay/components/settings/model-field";
+import { chatChoice } from "~/lib/cli-models";
 import * as React from "react";
 
 import { useTranslation } from "react-i18next";
@@ -15,7 +17,6 @@ import { Input } from "~/components/ui/input";
 import { Slider } from "~/components/ui/slider";
 import { Textarea } from "~/components/ui/textarea";
 import { extractErrorMessage } from "~/lib/error";
-import { getModelDisplayName } from "~/lib/display";
 import { useSettingsStore } from "~/stores";
 import type { AutoCompressMode, CarryOriginalsMode } from "~/types";
 import {
@@ -24,7 +25,6 @@ import {
   SettingsSelectField,
   SettingsSwitchRow,
 } from "@overlay/components/settings/settings-ui";
-import { listChatModels } from "@overlay/lib/settings";
 import {
   BUILT_IN_TEMPLATE_IDS,
   fetchCompressionConfig,
@@ -35,7 +35,6 @@ import {
   type CompressionTemplate,
 } from "@overlay/lib/compression";
 
-const CHAT_MODEL = "__chat__";
 const FOLLOW_NETWORK = "__follow__";
 const SUMMARY_TOKEN_PRESETS = ["1024", "2048", "4096", "8192", "16384"] as const;
 const CHUNK_TIMEOUT_PRESETS = ["60", "120", "180", "300"] as const;
@@ -80,7 +79,6 @@ export default function SettingsCompressionPage() {
     );
   }
 
-  const chatModels = settings ? listChatModels(settings) : [];
   const trigger = drafts.trigger ?? config.triggerPercent;
   const target = Math.min(drafts.target ?? config.targetPercent, trigger - 5);
   const keep = drafts.keep ?? config.keepRecent;
@@ -157,20 +155,8 @@ export default function SettingsCompressionPage() {
 
       <section className="space-y-3 rounded-xl border p-3">
         <h2 className="text-base font-semibold">{t("compression.model")}</h2>
-        <SettingsSelectField
-          label={t("compression.model")}
-          value={config.modelId ?? CHAT_MODEL}
-          onValueChange={(value) => void apply({ modelId: value === CHAT_MODEL ? null : value })}
-          options={[
-            { value: CHAT_MODEL, label: t("compression.model_follow") },
-            ...(config.modelId && !chatModels.some(({ model }) => model.id === config.modelId)
-              ? [{ value: config.modelId, label: t("compression.model_missing") }] : []),
-            ...chatModels.map(({ provider, model }) => ({
-              value: model.id,
-              label: `${provider.name} / ${getModelDisplayName(model.displayName, model.modelId)}`,
-            })),
-          ]}
-        />
+        <ModelField label={t("compression.model")} choice={config} inherited={chatChoice(settings)}
+          follow={t("compression.model_follow")} onChange={choice => apply(choice)} />
         {config.modelId && <p className="text-xs text-destructive">{t("compression.model_cache_warning")}</p>}
       </section>
 

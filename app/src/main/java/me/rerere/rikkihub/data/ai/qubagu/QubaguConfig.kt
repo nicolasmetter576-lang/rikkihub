@@ -109,6 +109,7 @@ data class QubaguConfig(
     val refine: Boolean = false,
     val refineModelId: Uuid? = null,
     val refinePrompt: String? = null,
+    val refineCliEffort: String? = null,
 ) {
     val effectiveMergeMaxChars: Int get() = mergeMaxChars.coerceIn(MERGE_MAX_CHARS_RANGE)
     val effectiveRefinePrompt: String get() = refinePrompt?.takeIf { it.isNotBlank() } ?: QubaguRefine.DEFAULT_PROMPT

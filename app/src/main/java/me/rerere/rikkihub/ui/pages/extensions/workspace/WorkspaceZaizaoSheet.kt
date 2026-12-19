@@ -1,5 +1,15 @@
 package me.rerere.rikkihub.ui.pages.extensions.workspace
 
+import me.rerere.rikkihub.ui.components.ai.ModelSelector
+import me.rerere.rikkihub.ui.components.ai.LongTextActions
+import me.rerere.rikkihub.ui.components.ai.PendingLongText
+import me.rerere.rikkihub.ui.components.ai.cliFor
+import me.rerere.ai.provider.ModelType
+import me.rerere.rikkihub.data.ai.zaizao.ZaizaoHandler
+import me.rerere.rikkihub.data.datastore.chatEffort
+import me.rerere.rikkihub.ui.context.LocalSettings
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.layout.Box
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -119,6 +129,9 @@ internal fun WorkspaceZaizaoSheet(
     onReplace: (WorkspaceZaizaoDraft) -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val settings = entry.selected(LocalSettings.current)
+    val model = ZaizaoHandler.resolveModel(settings)
+    val effort = if (settings.zaizao.modelId == null) settings.chatEffort() else settings.zaizao.cliEffort
     var originalExpanded by remember(entry) { mutableStateOf(false) }
     val scroll = rememberScrollState()
     // Open at the newest round and follow the bottom while text streams in; scrolling up stops following,
@@ -145,9 +158,16 @@ internal fun WorkspaceZaizaoSheet(
         }
     }
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
-        Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(bottom = 12.dp).imePadding()) {
+        Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp).padding(bottom = 12.dp).imePadding()) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(stringResource(R.string.zaizao_title), style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+                Text(stringResource(R.string.zaizao_title), style = MaterialTheme.typography.titleMedium)
+                Box(Modifier.weight(1f), contentAlignment = Alignment.CenterEnd) {
+                    ModelSelector(model?.id, settings.providers, ModelType.CHAT, currentCliEffort = effort,
+                        onSelectWithEffort = { selected, level ->
+                            entry.modelId = selected.id
+                            entry.effort = level
+                        })
+                }
                 IconButton(onClick = onOpenSettings, modifier = Modifier.testTag("zaizao-open-settings")) {
                     Icon(HugeIcons.Settings03, contentDescription = stringResource(R.string.zaizao_settings), modifier = Modifier.size(20.dp))
                 }
@@ -200,6 +220,20 @@ internal fun WorkspaceZaizaoSheet(
                             onContinue = { onContinueFrom(draft) },
                             onRetry = { onRetry(draft) },
                         )
+                    }
+                }
+            }
+            if (!entry.started && settings.providers.cliFor(model?.id) != null) {
+                val requirement = entry.draftText.trim().ifEmpty { recent.firstOrNull().orEmpty() }
+                if (requirement.isNotBlank()) {
+                    val owner = remember(entry, settings, entry.source, entry.start, entry.end, entry.includeAfter) {
+                        entry.owner(settings)
+                    }
+                    val variant = entry.variant(settings, requirement, entry.type, null, emptyList())
+                    PendingLongText(owner, variant) { checkpoint ->
+                        entry.draftText = requirement
+                        entry.resumeId = checkpoint.taskId
+                        onSend()
                     }
                 }
             }
@@ -285,13 +319,18 @@ private fun ZaizaoDraftCard(
                         modifier = Modifier.weight(1f, fill = false).testTag("zaizao-draft-status"))
                 }
             }
-            if (draft.result.isNotEmpty()) {
+            val progress = draft.work?.progress
+            if (progress != null && !draft.usable) {
+                val text = progress.completedText + progress.preview
+                if (text.isNotEmpty()) SelectionContainer { WorkspaceDraftText(text) }
+                LongTextActions(progress, if (!busy) onRetry else null)
+            } else if (draft.result.isNotEmpty()) {
                 WorkspaceDraftText(draft.result, modifier = Modifier.padding(top = 4.dp, end = 8.dp).testTag("zaizao-draft-text"))
             } else if (status == WorkspaceZaizaoStatus.Loading) {
                 LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 8.dp, end = 8.dp))
             }
             val canContinue = draft.usable && !isBase
-            val canRetry = !busy && (status is WorkspaceZaizaoStatus.Failed || status == WorkspaceZaizaoStatus.Stopped)
+            val canRetry = progress == null && !busy && (status is WorkspaceZaizaoStatus.Failed || status == WorkspaceZaizaoStatus.Stopped)
             if (!canContinue && !canRetry && draft.plan.isEmpty() && draft.reasoning.isEmpty()) {
                 Spacer(Modifier.height(8.dp))
             } else Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.heightIn(min = 36.dp)) {

@@ -374,7 +374,8 @@ class TabletDirectoryInstrumentedTest {
                         tools = tools, hazeState = haze, modelLabel = model.displayName,
                     ) else ChatInput(
                         state = main, modelId = model.id, loading = false, settings = current, hazeState = haze,
-                        assistant = actor, onUpdateChatModel = {}, onMoreClick = {}, collaborationButton = control,
+                        assistant = actor, currentCliEffort = null, pureText = false,
+                        onUpdateChatModel = { _, _ -> }, onMoreClick = {}, collaborationButton = control,
                         tools = tools, onCancelClick = {}, onSendClick = {}, onLongSendClick = {}, messageQueue = queue,
                         cliCapsule = if (cli) ({ CliModelCapsule(model.displayName, null, {}) }) else null,
                     )

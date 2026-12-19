@@ -1,5 +1,7 @@
 package me.rerere.rikkihub.data.ai.tools
 
+import me.rerere.rikkihub.data.datastore.acceptsSavedSelection
+import me.rerere.rikkihub.data.datastore.chatEffort
 import me.rerere.common.prompt.PromptTexts
 import me.rerere.rikkihub.data.ai.UsageSource
 import me.rerere.rikkihub.data.ai.UsageTag
@@ -163,6 +165,7 @@ class WorkspaceSubagentRunner(
         workerTools: (suspend (Model) -> List<Tool>)? = null,
         parentConversationId: Uuid? = null,
         dispatchCurrent: () -> Boolean = { true },
+        subagentCliEffort: String? = null,
     ): List<UIMessagePart> {
         if (!dispatchCurrent()) return failParts("unavailable", "Subagent dispatch settings changed.", null)
         val parsed = parseSubagentArgs(args, allowContext)
@@ -199,8 +202,8 @@ class WorkspaceSubagentRunner(
                 settings, settings.findModelById(parentModel.id) ?: parentModel, subagentModelId,
                 requiresTools = childToolSnapshotProvider != null || childTools.isNotEmpty(),
             )
-                ?.takeIf { it.findProvider(settings.providers, checkOverwrite = false)?.enabled == true &&
-                    it.findProvider(settings.providers)?.enabled == true }
+                ?.takeIf { it.findProvider(settings.providers, checkOverwrite = false).acceptsSavedSelection &&
+                    it.findProvider(settings.providers).acceptsSavedSelection }
         } else availableSubagentPresetModel(settings, parentModel, subagentModelId, preset,
             checkConfig = false, requiresTools = false))
             ?: return failParts(
@@ -276,10 +279,13 @@ class WorkspaceSubagentRunner(
 
         val base = if (hasWorkspace) SUBAGENT_WORKER_PREAMBLE else SPECIALIST_WORKER_PREAMBLE
         val preamble = specialist?.preamble(base, agy = false) ?: base
-        val workerParent = if (hasWorkspace) parentAssistant else parentAssistant.withWorkspace(null)
+        val inherited = if (parentAssistant.chatModelId == null)
+            parentAssistant.copy(chatCliEffort = settings.chatEffort(parentAssistant)) else parentAssistant
+        val workerParent = if (hasWorkspace) inherited else inherited.withWorkspace(null)
         val baseWorker = if (preset != null) presetWorkerAssistant(workerParent, model, preset, preamble)
             else stripWorkerAssistant(workerParent, preamble).copy(
                 chatModelId = model.id,
+                chatCliEffort = if (subagentModelId.isNullOrBlank()) settings.chatEffort(parentAssistant) else subagentCliEffort,
                 reasoningLevel = ReasoningLevel.AUTO,
                 streamOutput = true,
             )

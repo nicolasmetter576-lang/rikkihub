@@ -15,6 +15,15 @@ import kotlin.uuid.Uuid
 
 internal const val DRAFT_QUOTE_PREFIX = "> "
 
+data class ChatRequestRecovery(
+    val pureTextWithoutTools: Boolean = false,
+    val recentOnly: Boolean = false,
+    val ocr: me.rerere.rikkihub.data.ai.transformers.OcrRecovery? = null,
+    val skipQubaguRefine: Boolean = false,
+) : kotlin.coroutines.AbstractCoroutineContextElement(Key) {
+    companion object Key : kotlin.coroutines.CoroutineContext.Key<ChatRequestRecovery>
+}
+
 data class QueuedMessage(
     val id: Uuid = Uuid.random(),
     val parts: List<UIMessagePart>,
@@ -24,6 +33,9 @@ data class QueuedMessage(
     val reply: CompletableDeferred<String?>? = null,
     val runId: Uuid = Uuid.random(),
     val modelOverrideId: Uuid? = null,
+    val cliEffort: String? = null,
+    val cliRevision: String? = null,
+    val recovery: ChatRequestRecovery? = null,
     val literalInput: Boolean = false,
     val containsQuote: Boolean = false,
     val siwcPermit: SiwcPermit? = null,

@@ -43,7 +43,8 @@ data class OutlineChapterDto(
 
 /** [current] 为空 = 已停下，原因在 [error] 或 [aiError]。 */
 @Serializable
-data class OutlineProgressDto(val total: Int, val done: Int, val current: String? = null, val task: String? = null, val error: String? = null, val aiError: String? = null)
+data class OutlineProgressDto(val total: Int, val done: Int, val current: String? = null, val task: String? = null, val error: String? = null, val aiError: String? = null,
+    val segment: me.rerere.rikkihub.data.ai.LongTextProgress? = null)
 
 @Serializable
 data class BookOutlineDto(val chapters: List<OutlineChapterDto>, val progress: OutlineProgressDto? = null)
@@ -126,6 +127,7 @@ internal fun ChapterNotes.toDto(entry: BookChapterEntry): ChapterNotesDto {
 }
 
 private fun OutlineProgress.toDto() = OutlineProgressDto(
+    segment = segment,
     total = total,
     done = done,
     current = current?.chapterId,

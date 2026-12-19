@@ -59,6 +59,10 @@ internal data class ModelListVisibilityProjection(
         }
         return 0
     }
+
+    // Leave room for the sticky header above a model. A collapsed selection already points at its header.
+    fun initialScrollIndex(selectedIndex: Int): Int =
+        if (selectedIndex > 0 && selectedIndex !in providerPositions.values) selectedIndex - 1 else selectedIndex
 }
 
 // The input models have already passed the fork's type/displayName search filters.

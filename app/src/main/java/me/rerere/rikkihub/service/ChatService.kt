@@ -237,6 +237,9 @@ import me.rerere.rikkihub.data.ai.transformers.readBoundedDocumentText
 import me.rerere.rikkihub.data.workspace.resolveCliGuestPath
 import me.rerere.rikkihub.data.workspace.resolveSafeLocalFile
 import me.rerere.rikkihub.data.ai.transformers.OcrTransformer
+import me.rerere.rikkihub.data.ai.CliChatOptions
+import me.rerere.rikkihub.data.cli.CliInputTooLargeException
+import me.rerere.rikkihub.data.datastore.chatEffort
 import me.rerere.rikkihub.data.ai.transformers.TemplateTransformer
 import me.rerere.rikkihub.data.ai.transformers.ThinkTagTransformer
 import me.rerere.rikkihub.data.ai.tavern.ActivationRecord
@@ -251,6 +254,8 @@ import me.rerere.rikkihub.data.ai.dice.DiceTransformer
 import me.rerere.rikkihub.data.ai.qubagu.Qubagu
 import me.rerere.rikkihub.data.ai.qubagu.QubaguOutputTransformer
 import me.rerere.rikkihub.data.ai.qubagu.QubaguRefiner
+import me.rerere.rikkihub.data.ai.qubagu.QubaguRun
+import me.rerere.rikkihub.data.ai.qubagu.QubaguMode
 import me.rerere.rikkihub.data.ai.qubagu.QubaguRecord
 import me.rerere.rikkihub.data.ai.qubagu.QubaguRefineException
 import me.rerere.rikkihub.data.ai.qubagu.withQubagu
@@ -389,6 +394,15 @@ internal fun buildAssistiveActivityFlow(
     AssistiveChatActivity(generating.keys, pendingIds)
 }.distinctUntilChanged()
 
+internal data class TitleSelection(
+    val id: Uuid, val effort: String?, val prompt: String, val cliRevision: String?,
+)
+
+internal fun Settings.titleSelection(): TitleSelection? = titleModelId?.let { id ->
+    val owner = findModelById(id)?.findProvider(providers)
+    TitleSelection(id, titleCliEffort, titlePrompt, (owner as? ProviderSetting.AntigravityCli)?.sourceRevision)
+}
+
 internal fun requireTitleGenerationTarget(
     model: Model?,
     providerForModel: (Model) -> ProviderSetting?,
@@ -473,6 +487,7 @@ data class ChatError(
     val solution: ChatErrorSolution? = null,
     /** 为 false 时回复本身不受影响（标题生成失败、工具不可用提醒），悬浮窗不把它当成这一轮失败 */
     val affectsReply: Boolean = true,
+    val retryAnchor: Uuid? = null,
 )
 
 /** A failed CLI turn fixed by running [command] in the terminal of [workspaceId] ([solution] says which kind). */
@@ -729,8 +744,8 @@ class ChatService(
         }
     }
 
-    private val assistiveBoundModelMap = object : LinkedHashMap<Uuid, Uuid>(16, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Uuid, Uuid>?): Boolean = size > 32
+    private val assistiveBoundModelMap = object : LinkedHashMap<Uuid, Pair<Uuid, String?>>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Uuid, Pair<Uuid, String?>>?): Boolean = size > 32
     }
 
     /**
@@ -806,6 +821,16 @@ class ChatService(
             val assistantId = session.state.value.assistantId
             val oldAssistant = old.getAssistantById(assistantId)
             val newAssistant = new.getAssistantById(assistantId)
+            if (old.chatModelId != new.chatModelId || oldAssistant?.chatModelId != newAssistant?.chatModelId) {
+                val id = session.modelOverrideId ?: newAssistant?.chatModelId ?: new.chatModelId
+                if (session.pureTextModel != null && session.pureTextModel != id) {
+                    session.pureTextModel = null
+                    modelChanges.update { it + 1 }
+                }
+                if (new.findModelById(id)?.findProvider(new.providers) is ProviderSetting.AntigravityCli) {
+                    session.cacheWarmer?.stop("local CLI model", blockGeneration = true)
+                }
+            }
             val oldWs = oldAssistant?.workspaceId
             val newWs = newAssistant?.workspaceId
             val assistantMcpChanged = oldAssistant?.mcpServers != newAssistant?.mcpServers
@@ -1031,6 +1056,14 @@ class ChatService(
     private val _sessionsVersion = MutableStateFlow(0L)
 
     // 错误状态
+    private val failedCliTitles = MutableStateFlow<Set<Uuid>>(emptySet())
+    internal val cliTitleFailures = failedCliTitles.asStateFlow()
+    private val modelChanges = MutableStateFlow(0L)
+    internal val chatModelChanges = modelChanges.asStateFlow()
+
+    internal fun overrideEffort(id: Uuid) = sessions[id]?.overrideEffort
+    internal fun pureTextModel(id: Uuid) = sessions[id]?.pureTextModel
+
     private val _errors = MutableStateFlow<List<ChatError>>(emptyList())
     val errors: StateFlow<List<ChatError>> = _errors.asStateFlow()
 
@@ -1040,6 +1073,7 @@ class ChatService(
         title: String? = null,
         solution: ChatErrorSolution? = null,
         affectsReply: Boolean = true,
+        retryAnchor: Uuid? = null,
     ) {
         if (error is CancellationException) return
         val resolvedSolution = solution ?: (error as? CliTurnException)?.solution
@@ -1050,6 +1084,7 @@ class ChatService(
                 conversationId = conversationId,
                 solution = resolvedSolution,
                 affectsReply = affectsReply,
+                retryAnchor = retryAnchor,
             ))
                 .takeLast(MAX_ERRORS)
         }
@@ -1516,7 +1551,7 @@ class ChatService(
                 assignment.generation == session.state.value.generation &&
                     session.state.value.messageNodes.none { it.currentMessage.role == MessageRole.USER }
             }?.let(Uuid::parse)
-            (remembered ?: initial)?.let { session.bindModel(it) }
+            (remembered?.first ?: initial)?.let { session.bindModel(it, remembered?.second ?: assignment?.initialCliEffort) }
         }
     }
 
@@ -1579,12 +1614,14 @@ class ChatService(
             }
             synchronized(session) {
                 if (modelId != null) {
-                    synchronized(assistiveBoundModelMap) { assistiveBoundModelMap[id] = modelId }
+                    synchronized(assistiveBoundModelMap) { assistiveBoundModelMap[id] = modelId to instruction.cliEffort }
                 }
-                session.bindModel(modelId)
+                session.bindModel(modelId, instruction.cliEffort)
                 session.messageQueue.enqueue(QueuedMessage(
                     parts = listOf(UIMessagePart.Text(text)),
                     modelOverrideId = modelId,
+                    cliEffort = instruction.cliEffort,
+                    cliRevision = cliRevision(session),
                     literalInput = true,
                     postAction = instruction.postAction,
                 ))
@@ -1595,16 +1632,20 @@ class ChatService(
     }
 
     /** 悬浮面板里给绑定了模型的会话换模型：只改这个会话接下来用的模型，不动助手的默认模型。 */
-    internal fun rebindAssistiveModel(conversationId: Uuid, modelId: Uuid) {
-        synchronized(assistiveBoundModelMap) { assistiveBoundModelMap[conversationId] = modelId }
-        sessions[conversationId]?.let { session -> synchronized(session) { session.bindModel(modelId) } }
+    internal fun rebindAssistiveModel(conversationId: Uuid, modelId: Uuid, cliEffort: String? = null) {
+        synchronized(assistiveBoundModelMap) { assistiveBoundModelMap[conversationId] = modelId to cliEffort }
+        sessions[conversationId]?.let { session -> synchronized(session) {
+            session.bindModel(modelId, cliEffort)
+            modelChanges.update { it + 1 }
+            session.cacheWarmer?.revalidate()
+        } }
     }
 
     internal fun observeModelOverride(conversationId: Uuid) = getOrCreateSession(conversationId).modelOverride
 
     internal fun assistiveModelOverrideId(conversationId: Uuid): Uuid? =
         sessions[conversationId]?.modelOverrideId
-            ?: synchronized(assistiveBoundModelMap) { assistiveBoundModelMap[conversationId] }
+            ?: synchronized(assistiveBoundModelMap) { assistiveBoundModelMap[conversationId]?.first }
 
     /**
      * 新建并保存一个和 [characterId] 的会话（开场白已在里面），返回会话 id。App 进聊天页时才建草稿，
@@ -1815,6 +1856,7 @@ class ChatService(
                 }
                 session.messageQueue.resume()
                 session.messageQueue.enqueue(QueuedMessage(
+                    cliEffort = session.overrideEffort, cliRevision = cliRevision(session),
                     parts = turn.attach(text), modelOverrideId = session.modelOverrideId, literalInput = true,
                 ))
                 dispatchNextQueuedMessage(id)
@@ -1823,13 +1865,28 @@ class ChatService(
         }
     }
 
+    fun setPureTextWithoutTools(conversationId: Uuid, modelId: Uuid?) {
+        getOrCreateSession(conversationId).pureTextModel = modelId
+        modelChanges.update { it + 1 }
+    }
+
+    private fun cliRevision(session: ConversationSession): String? {
+        val settings = settingsStore.settingsFlow.value
+        val conversation = session.state.value
+        if (conversation.cliSession != null) return null
+        val id = session.modelOverrideId ?: settings.getAssistantById(conversation.assistantId)?.chatModelId ?: settings.chatModelId
+        return (settings.findModelById(id)?.findProvider(settings.providers) as? ProviderSetting.AntigravityCli)?.sourceRevision
+    }
+
     fun sendMessage(
         conversationId: Uuid, content: List<UIMessagePart>, answer: Boolean = true, siwcPermit: SiwcPermit? = null,
         containsQuote: Boolean = false,
         expectedCliAgentId: String? = null,
         expectedFreehand: Boolean? = null,
+        recovery: ChatRequestRecovery? = null,
     ) {
         if (content.isEmptyInputMessage()) return
+        skipActiveQubaguRefine(conversationId)
         val session = getOrCreateSession(conversationId)
         synchronized(session) {
             if (!answer && session.state.value.cliSession?.agyRevision != null) revisionUnavailable()
@@ -1839,7 +1896,7 @@ class ChatService(
                 expectedCliAgentId != null &&
                 (session.pendingCliChoices > 0 || session.state.value.cliSession?.agentId.orEmpty() != expectedCliAgentId)
             ) throw MutationConflictException("CLI selection changed")
-            enqueueMessage(session, content, answer, null, siwcPermit, containsQuote)
+            enqueueMessage(session, content, answer, null, siwcPermit, containsQuote, recovery)
         }
     }
 
@@ -1850,6 +1907,7 @@ class ChatService(
         preview: PreviewTicket?,
         siwcPermit: SiwcPermit?,
         containsQuote: Boolean,
+        recovery: ChatRequestRecovery? = null,
     ) {
         val override = session.modelOverrideId.takeIf { session.state.value.cliSession == null }
         try {
@@ -1862,6 +1920,7 @@ class ChatService(
         if (session.messageQueue.state.value.messages.isEmpty()) session.messageQueue.resume()
         session.messageQueue.enqueue(QueuedMessage(
             freehandBinding = session.state.value.queuedFreehandBinding(runtimeGate::currentEpoch),
+            cliEffort = session.overrideEffort, cliRevision = cliRevision(session), recovery = recovery,
             parts = parts, answer = answer, modelOverrideId = override, siwcPermit = siwcPermit, containsQuote = containsQuote,
         ))
         dispatchNextQueuedMessage(session.id, preview)
@@ -1908,7 +1967,7 @@ class ChatService(
                 parts = listOf(UIMessagePart.Text(text)),
                 freehandBinding = session.state.value.queuedFreehandBinding(runtimeGate::currentEpoch),
                 reply = reply,
-                modelOverrideId = override,
+                modelOverrideId = override, cliEffort = session.overrideEffort, cliRevision = cliRevision(session),
             ))
             dispatchNextQueuedMessage(conversationId)
         }
@@ -1997,6 +2056,11 @@ class ChatService(
                     state.cliSession.historyFingerprint != CliPrompts.historyFingerprint(state.cliHistoryMessages()))) {
                 session.messageQueue.pause()
                 addError(IllegalStateException(context.getString(R.string.agy_revision_pending)), conversationId)
+                return null
+            }
+            if (peeked.cliRevision != null && peeked.cliRevision != cliRevision(session)) {
+                session.messageQueue.pause()
+                addError(IllegalStateException("本机 CLI 来源已变化，请重新发送"), conversationId)
                 return null
             }
             try {
@@ -2478,8 +2542,9 @@ class ChatService(
         message: UIMessage,
         regenerateAssistantMsg: Boolean = true,
         siwcPermit: SiwcPermit? = null,
+        recovery: ChatRequestRecovery? = null,
     ) = synchronized(getOrCreateSession(conversationId)) {
-        regenerateAtMessageLocked(getOrCreateSession(conversationId), message, regenerateAssistantMsg, siwcPermit = siwcPermit)
+        regenerateAtMessageLocked(getOrCreateSession(conversationId), message, regenerateAssistantMsg, siwcPermit = siwcPermit, recovery = recovery)
     }
 
     private fun regenerateAtMessageLocked(
@@ -2489,6 +2554,7 @@ class ChatService(
         reusePreparedTurn: PreparedTurn? = null,
         dryRunTurnPreparation: Boolean = false,
         siwcPermit: SiwcPermit? = null,
+        recovery: ChatRequestRecovery? = null,
     ) {
         val conversationId = session.id
         requireNotCompressing(session)
@@ -2542,7 +2608,9 @@ class ChatService(
                         }
                     }
                 } else if (message.role == MessageRole.USER) {
-                    regenerateAfterUserMessage(conversationId, conversation, message, reusePreparedTurn, dryRunTurnPreparation, siwcPermit)
+                    withContext(recovery ?: kotlin.coroutines.EmptyCoroutineContext) {
+                        regenerateAfterUserMessage(conversationId, conversation, message, reusePreparedTurn, dryRunTurnPreparation, siwcPermit)
+                    }
                 } else {
                     if (regenerateAssistantMsg) {
                         val node = conversation.getMessageNodeByMessage(message)
@@ -3065,13 +3133,14 @@ class ChatService(
         assistant: Assistant,
         conversationId: Uuid,
         userMessageId: Uuid? = null,
+        recovery: ChatRequestRecovery? = null,
     ) = buildList<InputMessageTransformer> {
         add(TimeReminderTransformer)
         add(userMessageId?.let { id ->
             DocumentAsPromptTransformer.forMessage(id) { reportUnavailableDocument(conversationId, it) }
         } ?: DocumentAsPromptTransformer)
         add(WorkspaceFileSnapshotTransformer)
-        add(OcrTransformer)
+        add(OcrTransformer.forRequest(recovery?.ocr))
         add(templateTransformer)
         add(workspaceReminderTransformer)
         addAll(chatToolFactory.creatorInputTransformers(assistant, conversationId))
@@ -3424,6 +3493,7 @@ class ChatService(
         val workRun = currentCoroutineContext()[WorkRun]
         val previousOverflow = synchronized(session) { session.lastOverflowFailure }
         val run = session.activeMessageRun
+        val recovery = run?.recovery ?: currentCoroutineContext()[ChatRequestRecovery]
         val runId = run?.runId
         val modelOverrideId = if (workRun?.resuming == true) workRun.target.model?.let(Uuid::parse)
             else if (run != null) run.modelOverrideId else session.modelOverrideId
@@ -3459,6 +3529,10 @@ class ChatService(
             ?: settings.findModelById(baseAssistant.chatModelId ?: settings.chatModelId)
             ?: throw IllegalStateException("No chat model selected")
         val owner = baseModel.findProvider(settings.providers, checkOverwrite = false)
+        if (run?.cliRevision != null && (owner as? ProviderSetting.AntigravityCli)?.sourceRevision != run.cliRevision) {
+            error("本机 CLI 来源已变化，请重新发送")
+        }
+        if (owner is ProviderSetting.AntigravityCli) session.cacheWarmer?.stop("local CLI model", blockGeneration = true)
         if (owner is ProviderSetting.Siwc || siwcPermit != null || baseModel.providerOverwrite is ProviderSetting.Siwc) {
             check(owner is ProviderSetting.Siwc && owner.id == DEFAULT_SIWC_PROVIDER_ID && owner.enabled &&
                 baseModel.providerOverwrite == null && siwcPermit?.modelId == baseModel.id && siwcPermit.slug == baseModel.modelId
@@ -3510,7 +3584,7 @@ class ChatService(
             )
 
             // memory tool
-            if (revision == null && !model.abilities.contains(ModelAbility.TOOL)) {
+            if (revision == null && owner !is ProviderSetting.AntigravityCli && !model.abilities.contains(ModelAbility.TOOL)) {
                 if (useExternalWebSearch || mcpManager.getLiveTools(assistant).isNotEmpty() ||
                     me.rerere.rikkihub.data.creator.definition.CreatorAssistantDefinition.isCreator(assistant.id)
                 ) {
@@ -3671,7 +3745,7 @@ class ChatService(
             val cacheWarmGeneration = session.cacheWarmer?.newGeneration() ?: 0L
             nativeTitleBaselineTitle = session.state.value.title
             nativeTitleBaselineGeneration = session.state.value.generation
-            val requestNativeTitle = freehand == null && revision == null && settings.enableAutoTitle && nativeTitleBaselineTitle.isBlank()
+            val requestNativeTitle = settings.titleModelId == null && freehand == null && revision == null && settings.enableAutoTitle && nativeTitleBaselineTitle.isBlank()
             nativeTitleActuallyRequested = false
             nativeConversationTitle = null
             val requestMemories = if (freehand != null) emptyList() else memoriesFor(assistant).projectMemory(policy, assistant.memoryId)
@@ -3706,6 +3780,7 @@ class ChatService(
                 inputTransformers = if (freehand != null) emptyList() else generationInputTransformers(
                     assistant,
                     conversationId,
+                    recovery = recovery,
                     userMessageId = chatForTurn.lastOrNull { it.role == MessageRole.USER && !it.isSynthetic }?.id,
                 ) + listOfNotNull(revision),
                 outputTransformers = if (freehand == null) outputTransformers else
@@ -3713,6 +3788,36 @@ class ChatService(
                 tools = initialSnapshot.tools,
                 toolSnapshotProvider = toolSnapshotProvider.takeUnless { noTools },
                 requestConversationTitle = requestNativeTitle,
+                cliChat = if (owner is ProviderSetting.AntigravityCli &&
+                    !me.rerere.rikkihub.data.creator.definition.CreatorAssistantDefinition.isCreator(assistant.id)
+                ) CliChatOptions(
+                    effort = if (modelOverrideId == null) settings.chatEffort(assistant)
+                        else if (run != null) run.cliEffort else session.overrideEffort,
+                    pureTextWithoutTools = recovery?.pureTextWithoutTools == true || session.pureTextModel == model.id,
+                    recentOnly = freehand == null && recovery?.recentOnly == true,
+                ) else null,
+                refineLocal = if (freehand == null && settings.qubagu.enabled && settings.qubagu.refine &&
+                    settings.qubagu.mode == QubaguMode.AUTO && recovery?.skipQubaguRefine != true &&
+                    qubaguRefiner.usesCli(settings, model)
+                ) { local, from, publish ->
+                    val run = QubaguRun(session.qubaguProgress)
+                    synchronized(session) { session.activeRefine = run }
+                    try {
+                        publish()
+                        val refined = qubaguRefiner.refineMessage(local, from, settings, model,
+                            UsageTag(UsageSource.QUBAGU, assistant.id, conversationId), run, automatic = true)
+                        val current = session.state.value.currentMessages.lastOrNull { it.id == local.id }
+                        if (current == null || current.parts == local.parts) refined else {
+                            local.copy(parts = local.parts.mapIndexed { index, part ->
+                                val visible = current.parts.getOrNull(index)
+                                if (part is UIMessagePart.Text && visible is UIMessagePart.Text && visible != part) visible
+                                else refined.parts[index]
+                            })
+                        }
+                    } finally {
+                        synchronized(session) { if (session.activeRefine === run) session.activeRefine = null }
+                    }
+                } else null,
                 persistToolCheckpoint = if (revision != null) null else { checkpointMessages ->
                     val tagged = ActivationRecord.attach(checkpointMessages, knownMessageIds, activationRecord)
                     val current = getConversationFlow(conversationId).value
@@ -3733,7 +3838,7 @@ class ChatService(
                     midTurnAfterToolExecution = end != null && end.role == MessageRole.ASSISTANT &&
                         (end.getTools().any { it.hasOverflowExecutionResult(allowLegacyResult = false) } ||
                             (startedMidTurn && end.id == startingReply?.id))
-                    if (freehand != null || projects?.state?.value?.member(conversationId.toString()) != null) return@ProviderRequestObserver
+                    if (providerSetting is ProviderSetting.AntigravityCli || freehand != null || projects?.state?.value?.member(conversationId.toString()) != null) return@ProviderRequestObserver
                     session.cacheWarmer?.start(
                         request = CacheWarmRequest(
                             providerSetting = providerSetting,
@@ -3931,7 +4036,7 @@ class ChatService(
             sessions[conversationId]?.messageQueue?.pause()
 
             it.printStackTrace()
-            val overflow = it !is CompressionSummaryTruncatedException && it.isContextLengthError()
+            val overflow = it is CliInputTooLargeException || it !is CompressionSummaryTruncatedException && it.isContextLengthError()
             val failure = synchronized(session) {
                 val latest = session.state.value.messageNodes
                 val endId = requestEndMessageId ?: requestNodes.lastOrNull()?.currentMessage?.id
@@ -3978,6 +4083,7 @@ class ChatService(
                     conversationId,
                     title = context.getString(R.string.error_title_generation),
                     solution = if (record != null) ChatErrorSolution.CompressAndRetry else null,
+                    retryAnchor = anchor,
                 )
                 record
             }
@@ -3988,7 +4094,7 @@ class ChatService(
                         conflict = (it as? CodexSelectionError)?.reasons?.joinToString() ?: "interrupted")
                 }
             }
-            if (failure != null) scheduleOverflowRetry(session, failure)
+            if (failure != null && it !is CliInputTooLargeException) scheduleOverflowRetry(session, failure)
             if (Logging.isRequestLoggingEnabled()) {
                 Logging.log(TAG, "handleMessageComplete: $it")
                 Logging.log(TAG, it.stackTraceToString())
@@ -4036,6 +4142,8 @@ class ChatService(
                 GenerationChunk.GenerationEnd.Reason.COMPLETED -> {
                     val nativeTitle = nativeConversationTitle?.trim()?.takeIf { it.isNotEmpty() }
                     when {
+                        settingsStore.settingsFlow.value.titleModelId != null ->
+                            launchAutoTitleGeneration(conversationId, finalConversation)
                         nativeTitle != null -> {
                             launchWithConversationReference(conversationId) {
                                 commitGeneratedTitleIfUnchanged(
@@ -4069,14 +4177,14 @@ class ChatService(
                 GenerationChunk.GenerationEnd.Reason.AWAITING_APPROVAL -> {
                     // 方案一或方案二生效时等待审批恢复并完成本轮再命名，避免在工具审批前过早截字
                     val latestSettings = settingsStore.settingsFlow.value
-                    if (!latestSettings.enableDeepSeekTitle && !nativeTitleActuallyRequested) {
+                    if (latestSettings.titleModelId != null || !latestSettings.enableDeepSeekTitle && !nativeTitleActuallyRequested) {
                         launchAutoTitleGeneration(conversationId, finalConversation)
                     }
                 }
                 else -> {
                     // STEP_LIMIT / 未完成不启动新的原生标题任务；老逻辑在方案一/二都未启用时保持不变
                     val latestSettings = settingsStore.settingsFlow.value
-                    if (!latestSettings.enableDeepSeekTitle && !nativeTitleActuallyRequested) {
+                    if (latestSettings.titleModelId != null || !latestSettings.enableDeepSeekTitle && !nativeTitleActuallyRequested) {
                         launchAutoTitleGeneration(conversationId, finalConversation)
                     }
                 }
@@ -6466,7 +6574,9 @@ class ChatService(
                     }
                     val latestTitleSettings = settingsStore.settingsFlow.value
                     val titleEligible = !freehand && eligible && latestTitleSettings.enableAutoTitle && result.stopReason == "end_turn"
-                    if (agent.builtIn) {
+                    if (latestTitleSettings.titleModelId != null) {
+                        cliShouldGenerateTitle = titleEligible && revision == null && snapshot.title.isBlank()
+                    } else if (agent.builtIn) {
                         cliShouldGenerateTitle = titleEligible && revision == null && snapshot.title.isBlank()
                         if (cliShouldGenerateTitle) reportedTitle = channel.runtime.value.title?.trim()?.takeIf { it.isNotEmpty() }
                     } else if (titleEligible && latestTitleSettings.enableDeepSeekTitle) {
@@ -7130,12 +7240,13 @@ class ChatService(
 
     private class TitleRequest(
         val conversation: Conversation,
+        val selection: TitleSelection?,
         val force: Boolean = false,
         val batch: Boolean = false,
         val reportedTitle: String? = null,
     ) {
         val agent = conversation.cliSession?.let { cli -> CliAgent.BUILT_IN.firstOrNull { it.id == cli.agentId } }
-        val strict = batch || agent != null
+        val strict = batch || agent != null || selection != null
     }
 
     private fun launchAutoTitleGeneration(
@@ -7143,13 +7254,16 @@ class ChatService(
         conversation: Conversation,
         reportedTitle: String? = null,
     ) {
+        val selection = settingsStore.settingsFlow.value.titleSelection()
         appScope.launch {
-            generateTitle(conversationId, TitleRequest(conversation, reportedTitle = reportedTitle))
+            generateTitle(conversationId, TitleRequest(conversation, selection, reportedTitle = reportedTitle))
         }
     }
 
     private fun canApplyTitle(session: ConversationSession, request: TitleRequest): Boolean {
         val expected = request.conversation
+        val currentSettings = settingsStore.settingsFlow.value
+        if (currentSettings.titleSelection() != request.selection || !request.force && !currentSettings.enableAutoTitle) return false
         if (request.batch && (drawerConversationBusy(session.id) || expected.hasPendingApproval ||
                 settingsStore.settingsFlow.value.getAssistantById(expected.assistantId)?.enabled != true)
         ) return false
@@ -7186,6 +7300,9 @@ class ChatService(
             session.withMetadataPersistence {
                 currentCoroutineContext().ensureActive()
                 if (request != null && !canApplyTitle(session, request)) return@withMetadataPersistence false
+                if (request == null && settingsStore.settingsFlow.value.let { it.titleModelId != null || !it.enableAutoTitle }) {
+                    return@withMetadataPersistence false
+                }
                 if (request == null && session.isInitialized) {
                     val current = session.state.value
                     if (current.generation != expectedGeneration || current.title != expectedTitle) return@withMetadataPersistence false
@@ -7200,7 +7317,7 @@ class ChatService(
                         expectedGeneration = expectedGeneration,
                         expectedTitle = expectedTitle,
                         title = cleaned,
-                        expectedRevision = request?.takeIf { it.batch || it.agent != null && !session.isInitialized }
+                        expectedRevision = request?.takeIf { it.batch || it.strict && !session.isInitialized }
                             ?.conversation?.revision,
                     )
                     if (applied && session.isInitialized) {
@@ -7219,7 +7336,7 @@ class ChatService(
         conversation: Conversation,
         force: Boolean = false,
         batch: Boolean = false,
-    ): Boolean = generateTitle(conversationId, TitleRequest(conversation, force, batch))
+    ): Boolean = generateTitle(conversationId, TitleRequest(conversation, settingsStore.settingsFlow.first { !it.init }.titleSelection(), force, batch))
 
     private suspend fun generateTitle(conversationId: Uuid, request: TitleRequest): Boolean {
         val conversation = request.conversation
@@ -7227,7 +7344,7 @@ class ChatService(
             !request.force && conversation.title.isNotBlank()
         ) return false
         val settings = settingsStore.settingsFlow.first { !it.init }
-        if (!request.force && !settings.enableAutoTitle) return false
+        if (request.selection != settings.titleSelection() || !request.force && !settings.enableAutoTitle) return false
 
         return withConversationSession(conversationId) { session ->
             coroutineScope {
@@ -7237,7 +7354,7 @@ class ChatService(
                         val title = generateTitleInternal(request, settings) ?: return@async false
                         currentCoroutineContext().ensureActive()
                         if (!request.force && !settingsStore.settingsFlow.value.enableAutoTitle) return@async false
-                        commitGeneratedTitleIfUnchanged(
+                        val applied = commitGeneratedTitleIfUnchanged(
                             conversationId = conversationId,
                             expectedGeneration = conversation.generation,
                             expectedTitle = conversation.title,
@@ -7245,6 +7362,8 @@ class ChatService(
                             onlyWhenBlank = !request.force,
                             request = request,
                         )
+                        if (applied) failedCliTitles.update { it - conversationId }
+                        applied
                     } catch (cancel: CancellationException) {
                         throw cancel
                     } catch (error: Throwable) {
@@ -7273,19 +7392,20 @@ class ChatService(
     private suspend fun generateTitleInternal(request: TitleRequest, settings: Settings): String? {
         val conversation = request.conversation
         val agent = request.agent
-        if (!settings.enableDeepSeekTitle && request.reportedTitle != null) return request.reportedTitle
+        val selected = request.selection
+        if (selected == null && !settings.enableDeepSeekTitle && request.reportedTitle != null) return request.reportedTitle
         val messages = if (agent == null) conversation.currentMessages else {
             val policy = ContextJournal.policy(conversation.id)
             selectCliTitleMessages(conversation, policy.excluded + policy.invalidated, agent.internalErrorMarker)
         }
-        if (messages.isEmpty()) return request.reportedTitle
-        if (settings.enableDeepSeekTitle) return generateTitleWithDeepSeek(request, settings, messages)
+        if (messages.isEmpty()) return request.reportedTitle.takeIf { selected == null }
+        if (selected == null && settings.enableDeepSeekTitle) return generateTitleWithDeepSeek(request, settings, messages)
 
-        val cliFallback = if (agent != null && conversation.title.isBlank()) fallbackTruncatedTitle(messages) else null
-        val fast = settings.findModelById(settings.fastModelId)?.takeIf {
+        val cliFallback = if (selected == null && agent != null && conversation.title.isBlank()) fallbackTruncatedTitle(messages) else null
+        val fast = settings.findModelById(selected?.id ?: settings.fastModelId)?.takeIf {
             agent == null || it.id != DEFAULT_AUTO_MODEL_ID && it.type == ModelType.CHAT && it.modelId.isNotBlank()
         }
-        val owner = fast?.findProvider(settings.providers)?.takeIf { agent == null || it.enabled }
+        val owner = fast?.findProvider(settings.providers)?.takeIf { selected != null || agent == null || it.enabled || it is ProviderSetting.AntigravityCli }
         if (agent != null && owner == null && (!request.force || conversation.title.isBlank())) return cliFallback
         return try {
             val (model, provider) = requireTitleGenerationTarget(
@@ -7308,18 +7428,26 @@ class ChatService(
                     "locale" to Locale.getDefault().displayName,
                     "content" to content,
                 ))),
-                params = backgroundTextGenerationParams(model, conversation.id, settings.fastModelReasoningLevel),
+                params = backgroundTextGenerationParams(model, conversation.id, settings.fastModelReasoningLevel).copy(
+                    cliEffort = if (selected != null) selected.effort else settings.fastCliEffort,
+                    cliBackground = request.batch || !request.force,
+                ),
             )
             currentCoroutineContext().ensureActive()
             result.message.toText().trim().ifEmpty { cliFallback }
         } catch (cancel: CancellationException) {
             throw cancel
         } catch (error: Throwable) {
-            if (!request.batch) addError(
+            if (owner is ProviderSetting.AntigravityCli && !request.force && !request.batch) {
+                currentCoroutineContext().ensureActive()
+                if (settingsStore.settingsFlow.value.titleSelection() == request.selection) {
+                    failedCliTitles.update { it + conversation.id }
+                }
+            } else if (!request.batch) addError(
                 error = error,
                 conversationId = conversation.id,
                 title = context.getString(R.string.error_title_generate_title),
-                solution = ChatErrorSolution.CheckFastModelSettings,
+                solution = if (selected == null) ChatErrorSolution.CheckFastModelSettings else null,
                 affectsReply = false,
             )
             cliFallback
@@ -7398,7 +7526,9 @@ class ChatService(
                                 .takeLast(8).joinToString("\n\n") { it.summaryAsText(maxLength = 500) }),
                     )
                 ),
-                params = backgroundTextGenerationParams(model, conversationId, settings.fastModelReasoningLevel),
+                params = backgroundTextGenerationParams(model, conversationId, settings.fastModelReasoningLevel).copy(
+                    cliEffort = settings.fastCliEffort, cliBackground = true,
+                ),
             )
             val suggestions =
                 result.message.toText().split("\n").map { it.trim() }
@@ -8320,14 +8450,41 @@ class ChatService(
     }
 
     /** 安装续写任务时调用方持有会话锁，排队的用户消息等续写结束后再派发。 */
-    private fun continueGenerationLocked(session: ConversationSession, preparedTurn: PreparedTurn?) {
+    internal fun retryChatRequest(error: ChatError, recovery: ChatRequestRecovery) {
+        val id = error.conversationId ?: return
+        val session = getOrCreateSession(id)
+        synchronized(session) {
+            if (errors.value.none { it.id == error.id } || session.getJob()?.isActive == true) return
+            requireNotCompressing(session)
+            val messages = session.state.value.currentMessages
+            val anchor = messages.lastOrNull {
+                it.role == MessageRole.USER && !it.isContextCheckpoint &&
+                    (error.retryAnchor == null || it.id == error.retryAnchor)
+            } ?: return
+            val latest = messages.lastOrNull { it.role == MessageRole.USER && !it.isContextCheckpoint }
+            if (latest?.id == anchor.id && messages.last().isMidTurnAfterToolExecution()) {
+                continueGenerationLocked(session, null, recovery)
+            } else {
+                val settings = settingsStore.settingsFlow.value
+                val owner = settings.getAssistantById(session.state.value.assistantId)
+                val model = settings.findModelById(session.modelOverrideId ?: owner?.chatModelId ?: settings.chatModelId)
+                regenerateAtMessageLocked(session, anchor, siwcPermit = chatPlanPermit(model), recovery = recovery)
+            }
+        }
+    }
+
+    private fun continueGenerationLocked(
+        session: ConversationSession, preparedTurn: PreparedTurn?, recovery: ChatRequestRecovery? = null,
+    ) {
         val conversationId = session.id
         val job = launchGenerationJob(conversationId = conversationId, keepAliveInBackground = true) {
             try {
                 clearConversationErrors(conversationId)
-                handleMessageComplete(
-                    conversationId, reusePreparedTurn = preparedTurn, dryRunTurnPreparation = true,
-                )
+                withContext(recovery ?: kotlin.coroutines.EmptyCoroutineContext) {
+                    handleMessageComplete(
+                        conversationId, reusePreparedTurn = preparedTurn, dryRunTurnPreparation = true,
+                    )
+                }
                 _generationDoneFlow.emit(conversationId)
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
@@ -8505,6 +8662,11 @@ class ChatService(
                 maxRequests = maxRequests,
                 timeoutSeconds = config.chunkTimeoutSeconds,
                 initialMaxSegmentTokens = initialMaxSegmentTokens,
+                cliEffort = when {
+                    config.modelId == model.id -> config.cliEffort
+                    modelOverrideId == model.id -> session.activeMessageRun?.cliEffort ?: session.overrideEffort
+                    else -> settings.chatEffort(assistant)
+                },
                 renderStage = renderStage,
                 renderFinal = renderFinal,
                 onProgress = { completed, total, requests ->
@@ -8527,7 +8689,10 @@ class ChatService(
 
         val runResult: CompressionRunResult
         val cacheBypassed: Boolean
-        if (freehand != null || request.fromOriginal || (request.inTurnContinuation && !separateModel && !range.hasNonTextMediaInRange())) {
+        if (model.findProvider(settings.providers) is ProviderSetting.AntigravityCli) {
+            runResult = runStandalone(minOf(compressionBudget ?: 32_000, 32_000), config.maxChunkRequests)
+            cacheBypassed = true
+        } else if (freehand != null || request.fromOriginal || (request.inTurnContinuation && !separateModel && !range.hasNonTextMediaInRange())) {
             runResult = runStandalone(compressionBudget ?: DEFAULT_UNKNOWN_WINDOW_CHUNK_BUDGET, config.maxChunkRequests)
             cacheBypassed = true
         } else {
@@ -10450,6 +10615,7 @@ class ChatService(
         expectedAffectedCheckpoints: List<Uuid>? = null,
     ) {
         if (editedParts.isEmptyInputMessage()) return
+        if (sessions[conversationId]?.qubaguProgress?.value?.messageId == messageId) skipActiveQubaguRefine(conversationId)
         val currentConversation = getConversationFlow(conversationId).value
         val originalNode = currentConversation.getMessageNodeByMessageId(messageId)
         val nativeEdit = usesAgyRevision(currentConversation) && originalNode?.currentMessage?.isContextCheckpoint != true
@@ -10878,6 +11044,7 @@ class ChatService(
      * 两个都为 null = 这条消息的全部改动。
      */
     suspend fun setQubaguApplied(conversationId: Uuid, messageId: Uuid, part: Int?, edit: Int?, applied: Boolean) {
+        if (sessions[conversationId]?.qubaguProgress?.value?.messageId == messageId) skipActiveQubaguRefine(conversationId)
         updateConversationNodeMessage(conversationId, messageId) { message ->
             message.copy(parts = message.parts.mapIndexed { index, it ->
                 if (it !is UIMessagePart.Text || (part != null && part != index)) it
@@ -10927,6 +11094,18 @@ class ChatService(
                 ?: throw QubaguRefineException(QubaguRefineException.Reason.NOTHING_TO_REFINE)
             val assistant = settings.getAssistantById(conversation.assistantId)
             val fallback = settings.findModelById(assistant?.chatModelId ?: settings.chatModelId)
+            if (qubaguRefiner.usesCli(settings, fallback)) {
+                if (conversation.currentMessages.lastOrNull()?.id != messageId) return
+                val session = getOrCreateSession(conversationId)
+                val next = qubaguRefiner.refineMessage(message, 0, settings, fallback,
+                    UsageTag(UsageSource.QUBAGU, assistant?.id, conversationId), QubaguRun(session.qubaguProgress), automatic = false)
+                session.updateState { current ->
+                    if (current.currentMessages != conversation.currentMessages || current.currentMessages.lastOrNull() != message) current
+                    else current.updateCurrentMessages(current.currentMessages.dropLast(1) + next)
+                }
+                saveConversation(conversationId, session.state.value)
+                return
+            }
             var failure: QubaguRefineException? = null
             val refined = message.parts.mapIndexed { index, part ->
                 val text = part as? UIMessagePart.Text ?: return@mapIndexed null
@@ -10973,11 +11152,23 @@ class ChatService(
         }
     }
 
+    fun getQubaguProgressFlow(conversationId: Uuid) = getOrCreateSession(conversationId).qubaguProgress.asStateFlow()
+
+    fun skipActiveQubaguRefine(conversationId: Uuid): Boolean {
+        val session = sessions[conversationId] ?: return false
+        return synchronized(session) {
+            val active = session.activeRefine ?: return false
+            active.skip()
+            true
+        }
+    }
+
     // 停止当前会话生成任务（不清理会话缓存）
     suspend fun stopGeneration(conversationId: Uuid, expectedReply: Uuid? = null) {
         val session = sessions[conversationId] ?: return
         val jobs = synchronized(session) {
             if (expectedReply != null && (session.replyMessageId.value != expectedReply || session.getJob()?.isActive != true)) return
+            session.activeRefine?.let { it.skip(); return }
             session.messageQueue.pause()
             session.discardMessageRun()
             session.cancelJobs()

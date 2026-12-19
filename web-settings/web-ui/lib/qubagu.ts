@@ -58,6 +58,7 @@ export interface QubaguConfig {
   merge: boolean;
   mergeMaxChars: number;
   refine: boolean;
+  refineCliEffort?: string | null;
   refineModelId: string | null;
   /** null = 内置的精修要求。 */
   refinePrompt: string | null;

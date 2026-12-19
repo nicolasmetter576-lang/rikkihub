@@ -1,5 +1,6 @@
 package me.rerere.rikkihub.data.creator.runtime
 
+import me.rerere.rikkihub.data.datastore.acceptsSavedSelection
 import android.content.Context
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -72,8 +73,8 @@ class CreatorSkillEngine(
         val settings = settingsStore.settingsFlow.value
         val model = settings.findModelById(Uuid.parse(request.modelId))
         val provider = model?.findProvider(settings.providers)
-        require(model != null && isToolCapableChatModel(model) && provider != null && provider.enabled &&
-            model.findProvider(settings.providers, checkOverwrite = false)?.enabled == true) {
+        require(model != null && isToolCapableChatModel(model) && provider != null && provider.acceptsSavedSelection &&
+            model.findProvider(settings.providers, checkOverwrite = false).acceptsSavedSelection) {
             tr("请选择支持工具的可用聊天模型。", "Select an available chat model with tool support.")
         }
         Run(request, settings, model, provider, onPermission, onProgress).generate()
@@ -104,7 +105,7 @@ class CreatorSkillEngine(
             val latest = settingsStore.settingsFlow.value
             check(latest.findModelById(model.id) == model &&
                 model.findProvider(latest.providers) == provider &&
-                model.findProvider(latest.providers, checkOverwrite = false)?.enabled == true) {
+                model.findProvider(latest.providers, checkOverwrite = false).acceptsSavedSelection) {
                 tr("模型或提供商已更改，请核对后重新发送。", "Model or provider changed. Check the destination and send again.")
             }
         }
@@ -114,6 +115,7 @@ class CreatorSkillEngine(
             val assistant = Assistant(
                 id = request.assistantId.takeIf { it.isNotBlank() }?.let(Uuid::parse) ?: session,
                 chatModelId = model.id,
+                chatCliEffort = request.cliEffort,
                 promptPreset = AssistantPresets.withSystemPrompt(instructions),
             )
             val message = buildJsonObject {
@@ -502,6 +504,7 @@ class CreatorSkillEngine(
                 is ProviderSetting.Codex -> "Codex"
                 is ProviderSetting.Siwc -> "ChatGPT"
                 is ProviderSetting.Antigravity -> "Antigravity"
+                is ProviderSetting.AntigravityCli -> "Antigravity CLI"
                 is ProviderSetting.Devin -> "Devin"
             }
             val url = address.toHttpUrlOrNull()

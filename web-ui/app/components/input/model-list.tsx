@@ -10,6 +10,10 @@ import { getModelDisplayName } from "~/lib/display";
 import { cn } from "~/lib/utils";
 import api from "~/services/api";
 import type { ProviderModel } from "~/types";
+import type { ModelChoice } from "@overlay/types/settings";
+import { chatChoice, cliProvider, choiceDetails, cliIssue, isCliModel, modelSections, type Capability } from "~/lib/cli-models";
+import { CliCatalog, Efforts, saveModelSlot } from "./cli-catalog";
+import { toast } from "sonner";
 import { AIIcon } from "~/components/ui/ai-icon";
 import { Button } from "~/components/ui/button";
 import {
@@ -30,10 +34,17 @@ export interface ModelListProps {
   popoverAlign?: "start" | "end";
 }
 
-interface ModelSection {
-  providerId: string;
-  providerName: string;
-  models: ProviderModel[];
+export interface ModelPickerProps extends ModelListProps {
+  choice: ModelChoice;
+  onChange: (choice: ModelChoice) => void | Promise<unknown>;
+  follow?: string;
+  inherited?: ModelChoice;
+  need?: Capability;
+  allow?: (model: ProviderModel) => boolean;
+  label?: string;
+  trigger?: string;
+  modelOnly?: boolean;
+  testId?: string;
 }
 
 const FAVORITE_SECTION_ID = "__favorites__";
@@ -51,163 +62,67 @@ export function modelMatchesKeywords(model: Pick<ProviderModel, "displayName" | 
   return keywords.every((keyword) => displayName.includes(keyword) || modelId.includes(keyword));
 }
 
-interface ModelOptionRowProps {
-  model: ProviderModel;
-  selected: boolean;
-  updating: boolean;
-  favorite: boolean;
-  disabled: boolean;
-  onSelect: (model: ProviderModel) => void | Promise<void>;
-  onToggleFavorite: (model: ProviderModel) => void | Promise<void>;
-}
-
-function ModelOptionRow({
-  model,
-  selected,
-  updating,
-  favorite,
-  disabled,
-  onSelect,
-  onToggleFavorite,
-}: ModelOptionRowProps) {
-
-  return (
-    <div
-      role="button"
-      tabIndex={disabled ? -1 : 0}
-      aria-disabled={disabled}
-      className={cn(
-        "hover:bg-muted flex w-full items-center gap-2 rounded-lg px-2 py-2 text-left transition",
-        disabled && "pointer-events-none opacity-60",
-        selected && "bg-primary/5",
-      )}
-      onClick={() => {
-        if (disabled) {
-          return;
-        }
-
-        void onSelect(model);
-      }}
-      onKeyDown={(event) => {
-        if (disabled) {
-          return;
-        }
-
-        if (event.key === "Enter" || event.key === " ") {
-          event.preventDefault();
-          void onSelect(model);
-        }
-      }}
-    >
-      <AIIcon name={model.modelId} size={20} />
-
-      <div className="min-w-0 flex-1">
-        <div className="truncate text-sm font-medium leading-tight">
-          {getModelDisplayName(model.displayName, model.modelId)}
-        </div>
-        <div className="text-muted-foreground truncate text-[11px] leading-tight">
-          {model.modelId}
-        </div>
-
-      </div>
-
-      {updating ? (
-        <LoaderCircle className="text-muted-foreground size-3.5 animate-spin" />
-      ) : selected ? (
-        <Check className="text-primary size-3.5" />
-      ) : (
-        <button
-          type="button"
-          className={favorite ? "text-primary" : "text-muted-foreground hover:text-primary"}
-          onClick={(event) => {
-            event.stopPropagation();
-            void onToggleFavorite(model);
-          }}
-        >
-          <Heart className={cn("size-3.5", favorite && "fill-current")} />
-        </button>
-      )}
-    </div>
-  );
-}
-
-export function ModelList({
-  codex,
-  disabled = false,
-  className,
-  onChanged,
-  popoverAlign = "end",
-}: ModelListProps) {
-  const { t } = useTranslation("input");
+export function ModelList(props: ModelListProps) {
   const { settings, currentAssistant } = useCurrentAssistant();
+  const choice = chatChoice(settings, currentAssistant ?? undefined);
+  return <ModelPicker {...props} choice={choice} disabled={props.disabled || !currentAssistant}
+    onChange={async next => {
+      if (!currentAssistant || (choice.modelId === next.modelId && (choice.cliEffort ?? null) === next.cliEffort)) return;
+      const model = settings?.providers.flatMap(p => p.models).find(m => m.id === next.modelId);
+      if (!model) return;
+      if (isCliModel(settings, model.id) || isCliModel(settings, choice.modelId)) {
+        await saveModelSlot("assistant", next, currentAssistant.id);
+      } else {
+        await api.post("settings/assistant/model", { assistantId: currentAssistant.id, modelId: model.id });
+      }
+      props.onChanged?.(model);
+    }} />;
+}
 
+export function ModelPicker({
+  codex, disabled = false, className, popoverAlign = "end", choice, onChange, follow, inherited, need, allow,
+  label, trigger, modelOnly, testId,
+}: ModelPickerProps) {
+  const { t } = useTranslation("input");
+  const { settings } = useCurrentAssistant();
+  const tr = (key: string) => t("cli:" + key, { defaultValue: key });
+  const cli = cliProvider(settings);
+  const effective = choice.modelId ? choice : inherited ?? choice;
+  const selected = choiceDetails(settings, effective, tr, need);
+  const currentModel = selected.model;
+  const currentModelId = effective.modelId;
+  const currentModelLabel = trigger || ((!choice.modelId && follow ? [follow, selected.label].filter(Boolean).join(" · ") :
+    selected.label) || t("model_list.select_model"));
+  const suffix = !trigger && selected.suffix ? " · " + selected.suffix : "";
   const [open, setOpen] = React.useState(false);
   const [searchKeywords, setSearchKeywords] = React.useState("");
   const [selectedProviderId, setSelectedProviderId] = React.useState<string | null>(null);
   const [updatingModelId, setUpdatingModelId] = React.useState<string | null>(null);
   const [error, setError] = React.useState<string | null>(null);
 
-  const currentModelId = currentAssistant?.chatModelId ?? settings?.chatModelId ?? null;
   const favoriteModelIds = settings?.favoriteModels ?? [];
-  const favoriteModelIdSet = React.useMemo(() => new Set(favoriteModelIds), [favoriteModelIds]);
-
-  const allModels = React.useMemo(() => {
-    if (!settings) {
-      return [];
-    }
-
-    return settings.providers
-      .filter((provider) => provider.enabled && (provider.type !== "siwc" || settings.canUseSiwc))
-      .flatMap((provider) => provider.models)
-      .filter((model) => model.type === "CHAT");
-  }, [settings]);
-
-  const sections = React.useMemo<ModelSection[]>(() => {
-    if (!settings) {
-      return [];
-    }
-
-    return settings.providers
-      .filter((provider) => provider.enabled && (provider.type !== "siwc" || settings.canUseSiwc))
-      .map((provider) => {
-        const models = provider.models.filter((model) => {
-          return model.type === "CHAT" && modelMatchesKeywords(model, searchKeywords);
-        });
-
-        return {
-          providerId: provider.id,
-          providerName: provider.name,
-          models,
-        };
-      })
-      .filter((section) => section.models.length > 0);
-  }, [searchKeywords, settings]);
-
-  const selectedSection = React.useMemo(() => {
-    if (sections.length === 0) {
-      return null;
-    }
-
-    return sections.find((section) => section.providerId === selectedProviderId) ?? sections[0];
-  }, [sections, selectedProviderId]);
-  const filteredModels = React.useMemo(() => sections.flatMap((section) => section.models), [sections]);
-
+  const favoriteModelIdSet = new Set(favoriteModelIds);
+  const sections = React.useMemo(() => !open ? [] : modelSections((settings?.providers ?? [])
+    .filter(p => (p.enabled || p.type === "antigravity_cli") && (p.type !== "siwc" || settings?.canUseSiwc))
+    .sort((a, b) => Number(b.enabled) - Number(a.enabled)),
+    (model, provider) => modelMatchesKeywords(model, searchKeywords) && (
+      !allow || provider.type === "antigravity_cli" || allow(model) ||
+      (need === "tools" && !model.abilities?.includes("TOOL")) ||
+      (need === "vision" && !model.inputModalities?.includes("IMAGE"))
+    ), searchKeywords), [open, settings, allow, need, searchKeywords]);
+  const selectedSection = sections.find(section => section.provider.id === selectedProviderId) ??
+    sections.find(section => section.provider.id === selected.provider?.id) ?? sections[0];
   const favoriteModels = React.useMemo(() => {
-    return favoriteModelIds
-      .map((id) => filteredModels.find((model) => model.id === id))
-      .filter((model): model is ProviderModel => model !== undefined);
-  }, [favoriteModelIds, filteredModels]);
+    const filtered = sections.filter(s => s.provider.enabled).flatMap(s => s.models);
+    return favoriteModelIds.map(id => filtered.find(model => model.id === id))
+      .filter((model): model is ProviderModel => !!model);
+  }, [favoriteModelIds, sections]);
   const isFavoriteSectionSelected = selectedProviderId === FAVORITE_SECTION_ID;
   const displayedModels = isFavoriteSectionSelected ? favoriteModels : (selectedSection?.models ?? []);
 
-  const currentModel = React.useMemo(
-    () => allModels.find((model) => model.id === currentModelId) ?? null,
-    [allModels, currentModelId],
-  );
-
-  const currentModelLabel = currentModel
-    ? getModelDisplayName(currentModel.displayName, currentModel.modelId)
-    : t("model_list.select_model");
+  const showCli = !!cli && !isFavoriteSectionSelected && selectedSection?.provider.id === cli.id;
+  const [checking, setChecking] = React.useState(false);
+  const [catalogVersion, setCatalogVersion] = React.useState(0);
 
   React.useEffect(() => {
     if (!open) {
@@ -230,13 +145,13 @@ export function ModelList({
       return;
     }
 
-    if (selectedProviderId && sections.some((section) => section.providerId === selectedProviderId)) {
+    if (selectedProviderId && sections.some((section) => section.provider.id === selectedProviderId)) {
       return;
     }
 
     const currentModelSection =
       currentModelId == null ? null : sections.find((section) => section.models.some((model) => model.id === currentModelId));
-    setSelectedProviderId(currentModelSection?.providerId ?? (favoriteModels.length > 0 ? FAVORITE_SECTION_ID : sections[0]?.providerId ?? null));
+    setSelectedProviderId(currentModelSection?.provider.id ?? (favoriteModels.length > 0 ? FAVORITE_SECTION_ID : sections[0]?.provider.id ?? null));
   }, [currentModelId, favoriteModels.length, open, sections, selectedProviderId]);
 
   React.useEffect(() => {
@@ -247,39 +162,19 @@ export function ModelList({
     setOpen(false);
   }, [disabled]);
 
-  const handleSelectModel = React.useCallback(
-    async (model: ProviderModel) => {
-      if (disabled || !currentAssistant) {
-        return;
-      }
-
-      if (model.id === currentModelId) {
-        setOpen(false);
-        return;
-      }
-
-      setUpdatingModelId(model.id);
-      setError(null);
-
-      try {
-        await api.post<{ status: string }>("settings/assistant/model", {
-          assistantId: currentAssistant.id,
-          modelId: model.id,
-        });
-        onChanged?.(model);
-        setOpen(false);
-      } catch (changeError) {
-        const message =
-          changeError instanceof Error
-            ? changeError.message
-            : t("model_list.switch_model_failed");
-        setError(message);
-      } finally {
-        setUpdatingModelId(null);
-      }
-    },
-    [currentAssistant, currentModelId, disabled, onChanged, t],
-  );
+  const select = async (modelId: string | null, cliEffort: string | null = null) => {
+    if (disabled || updatingModelId !== null) return;
+    setUpdatingModelId(modelId ?? "");
+    setError(null);
+    try {
+      const saved = await onChange({ modelId, cliEffort });
+      if (saved !== false) setOpen(false);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : t("model_list.switch_model_failed"));
+    } finally {
+      setUpdatingModelId(null);
+    }
+  };
 
   const handleToggleFavorite = React.useCallback(
     async (model: ProviderModel) => {
@@ -316,7 +211,7 @@ export function ModelList({
     <Popover
       open={open}
       onOpenChange={(nextOpen) => {
-        if (disabled || !currentAssistant) {
+        if (disabled) {
           setOpen(false);
           return;
         }
@@ -333,7 +228,7 @@ export function ModelList({
             "h-8 min-w-0 justify-start gap-1.5 rounded-md px-2 font-medium text-foreground",
             className,
           )}
-          disabled={disabled || !currentAssistant}
+          disabled={disabled} data-testid={testId} title={currentModelLabel} aria-label={label ? label + " · " + currentModelLabel : undefined}
         >
           <AIIcon
             name={currentModel?.modelId}
@@ -342,14 +237,31 @@ export function ModelList({
             imageClassName="size-full"
           />
           <span className="min-w-0 flex-1 truncate text-left">
-            {codex?.fast ? "Fast · " : null}{currentModelLabel}
+            {codex?.fast ? "Fast · " : null}{suffix ? currentModelLabel.slice(0, -suffix.length) : currentModelLabel}
           </span>
+          {suffix && <span className="max-w-[50%] truncate">{suffix}</span>}
           <AppearanceIcon slot="action/chevron_down" fallback={ChevronDown} className="size-3.5 shrink-0" />
         </Button>
       </PopoverTrigger>
 
       <PopoverContent side="top" align={popoverAlign} sideOffset={8} className="w-[min(92vw,20rem)] max-h-[var(--radix-popover-content-available-height)] overflow-y-auto space-y-3 p-4">
         <PopoverTitle className="text-sm">{t("model_list.title")}</PopoverTitle>
+        {selected.issue && <div className="space-y-1 text-xs">
+          <p className="text-destructive">{selected.label}</p>
+          {selected.issue === "effortMissing" && currentModel ?
+            <button type="button" className="text-primary" onClick={() => void select(currentModel.id)}>{tr("reset")}</button>
+            : <button type="button" className="text-primary" onClick={() => {
+              setSelectedProviderId(cli!.id);
+              setSearchKeywords("");
+              setChecking(true);
+              void api.post("providers/antigravity-cli/refresh", undefined, { timeout: 90_000 })
+                .then(() => setCatalogVersion(version => version + 1))
+                .catch((e: Error) => setError(e.message)).finally(() => setChecking(false));
+            }} disabled={checking}>{tr(checking ? "waking" : "recheck")}</button>}
+        </div>}
+        {follow && <button type="button" onClick={() => void select(null)} className="text-left text-sm text-primary">
+          {!choice.modelId && "✓ "}{follow}
+        </button>}
         {codex && <AccountPicker controls={codex} />}
 
         <div className="space-y-3">
@@ -397,46 +309,76 @@ export function ModelList({
                     )}
 
                     {sections.map((section) => {
-                      const selected = section.providerId === selectedProviderId;
+                      const selected = section.provider.id === selectedProviderId;
                       return (
                         <button
-                          key={section.providerId}
+                          key={section.provider.id}
                           type="button"
                           className={cn(
                             "bg-muted/60 hover:bg-muted inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-xs transition",
                             selected && "border-primary bg-primary/10 text-primary",
                           )}
                           onClick={() => {
-                            setSelectedProviderId(section.providerId);
+                            setSelectedProviderId(section.provider.id);
                           }}
                         >
                           <AIIcon
-                            name={section.providerName}
+                            name={section.provider.name}
                             size={12}
                             className="bg-transparent"
                             imageClassName="h-full w-full"
                           />
-                          <span className="truncate">{section.providerName}</span>
+                          <span className="truncate">{section.provider.name}
+                            {!section.provider.enabled ? " · " + tr("disabled") : section.provider.type === "antigravity" && cli?.enabled ? " · " + tr("cloud") : ""}
+                          </span>
                         </button>
                       );
                     })}
                   </div>
                 </ScrollArea>
 
+                {showCli && <><p className="text-xs text-muted-foreground">{tr("local")}</p>
+                  <CliCatalog key={catalogVersion} provider={cli} />
+                </>}
                 <ScrollArea className="h-auto max-h-64 **:data-[slot=scroll-area-viewport]:max-h-64">
                   <div className="space-y-0.5">
-                    {displayedModels.map((model) => (
-                      <ModelOptionRow
-                        key={model.id}
-                        model={model}
-                        selected={model.id === currentModelId}
-                        updating={model.id === updatingModelId}
-                        favorite={favoriteModelIdSet.has(model.id)}
-                        disabled={disabled || updatingModelId !== null}
-                        onSelect={handleSelectModel}
-                        onToggleFavorite={handleToggleFavorite}
-                      />
-                    ))}
+                    {displayedModels.map(model => {
+                      const local = (showCli || (isFavoriteSectionSelected && cli?.models.some(m => m.id === model.id))) ? cli : undefined;
+                      const info = local?.catalog[model.modelId];
+                      const problem = local ? !local.enabled ? "disabledHint" : cliIssue(local, model, null, need)
+                        : need === "vision" && !model.inputModalities?.includes("IMAGE") ? "textOnly"
+                        : need === "tools" && !model.abilities?.includes("TOOL") ? "noTools" : null;
+                      const reason = problem || (allow && !allow(model) ? "restricted" : null);
+                      const active = model.id === currentModelId;
+                      const busy = disabled || updatingModelId !== null;
+                      return <div key={model.id} className={cn("rounded-lg px-2 py-1.5 hover:bg-muted", active && "bg-primary/5")}>
+                        <div className="flex items-center gap-2">
+                          <button type="button" disabled={busy} aria-disabled={!!reason} className={cn("flex min-w-0 flex-1 items-center gap-2 text-left", reason && "opacity-60")}
+                            onClick={() => reason ? toast.message(tr(reason)) : void select(model.id, active ? effective.cliEffort ?? null : null)}>
+                            <AIIcon name={model.modelId} size={20} />
+                            <span className="min-w-0 flex-1 text-sm">
+                              <span className="block truncate font-medium">{getModelDisplayName(model.displayName, model.modelId)}
+                                {isFavoriteSectionSelected && local && <small className="ml-1 text-muted-foreground">{tr("tag")}</small>}
+                              </span>
+                              <span className="block text-[11px] leading-tight text-muted-foreground break-words">
+                                {reason ? tr(reason) : info?.vision === "UNKNOWN" && need === "vision" ? tr("visionUnknown") : model.modelId}
+                              </span>
+                            </span>
+                          </button>
+                          {updatingModelId === model.id ? <LoaderCircle className="size-4 animate-spin" /> : <>
+                            {active && <Check className="size-4 text-primary" />}
+                            <button type="button" aria-label={t("model_list.favorites")} disabled={busy} aria-pressed={favoriteModelIdSet.has(model.id)}
+                              className="p-1 text-muted-foreground hover:text-primary" onClick={() => void handleToggleFavorite(model)}>
+                              <Heart className={cn("size-3.5", favoriteModelIdSet.has(model.id) && "fill-current text-primary")} />
+                            </button>
+                          </>}
+                        </div>
+                        {local && !modelOnly && !reason && <div className="mt-1 pl-7">
+                          <Efforts provider={local} nativeId={model.modelId} value={active ? effective.cliEffort ?? null : undefined}
+                            disabled={busy} onChange={effort => void select(model.id, effort)} />
+                        </div>}
+                      </div>;
+                    })}
                   </div>
                 </ScrollArea>
               </div>

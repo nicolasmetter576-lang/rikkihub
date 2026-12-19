@@ -4,11 +4,12 @@
  * @see web-settings/src/main/java/me/rerere/rikkihub/web/routes/PromptPolishRoutes.kt
  */
 
-import api, { ApiError } from "~/services/api";
-import { createTranslatorSseParser } from "@overlay/lib/translator";
+import api from "~/services/api";
+import { streamWritingTask, type LongTask, type StreamTranslateOptions } from "@overlay/lib/translator";
 
 export interface PromptPolishConfig {
   enabled: boolean;
+  cliEffort?: string | null;
   modelId: string | null;
   /** 指定的模型已不存在，实际用助手模型。 */
   modelMissing: boolean;
@@ -25,6 +26,7 @@ export interface PromptPolishConfig {
 
 export interface PromptPolishConfigPatch {
   enabled?: boolean;
+  cliEffort?: string | null;
   modelId?: string | null;
   prompt?: string | null;
   includeContext?: boolean;
@@ -66,85 +68,15 @@ export function parsePromptPolishEvent(event: string, data: string): PromptPolis
   }
 }
 
-async function readErrorMessage(response: Response): Promise<string> {
-  try {
-    const data = (await response.json()) as { error?: unknown };
-    if (typeof data.error === "string" && data.error.length > 0) return data.error;
-  } catch {
-    // ignore body parse errors
-  }
-  return `HTTP ${response.status}`;
-}
+export type StreamPromptPolishOptions = StreamTranslateOptions;
 
-export interface StreamPromptPolishOptions {
-  signal?: AbortSignal;
-  /** 测试注入用；默认全局 fetch。 */
-  fetchImpl?: typeof fetch;
-}
-
-/**
- * POST /api/prompt-polish 的 SSE 读取。HTTP 错误与网络错误转成 error 事件（code=HTTP_<status> / NETWORK）；
- * abort 会断开连接（不再发事件），服务端随之取消生成。
- */
-export async function streamPromptPolish(
-  request: { text: string; conversationId?: string | null },
+export function streamPromptPolish(
+  request: LongTask & { text: string; conversationId?: string | null },
   onEvent: (event: PromptPolishEvent) => void,
   options: StreamPromptPolishOptions = {},
 ): Promise<void> {
-  const fetchImpl = options.fetchImpl ?? fetch;
-  const aborted = (error: unknown) =>
-    options.signal?.aborted || (error instanceof Error && error.name === "AbortError");
-  let response: Response;
-  try {
-    response = await fetchImpl("/api/prompt-polish", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
-      body: JSON.stringify({ text: request.text, conversationId: request.conversationId ?? null }),
-      signal: options.signal ?? null,
-    });
-  } catch (error) {
-    if (!aborted(error)) onEvent({ type: "error", code: "NETWORK", message: error instanceof Error ? error.message : String(error) });
-    return;
-  }
-  if (!response.ok) {
-    const message = await readErrorMessage(response);
-    if (response.status === 401 && typeof window !== "undefined") {
-      window.dispatchEvent(new CustomEvent("rikkihub:web-auth-required", { detail: { message, code: 401 } }));
-    }
-    onEvent({ type: "error", code: `HTTP_${response.status}`, message });
-    return;
-  }
-  const body = response.body;
-  if (!body) {
-    onEvent({ type: "error", code: "NETWORK", message: new ApiError("Response body is not readable", 0).message });
-    return;
-  }
-  const reader = body.getReader();
-  const decoder = new TextDecoder();
-  const parser = createTranslatorSseParser();
-  let finished = false;
-  const emit = (text: string) => {
-    for (const block of parser.feed(text)) {
-      if (finished) return;
-      const event = parsePromptPolishEvent(block.event, block.data);
-      if (!event) continue;
-      if (event.type === "done" || event.type === "error") finished = true;
-      onEvent(event);
-    }
-  };
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (value) emit(decoder.decode(value, { stream: true }));
-    }
-    emit(decoder.decode());
-    if (!finished && !options.signal?.aborted) onEvent({ type: "error", code: "NETWORK", message: "Stream ended early" });
-  } catch (error) {
-    if (!finished && !aborted(error)) {
-      onEvent({ type: "error", code: "NETWORK", message: error instanceof Error ? error.message : String(error) });
-    }
-  }
+  const body = { ...request, conversationId: request.conversationId ?? null };
+  return streamWritingTask<PromptPolishEvent>("/api/prompt-polish", body, parsePromptPolishEvent, onEvent, options);
 }
 
 export type PromptPolishState =

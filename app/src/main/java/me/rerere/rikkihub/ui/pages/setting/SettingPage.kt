@@ -1,5 +1,6 @@
 package me.rerere.rikkihub.ui.pages.setting
 
+import me.rerere.ai.provider.ProviderSetting
 import android.content.Context
 import androidx.activity.compose.BackHandler
 import androidx.annotation.StringRes
@@ -351,7 +352,13 @@ private fun settingSearchCandidates(context: Context): List<SettingSearchCandida
             aliases = settingSearchAliases[item.title].orEmpty(),
         )
     }
-    return pages + items
+    val cli = SettingSearchCandidate(
+        title = context.getString(R.string.agy_provider),
+        path = pageTitles.getValue(Screen.SettingProvider),
+        screen = Screen.SettingProviderDetail(ProviderSetting.AntigravityCli.ID.toString()),
+        aliases = settingSearchAliases[R.string.agy_provider].orEmpty(),
+    )
+    return pages + cli + items
 }
 
 /**
@@ -389,6 +396,7 @@ private fun SettingSearchResults(
     } else null
     CardGroup(modifier = Modifier.padding(horizontal = AppSpacing.xxs)) {
         results.forEach { result ->
+            if (settings.titleModelId != null && result.searchKey == R.string.setting_model_page_enable_deepseek_title) return@forEach
             val toggle = result.toggle
             if (toggle != null) {
                 switchItem(

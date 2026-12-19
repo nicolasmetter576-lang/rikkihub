@@ -318,9 +318,10 @@ fun SettingQubaguPage(vm: SettingVM = koinViewModel()) {
                                 providers = settings.providers,
                                 type = ModelType.CHAT,
                                 allowClear = true,
-                                onSelect = { model ->
+                                currentCliEffort = config.refineCliEffort,
+                                onSelectWithEffort = { model, effort ->
                                     val id = model.takeIf { it.modelId.isNotBlank() }?.id
-                                    vm.updateQubagu { it.copy(refineModelId = id) }
+                                    vm.updateQubagu { it.copy(refineModelId = id, refineCliEffort = effort) }
                                 },
                                 modifier = Modifier.testTag("qubagu-refine-model"),
                             )

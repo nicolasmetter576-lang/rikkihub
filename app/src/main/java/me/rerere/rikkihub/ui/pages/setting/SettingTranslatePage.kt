@@ -1,5 +1,7 @@
 package me.rerere.rikkihub.ui.pages.setting
 
+import me.rerere.rikkihub.data.ai.supportsScreenshotVision
+import me.rerere.rikkihub.data.datastore.acceptsSavedSelection
 import me.rerere.rikkihub.ui.theme.LocalFinishes
 import android.content.Intent
 import android.os.Build
@@ -35,11 +37,9 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.launch
-import me.rerere.ai.provider.Modality
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ModelType
 import me.rerere.ai.provider.ProviderSetting
-import me.rerere.ai.registry.ModelRegistry
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.ArrowRight01
 import me.rerere.hugeicons.stroke.Cancel01
@@ -72,11 +72,9 @@ internal fun isScreenshotVisionModelSelectable(
     allProviders: List<ProviderSetting>,
 ): Boolean {
     if (model.type != ModelType.CHAT) return false
-    if (Modality.IMAGE !in model.inputModalities) return false
-    if (Modality.TEXT !in model.outputModalities) return false
-    if (ModelRegistry.QWEN_MT.match(model.modelId)) return false
     val resolvedProvider = model.findProvider(allProviders) ?: owningProvider
-    return if (owningProvider.enabled) resolvedProvider.enabled else true
+    return model.supportsScreenshotVision(resolvedProvider) &&
+        (!owningProvider.enabled || resolvedProvider.acceptsSavedSelection)
 }
 
 @Composable
@@ -170,11 +168,12 @@ fun SettingTranslatePage(vm: SettingVM = koinViewModel()) {
                                 type = ModelType.CHAT,
                                 allowClear = true,
                                 onClear = {
-                                    vm.updateSettings { it.copy(translateVisionModelId = null) }
+                                    vm.updateSettings { it.copy(translateVisionModelId = null, translateVisionCliEffort = null) }
                                 },
                                 modelFilter = visionModelFilter,
-                                onSelect = { selected ->
-                                    vm.updateSettings { it.copy(translateVisionModelId = selected.id) }
+                                currentCliEffort = settings.translateVisionCliEffort,
+                                onSelectWithEffort = { selected, effort ->
+                                    vm.updateSettings { it.copy(translateVisionModelId = selected.id, translateVisionCliEffort = effort) }
                                 },
                             )
                         },

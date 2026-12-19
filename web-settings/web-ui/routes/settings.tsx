@@ -23,6 +23,7 @@ const NAV_GROUPS = [
   {
     title: "nav.services",
     items: [
+      { to: "/settings/models", slot: "setting_page_models" },
       { to: "/settings/providers", slot: "setting_page_providers" },
       { to: "/settings/cache-keep-alive", slot: "setting_page_cache_keep_alive" },
       { to: "/settings/skills", slot: "extensions_page_agent_skills" },

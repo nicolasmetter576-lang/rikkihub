@@ -1,3 +1,5 @@
+import { choiceDetails, useCliTitleFailures } from "~/lib/cli-models";
+import { useSettingsStore } from "~/stores/settings";
 import * as React from "react";
 
 import dayjs from "dayjs";
@@ -226,6 +228,7 @@ export interface ConversationSidebarProps {
 }
 
 interface ConversationListRowProps {
+  titleIssue?: string;
   conversation: ConversationListDto;
   isActive: boolean;
   assistants: AssistantProfile[];
@@ -242,6 +245,7 @@ interface ConversationListRowProps {
 const ConversationListRow = React.memo(
   ({
     conversation,
+    titleIssue,
     isActive,
     assistants,
     folders,
@@ -322,6 +326,10 @@ const ConversationListRow = React.memo(
               )}
             </span>
           </SidebarMenuButton>
+          {!conversation.title && !conversation.isGenerating && titleIssue &&
+            <Link className="block truncate px-2 text-xs text-muted-foreground hover:underline" to="/settings/models">
+              {t("cli:unnamed")} · {titleIssue}
+            </Link>}
 
           {hasMenuAction && (
             <>
@@ -929,6 +937,10 @@ export const ConversationSidebar = React.memo(
     const { t, i18n } = useTranslation();
     const { setColorTheme, customThemeCss, setCustomThemeCss } = useTheme();
     const { state: sidebarState, isMobile, setOpenMobile } = useSidebar();
+    const settings = useSettingsStore(state => state.settings);
+    const titleModel = choiceDetails(settings, { modelId: settings?.titleModelId, cliEffort: settings?.titleCliEffort },
+      key => t("cli:" + key, { defaultValue: key }));
+    const runtimeTitleFailures = useCliTitleFailures();
 
     const [pickerOpen, setPickerOpen] = React.useState(false);
     const [assistantQuery, setAssistantQuery] = React.useState("");
@@ -1165,6 +1177,9 @@ export const ConversationSidebar = React.memo(
                     <ConversationListRow
                       key={item.id}
                       conversation={item}
+                      titleIssue={settings?.enableAutoTitle
+                        ? (titleModel.issue ? titleModel.label : runtimeTitleFailures.includes(item.id) ? t("cli:请检查本机 CLI 环境并刷新") : undefined)
+                        : undefined}
                       isActive={item.id === activeId}
                       assistants={assistants}
                       folders={folders}

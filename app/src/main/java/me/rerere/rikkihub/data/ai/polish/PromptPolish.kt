@@ -1,5 +1,11 @@
 package me.rerere.rikkihub.data.ai.polish
 
+import me.rerere.ai.provider.ProviderSetting
+import me.rerere.rikkihub.data.ai.CliSegment
+import me.rerere.rikkihub.data.ai.CliLongText
+import me.rerere.rikkihub.data.ai.LongTextTask
+import me.rerere.rikkihub.data.ai.longTextKey
+import me.rerere.rikkihub.data.datastore.chatEffort
 import me.rerere.rikkihub.data.ai.UsageRecorder
 import me.rerere.rikkihub.data.ai.UsageSource
 import me.rerere.rikkihub.data.ai.UsageTag
@@ -34,6 +40,7 @@ data class PromptPolishConfig(
     val includeContext: Boolean = false,
     val contextMessages: Int = DEFAULT_CONTEXT_MESSAGES,
     val enabled: Boolean = true,
+    val cliEffort: String? = null,
 ) {
     val effectivePrompt: String get() = prompt?.takeIf { it.isNotBlank() } ?: PromptPolish.DEFAULT_PROMPT
 
@@ -94,9 +101,11 @@ object PromptPolish {
      * 拼出发给模型的那条 user 消息。一次替换（输入里出现 `{context}` 等字样不会被再次替换）；
      * 模板缺 `{input}` 时把输入接在末尾，缺 `{context}` 而上下文非空时把上下文放在最前。
      */
-    fun buildPrompt(config: PromptPolishConfig, input: String, context: List<UIMessage>): String {
+    fun buildPrompt(config: PromptPolishConfig, input: String, context: List<UIMessage>): String =
+        buildPrompt(config, input, contextBlock(config, context))
+
+    internal fun buildPrompt(config: PromptPolishConfig, input: String, block: String): String {
         val template = config.effectivePrompt
-        val block = contextBlock(config, context)
         val body = PLACEHOLDER.replace(template) { match ->
             if (match.groupValues[1] == "input") input else block
         }
@@ -110,9 +119,9 @@ object PromptPolish {
         return FENCED.matchEntire(trimmed)?.groupValues?.get(1)?.trim() ?: trimmed
     }
 
-    fun validateInput(input: String) {
+    fun validateInput(input: String, cli: Boolean = false) {
         if (input.isBlank()) throw PromptPolishException(PromptPolishException.Reason.EMPTY_INPUT)
-        if (input.length > MAX_INPUT_CHARS) throw PromptPolishException(PromptPolishException.Reason.INPUT_TOO_LONG)
+        if (!cli && input.length > MAX_INPUT_CHARS) throw PromptPolishException(PromptPolishException.Reason.INPUT_TOO_LONG)
     }
 
     /** 指定的模型（被删了就退回）→ 当前助手的模型 → 全局对话模型。 */
@@ -133,12 +142,39 @@ class PromptPolishHandler(
         input: String,
         context: List<UIMessage> = emptyList(),
         conversationId: Uuid? = null,
+        task: LongTextTask = LongTextTask(),
     ): Flow<String> = flow {
-        PromptPolish.validateInput(input)
         val model = PromptPolish.resolveModel(settings)
             ?: throw PromptPolishException(PromptPolishException.Reason.NO_MODEL)
         val provider = model.findProvider(settings.providers)
             ?: throw PromptPolishException(PromptPolishException.Reason.NO_MODEL)
+        PromptPolish.validateInput(input, provider is ProviderSetting.AntigravityCli)
+        if (provider is ProviderSetting.AntigravityCli) {
+            val params = backgroundTextGenerationParams(model, conversationId, ReasoningLevel.OFF).copy(
+                cliEffort = if (settings.promptPolish.modelId == model.id) settings.promptPolish.cliEffort else settings.chatEffort())
+            val cli = CliLongText.create(providerManager, usageRecorder, UsageTag(UsageSource.POLISH, conversationId = conversationId),
+                provider, params, task, 180_000)
+            val recent = PromptPolish.contextBlock(settings.promptPolish, context)
+            val fixed = PromptPolish.buildPrompt(settings.promptPolish, "", recent)
+            val background = if (recent.isEmpty() || CliLongText.fits(listOf(UIMessage.user(fixed)), "")) recent
+                else cli.background(recent, input, "", false).first
+            val literals = Regex("""(?ms)^[ \t]*(`{3,}|~{3,})[^\r\n]*\r?\n.*?^[ \t]*\1[ \t]*$|`[^`\r\n]+`|“[^”\r\n]+”|(?:[A-Za-z]:)?[/\\][^\s，。]+|\d+(?:\.\d+)?|(?m)^\s*[$>]\s+[^\r\n]+""")
+            val result = cli.run(input, longTextKey(conversationId, fixed), "改写",
+                prompt = { part, done ->
+                    val prompt = PromptPolish.buildPrompt(settings.promptPolish, part.input, background)
+                    listOf(UIMessage.system("仅润色当前段。逐字保留命令、代码、路径、数字、引文和换行。仅供衔接的已改末尾：${done.takeLast(400)}"),
+                        UIMessage.user(prompt))
+                }, decode = { part, output ->
+                    val body = if (CliSegment.fenceLines.containsMatchIn(part.input)) output else PromptPolish.clean(output)
+                    check(literals.findAll(part.input.replace("\r\n", "\n")).map { it.value }.toList() ==
+                        literals.findAll(body.replace("\r\n", "\n")).map { it.value }.toList()) {
+                        "润色改变了受保护的内容，已保留原文"
+                    }
+                    body
+                }, preview = { emit(it) })
+            emit(result)
+            return@flow
+        }
         val handler = usageRecorder.wrapOrSelf(
             providerManager.getProviderByType(provider), UsageTag(UsageSource.POLISH, conversationId = conversationId),
         )
@@ -148,7 +184,9 @@ class PromptPolishHandler(
         handler.streamText(
             providerSetting = provider,
             messages = messages,
-            params = backgroundTextGenerationParams(model, conversationId, ReasoningLevel.OFF),
+            params = backgroundTextGenerationParams(model, conversationId, ReasoningLevel.OFF).copy(
+                cliEffort = if (settings.promptPolish.modelId == model.id) settings.promptPolish.cliEffort else settings.chatEffort(),
+            ),
         ).collect { chunk ->
             messages = chunks.handle(messages, chunk)
             val text = messages.lastOrNull()?.takeIf { it.role == MessageRole.ASSISTANT }?.toText().orEmpty()

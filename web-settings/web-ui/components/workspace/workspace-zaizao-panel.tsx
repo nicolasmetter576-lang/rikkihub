@@ -1,3 +1,8 @@
+import { Checkpoints, LongProgressView, ProgressLabel } from "./long-progress";
+import { chatChoice, isCliModel } from "~/lib/cli-models";
+import { ModelPicker } from "~/components/input/model-list";
+import type { ModelChoice } from "@overlay/types/settings";
+import { ZAIZAO_MAX_SELECTION_CHARS } from "@overlay/lib/zaizao";
 import * as React from "react";
 
 import { ChevronDown, ChevronUp, SendHorizontal, Settings2, Square, X } from "lucide-react";
@@ -41,6 +46,7 @@ const nullState = () => null;
 export interface ZaizaoPanelRequest {
   /** 文件身份（工作区 + 区域 + 路径之类）：会话按它和原文缓存。 */
   fileKey: string;
+  sourceVersion?: string;
   fileName: string;
   /** Reads the current document. */
   getSource: () => string;
@@ -65,7 +71,12 @@ export function WorkspaceZaizaoPanel({
   onPick: (range: { start: number; end: number; original: string }, text: string) => boolean;
 }) {
   const { t } = useTranslation("workspace");
-  const settings = useSettingsStore(s => s.settings?.zaizao);
+  const all = useSettingsStore(s => s.settings);
+  const settings = all?.zaizao;
+  const [choice, setChoice] = React.useState<ModelChoice>({});
+  const [minimized, setMinimized] = React.useState(false);
+  const inherited = settings?.modelId ? settings : chatChoice(all);
+  const cli = isCliModel(all, choice.modelId ?? inherited.modelId);
   const recent = settings?.recentRequirements ?? [];
   const [entry, setEntry] = React.useState<ZaizaoEntry | null>(null);
   const state = React.useSyncExternalStore(entry?.subscribe ?? noSubscribe, entry?.getState ?? nullState, entry?.getState ?? nullState);
@@ -90,6 +101,9 @@ export function WorkspaceZaizaoPanel({
         includeAfter: settings?.includeAfter !== false,
         type: ZAIZAO_TYPES.includes(settings?.defaultType as ZaizaoType) ? settings?.defaultType as ZaizaoType : "MODIFY",
       });
+    setMinimized(false);
+    setChoice({});
+    if (!next.started) next.sourceVersion = request.sourceVersion;
     setEntry(next);
     setOriginalExpanded(false);
     stickToBottom.current = true;
@@ -118,6 +132,10 @@ export function WorkspaceZaizaoPanel({
     return message || t("zaizao.errors.MODEL_ERROR");
   };
 
+  React.useLayoutEffect(() => {
+    if (entry) { entry.choice = choice; entry.cli = cli; }
+  }, [entry, choice, cli]);
+
   const reportSend = (error: ZaizaoSendError | null) => {
     if (error) toast.error(t(`zaizao.errors.${error}`));
   };
@@ -132,7 +150,7 @@ export function WorkspaceZaizaoPanel({
     setExpanding(true);
     try {
       const current = entry.getState();
-      const range = await fetchZaizaoRange({ fileName: current.fileName, source, start: current.liveStart, end: current.liveEnd, expand: kind });
+      const range = await fetchZaizaoRange({ modelId: choice.modelId, fileName: current.fileName, source, start: current.liveStart, end: current.liveEnd, expand: kind });
       if (range.start === current.liveStart && range.end === current.liveEnd) return;
       const latest = entry.getState();
       const next = zaizaoCache.lookup(request.fileKey, source, range.start, range.end) ??
@@ -141,6 +159,7 @@ export function WorkspaceZaizaoPanel({
         });
       if (!next.started && !next.getState().draftText) next.setDraftText(latest.draftText);
       zaizaoCache.remove(entry);
+      if (!next.started) next.sourceVersion = request.sourceVersion;
       setEntry(next);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -161,6 +180,7 @@ export function WorkspaceZaizaoPanel({
 
   const replace = (draft: ZaizaoDraft) => {
     if (!state || !onPick({ start: state.liveStart, end: state.liveEnd, original: state.original }, draft.result)) return;
+    if (entry && draft.taskId) { entry.discard(); zaizaoCache.remove(entry); }
     onClose();
   };
 
@@ -172,18 +192,34 @@ export function WorkspaceZaizaoPanel({
   const base = state ? zaizaoBase(state) : null;
   const started = (state?.rounds.length ?? 0) > 0;
 
+  const tooLong = !cli && !!state && state.original.length > ZAIZAO_MAX_SELECTION_CHARS;
+  const latest = state?.drafts.at(-1)?.progress;
+  if (minimized && request) return <button type="button" className="w-full border-t py-2 text-sm text-primary" onClick={() => setMinimized(false)}>
+    {t("zaizao.title")} {latest && <ProgressLabel progress={latest} />} · {t("cli:expand")}
+  </button>;
   return (
-    <Sheet open={request !== null && state !== null} onOpenChange={open => { if (!open) onClose(); }}>
+    <Sheet open={request !== null && state !== null} onOpenChange={open => { if (!open) {
+      if (state?.drafts.some(d => d.taskId)) setMinimized(true); else onClose();
+    } }}>
       <SheetContent side="bottom" className="flex max-h-[88vh] flex-col gap-0" data-testid="zaizao-panel">
         <div className="mx-auto flex min-h-0 w-full max-w-2xl flex-1 flex-col px-4 pb-3">
           <SheetHeader className="flex-row items-center gap-2 px-0 pr-10 pb-2">
             <SheetTitle className="flex-1">{t("zaizao.title")}</SheetTitle>
+            <ModelPicker label={t("cli:temporary")} choice={choice} onChange={setChoice} inherited={inherited}
+              follow={t("cli:useSettings")} disabled={busy} className="max-w-[60%] border" />
             <Button variant="ghost" size="icon" asChild aria-label={t("zaizao.settings")}>
               <Link to="/settings/zaizao" data-testid="zaizao-open-settings"><Settings2 className="size-4" /></Link>
             </Button>
           </SheetHeader>
           <SheetDescription className="sr-only">{t("zaizao.description")}</SheetDescription>
 
+          {tooLong && <p className="text-xs text-muted-foreground">{t("cli:changeCli")}</p>}
+          {cli && !busy && state?.draftText.trim() && <Checkpoints kind="zaizao"
+            onResume={id => entry && reportSend(entry.send(state.draftText, id))} />}
+          {state?.drafts.some(d => d.taskId) && <button type="button" className="self-end text-xs text-muted-foreground" onClick={() => {
+            if (entry) { entry.discard(); zaizaoCache.remove(entry); }
+            onClose();
+          }}>{t("cli:discard")}</button>}
           {state ? (
             <>
               <ReadingSurface scene="edit" className="rw-writing flex min-h-0 flex-1 flex-col rounded-md">
@@ -289,7 +325,7 @@ export function WorkspaceZaizaoPanel({
                     onKeyDown={event => {
                       if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
                         event.preventDefault();
-                        if (entry && !busy) reportSend(entry.send(entry.getState().draftText));
+                        if (entry && !busy && !tooLong) reportSend(entry.send(entry.getState().draftText));
                       }
                     }}
                   />
@@ -298,7 +334,7 @@ export function WorkspaceZaizaoPanel({
                       <Square className="size-4" />
                     </Button>
                   ) : (
-                    <Button size="icon" aria-label={t("zaizao.send")} data-testid="zaizao-send" disabled={!state.draftText.trim()}
+                    <Button size="icon" aria-label={t("zaizao.send")} data-testid="zaizao-send" disabled={tooLong || !state.draftText.trim()}
                       title={t("zaizao.send_hint")} onClick={() => entry && reportSend(entry.send(entry.getState().draftText))}>
                       <SendHorizontal className="size-4" />
                     </Button>
@@ -408,7 +444,10 @@ function DraftCard({ draft, isBase, busy, errorText, onRetry, onContinue, onCopy
         <span className="flex-1" />
         {pressing ? <span className="text-primary">{t("tuiqiao.release_to_replace")}</span> : null}
       </div>
-      {draft.result ? (
+      {draft.progress && status.kind !== "done" && <div className="px-3">
+        <LongProgressView progress={draft.progress} retry={canRetry ? onRetry : undefined} />
+      </div>}
+      {draft.progress && status.kind !== "done" ? null : draft.result ? (
         // 点按复制、长按替换：屏蔽系统长按菜单与文字选择；键盘 Enter 复制、Shift+Enter 替换。
         <button
           type="button"
@@ -440,7 +479,7 @@ function DraftCard({ draft, isBase, busy, errorText, onRetry, onContinue, onCopy
         {draft.plan ? <Toggle label={t("zaizao.plan")} open={planOpen} onClick={() => setPlanOpen(v => !v)} /> : null}
         {draft.reasoning ? <Toggle label={t("zaizao.thinking")} open={thinkingOpen} onClick={() => setThinkingOpen(v => !v)} /> : null}
         <span className="flex-1" />
-        {canRetry ? (
+        {canRetry && !draft.progress ? (
           <Button variant="ghost" size="sm" className="h-6 px-2 text-xs" data-testid="zaizao-retry" onClick={onRetry}>{t("tuiqiao.retry")}</Button>
         ) : null}
       </div>

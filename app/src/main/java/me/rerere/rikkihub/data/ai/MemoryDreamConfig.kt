@@ -35,6 +35,7 @@ data class MemoryDreamConfig(
     val prompt: String? = null,
     /** 手动「立即做梦」时追加的全库整理要求；空时用默认值 */
     val fullReviewPrompt: String? = null,
+    val cliEffort: String? = null,
 ) {
     val idleDelay: Duration get() = idleMinutes.coerceIn(MIN_IDLE_MINUTES, MAX_IDLE_MINUTES).minutes
 

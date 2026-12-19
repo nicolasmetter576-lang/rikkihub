@@ -260,7 +260,10 @@ class AcpSessionManager internal constructor(
         })
     }
 
+    internal val background = MutableStateFlow(false)
+
     fun onAppBackgroundChanged(inBackground: Boolean) {
+        background.value = inBackground
         synchronized(timerLock) {
             appInBackground = inBackground
             val existing = live
@@ -861,10 +864,15 @@ class AcpSessionManager internal constructor(
                 launch.exposedTargetsOverride.isEmpty() && !launch.mountConversationFolders
             ) { "Freehand 执行检查或挂载配置不完整。" }
         }
-        if (hasAgyProfile && !checkCurlAvailable(launch.workspaceId)) {
+        val modelRequest = launch.agyAgentName == AntigravityCliRuntime.AGENT && launch.usesSharedWorkspace &&
+            !launch.mountConversationFolders && launch.explicitWorkspaceDir != null
+        // The model provider can still serve text with an empty native tool list and a fail-closed guard.
+        if (hasAgyProfile && !modelRequest && !checkCurlAvailable(launch.workspaceId)) {
             throw CliHookDependencyMissingException(agent, CliAgent.INSTALL_CURL_COMMAND)
         }
-        val env = agent.envVars.filter { CliAgent.isAllowedEnvName(it.name) }.associate { it.name to it.value }
+        val env = agent.envVars.filter { CliAgent.isAllowedEnvName(it.name) }
+            .filterNot { modelRequest && it.name == "GEMINI_API_KEY" && it.value.isBlank() }
+            .associate { it.name to it.value }
         val gateId = workspaceRepository.cliHostGateId(launch.workspaceId)
         val handle = workspaceRepository.runtimeGate.createHandle(
             workspaceId = gateId,

@@ -1,5 +1,6 @@
 package me.rerere.rikkihub.ui.components.message
 
+import me.rerere.rikkihub.ui.pages.chat.RefineStatus
 import me.rerere.rikkihub.ui.theme.GlyphIcon
 import me.rerere.rikkihub.ui.theme.Glyphs
 import me.rerere.rikkihub.ui.theme.LocalDarkMode
@@ -357,6 +358,9 @@ fun ChatMessage(
             StewardLettersBadge(letters = stewardLetters)
         }
 
+        qubaguActions?.progress?.takeIf { it.messageId == message.id }?.let {
+            RefineStatus(it, qubaguActions.skip) { qubaguActions.refine(message) }
+        }
         if (qubaguActions != null && qubaguRecords.isNotEmpty() && !loading) {
             QubaguBar(records = qubaguRecords, onClick = { showQubagu = true })
         }

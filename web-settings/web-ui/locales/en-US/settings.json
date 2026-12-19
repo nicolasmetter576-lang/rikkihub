@@ -48,6 +48,7 @@
     "stop": "Stop"
   },
   "nav": {
+    "models": "Default models",
     "title": "Settings",
     "back_to_chat": "Back to chat",
     "assistants": "Assistants",
@@ -514,6 +515,7 @@
     "max": "Max"
   },
   "provider_types": {
+    "antigravity_cli": "Antigravity CLI",
     "openai": "OpenAI",
     "google": "Google",
     "claude": "Claude",

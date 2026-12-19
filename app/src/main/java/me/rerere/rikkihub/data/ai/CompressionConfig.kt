@@ -62,6 +62,7 @@ data class CompressionConfig(
     val maxChunkRequests: Int = DEFAULT_MAX_CHUNK_REQUESTS,
     /** 分段单次压缩请求超时（秒）；null = 跟随全局网络设置 */
     val chunkTimeoutSeconds: Int? = null,
+    val cliEffort: String? = null,
 ) {
     /** 读设置时收进合法范围：手改的设置文件或旧版本的值不会让比例倒挂。 */
     fun normalized(): CompressionConfig {

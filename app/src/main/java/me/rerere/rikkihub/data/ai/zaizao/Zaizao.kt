@@ -35,6 +35,7 @@ data class ZaizaoPrepared(
     val original: String,
     val format: TuiqiaoFormat,
     val messages: List<UIMessage>,
+    val request: ZaizaoRequest? = null,
 )
 
 /** 模型输出拆出的两段：重写的构思（[plan]）和用来替换选区的结果（[result]）。 */
@@ -56,9 +57,9 @@ object Zaizao {
     const val MAX_AVOID = 10
 
     /** 去掉两端空白后的选区；空或超过 [MAX_SELECTION_CHARS] 时抛 [ZaizaoException]。 */
-    fun range(source: String, start: Int, end: Int): IntRange {
+    fun range(source: String, start: Int, end: Int, cli: Boolean = false): IntRange {
         val range = Tuiqiao.normalizeRange(source, start, end) ?: throw ZaizaoException(ZaizaoException.Reason.EMPTY_SELECTION)
-        if (range.last + 1 - range.first > MAX_SELECTION_CHARS) throw ZaizaoException(ZaizaoException.Reason.SELECTION_TOO_LONG)
+        if (!cli && range.last + 1 - range.first > MAX_SELECTION_CHARS) throw ZaizaoException(ZaizaoException.Reason.SELECTION_TOO_LONG)
         return range
     }
 
@@ -84,8 +85,8 @@ object Zaizao {
      * 拼出多轮消息：第一条 user 是文档 + 第一轮，之后每轮是「上一稿的完整回复（assistant）+ 本轮（user）」。
      * [ZaizaoRequest.avoid] 附在最后一条 user 消息里。
      */
-    fun prepare(config: ZaizaoConfig, request: ZaizaoRequest): ZaizaoPrepared {
-        val range = range(request.source, request.start, request.end)
+    fun prepare(config: ZaizaoConfig, request: ZaizaoRequest, cli: Boolean = false): ZaizaoPrepared {
+        val range = range(request.source, request.start, request.end, cli)
         val rounds = request.history.map { it.round } + request.round
         if (rounds.size > MAX_ROUNDS) throw ZaizaoException(ZaizaoException.Reason.TOO_MANY_ROUNDS)
         rounds.forEach { checkRequirement(it.requirement) }
@@ -101,7 +102,7 @@ object Zaizao {
                 add(UIMessage.user(ZaizaoPrompts.followUp(config, format, rounds[index + 1], if (last) avoid else emptyList())))
             }
         }
-        return ZaizaoPrepared(range.first, range.last + 1, context.selection, format, messages)
+        return ZaizaoPrepared(range.first, range.last + 1, context.selection, format, messages, request)
     }
 
     // ---------- 输出解析 ----------

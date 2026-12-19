@@ -17,8 +17,7 @@ private const val TAG = "Qubagu"
  * 生成结束时清理回复（去八股总开关开着时，所有助手）：改存储，改动记录写在文字 part 上（见 [QubaguRecord]）。
  * 流式过程中不动，免得替换词每个 chunk 换一次。排在酒馆正则之后，处理的是正则改写过的文字。
  *
- * 自动模式且开了 AI 精修时，在这一步里同步等模型重写命中的句子，这样正文只变一次；
- * 超时或出错就留着本地规则的结果。
+ * CLI 精修由生成循环在本地结果送出后按整条消息分批处理。
  */
 class QubaguOutputTransformer(
     private val engine: Qubagu,
@@ -42,7 +41,7 @@ class QubaguOutputTransformer(
                     return@map part
                 }
                 if (local.edits.isEmpty()) return@map part
-                val record = if (config.refine && config.mode == QubaguMode.AUTO) refined(ctx, part.text, local) else local
+                val record = if (config.refine && config.mode == QubaguMode.AUTO && !refiner.usesCli(ctx.settings, ctx.model)) refined(ctx, part.text, local) else local
                 part.withQubaguRecord(part.text, record)
             })
         }

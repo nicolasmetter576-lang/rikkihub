@@ -1,3 +1,7 @@
+import { CliQueue, CliRecovery, RefineAnchor, RefineStatus, skipRefine, useCliFeedback } from "~/components/cli-feedback";
+import { chatChoice, choiceDetails, isCliModel } from "~/lib/cli-models";
+import { sendRecovery, type RefineProgress } from "~/lib/cli-recovery";
+import { saveModelSlot } from "~/components/input/cli-catalog";
 import { diceResultsOfParts } from "@overlay/lib/dice";
 import { requestWorkspaceEditorLeave } from "@overlay/components/workspace/use-workspace-editor-session";
 import * as React from "react";
@@ -510,6 +514,7 @@ function useDraftInputController({
   currentAssistantId,
   expectedCliAgentId,
   expectedFreehand,
+  pureText,
   onCliConflict,
   homeDraftId,
   editKey,
@@ -524,6 +529,7 @@ function useDraftInputController({
   currentAssistantId: string | null;
   expectedCliAgentId: string;
   expectedFreehand: boolean;
+  pureText: boolean;
   onCliConflict: () => void;
   homeDraftId: string;
   editKey?: string;
@@ -601,7 +607,9 @@ function useDraftInputController({
       const conversationId = activeId ?? uuidv4();
       protectSubmittedUploads(parts);
       source.sends++;
-      await api.post<{ status: string }>(`conversations/${conversationId}/messages`, {
+      const recovery = sendRecovery(pureText, answer, previewToken, expectedCliAgentId, expectedFreehand);
+      await api.post<{ status: string }>(`conversations/${conversationId}/${recovery ? "cli/" : ""}messages`, {
+        ...recovery,
         parts,
         answer,
         previewToken,
@@ -661,6 +669,7 @@ function useDraftInputController({
       editKey,
       expectedCliAgentId,
       expectedFreehand,
+      pureText,
       onCliConflict,
       folderId,
       navigate,
@@ -1275,6 +1284,7 @@ const ConversationTimeline = React.memo(
     detailLoading,
     detailError,
     selectedNodeMessages,
+    refine,
     isGenerating,
     replyMessageId,
     revisionBusy,
@@ -1302,6 +1312,7 @@ const ConversationTimeline = React.memo(
     detailLoading: boolean;
     detailError: string | null;
     selectedNodeMessages: SelectedNodeMessage[];
+    refine: RefineProgress | null;
     isGenerating: boolean;
     replyMessageId?: string | null;
     revisionBusy: boolean;
@@ -1454,6 +1465,7 @@ const ConversationTimeline = React.memo(
                       onToolApproval={onToolApproval}
                     />
                   </PreviewMessageContext>
+                  {refine?.messageId === message.id && <RefineStatus progress={refine} id={activeId} />}
                   {message.role === "ASSISTANT" && <>
                     <CompanionRevisionLabel key={message.id} node={node} generatingId={isGenerating ? replyMessageId : null}
                       busy={isGenerating || revisionBusy} pending={awaitingApproval} onSelect={onSelectBranch} />
@@ -1479,6 +1491,8 @@ const ConversationTimeline = React.memo(
         </ConversationContent>
 
         {visible && activeId && <ReadingPosition id={activeId} />}
+        {visible && refine && <RefineAnchor key={refine.messageId} messageId={getConversationMessageAnchorId(refine.messageId)}
+          version={selectedNodeMessages.find(({ message }) => message.id === refine.messageId)?.message} />}
         {canQuickJump ? (
           <ConversationQuickJump
             items={selectedNodeMessages.map(({ message }) => ({
@@ -1790,6 +1804,22 @@ function ConversationsPageInner() {
     [assistants, detail?.assistantId],
   );
   const isCliSession = Boolean(detail?.cliSession);
+  const cliFeedback = useCliFeedback(activeId && detail?.id === activeId && !isCliSession ? activeId : null);
+  const refine = cliFeedback.progress;
+  const refining = !!refine && refine.active !== false;
+  const choice = chatChoice(settings, conversationAssistant ?? currentAssistant ?? undefined);
+  const selected = choiceDetails(settings, choice, key => t("cli:" + key, { defaultValue: key }));
+  const [pureModels, setPureModels] = React.useState<Record<string, string>>({});
+  const pureText = !!activeId && !!choice.modelId && !isCliSession && !!selected.cli &&
+    !selected.info?.toolHandoff && pureModels[activeId] === choice.modelId;
+  React.useEffect(() => {
+    if (activeId && detail?.id === activeId && settings && pureModels[activeId] && !pureText) {
+      setPureModels(state => { const next = { ...state }; delete next[activeId]; return next; });
+    }
+  }, [activeId, detail?.id, settings, pureModels, pureText]);
+  const retryMessageId = [...selectedNodeMessages].reverse().find(({ message }) =>
+    message.role === "USER" && !message.isContextCheckpoint)?.message.id;
+  const localQueue = !!selected.cli || isCliModel(settings, settings?.ocrModelId) || isCliModel(settings, settings?.qubagu?.refineModelId);
   const isNewChat = isHomeRoute && !activeId;
   const queryClient = useQueryClient();
   const homeDefault = isNewChat ? currentAssistant?.defaultCliAgentId : null;
@@ -2035,6 +2065,7 @@ function ConversationsPageInner() {
     currentAssistantId,
     expectedCliAgentId: effectiveAgent ?? "",
     expectedFreehand: effectiveFreehand,
+    pureText,
     onCliConflict: handleCliConflict,
     homeDraftId,
     editKey: editingSession?.key,
@@ -2171,11 +2202,12 @@ function ConversationsPageInner() {
         toast.info(t("conversations.compress.wait"));
         return;
       }
-      await api.post<{ status: string }>(`conversations/${activeId}/regenerate`, {
+      await api.post<{ status: string }>(`conversations/${activeId}/${pureText ? "cli/" : ""}regenerate`, {
         messageId,
+        ...(pureText && { pureTextWithoutTools: true }),
       });
     },
-    [activeId, compressRunning, t],
+    [activeId, compressRunning, pureText, t],
   );
 
   const handleRerollDice = React.useCallback(
@@ -2658,6 +2690,7 @@ function ConversationsPageInner() {
 
   const handleStop = async () => {
     if (!activeId) return;
+    if (refining) return skipRefine(activeId);
     if (work.main) return work.control(work.main, "STOP");
     if (work.here.some(task => task.role === "main" && task.status === "RUNNING")) {
       work.open("current");
@@ -3038,6 +3071,7 @@ function ConversationsPageInner() {
                 detailLoading={detailLoading}
                 detailError={detailError}
                 selectedNodeMessages={selectedNodeMessages}
+                refine={refine}
                 isGenerating={!syncing && (detail?.isGenerating ?? false)}
                 replyMessageId={detail?.replyMessageId}
                 revisionBusy={syncing || compressRunning}
@@ -3091,7 +3125,7 @@ function ConversationsPageInner() {
           <ConversationNotices
             compressState={compressState}
             compressFailure={compressFailure}
-            generationErrors={generationErrors}
+            generationErrors={generationErrors.filter(e => !retryMessageId || !cliFeedback.errors.some(cli => cli.id === e.id))}
             sizeInfo={sizeInfo}
             sizeWarningDismissed={sizeWarningDismissedFor === activeId}
             isCliSession={isCliSession}
@@ -3108,6 +3142,22 @@ function ConversationsPageInner() {
             onNewConversation={handleCreateConversation}
           />
         ) : null}
+        {activeId && detail?.id === activeId && !isCliSession && <>
+          {localQueue && detail.isGenerating && !refining && <CliQueue key={activeId} id={activeId} />}
+          {retryMessageId && cliFeedback.errors.map(error => <CliRecovery key={error.id} id={activeId}
+            messageId={retryMessageId} assistantId={detail.assistantId} choice={choice} pure={pureText}
+            error={error} busy={detail.isGenerating || compressRunning || syncing}
+            onPure={() => { if (choice.modelId) setPureModels(state => ({ ...state, [activeId]: choice.modelId! })); }}
+            onDismiss={() => handleDismissGenerationError(error.id)} />)}
+          {selected.issue === "effortMissing" && generationErrors.some(e => e.affectsReply !== false) && retryMessageId &&
+            <button type="button" className="mx-auto text-sm text-primary" disabled={detail.isGenerating}
+              onClick={async () => {
+                try {
+                  await saveModelSlot("assistant", { modelId: choice.modelId }, detail.assistantId);
+                  await handleRegenerate(retryMessageId);
+                } catch (error) { toast.error(extractErrorMessage(error, t("cli:retry"))); }
+              }}>{t("cli:resetRetry")}</button>}
+        </>}
         {activeId && !isNewChat && isCreatorConversation(detail?.assistantId) ? (
           <div className="flex justify-end pb-1">
             <CreatorProposalsButton conversationId={activeId} />
@@ -3176,7 +3226,8 @@ function ConversationsPageInner() {
           onCliCompact={compactCli}
           draftKey={draftKey}
           ready={draftKey !== null}
-          isGenerating={detail?.isGenerating ?? false}
+          isGenerating={!!detail?.isGenerating || refining}
+          pureText={pureText}
           cacheWarm={cacheWarm}
           disabled={syncing || changing || (Boolean(editingSession) && staleActionBusy)}
           onValueChange={handleInputTextChange}
@@ -3195,7 +3246,7 @@ function ConversationsPageInner() {
             send: companion.sendDraft,
           } : undefined}
           onStop={activeId ? handleStop : undefined}
-          stopTree={work.main?.actions.includes("STOP_TREE") ? {
+          stopTree={!refining && work.main?.actions.includes("STOP_TREE") ? {
             key: `${work.main.id}/${work.main.attempt}`,
             preview: () => void work.inspectTree(work.main!),
           } : undefined}
@@ -3536,7 +3587,7 @@ function ConversationsPageInner() {
     : homeCliAgent ? (effectiveFreehand ? "Antigravity · Freehand" : resolveCliAgentName(homeCliAgent, settings?.customCliAgents)) : null;
   const modelLabel =
     !effectiveAgent && !resolvingCli && currentModel && currentProvider
-      ? `${getAssistantDisplayName(currentAssistant?.name)} / ${getModelDisplayName(currentModel.displayName, currentModel.modelId)} (${currentProvider.name})`
+      ? `${getAssistantDisplayName(currentAssistant?.name)} / ${selected.cli ? selected.label : getModelDisplayName(currentModel.displayName, currentModel.modelId)} (${currentProvider.name})`
       : null;
   const headerSubtitle = cliSummary ?? modelLabel;
   const draftTitle = useChatInputStore(state => state.drafts[homeDraftId]?.title);

@@ -1,5 +1,12 @@
 package me.rerere.rikkihub.ui.pages.translator
 
+import me.rerere.rikkihub.ui.components.ai.LongTextActions
+import me.rerere.rikkihub.ui.components.ai.PendingLongText
+import me.rerere.rikkihub.ui.components.ai.cliFor
+import me.rerere.rikkihub.ui.components.ai.translationOwner
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.material3.TextButton
+import me.rerere.rikkihub.ui.components.ai.selectionLabel
 import me.rerere.rikkihub.ui.components.ui.inputSurface
 import me.rerere.rikkihub.ui.theme.composerSurface
 import me.rerere.rikkihub.ui.theme.TitleGlyph
@@ -102,8 +109,14 @@ fun TranslatorPage(vm: TranslatorVM = koinViewModel()) {
     val model = remember(settings.providers, settings.translateModeId) { settings.translationModel() }
     val picker = rememberModelListState(settings.translateModeId, settings.providers, ModelType.CHAT, Model::supportsTextTranslation)
     val emptyResult by vm.emptyResult.collectAsStateWithLifecycle()
-    ModelListSheet(state = picker, onSelect = { selected ->
-        vm.updateSettings { latest -> latest.copy(translateModeId = selected.id) }
+    val longText = vm.longText
+    val owner = remember(inputText, settings.translateModeId, settings.translateCliEffort, settings.translatePrompt,
+        settings.translateTargetLanguage, settings.providers) {
+        if (inputText.isBlank() || settings.providers.cliFor(settings.translateModeId) == null) null
+        else settings.translationOwner("translator", inputText, settings.translateTargetLanguage)
+    }
+    ModelListSheet(state = picker, currentCliEffort = settings.translateCliEffort, onSelectWithEffort = { selected, effort ->
+        vm.updateSettings { latest -> latest.copy(translateModeId = selected.id, translateCliEffort = effort) }
     })
     val history = vm.history.collectAsLazyPagingItems()
     val clipboard = LocalClipboard.current
@@ -134,6 +147,16 @@ fun TranslatorPage(vm: TranslatorVM = koinViewModel()) {
         val wide = maxWidth >= 840.dp && maxHeight >= 440.dp
 
         fun LazyListScope.result() {
+            if (longText == null && owner != null) item(key = "checkpoint") {
+                PendingLongText(owner) { vm.translate(it.taskId) }
+            }
+            longText?.progress?.let { progress ->
+                item(key = "cli-progress") {
+                    LongTextActions(progress, if (!translating && owner == longText.owner) {
+                        { vm.translate(progress.taskId) }
+                    } else null)
+                }
+            }
             if (translating) item(key = "progress") {
                 LoadingTrack(Modifier.padding(8.dp).fillMaxWidth())
             }
@@ -157,7 +180,7 @@ fun TranslatorPage(vm: TranslatorVM = koinViewModel()) {
                             GlyphIcon(Glyphs.Copy, null, size = 18.dp)
                             Text(stringResource(R.string.copy), modifier = Modifier.padding(start = 4.dp))
                         }
-                        OutlinedButton(onClick = vm::useResultAsInput, shape = MaterialTheme.shapes.medium) {
+                        OutlinedButton(enabled = !translating && longText == null, onClick = vm::useResultAsInput, shape = MaterialTheme.shapes.medium) {
                             Icon(HugeIcons.ArrowDataTransferVertical, null)
                             Text(
                                 stringResource(R.string.translator_page_use_as_input),
@@ -188,7 +211,12 @@ fun TranslatorPage(vm: TranslatorVM = koinViewModel()) {
                                     Text(stringResource(R.string.translator_page_paste))
                                 }
                             } else {
-                                IconButton(onClick = picker::open) {
+                                if (model != null && settings.providers.cliFor(model.id) != null) {
+                                    TextButton(onClick = picker::open, modifier = Modifier.widthIn(max = 176.dp)) {
+                                        Text(model.selectionLabel(settings.providers, settings.translateCliEffort),
+                                            maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    }
+                                } else IconButton(onClick = picker::open) {
                                     if (model == null) TitleGlyph(Glyphs.Translate, stringResource(R.string.model_list_select_model))
                                     else AutoAIIcon(model.modelId, Modifier.size(28.dp), color = Color.Transparent)
                                 }
@@ -230,7 +258,7 @@ fun TranslatorPage(vm: TranslatorVM = koinViewModel()) {
                             if (model == null) GlyphIcon(Glyphs.Translate, null)
                             else AutoAIIcon(model.modelId, Modifier.size(24.dp), color = Color.Transparent)
                             Text(
-                                text = model?.let { it.displayName.ifBlank { it.modelId } }
+                                text = model?.selectionLabel(settings.providers, settings.translateCliEffort)
                                     ?: stringResource(R.string.model_list_select_model),
                                 modifier = Modifier.weight(1f),
                                 maxLines = 1,

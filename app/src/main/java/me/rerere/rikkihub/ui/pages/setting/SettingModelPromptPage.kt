@@ -1,5 +1,7 @@
 package me.rerere.rikkihub.ui.pages.setting
 
+import me.rerere.rikkihub.ui.components.ai.cliFor
+import me.rerere.rikkihub.ui.components.ai.CliParameters
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -53,6 +55,11 @@ internal fun PromptSettingsPage(settings: Settings, vm: SettingVM, contentPaddin
                 onPromptChange = { vm.updateSettings { latest -> latest.copy(translatePrompt = it) } },
                 onResetPrompt = { vm.updateSettings { latest -> latest.copy(translatePrompt = DEFAULT_TRANSLATION_PROMPT) } },
                 defaultPrompt = DEFAULT_TRANSLATION_PROMPT,
+                cliControls = settings.providers.cliFor(settings.translateModeId)?.let { provider ->
+                    { CliParameters(provider, settings.translateModeId, settings.translateCliEffort) { effort ->
+                        vm.updateSettings { it.copy(translateCliEffort = effort) }
+                    } }
+                },
                 reasoningLevel = ReasoningLevel.fromBudgetTokens(settings.translateThinkingBudget),
                 onUpdateReasoningLevel = { vm.updateSettings { latest -> latest.copy(translateThinkingBudget = it.budgetTokens) } },
             )
@@ -109,6 +116,7 @@ internal fun PromptSettingItem(
     onResetPrompt: () -> Unit,
     /** What the field shows after Reset. */
     defaultPrompt: String,
+    cliControls: (@Composable () -> Unit)? = null,
     reasoningLevel: ReasoningLevel? = null,
     onUpdateReasoningLevel: ((ReasoningLevel) -> Unit)? = null,
 ) {
@@ -126,7 +134,9 @@ internal fun PromptSettingItem(
                 )
             },
         )
-        if (reasoningLevel != null && onUpdateReasoningLevel != null) {
+        if (cliControls != null) {
+            item(headlineContent = cliControls)
+        } else if (reasoningLevel != null && onUpdateReasoningLevel != null) {
             item(
                 headlineContent = { Text(stringResource(R.string.assistant_page_thinking_budget)) },
                 trailingContent = {

@@ -1,3 +1,4 @@
+import { ModelPicker } from "./input/model-list";
 import * as React from "react";
 import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import { ArrowUp, History, Keyboard, LoaderCircle, Plus, SlidersHorizontal, X } from "lucide-react";
@@ -95,6 +96,7 @@ export function CreatorSkillProvider({ children, conversation, onLegacy }: {
   const last = conversation?.messages.at(-1);
   const branch = conversation ? `${conversation.generation ?? 0}:${last?.id ?? ""}:${last?.messages[last.selectIndex]?.id ?? ""}` : "";
   const modelId = assistant?.chatModelId ?? settings?.chatModelId ?? "";
+  const cliEffort = assistant?.chatModelId ? assistant.chatCliEffort : settings?.chatCliEffort;
   const records = React.useMemo(() => [...(status?.records ?? [])].sort((a,b) => b.updatedAt - a.updatedAt), [status]);
   const belongs = (item: CreatorDraft | CreatorSkillStatus["records"][number]) =>
     item.conversationId === conversationId && item.branch === branch && item.assistantId === assistantId;
@@ -122,13 +124,13 @@ export function CreatorSkillProvider({ children, conversation, onLegacy }: {
       } else {
         const id = createId();
         setEntry({ id, draft: {
-          id, assistantId, conversationId, branch, targetId, modelId,
+          id, assistantId, conversationId, branch, targetId, modelId, cliEffort,
           prompt: "", quote: launch.quote ?? "",
         } });
       }
     }
     setVisible(true);
-  }, [status, isError, recent, local, refetch, assistantId, targetId, conversationId, branch, modelId]);
+  }, [status, isError, recent, local, refetch, assistantId, targetId, conversationId, branch, modelId, cliEffort]);
 
   const openRef = React.useRef(open);
   React.useLayoutEffect(() => { openRef.current = open; }, [open]);
@@ -288,8 +290,8 @@ function RecordList({ status, records, unsaved, onLegacy, onSelect, onLeave }: {
   );
 }
 function editFields(record: CreatorRecord): CreatorDraft {
-  const { id, assistantId, conversationId, branch, targetId, modelId, prompt, quote } = record;
-  return { id, assistantId, conversationId, branch, targetId, modelId, prompt, quote };
+  const { id, assistantId, conversationId, branch, targetId, modelId, cliEffort, prompt, quote } = record;
+  return { id, assistantId, conversationId, branch, targetId, modelId, cliEffort, prompt, quote };
 }
 
 function Session({ entry, enabled, latest, remember, onHistory, onNew, onRefresh }: {
@@ -419,7 +421,7 @@ function Session({ entry, enabled, latest, remember, onHistory, onNew, onRefresh
       });
       if (action === "refresh" && pending.current && (!next ||
         next.prompt !== pending.current.prompt || next.quote !== pending.current.quote ||
-        next.modelId !== pending.current.modelId || next.targetId !== pending.current.targetId)) {
+        next.modelId !== pending.current.modelId || (next.cliEffort ?? null) !== (pending.current.cliEffort ?? null) || next.targetId !== pending.current.targetId)) {
         onRefresh();
         setError(t("creator_skill.unsaved"));
         return;
@@ -522,12 +524,9 @@ function Session({ entry, enabled, latest, remember, onHistory, onNew, onRefresh
               {!targets.some(a => a.id === draft.targetId) && <option value={draft.targetId} disabled>{t("creator_skill.targetMissing")}</option>}
               {targets.map(a => <option key={a.id} value={a.id}>{labelFor(a.id)}</option>)}
             </select>
-            <select className="h-9 min-w-0 truncate rounded-md border bg-background px-1"
-              aria-label={t("creator_skill.recipient")} value={draft.modelId} disabled={!!busy}
-              onChange={event => edit({ ...draft, modelId: event.target.value })}>
-              {!canSendModel && <option value={draft.modelId} disabled>{t("creator_skill.modelMissing")}</option>}
-              {modelOptions.map(m => <option key={m.id} value={m.id}>{m.label}</option>)}
-            </select>
+            <ModelPicker label={t("creator_skill.recipient")} choice={draft} need="tools" className="h-9 border"
+              disabled={!!busy} allow={m => modelOptions.some(o => o.id === m.id)}
+              onChange={({ modelId, cliEffort }) => edit({ ...draft, modelId: modelId!, cliEffort })} />
           </div>
           {!canSendModel && <p className="text-xs text-muted-foreground">{t("creator_skill.needTools")} <Link className="text-primary" to="/settings/providers">{t("creator_skill.providers")}</Link></p>}
           <Textarea ref={input} autoFocus={!saved} aria-label={t("creator_skill.prompt")} placeholder={t("creator_skill.example")}

@@ -1,5 +1,8 @@
 package me.rerere.rikkihub.ui.pages.setting
 
+import me.rerere.rikkihub.ui.components.ai.selectionLabel
+import me.rerere.rikkihub.data.datastore.chatEffort
+import me.rerere.rikkihub.data.datastore.getCurrentChatModel
 import me.rerere.rikkihub.ui.theme.LocalFinishes
 import me.rerere.rikkihub.ui.components.ui.rememberSettingSearchListState
 import me.rerere.rikkihub.ui.theme.AppSpacing
@@ -96,7 +99,7 @@ fun SettingTuiqiaoPage(vm: SettingVM = koinViewModel()) {
             contentPadding = contentPadding + PaddingValues(8.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            item("candidates") { TuiqiaoCandidateSettings(config, vm::updateTuiqiao) }
+            item("candidates") { TuiqiaoCandidateSettings(settings, vm::updateTuiqiao) }
             item("roles") { TuiqiaoRoleSettings(settings, vm::updateTuiqiao, onEdit = { editing = it }) }
             item("prompts") {
                 Column(Modifier.padding(horizontal = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -148,11 +151,25 @@ private fun SectionTitle(text: String) {
 }
 
 @Composable
-private fun TuiqiaoCandidateSettings(config: TuiqiaoConfig, update: ((TuiqiaoConfig) -> TuiqiaoConfig) -> Unit) {
+private fun TuiqiaoCandidateSettings(settings: Settings, update: ((TuiqiaoConfig) -> TuiqiaoConfig) -> Unit) {
+    val config = settings.tuiqiao
     CardGroup(
         modifier = Modifier.padding(horizontal = AppSpacing.xxs),
         title = { Text(stringResource(R.string.tuiqiao_config_section_candidates)) },
     ) {
+        item(
+            headlineContent = { Text(stringResource(R.string.setting_page_default_model)) },
+            trailingContent = {
+                ModelSelector(
+                    modelId = config.defaultModelId, providers = settings.providers, type = ModelType.CHAT,
+                    allowClear = true, currentCliEffort = config.defaultCliEffort,
+                    onClear = { update { it.copy(defaultModelId = null, defaultCliEffort = null) } },
+                    onSelectWithEffort = { model, effort ->
+                        update { it.copy(defaultModelId = model.id, defaultCliEffort = effort) }
+                    },
+                )
+            },
+        )
         item(
             headlineContent = { Text(stringResource(R.string.tuiqiao_settings_count)) },
             supportingContent = {
@@ -236,9 +253,17 @@ private fun TuiqiaoRoleSettings(
                                 val modes = TuiqiaoMode.entries.filter { it in role.modes }.map { stringResource(it.labelRes) }
                                 val model = role.modelId?.let { settings.findModelById(it) }
                                 val missing = role.modelId != null && model == null
+                                val route = when {
+                                    role.modelId != null -> model?.selectionLabel(settings.providers, role.cliEffort)
+                                    config.defaultModelId != null -> settings.findModelById(config.defaultModelId)?.let {
+                                        stringResource(R.string.agy_follow_default, it.selectionLabel(settings.providers, config.defaultCliEffort))
+                                    }
+                                    else -> settings.getCurrentChatModel()?.let {
+                                        stringResource(R.string.agy_follow_chat, it.selectionLabel(settings.providers, settings.chatEffort()))
+                                    }
+                                }
                                 Text(
-                                    (modes + (model?.displayName?.ifBlank { model.modelId }
-                                        ?: stringResource(R.string.tuiqiao_config_role_model_assistant))).joinToString(" · "),
+                                    (modes + (route ?: stringResource(R.string.tuiqiao_config_role_model_missing))).joinToString(" · "),
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     maxLines = 1, overflow = TextOverflow.Ellipsis,
@@ -388,7 +413,10 @@ private fun TuiqiaoRoleEditor(
                 providers = settings.providers,
                 type = ModelType.CHAT,
                 allowClear = true,
-                onSelect = { model -> draft = draft.copy(modelId = model.takeIf { it.modelId.isNotBlank() }?.id) },
+                currentCliEffort = draft.cliEffort,
+                onSelectWithEffort = { model, effort ->
+                    draft = draft.copy(modelId = model.takeIf { it.modelId.isNotBlank() }?.id, cliEffort = effort)
+                },
             )
             val missing = draft.modelId != null && settings.findModelById(draft.modelId) == null
             Text(

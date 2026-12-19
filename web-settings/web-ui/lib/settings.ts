@@ -30,6 +30,7 @@ export const DEFAULT_ASSISTANTS_IDS = [
 ] as const;
 
 export const BUILTIN_PROVIDER_IDS = [
+  "85a25e1e-8035-49fb-a51d-23bc9ecbcac0",
   "1eeea727-9ee5-4cae-93e6-6fb01a4d051e",
   "1bb82342-e351-4b1d-8b14-ff36b5a5db54",
   "7ce7e322-b995-4b0c-9d48-42e08dcfcdda",
@@ -142,6 +143,7 @@ export function getProviderType(provider: { type?: string } | null | undefined):
     case "siwc":
     case "codex":
     case "devin":
+    case "antigravity_cli":
     case "antigravity":
       return provider.type;
     default:

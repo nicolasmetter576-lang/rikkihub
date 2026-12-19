@@ -21,6 +21,12 @@ import kotlin.uuid.Uuid
 /** The chat page's + menu prompt tile: each request changes one field of one assistant. */
 fun Route.assistantQuickConfigRoutes(settingsStore: SettingsStore) {
     route("/assistants") {
+        put("/{id}/model") {
+            val id = call.parameters["id"].toUuid("assistantId")
+            val body = call.receive<JsonObject>()
+            settingsStore.update { it.withCliSlot("assistant", id.toString(), body) }
+            call.respond(HttpStatusCode.NoContent)
+        }
         // Chat-page prompt tile: switches one entry of the assistant's prompt layout, on the latest stored assistant.
         put("/{id}/prompt-entries/{identifier}") {
             val id = call.parameters["id"].toUuid("assistantId")

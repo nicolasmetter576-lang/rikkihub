@@ -26,6 +26,7 @@ data class ZaizaoConfig(
     val incrementPrompt: String? = null,
     val rewritePrompt: String? = null,
     val recentRequirements: List<String> = emptyList(),
+    val cliEffort: String? = null,
 ) {
     val effectiveTemperature: Float? get() = temperature?.takeIf { it.isFinite() }?.coerceIn(MIN_TEMPERATURE, MAX_TEMPERATURE)
     val effectiveTopP: Float? get() = topP?.takeIf { it.isFinite() }?.coerceIn(MIN_TOP_P, MAX_TOP_P)

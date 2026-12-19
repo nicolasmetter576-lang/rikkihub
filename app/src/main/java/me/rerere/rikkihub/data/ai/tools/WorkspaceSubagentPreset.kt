@@ -71,6 +71,7 @@ data class WorkspaceSubagentPreset(
     val builtinKind: SpecialistBuiltinKind? = null,
     val legacyWorkspaceAccess: Boolean = false,
     @EncodeDefault(EncodeDefault.Mode.NEVER) val promptSections: List<PromptSection> = emptyList(),
+    val cliEffort: String? = null,
 ) {
     @Serializable
     data class PromptSection(val title: String, val content: String, val enabled: Boolean)
@@ -134,7 +135,7 @@ object WorkspaceSubagentPresets {
     const val DEFAULT_AGENT = "default"
     private val keyPattern = Regex("[a-z][a-z0-9_-]{0,31}")
     private val storageFields = setOf("id", "key", "name", "description", "systemPrompt", "promptSections", "enabled",
-        "modelSelection", "modelId", "generationConfig", "acceptContext", "maxSteps", "sortOrder",
+        "modelSelection", "modelId", "cliEffort", "generationConfig", "acceptContext", "maxSteps", "sortOrder",
         "version", "executionRevision", "libraryPresetId", "category", "capabilities", "builtinKind", "legacyWorkspaceAccess")
     private val generationFields = setOf("temperature", "topP", "maxTokens", "reasoningLevel")
 
@@ -143,6 +144,9 @@ object WorkspaceSubagentPresets {
         name = preset.name.trim(),
         description = preset.description.trim(),
         modelId = preset.modelId?.trim()?.takeIf(String::isNotEmpty),
+        cliEffort = if (preset.modelSelection == SubagentPresetModelSelection.FIXED) {
+            preset.cliEffort?.trim()?.takeIf(String::isNotEmpty)
+        } else null,
         legacyWorkspaceAccess = preset.legacyWorkspaceAccess && preset.capabilities == SpecialistPresets.fullWorkspace,
     )
 
@@ -160,6 +164,7 @@ object WorkspaceSubagentPresets {
     )
 
     fun mergeLegacyEdit(current: WorkspaceSubagentPreset, edit: WorkspaceSubagentPreset) = edit.copy(
+        cliEffort = edit.cliEffort ?: current.cliEffort?.takeIf { current.modelId == edit.modelId },
         libraryPresetId = current.libraryPresetId,
         category = current.category,
         capabilities = current.capabilities,

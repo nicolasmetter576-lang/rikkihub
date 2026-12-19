@@ -101,6 +101,34 @@ class ModelListCollapseTest {
         assertEquals(4, project().selectedIndex(m3.id))
     }
 
+    @Test fun `initial scroll starts at the header for the first model of each expanded provider`() {
+        val projection = project()
+        assertEquals(0, projection.initialScrollIndex(projection.selectedIndex(m1.id)))
+        assertEquals(3, projection.initialScrollIndex(projection.selectedIndex(m3.id)))
+    }
+
+    @Test fun `initial scroll leaves one model above the second selection`() {
+        val projection = project()
+        assertEquals(1, projection.initialScrollIndex(projection.selectedIndex(m2.id)))
+    }
+
+    @Test fun `initial scroll keeps a collapsed provider header in place`() {
+        val projection = project(setOf(b))
+        assertEquals(3, projection.initialScrollIndex(projection.selectedIndex(m3.id)))
+    }
+
+    @Test fun `initial scroll starts at the favorites header even with a prefix`() {
+        val projection = project(favorites = listOf(m3.id), prefix = 1)
+        assertEquals(1, projection.initialScrollIndex(projection.selectedIndex(m3.id)))
+        assertEquals(3, projection.initialScrollIndex(projection.selectedIndex(m1.id)))
+    }
+
+    @Test fun `initial scroll stays at the top without a matching selection`() {
+        val projection = project(prefix = 1)
+        assertEquals(0, projection.initialScrollIndex(projection.selectedIndex(null)))
+        assertEquals(0, projection.initialScrollIndex(projection.selectedIndex(Uuid.random())))
+    }
+
     @Test fun `favorite selection precedes collapsed provider selection`() {
         val projection = project(setOf(a), favorites = listOf(m3.id, m2.id))
         assertEquals(1, projection.selectedIndex(m3.id))

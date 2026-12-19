@@ -1,5 +1,7 @@
 package me.rerere.rikkihub.ui.pages.chat
 
+import me.rerere.rikkihub.data.datastore.acceptsSavedSelection
+import me.rerere.rikkihub.ui.components.ai.selectionLabel
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -440,12 +442,12 @@ internal fun CollaborationSheet(
                 if (mode != CollaborationMode.SOLO) {
                     val fixed = config.stewardModelId
                     val model = fixed?.let(Uuid::parseOrNull)?.let { settings.findModelById(it) }
-                    SubagentModelRow(stringResource(R.string.collab_model), fixed, editable, requireTools = true) {
-                        save(config.copy(stewardModelId = it))
+                    SubagentModelRow(stringResource(R.string.collab_model), fixed, editable, true, config.stewardCliEffort) { id, effort ->
+                        save(config.copy(stewardModelId = id, stewardCliEffort = effort))
                     }
                     val invalid = fixed != null && (model == null || !isToolCapableChatModel(model) ||
-                        model.findProvider(settings.providers, false)?.enabled != true ||
-                        model.findProvider(settings.providers)?.enabled != true)
+                        !model.findProvider(settings.providers, false).acceptsSavedSelection ||
+                        !model.findProvider(settings.providers).acceptsSavedSelection)
                     val modelProblem = reasons["companion"] ?: reasons["agy"] ?: (backend as? CompanionEngine.StewardBackend.Unavailable)?.reason
                     if (invalid || !missingFusion && modelProblem != null && presets != null) {
                         RepairRow(modelProblem ?: stringResource(R.string.collab_status_role_model), editable) {
@@ -618,22 +620,22 @@ internal fun CollaborationSheet(
 }
 
 @Composable
-internal fun SubagentModelRow(label: String, id: String?, editable: Boolean, requireTools: Boolean, select: (String?) -> Unit) {
+internal fun SubagentModelRow(label: String, id: String?, editable: Boolean, requireTools: Boolean, effort: String?, select: (String?, String?) -> Unit) {
     val providers = LocalSettings.current.providers
     val picker = rememberModelListState(id?.let(Uuid::parseOrNull), providers, ModelType.CHAT) { model, provider ->
         provider.enabled && (!requireTools || isToolCapableChatModel(model)) && model.findProvider(providers)?.enabled == true
     }
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         Row(Modifier.weight(1f)) {
-            ActionRow(label, picker.currentModel?.displayName ?: stringResource(
+            ActionRow(label, picker.currentModel?.selectionLabel(providers, effort) ?: stringResource(
                 if (id == null) R.string.collab_follow_model else R.string.collab_status_role_model
             ), editable, picker::open)
         }
         if (id != null) {
-            TextButton(enabled = editable, onClick = { select(null) }) { Text(stringResource(R.string.dispatch_restore)) }
+            TextButton(enabled = editable, onClick = { select(null, null) }) { Text(stringResource(R.string.dispatch_restore)) }
         }
     }
-    ModelListSheet(state = picker, onSelect = { select(it.id.toString()) })
+    ModelListSheet(state = picker, currentCliEffort = effort, onSelectWithEffort = { model, level -> select(model.id.toString(), level) })
 }
 
 @Composable

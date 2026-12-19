@@ -1,5 +1,14 @@
 package me.rerere.rikkihub.ui.components.ai
 
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.material3.LocalMinimumInteractiveComponentSize
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.unit.Dp
+import me.rerere.rikkihub.ui.context.LocalToaster
+import androidx.compose.foundation.background
+import androidx.compose.ui.draw.alpha
+import me.rerere.ai.provider.CliVision
+import me.rerere.rikkihub.ui.pages.chat.cli.CliChoiceChip
 import androidx.compose.ui.draw.clip
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.foundation.shape.CircleShape
@@ -127,6 +136,7 @@ internal fun modelListEmptyReason(
     val enabledProviders = allProviders.fastFilter { it.enabled }
     if (enabledProviders.isEmpty()) return ModelListEmptyReason.ALL_DISABLED
     for (provider in allProviders) {
+        if (provider.enabled && provider is ProviderSetting.AntigravityCli && type == ModelType.CHAT) return null
         if (provider.enabled && provider.models.fastAny { it.type == type && (modelFilter == null || modelFilter(it, provider)) }) {
             return null
         }
@@ -140,9 +150,9 @@ internal fun List<ProviderSetting>.selectableFor(
     modelFilter: ((Model, ProviderSetting) -> Boolean)? = null,
 ): List<ProviderSetting> =
     fastFilter { provider ->
-        provider.enabled && provider.models.fastAny { model ->
+        provider.enabled && (provider is ProviderSetting.AntigravityCli && type == ModelType.CHAT || provider.models.fastAny { model ->
             model.type == type && (modelFilter == null || modelFilter(model, provider))
-        }
+        })
     }
 
 internal fun reorderFavoriteModelsById(
@@ -243,7 +253,9 @@ fun ModelSelector(
     allowClear: Boolean = false,
     onClear: (() -> Unit)? = null,
     modelFilter: ((Model, ProviderSetting) -> Boolean)? = null,
-    onSelect: (Model) -> Unit
+    currentCliEffort: String? = null,
+    onSelectWithEffort: ((Model, String?) -> Unit)? = null,
+    onSelect: (Model) -> Unit = {},
 ) {
     val state = rememberModelListState(
         modelId = modelId,
@@ -255,38 +267,43 @@ fun ModelSelector(
     val model = state.currentModel
 
     if (!onlyIcon) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            TextButton(
-                onClick = {
-                    state.open()
-                },
-                modifier = modifier
+        CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
+            Row(
+                Modifier.heightIn(min = 42.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                model?.modelId?.let {
-                    AutoAIIcon(
-                        it, Modifier
-                            .padding(end = 4.dp)
-                            .size(36.dp),
-                        color = Color.Transparent
+                TextButton(
+                    onClick = {
+                        state.open()
+                    },
+                    modifier = modifier.weight(1f, fill = false),
+                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                ) {
+                    model?.modelId?.let {
+                        AutoAIIcon(
+                            it, Modifier
+                                .padding(end = 4.dp)
+                                .size(22.dp),
+                            color = Color.Transparent
+                        )
+                    }
+                    Text(
+                        text = model?.selectionLabel(providers, currentCliEffort) ?: stringResource(R.string.model_list_select_model),
+                        maxLines = 1,
+                        overflow = if (providers.cliFor(model?.id) != null) TextOverflow.MiddleEllipsis else TextOverflow.Ellipsis,
+                        style = MaterialTheme.typography.bodySmall
                     )
                 }
-                Text(
-                    text = model?.displayName ?: stringResource(R.string.model_list_select_model),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    style = MaterialTheme.typography.bodySmall
-                )
-            }
-            if (allowClear && (model != null || state.modelId != null)) {
-                IconButton(
-                    onClick = onClear ?: { onSelect(Model()) },
-                ) {
-                    Icon(
-                        imageVector = HugeIcons.Cancel01,
-                        contentDescription = "Clear"
-                    )
+                if (allowClear && (model != null || state.modelId != null)) {
+                    IconButton(
+                        modifier = Modifier.size(36.dp),
+                        onClick = onClear ?: { onSelectWithEffort?.invoke(Model(), null) ?: onSelect(Model()) },
+                    ) {
+                        Icon(
+                            imageVector = HugeIcons.Cancel01,
+                            contentDescription = stringResource(R.string.chat_page_conversation_system_prompt_clear)
+                        )
+                    }
                 }
             }
         }
@@ -317,6 +334,8 @@ fun ModelSelector(
 
     ModelListSheet(
         state = state,
+        currentCliEffort = currentCliEffort,
+        onSelectWithEffort = onSelectWithEffort,
         onSelect = onSelect,
     )
 }
@@ -325,7 +344,9 @@ fun ModelSelector(
 fun ModelListSheet(
     state: ModelListState,
     header: (@Composable () -> Unit)? = null,
-    onSelect: (Model) -> Unit,
+    currentCliEffort: String? = null,
+    onSelectWithEffort: ((Model, String?) -> Unit)? = null,
+    onSelect: (Model) -> Unit = {},
 ) {
     if (!state.visible) return
 
@@ -362,8 +383,10 @@ fun ModelListSheet(
                 allProviders = state.providers,
                 modelType = state.type,
                 modelFilter = state.modelFilter,
-                onSelect = {
-                    onSelect(it)
+                currentCliEffort = currentCliEffort,
+                allowEffort = onSelectWithEffort != null,
+                onSelect = { model, effort ->
+                    onSelectWithEffort?.invoke(model, effort) ?: onSelect(model)
                     dismiss()
                 },
                 onDismiss = {
@@ -381,7 +404,9 @@ private fun ColumnScope.ModelList(
     allProviders: List<ProviderSetting>,
     modelType: ModelType,
     modelFilter: ((Model, ProviderSetting) -> Boolean)? = null,
-    onSelect: (Model) -> Unit,
+    currentCliEffort: String?,
+    allowEffort: Boolean,
+    onSelect: (Model, String?) -> Unit,
     onDismiss: () -> Unit
 ) {
     val coroutineScope = rememberCoroutineScope()
@@ -395,15 +420,15 @@ private fun ColumnScope.ModelList(
         settingsValue.favoriteModels.toSet()
     }
 
-    val favoriteModels = remember(settingsValue.favoriteModels, settingsValue.providers, modelType, modelFilter) {
+    val favoriteModels = remember(settingsValue.favoriteModels, allProviders, modelType, modelFilter) {
         // modelId → model 和 modelId → provider 的索引，避免每个收藏项都线性扫描全部 provider
         val modelsById = buildMap<Uuid, Model> {
-            settingsValue.providers.forEach { p ->
+            allProviders.forEach { p ->
                 p.models.forEach { m -> putIfAbsent(m.id, m) }
             }
         }
         val providerByModelId = buildMap<Uuid, ProviderSetting> {
-            settingsValue.providers.forEach { p ->
+            allProviders.forEach { p ->
                 p.models.forEach { m -> putIfAbsent(m.id, p) }
             }
         }
@@ -442,7 +467,7 @@ private fun ColumnScope.ModelList(
     val searchFilteredModelsByProvider = remember(providers, modelType, modelFilter, searchKeywords) {
         providers.associate { provider ->
             provider.id to provider.models
-                .fastFilter { it.type == modelType && (modelFilter == null || modelFilter(it, provider)) }
+                .fastFilter { it.type == modelType && (provider is ProviderSetting.AntigravityCli || modelFilter == null || modelFilter(it, provider)) }
                 .filterByKeywords(searchKeywords)
         }
     }
@@ -453,10 +478,10 @@ private fun ColumnScope.ModelList(
     val isLoading = settingsValue.init ||
         (allProviders.isEmpty() && settingsValue.providers.isNotEmpty())
     val disabledProviders = allProviders.fastFilter { provider ->
-        !provider.enabled && provider.models.fastAny { it.type == modelType && (modelFilter == null || modelFilter(it, provider)) }
+        !provider.enabled && (provider is ProviderSetting.AntigravityCli && modelType == ModelType.CHAT ||
+            provider.models.fastAny { it.type == modelType && (modelFilter == null || modelFilter(it, provider)) })
     }
-    val prefixItemCount = (if (isLoading || emptyReason != null) 1 else 0) +
-        (if (disabledProviders.isEmpty()) 0 else 1 + disabledProviders.size)
+    val prefixItemCount = if (isLoading || emptyReason != null) 1 else 0
     val visibilityProjection = remember(
         providers, searchFilteredModelsByProvider, collapsedProviders, searchKeywords,
         favoriteModels, prefixItemCount,
@@ -473,7 +498,7 @@ private fun ColumnScope.ModelList(
     val selectedModelPosition = visibilityProjection.selectedIndex(currentModel)
 
     val lazyListState = rememberLazyListState(
-        initialFirstVisibleItemIndex = selectedModelPosition
+        initialFirstVisibleItemIndex = visibilityProjection.initialScrollIndex(selectedModelPosition)
     )
     val reorderableState = rememberReorderableLazyListState(lazyListState) { from, to ->
         // 计算favorite models在列表中的位置偏移
@@ -501,6 +526,32 @@ private fun ColumnScope.ModelList(
 
     val providerPositions = visibilityProjection.providerPositions
 
+    val cli = allProviders.filterIsInstance<ProviderSetting.AntigravityCli>().firstOrNull()
+        ?.takeIf { modelType == ModelType.CHAT && (it.enabled || it == allProviders.cliFor(currentModel)) }
+    val controls = cli?.let { cliCatalogControls(settingsValue, it) }
+    val selected = cli?.models?.find { it.id == currentModel }
+    if (selected != null && controls != null) {
+        val issue = cli.issue(selected.modelId, currentCliEffort)
+        if (issue != null) {
+            Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(stringResource(issue), Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
+                when (issue) {
+                    R.string.agy_effort_removed -> CliChoiceChip(stringResource(R.string.agy_reset), false, {
+                        onSelect(selected, cli.resetUnavailableEffort(selected.modelId, currentCliEffort))
+                    })
+                    R.string.agy_removed -> CliChoiceChip(stringResource(R.string.agy_replace), false, {
+                        searchKeywords = ""
+                        coroutineScope.launch { lazyListState.scrollToItem(providerPositions[cli.id] ?: 0) }
+                    })
+                    R.string.agy_bind -> CliChoiceChip(stringResource(R.string.agy_bind_action), false, {
+                        if (controls.current?.ready == true) controls.refresh(controls.current.id) else controls.configure()
+                    })
+                    else -> CliChoiceChip(stringResource(R.string.agy_configure), false, controls.configure)
+                }
+            }
+        }
+    }
+    val showNotice = remember { !collapsePreferences.getBoolean("agy_catalog_notice_seen", false) }
     OutlinedTextField(
         value = searchKeywords,
         onValueChange = { searchKeywords = it },
@@ -544,42 +595,6 @@ private fun ColumnScope.ModelList(
             }
         }
 
-        // 停用 provider 的模型不参与选择（enabled 只影响选择器可见性，
-        // 不影响已选模型的运行时解析），但列出来可以直接重新启用——
-        // 否则"已停用"和"没配提供商"共用一句文案，只能干瞪眼
-        if (disabledProviders.isNotEmpty()) {
-            stickyHeader(key = "header:disabled") {
-                Text(
-                    text = stringResource(R.string.model_list_disabled_section),
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(bottom = 4.dp, top = 8.dp),
-                )
-            }
-            items(
-                items = disabledProviders,
-                key = { "disabled:" + it.id.toString() },
-                contentType = { "disabled_provider" }
-            ) { provider ->
-                DisabledProviderItem(
-                    provider = provider,
-                    onEnable = {
-                        coroutineScope.launch {
-                            settingsStore.tryUpdate { current ->
-                                current.copy(
-                                    providers = current.providers.map {
-                                        if (it.id == provider.id) {
-                                            it.copyProvider(enabled = true)
-                                        } else it
-                                    }
-                                )
-                            }
-                        }
-                    },
-                )
-            }
-        }
-
         if (favoriteModels.isNotEmpty()) {
             stickyHeader {
                 Text(
@@ -602,6 +617,8 @@ private fun ColumnScope.ModelList(
                 ) { isDragging ->
                     ModelItem(
                         model = model,
+                        currentCliEffort = currentCliEffort,
+                        allowEffort = allowEffort,
                         onSelect = onSelect,
                         modifier = Modifier
                             .scale(if (isDragging) 0.95f else 1f)
@@ -653,46 +670,64 @@ private fun ColumnScope.ModelList(
         providers.fastForEach { providerSetting ->
             val section = visibilityProjection.sections.first { it.providerId == providerSetting.id }
             stickyHeader(key = "header:${providerSetting.id}") {
-                Row(
-                    modifier = Modifier
-                        .padding(horizontal = 8.dp)
-                        .padding(bottom = 4.dp, top = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
+                Column(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface)) {
                     Row(
-                        modifier = Modifier.clickable(
-                            enabled = searchKeywords.isBlank(),
-                            role = Role.Button,
-                            onClickLabel = stringResource(
-                                if (section.collapsed) R.string.model_list_expand_provider
-                                else R.string.model_list_collapse_provider,
-                                providerSetting.name,
-                            ),
-                            onClick = { toggleCollapsed(providerSetting.id) },
-                        ).padding(vertical = 4.dp),
+                        modifier = Modifier
+                            .padding(horizontal = 8.dp)
+                            .padding(bottom = 4.dp, top = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
-                        Icon(
-                            imageVector = if (section.collapsed) HugeIcons.ArrowRight01 else HugeIcons.ArrowDown01,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp),
-                            tint = MaterialTheme.colorScheme.primary,
-                        )
-                        Text(
-                            text = providerSetting.name,
+                        Row(
+                            modifier = Modifier.clickable(
+                                enabled = searchKeywords.isBlank(),
+                                role = Role.Button,
+                                onClickLabel = stringResource(
+                                    if (section.collapsed) R.string.model_list_expand_provider
+                                    else R.string.model_list_collapse_provider,
+                                    providerSetting.name,
+                                ),
+                                onClick = { toggleCollapsed(providerSetting.id) },
+                            ).padding(vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Icon(
+                                imageVector = if (section.collapsed) HugeIcons.ArrowRight01 else HugeIcons.ArrowDown01,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                                tint = MaterialTheme.colorScheme.primary,
+                            )
+                            Text(
+                                text = providerSetting.name,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                        }
+
+                        Spacer(modifier = Modifier.weight(1f))
+
+                        if (providerSetting is ProviderSetting.AntigravityCli && controls != null) {
+                            CliHostPicker(controls)
+                        } else if (providerSetting is ProviderSetting.Antigravity && cli?.enabled == true) {
+                            Text(stringResource(R.string.agy_cloud), style = MaterialTheme.typography.labelSmall)
+                        } else ProviderBalanceText(
+                            providerSetting = providerSetting,
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.primary,
                         )
                     }
-
-                    Spacer(modifier = Modifier.weight(1f))
-
-                    ProviderBalanceText(
-                        providerSetting = providerSetting,
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.primary,
-                    )
+                    if (providerSetting is ProviderSetting.AntigravityCli && controls != null) {
+                        Text(stringResource(R.string.agy_local), style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        if (!section.collapsed) {
+                            if (showNotice) {
+                                LaunchedEffect(Unit) { collapsePreferences.edit().putBoolean("agy_catalog_notice_seen", true).apply() }
+                                Text(stringResource(R.string.agy_notice), style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                            CliCatalogStatus(providerSetting, controls)
+                        }
+                    }
                 }
             }
 
@@ -704,6 +739,9 @@ private fun ColumnScope.ModelList(
                 val favorite = model.id in favoriteModelIds
                 ModelItem(
                     model = model,
+                    currentCliEffort = currentCliEffort,
+                    allowEffort = allowEffort,
+                    modelFilter = modelFilter,
                     onSelect = onSelect,
                     modifier = Modifier.animateItem(),
                     providerSetting = providerSetting,
@@ -746,6 +784,42 @@ private fun ColumnScope.ModelList(
                             }
                         }
                     }
+                )
+            }
+        }
+
+        // 停用 provider 的模型不参与选择（enabled 只影响选择器可见性，
+        // 不影响已选模型的运行时解析），但列出来可以直接重新启用——
+        // 否则"已停用"和"没配提供商"共用一句文案，只能干瞪眼
+        if (disabledProviders.isNotEmpty()) {
+            stickyHeader(key = "header:disabled") {
+                Text(
+                    text = stringResource(R.string.model_list_disabled_section),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(bottom = 4.dp, top = 8.dp),
+                )
+            }
+            items(
+                items = disabledProviders,
+                key = { "disabled:" + it.id.toString() },
+                contentType = { "disabled_provider" }
+            ) { provider ->
+                DisabledProviderItem(
+                    provider = provider,
+                    onEnable = {
+                        coroutineScope.launch {
+                            settingsStore.tryUpdate { current ->
+                                current.copy(
+                                    providers = current.providers.map {
+                                        if (it.id == provider.id) {
+                                            it.copyProvider(enabled = true)
+                                        } else it
+                                    }
+                                )
+                            }
+                        }
+                    },
                 )
             }
         }
@@ -870,7 +944,7 @@ private fun DisabledProviderItem(
             horizontalArrangement = Arrangement.spacedBy(12.dp),
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(vertical = 12.dp, horizontal = 16.dp)
+                .padding(vertical = 5.dp, horizontal = 12.dp)
         ) {
             Surface(
                 color = MaterialTheme.colorScheme.secondaryContainer,
@@ -904,7 +978,10 @@ private fun ModelItem(
     model: Model,
     providerSetting: ProviderSetting,
     select: Boolean,
-    onSelect: (Model) -> Unit,
+    modelFilter: ((Model, ProviderSetting) -> Boolean)? = null,
+    currentCliEffort: String?,
+    allowEffort: Boolean,
+    onSelect: (Model, String?) -> Unit,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
     tail: @Composable RowScope.() -> Unit = {},
@@ -912,8 +989,18 @@ private fun ModelItem(
 ) {
     val navController = LocalNavController.current
     val interactionSource = remember { MutableInteractionSource() }
+    val cli = providerSetting as? ProviderSetting.AntigravityCli
+    val info = cli?.catalog?.get(model.modelId)
+    val blocked = cli?.issue(model.modelId, null) ?: when {
+        modelFilter == null || modelFilter(model, providerSetting) -> null
+        info?.vision == CliVision.UNSUPPORTED &&
+            (info.toolHandoff || !modelFilter(model.copy(abilities = model.abilities + ModelAbility.TOOL), providerSetting)) -> R.string.agy_text
+        else -> R.string.agy_no_tools
+    }
+    val reason = blocked?.let { stringResource(it) }
+    val toaster = LocalToaster.current
     Card(
-        modifier = modifier,
+        modifier = if (blocked != null) modifier.alpha(0.55f) else modifier,
         colors = CardDefaults.cardColors(
             containerColor = if (select) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface,
             contentColor = if (select) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
@@ -924,7 +1011,7 @@ private fun ModelItem(
             horizontalArrangement = Arrangement.spacedBy(12.dp),
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(vertical = 12.dp, horizontal = 16.dp)
+                .padding(vertical = 5.dp, horizontal = 12.dp)
         ) {
             Row(
                 modifier = Modifier
@@ -939,7 +1026,10 @@ private fun ModelItem(
                                 )
                             )
                         },
-                        onClick = { onSelect(model) },
+                        onClick = {
+                            if (reason != null) toaster.show(reason)
+                            else onSelect(model, currentCliEffort.takeIf { select })
+                        },
                         interactionSource = interactionSource,
                         indication = LocalIndication.current
                     ),
@@ -980,11 +1070,24 @@ private fun ModelItem(
                         ModelModalityTag(model = model)
 
                         ModelAbilityTag(model = model)
+                        if (cli != null && dragHandle != null) {
+                            Tag(type = TagType.INFO) { Text(stringResource(R.string.agy_device)) }
+                        }
+                    }
+                    if (reason != null) {
+                        Text(reason, style = MaterialTheme.typography.labelSmall)
+                    } else if (info != null) {
+                        Text(stringResource(info.visionLabel()), style = MaterialTheme.typography.labelSmall)
                     }
                 }
                 tail()
             }
             dragHandle?.let { it() }
+        }
+        if (allowEffort && blocked == null && !info?.efforts.isNullOrEmpty()) {
+            Box(Modifier.padding(start = 12.dp, end = 12.dp, bottom = 6.dp)) {
+                CliEfforts(info, currentCliEffort, select) { onSelect(model, it) }
+            }
         }
     }
 }

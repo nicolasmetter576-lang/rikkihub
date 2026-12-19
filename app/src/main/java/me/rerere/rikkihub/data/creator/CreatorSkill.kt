@@ -15,6 +15,7 @@ data class CreatorSkillRequest(
     val checkActive: () -> Unit,
     val publish: suspend (List<String>) -> Unit,
     val proposalIds: Set<String> = emptySet(),
+    val cliEffort: String? = null,
 )
 
 @Serializable
@@ -44,6 +45,7 @@ data class CreatorSkillRecord(
     val error: String = "",
     val canRestore: Boolean = false,
     val proposals: List<CreatorSkillProposal> = emptyList(),
+    val cliEffort: String? = null,
 )
 
 @Serializable
@@ -78,4 +80,5 @@ data class CreatorSkillAction(
     val quote: String = "",
     // For approve, reject, cancel and undo: proposalId -> digest.
     val selected: Map<String, String> = emptyMap(),
+    val cliEffort: String? = null,
 )

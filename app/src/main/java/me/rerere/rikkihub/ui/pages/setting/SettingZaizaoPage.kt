@@ -1,5 +1,9 @@
 package me.rerere.rikkihub.ui.pages.setting
 
+import me.rerere.rikkihub.ui.components.ai.CliParameters
+import me.rerere.rikkihub.ui.components.ai.cliFor
+import me.rerere.rikkihub.data.datastore.chatEffort
+import me.rerere.rikkihub.data.datastore.getCurrentChatModel
 import me.rerere.rikkihub.ui.theme.LocalFinishes
 import me.rerere.rikkihub.ui.components.ui.rememberSettingSearchListState
 import me.rerere.rikkihub.ui.theme.AppSpacing
@@ -83,16 +87,19 @@ fun SettingZaizaoPage(vm: SettingVM = koinViewModel()) {
                     modifier = Modifier.padding(horizontal = AppSpacing.xxs),
                     title = { Text(stringResource(R.string.zaizao_config_section_model)) },
                 ) {
+                    val activeId = config.modelId ?: settings.getCurrentChatModel()?.id
+                    val cli = settings.providers.cliFor(activeId)
                     item(
                         headlineContent = {
                             ModelSelector(
-                                modelId = config.modelId,
+                                modelId = if (cli == null) config.modelId else activeId,
                                 providers = settings.providers,
                                 type = ModelType.CHAT,
-                                allowClear = true,
-                                onSelect = { model ->
+                                allowClear = config.modelId != null,
+                                currentCliEffort = if (config.modelId == null) settings.chatEffort() else config.cliEffort,
+                                onSelectWithEffort = { model, effort ->
                                     val id = model.takeIf { it.modelId.isNotBlank() }?.id
-                                    vm.updateZaizao { it.copy(modelId = id) }
+                                    vm.updateZaizao { it.copy(modelId = id, cliEffort = effort) }
                                 },
                                 modifier = Modifier.testTag("zaizao-model"),
                             )
@@ -105,52 +112,60 @@ fun SettingZaizaoPage(vm: SettingVM = koinViewModel()) {
                             )
                         },
                     )
-                    item(
-                        headlineContent = { Text(stringResource(R.string.zaizao_reasoning)) },
-                        trailingContent = {
-                            ReasoningButton(
-                                reasoningLevel = config.reasoningLevel,
-                                onUpdateReasoningLevel = { level -> vm.updateZaizao { it.copy(reasoningLevel = level) } },
-                            )
-                        },
-                        searchKey = R.string.zaizao_reasoning,
-                    )
-                    item(
-                        headlineContent = {
-                            NumberField(
-                                value = config.temperature?.toString().orEmpty(),
-                                label = stringResource(R.string.zaizao_temperature),
-                                decimal = true,
-                                valid = { it.toFloatOrNull()?.let { v -> v in ZaizaoConfig.MIN_TEMPERATURE..ZaizaoConfig.MAX_TEMPERATURE } == true },
-                                onCommit = { text -> vm.updateZaizao { it.copy(temperature = text?.toFloat()) } },
-                                tag = "zaizao-temperature",
-                            )
-                        },
-                    )
-                    item(
-                        headlineContent = {
-                            NumberField(
-                                value = config.topP?.toString().orEmpty(),
-                                label = stringResource(R.string.zaizao_top_p),
-                                decimal = true,
-                                valid = { it.toFloatOrNull()?.let { v -> v > ZaizaoConfig.MIN_TOP_P && v <= ZaizaoConfig.MAX_TOP_P } == true },
-                                onCommit = { text -> vm.updateZaizao { it.copy(topP = text?.toFloat()) } },
-                                tag = "zaizao-top-p",
-                            )
-                        },
-                    )
-                    item(
-                        headlineContent = {
-                            NumberField(
-                                value = config.maxTokens?.toString().orEmpty(),
-                                label = stringResource(R.string.zaizao_max_tokens),
-                                decimal = false,
-                                valid = { (it.toIntOrNull() ?: 0) > 0 },
-                                onCommit = { text -> vm.updateZaizao { it.copy(maxTokens = text?.toInt()) } },
-                                tag = "zaizao-max-tokens",
-                            )
-                        },
-                    )
+                    if (cli != null) {
+                        item(headlineContent = {
+                            CliParameters(cli, activeId, if (config.modelId == null) settings.chatEffort() else config.cliEffort) { effort ->
+                                vm.updateZaizao { it.copy(modelId = activeId, cliEffort = effort) }
+                            }
+                        })
+                    } else {
+                        item(
+                            headlineContent = { Text(stringResource(R.string.zaizao_reasoning)) },
+                            trailingContent = {
+                                ReasoningButton(
+                                    reasoningLevel = config.reasoningLevel,
+                                    onUpdateReasoningLevel = { level -> vm.updateZaizao { it.copy(reasoningLevel = level) } },
+                                )
+                            },
+                            searchKey = R.string.zaizao_reasoning,
+                        )
+                        item(
+                            headlineContent = {
+                                NumberField(
+                                    value = config.temperature?.toString().orEmpty(),
+                                    label = stringResource(R.string.zaizao_temperature),
+                                    decimal = true,
+                                    valid = { it.toFloatOrNull()?.let { v -> v in ZaizaoConfig.MIN_TEMPERATURE..ZaizaoConfig.MAX_TEMPERATURE } == true },
+                                    onCommit = { text -> vm.updateZaizao { it.copy(temperature = text?.toFloat()) } },
+                                    tag = "zaizao-temperature",
+                                )
+                            },
+                        )
+                        item(
+                            headlineContent = {
+                                NumberField(
+                                    value = config.topP?.toString().orEmpty(),
+                                    label = stringResource(R.string.zaizao_top_p),
+                                    decimal = true,
+                                    valid = { it.toFloatOrNull()?.let { v -> v > ZaizaoConfig.MIN_TOP_P && v <= ZaizaoConfig.MAX_TOP_P } == true },
+                                    onCommit = { text -> vm.updateZaizao { it.copy(topP = text?.toFloat()) } },
+                                    tag = "zaizao-top-p",
+                                )
+                            },
+                        )
+                        item(
+                            headlineContent = {
+                                NumberField(
+                                    value = config.maxTokens?.toString().orEmpty(),
+                                    label = stringResource(R.string.zaizao_max_tokens),
+                                    decimal = false,
+                                    valid = { (it.toIntOrNull() ?: 0) > 0 },
+                                    onCommit = { text -> vm.updateZaizao { it.copy(maxTokens = text?.toInt()) } },
+                                    tag = "zaizao-max-tokens",
+                                )
+                            },
+                        )
+                    }
                 }
             }
             item("context") {

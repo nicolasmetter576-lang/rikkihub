@@ -101,12 +101,13 @@ export default function SettingsProvidersPage() {
                   aria-disabled={pending.has(provider.id)} onClick={event => { if (pending.has(provider.id)) event.preventDefault(); }}>
                   <SettingsListCard
                     title={name}
-                    description={`${t(`provider_types.${provider.type ?? "openai"}`)} · ${provider.models.length}`}
+                    description={provider.type === "antigravity_cli" ? t("cli:local") :
+                      provider.type === "antigravity" && providers.some(p => p.type === "antigravity_cli" && p.enabled) ? t("cli:cloud") : `${t(`provider_types.${provider.type ?? "openai"}`)} · ${provider.models.length}`}
                     badges={isBuiltInProvider(provider.id) ? <Badge variant="secondary">{t("providers.builtin_badge")}</Badge> : null}
                   />
                 </Link>
                 <Switch checked={provider.enabled} disabled={pending.has(provider.id)}
-                  aria-label={name + " · " + t("providers.fields.enabled")}
+                  aria-label={name + " · " + t(provider.type === "antigravity_cli" ? "cli:show" : "providers.fields.enabled")}
                   onCheckedChange={checked => void changeEnabled(provider, checked)} />
               </div>
             );

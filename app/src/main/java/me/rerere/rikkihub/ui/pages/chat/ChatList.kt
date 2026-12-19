@@ -1,5 +1,7 @@
 package me.rerere.rikkihub.ui.pages.chat
 
+
+import me.rerere.rikkihub.ui.components.message.LocalQubaguActions
 import me.rerere.rikkihub.ui.theme.AppSpacing
 import me.rerere.rikkihub.ui.components.richtext.findMatches
 import me.rerere.rikkihub.ui.components.richtext.LocalFindHighlight
@@ -323,7 +325,17 @@ private fun ChatListNormal(
     onFindClose: () -> Unit = {},
 ) {
     val scope = rememberCoroutineScope()
-    val loadingState by rememberUpdatedState(loading)
+    val progress = LocalQubaguActions.current?.progress
+    val loadingState by rememberUpdatedState(loading && progress?.active != true)
+    // Keep the reader's latest position when the final edit changes the height of the reply.
+    val refiningId = progress?.takeIf { it.active }?.messageId
+    DisposableEffect(state, refiningId) {
+        onDispose {
+            if (refiningId != null && !state.isScrollInProgress && state.canScrollForward) {
+                state.requestScrollToItem(state.firstVisibleItemIndex, state.firstVisibleItemScrollOffset)
+            }
+        }
+    }
     val replyMessageIdState by rememberUpdatedState(replyMessageId)
     val findQueryState by rememberUpdatedState(findQuery)
     val findNodes = remember(findHits) { findHits.mapTo(HashSet()) { it.nodeIndex } }
@@ -645,7 +657,8 @@ private fun ChatListNormal(
                                 node = node,
                                 model = resolvedModel,
                                 assistant = assistant,
-                                loading = isMessageNodeLoading(loading, replyMessageId, node),
+                                loading = isMessageNodeLoading(loading, replyMessageId, node) &&
+                                    !(progress?.active == true && progress.messageId == node.currentMessage.id && !progress.hasTools),
                                 onRegenerate = handleItemRegenerate,
                                 onEdit = handleItemEdit,
                                 onFork = handleItemFork,

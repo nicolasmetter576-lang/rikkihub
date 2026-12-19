@@ -1,5 +1,6 @@
 package me.rerere.rikkihub.data.creator
 
+import me.rerere.rikkihub.data.datastore.acceptsSavedSelection
 import android.content.Context
 import android.util.Log
 import kotlinx.coroutines.CancellationException
@@ -225,9 +226,9 @@ class CreatorSkillService(
     private fun route(settings: Settings, id: String): String {
         val model = settings.findModelById(Uuid.parse(id))
         val provider = model?.findProvider(settings.providers)
-        require(model != null && isToolCapableChatModel(model) && provider?.enabled == true &&
+        require(model != null && isToolCapableChatModel(model) && provider != null && provider.acceptsSavedSelection &&
             provider !is ProviderSetting.Siwc && model.findProvider(settings.providers, checkOverwrite = false)?.let {
-                it.enabled && it !is ProviderSetting.Siwc
+                it.acceptsSavedSelection && it !is ProviderSetting.Siwc
             } == true
         ) {
             message("请选择可调用工具的聊天模型。", "Choose an enabled chat model with tool support.")
@@ -271,6 +272,7 @@ class CreatorSkillService(
             action.id, action.assistantId, action.conversationId, action.branch, target,
             action.modelId, CreatorSkillEngine.redactCredentials(action.prompt), CreatorSkillEngine.redactCredentials(action.quote),
             0, 0, if (sending) "running" else "draft",
+            cliEffort = action.cliEffort ?: old?.takeIf { it.modelId == action.modelId }?.cliEffort,
             proposals = old?.proposals.orEmpty().map { it.copy(canApply = false) },
         )
         val saved = put(Session(existing?.sessionId ?: Uuid.random().toString(), record,
@@ -288,6 +290,7 @@ class CreatorSkillService(
         val request = CreatorSkillRequest(
             session.sessionId, session.runId, record.assistantId, record.targetId, record.modelId,
             record.prompt, record.quote, session.previous,
+            cliEffort = record.cliEffort,
             proposalIds = session.visibleIds,
             checkActive = {
                 job.ensureActive()

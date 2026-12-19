@@ -1,5 +1,6 @@
 package me.rerere.rikkihub.ui.floating
 
+import me.rerere.rikkihub.ui.pages.chat.cli.CliChoiceChip
 import me.rerere.rikkihub.ui.components.ui.inputSurface
 import me.rerere.rikkihub.ui.theme.composerSurface
 import androidx.compose.material3.LocalContentColor
@@ -190,6 +191,7 @@ internal class FloatingTranslateSession(
         visionUnsupportedMessage: String,
         truncatedMessage: String,
         protocolErrorMessage: String,
+        localCli: Boolean = false,
     ) {
         errorMessage = null
         emptyResult = false
@@ -255,10 +257,12 @@ internal class FloatingTranslateSession(
                 }
             } catch (_: ScreenshotVisionProtocolException) {
                 if (currentJob === activeJob) {
+                    if (localCli) screenshotGuidance = ScreenshotGuidance.VISION_MODEL_UNSUPPORTED
                     errorMessage = protocolErrorMessage
                 }
             } catch (e: Exception) {
                 if (currentJob === activeJob) {
+                    if (localCli) screenshotGuidance = ScreenshotGuidance.VISION_MODEL_UNSUPPORTED
                     errorMessage = e.message?.takeIf { it.isNotBlank() } ?: fallbackErrorMessage
                 }
             } finally {
@@ -382,6 +386,7 @@ internal fun TranslateFloatingPanel(
     onOpenTranslateSettings: (() -> Unit)? = null,
     onSwitchToVisionMode: (() -> Unit)? = null,
     onSwitchToOfflineMode: (() -> Unit)? = null,
+    onPickVision: (() -> Unit)? = null,
     inputGate: FloatingInputGate? = null,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -687,9 +692,8 @@ internal fun TranslateFloatingPanel(
                                     .fillMaxWidth()
                                     .testTag("floating_translate_guidance"),
                             )
-                            Row(
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
+                            androidx.compose.foundation.layout.FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
                                 when (session.screenshotGuidance) {
                                     ScreenshotGuidance.OFFLINE_MODEL_MISSING -> {
@@ -723,7 +727,9 @@ internal fun TranslateFloatingPanel(
                                         }
                                     }
                                     ScreenshotGuidance.VISION_MODEL_UNSUPPORTED -> {
-                                        if (onOpenTranslateSettings != null) {
+                                        if (onPickVision != null) {
+                                            CliChoiceChip(stringResource(R.string.agy_vision_change), false, onPickVision)
+                                        } else if (onOpenTranslateSettings != null) {
                                             Button(
                                                 onClick = onOpenTranslateSettings,
                                                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
@@ -746,7 +752,7 @@ internal fun TranslateFloatingPanel(
                                                     .testTag("floating_translate_switch_offline"),
                                             ) {
                                                 Text(
-                                                    text = stringResource(R.string.screenshot_translate_switch_offline),
+                                                    text = stringResource(if (onPickVision == null) R.string.screenshot_translate_switch_offline else R.string.agy_offline_translate),
                                                     style = MaterialTheme.typography.labelMedium,
                                                 )
                                             }

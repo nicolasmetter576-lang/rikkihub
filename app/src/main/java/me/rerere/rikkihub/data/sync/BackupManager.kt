@@ -19,6 +19,9 @@ import me.rerere.rikkihub.data.db.entity.decodeStoredMessages
 import me.rerere.rikkihub.data.db.entity.encodeStoredMessages
 import me.rerere.rikkihub.data.board.WorkArchive
 import me.rerere.rikkihub.data.board.WorkLedger
+import me.rerere.ai.provider.ProviderSetting
+import me.rerere.rikkihub.data.cli.CliAgent
+import me.rerere.rikkihub.data.datastore.cliModelIdentity
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.datastore.migration.SettingsJsonMigrator
@@ -172,7 +175,7 @@ class BackupManager(
         includeDatabase: Boolean,
         includeFiles: Boolean,
     ): BackupManifestStats {
-        val settings = settingsStore.settingsFlowRaw.first()
+        val settings = settingsStore.settingsFlowRaw.first().portableCliSettings()
         var conversationCount = 0
         var messageNodeCount = 0
         var noteCount = 0
@@ -367,7 +370,7 @@ class BackupManager(
                     if (settingsFile.exists()) {
                         val migrated = SettingsJsonMigrator.migrate(settingsFile.readText(), tavernAssistantIds)
                         val restored = json.decodeFromString<Settings>(migrated)
-                        val settings = restored.copy(appearance = restored.appearance.fromStorage())
+                        val settings = restored.copy(appearance = restored.appearance.fromStorage()).portableCliSettings()
                         require(!settings.init) { "Backup contains uninitialized settings" }
                         val referenced = ReadingFiles.references(settings)
                         readingImages.forEach { file ->
@@ -526,7 +529,7 @@ class BackupManager(
             pendingRestore(context).apply { settingsJson ->
                 SettingsStore.restoreBeforeInitialization(
                     context,
-                    json.decodeFromString<Settings>(SettingsJsonMigrator.migrate(settingsJson)),
+                    json.decodeFromString<Settings>(SettingsJsonMigrator.migrate(settingsJson)).portableCliSettings(),
                 )
             }.also { restored ->
                 if (restored) me.rerere.rikkihub.data.freehand.FreehandTranscriptStore.clear(context.noBackupFilesDir)
@@ -534,3 +537,17 @@ class BackupManager(
         }
     }
 }
+
+internal fun Settings.portableCliSettings(): Settings = copy(
+    builtInCliEnvOverrides = builtInCliEnvOverrides.map { agent ->
+        if (agent.id != CliAgent.AGY) agent else agent.copy(envVars = agent.envVars.filterNot { it.name == "GEMINI_API_KEY" })
+    },
+    providers = providers.map { provider ->
+        if (provider !is ProviderSetting.AntigravityCli) provider else ProviderSetting.AntigravityCli(
+            name = provider.name,
+            enabled = provider.enabled,
+            models = provider.models.map { it.cliModelIdentity(keepCapabilities = false) },
+            needsBinding = provider.models.isNotEmpty() || provider.hostId != null || provider.needsBinding,
+        )
+    },
+)

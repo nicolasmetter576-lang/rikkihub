@@ -1,5 +1,11 @@
 package me.rerere.rikkihub.ui.pages.extensions.workspace
 
+import me.rerere.rikkihub.ui.components.ai.LongTextRun
+import me.rerere.rikkihub.ui.components.ai.cliFor
+import kotlin.uuid.Uuid
+import me.rerere.rikkihub.data.ai.zaizao.ZaizaoHandler
+import me.rerere.rikkihub.data.ai.longTextKey
+import me.rerere.rikkihub.data.datastore.chatEffort
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -23,13 +29,14 @@ import me.rerere.rikkihub.data.datastore.Settings
 internal sealed interface WorkspaceZaizaoStatus {
     data object Loading : WorkspaceZaizaoStatus
     data object Done : WorkspaceZaizaoStatus
-    /** Stopped by the user; whatever was written stays usable. */
+    /** 停止后保留已写内容，CLI 分段草稿须续做完成才能替换。 */
     data object Stopped : WorkspaceZaizaoStatus
     data class Failed(val reason: ZaizaoException.Reason?, val message: String?) : WorkspaceZaizaoStatus
 }
 
 /** One draft of a round: what streamed in so far and the model's whole reply (sent back as history later). */
 internal class WorkspaceZaizaoDraft(val round: WorkspaceZaizaoRound, val number: Int, internal val seq: Int) {
+    var work by mutableStateOf<LongTextRun?>(null)
     var reasoning by mutableStateOf("")
     var plan by mutableStateOf("")
     var result by mutableStateOf("")
@@ -37,8 +44,11 @@ internal class WorkspaceZaizaoDraft(val round: WorkspaceZaizaoRound, val number:
     var status: WorkspaceZaizaoStatus by mutableStateOf(WorkspaceZaizaoStatus.Loading)
     internal var job: Job? = null
 
-    /** Has text and is not being written: can be copied, replaced or continued from. */
-    val usable: Boolean get() = result.isNotBlank() && status != WorkspaceZaizaoStatus.Loading
+    /** A usable draft can be applied to the source or used as the next round’s base. */
+    val usable: Boolean get() = result.isNotBlank() && when {
+        work == null -> status != WorkspaceZaizaoStatus.Loading
+        else -> status == WorkspaceZaizaoStatus.Done
+    }
 
     internal fun clear() {
         reasoning = ""
@@ -67,6 +77,11 @@ internal class WorkspaceZaizaoEntry(
     includeAfter: Boolean,
     type: ZaizaoType,
 ) {
+    var modelId by mutableStateOf<Uuid?>(null)
+    var effort by mutableStateOf<String?>(null)
+    var handler: ZaizaoHandler? = null
+    var resumeId: String? = null
+    var applied by mutableStateOf(false)
     var source: String by mutableStateOf(source)
         private set
     var start by mutableStateOf(range.first)
@@ -87,6 +102,22 @@ internal class WorkspaceZaizaoEntry(
     private var nextSeq = 0
 
     val original: String get() = source.substring(start, end)
+
+    fun selected(current: Settings): Settings = if (modelId == null) current else
+        current.copy(zaizao = current.zaizao.copy(modelId = modelId, cliEffort = effort))
+
+    // The backend keys its read-only background cache by owner. A new instruction or draft
+    // changes the checkpoint variant but must not force the same background to be extracted again.
+    fun owner(current: Settings): String {
+        val config = current.zaizao
+        val id = ZaizaoHandler.resolveModel(current)?.id
+        return longTextKey("zaizao", fileKey, source, start, end, includeAfter, id,
+            if (config.modelId == null) current.chatEffort() else config.cliEffort, current.providers.cliFor(id)?.sourceRevision)
+    }
+
+    fun variant(current: Settings, requirement: String, type: ZaizaoType, base: WorkspaceZaizaoDraft?, avoid: List<String>) =
+        longTextKey(type, requirement, current.zaizao.promptFor(type), history(base), avoid)
+
     val format: TuiqiaoFormat get() = TuiqiaoFormat.of(fileName)
     val started: Boolean get() = rounds.isNotEmpty()
     val busy: Boolean get() = rounds.any { round -> round.drafts.any { it.status == WorkspaceZaizaoStatus.Loading } }
@@ -255,18 +286,35 @@ internal class WorkspaceZaizaoCache(
             round = ZaizaoRound(round.type, round.requirement),
             avoid = avoid,
         )
+        entry.applied = false
+        val current = entry.selected(settings())
+        val cli = current.providers.cliFor(ZaizaoHandler.resolveModel(current)?.id)
+        val work = if (cli != null) {
+            val owner = entry.owner(current)
+            val variant = entry.variant(current, round.requirement, round.type, round.base, avoid)
+            val resume = entry.resumeId?.takeIf { it.startsWith("$variant-") }
+                ?: draft.work?.takeIf { it.owner == owner && it.variant == variant }?.task?.taskId
+            LongTextRun(owner, resume, variant)
+        } else null
+        entry.resumeId = null
+        draft.work = work
         draft.status = WorkspaceZaizaoStatus.Loading
         draft.job = scope.launch {
             try {
-                val current = settings()
-                generate(current, Zaizao.prepare(current.zaizao, request)).collect { progress ->
+                val prepared = Zaizao.prepare(current.zaizao, request, cli = cli != null)
+                val stream = if (work == null) generate(current, prepared)
+                    else entry.handler!!.generate(current, prepared, work.task)
+                stream.collect { progress ->
                     draft.reasoning = progress.reasoning
                     draft.plan = progress.plan
                     draft.result = progress.result
                     draft.output = progress.output
                     if (progress.done) draft.status = WorkspaceZaizaoStatus.Done
                 }
-                if (draft.status == WorkspaceZaizaoStatus.Loading) draft.status = WorkspaceZaizaoStatus.Done
+                if (draft.status == WorkspaceZaizaoStatus.Loading) {
+                    draft.status = if (work == null) WorkspaceZaizaoStatus.Done
+                        else WorkspaceZaizaoStatus.Failed(ZaizaoException.Reason.EMPTY_RESULT, null)
+                }
             } catch (cancelled: CancellationException) {
                 if (draft.status == WorkspaceZaizaoStatus.Loading) draft.status = WorkspaceZaizaoStatus.Stopped
                 throw cancelled

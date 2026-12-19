@@ -49,7 +49,7 @@ data class BeatWritingDto(
 
 /** [beats] 为空 = 把还没有稿的都写出来。 */
 @Serializable
-data class BeatWriteRequest(val beats: List<String> = emptyList(), val note: String = "", val modelId: String? = null)
+data class BeatWriteRequest(val beats: List<String> = emptyList(), val note: String = "", val modelId: String? = null, val cliEffort: String? = null)
 
 @Serializable
 data class BeatProposalRequest(val beats: List<BeatProposalDto>, val replace: Boolean = true)
@@ -81,7 +81,7 @@ data class BeatPresencesDto(val beats: Map<String, BeatPresenceDto>)
 data class BeatInsertedRequest(val blocks: Map<String, String>)
 
 @Serializable
-data class BookConfigDto(val modelId: String? = null, val modelMissing: Boolean, val reasoningLevel: String, val temperature: Float? = null)
+data class BookConfigDto(val modelId: String? = null, val modelMissing: Boolean, val reasoningLevel: String, val temperature: Float? = null, val cliEffort: String? = null)
 
 /**
  * 节拍写作：
@@ -139,7 +139,7 @@ internal fun Route.beatRoutes(repository: WorkspaceRepository, services: WebBook
             val target = target(call)
             val request = call.receive<BeatWriteRequest>()
             val modelId = request.modelId?.let { runCatching { Uuid.parse(it) }.getOrNull() ?: throw BadRequestException("Invalid 'modelId'") }
-            started(notesApi { if (request.beats.isEmpty()) writer.writeAll(target.key) else writer.write(target.key, request.beats, request.note, modelId) })
+            started(notesApi { if (request.beats.isEmpty()) writer.writeAll(target.key, modelId, request.cliEffort) else writer.write(target.key, request.beats, request.note, modelId, request.cliEffort) })
             call.respond(HttpStatusCode.Accepted)
         }
         post("/split") {
@@ -206,6 +206,7 @@ internal fun Route.beatRoutes(repository: WorkspaceRepository, services: WebBook
 
 private fun projectBookConfig(settings: Settings): BookConfigDto = BookConfigDto(
     modelId = settings.book.modelId?.toString(),
+    cliEffort = settings.book.cliEffort,
     modelMissing = settings.book.modelId?.let { settings.findModelById(it) == null } == true,
     reasoningLevel = settings.book.reasoningLevel.wireName(),
     temperature = settings.book.temperature,
@@ -232,7 +233,7 @@ internal fun mergeBookConfig(config: BookConfig, body: JsonObject, settings: Set
         }
         result = result.copy(temperature = number)
     }
-    return result
+    return result.copy(cliEffort = body.effortFor(settings, result.modelId, config.modelId, config.cliEffort))
 }
 
 /** GET/PUT /api/book/config：作品功能用的模型（PUT 是 merge-patch {modelId?, reasoningLevel?, temperature?}）。 */

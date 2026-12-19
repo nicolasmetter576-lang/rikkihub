@@ -46,6 +46,7 @@ import me.rerere.ai.core.ReasoningLevel
 import me.rerere.ai.ccdisguise.ClaudeCodeDisguiseConfig
 import me.rerere.ai.claudelife.CacheKeepAliveConfig
 import me.rerere.ai.provider.Model
+import me.rerere.rikkihub.data.cli.CliAgent
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.rikkihub.AppScope
 import me.rerere.rikkihub.data.ai.mcp.McpServerConfig
@@ -272,6 +273,13 @@ class SettingsStore private constructor(
         val PROMPT_TEMPLATE_ID = stringPreferencesKey("prompt_template_id")
 
         // 提供商
+        val TITLE_MODEL_ID = stringPreferencesKey("title_model_id")
+        val CHAT_CLI_EFFORT = stringPreferencesKey("chat_cli_effort")
+        val FAST_CLI_EFFORT = stringPreferencesKey("fast_cli_effort")
+        val TITLE_CLI_EFFORT = stringPreferencesKey("title_cli_effort")
+        val TRANSLATE_CLI_EFFORT = stringPreferencesKey("translate_cli_effort")
+        val TRANSLATE_VISION_CLI_EFFORT = stringPreferencesKey("translate_vision_cli_effort")
+        val OCR_CLI_EFFORT = stringPreferencesKey("ocr_cli_effort")
         val PROVIDERS = stringPreferencesKey("providers")
 
         // 助手
@@ -463,6 +471,27 @@ class SettingsStore private constructor(
                 if (old == null || old.promptTemplateId != settings.promptTemplateId)
                     preferences[PROMPT_TEMPLATE_ID] = settings.promptTemplateId
 
+                if (old == null || old.titleModelId != settings.titleModelId) {
+                    settings.titleModelId?.let { preferences[TITLE_MODEL_ID] = it.toString() } ?: preferences.remove(TITLE_MODEL_ID)
+                }
+                if (old == null || old.chatCliEffort != settings.chatCliEffort) {
+                    settings.chatCliEffort?.let { preferences[CHAT_CLI_EFFORT] = it } ?: preferences.remove(CHAT_CLI_EFFORT)
+                }
+                if (old == null || old.fastCliEffort != settings.fastCliEffort) {
+                    settings.fastCliEffort?.let { preferences[FAST_CLI_EFFORT] = it } ?: preferences.remove(FAST_CLI_EFFORT)
+                }
+                if (old == null || old.titleCliEffort != settings.titleCliEffort) {
+                    settings.titleCliEffort?.let { preferences[TITLE_CLI_EFFORT] = it } ?: preferences.remove(TITLE_CLI_EFFORT)
+                }
+                if (old == null || old.translateCliEffort != settings.translateCliEffort) {
+                    settings.translateCliEffort?.let { preferences[TRANSLATE_CLI_EFFORT] = it } ?: preferences.remove(TRANSLATE_CLI_EFFORT)
+                }
+                if (old == null || old.translateVisionCliEffort != settings.translateVisionCliEffort) {
+                    settings.translateVisionCliEffort?.let { preferences[TRANSLATE_VISION_CLI_EFFORT] = it } ?: preferences.remove(TRANSLATE_VISION_CLI_EFFORT)
+                }
+                if (old == null || old.ocrCliEffort != settings.ocrCliEffort) {
+                    settings.ocrCliEffort?.let { preferences[OCR_CLI_EFFORT] = it } ?: preferences.remove(OCR_CLI_EFFORT)
+                }
                 if (old == null || old.providers != settings.providers)
                     preferences[PROVIDERS] = JsonInstant.encodeToString(settings.providers)
 
@@ -849,7 +878,7 @@ class SettingsStore private constructor(
                 ledger.assertExpected(epoch, expected)
                 val base = preferences.decodeSettings().withDefaultBackfill().normalizedForPersistence()
                     .stamped(ledger, epoch)
-                val proposed = block(base)
+                val proposed = block(base).let { if (replaceAll) it else it.reconcileCliEfforts(base) }
                 require(!proposed.init) { "Cannot update dummy settings" }
                 require(proposed.toolOverrides.values.none { it.name?.startsWith("creator_") == true }) {
                     "Reserved tool namespace is unavailable"
@@ -1072,6 +1101,13 @@ class SettingsStore private constructor(
                 assistantTags = preferences[ASSISTANT_TAGS]?.let {
                     JsonInstant.decodeFromString(it)
                 } ?: emptyList(),
+                titleModelId = preferences[TITLE_MODEL_ID]?.let { Uuid.parse(it) },
+                chatCliEffort = preferences[CHAT_CLI_EFFORT],
+                fastCliEffort = preferences[FAST_CLI_EFFORT],
+                titleCliEffort = preferences[TITLE_CLI_EFFORT],
+                translateCliEffort = preferences[TRANSLATE_CLI_EFFORT],
+                translateVisionCliEffort = preferences[TRANSLATE_VISION_CLI_EFFORT],
+                ocrCliEffort = preferences[OCR_CLI_EFFORT],
                 providers = preferences[PROVIDERS]?.let { providersMemo.get(it) } ?: emptyList(),
                 assistants = preferences[ASSISTANTS]?.let { assistantsMemo.get(it) } ?: emptyList(),
                 dynamicColor = preferences[DYNAMIC_COLOR] != false,
@@ -1312,6 +1348,12 @@ class SettingsStore private constructor(
                         if (models === provider.models) provider else provider.copy(models = models)
                     }
 
+                    is ProviderSetting.AntigravityCli -> {
+                        val models = provider.models.distinctByPreservingIdentity { it.modelId }
+                            .mapPreservingIdentity { it.cliModelIdentity(keepCapabilities = true) }
+                        if (models === provider.models) provider else provider.copy(models = models)
+                    }
+
                     is ProviderSetting.Antigravity -> {
                         val models = provider.models.distinctByPreservingIdentity { model -> model.id }
                         if (models === provider.models) provider else provider.copy(models = models)
@@ -1436,6 +1478,10 @@ class SettingsStore private constructor(
             require(current.assistants.any { it.id == assistantId }) { "Unknown assistant" }
             current.copy(assistantId = assistantId)
         }
+    }
+
+    suspend fun updateAssistantModel(assistantId: Uuid, modelId: Uuid, cliEffort: String?) {
+        update { it.withAssistantModel(assistantId, modelId, cliEffort) }
     }
 
     suspend fun updateAssistantModel(assistantId: Uuid, modelId: Uuid) {
@@ -1567,6 +1613,13 @@ data class Settings(
     val favoriteModels: List<Uuid> = emptyList(),
     val chatModelId: Uuid = Uuid.random(),
     val fastModelId: Uuid = Uuid.random(),
+    val titleModelId: Uuid? = null,
+    val chatCliEffort: String? = null,
+    val fastCliEffort: String? = null,
+    val titleCliEffort: String? = null,
+    val translateCliEffort: String? = null,
+    val translateVisionCliEffort: String? = null,
+    val ocrCliEffort: String? = null,
     val fastModelReasoningLevel: ReasoningLevel = ReasoningLevel.AUTO,
     val imageGenerationModelId: Uuid = Uuid.random(),
     val enableAutoTitle: Boolean = true,
@@ -1837,6 +1890,61 @@ data class BackupReminderConfig(
     val lastBackupTime: Long = 0L,
 )
 
+internal fun Model.cliModelIdentity(keepCapabilities: Boolean): Model {
+    val clean = Model(
+        id = id, modelId = modelId, displayName = displayName,
+        inputModalities = if (keepCapabilities) inputModalities else listOf(me.rerere.ai.provider.Modality.TEXT),
+        abilities = if (keepCapabilities) abilities else emptyList(),
+    )
+    return if (this == clean) this else clean
+}
+
+internal val ProviderSetting?.acceptsSavedSelection: Boolean
+    get() = this is ProviderSetting.AntigravityCli || this?.enabled == true
+
+fun Settings.chatEffort(assistant: Assistant = getCurrentAssistant()): String? =
+    if (assistant.chatModelId == null) chatCliEffort else assistant.chatCliEffort
+
+internal fun Settings.reconcileCliEfforts(old: Settings): Settings {
+    fun retain(model: Uuid?, previous: Uuid?, effort: String?): String? {
+        if (effort == null || model == previous) return effort
+        val cli = providers.filterIsInstance<ProviderSetting.AntigravityCli>().firstOrNull() ?: return null
+        val id = cli.models.find { it.id == model }?.modelId ?: return null
+        return effort.takeIf { cli.catalog[id]?.efforts?.any { it.id == effort } == true }
+    }
+    val loginChanged = builtInCliEnvOverrides.firstOrNull { it.id == CliAgent.AGY } !=
+        old.builtInCliEnvOverrides.firstOrNull { it.id == CliAgent.AGY }
+    val updated = copy(
+        providers = if (!loginChanged) providers else providers.mapPreservingIdentity {
+            if (it !is ProviderSetting.AntigravityCli || it.hostId == null) it
+            else it.copy(sourceRevision = Uuid.random().toString())
+        },
+        chatCliEffort = retain(chatModelId, old.chatModelId, chatCliEffort),
+        fastCliEffort = retain(fastModelId, old.fastModelId, fastCliEffort),
+        titleCliEffort = retain(titleModelId, old.titleModelId, titleCliEffort),
+        translateCliEffort = retain(translateModeId, old.translateModeId, translateCliEffort),
+        translateVisionCliEffort = retain(translateVisionModelId, old.translateVisionModelId, translateVisionCliEffort),
+        ocrCliEffort = retain(ocrModelId, old.ocrModelId, ocrCliEffort),
+        assistants = if (assistants === old.assistants) assistants else assistants.mapPreservingIdentity { assistant ->
+            val effort = retain(assistant.chatModelId, old.getAssistantById(assistant.id)?.chatModelId, assistant.chatCliEffort)
+            if (effort == assistant.chatCliEffort) assistant else assistant.copy(chatCliEffort = effort)
+        },
+        tuiqiao = if (tuiqiao == old.tuiqiao) tuiqiao else tuiqiao.copy(
+            defaultCliEffort = retain(tuiqiao.defaultModelId, old.tuiqiao.defaultModelId, tuiqiao.defaultCliEffort),
+            roles = tuiqiao.roles.map { role ->
+                role.copy(cliEffort = retain(role.modelId, old.tuiqiao.roles.find { it.id == role.id }?.modelId, role.cliEffort))
+            },
+        ),
+        compression = compression.copy(cliEffort = retain(compression.modelId, old.compression.modelId, compression.cliEffort)),
+        memoryDream = memoryDream.copy(cliEffort = retain(memoryDream.modelId, old.memoryDream.modelId, memoryDream.cliEffort)),
+        zaizao = zaizao.copy(cliEffort = retain(zaizao.modelId, old.zaizao.modelId, zaizao.cliEffort)),
+        book = book.copy(cliEffort = retain(book.modelId, old.book.modelId, book.cliEffort)),
+        promptPolish = promptPolish.copy(cliEffort = retain(promptPolish.modelId, old.promptPolish.modelId, promptPolish.cliEffort)),
+        qubagu = qubagu.copy(refineCliEffort = retain(qubagu.refineModelId, old.qubagu.refineModelId, qubagu.refineCliEffort)),
+    )
+    return if (updated == this) this else updated
+}
+
 fun Settings.isNotConfigured() = providers.all { it.models.isEmpty() }
 
 /** Ordinary edits and recovery images may contain an older copy of an assistant's permissions. */
@@ -1854,8 +1962,12 @@ internal fun Settings.preservingAssistantCollaboration(current: Settings): Setti
 }
 
 /** 把助手的聊天模型换成 [modelId]（App 内聊天页、悬浮面板和 Web 端换模型都是这个语义）。 */
-fun Settings.withAssistantModel(assistantId: Uuid, modelId: Uuid): Settings = copy(
-    assistants = assistants.map { if (it.id == assistantId) it.copy(chatModelId = modelId) else it },
+fun Settings.withAssistantModel(
+    assistantId: Uuid,
+    modelId: Uuid,
+    cliEffort: String? = getAssistantById(assistantId)?.takeIf { it.chatModelId == modelId }?.chatCliEffort,
+): Settings = copy(
+    assistants = assistants.map { if (it.id == assistantId) it.copy(chatModelId = modelId, chatCliEffort = cliEffort) else it },
 )
 
 fun Settings.findModelById(uuid: Uuid?, fallback: Uuid? = null): Model? {
@@ -1926,7 +2038,9 @@ fun Settings.getSelectedASRProvider(): ASRProviderSetting? {
 fun Model.findProvider(providers: List<ProviderSetting>, checkOverwrite: Boolean = true): ProviderSetting? {
     val provider = findModelProviderFromList(providers) ?: return null
     val providerOverwrite = this.providerOverwrite
-    if (checkOverwrite && providerOverwrite != null) {
+    if (checkOverwrite && providerOverwrite != null && provider !is ProviderSetting.AntigravityCli &&
+        providerOverwrite !is ProviderSetting.AntigravityCli
+    ) {
         return providerOverwrite.copyProvider(models = emptyList())
     }
     return provider

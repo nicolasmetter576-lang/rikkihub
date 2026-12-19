@@ -1,5 +1,7 @@
 package me.rerere.rikkihub.ui.pages.extensions.workspace
 
+import me.rerere.rikkihub.ui.components.ai.label
+import me.rerere.rikkihub.ui.pages.chat.cli.CliChoiceChip
 import me.rerere.rikkihub.ui.components.ui.AppBarAction
 import me.rerere.rikkihub.ui.theme.LocalFinishes
 import me.rerere.rikkihub.ui.theme.AppSpacing
@@ -902,13 +904,17 @@ fun WorkspaceDeviceFilesPanel(
                         !canTranslate() -> toaster.show(context.getString(R.string.workspace_editor_unavailable), type = ToastType.Error)
                         range.collapsed || field.text.subSequence(range.min, range.max).isBlank() ->
                             toaster.show(context.getString(R.string.workspace_translate_select), type = ToastType.Info)
-                        else -> translation = WorkspaceTranslation(field.text.toString(), range)
+                        else -> translation = WorkspaceTranslation(field.text.toString(), range, "$workspaceId/$mountId/${editing.path}")
                     }
                 })
                 translation?.let { session ->
                     val range = session.range
                     fun current() = translation === session && canTranslate() && !vm.editorFlushController.hasPendingEdits &&
                         field.selection == range && field.text.sameTextAs(session.before)
+                    if (session.collapsed) {
+                        CliChoiceChip(stringResource(R.string.agy_expand, session.progress?.label() ?: stringResource(R.string.translate)), false,
+                            { session.collapsed = false })
+                    }
                     WorkspaceTranslationSheet(
                         session = session,
                         markdown = markdown,

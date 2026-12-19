@@ -1,5 +1,7 @@
 package me.rerere.rikkihub.ui.pages.assistant.detail
 
+import me.rerere.rikkihub.ui.components.ai.cliFor
+import androidx.compose.material3.MaterialTheme
 import me.rerere.rikkihub.ui.theme.LocalFinishes
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -48,7 +50,11 @@ fun AssistantRequestPage(id: String) {
         },
         containerColor = LocalFinishes.current.linen,
     ) { innerPadding ->
-        AssistantRequestContent(
+        val settings by vm.settings.collectAsStateWithLifecycle()
+        if (settings.providers.cliFor(assistant.chatModelId ?: settings.chatModelId) != null) {
+            Text(stringResource(R.string.agy_parameters), Modifier.padding(innerPadding).padding(12.dp),
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        } else AssistantRequestContent(
             innerPadding = innerPadding,
             assistant = assistant,
             onUpdate = { vm.update(it) }

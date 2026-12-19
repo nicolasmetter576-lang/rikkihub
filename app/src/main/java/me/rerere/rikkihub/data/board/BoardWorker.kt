@@ -1,5 +1,7 @@
 package me.rerere.rikkihub.data.board
 
+import me.rerere.rikkihub.data.datastore.acceptsSavedSelection
+import me.rerere.rikkihub.data.datastore.chatEffort
 import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -166,8 +168,8 @@ class BoardWorker(
         val model = if (target != null) null else {
             val selected = writer ?: fixed ?: app.findModelById(assistant.chatModelId ?: app.chatModelId)
                 ?: error(collaborationStatus.boardModel)
-            check(isToolCapableChatModel(selected) && selected.findProvider(app.providers, false)?.enabled == true &&
-                selected.findProvider(app.providers)?.enabled == true
+            check(isToolCapableChatModel(selected) && selected.findProvider(app.providers, false).acceptsSavedSelection &&
+                selected.findProvider(app.providers).acceptsSavedSelection
             ) { collaborationStatus.boardModel }
             if (job.mode != CollaborationMode.TRINE || fixed != null) {
                 check(presetModelConfigConflict(selected, maintainer ?: builtinMaintainer) == null) {
@@ -176,7 +178,12 @@ class BoardWorker(
             }
             selected
         }
-        return Execution(settings, app, assistant, model, target)
+        val effort = when {
+            writer != null -> settings.writerCliEffort
+            fixed != null -> maintainer?.cliEffort
+            else -> app.chatEffort(assistant)
+        }
+        return Execution(settings, app, assistant.copy(chatCliEffort = effort), model, target)
     }
 
     internal suspend fun unavailableReason(job: Job): String? = try {

@@ -1,5 +1,8 @@
 package me.rerere.rikkihub.ui.pages.assistant.detail
 
+import me.rerere.rikkihub.ui.components.ai.CliParameters
+import me.rerere.rikkihub.ui.components.ai.cliFor
+import me.rerere.rikkihub.data.datastore.chatEffort
 import me.rerere.rikkihub.ui.theme.LocalFinishes
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -119,6 +122,9 @@ internal fun AssistantBasicContent(
     onUpdate: (Assistant) -> Unit,
     vm: AssistantDetailVM
 ) {
+    val settings by vm.settings.collectAsStateWithLifecycle()
+    val activeId = assistant.chatModelId ?: settings.chatModelId
+    val cli = providers.cliFor(activeId)
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -159,15 +165,12 @@ internal fun AssistantBasicContent(
                 },
                 content = {
                     ModelSelector(
-                        modelId = assistant.chatModelId,
+                        modelId = if (cli == null) assistant.chatModelId else activeId,
                         providers = providers,
                         type = ModelType.CHAT,
-                        onSelect = {
-                            onUpdate(
-                                assistant.copy(
-                                    chatModelId = it.id
-                                )
-                            )
+                        currentCliEffort = settings.chatEffort(assistant),
+                        onSelectWithEffort = { model, effort ->
+                            onUpdate(assistant.copy(chatModelId = model.id, chatCliEffort = effort))
                         },
                     )
                 }
@@ -368,20 +371,28 @@ internal fun AssistantBasicContent(
         Card(
             colors = CustomColors.cardColorsOnSurfaceContainer
         ) {
-            FormItem(
-                modifier = Modifier.padding(8.dp),
-                label = {
-                    Text(stringResource(R.string.assistant_page_thinking_budget))
-                },
-                tail = {
-                    ReasoningButton(
-                        reasoningLevel = assistant.reasoningLevel,
-                        onUpdateReasoningLevel = { level ->
-                            onUpdate(assistant.copy(reasoningLevel = level))
-                        }
-                    )
+            if (cli != null) {
+                Column(Modifier.padding(12.dp)) {
+                    CliParameters(cli, activeId, settings.chatEffort(assistant)) { effort ->
+                        onUpdate(assistant.copy(chatModelId = activeId, chatCliEffort = effort))
+                    }
                 }
-            )
+            } else {
+                FormItem(
+                    modifier = Modifier.padding(8.dp),
+                    label = {
+                        Text(stringResource(R.string.assistant_page_thinking_budget))
+                    },
+                    tail = {
+                        ReasoningButton(
+                            reasoningLevel = assistant.reasoningLevel,
+                            onUpdateReasoningLevel = { level ->
+                                onUpdate(assistant.copy(reasoningLevel = level))
+                            }
+                        )
+                    }
+                )
+            }
             HorizontalDivider()
             FormItem(
                 modifier = Modifier.padding(8.dp),
@@ -422,215 +433,217 @@ internal fun AssistantBasicContent(
                     )
                 }
             )
-            HorizontalDivider()
-            FormItem(
-                modifier = Modifier.padding(8.dp),
-                label = {
-                    Text(stringResource(R.string.assistant_page_max_tokens))
-                },
-                tail = {
-                    var maxTokensInput by remember(assistant.id, assistant.maxTokens) {
-                        mutableStateOf(assistant.maxTokens?.toString() ?: "")
-                    }
-                    val focusManager = LocalFocusManager.current
-
-                    fun commitMaxTokens() {
-                        val tokens = if (maxTokensInput.isBlank()) {
-                            null
-                        } else {
-                            maxTokensInput.toIntOrNull()?.takeIf { it > 0 }
+            if (cli == null) {
+                HorizontalDivider()
+                FormItem(
+                    modifier = Modifier.padding(8.dp),
+                    label = {
+                        Text(stringResource(R.string.assistant_page_max_tokens))
+                    },
+                    tail = {
+                        var maxTokensInput by remember(assistant.id, assistant.maxTokens) {
+                            mutableStateOf(assistant.maxTokens?.toString() ?: "")
                         }
-                        maxTokensInput = tokens?.toString() ?: maxTokensInput.ifBlank { "" }
-                        if (tokens != assistant.maxTokens) {
-                            onUpdate(assistant.copy(maxTokens = tokens))
-                        }
-                    }
+                        val focusManager = LocalFocusManager.current
 
-                    OutlinedTextField(
-                        value = maxTokensInput,
-                        onValueChange = { text ->
-                            if (text.isEmpty() || text.all(Char::isDigit)) {
-                                maxTokensInput = text
+                        fun commitMaxTokens() {
+                            val tokens = if (maxTokensInput.isBlank()) {
+                                null
+                            } else {
+                                maxTokensInput.toIntOrNull()?.takeIf { it > 0 }
                             }
-                        },
-                        modifier = Modifier
-                            .fillMaxWidth(0.33f)
-                            .onFocusChanged { focusState ->
-                                if (!focusState.isFocused) {
+                            maxTokensInput = tokens?.toString() ?: maxTokensInput.ifBlank { "" }
+                            if (tokens != assistant.maxTokens) {
+                                onUpdate(assistant.copy(maxTokens = tokens))
+                            }
+                        }
+
+                        OutlinedTextField(
+                            value = maxTokensInput,
+                            onValueChange = { text ->
+                                if (text.isEmpty() || text.all(Char::isDigit)) {
+                                    maxTokensInput = text
+                                }
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth(0.33f)
+                                .onFocusChanged { focusState ->
+                                    if (!focusState.isFocused) {
+                                        commitMaxTokens()
+                                    }
+                                },
+                            keyboardOptions = KeyboardOptions(
+                                keyboardType = KeyboardType.Number,
+                                imeAction = ImeAction.Done
+                            ),
+                            keyboardActions = KeyboardActions(
+                                onDone = {
                                     commitMaxTokens()
+                                    focusManager.clearFocus()
                                 }
+                            ),
+                            singleLine = true,
+                            placeholder = {
+                                Text(stringResource(R.string.assistant_page_max_tokens_no_limit))
                             },
-                        keyboardOptions = KeyboardOptions(
-                            keyboardType = KeyboardType.Number,
-                            imeAction = ImeAction.Done
-                        ),
-                        keyboardActions = KeyboardActions(
-                            onDone = {
-                                commitMaxTokens()
-                                focusManager.clearFocus()
+                        )
+                    }
+                )
+                HorizontalDivider()
+                FormItem(
+                    modifier = Modifier.padding(8.dp),
+                    label = {
+                        Text(stringResource(R.string.assistant_page_temperature))
+                    },
+                    description = {
+                        Text(
+                            text = buildAnnotatedString {
+                                append(stringResource(R.string.assistant_page_temperature_warning))
                             }
-                        ),
-                        singleLine = true,
-                        placeholder = {
-                            Text(stringResource(R.string.assistant_page_max_tokens_no_limit))
-                        },
-                    )
-                }
-            )
-            HorizontalDivider()
-            FormItem(
-                modifier = Modifier.padding(8.dp),
-                label = {
-                    Text(stringResource(R.string.assistant_page_temperature))
-                },
-                description = {
-                    Text(
-                        text = buildAnnotatedString {
-                            append(stringResource(R.string.assistant_page_temperature_warning))
-                        }
-                    )
-                },
-                tail = {
-                    Switch(
-                        contentDescription = stringResource(R.string.assistant_page_temperature),
-                        checked = assistant.temperature != null,
-                        onCheckedChange = { enabled ->
-                            onUpdate(
-                                assistant.copy(
-                                    temperature = if (enabled) 1.0f else null
+                        )
+                    },
+                    tail = {
+                        Switch(
+                            contentDescription = stringResource(R.string.assistant_page_temperature),
+                            checked = assistant.temperature != null,
+                            onCheckedChange = { enabled ->
+                                onUpdate(
+                                    assistant.copy(
+                                        temperature = if (enabled) 1.0f else null
+                                    )
                                 )
-                            )
-                        }
-                    )
-                }
-            ) {
-                if (assistant.temperature != null) {
-                    var temperatureInput by remember(assistant.id, assistant.temperature) {
-                        mutableStateOf(assistant.temperature.toString())
+                            }
+                        )
                     }
-                    val temperatureValue = temperatureInput.toFloatOrNull()
-                    val focusManager = LocalFocusManager.current
-
-                    fun commitTemperature() {
-                        val value = temperatureInput.toFloatOrNull()?.takeIf { it in 0f..2f }
-                        if (value == null) {
-                            temperatureInput = assistant.temperature.toString()
-                            return
+                ) {
+                    if (assistant.temperature != null) {
+                        var temperatureInput by remember(assistant.id, assistant.temperature) {
+                            mutableStateOf(assistant.temperature.toString())
                         }
-                        temperatureInput = value.toString()
-                        if (value != assistant.temperature) {
-                            onUpdate(assistant.copy(temperature = value))
-                        }
-                    }
+                        val temperatureValue = temperatureInput.toFloatOrNull()
+                        val focusManager = LocalFocusManager.current
 
-                    OutlinedTextField(
-                        value = temperatureInput,
-                        onValueChange = { value ->
-                            temperatureInput = value
-                        },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .onFocusChanged { focusState ->
-                                if (!focusState.isFocused) {
+                        fun commitTemperature() {
+                            val value = temperatureInput.toFloatOrNull()?.takeIf { it in 0f..2f }
+                            if (value == null) {
+                                temperatureInput = assistant.temperature.toString()
+                                return
+                            }
+                            temperatureInput = value.toString()
+                            if (value != assistant.temperature) {
+                                onUpdate(assistant.copy(temperature = value))
+                            }
+                        }
+
+                        OutlinedTextField(
+                            value = temperatureInput,
+                            onValueChange = { value ->
+                                temperatureInput = value
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .onFocusChanged { focusState ->
+                                    if (!focusState.isFocused) {
+                                        commitTemperature()
+                                    }
+                                },
+                            keyboardOptions = KeyboardOptions(
+                                keyboardType = KeyboardType.Decimal,
+                                imeAction = ImeAction.Done
+                            ),
+                            keyboardActions = KeyboardActions(
+                                onDone = {
                                     commitTemperature()
+                                    focusManager.clearFocus()
                                 }
-                            },
-                        keyboardOptions = KeyboardOptions(
-                            keyboardType = KeyboardType.Decimal,
-                            imeAction = ImeAction.Done
-                        ),
-                        keyboardActions = KeyboardActions(
-                            onDone = {
-                                commitTemperature()
-                                focusManager.clearFocus()
+                            ),
+                            singleLine = true,
+                            isError = temperatureValue == null || temperatureValue !in 0f..2f,
+                            supportingText = {
+                                Text("0 - 2")
                             }
-                        ),
-                        singleLine = true,
-                        isError = temperatureValue == null || temperatureValue !in 0f..2f,
-                        supportingText = {
-                            Text("0 - 2")
-                        }
-                    )
+                        )
+                    }
                 }
-            }
-            HorizontalDivider()
-            FormItem(
-                modifier = Modifier.padding(8.dp),
-                label = {
-                    Text(stringResource(R.string.assistant_page_top_p))
-                },
-                description = {
-                    Text(
-                        text = buildAnnotatedString {
-                            append(stringResource(R.string.assistant_page_top_p_warning))
-                        }
-                    )
-                },
-                tail = {
-                    Switch(
-                        contentDescription = stringResource(R.string.assistant_page_top_p),
-                        checked = assistant.topP != null,
-                        onCheckedChange = { enabled ->
-                            onUpdate(
-                                assistant.copy(
-                                    topP = if (enabled) 1.0f else null
+                HorizontalDivider()
+                FormItem(
+                    modifier = Modifier.padding(8.dp),
+                    label = {
+                        Text(stringResource(R.string.assistant_page_top_p))
+                    },
+                    description = {
+                        Text(
+                            text = buildAnnotatedString {
+                                append(stringResource(R.string.assistant_page_top_p_warning))
+                            }
+                        )
+                    },
+                    tail = {
+                        Switch(
+                            contentDescription = stringResource(R.string.assistant_page_top_p),
+                            checked = assistant.topP != null,
+                            onCheckedChange = { enabled ->
+                                onUpdate(
+                                    assistant.copy(
+                                        topP = if (enabled) 1.0f else null
+                                    )
                                 )
-                            )
-                        }
-                    )
-                }
-            ) {
-                assistant.topP?.let { topP ->
-                    var topPInput by remember(assistant.id, topP) {
-                        mutableStateOf(topP.toString())
-                    }
-                    val topPValue = topPInput.toFloatOrNull()
-                    val focusManager = LocalFocusManager.current
-
-                    fun commitTopP() {
-                        val value = topPInput.toFloatOrNull()?.takeIf { it in 0f..1f }
-                        if (value == null) {
-                            topPInput = topP.toString()
-                            return
-                        }
-                        topPInput = value.toString()
-                        if (value != topP) {
-                            onUpdate(assistant.copy(topP = value))
-                        }
-                    }
-
-                    OutlinedTextField(
-                        value = topPInput,
-                        onValueChange = { value ->
-                            topPInput = value
-                        },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .onFocusChanged { focusState ->
-                                if (!focusState.isFocused) {
-                                    commitTopP()
-                                }
-                            },
-                        keyboardOptions = KeyboardOptions(
-                            keyboardType = KeyboardType.Decimal,
-                            imeAction = ImeAction.Done
-                        ),
-                        keyboardActions = KeyboardActions(
-                            onDone = {
-                                commitTopP()
-                                focusManager.clearFocus()
                             }
-                        ),
-                        singleLine = true,
-                        isError = topPValue == null || topPValue !in 0f..1f,
-                        supportingText = {
-                            Text("0 - 1")
+                        )
+                    }
+                ) {
+                    assistant.topP?.let { topP ->
+                        var topPInput by remember(assistant.id, topP) {
+                            mutableStateOf(topP.toString())
                         }
-                    )
+                        val topPValue = topPInput.toFloatOrNull()
+                        val focusManager = LocalFocusManager.current
+
+                        fun commitTopP() {
+                            val value = topPInput.toFloatOrNull()?.takeIf { it in 0f..1f }
+                            if (value == null) {
+                                topPInput = topP.toString()
+                                return
+                            }
+                            topPInput = value.toString()
+                            if (value != topP) {
+                                onUpdate(assistant.copy(topP = value))
+                            }
+                        }
+
+                        OutlinedTextField(
+                            value = topPInput,
+                            onValueChange = { value ->
+                                topPInput = value
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .onFocusChanged { focusState ->
+                                    if (!focusState.isFocused) {
+                                        commitTopP()
+                                    }
+                                },
+                            keyboardOptions = KeyboardOptions(
+                                keyboardType = KeyboardType.Decimal,
+                                imeAction = ImeAction.Done
+                            ),
+                            keyboardActions = KeyboardActions(
+                                onDone = {
+                                    commitTopP()
+                                    focusManager.clearFocus()
+                                }
+                            ),
+                            singleLine = true,
+                            isError = topPValue == null || topPValue !in 0f..1f,
+                            supportingText = {
+                                Text("0 - 1")
+                            }
+                        )
+                    }
                 }
+                HorizontalDivider()
+                SamplingExtras(assistant = assistant, onUpdate = onUpdate)
             }
-            HorizontalDivider()
-            SamplingExtras(assistant = assistant, onUpdate = onUpdate)
             HorizontalDivider()
             FormItem(
                 modifier = Modifier.padding(8.dp),

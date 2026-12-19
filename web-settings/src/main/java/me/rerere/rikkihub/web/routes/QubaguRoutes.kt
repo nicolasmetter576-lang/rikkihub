@@ -125,7 +125,8 @@ internal suspend fun mergeQubaguConfig(config: QubaguConfig, body: JsonObject, s
         if (model == null || model.type != ModelType.CHAT) throw BadRequestException("Unknown chat model")
     }
     if ((merged.refinePrompt?.length ?: 0) > QubaguConfig.MAX_REFINE_PROMPT_CHARS) throw BadRequestException("'refinePrompt' is too long")
-    return merged.copy(refinePrompt = merged.refinePrompt?.takeIf { it.isNotBlank() && it != QubaguRefine.DEFAULT_PROMPT })
+    return merged.copy(refineCliEffort = body.effortFor(settings, merged.refineModelId,
+        config.refineModelId, config.refineCliEffort, "refineCliEffort"), refinePrompt = merged.refinePrompt?.takeIf { it.isNotBlank() && it != QubaguRefine.DEFAULT_PROMPT })
 }
 
 /** 解析规则文件并关掉写错正则的规则；文件不合格是 400 `QUBAGU_RULES_<原因>`。 */

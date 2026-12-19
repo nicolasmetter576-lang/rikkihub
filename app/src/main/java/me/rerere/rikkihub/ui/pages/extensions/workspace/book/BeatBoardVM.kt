@@ -86,8 +86,8 @@ class BeatBoardVM(
 
     fun markInsertions(insertions: List<BeatInsertion>) = markInserted(insertions.map { it.beatId to it.block })
 
-    fun write(beatId: String, note: String = "", modelId: Uuid? = null) {
-        writer.write(key, listOf(beatId), note, modelId)
+    fun write(beatId: String, note: String = "", modelId: Uuid? = null, cliEffort: String? = null) {
+        writer.write(key, listOf(beatId), note, modelId, cliEffort)
     }
 
     fun writeAll() = work { writer.writeAll(key) }

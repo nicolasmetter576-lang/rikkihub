@@ -1,6 +1,13 @@
 package me.rerere.rikkihub.web.routes
 
 import io.ktor.http.HttpStatusCode
+import me.rerere.rikkihub.data.cli.AntigravityCliProvider
+import me.rerere.rikkihub.data.cli.CliAgent
+import me.rerere.rikkihub.data.cli.CliSourceException
+import me.rerere.rikkihub.data.cli.cliProvider
+import me.rerere.rikkihub.web.dto.CliProviderStatus
+import me.rerere.rikkihub.web.dto.CliHostRequest
+import me.rerere.rikkihub.web.dto.CliSlotRequest
 import io.ktor.server.request.receive
 import io.ktor.server.response.respond
 import io.ktor.server.routing.Route
@@ -115,8 +122,62 @@ internal fun modelCapabilitiesFor(modelId: String): ModelCapabilitiesResponse {
 fun Route.providerRoutes(
     settingsStore: SettingsStore,
     providerManager: ProviderManager,
+    chatService: me.rerere.rikkihub.service.ChatService? = null,
 ) {
     route("/providers") {
+        route("/antigravity-cli") {
+            fun runtime() = (providerManager.getProvider("antigravity_cli") as AntigravityCliProvider).runtime
+            suspend fun status(): CliProviderStatus {
+                val runtime = runtime()
+                val settings = settingsStore.settingsFlow.value
+                val provider = settings.cliProvider()
+                val override = settings.builtInCliEnvOverrides.any { entry ->
+                    entry.id == CliAgent.AGY && entry.envVars.any { it.name == "GEMINI_API_KEY" && it.value.isNotBlank() }
+                }
+                val titleFailures = chatService?.cliTitleFailures?.value?.map(kotlin.uuid.Uuid::toString).orEmpty()
+                return CliProviderStatus(provider.hostId, runtime.hosts(), override, provider.needsBinding,
+                    runtime.refreshing.value, provider.refreshError, provider.catalog, provider.models,
+                    provider.sourceRevision, runtime.queue.states.value, titleFailures)
+            }
+            get("/status") { call.respond(status()) }
+            post("/ensure") {
+                try { runtime().ensureCatalogIfNeeded() } catch (_: CliSourceException) { }
+                call.respond(status())
+            }
+            post("/refresh") {
+                try { runtime().refresh() } catch (_: CliSourceException) { }
+                call.respond(status())
+            }
+            put("/host") {
+                val host = call.receive<CliHostRequest>().hostId ?: throw BadRequestException("Missing hostId")
+                if (runtime().hosts().none { it.id == host && it.ready }) throw BadRequestException("本机 CLI 环境未就绪")
+                try { runtime().refresh(host) } catch (_: CliSourceException) { }
+                call.respond(status())
+            }
+            post("/preempt/{id}") {
+                runtime().queue.preempt(call.parameters["id"].toUuid("queue id"))
+                call.respond(status())
+            }
+            put("/slots/{slot}") {
+                val slot = call.parameters["slot"].orEmpty()
+                val id = call.request.queryParameters["id"]
+                val body = call.receive<JsonObject>()
+                settingsStore.update { it.withCliSlot(slot, id, body) }
+                call.respond(HttpStatusCode.NoContent)
+            }
+            post("/reset-effort") {
+                val target = call.receive<CliSlotRequest>()
+                settingsStore.update { it.withCliSlot(target.slot, target.id, JsonObject(emptyMap()), reset = true) }
+                call.respond(HttpStatusCode.NoContent)
+            }
+            get("/tasks") { call.respond(runtime().pendingLongText(call.longOwner)) }
+            delete("/tasks/{id}") {
+                val id = call.parameters["id"].orEmpty()
+                call.longStreams.discard(call.longOwner, id)
+                runtime().discardLongText(id, call.longOwner)
+                call.respond(HttpStatusCode.NoContent)
+            }
+        }
         post {
             val request = call.receive<CreateProviderRequest>()
             val provider = createProvider(request.type, request.name)
@@ -257,7 +318,7 @@ fun Route.providerRoutes(
                     providerManager.getProviderByType(provider).listModels(provider)
                 }.let { models ->
                     // 与 App 一致：按型号认出图片输入/输出、工具、推理和上下文长度，导入时不用逐个勾
-                    RemoteModelsResponse(models = models.map(ModelRegistry::withDetectedCapabilities))
+                    RemoteModelsResponse(models = if (provider is ProviderSetting.AntigravityCli) models else models.map(ModelRegistry::withDetectedCapabilities))
                 }
             } catch (error: TimeoutCancellationException) {
                 RemoteModelsResponse(error = "Timed out after ${REMOTE_MODELS_TIMEOUT_MS / 1000}s")
@@ -275,7 +336,10 @@ fun Route.providerRoutes(
                 val raw = call.receive<JsonObject>()
                 val draft = parseModelUpdate(raw)
                 val model = draft.incoming.copy(id = kotlin.uuid.Uuid.random())
-                val updated = updateProvider(settingsStore, id) { it.addModel(model) }
+                val updated = updateProvider(settingsStore, id) {
+                    if (it is ProviderSetting.AntigravityCli) throw BadRequestException("Refresh the CLI catalog instead")
+                    it.addModel(model)
+                }
                 val created = updated.models.find { it.id == model.id }
                     ?: throw BadRequestException("Failed to add model")
                 call.respond(HttpStatusCode.Created, projectModelForWeb(created))
@@ -302,6 +366,7 @@ fun Route.providerRoutes(
                 val modelId = call.parameters["modelId"].toUuid("modelId")
                 val existingProvider = settingsStore.settingsFlow.value.providers.find { it.id == id }
                     ?: throw NotFoundException("Provider not found")
+                if (existingProvider is ProviderSetting.AntigravityCli) throw BadRequestException("CLI models are managed locally")
                 val model = requireModel(existingProvider, modelId)
                 updateProvider(settingsStore, id) { it.delModel(model) }
                 call.respond(HttpStatusCode.NoContent)

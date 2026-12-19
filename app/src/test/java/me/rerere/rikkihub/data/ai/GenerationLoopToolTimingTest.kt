@@ -119,14 +119,14 @@ class GenerationLoopToolTimingTest {
     @Test
     fun `parallel calls are timed separately`() = runBlocking {
         val bothStarted = CompletableDeferred<Unit>()
-        var count = 0
+        val count = java.util.concurrent.atomic.AtomicInteger(0)
         val quick = tool("quick", ToolConcurrency.Parallel) {
-            if (++count == 2) bothStarted.complete(Unit)
+            if (count.incrementAndGet() == 2) bothStarted.complete(Unit)
             withTimeout(5_000) { bothStarted.await() }
             "q"
         }
         val slow = tool("slow", ToolConcurrency.Parallel) {
-            if (++count == 2) bothStarted.complete(Unit)
+            if (count.incrementAndGet() == 2) bothStarted.complete(Unit)
             withTimeout(5_000) { bothStarted.await() }
             delay(120)
             "s"

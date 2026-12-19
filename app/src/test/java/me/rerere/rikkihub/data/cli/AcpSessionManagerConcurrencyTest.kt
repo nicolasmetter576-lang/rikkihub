@@ -18,6 +18,10 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withTimeout
 import me.rerere.rikkihub.data.datastore.SettingsStore
+import me.rerere.rikkihub.AppScope
+import me.rerere.ai.provider.ProviderSetting.AntigravityCli
+import kotlinx.coroutines.async
+import kotlinx.serialization.json.JsonArray
 import me.rerere.rikkihub.data.db.dao.WorkspaceDAO
 import me.rerere.rikkihub.data.db.entity.WorkspaceEntity
 import me.rerere.rikkihub.data.mutation.MutationRuntime
@@ -87,6 +91,7 @@ class AcpSessionManagerConcurrencyTest {
             thread(isDaemon = true, name = "fake-acp-subprocess") {
                 try {
                     val reader = BufferedReader(InputStreamReader(clientToAgentIn, Charsets.UTF_8))
+                    var channel = 0
                     while (!closedFlag.get()) {
                         val line = reader.readLine() ?: break
                         val idMatch = Regex("\"id\"\\s*:\\s*(\\d+)").find(line)
@@ -100,9 +105,13 @@ class AcpSessionManagerConcurrencyTest {
                                 """{"jsonrpc":"2.0","id":$id,"result":{"agentInfo":{"name":"fake","version":"1.0"},"agentCapabilities":{"sessionCapabilities":{"close":{}}},"authMethods":[]}}""" + "\n"
                             agentToClientOut.write(resp.toByteArray(Charsets.UTF_8))
                             agentToClientOut.flush()
-                        } else if (line.contains("\"session/new\"")) {
+                        } else if (line.contains("\"session/new\"") || line.contains("\"session/set_config_option\"")) {
+                            val model = if (line.contains("\"session/new\"")) {
+                                channel++
+                                "m1"
+                            } else "m2"
                             val resp =
-                                """{"jsonrpc":"2.0","id":$id,"result":{"sessionId":"probe-sess-1","configOptions":[{"id":"model","name":"Model","type":"select","category":"model","currentValue":"m1","options":[{"value":"m1","name":"Model One"},{"value":"m2","name":"Model Two"}]}]}}""" + "\n"
+                                """{"jsonrpc":"2.0","id":$id,"result":{"sessionId":"probe-sess-$channel","configOptions":[{"id":"model","name":"Model","type":"select","category":"model","currentValue":"$model","options":[{"value":"m1","name":"Model One"},{"value":"m2","name":"Model Two"}]}]}}""" + "\n"
                             agentToClientOut.write(resp.toByteArray(Charsets.UTF_8))
                             agentToClientOut.flush()
                         } else if (line.contains("\"session/close\"")) {
@@ -141,6 +150,7 @@ class AcpSessionManagerConcurrencyTest {
 
     private fun buildFixture(
         onRequest: (WorkspaceSubprocessRequest) -> Unit = {},
+        onSettings: (SettingsStore, Context) -> Unit = { _, _ -> },
         subprocessFactory: () -> FakeAcpSubprocess,
     ): Triple<AcpSessionManager, WorkspaceRepository, CopyOnWriteArrayList<FakeAcpSubprocess>> {
         val base = temp.newFolder("acp-mgr-${System.nanoTime()}")
@@ -220,9 +230,11 @@ class AcpSessionManagerConcurrencyTest {
         val fakeContext = object : ContextWrapper(null) {
             override fun getApplicationContext(): Context = this
             override fun getCacheDir(): File = cacheDir
+            override fun getNoBackupFilesDir(): File = File(base, "no-backup")
             override fun registerComponentCallbacks(callback: ComponentCallbacks?) = Unit
             override fun getSystemService(name: String): Any? = null
         }
+        onSettings(settings, fakeContext)
         val catalogStore = CliCatalogStore(File(base, CliCatalogStore.FILE_NAME))
         val acpManager = AcpSessionManager(
             context = fakeContext,
@@ -231,6 +243,84 @@ class AcpSessionManagerConcurrencyTest {
             catalogStore = catalogStore,
         )
         return Triple(acpManager, repository, spawned)
+    }
+
+    @Test
+    fun testAntigravityCliProbeReusesChannelsWhileSensitiveAndRefreshedProcessesAreIsolated() = runBlocking {
+        val entered = CompletableDeferred<Unit>()
+        val proceed = CompletableDeferred<Unit>()
+        lateinit var store: SettingsStore
+        lateinit var context: Context
+        val (manager, repository, processes) = buildFixture(onSettings = { settings, ctx ->
+            store = settings
+            context = ctx
+        }) { FakeAcpSubprocess({ entered.complete(Unit) }, proceed) }
+        val root = checkNotNull(repository.localLinuxDir("ws-local"))
+        val binary = File(root, "usr/bin/agy").apply { parentFile.mkdirs(); writeText("stub") }
+        store.settingsSnapshot()
+        store.update { current -> current.copy(providers = current.providers.map {
+            if (it is AntigravityCli) it.copy(hostId = "ws-local") else it
+        }) }
+        val app = AppScope()
+        try {
+            withTimeout(15_000L) {
+                val runtime = AntigravityCliRuntime(context, store, repository, manager, app)
+                val probe = async(Dispatchers.IO) { runtime.ensureCatalogIfNeeded() }
+                entered.await()
+                assertTrue(runtime.refreshing.value)
+                assertEquals(null, store.settingsSnapshot().cliProvider().refreshError)
+                proceed.complete(Unit)
+                val provider = probe.await()
+                assertFalse(runtime.refreshing.value)
+                assertTrue(provider.models.isNotEmpty())
+                val agent = runtime.requireCurrent(provider)
+                val model = provider.models.first()
+                val oldCatalog = provider.copy(catalog = provider.catalog + (model.modelId to
+                    me.rerere.ai.provider.CliModelInfo(efforts = listOf(me.rerere.ai.provider.CliEffortOption("retired", "旧档")))))
+                val failed = runCatching {
+                    AntigravityCliProvider(runtime).generateText(oldCatalog, listOf(me.rerere.ai.ui.UIMessage.user("测试")),
+                        me.rerere.ai.provider.TextGenerationParams(model, cliEffort = "retired"))
+                }.exceptionOrNull()
+                assertEquals("思考档位已下架，请改用此型号默认档", failed?.message)
+                suspend fun turn(sensitive: Boolean) = runtime.process(provider, agent, sensitive) { session, _, _ ->
+                    open(null, JsonArray(emptyList()))
+                    session
+                }
+                val a = turn(false)
+                val b = turn(false)
+                assertTrue(a === b)
+                val ready = CompletableDeferred<String>()
+                val other = CompletableDeferred<Unit>()
+                val first = async(Dispatchers.IO) {
+                    runtime.process(provider, agent) { _, _, _ ->
+                        ready.complete(open(null, JsonArray(emptyList())).sessionId)
+                        other.await()
+                    }
+                }
+                val one = ready.await()
+                val two = runtime.process(provider, agent) { _, _, _ -> open(null, JsonArray(emptyList())).sessionId }
+                assertFalse(one == two)
+                other.complete(Unit)
+                first.await()
+                assertEquals(1, processes.size)
+                assertFalse(a === turn(true))
+                assertTrue(processes[1].wasClosed)
+                assertFalse(processes[0].wasClosed)
+                assertEquals(1, File(context.noBackupFilesDir, "antigravity-provider").listFiles()!!.size)
+                val latest = runtime.refresh()
+                assertTrue(processes[0].wasClosed)
+                assertFalse(latest.sourceRevision == provider.sourceRevision)
+                assertTrue(runCatching { turn(false) }.exceptionOrNull() is CliSourceException)
+                assertTrue(binary.delete())
+                assertTrue(runCatching { runtime.refresh() }.exceptionOrNull() is CliSourceException)
+                assertEquals("尚未安装 Antigravity CLI", store.settingsSnapshot().cliProvider().refreshError)
+                assertFalse(runtime.refreshing.value)
+                while (!processes.last().wasClosed) delay(10)
+            }
+        } finally {
+            proceed.complete(Unit)
+            app.cancel()
+        }
     }
 
     private fun testLaunch(conversationId: Uuid) = CliLaunch(

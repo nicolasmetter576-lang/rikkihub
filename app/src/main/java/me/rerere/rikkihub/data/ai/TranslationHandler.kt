@@ -47,11 +47,11 @@ internal fun Settings.translationModel(): Model? {
 }
 
 fun Model.supportsScreenshotVision(provider: ProviderSetting): Boolean =
-    provider.enabled &&
-        type == ModelType.CHAT &&
-        Modality.IMAGE in inputModalities &&
-        Modality.TEXT in outputModalities &&
-        !ModelRegistry.QWEN_MT.match(modelId)
+    type == ModelType.CHAT && Modality.TEXT in outputModalities && when (provider) {
+        is ProviderSetting.AntigravityCli ->
+            provider.catalog[modelId]?.vision != me.rerere.ai.provider.CliVision.UNSUPPORTED
+        else -> Modality.IMAGE in inputModalities && !ModelRegistry.QWEN_MT.match(modelId)
+    }
 
 class VisionModelUnsupportedException(
     message: String = "Model does not support screenshot vision",
@@ -80,6 +80,7 @@ class TranslationHandler(
         targetLanguage: Locale,
         sensitiveContent: Boolean = false,
         requireComplete: Boolean = false,
+        task: LongTextTask? = null,
         onStreamUpdate: ((String) -> Unit)? = null,
     ): Flow<String> = flow {
         fun checkFinish(reason: String?) {
@@ -96,7 +97,56 @@ class TranslationHandler(
             providerManager.getProviderByType(provider), UsageTag(UsageSource.TRANSLATION),
         )
 
-        if (!ModelRegistry.QWEN_MT.match(model.modelId)) {
+        if (provider is ProviderSetting.AntigravityCli) {
+            val cli = CliLongText.create(providerManager, usageRecorder, UsageTag(UsageSource.TRANSLATION), provider,
+                TextGenerationParams(model = model, cliEffort = settings.translateCliEffort, sensitiveContent = sensitiveContent),
+                task, 120_000)
+            val template = settings.translatePrompt
+            var last = ""
+            suspend fun show(value: String) {
+                if (value != last && value.isNotBlank()) {
+                    last = value
+                    onStreamUpdate?.invoke(value)
+                    emit(value)
+                }
+            }
+            val terms = linkedSetOf<String>()
+            val result = cli.run(sourceText, longTextKey(template, targetLanguage.toLanguageTag()), "翻译", preserveLines = true, notes = terms,
+                prompt = { part, done ->
+                    val prompt = template.applyPlaceholders("target_lang" to targetLanguage.toString(), "source_text" to part.input)
+                    if (part.original.length == sourceText.length) listOf(UIMessage.user(prompt))
+                    else {
+                        val before = sourceText.substring(maxOf(0, part.start - 300), part.start).dropWhile { it.isLowSurrogate() }
+                        val after = sourceText.substring(part.end, minOf(sourceText.length, part.end + 200)).dropLastWhile { it.isHighSurrogate() }
+                        listOf(UIMessage.system("""
+                            只翻译当前第 ${part.number} 段，保留行、空白、代码围栏和占位符。不要翻译参考材料。
+                            上段末尾原文：$before
+                            上段末尾译文：${done.takeLast(400).dropWhile { it.isLowSurrogate() }}
+                            后文开头：$after
+                            已定术语：${terms.joinToString("、").take(1000)}
+                            只输出 <translation-${part.number}>本段译文</translation-${part.number}>，其后可另附 <terms>原文=译名（每行一条）</terms>。
+                        """.trimIndent()), UIMessage.user(prompt))
+                    }
+                }, decode = { part, raw ->
+                    if (part.original.length == sourceText.length) raw else {
+                        val open = "<translation-${part.number}>"
+                        val close = "</translation-${part.number}>"
+                        check(raw.trimStart().startsWith(open)) { "译文段号错误" }
+                        if (close !in raw) throw CliTruncated()
+                        val tail = raw.substringAfter(close).trim()
+                        if (tail.isNotEmpty()) {
+                            check(tail.startsWith("<terms>") && tail.endsWith("</terms>")) { "译文混入额外内容" }
+                            terms += tail.removeSurrounding("<terms>", "</terms>").lines().filter { '=' in it && it.length <= 100 }
+                        }
+                        raw.substringAfter(open).substringBefore(close)
+                    }
+                }, display = { raw ->
+                    if (raw.startsWith("<translation-")) raw.substringAfter(">", "").substringBefore("</translation-")
+                    else raw
+                }, preview = ::show)
+            show(result)
+            if (!requireComplete) cli.discard()
+        } else if (!ModelRegistry.QWEN_MT.match(model.modelId)) {
             // Use regular translation with prompt
             val prompt = settings.translatePrompt.applyPlaceholders(
                 "target_lang" to targetLanguage.toString(),
@@ -111,6 +161,7 @@ class TranslationHandler(
                 messages = messages,
                 params = TextGenerationParams(
                     model = model,
+                    cliEffort = settings.translateCliEffort,
                     reasoningLevel = ReasoningLevel.fromBudgetTokens(settings.translateThinkingBudget),
                     sensitiveContent = sensitiveContent,
                 ),
@@ -132,6 +183,7 @@ class TranslationHandler(
                 messages = messages,
                 params = TextGenerationParams(
                     model = model,
+                    cliEffort = settings.translateCliEffort,
                     temperature = 0.3f,
                     topP = 0.95f,
                     customBody = listOf(
@@ -189,6 +241,7 @@ class TranslationHandler(
             messages = messages,
             params = TextGenerationParams(
                 model = model,
+                cliEffort = if (settings.translateVisionModelId == null) settings.translateCliEffort else settings.translateVisionCliEffort,
                 reasoningLevel = ReasoningLevel.fromBudgetTokens(settings.translateThinkingBudget),
                 sensitiveContent = true,
             ),
@@ -234,7 +287,7 @@ class TranslationHandler(
             UsageTag(UsageSource.TRANSLATION),
         )
 
-        if (ModelRegistry.QWEN_MT.match(model.modelId)) {
+        if (provider !is ProviderSetting.AntigravityCli && ModelRegistry.QWEN_MT.match(model.modelId)) {
             val out = LinkedHashMap<Int, String>(items.size)
             var anyFailed = false
             for ((id, text) in items) {
@@ -244,6 +297,8 @@ class TranslationHandler(
                         messages = listOf(UIMessage.user(text)),
                         params = TextGenerationParams(
                             model = model,
+                            cliEffort = settings.translateCliEffort,
+                            cliBackground = true,
                             temperature = 0.3f,
                             topP = 0.95f,
                             customBody = listOf(
@@ -277,6 +332,18 @@ class TranslationHandler(
         }
 
         val prompt = AutoTranslateBatchProtocol.buildPrompt(items, targetLanguage)
+        if (provider is ProviderSetting.AntigravityCli && !CliLongText.fits(listOf(UIMessage.user(prompt)), prompt)) {
+            if (items.size == 1) {
+                val (id, text) = items.single()
+                var result = ""
+                translateText(settings, text, targetLanguage, sensitiveContent = true, requireComplete = true).collect { result = it }
+                return@withContext BatchParseResult(mapOf(id to result), false, result.isNotBlank())
+            }
+            val first = translateAutoWatchBatch(settings, items.take(items.size / 2), targetLanguage)
+            val second = translateAutoWatchBatch(settings, items.drop(items.size / 2), targetLanguage)
+            return@withContext BatchParseResult(first.translations + second.translations,
+                first.abnormalStop || second.abnormalStop, first.complete && second.complete)
+        }
         var messages = listOf(UIMessage.user(prompt))
         val streamChunkHandler = StreamChunkHandler(model)
         var lastFinishReason: String? = null
@@ -286,6 +353,8 @@ class TranslationHandler(
             messages = messages,
             params = TextGenerationParams(
                 model = model,
+                cliEffort = settings.translateCliEffort,
+                cliBackground = true,
                 reasoningLevel = ReasoningLevel.fromBudgetTokens(settings.translateThinkingBudget),
                 sensitiveContent = true,
             ),
@@ -336,6 +405,8 @@ class TranslationHandler(
             messages = messages,
             params = TextGenerationParams(
                 model = model,
+                cliEffort = if (settings.translateVisionModelId == null) settings.translateCliEffort else settings.translateVisionCliEffort,
+                cliBackground = true,
                 reasoningLevel = ReasoningLevel.fromBudgetTokens(settings.translateThinkingBudget),
                 sensitiveContent = true,
             ),
@@ -356,7 +427,6 @@ class TranslationHandler(
             val owningProvider = settings.providers.firstOrNull { provider ->
                 provider.models.any { it.id == modelId }
             } ?: throw VisionModelUnsupportedException()
-            if (!owningProvider.enabled) throw VisionModelUnsupportedException()
 
             val model = owningProvider.models.first { it.id == modelId }
             val resolvedProvider = model.findProvider(settings.providers)

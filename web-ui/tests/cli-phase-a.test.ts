@@ -878,7 +878,7 @@ test("plain API edit, branch and regeneration stay independent of AGY checks", a
   const editor = { conversationId: "c", messageId: "m", key: "k" };
   const base = {
     React: { useCallback: (cb: unknown) => cb }, activeId: "c", editingSession: editor,
-    detail: {}, isCliSession: false, canEditAgyHistory: false, historyEditor: null, compressRunning: false,
+    detail: {}, isCliSession: false, canEditAgyHistory: false, historyEditor: null, compressRunning: false, pureText: false,
     mayCheckAgyHistory: false, checkAgyHistory: null,
     protectSubmittedUploads: () => {}, closeHistoryEditor: () => assert.fail("history editor used"),
     setEditingSession: (f: (e: unknown) => unknown) => assert.equal(f(editor), null),

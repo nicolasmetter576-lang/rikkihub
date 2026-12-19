@@ -1,5 +1,9 @@
 package me.rerere.rikkihub.ui.pages.assistant.detail
 
+import me.rerere.rikkihub.ui.components.ai.selectionLabel
+import me.rerere.rikkihub.ui.components.ai.cliFor
+import me.rerere.rikkihub.data.datastore.acceptsSavedSelection
+import me.rerere.rikkihub.data.datastore.chatEffort
 import me.rerere.rikkihub.ui.theme.Glyph
 import me.rerere.rikkihub.ui.theme.Glyphs
 import me.rerere.rikkihub.ui.theme.GlyphIcon
@@ -147,10 +151,10 @@ fun AssistantDetailPage(id: String) {
         Conversation(id = assistant.id, assistantId = assistant.id, messageNodes = emptyList())
     }
     val unavailable = stringResource(R.string.tool_ui_subagent_state_model_unavailable)
-    fun modelName(modelId: Uuid?): String {
+    @Composable fun modelName(modelId: Uuid?, effort: String?): String {
         val model = settings.findModelById(modelId) ?: return unavailable
-        if (model.findProvider(settings.providers)?.enabled != true) return unavailable
-        return model.displayName.ifBlank { model.modelId }
+        if (!model.findProvider(settings.providers).acceptsSavedSelection) return unavailable
+        return model.selectionLabel(settings.providers, effort)
     }
 
     val nameState = useEditState<String> { name ->
@@ -318,7 +322,7 @@ fun AssistantDetailPage(id: String) {
                         }
 
                         val cli = assistant.defaultCliAgentId?.takeIf { workspace?.remoteEnabled == false || sharedCliReady }
-                        val model = modelName(assistant.chatModelId ?: settings.chatModelId)
+                        val model = modelName(assistant.chatModelId ?: settings.chatModelId, settings.chatEffort(assistant))
                         val binding = stringResource(
                             R.string.assistant_detail_workspace,
                             workspace?.name ?: stringResource(R.string.assistant_page_workspace_unbound),
@@ -364,7 +368,9 @@ fun AssistantDetailPage(id: String) {
                         if (!paired) CardGroupDivider()
                         Link(
                             Glyphs.AssistantRequest, Screen.AssistantRequest(id),
-                            stringResource(
+                            if (settings.providers.cliFor(assistant.chatModelId ?: settings.chatModelId) != null)
+                                stringResource(R.string.agy_parameters)
+                            else stringResource(
                                 R.string.assistant_detail_request,
                                 assistant.customHeaders.count { it.name.isNotBlank() },
                                 assistant.customBodies.count { it.key.isNotBlank() },
@@ -392,7 +398,7 @@ fun AssistantDetailPage(id: String) {
                                     stringResource(
                                         R.string.assistant_detail_active_model,
                                         if (subagentModel == null) stringResource(R.string.collab_follow_model)
-                                        else modelName(Uuid.parseOrNull(subagentModel)),
+                                        else modelName(Uuid.parseOrNull(subagentModel), assistant.subagents.genericDefaultsFor(workspace).cliEffort),
                                     )
                                 } else stringResource(R.string.assistant_detail_memory_off),
                             )

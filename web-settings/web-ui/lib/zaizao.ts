@@ -5,8 +5,8 @@
  * @see web-settings/src/main/java/me/rerere/rikkihub/web/routes/ZaizaoRoutes.kt
  */
 
-import api, { ApiError } from "~/services/api";
-import { createTranslatorSseParser } from "@overlay/lib/translator";
+import api from "~/services/api";
+import { streamWritingTask, type LongTask, type StreamTranslateOptions } from "@overlay/lib/translator";
 
 export type ZaizaoType = "MODIFY" | "INCREMENT" | "REWRITE";
 export const ZAIZAO_TYPES: readonly ZaizaoType[] = ["MODIFY", "INCREMENT", "REWRITE"];
@@ -26,7 +26,7 @@ export interface ZaizaoTurn {
   output: string;
 }
 
-export interface ZaizaoRequest {
+export interface ZaizaoRequest extends LongTask {
   fileName: string;
   source: string;
   start: number;
@@ -55,6 +55,7 @@ export type ZaizaoEvent =
   | { type: "error"; code: string; message: string };
 
 export interface ZaizaoConfig {
+  cliEffort?: string | null;
   modelId: string | null;
   modelMissing: boolean;
   reasoningLevel: ZaizaoReasoningLevel;
@@ -76,6 +77,7 @@ export interface ZaizaoConfig {
 }
 
 export interface ZaizaoConfigPatch {
+  cliEffort?: string | null;
   modelId?: string | null;
   reasoningLevel?: ZaizaoReasoningLevel;
   temperature?: number | null;
@@ -97,6 +99,7 @@ export function updateZaizaoConfig(patch: ZaizaoConfigPatch): Promise<ZaizaoConf
 
 /** 第一轮之前：规整选区，[expand] 时扩到整句 / 整段（服务端规则）。选区空或太长时抛错。 */
 export function fetchZaizaoRange(body: {
+  modelId?: string | null;
   fileName: string;
   source: string;
   start: number;
@@ -155,86 +158,12 @@ export function parseZaizaoEvent(event: string, data: string): ZaizaoEvent | und
   }
 }
 
-async function readErrorMessage(response: Response): Promise<string> {
-  try {
-    const data = (await response.json()) as { error?: unknown };
-    if (typeof data.error === "string" && data.error.length > 0) return data.error;
-  } catch {
-    // ignore body parse errors
-  }
-  return `HTTP ${response.status}`;
-}
+export type StreamZaizaoOptions = StreamTranslateOptions;
 
-export interface StreamZaizaoOptions {
-  signal?: AbortSignal;
-  /** 测试注入用；默认全局 fetch。 */
-  fetchImpl?: typeof fetch;
-}
-
-/**
- * POST /api/zaizao 的 SSE 读取。事件逐个交给 onEvent；HTTP 错误（如 400 要求为空）与网络错误转成 error 事件
- * （code=HTTP_<status> / NETWORK）。abort 会断开连接，服务端随之取消生成（abort 后不再发事件）。
- */
-export async function streamZaizao(
+export function streamZaizao(
   request: ZaizaoRequest,
   onEvent: (event: ZaizaoEvent) => void,
   options: StreamZaizaoOptions = {},
 ): Promise<void> {
-  const fetchImpl = options.fetchImpl ?? fetch;
-  const aborted = (error: unknown) =>
-    options.signal?.aborted || (error instanceof Error && error.name === "AbortError");
-  let response: Response;
-  try {
-    response = await fetchImpl("/api/zaizao", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
-      body: JSON.stringify(request),
-      signal: options.signal ?? null,
-    });
-  } catch (error) {
-    if (!aborted(error)) onEvent({ type: "error", code: "NETWORK", message: error instanceof Error ? error.message : String(error) });
-    return;
-  }
-  if (!response.ok) {
-    const message = await readErrorMessage(response);
-    if (response.status === 401 && typeof window !== "undefined") {
-      window.dispatchEvent(new CustomEvent("rikkihub:web-auth-required", { detail: { message, code: 401 } }));
-    }
-    onEvent({ type: "error", code: `HTTP_${response.status}`, message });
-    return;
-  }
-  const body = response.body;
-  if (!body) {
-    onEvent({ type: "error", code: "NETWORK", message: new ApiError("Response body is not readable", 0).message });
-    return;
-  }
-  const reader = body.getReader();
-  const decoder = new TextDecoder();
-  const parser = createTranslatorSseParser();
-  let finished = false;
-  const emit = (text: string) => {
-    for (const block of parser.feed(text)) {
-      const event = parseZaizaoEvent(block.event, block.data);
-      if (!event) continue;
-      if (event.type === "done" || event.type === "error") finished = true;
-      onEvent(event);
-    }
-  };
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (value) emit(decoder.decode(value, { stream: true }));
-    }
-    emit(decoder.decode());
-    if (!finished && !options.signal?.aborted) onEvent({ type: "error", code: "NETWORK", message: "Stream ended early" });
-  } catch (error) {
-    if (!aborted(error)) onEvent({ type: "error", code: "NETWORK", message: error instanceof Error ? error.message : String(error) });
-  } finally {
-    try {
-      reader.releaseLock();
-    } catch {
-      // ignore
-    }
-  }
+  return streamWritingTask<ZaizaoEvent>("/api/zaizao", request, parseZaizaoEvent, onEvent, options);
 }

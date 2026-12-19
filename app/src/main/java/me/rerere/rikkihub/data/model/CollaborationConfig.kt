@@ -28,6 +28,7 @@ data class CollaborationConfig(
     val allowRedispatch: Boolean = false,
     val companionSubagents: Boolean = false,
     val autoContinue: Boolean = false,
+    val stewardCliEffort: String? = null,
 )
 
 fun Conversation.resolveCollaboration(assistant: Assistant, boardSettings: BoardSettings?): CollaborationConfig {
@@ -38,6 +39,7 @@ fun Conversation.resolveCollaboration(assistant: Assistant, boardSettings: Board
         CollaborationConfig(
             mode = CollaborationMode.TRINE,
             stewardModelId = it.stewardModelId,
+            stewardCliEffort = it.stewardCliEffort,
             mainAware = it.mainAware,
             instructions = it.instructions,
         )

@@ -154,6 +154,7 @@ class AcpLocalBridge(
         val job = SupervisorJob(context.owner)
         val scope = CoroutineScope(Dispatchers.IO + job)
         val calls = ConcurrentHashMap<JsonElement, Job>()
+        @Volatile var intentions: AntigravityCliHandoff? = null
         @Volatile var prompt: FreehandPrompt? = null
         @Volatile var earlyStart: String? = null
         val handoff = AgyHandoff()
@@ -460,6 +461,10 @@ class AcpLocalBridge(
         fun matchesTurn() = source.epoch < arrival && source.job.isActive && if (route == null) {
             source === activeTurn && (bound == null || !sessionId.isNullOrBlank() && sessionId == bound())
         } else source === route.turn && hookRoutes[sessionId] === route
+        if (event == "RikkiHubProviderCheck") {
+            call.respondJson(buildJsonObject { put("verified", true) })
+            return
+        }
         if (event == "RikkiHubPreflight") {
             val verified = route == null && ctx?.freehand == true && !source.context.allowExecution &&
                 matchesTurn() && source.prompt?.receiveProbe(sessionId, payload.str("nonce")) == true
@@ -507,6 +512,11 @@ class AcpLocalBridge(
             return
         }
         val active = source.context.owner?.isActive == true
+        source.intentions?.let { handoff ->
+            if (active) call.respondJson(handoff.hook(event, payload, arrival))
+            else call.respondJson(buildJsonObject { put("decision", "deny") })
+            return
+        }
         if (event == "PreInvocation" || event == "PostToolUse" || event == "Stop") {
             if (active && event == "PostToolUse" && ctx != null) {
                 val work = source.context.recordContext[WorkRun]
@@ -618,6 +628,7 @@ class AcpLocalBridge(
         }
 
         if (method == "notifications/cancelled") {
+            turn.intentions?.invalidate("MCP cancelled")
             request.obj("params")?.get("requestId")?.let { turn.calls[it]?.cancel() }
         }
         if (method.startsWith("notifications/") || id == null || id is JsonNull) {
@@ -627,6 +638,28 @@ class AcpLocalBridge(
 
         val params = request.obj("params") ?: JsonObject(emptyMap())
         val responseId = id
+        val handoff = turn.intentions
+        if (method == "tools/call" && handoff != null) {
+            if (!turn.job.isActive || !turn.context.allowExecution ||
+                !handoff.receive(id, params, turn.context.sessionId?.invoke())
+            ) {
+                call.respondJson(toolError(id, "Tool handoff rejected"))
+                return
+            }
+            try {
+                call.respondJson(jsonRpcResult(id, buildJsonObject {
+                    putJsonArray("content") {
+                        add(buildJsonObject { put("type", "text"); put("text", "Request received. Await the application result.") })
+                    }
+                }))
+            } catch (failure: Throwable) {
+                handoff.invalidate("MCP response failed")
+                throw failure
+            } finally {
+                handoff.acknowledged()
+            }
+            return
+        }
         val response = when (method) {
             "initialize" -> handleInitialize(responseId, params, serverName)
             "tools/list" -> handleToolsList(responseId, turn.context)
@@ -963,7 +996,7 @@ class AcpLocalBridge(
             BuiltinToolIds.PUBLISH_REPORT to "Report on the last reply. INFO confirms, SUGGESTION improves, CRITICAL requires serious evidence. Skip chat and reference material.",
         )
 
-        private fun BridgeTool.definition(name: String) = buildJsonObject {
+        internal fun BridgeTool.definition(name: String) = buildJsonObject {
             put("name", name)
             description?.let { put("description", it) }
             put("inputSchema", inputSchema.toMcpInputSchema())

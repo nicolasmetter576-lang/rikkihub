@@ -1,5 +1,10 @@
 package me.rerere.rikkihub.ui.pages.chat
 
+import me.rerere.rikkihub.ui.components.ai.LongTextRun
+import me.rerere.rikkihub.data.ai.longTextKey
+import kotlinx.coroutines.flow.onCompletion
+import me.rerere.rikkihub.data.datastore.chatEffort
+import me.rerere.rikkihub.service.ChatRequestRecovery
 import me.rerere.rikkihub.data.ai.polish.PromptPolishHandler
 
 import me.rerere.rikkihub.ui.hooks.assistantSwitchTarget
@@ -119,15 +124,22 @@ class ChatVM internal constructor(
     lateinit var promptPolisher: ChatInputPolisher
         private set
 
+    internal var polishWork by mutableStateOf<LongTextRun?>(null)
+        private set
+
     private fun polisherFor(inputState: ChatInputState) = ChatInputPolisher(
         scope = viewModelScope,
         polish = { text ->
+            val current = settingsStore.settingsFlow.value
+            val work = LongTextRun(longTextKey("polish", _conversationId))
+            polishWork = work
             promptPolishHandler.polish(
-                settings = settingsStore.settingsFlow.value,
+                settings = current,
                 input = text,
                 context = conversation.value.currentMessages,
                 conversationId = _conversationId,
-            )
+                task = work.task,
+            ).onCompletion { if (polishWork === work) polishWork = null }
         },
         read = { inputState.textContent.text.toString() },
         write = { inputState.textContent.setTextAndPlaceCursorAtEnd(it) },
@@ -258,6 +270,22 @@ class ChatVM internal constructor(
         current.findModelById(override.takeUnless { cli } ?: assistant.chatModelId ?: current.chatModelId)
     }.stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
+    val cliEffort = combine(settings, owner, chatService.observeModelOverride(_conversationId), chatService.chatModelChanges) {
+        current, (assistantId, cli), override, _ ->
+        if (!cli && override != null) chatService.overrideEffort(_conversationId)
+        else current.chatEffort(current.getAssistantById(assistantId) ?: current.getCurrentAssistant())
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, null)
+    val pureText = combine(currentChatModel, chatService.chatModelChanges) { model, _ ->
+        model != null && model.id == chatService.pureTextModel(_conversationId)
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, false)
+    val refineProgress = chatService.getQubaguProgressFlow(_conversationId)
+    fun skipRefine() { chatService.skipActiveQubaguRefine(_conversationId) }
+
+    fun retryRequest(error: ChatError, recovery: ChatRequestRecovery) {
+        if (recovery.pureTextWithoutTools) chatService.setPureTextWithoutTools(_conversationId, currentChatModel.value?.id)
+        runUnlessCompressing { chatService.retryChatRequest(error, recovery) }
+    }
+
     // 错误状态
     val errors: StateFlow<List<ChatError>> = chatService.errors
 
@@ -322,11 +350,14 @@ class ChatVM internal constructor(
     }
 
     // 设置聊天模型
-    fun setChatModel(assistant: Assistant, model: Model) {
+    fun setChatModel(assistant: Assistant, model: Model, effort: String? = null, retry: ChatError? = null) {
+        if (model.id != currentChatModel.value?.id) chatService.setPureTextWithoutTools(_conversationId, null)
         if (chatService.assistiveModelOverrideId(_conversationId) != null && conversation.value.cliSession == null) {
-            chatService.rebindAssistiveModel(_conversationId, model.id)
+            chatService.rebindAssistiveModel(_conversationId, model.id, effort)
+            if (retry != null) retryRequest(retry, ChatRequestRecovery())
         } else viewModelScope.launch {
-            settingsStore.tryUpdate { it.withAssistantModel(assistant.id, model.id) }
+            val saved = settingsStore.tryUpdate { it.withAssistantModel(assistant.id, model.id, effort) }
+            if (saved && retry != null) retryRequest(retry, ChatRequestRecovery())
         }
     }
 

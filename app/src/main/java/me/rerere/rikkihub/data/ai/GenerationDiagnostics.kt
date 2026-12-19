@@ -31,6 +31,7 @@ internal class GenerationDiagnostics(
         }
         is ProviderSetting.Claude -> "Claude"
         is ProviderSetting.Antigravity -> "Antigravity"
+        is ProviderSetting.AntigravityCli -> "Antigravity CLI"
         is ProviderSetting.Codex -> "Codex"
         is ProviderSetting.Devin -> "Devin"
         is ProviderSetting.Siwc -> "ChatGPT"

@@ -1,5 +1,8 @@
 package me.rerere.rikkihub.web.routes
 
+import me.rerere.rikkihub.data.ai.longTextKey
+import me.rerere.rikkihub.data.datastore.chatEffort
+import me.rerere.ai.provider.ProviderSetting
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.request.receive
 import io.ktor.server.response.respond
@@ -76,6 +79,14 @@ data class TuiqiaoHttpRequest(
     val expand: String? = null,
     /** Re-run only this slot ([TuiqiaoSlot.key]). */
     val slot: String? = null,
+    val modelId: String? = null,
+    val slotModelId: String? = null,
+    val slotCliEffort: String? = null,
+    val cliEffort: String? = null,
+    val taskId: String? = null,
+    val resumeFromTaskId: String? = null,
+    val sourceVersion: String? = null,
+
 )
 
 @Serializable
@@ -108,6 +119,7 @@ data class TuiqiaoRoleDto(
     val modes: List<String>,
     val modelId: String? = null,
     val enabled: Boolean = true,
+    val cliEffort: String? = null,
     /** 指定的模型已不存在，实际用助手模型。 */
     val modelMissing: Boolean = false,
 )
@@ -116,6 +128,8 @@ data class TuiqiaoRoleDto(
 data class TuiqiaoConfigDto(
     val candidateCount: Int,
     val explanation: String,
+    val defaultModelId: String? = null,
+    val defaultCliEffort: String? = null,
     val roles: List<TuiqiaoRoleDto> = emptyList(),
     val extensions: List<String> = TuiqiaoConfig.DEFAULT_EXTENSIONS,
     val extensionsCustomized: Boolean = false,
@@ -141,6 +155,8 @@ internal fun projectTuiqiaoConfig(settings: Settings): TuiqiaoConfigDto {
     val config = settings.tuiqiao
     return TuiqiaoConfigDto(
         candidateCount = config.effectiveCandidateCount,
+        defaultModelId = config.defaultModelId?.toString(),
+        defaultCliEffort = config.defaultCliEffort,
         explanation = config.explanation.name,
         roles = config.roles.map { role ->
             TuiqiaoRoleDto(
@@ -150,6 +166,7 @@ internal fun projectTuiqiaoConfig(settings: Settings): TuiqiaoConfigDto {
                 modes = TuiqiaoMode.entries.filter { it in role.modes }.map { it.name },
                 modelId = role.modelId?.toString(),
                 enabled = role.enabled,
+                cliEffort = role.cliEffort,
                 modelMissing = role.modelId != null && settings.findModelById(role.modelId) == null,
             )
         },
@@ -180,8 +197,11 @@ internal fun prepareTuiqiaoRequest(settings: Settings, body: TuiqiaoHttpRequest)
         else -> throw BadRequestException("Invalid 'expand'")
     }
     val prepared = try {
-        TuiqiaoPreparer.prepare(settings.tuiqiao,
-            TuiqiaoRequest(fileName, source, range.first, range.last + 1, if (body.expand != null) null else mode))
+        if (body.slotModelId != null && body.slot == null) throw BadRequestException("Missing 'slot'")
+        TuiqiaoPreparer.prepare(settings,
+            TuiqiaoRequest(fileName, source, range.first, range.last + 1, if (body.expand != null) null else mode),
+            modelId = settings.panelModel(body.slotModelId ?: body.modelId),
+            cliEffort = if (body.slotModelId != null) body.slotCliEffort else body.cliEffort)
     } catch (e: TuiqiaoException) {
         throw BadRequestException(
             when (e.reason) {
@@ -194,12 +214,14 @@ internal fun prepareTuiqiaoRequest(settings: Settings, body: TuiqiaoHttpRequest)
     return prepared.only(slot) ?: throw BadRequestException("Unknown 'slot'")
 }
 
-private val TUIQIAO_CONFIG_KEYS = setOf("candidateCount", "explanation", "roles", "extensions", "prompts")
+private val TUIQIAO_CONFIG_KEYS = setOf("defaultModelId", "defaultCliEffort", "candidateCount", "explanation", "roles", "extensions", "prompts")
 
 internal fun mergeTuiqiaoConfig(config: TuiqiaoConfig, body: JsonObject, settings: Settings): TuiqiaoConfig {
     val unknown = body.keys - TUIQIAO_CONFIG_KEYS
     if (unknown.isNotEmpty()) throw BadRequestException("Unknown keys: ${unknown.sorted().joinToString()}")
-    var result = config
+    val model = if ("defaultModelId" in body) body.optionalChatModel("defaultModelId", settings, config.defaultModelId) else config.defaultModelId
+    var result = config.copy(defaultModelId = model, defaultCliEffort = body.effortFor(
+        settings, model, config.defaultModelId, config.defaultCliEffort, "defaultCliEffort"))
     body["candidateCount"]?.let { value ->
         val count = (value as? JsonPrimitive)?.takeIf { !it.isString }?.intOrNull
             ?: throw BadRequestException("'candidateCount' must be an integer")
@@ -285,7 +307,9 @@ private fun parseTuiqiaoRole(element: JsonElement, current: TuiqiaoConfig, setti
         is JsonPrimitive -> v.booleanOrNull ?: throw BadRequestException("Role 'enabled' must be a boolean")
         else -> throw BadRequestException("Role 'enabled' must be a boolean")
     }
-    return TuiqiaoRole(id = id, name = name, prompt = prompt, modes = modes, modelId = modelId, enabled = enabled)
+    val previous = current.roles.find { it.id == id }
+    return TuiqiaoRole(id = id, name = name, prompt = prompt, modes = modes, modelId = modelId, enabled = enabled,
+        cliEffort = obj.effortFor(settings, modelId, previous?.modelId, previous?.cliEffort))
 }
 
 fun Route.tuiqiaoRoutes(settingsStore: SettingsStore, handler: TuiqiaoHandler) {
@@ -300,6 +324,7 @@ fun Route.tuiqiaoRoutes(settingsStore: SettingsStore, handler: TuiqiaoHandler) {
             }
             val settings = settingsStore.settingsFlow.value
             val prepared = prepareTuiqiaoRequest(settings, body)
+            val cli = prepared.slots.any { settings.isCli(TuiqiaoHandler.resolveModel(settings, it.role, prepared.modelId)) }
             call.respond(
                 SSEServerContent(
                     call = call,
@@ -308,11 +333,13 @@ fun Route.tuiqiaoRoutes(settingsStore: SettingsStore, handler: TuiqiaoHandler) {
                             period = TUIQIAO_HEARTBEAT_PERIOD
                             event = ServerSentEvent(comments = "hb")
                         }
-                        runTuiqiaoStream(
-                            prepared = prepared,
-                            events = handler.events(settings, prepared),
-                            sendEvent = { name, data -> send(data = data, event = name) },
-                        )
+                        val signature = longTextKey(body, settings.tuiqiao, prepared.slots.map {
+                            TuiqiaoHandler.resolveModel(settings, it.role, prepared.modelId)?.id
+                        }, settings.chatEffort(), settings.providers.filterIsInstance<ProviderSetting.AntigravityCli>().firstOrNull()?.sourceRevision)
+                        longTextStream(cli, body.taskId, body.resumeFromTaskId, signature, body.sourceVersion) { task, write ->
+                            runTuiqiaoStream(prepared, handler.events(settings, prepared, task),
+                                if (cli) Duration.INFINITE else TUIQIAO_STREAM_TIMEOUT, write)
+                        }
                     },
                 )
             )

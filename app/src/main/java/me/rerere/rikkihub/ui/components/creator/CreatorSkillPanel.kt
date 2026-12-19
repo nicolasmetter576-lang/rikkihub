@@ -1,5 +1,6 @@
 package me.rerere.rikkihub.ui.components.creator
 
+import me.rerere.rikkihub.data.datastore.chatEffort
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.clickable
@@ -154,7 +155,7 @@ internal class CreatorSkillLauncher(
         revision = DraftRevision(record.revision)
         current = CreatorSkillAction(
             "save", record.id, record.revision, record.assistantId, record.conversationId, record.branch,
-            record.targetId, record.modelId, record.prompt, record.quote,
+            record.targetId, record.modelId, record.prompt, record.quote, cliEffort = record.cliEffort,
         )
         editing = record.status in editStates
         resumeId = record.id
@@ -292,6 +293,7 @@ internal fun rememberCreatorSkill(
             conversationId = conversation?.id?.toString().orEmpty(),
             branch = conversation?.let { "${it.generation}:${node?.id ?: ""}:${node?.currentMessage?.id ?: ""}" }.orEmpty(),
             modelId = (model?.id ?: assistant.chatModelId ?: settings.chatModelId).toString(),
+            cliEffort = settings.chatEffort(assistant).takeIf { model == null || model.id == (assistant.chatModelId ?: settings.chatModelId) },
         )
     }
     val open by rememberUpdatedState(onOpen)

@@ -18,6 +18,7 @@ data class GenericSubagentDefaults(
     val externalRead: Boolean = true,
     val memoryRead: Boolean = false,
     val memoryWrite: Boolean = false,
+    val cliEffort: String? = null,
 ) {
     internal val capabilities: Set<SpecialistCapability>
         get() = buildSet {

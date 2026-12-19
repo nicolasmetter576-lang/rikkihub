@@ -198,7 +198,7 @@ internal fun parseWebPresetBody(bytes: ByteArray): JsonObject {
 
 internal val presetEditableKeys = setOf(
     "key", "name", "description", "systemPrompt", "promptSections", "enabled", "modelSelection", "modelId",
-    "generationConfig", "acceptContext", "maxSteps",
+    "cliEffort", "generationConfig", "acceptContext", "maxSteps",
 )
 
 /** Literal JSON types only, strict allowlist, latest.copy merge; all server-owned fields are rejected. */
@@ -217,6 +217,9 @@ internal fun mergeWebSubagentPreset(body: JsonObject, existing: WorkspaceSubagen
     val modelId = if ("modelId" in body) {
         if (body["modelId"] == JsonNull) null else presetString(body["modelId"], "modelId")
     } else if (selection != SubagentPresetModelSelection.FIXED) null else base.modelId
+    val cliEffort = if ("cliEffort" in body) {
+        if (body["cliEffort"] == JsonNull) null else presetString(body["cliEffort"], "cliEffort").trim().ifEmpty { null }
+    } else if (selection != SubagentPresetModelSelection.FIXED || modelId != base.modelId) null else base.cliEffort
     val text = string("systemPrompt", base.systemPrompt)
     val sections = body["promptSections"]?.let(WorkspaceSubagentPresets::decodeSections)
     val withPrompt = when {
@@ -230,6 +233,7 @@ internal fun mergeWebSubagentPreset(body: JsonObject, existing: WorkspaceSubagen
         key = string("key", base.key), name = string("name", base.name),
         description = string("description", base.description),
         enabled = boolean("enabled", base.enabled), modelSelection = selection, modelId = modelId,
+        cliEffort = cliEffort,
         generationConfig = if ("generationConfig" in body) mergePresetGeneration(body["generationConfig"], base.generationConfig) else base.generationConfig,
         acceptContext = boolean("acceptContext", base.acceptContext),
         maxSteps = if ("maxSteps" in body) presetInt(body["maxSteps"], "maxSteps") else base.maxSteps,

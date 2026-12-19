@@ -115,6 +115,11 @@ data class TextGenerationParams(
     val topA: Float? = null,
     val seed: Long? = null,
     /** In-process HTTP metadata only. Never serialized into settings, traces or request bodies. */
+    val cliEffort: String? = null,
+    @kotlinx.serialization.Transient val cliBackground: Boolean = false,
+    @kotlinx.serialization.Transient val cliOptionalTools: Boolean = false,
+    @kotlinx.serialization.Transient val pureTextWithoutTools: Boolean = false,
+    @kotlinx.serialization.Transient val cliRecentOnly: Boolean = false,
     @kotlinx.serialization.Transient val requestTag: Any? = null,
     @kotlinx.serialization.Transient val allowStreamedToolArguments: Boolean = true,
     @kotlinx.serialization.Transient val sensitiveContent: Boolean = false,

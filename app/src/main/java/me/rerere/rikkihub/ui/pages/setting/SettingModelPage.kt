@@ -1,5 +1,11 @@
 package me.rerere.rikkihub.ui.pages.setting
 
+import me.rerere.rikkihub.data.ai.supportsTextTranslation
+import me.rerere.rikkihub.data.ai.supportsScreenshotVision
+import me.rerere.rikkihub.ui.components.ai.ModelSelector
+import me.rerere.rikkihub.ui.components.ai.selectionLabel
+import me.rerere.rikkihub.ui.components.ai.cliFor
+import me.rerere.rikkihub.ui.components.ai.CliParameters
 import me.rerere.rikkihub.ui.components.ui.BottomTabs
 import me.rerere.rikkihub.ui.components.ui.BottomTab
 import me.rerere.rikkihub.ui.components.ui.switchItem
@@ -126,7 +132,8 @@ private fun ModelSettingsPage(settings: Settings, vm: SettingVM, contentPadding:
                 description = stringResource(R.string.setting_model_page_chat_model_desc),
                 modelId = settings.chatModelId,
                 providers = settings.providers,
-                onSelect = { vm.updateSettings { latest -> latest.copy(chatModelId = it.id) } },
+                currentCliEffort = settings.chatCliEffort,
+                onSelect = { model, effort -> vm.updateSettings { it.copy(chatModelId = model.id, chatCliEffort = effort) } },
             )
         }
         item {
@@ -135,7 +142,8 @@ private fun ModelSettingsPage(settings: Settings, vm: SettingVM, contentPadding:
                 description = stringResource(R.string.setting_model_page_fast_model_desc),
                 modelId = settings.fastModelId,
                 providers = settings.providers,
-                onSelect = { vm.updateSettings { latest -> latest.copy(fastModelId = it.id) } },
+                currentCliEffort = settings.fastCliEffort,
+                onSelect = { model, effort -> vm.updateSettings { it.copy(fastModelId = model.id, fastCliEffort = effort) } },
                 reasoningLevel = settings.fastModelReasoningLevel,
                 onUpdateReasoningLevel = {
                     vm.updateSettings { latest -> latest.copy(fastModelReasoningLevel = it) }
@@ -154,7 +162,9 @@ private fun ModelSettingsPage(settings: Settings, vm: SettingVM, contentPadding:
                 description = stringResource(R.string.setting_model_page_translate_model_desc),
                 modelId = settings.translateModeId,
                 providers = settings.providers,
-                onSelect = { vm.updateSettings { latest -> latest.copy(translateModeId = it.id) } },
+                currentCliEffort = settings.translateCliEffort,
+                modelFilter = Model::supportsTextTranslation,
+                onSelect = { model, effort -> vm.updateSettings { it.copy(translateModeId = model.id, translateCliEffort = effort) } },
             )
         }
         item {
@@ -163,7 +173,9 @@ private fun ModelSettingsPage(settings: Settings, vm: SettingVM, contentPadding:
                 description = stringResource(R.string.setting_model_page_ocr_model_desc),
                 modelId = settings.ocrModelId,
                 providers = settings.providers,
-                onSelect = { vm.updateSettings { latest -> latest.copy(ocrModelId = it.id) } },
+                currentCliEffort = settings.ocrCliEffort,
+                modelFilter = { model, provider -> provider !is ProviderSetting.AntigravityCli || model.supportsScreenshotVision(provider) },
+                onSelect = { model, effort -> vm.updateSettings { it.copy(ocrModelId = model.id, ocrCliEffort = effort) } },
             )
         }
         item {
@@ -237,47 +249,75 @@ private fun SuggestionSettingItem(
             },
             searchKey = R.string.setting_model_page_enable_auto_title,
         )
-        switchItem(
-            headlineContent = { Text(stringResource(R.string.setting_model_page_enable_deepseek_title)) },
-            supportingContent = { Text(stringResource(R.string.setting_model_page_deepseek_title_desc)) },
-            checked = settings.enableDeepSeekTitle,
-            onCheckedChange = {
-                vm.updateSettings { latest -> latest.copy(enableDeepSeekTitle = it) }
-            },
-            searchKey = R.string.setting_model_page_enable_deepseek_title,
-        )
-        if (settings.enableDeepSeekTitle) {
-            formItem(
-                headlineContent = { Text(stringResource(R.string.setting_model_page_deepseek_title_api_key)) },
+        formItem(searchKey = R.string.agy_title_model) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                OutlinedTextField(
-                    value = apiKeyDraft,
-                    onValueChange = { value ->
-                        apiKeyDraft = value
-                        vm.updateSettings { latest -> latest.copy(deepSeekTitleApiKey = value) }
-                    },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .onFocusChanged { apiKeyFocused = it.isFocused },
-                    singleLine = true,
-                    placeholder = {
-                        Text(stringResource(R.string.setting_model_page_deepseek_title_api_key_placeholder))
-                    },
-                    visualTransformation = if (apiKeyVisible) {
-                        VisualTransformation.None
-                    } else {
-                        PasswordVisualTransformation()
-                    },
-                    trailingIcon = {
-                        IconButton(onClick = { apiKeyVisible = !apiKeyVisible }) {
-                            Icon(
-                                imageVector = if (apiKeyVisible) HugeIcons.ViewOff else HugeIcons.View,
-                                contentDescription = null,
-                                modifier = Modifier.size(18.dp),
-                            )
-                        }
+                Text(
+                    text = stringResource(R.string.agy_title_model),
+                    style = MaterialTheme.typography.bodyMedium,
+                    modifier = Modifier.padding(end = AppSpacing.sm),
+                )
+                ModelSelector(
+                    modelId = settings.titleModelId, providers = settings.providers, type = ModelType.CHAT,
+                    currentCliEffort = settings.titleCliEffort, allowClear = true,
+                    onClear = { vm.updateSettings { it.copy(titleModelId = null, titleCliEffort = null) } },
+                    onSelectWithEffort = { model, effort ->
+                        vm.updateSettings { it.copy(titleModelId = model.id, titleCliEffort = effort) }
                     },
                 )
+            }
+            Text(
+                text = stringResource(if (settings.titleModelId == null) R.string.agy_original else R.string.agy_title_override),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        if (settings.titleModelId == null) {
+            switchItem(
+                headlineContent = { Text(stringResource(R.string.setting_model_page_enable_deepseek_title)) },
+                supportingContent = { Text(stringResource(R.string.setting_model_page_deepseek_title_desc)) },
+                checked = settings.enableDeepSeekTitle,
+                onCheckedChange = {
+                    vm.updateSettings { latest -> latest.copy(enableDeepSeekTitle = it) }
+                },
+                searchKey = R.string.setting_model_page_enable_deepseek_title,
+            )
+            if (settings.enableDeepSeekTitle) {
+                formItem(
+                    headlineContent = { Text(stringResource(R.string.setting_model_page_deepseek_title_api_key)) },
+                ) {
+                    OutlinedTextField(
+                        value = apiKeyDraft,
+                        onValueChange = { value ->
+                            apiKeyDraft = value
+                            vm.updateSettings { latest -> latest.copy(deepSeekTitleApiKey = value) }
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .onFocusChanged { apiKeyFocused = it.isFocused },
+                        singleLine = true,
+                        placeholder = {
+                            Text(stringResource(R.string.setting_model_page_deepseek_title_api_key_placeholder))
+                        },
+                        visualTransformation = if (apiKeyVisible) {
+                            VisualTransformation.None
+                        } else {
+                            PasswordVisualTransformation()
+                        },
+                        trailingIcon = {
+                            IconButton(onClick = { apiKeyVisible = !apiKeyVisible }) {
+                                Icon(
+                                    imageVector = if (apiKeyVisible) HugeIcons.ViewOff else HugeIcons.View,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                        },
+                    )
+                }
             }
         }
         switchItem(
@@ -297,7 +337,9 @@ private fun ModelSettingItem(
     description: String,
     modelId: Uuid?,
     providers: List<ProviderSetting>,
-    onSelect: (Model) -> Unit,
+    currentCliEffort: String?,
+    modelFilter: ((Model, ProviderSetting) -> Boolean)? = null,
+    onSelect: (Model, String?) -> Unit,
     reasoningLevel: ReasoningLevel? = null,
     onUpdateReasoningLevel: ((ReasoningLevel) -> Unit)? = null,
 ) {
@@ -305,6 +347,7 @@ private fun ModelSettingItem(
         modelId = modelId,
         providers = providers,
         type = ModelType.CHAT,
+        modelFilter = modelFilter,
     )
 
     Column {
@@ -318,7 +361,7 @@ private fun ModelSettingItem(
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
                         Text(
-                            text = state.currentModel?.displayName
+                            text = state.currentModel?.selectionLabel(providers, currentCliEffort)
                                 ?: stringResource(R.string.model_list_select_model),
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -333,7 +376,12 @@ private fun ModelSettingItem(
                     }
                 },
             )
-            if (reasoningLevel != null && onUpdateReasoningLevel != null) {
+            val cli = providers.cliFor(modelId)
+            if (cli != null && reasoningLevel != null) {
+                item(headlineContent = {
+                    CliParameters(cli, modelId, currentCliEffort) { onSelect(state.currentModel!!, it) }
+                })
+            } else if (reasoningLevel != null && onUpdateReasoningLevel != null) {
                 item(
                     headlineContent = { Text(stringResource(R.string.assistant_page_thinking_budget)) },
                     trailingContent = {
@@ -354,5 +402,5 @@ private fun ModelSettingItem(
         )
     }
 
-    ModelListSheet(state = state, onSelect = onSelect)
+    ModelListSheet(state = state, currentCliEffort = currentCliEffort, onSelectWithEffort = onSelect)
 }

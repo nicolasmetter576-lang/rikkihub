@@ -42,6 +42,7 @@ import me.rerere.rikkihub.data.ai.TranslationHandler
 import me.rerere.rikkihub.data.datastore.ScreenshotOcrMode
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.datastore.SettingsStore
+import me.rerere.rikkihub.data.cli.CliDeliveryGuard
 import me.rerere.rikkihub.data.ocr.OcrTextBlock
 import me.rerere.rikkihub.data.ocr.OfflineOcrNotInstalledException
 import me.rerere.rikkihub.data.ocr.PaddleOcrRuntime
@@ -849,6 +850,11 @@ internal class AutoScreenTranslateController(
                         targetLang = s.translateTargetLanguage,
                         translateModelId = s.translateModeId,
                         visionModelId = s.translateVisionModelId,
+                        translationEffort = s.translateCliEffort,
+                        visionEffort = s.translateVisionCliEffort,
+                        cliRevision = s.providers.filterIsInstance<me.rerere.ai.provider.ProviderSetting.AntigravityCli>()
+                            .firstOrNull { p -> p.models.any { it.id == s.translateModeId || it.id == s.translateVisionModelId } }
+                            ?.sourceRevision,
                         ocrMode = s.screenshotOcrMode,
                         thinkingBudget = s.translateThinkingBudget,
                     )
@@ -970,7 +976,10 @@ internal class AutoScreenTranslateController(
                     ownershipTransferred = true
                     publishUiState(isProcessing = true, errorHint = null)
                     inFlightJob?.cancel()
-                    inFlightJob = scope.launch(Dispatchers.Default) {
+                    val guard = CliDeliveryGuard {
+                        verifyUploadAllowedOnMain(expectedSessionEpoch, decision.frameEpoch, selGen)
+                    }
+                    inFlightJob = scope.launch(Dispatchers.Default + guard) {
                         processStableFrame(
                             roiBitmap = roiBitmap,
                             roiPixels = pixels,
@@ -1154,6 +1163,10 @@ internal class AutoScreenTranslateController(
             effectiveModelId = effectiveModelId,
             ocrMode = mode,
             translateThinkingBudget = settings.translateThinkingBudget,
+            cliRevision = settings.providers.filterIsInstance<me.rerere.ai.provider.ProviderSetting.AntigravityCli>()
+                .firstOrNull { p -> p.models.any { it.id == effectiveModelId } }?.sourceRevision,
+            cliEffort = if (mode == ScreenshotOcrMode.VISION_MODEL && settings.translateVisionModelId != null)
+                settings.translateVisionCliEffort else settings.translateCliEffort,
         )
         blockCache.updateScope(cacheScope)
 
@@ -1211,6 +1224,7 @@ internal class AutoScreenTranslateController(
                         items = requestItems,
                         targetLanguage = targetLocale,
                     )
+                    if (!verifyUploadAllowedOnMain(expectedSessionEpoch, expectedFrameEpoch, expectedSelectionGen)) return
                     val newEntries = LinkedHashMap<String, String>()
                     for ((srcKey, id) in uncachedUnique) {
                         val trans = batchRes.translations[id]
@@ -1227,6 +1241,7 @@ internal class AutoScreenTranslateController(
                     }
                 }
 
+                if (!verifyUploadAllowedOnMain(expectedSessionEpoch, expectedFrameEpoch, expectedSelectionGen)) return
                 val renderedBlocks = ArrayList<RenderedTextBlock>(ocrResult.size)
                 for (idx in ocrResult.indices) {
                     val b = ocrResult[idx]
@@ -1615,6 +1630,9 @@ internal class AutoScreenTranslateController(
         val targetLang: String,
         val translateModelId: kotlin.uuid.Uuid,
         val visionModelId: kotlin.uuid.Uuid?,
+        val translationEffort: String?,
+        val visionEffort: String?,
+        val cliRevision: String?,
         val ocrMode: ScreenshotOcrMode,
         val thinkingBudget: Int,
     )

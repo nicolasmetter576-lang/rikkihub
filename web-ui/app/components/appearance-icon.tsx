@@ -21,6 +21,7 @@ export const settingIcons = {
   web_extensions: ["extensions", "tool_box", Package],
   global_memory_title: ["global_memory", "object_brain", Brain],
   setting_compression_title: ["compression", "object_layers", Layers],
+  setting_page_models: ["models", "object_layers", Layers],
   setting_page_providers: ["providers", "object_server", Server],
   setting_page_cache_keep_alive: ["cache_keep_alive", "object_zap", Zap],
   extensions_page_agent_skills: ["skills", "object_puzzle", Puzzle],

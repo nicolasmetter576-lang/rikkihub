@@ -40,6 +40,7 @@ data class TuiqiaoRole(
     val modes: Set<TuiqiaoMode> = setOf(TuiqiaoMode.SENTENCE, TuiqiaoMode.PARAGRAPH),
     val modelId: Uuid? = null,
     val enabled: Boolean = true,
+    val cliEffort: String? = null,
 ) {
     companion object {
         const val MAX_NAME_CHARS = 16
@@ -60,6 +61,8 @@ data class TuiqiaoConfig(
     val paragraphPrompt: String? = null,
     val roles: List<TuiqiaoRole> = emptyList(),
     val extensions: List<String>? = null,
+    val defaultModelId: Uuid? = null,
+    val defaultCliEffort: String? = null,
 ) {
     val effectiveCandidateCount: Int get() = candidateCount.coerceIn(MIN_CANDIDATES, MAX_CANDIDATES)
 

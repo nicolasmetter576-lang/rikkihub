@@ -1,5 +1,13 @@
 package me.rerere.rikkihub.ui.pages.projects
 
+import me.rerere.rikkihub.ui.components.ai.ModelListSheet
+import me.rerere.rikkihub.ui.components.ai.rememberModelListState
+import me.rerere.rikkihub.ui.components.ai.selectionLabel
+import me.rerere.rikkihub.data.datastore.findModelById
+import me.rerere.rikkihub.data.datastore.findProvider
+import me.rerere.rikkihub.data.datastore.chatEffort
+import me.rerere.rikkihub.data.datastore.acceptsSavedSelection
+import androidx.compose.material3.TextButton
 import android.widget.Toast
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.rememberScrollState
@@ -407,9 +415,6 @@ internal fun ProjectView.NewChats(task: ProjectTask) {
     val context = LocalContext.current
     var drafts by rememberSaveable(stateSaver = draftSaver<List<ProjectStore.NewChat>>()) { mutableStateOf(listOf(newDraft())) }
     var expanded by rememberSaveable { mutableIntStateOf(-1) }
-    val modelOptions = settings.providers.filter { it.enabled }.flatMap { p ->
-        p.models.filter { it.type == ModelType.CHAT }.map { it.id to "${p.name} · ${it.displayName.ifBlank { it.modelId }}" }
-    }
     val default = stringResource(R.string.wp_follow)
     val names = drafts.map { it.signature.trim() }
     val team = state.team(task.id)
@@ -441,7 +446,13 @@ internal fun ProjectView.NewChats(task: ProjectTask) {
                 update(d.copy(assistantId = it, workspaceId = assistants.first { a -> a.id == it }.workspaceId))
             }
             val assistant = assistants.find { it.id == d.assistantId }
-            val model = modelOptions.find { it.first == (d.modelId ?: assistant?.chatModelId ?: settings.chatModelId) }?.second ?: default
+            val activeId = d.modelId ?: assistant?.chatModelId ?: settings.chatModelId
+            val effort = if (d.modelId != null) d.cliEffort else assistant?.let { settings.chatEffort(it) }
+            val selected = settings.findModelById(activeId)
+            val provider = selected?.findProvider(settings.providers, checkOverwrite = false)
+            val model = if (selected != null && provider != null && provider.acceptsSavedSelection) {
+                provider.name + " · " + selected.selectionLabel(settings.providers, effort)
+            } else default
             val mode = d.mode?.label ?: assistant?.collaboration?.mode?.label ?: default
             val space = spaces.find { it.id == d.workspaceId?.toString() }?.name ?: stringResource(R.string.wp_none)
             Row(
@@ -452,7 +463,19 @@ internal fun ProjectView.NewChats(task: ProjectTask) {
                 GlyphIcon(if (expanded == index) Glyphs.Collapse else Glyphs.Expand, stringResource(R.string.settings), size = 16.dp)
             }
             if (expanded == index) {
-                ProjectPicker(R.string.wp_model, listOf(null to default) + modelOptions, d.modelId) { update(d.copy(modelId = it)) }
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text(stringResource(R.string.wp_model))
+                    val picker = rememberModelListState(d.modelId, settings.providers, ModelType.CHAT)
+                    TextButton(onClick = picker::open, modifier = Modifier.weight(1f)) {
+                        Text(if (d.modelId == null) default else model, maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
+                    }
+                    if (d.modelId != null) SmallAction(R.string.wp_follow) {
+                        update(d.copy(modelId = null, cliEffort = null))
+                    }
+                    ModelListSheet(picker, currentCliEffort = d.cliEffort, onSelectWithEffort = { chosen, level ->
+                        update(d.copy(modelId = chosen.id, cliEffort = level))
+                    })
+                }
                 ProjectPicker(R.string.wp_mode, listOf(null to default) + CollaborationMode.entries.map { it to it.label }, d.mode) {
                     update(d.copy(mode = it))
                 }

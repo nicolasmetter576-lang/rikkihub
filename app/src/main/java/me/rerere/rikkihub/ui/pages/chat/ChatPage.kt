@@ -1,5 +1,9 @@
 package me.rerere.rikkihub.ui.pages.chat
 
+
+import me.rerere.rikkihub.ui.components.ai.label
+import me.rerere.rikkihub.ui.components.ai.selectionLabel
+import me.rerere.rikkihub.data.datastore.chatEffort
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -479,9 +483,12 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, ch
         coordinator = drawerCoordinator,
     ) {
         val qubaguRefining by vm.qubaguRefining.collectAsStateWithLifecycle()
-        val qubaguActions = remember(vm, qubaguRefining) {
+        val progress by vm.refineProgress.collectAsStateWithLifecycle()
+        val qubaguActions = remember(vm, qubaguRefining, progress) {
             QubaguActions(
                 refining = qubaguRefining,
+                progress = progress,
+                skip = vm::skipRefine,
                 setApplied = { message, part, edit, applied -> vm.setQubaguApplied(message.id, part, edit, applied) },
                 scan = { vm.scanWithQubagu(it.id) },
                 refine = { vm.refineWithQubagu(it.id) },
@@ -609,6 +616,10 @@ private fun ChatPageContent(
     val characterRepository: CharacterRepository = koinInject()
     val boardPresetRegistry: BoardPresetRegistry = koinInject()
     val boardSteward: CompanionEngine = koinInject()
+    val effort by vm.cliEffort.collectAsStateWithLifecycle()
+    val pureText by vm.pureText.collectAsStateWithLifecycle()
+    val refining by vm.refineProgress.collectAsStateWithLifecycle()
+    val recoverable = errors.lastOrNull { it.conversationId == conversation.id && it.recoverableCause() != null }
     val conversationAssistant = assistant.takeIf { it.id == conversation.assistantId }
     val library by rememberSpecialistLibrary()
     val route = remember(conversation, assistant, board.view?.board, library, setting) {
@@ -1173,7 +1184,8 @@ private fun ChatPageContent(
         }
         if (cliLabel.isNullOrBlank()) "agy" else "agy · $cliLabel"
     } else {
-        route.apiModel?.let { it.displayName.ifBlank { it.modelId } }
+        route.apiModel?.selectionLabel(setting.providers,
+            if (route.fixedModelId != null) route.config.stewardCliEffort else setting.chatEffort(assistant))
             ?: stringResource(R.string.model_list_select_model)
     }
     if (routeActivity != null) {
@@ -1812,7 +1824,25 @@ private fun ChatPageContent(
                         if (cliEnabled && !inputState.isEditing()) {
                             CliCommandHint(inputState.textContent, cliRuntime, isAgy, { openCliSheet(target = it) })
                         }
+                        if (!cliEnabled) {
+                            CliQueueStatus(conversation.id.toString())
+                            vm.polishWork?.progress?.takeIf { it.total > 1 }?.let { segment ->
+                                Text(segment.label(), Modifier.padding(horizontal = 12.dp),
+                                    style = MaterialTheme.typography.labelSmall)
+                            }
+                            if (recoverable != null && loadingJob == null) key(recoverable.id) {
+                                CliRecoveryBar(
+                                    recoverable.recoverableCause()!!, setting, currentChatModel, effort,
+                                    retry = { vm.retryRequest(recoverable, it) },
+                                    change = { model, level -> vm.setChatModel(assistant, model, level, recoverable) },
+                                    compress = { vm.compressAndRetry(conversation.id) },
+                                    dismiss = { onDismissError(recoverable.id) },
+                                )
+                            }
+                        }
                         ChatInput(
+                            currentCliEffort = effort,
+                            pureText = pureText,
                             onInputFocusChanged = { composerFocused = it },
                             modelId = currentChatModel?.id,
                             collaborationButton = collaborationButton,
@@ -1863,7 +1893,8 @@ private fun ChatPageContent(
                             onCancelClick = {
                                 val main = tasks.singleOrNull { it.role == "main" && it.status == WorkStatus.RUNNING }
                                 if (vm.conversationJob.value === loadingJob && loadingJob?.isActive == true) {
-                                    if (main == null) vm.stopGeneration() else stopWork(main)
+                                    if (refining?.active == true) vm.skipRefine()
+                                    else if (main == null) vm.stopGeneration() else stopWork(main)
                                 }
                             },
                             onLongCancelClick = {
@@ -1977,9 +2008,7 @@ private fun ChatPageContent(
                                     inputState.clearInput()
                                 }
                             },
-                            onUpdateChatModel = {
-                                vm.setChatModel(assistant = assistant, model = it)
-                            },
+                            onUpdateChatModel = { model, level -> vm.setChatModel(assistant, model, level) },
                             onMoreClick = { showFilesSheet = true },
                             tools = inputTools,
                         )
@@ -2166,7 +2195,7 @@ private fun ChatPageContent(
                             previewMode = previewMode,
                             settings = setting,
                             hazeState = hazeState,
-                            errors = errors,
+                            errors = if (recoverable != null && !cliEnabled) errors - recoverable else errors,
                             onDismissError = onDismissError,
                             onClearAllErrors = onClearAllErrors,
                             onCompressAndRetry = handleCompressAndRetry,

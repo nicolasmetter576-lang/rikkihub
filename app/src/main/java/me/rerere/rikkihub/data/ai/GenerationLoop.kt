@@ -1,5 +1,6 @@
 package me.rerere.rikkihub.data.ai
 
+import me.rerere.rikkihub.data.datastore.chatEffort
 import me.rerere.rikkihub.data.projects.PROJECT_BOARD
 import me.rerere.rikkihub.data.projects.ProjectDelivery
 import me.rerere.rikkihub.data.projects.isProjectPart
@@ -12,6 +13,9 @@ import android.util.Log
 import me.rerere.rikkihub.service.WorkRun
 import me.rerere.rikkihub.utils.JsonInstant
 import me.rerere.rikkihub.data.cli.CliPrompts
+import me.rerere.rikkihub.data.cli.CliSourceException
+import me.rerere.rikkihub.data.cli.CliInputTooLargeException
+import me.rerere.rikkihub.data.cli.AntigravityCliProvider
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -161,6 +165,7 @@ import kotlin.time.TimeSource
 import kotlin.uuid.Uuid
 
 private const val TAG = "GenerationLoop"
+private const val CLI_SOURCE = "rikkihub_cli_source"
 private const val MAX_TOOL_OUTPUT_CHARS = 32 * 1024
 private const val TOOL_OUTPUT_PREVIEW_CHARS = 4 * 1024
 private const val TOOL_OUTPUTS_DIRECTORY_UNAVAILABLE = "tool outputs directory is unavailable"
@@ -421,6 +426,12 @@ private data class ProviderAttemptRequest(
     }
 }
 
+internal data class CliChatOptions(
+    val effort: String?,
+    val pureTextWithoutTools: Boolean = false,
+    val recentOnly: Boolean = false,
+)
+
 /**
  * 组装一次 provider 请求所需的输入（正常对话的每一步与压缩摘要共用，二者前缀一致才能命中提示词缓存）。
  */
@@ -442,6 +453,8 @@ private data class ProviderRequestInputs(
     val exposeUpload: Boolean,
     val requestConversationTitle: Boolean = false,
     val deliverProjects: Boolean = false,
+    val cliChat: CliChatOptions? = null,
+    val cliBackground: Boolean = false,
 )
 
 /**
@@ -471,6 +484,10 @@ class GenerationLoop(
                 send: suspend (TextGenerationParams) -> T,
             ): T {
                 if (params.sensitiveContent) return send(params)
+                if (provider is ProviderSetting.AntigravityCli) {
+                    runCatching { run.recordDispatch(messages) }
+                    return send(params)
+                }
                 // Account-based Antigravity stays entirely outside transport observation.
                 if (provider is ProviderSetting.Antigravity) {
                     runCatching {
@@ -653,6 +670,8 @@ class GenerationLoop(
         requestConversationTitle: Boolean = false,
         /** 可选同步检查点持久化回调：工具在关键状态转换（如 Codemode 启动前）写库，失败必须直接上抛。 */
         persistToolCheckpoint: (suspend (List<UIMessage>) -> Unit)? = null,
+        cliChat: CliChatOptions? = null,
+        refineLocal: (suspend (UIMessage, Int, suspend () -> Unit) -> UIMessage)? = null,
     ): Flow<GenerationChunk> = channelFlowDeliveringFailure {
         // channelFlow 而非 flow{}：工具执行经 gate 会切到带 WorkspaceOpElement 的
         // SupervisorJob 上下文，flow{} 的 SafeCollector 对外来 emit 做严格 context
@@ -837,6 +856,15 @@ class GenerationLoop(
             // unavailable 结果（解除 pending、不算执行统计）；执行守卫在 body 内仍会
             // 按最新 DB 做二次确认。取消是用户语义，必须传播。返回 true = 有调用在等审批。
             suspend fun gateApprovals(refs: List<ToolPartRef>): Pair<List<ToolPartRef>, Boolean> {
+                val cli = provider as? ProviderSetting.AntigravityCli
+                if (refs.any { ref ->
+                        ref.tool.metadata?.get(CLI_SOURCE)?.let { it != JsonPrimitive(cli?.sourceRevision) } == true
+                    }
+                ) throw CliSourceException("本机 CLI 来源已变化，请重新确认工具请求")
+                if (cli != null) {
+                    val implementation = providerManager.getProviderByType(cli)
+                    if (implementation is AntigravityCliProvider) implementation.runtime.requireCurrent(cli)
+                }
                 val approvalSnapshotFailure = runCatching { currentExecutionSnapshot() }
                     .onFailure { if (it is CancellationException) throw it }
                 val approvalSnapshot = approvalSnapshotFailure.getOrNull()
@@ -955,6 +983,8 @@ class GenerationLoop(
                     harnessMinimalWorkspace = harnessMinimalWorkspace,
                     exposeUpload = exposeUpload,
                     requestConversationTitle = titleStillNeeded,
+                    cliChat = cliChat,
+                    cliBackground = usageTag?.source == UsageSource.MEMORY,
                     requestObserver = requestObserver,
                     onPreserveInterruptedAttempt = { updated, attemptSnapshot ->
                         if (continuing != null) return@generateInternal false
@@ -1097,10 +1127,13 @@ class GenerationLoop(
                     val identity = issuedSnapshot.collaborationIdentity(part)
                     // Bash shares a wire name across modes. Only the issuing snapshot can identify its implementation.
                     val bash = issuedSnapshot.bindings[part.toolName]?.workspaceIdentity?.takeIf { it.stableId == BuiltinToolIds.BASH }
-                    if (identity == null && bash == null && COLLABORATION_GRANT !in part.metadata.orEmpty() &&
+                    val cliSource = (provider as? ProviderSetting.AntigravityCli)?.sourceRevision
+                    if (cliSource == null && CLI_SOURCE !in part.metadata.orEmpty() &&
+                        identity == null && bash == null && COLLABORATION_GRANT !in part.metadata.orEmpty() &&
                         WORKSPACE_TOOL_IDENTITY !in part.metadata.orEmpty()
                     ) return@mapIndexed part
                     val meta = part.metadata.orEmpty().toMutableMap()
+                    if (cliSource == null) meta.remove(CLI_SOURCE) else meta[CLI_SOURCE] = JsonPrimitive(cliSource)
                     if (bash == null) meta.remove(WORKSPACE_TOOL_IDENTITY)
                     else meta[WORKSPACE_TOOL_IDENTITY] = JsonInstant.encodeToJsonElement(bash)
                     if (identity == null) meta.remove(COLLABORATION_GRANT)
@@ -1108,7 +1141,21 @@ class GenerationLoop(
                     part.copy(metadata = meta.takeIf { it.isNotEmpty() }?.let(::JsonObject))
                 }
                 messages = messages.replaceLast(reply.copy(parts = issuedParts))
-                send(GenerationChunk.Messages(messages))
+                if (refineLocal != null && issuedParts.drop(newPartsFrom).any {
+                        it is UIMessagePart.Text && me.rerere.rikkihub.data.ai.qubagu.QubaguRecord.of(it) != null
+                    }) {
+                    val local = messages
+                    val refined = refineLocal(local.last(), newPartsFrom) {
+                        send(GenerationChunk.Messages(local))
+                        persistToolCheckpoint?.invoke(local)
+                    }
+                    if (refined != messages.last()) {
+                        messages = messages.replaceLast(refined)
+                        send(GenerationChunk.Messages(messages))
+                    }
+                } else {
+                    send(GenerationChunk.Messages(messages))
+                }
 
                 // 本轮新产生的未执行工具调用, 带各自 part 下标。已执行 part (含同 id
                 // 的旧调用) 不参与: 回写一律经 ref 定位, 不会污染历史输出。
@@ -1800,6 +1847,7 @@ class GenerationLoop(
         maxRequests: Int,
         timeoutSeconds: Int?,
         initialMaxSegmentTokens: Int? = null,
+        cliEffort: String? = null,
         renderStage: (previousSummary: String, segment: String, targetTokens: Int) -> String,
         renderFinal: (previousSummary: String, segment: String, targetTokens: Int) -> String,
         onProgress: suspend (completedChunks: Int, totalChunks: Int, requestCount: Int) -> Unit = { _, _, _ -> },
@@ -1812,6 +1860,7 @@ class GenerationLoop(
         val processingStatus = MutableStateFlow<String?>(null)
         val params = TextGenerationParams(
             model = model,
+            cliEffort = cliEffort,
             temperature = assistant.temperature,
             topP = assistant.topP,
             maxTokens = null,
@@ -1886,7 +1935,7 @@ class GenerationLoop(
                 )
             } catch (error: Throwable) {
                 if (error is CancellationException || error is CompressionSummaryTruncatedException ||
-                    !error.isContextLengthError()
+                    error !is CliInputTooLargeException && !error.isContextLengthError()
                 ) throw error
                 val currentSeg = segmentCap ?: segment.segmentTokens
                 val nextSegCap = if (currentSeg > 12) minOf(currentSeg - 1, (currentSeg * 65) / 100) else 0
@@ -1947,6 +1996,8 @@ class GenerationLoop(
 
     private suspend fun generateInternal(
         continuation: TextContinuation?,
+        cliChat: CliChatOptions?,
+        cliBackground: Boolean,
         assistant: Assistant,
         settings: Settings,
         messages: List<UIMessage>,
@@ -1976,6 +2027,8 @@ class GenerationLoop(
         val freehand = currentCoroutineContext()[FreehandBashExecutor]
         val requestInputs = ProviderRequestInputs(
             deliverProjects = continuation == null,
+            cliChat = cliChat,
+            cliBackground = cliBackground,
             assistant = assistant,
             settings = settings,
             transformers = transformers,
@@ -2461,7 +2514,7 @@ class GenerationLoop(
                     "previous_response_id", "previous_interaction_id", "tools", "functions",
                 )
             }
-            check(conflict == null) { "Freehand 请求不能覆盖 ${conflict?.key}。" }
+            check(provider is ProviderSetting.AntigravityCli || conflict == null) { "Freehand 请求不能覆盖 ${conflict?.key}。" }
         }
         val ownSection = if (freehand != null) freehand.prompt(checkNotNull(wireName)) else
             requestPromptSection(assistant, memories, settings, snapshot, model, history) +
@@ -2500,6 +2553,11 @@ class GenerationLoop(
         freehand?.recordOutbound(internalMessages)
         val params = TextGenerationParams(
             model = if (freehand != null) model.copy(tools = emptySet()) else model,
+            cliEffort = if (cliChat != null) cliChat.effort else settings.chatEffort(assistant),
+            cliBackground = cliBackground,
+            cliOptionalTools = cliChat != null && freehand == null,
+            pureTextWithoutTools = cliChat?.pureTextWithoutTools == true,
+            cliRecentOnly = cliChat?.recentOnly == true,
             temperature = assistant.temperature,
             topP = assistant.topP,
             maxTokens = assistant.maxTokens,

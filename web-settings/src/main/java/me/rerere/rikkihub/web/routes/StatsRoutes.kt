@@ -50,6 +50,7 @@ data class WebStatsOverview(
 data class WebStatsResponse(
     val report: UsageStatsReport,
     val overview: WebStatsOverview,
+    val localCliProviderId: String = me.rerere.ai.provider.ProviderSetting.AntigravityCli.ID.toString(),
 )
 
 @Serializable

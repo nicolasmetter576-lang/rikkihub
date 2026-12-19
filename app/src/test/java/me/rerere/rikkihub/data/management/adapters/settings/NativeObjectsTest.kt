@@ -119,6 +119,7 @@ class NativeObjectsTest {
             "cardNote", "cardWide", // assistant card note and width preference stay the user's choice
             "promptTemplateId", // which model-facing wording is used stays the user's choice (settings page)
             "collaboration", // requires the dedicated SetCollaboration action
+            "chatCliEffort", // local CLI selection belongs to the user
             "subagents", // dispatch tool permissions are controlled by the user
         )
         assertTrue("Restricted fields must stay out of assistant patches", deliberately.intersect(SettingsCollectionInterpreter.assistantFields).isEmpty())

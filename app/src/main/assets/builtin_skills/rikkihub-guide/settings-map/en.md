@@ -115,6 +115,7 @@ A path reads: Settings › <page> › <item>. `##` headings are the groups on th
   - DeepSeek Native Title [switch]
   - Enable Chat Suggestions [switch]
   - Thinking Budget
+  - Title model
 - Translation
   - Screenshot Recognition
   - Vision Model

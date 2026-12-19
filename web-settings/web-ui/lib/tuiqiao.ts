@@ -4,8 +4,8 @@
  * @see web-settings/src/main/java/me/rerere/rikkihub/web/routes/TuiqiaoRoutes.kt
  */
 
-import api, { ApiError } from "~/services/api";
-import { createTranslatorSseParser } from "@overlay/lib/translator";
+import api from "~/services/api";
+import { streamWritingTask, type LongTask, type StreamTranslateOptions } from "@overlay/lib/translator";
 
 export type TuiqiaoMode = "WORD" | "SENTENCE" | "PARAGRAPH";
 export const TUIQIAO_MODES: readonly TuiqiaoMode[] = ["WORD", "SENTENCE", "PARAGRAPH"];
@@ -19,7 +19,7 @@ export const TUIQIAO_DEFAULT_EXTENSIONS: readonly string[] = [
   "txt", "text", "md", "markdown", "rst", "org", "adoc", "asciidoc", "tex", "fountain", "srt", "vtt",
 ];
 
-export interface TuiqiaoRequest {
+export interface TuiqiaoRequest extends LongTask {
   fileName: string;
   source: string;
   start: number;
@@ -29,6 +29,8 @@ export interface TuiqiaoRequest {
   expand?: "SENTENCE" | "PARAGRAPH";
   /** Re-run only this slot. */
   slot?: string;
+  slotModelId?: string;
+  slotCliEffort?: string | null;
 }
 
 /** 一个候选位：推敲角色（出 1 条，卡片标签是角色名）或常规提示词（slot = "default"）。 */
@@ -66,6 +68,7 @@ export interface TuiqiaoRole {
   name: string;
   prompt: string;
   modes: TuiqiaoMode[];
+  cliEffort?: string | null;
   modelId: string | null;
   enabled: boolean;
   /** 指定的模型已不存在，实际用助手模型。 */
@@ -73,6 +76,8 @@ export interface TuiqiaoRole {
 }
 
 export interface TuiqiaoConfig {
+  defaultModelId?: string | null;
+  defaultCliEffort?: string | null;
   candidateCount: number;
   explanation: TuiqiaoExplanation;
   roles: TuiqiaoRole[];
@@ -91,6 +96,8 @@ export interface TuiqiaoConfig {
 }
 
 export interface TuiqiaoConfigPatch {
+  defaultModelId?: string | null;
+  defaultCliEffort?: string | null;
   candidateCount?: number;
   explanation?: TuiqiaoExplanation;
   /** 整表替换；新角色可不带 id。 */
@@ -183,86 +190,12 @@ export function parseTuiqiaoEvent(event: string, data: string): TuiqiaoEvent | u
   }
 }
 
-async function readErrorMessage(response: Response): Promise<string> {
-  try {
-    const data = (await response.json()) as { error?: unknown };
-    if (typeof data.error === "string" && data.error.length > 0) return data.error;
-  } catch {
-    // ignore body parse errors
-  }
-  return `HTTP ${response.status}`;
-}
+export type StreamTuiqiaoOptions = StreamTranslateOptions;
 
-export interface StreamTuiqiaoOptions {
-  signal?: AbortSignal;
-  /** 测试注入用；默认全局 fetch。 */
-  fetchImpl?: typeof fetch;
-}
-
-/**
- * POST /api/tuiqiao 的 SSE 读取。事件逐个交给 onEvent；HTTP 错误（如 400 选区为空）与网络错误
- * 转成 error 事件（code=HTTP_<status> / NETWORK）。abort 会断开连接，服务端随之取消生成。
- */
-export async function streamTuiqiao(
+export function streamTuiqiao(
   request: TuiqiaoRequest,
   onEvent: (event: TuiqiaoEvent) => void,
   options: StreamTuiqiaoOptions = {},
 ): Promise<void> {
-  const fetchImpl = options.fetchImpl ?? fetch;
-  const aborted = (error: unknown) =>
-    options.signal?.aborted || (error instanceof Error && error.name === "AbortError");
-  let response: Response;
-  try {
-    response = await fetchImpl("/api/tuiqiao", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
-      body: JSON.stringify(request),
-      signal: options.signal ?? null,
-    });
-  } catch (error) {
-    if (!aborted(error)) onEvent({ type: "error", code: "NETWORK", message: error instanceof Error ? error.message : String(error) });
-    return;
-  }
-  if (!response.ok) {
-    const message = await readErrorMessage(response);
-    if (response.status === 401 && typeof window !== "undefined") {
-      window.dispatchEvent(new CustomEvent("rikkihub:web-auth-required", { detail: { message, code: 401 } }));
-    }
-    onEvent({ type: "error", code: `HTTP_${response.status}`, message });
-    return;
-  }
-  const body = response.body;
-  if (!body) {
-    onEvent({ type: "error", code: "NETWORK", message: new ApiError("Response body is not readable", 0).message });
-    return;
-  }
-  const reader = body.getReader();
-  const decoder = new TextDecoder();
-  const parser = createTranslatorSseParser();
-  let finished = false;
-  const emit = (text: string) => {
-    for (const block of parser.feed(text)) {
-      const event = parseTuiqiaoEvent(block.event, block.data);
-      if (!event) continue;
-      if (event.type === "done" || event.type === "error") finished = true;
-      onEvent(event);
-    }
-  };
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (value) emit(decoder.decode(value, { stream: true }));
-    }
-    emit(decoder.decode());
-    if (!finished) onEvent({ type: "error", code: "NETWORK", message: "Stream ended early" });
-  } catch (error) {
-    if (!aborted(error)) onEvent({ type: "error", code: "NETWORK", message: error instanceof Error ? error.message : String(error) });
-  } finally {
-    try {
-      reader.releaseLock();
-    } catch {
-      // ignore
-    }
-  }
+  return streamWritingTask<TuiqiaoEvent>("/api/tuiqiao", request, parseTuiqiaoEvent, onEvent, options);
 }

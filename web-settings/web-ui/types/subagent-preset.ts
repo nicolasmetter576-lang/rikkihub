@@ -27,6 +27,7 @@ export interface WorkspaceSubagentPreset {
   enabled: boolean;
   modelSelection: SubagentPresetModelSelection;
   modelId: string | null;
+  cliEffort?: string | null;
   generationConfig: SubagentPresetGenerationConfig;
   acceptContext: boolean;
   maxSteps: number;

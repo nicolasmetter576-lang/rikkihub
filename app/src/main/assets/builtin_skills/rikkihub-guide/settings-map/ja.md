@@ -115,6 +115,7 @@ A path reads: 設定 › <page> › <item>. `##` headings are the groups on the 
   - DeepSeek ネイティブタイトル [switch]
   - チャット提案を有効にする [switch]
   - 思考バジェット
+  - タイトル用モデル
 - 翻訳
   - スクショ文字認識
   - 画像認識モデル

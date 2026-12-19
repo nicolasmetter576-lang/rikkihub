@@ -16,6 +16,7 @@ export const USAGE_RANGES: Array<{ value: UsageRange; query: string }> = [
 
 export interface UsageAmount {
   requests: number;
+  incompleteRequests?: number;
   promptTokens: number;
   completionTokens: number;
   cachedTokens: number;
@@ -44,7 +45,7 @@ export interface UsageSourceStat {
   amount: UsageAmount;
 }
 
-export type UsageProviderKind = "DEVIN" | "ANTIGRAVITY" | "CODEX" | "OTHER" | "UNKNOWN" | "DELETED";
+export type UsageProviderKind = "DEVIN" | "ANTIGRAVITY" | "CODEX" | "CLI" | "OTHER" | "UNKNOWN" | "DELETED";
 
 export interface QuotaMeasure {
   perFull: number;
@@ -167,12 +168,16 @@ export function normalizeReport(raw: Partial<UsageStatsReport>): UsageStatsRepor
 export const statsApi = {
   async get(range: UsageRange, signal?: AbortSignal, refreshQuota = true): Promise<StatsResponse> {
     const query = USAGE_RANGES.find((r) => r.value === range)?.query ?? "30d";
-    const res = await api.get<{ report: Partial<UsageStatsReport>; overview: Partial<StatsOverview> }>("stats", {
+    const res = await api.get<{ localCliProviderId?: string; report: Partial<UsageStatsReport>; overview: Partial<StatsOverview> }>("stats", {
       searchParams: { range: query, refreshQuota: String(refreshQuota) },
       signal,
     });
+    const report = normalizeReport(res.report ?? {});
+    for (const provider of report.providers) {
+      if (res.localCliProviderId && provider.providerId === res.localCliProviderId) provider.kind = "CLI";
+    }
     return {
-      report: normalizeReport(res.report ?? {}),
+      report,
       overview: {
         conversations: res.overview?.conversations ?? 0,
         messages: res.overview?.messages ?? 0,

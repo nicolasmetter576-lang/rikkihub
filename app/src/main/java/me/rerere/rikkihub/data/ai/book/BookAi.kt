@@ -1,5 +1,9 @@
 package me.rerere.rikkihub.data.ai.book
 
+import me.rerere.ai.provider.ProviderSetting
+import me.rerere.rikkihub.data.ai.CliLongText
+import me.rerere.rikkihub.data.ai.LongTextTask
+import me.rerere.rikkihub.data.datastore.chatEffort
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
@@ -28,6 +32,7 @@ data class BookConfig(
     val modelId: Uuid? = null,
     val reasoningLevel: ReasoningLevel = ReasoningLevel.AUTO,
     val temperature: Float? = null,
+    val cliEffort: String? = null,
 ) {
     val effectiveTemperature: Float? get() = temperature?.takeIf { it.isFinite() }?.coerceIn(MIN_TEMPERATURE, MAX_TEMPERATURE)
 
@@ -46,10 +51,28 @@ class BookAi(
     private val providerManager: ProviderManager,
     private val usageRecorder: UsageRecorder? = null,
 ) {
+    internal fun cli(settings: Settings, task: LongTextTask, modelId: Uuid? = null, effort: String? = null): CliLongText? {
+        val model = resolveModel(settings, modelId) ?: return null
+        val provider = model.findProvider(settings.providers) as? ProviderSetting.AntigravityCli ?: return null
+        val params = backgroundTextGenerationParams(model, reasoningLevel = settings.book.reasoningLevel).copy(
+            cliEffort = when (model.id) {
+                modelId -> effort
+                settings.book.modelId -> settings.book.cliEffort
+                else -> settings.chatEffort()
+            },
+        )
+        return CliLongText.create(providerManager, usageRecorder, UsageTag(UsageSource.BOOK), provider, params, task, 600_000)
+    }
+
     /** 逐步发出到目前为止的完整回复；没有正文时抛 [BookAiException]。[modelId] 指定则优先用它。 */
-    fun stream(settings: Settings, messages: List<UIMessage>, modelId: Uuid? = null): Flow<String> = flow {
+    fun stream(settings: Settings, messages: List<UIMessage>, modelId: Uuid? = null, cliEffort: String? = null): Flow<String> = flow {
         val model = resolveModel(settings, modelId) ?: throw BookAiException(BookAiException.Reason.NO_MODEL)
         val provider = model.findProvider(settings.providers) ?: throw BookAiException(BookAiException.Reason.NO_MODEL)
+        val cli = cli(settings, LongTextTask(), modelId, cliEffort)
+        if (cli != null) {
+            cli.ask(messages) { emit(it) }
+            return@flow
+        }
         val handler = usageRecorder.wrapOrSelf(providerManager.getProviderByType(provider), UsageTag(UsageSource.BOOK))
         var current = messages
         var last = ""
@@ -58,7 +81,11 @@ class BookAi(
             providerSetting = provider,
             messages = messages,
             params = backgroundTextGenerationParams(model, reasoningLevel = settings.book.reasoningLevel)
-                .copy(temperature = settings.book.effectiveTemperature),
+                .copy(temperature = settings.book.effectiveTemperature, cliEffort = when (model.id) {
+                    modelId -> cliEffort
+                    settings.book.modelId -> settings.book.cliEffort
+                    else -> settings.chatEffort()
+                }),
         ).collect { chunk ->
             current = chunks.handle(current, chunk)
             val text = current.lastOrNull()?.takeIf { it.role == MessageRole.ASSISTANT }?.toText().orEmpty()

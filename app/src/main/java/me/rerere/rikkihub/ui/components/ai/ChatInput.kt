@@ -246,7 +246,9 @@ internal fun ChatInput(
     modifier: Modifier = Modifier,
     placeholderText: String? = null,
     completionProviders: List<ChatCompletionProvider> = emptyList(),
-    onUpdateChatModel: (Model) -> Unit,
+    currentCliEffort: String?,
+    pureText: Boolean,
+    onUpdateChatModel: (Model, String?) -> Unit,
     onMoreClick: () -> Unit,
     collaborationButton: @Composable () -> Unit,
     tools: ChatInputTools,
@@ -431,10 +433,11 @@ internal fun ChatInput(
                 ChatModelButton(
                     modelId = model?.modelId,
                     label = model?.let {
-                        val label = it.displayName.ifBlank { it.modelId }
+                        val label = it.selectionLabel(settings.providers, currentCliEffort)
                         if (codexDialog != null && it.id.toString() in codexDialog.fast) "Fast · $label" else label
                     }
                         ?: stringResource(R.string.model_list_select_model),
+                    pureText = pureText,
                     onClick = modelListState::open,
                     onLongClick = { navController.navigate(Screen.SettingProvider) },
                 )
@@ -531,7 +534,8 @@ internal fun ChatInput(
                 CodexModelControls(assistiveConversationId, model, codex, codexDialog)
             }
         },
-        onSelect = onUpdateChatModel,
+        currentCliEffort = currentCliEffort,
+        onSelectWithEffort = onUpdateChatModel,
     )
 }
 
@@ -816,6 +820,7 @@ internal fun ChatModelButton(
     onClick: (() -> Unit)?,
     modifier: Modifier = Modifier,
     onLongClick: (() -> Unit)? = null,
+    pureText: Boolean = false,
 ) {
     Row(
         modifier = modifier
@@ -838,8 +843,12 @@ internal fun ChatModelButton(
             text = label,
             style = MaterialTheme.typography.labelMedium.copy(fontSize = 13.sp, fontWeight = FontWeight.SemiBold),
             maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
+            overflow = if (" · " in label) TextOverflow.MiddleEllipsis else TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f, fill = false),
+        )
+        if (pureText) Text(
+            stringResource(R.string.agy_plain), style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1,
         )
         if (onClick != null) GlyphIcon(Glyphs.Model, null, size = 13.dp)
     }

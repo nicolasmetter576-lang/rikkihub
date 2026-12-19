@@ -53,6 +53,16 @@ class BookOutlinerTest {
     }
 
     @Test
+    fun `long chapter merge deduplicates before applying the chapter cap and preserves source order`() {
+        val text = "她在码头等船。船没来，来的是信。"
+        val repeated = """{"text":"等船","quote":"她在码头等船"}""" + "\n"
+        val result = BookOutliner.parseOutline(repeated.repeat(65) + """{"text":"来信","quote":"来的是信"}""",
+            text, "hash", deduplicate = true)!!
+        assertEquals(listOf("等船", "来信"), result.points.map { it.text })
+        assertEquals(listOf("她在码头等船", "来的是信"), result.points.map { it.quote })
+    }
+
+    @Test
     fun `no usable point means no outline`() {
         assertNull(BookOutliner.parseOutline("抱歉，我不能。", "x", "h"))
         assertNull(BookOutliner.parseOutline("""{"synopsis":"只有梗概"}""", "x", "h"))

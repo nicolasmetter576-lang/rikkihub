@@ -23,6 +23,8 @@ internal data class AutoTranslateCacheScope(
     val effectiveModelId: Uuid,
     val ocrMode: ScreenshotOcrMode,
     val translateThinkingBudget: Int,
+    val cliRevision: String? = null,
+    val cliEffort: String? = null,
 )
 
 /**

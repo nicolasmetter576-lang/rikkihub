@@ -243,6 +243,21 @@ enum class ClaudePromptCacheTtl(val apiValue: String?) {
 }
 
 @Serializable
+data class CliEffortOption(val id: String, val label: String)
+
+@Serializable
+enum class CliVision { UNKNOWN, SUPPORTED, UNSUPPORTED }
+
+@Serializable
+data class CliModelInfo(
+    val efforts: List<CliEffortOption> = emptyList(),
+    val defaultEffortId: String? = null,
+    val vision: CliVision = CliVision.UNKNOWN,
+    val toolHandoff: Boolean = false,
+    val unavailableReason: String? = null,
+)
+
+@Serializable
 sealed class ProviderSetting {
     abstract val id: Uuid
     abstract val enabled: Boolean
@@ -670,6 +685,61 @@ sealed class ProviderSetting {
                 description = description,
                 shortDescription = shortDescription,
             )
+        }
+    }
+
+    @Serializable
+    @SerialName("antigravity_cli")
+    data class AntigravityCli(
+        override val id: Uuid = ID,
+        override val enabled: Boolean = true,
+        override val name: String = "Antigravity CLI",
+        override val models: List<Model> = emptyList(),
+        val hostId: String? = null,
+        val generation: String? = null,
+        val sourceRevision: String? = null,
+        val needsBinding: Boolean = false,
+        val catalog: Map<String, CliModelInfo> = emptyMap(),
+        val refreshError: String? = null,
+        @Transient override val builtIn: Boolean = true,
+        @Transient override val description: @Composable (() -> Unit) = {},
+        @Transient override val shortDescription: @Composable (() -> Unit) = {},
+    ) : ProviderSetting() {
+        override val customHeaders get() = emptyList<CustomHeader>()
+        override val balanceOption get() = BalanceOption()
+
+        fun unavailableReason(modelId: String, effort: String?): String? {
+            if (hostId == null) return "请绑定本机 CLI 环境"
+            refreshError?.let { return it }
+            val info = catalog[modelId] ?: return "请刷新模型列表"
+            info.unavailableReason?.let { return it }
+            return if (effort != null && info.efforts.none { it.id == effort }) "思考档位已下架" else null
+        }
+
+        /** Called by a slot's explicit “use model default” action, never by a catalogue refresh. */
+        fun resetUnavailableEffort(modelId: String, effort: String?): String? {
+            val info = catalog[modelId] ?: return effort
+            return effort.takeUnless { unavailableReason(modelId, null) == null && info.efforts.none { option -> option.id == it } }
+        }
+
+        // Only a local discovery can change the identity or capabilities of a CLI model.
+        override fun addModel(model: Model) = this
+        override fun delModel(model: Model) = this
+        override fun editModel(model: Model) = copy(models = models.map {
+            if (it.id == model.id) it.copy(displayName = model.displayName) else it
+        })
+        override fun moveMove(from: Int, to: Int) = copy(models = models.toMutableList().apply {
+            add(to, removeAt(from))
+        })
+
+        override fun copyProvider(
+            id: Uuid, enabled: Boolean, name: String, models: List<Model>, balanceOption: BalanceOption,
+            customHeaders: List<CustomHeader>, builtIn: Boolean, description: @Composable (() -> Unit),
+            shortDescription: @Composable (() -> Unit),
+        ) = copy(enabled = enabled, name = name, description = description, shortDescription = shortDescription)
+
+        companion object {
+            val ID = Uuid.parse("85a25e1e-8035-49fb-a51d-23bc9ecbcac0")
         }
     }
 

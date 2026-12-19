@@ -88,6 +88,7 @@ object SettingsCollectionInterpreter {
     /** Serial type name for a loosely written provider type, or null. */
     fun providerType(raw: String): String? = when (val key = raw.trim().lowercase().replace("-", "").replace("_", "")) {
         "openai", "google", "claude", "codex", "devin", "antigravity" -> key
+        "antigravitycli" -> "antigravity_cli"
         "gemini", "vertex", "vertexai" -> "google"
         "anthropic" -> "claude"
         else -> null
@@ -208,6 +209,7 @@ object SettingsCollectionInterpreter {
             .also { checkRemovedModels(settings, it) }
         else -> NativeCollections.resolve(op.collectionId)?.let { applyNative(settings, it, op.patch) } ?: run {
             val provider = providerFor(settings, op.collectionId)
+            if (provider is ProviderSetting.AntigravityCli) rejectForbidden("Refresh CLI models from the local environment")
             val models = patchList(provider.models, Model.serializer(), modelFields, op.patch,
                 { Model(id = Uuid.parse(it)) }, validate = ::validateModel)
             settings.copy(providers = settings.providers.map {

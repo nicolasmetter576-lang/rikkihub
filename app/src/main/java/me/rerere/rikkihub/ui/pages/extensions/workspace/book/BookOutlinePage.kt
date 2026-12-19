@@ -1,5 +1,6 @@
 package me.rerere.rikkihub.ui.pages.extensions.workspace.book
 
+import me.rerere.rikkihub.ui.components.ai.label
 import me.rerere.rikkihub.ui.theme.LocalFinishes
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -236,6 +237,9 @@ private fun OutlineRowItem(row: OutlineRow, active: Boolean, onOpen: () -> Unit)
 @Composable
 internal fun OutlineProgressRow(progress: OutlineProgress?, title: (String) -> String, onStop: () -> Unit, onDismiss: () -> Unit) {
     if (progress == null) return
+    progress.segment?.let { segment ->
+        Text(segment.label(), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
     Row(Modifier.fillMaxWidth().heightIn(min = 40.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         val task = progress.current
         if (task != null) {

@@ -8,6 +8,7 @@ export interface CollaborationConfig {
   mode: CollaborationMode;
   fusionSpecialistId: string | null;
   stewardModelId: string | null;
+  stewardCliEffort?: string | null;
   mainAware: boolean;
   autoFollow: boolean;
   autoWake: boolean;
@@ -79,6 +80,7 @@ export function useCollaboration(scope: CollaborationScope, id: string | undefin
 }
 
 interface GenericSubagentDefaults {
+  cliEffort?: string | null;
   modelId: string | null;
   allowContext: boolean;
   requireApproval: boolean;

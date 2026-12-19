@@ -69,6 +69,7 @@ class ProviderManager(
             is ProviderSetting.Siwc -> getProvider("siwc")
             is ProviderSetting.Codex -> getProvider("codex")
             is ProviderSetting.Devin -> getProvider("devin")
+            is ProviderSetting.AntigravityCli -> getProvider("antigravity_cli")
             is ProviderSetting.Antigravity -> getProvider("antigravity")
         } as Provider<T>
     }

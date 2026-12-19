@@ -688,7 +688,11 @@ private fun ProviderItem(
                 )
                 ProvideTextStyle(MaterialTheme.typography.labelSmall) {
                     CompositionLocalProvider(LocalContentColor provides LocalContentColor.current.copy(alpha = 0.7f)) {
-                        provider.shortDescription()
+                        when (provider) {
+                            is ProviderSetting.AntigravityCli -> Text(stringResource(R.string.agy_local))
+                            is ProviderSetting.Antigravity -> Text(stringResource(R.string.agy_cloud))
+                            else -> provider.shortDescription()
+                        }
                     }
                 }
                 Text(

@@ -1,5 +1,6 @@
 package me.rerere.rikkihub.data.ai
 
+import me.rerere.rikkihub.data.datastore.chatEffort
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
@@ -76,6 +77,12 @@ fun interface MemoryDreamRunner {
 fun generationLoopDreamRunner(generationLoop: GenerationLoop) = MemoryDreamRunner { settings, model, systemPrompt, input, tools, maxSteps ->
     val worker = Assistant(
         name = "memory_dream",
+        chatModelId = model.id,
+        chatCliEffort = when (model.id) {
+            settings.memoryDream.modelId -> settings.memoryDream.cliEffort
+            settings.fastModelId -> settings.fastCliEffort
+            else -> settings.chatEffort()
+        },
         promptPreset = AssistantPresets.withSystemPrompt(systemPrompt),
         streamOutput = false,
         reasoningLevel = settings.fastModelReasoningLevel,
@@ -336,7 +343,7 @@ class MemoryConsolidator(
         )
         // 生成中途失败或被用户取消会抛出，走不到后面：进度不推进，下次连同新的轮次一起重试
         val messages = runner.run(
-            settings = settings,
+            settings = settings.copy(assistantId = assistant.id),
             model = model,
             systemPrompt = systemPrompt,
             input = buildMemoryConsolidationInput(files = files, conversations = batches.map { it.input }),

@@ -101,8 +101,8 @@ fun AssistantGenericSubagentPage(id: String) {
                     onCheckedChange = { scope.launch { load(SubagentEdit(current.revision, "generic", it)) } },
                 ) { Text(stringResource(R.string.assistant_page_enabled)) }
                 formItem {
-                    SubagentModelRow(stringResource(R.string.workspace_detail_subagent_model), defaults.modelId, editable, false) {
-                        update(defaults.copy(modelId = it))
+                    SubagentModelRow(stringResource(R.string.workspace_detail_subagent_model), defaults.modelId, editable, false, defaults.cliEffort) { id, effort ->
+                        update(defaults.copy(modelId = id, cliEffort = effort))
                     }
                 }
                 switchItem(defaults.allowContext, { update(defaults.copy(allowContext = it)) }, enabled = editable) {

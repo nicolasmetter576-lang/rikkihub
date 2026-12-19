@@ -25,6 +25,7 @@ export interface CreatorDraft {
   branch: string;
   targetId: string;
   modelId: string;
+  cliEffort?: string | null;
   prompt: string;
   quote: string;
 }

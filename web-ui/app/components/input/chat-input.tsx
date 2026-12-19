@@ -1,3 +1,6 @@
+import { isCliModel } from "~/lib/cli-models";
+import { newTask, discardTask, type LongProgress } from "@overlay/lib/translator";
+import { LongProgressView } from "@overlay/components/workspace/long-progress";
 import { AppearanceIcon, type IconSlot } from "~/components/appearance-icon";
 import * as React from "react";
 import { useMutation } from "@tanstack/react-query";
@@ -98,6 +101,7 @@ export interface ChatInputProps {
   ready?: boolean;
   disabled?: boolean;
   isGenerating?: boolean;
+  pureText?: boolean;
   cacheWarm?: CacheWarmState | null;
   isEditing?: boolean;
   onValueChange: (value: string) => void;
@@ -381,6 +385,7 @@ function ChatInputInner({
   ready = true,
   disabled = false,
   isGenerating = false,
+  pureText = false,
   cacheWarm = null,
   isEditing = false,
   onValueChange,
@@ -448,14 +453,20 @@ function ChatInputInner({
   // 补全插入后要恢复的光标位置（在父组件 value 更新后的 layoutEffect 里应用）
   const pendingCaretRef = React.useRef<number | null>(null);
   // 润色：一按即用设置里的润色模型改写输入框（流式覆盖），可撤销（按钮 ↶ 或 Ctrl+Z）
+  const polishModel = resolvePromptPolishModel(settings, currentAssistant?.chatModelId ?? null);
+  const cliPolish = isCliModel(settings, polishModel?.id);
+  const [polishProgress, setPolishProgress] = React.useState<LongProgress>();
+  const polishResume = React.useRef<string | undefined>(undefined);
+  const polishSource = React.useRef("");
+  React.useEffect(() => { setPolishProgress(undefined); polishResume.current = undefined; }, [draftKey]);
   const [polishState, setPolishState] = React.useState<PromptPolishState>({ phase: "idle" });
   const polishing = polishState.phase === "running";
   const busy = submitting || uploading || !!removingPart || polishing;
   React.useLayoutEffect(() => {
     onBusyChange?.(busy);
   }, [busy, onBusyChange]);
-  const polishLatest = React.useRef({ value, onValueChange, conversationId: conversation?.id ?? null, t });
-  polishLatest.current = { value, onValueChange, conversationId: conversation?.id ?? null, t };
+  const polishLatest = React.useRef({ value, onValueChange, conversationId: conversation?.id ?? null, cliPolish, t });
+  polishLatest.current = { value, onValueChange, conversationId: conversation?.id ?? null, cliPolish, t };
   const polisher = React.useMemo(
     () =>
       createPromptPolishController({
@@ -465,8 +476,22 @@ function ChatInputInner({
           replaceTextareaWithUndo(textareaRef.current, original, polished, (text) => {
             flushSync(() => polishLatest.current.onValueChange(text));
           }),
-        stream: (text, onEvent, signal) =>
-          streamPromptPolish({ text, conversationId: polishLatest.current.conversationId }, onEvent, { signal }),
+        stream: (text, onEvent, signal) => {
+          const resume = polishResume.current;
+          polishResume.current = undefined;
+          polishSource.current = text;
+          if (!resume) setPolishProgress(undefined);
+          const task = polishLatest.current.cliPolish ? newTask("polish", resume) : undefined;
+          return streamPromptPolish({ text, conversationId: polishLatest.current.conversationId, ...task }, event => {
+            if (signal.aborted) return;
+            if (event.type === "done") {
+              setPolishProgress(undefined);
+              discardTask(task?.taskId);
+              discardTask(resume);
+            }
+            onEvent(event);
+          }, { signal, onProgress: next => { if (!signal.aborted) setPolishProgress(next); } });
+        },
         onError: (code, message) => {
           const tr = polishLatest.current.t;
           if (code === "NO_MODEL") toast.error(tr("chat.polish_error_no_model"));
@@ -489,7 +514,6 @@ function ChatInputInner({
         if (key && store.drafts[key]) store.setText(key, original);
       });
   }, [polisher, draftKey]);
-  const polishModel = resolvePromptPolishModel(settings, currentAssistant?.chatModelId ?? null);
   const toolsRowRef = React.useRef<HTMLDivElement | null>(null);
   const sendClusterRef = React.useRef<HTMLDivElement | null>(null);
   // Adaptive toolbar: whether the send cluster has wrapped under the tool icons. Only alignment
@@ -1048,6 +1072,17 @@ function ChatInputInner({
               {token === "/model" && cliSnapshot?.optionControl &&
                 <button type="button" className="ml-2 underline" onClick={() => onOpenCliSection?.("model")}>{t("chat.cli_pick_model")}</button>}
             </div>}
+          {polishProgress && <div className="px-1">
+            <LongProgressView progress={polishProgress} inline={polishing}
+              retry={!polishing && cliPolish && canPolish && polishSource.current === value ? () => {
+                polishResume.current = polishProgress.taskId;
+                void polisher.start();
+              } : undefined} />
+            {!polishing && <button className="text-xs text-muted-foreground" type="button" onClick={() => {
+              discardTask(polishProgress.taskId);
+              setPolishProgress(undefined);
+            }}>{t("cli:discard")}</button>}
+          </div>}
           {suggestions.length > 0 ? (
             <div className="flex gap-2 overflow-x-auto rounded-lg px-1 py-1">
               {suggestions.map((suggestion, index) => (
@@ -1412,6 +1447,7 @@ function ChatInputInner({
                   popoverAlign={toolbarWrapped ? "start" : "end"}
                 />
               ) : null}
+              {pureText && <span className="text-xs text-muted-foreground">{t("cli:pureTag")}</span>}
               <WorkspaceTerminalButton disabled={!ready || disabled} />
               {!isCliSession && ((settings?.promptPolish?.enabled ?? true) || polishState.phase === "running") ? (
                 <Button

@@ -82,6 +82,7 @@ data class Assistant(
     @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
     @kotlinx.serialization.EncodeDefault
     val subagents: SubagentPolicy = SubagentPolicy(),
+    val chatCliEffort: String? = null,
 ) {
     /** 更新助手绑定的工作区；实际更换/解绑工作区时清空默认 CLI 与其审批覆盖，未变更（含 null -> null）时保留。 */
     fun withWorkspace(newWorkspaceId: Uuid?): Assistant = copy(

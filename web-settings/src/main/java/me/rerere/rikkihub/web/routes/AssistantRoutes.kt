@@ -91,6 +91,7 @@ fun Route.assistantRoutes(
                 val merged = mergeAssistant(
                     existing, incoming, localTools, presentKeys = rawBody.keys, enabledSkills = enabledSkills,
                 )
+                rawBody.effortFor(current, merged.chatModelId, existing.chatModelId, existing.chatCliEffort, "chatCliEffort")
                 validateAssistantWritable(merged, current)
                 // 原样带回已存的值不算重新选择：模板删掉后引用仍保留，不能因此挡住别的字段的保存
                 stored = withPromptTemplateChoice(merged, incoming, existing, rawBody.keys)

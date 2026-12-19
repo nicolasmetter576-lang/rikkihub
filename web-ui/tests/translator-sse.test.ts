@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 
 import {
   TRANSLATOR_MAX_TEXT_BYTES,
@@ -16,6 +17,16 @@ import {
   translatorTextByteLength,
   type TranslatorStreamEvent,
 } from "../app/overlay/lib/translator";
+
+test("streaming status wraps with the result heading outside the live translation", () => {
+  const page = readFileSync(new URL("../app/overlay/routes/translator.tsx", import.meta.url), "utf8");
+  const header = page.match(/<header\b[\s\S]*?<\/header>/g)?.find(section => section.includes("result.label"));
+  assert.ok(header);
+  assert.match(header, /<header[^>]*\bflex-wrap\b/);
+  assert.match(header, /role="status"[\s\S]*action\.translating/);
+  assert.doesNotMatch(header, /\babsolute\b/);
+  assert.doesNotMatch(page.slice(page.indexOf("aria-busy={streaming}")), /action\.translating/);
+});
 
 // ---------- SSE 块级解析 ----------
 
