@@ -29,6 +29,38 @@ internal object AgyEarlierHistory {
             else part + message.rewrite(2 to listOf(text))
     }
 
+    fun withoutReminder(message: AgyProto, entry: Entry, conversationId: Uuid): ByteArray? {
+        val saved = message.text(2) ?: return null
+        val resource = "\nContent of rikkihub://history/$conversationId:\n"
+        val ownText = entry.originalTextParts.ifEmpty { listOf(entry.before) }
+        val own = ownText.firstOrNull { it.isNotEmpty() }
+        var start = saved.indexOf(OPEN)
+        while (start >= 0) {
+            val embedded = saved.substring(0, start).endsWith(resource)
+            val from = if (embedded) start - resource.length else start
+            var end = saved.indexOf(CLOSE, start + OPEN.length)
+            while (end >= 0) {
+                val until = end + CLOSE.length
+                val copy = saved.substring(start, until)
+                val matches = entry.historyCopy?.let { CliPrompts.hash(copy) == it }
+                val outside = if (embedded) saved.substring(0, from) else saved.substring(until)
+                // The saved user spans must survive even if a literal quotation contains the same tags.
+                if (matches != false && (own != null && own in outside || own == null && matches == true) &&
+                    (matches == true || embedded || header.containsMatchIn(copy))
+                ) {
+                    val to = if (saved.startsWith("\n\n", until)) until + 2 else until
+                    return requireNotNull(replace(message, saved, from, to, ""))
+                }
+                end = saved.indexOf(CLOSE, until)
+            }
+            start = saved.indexOf(OPEN, start + OPEN.length)
+        }
+        if (entry.historyCopy != null && OPEN in saved && ownText.none { OPEN in it }) {
+            throw IllegalArgumentException("The saved history block changed")
+        }
+        return null
+    }
+
     fun protectedCopy(
         message: AgyProto,
         question: Entry,

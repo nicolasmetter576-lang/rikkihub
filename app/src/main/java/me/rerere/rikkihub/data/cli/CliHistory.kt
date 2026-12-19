@@ -73,8 +73,12 @@ class CliHistory(private val root: File) {
      * The folder bound into the agent process: created empty, so the bind is there before any history is
      * written. Canonical, as a required bind must be (Android's files dir `/data/user/0/…` is a link).
      */
-    fun mountSource(conversationId: Uuid, checkpointId: Uuid? = null): File = synchronized(lock) {
-        val source = if (checkpointId == null) filesDir(conversationId.toString()) else File(root, "$conversationId/current")
+    fun mountSource(conversationId: Uuid, checkpointId: Uuid? = null, viewId: Uuid? = null): File = synchronized(lock) {
+        val source = when {
+            viewId != null -> File(root, "$conversationId/view-$viewId")
+            checkpointId != null -> File(root, "$conversationId/current")
+            else -> filesDir(conversationId.toString())
+        }
         val dir = source.toPath()
         if (Files.isSymbolicLink(dir.parent) || Files.isSymbolicLink(dir)) throw IOException("Unsafe history directory")
         Files.createDirectories(dir)
@@ -277,10 +281,11 @@ class CliHistory(private val root: File) {
         isolated: Boolean = false,
         expectedNotes: String? = if (isolated) null else readUserNotes(conversationId),
         owner: String? = null,
+        viewId: Uuid? = null,
     ): Boolean = synchronized(lock) {
         val view = checkpointId ?: conversationId
         if (isolated || rawTranscript.isEmpty()) {
-            project(conversationId, view, transcript)
+            project(conversationId, view, transcript, viewId = viewId)
         } else {
             if (owner != null && !ownsArchive(conversationId, owner) || expectedNotes != readUserNotes(conversationId) ||
                 deliveryEntries(conversationId, rawTranscript, checkpointId) != transcript
@@ -288,7 +293,7 @@ class CliHistory(private val root: File) {
                 throw IOException("The conversation history was edited. Please refresh before sending.")
             }
             updateArchive(conversationId, rawTranscript, checkpointId, rawTranscript.mapNotNull { it.messageId }, owner)
-            project(conversationId, view, transcript, expectedNotes.orEmpty())
+            project(conversationId, view, transcript, expectedNotes.orEmpty(), viewId)
         }
         transcript.isNotEmpty()
     }
@@ -375,8 +380,9 @@ class CliHistory(private val root: File) {
         checkpointId: Uuid,
         entries: List<CliPrompts.TranscriptEntry>,
         notes: String? = null,
+        viewId: Uuid? = null,
     ) = synchronized(lock) {
-        replaceCurrentView(id, checkpointId) { stage ->
+        replaceCurrentView(id, checkpointId, viewId) { stage ->
             if (entries.isNotEmpty()) {
                 for ((path, content) in render(entries, notesBytes = notes?.bytes() ?: 0)) {
                     val target = stage.resolve(path)
@@ -406,8 +412,12 @@ class CliHistory(private val root: File) {
         }
     }
 
-    private fun replaceCurrentView(id: Uuid, checkpointId: Uuid, populate: (Path) -> Unit) {
-        val mount = mountSource(id, checkpointId).toPath()
+    internal fun releaseView(id: Uuid, viewId: Uuid) = synchronized(lock) {
+        deleteTree(File(root, "$id/view-$viewId").toPath())
+    }
+
+    private fun replaceCurrentView(id: Uuid, checkpointId: Uuid, viewId: Uuid? = null, populate: (Path) -> Unit) {
+        val mount = mountSource(id, checkpointId, viewId).toPath()
         val stage = Files.createTempDirectory(mount.parent, "view-")
         try {
             populate(stage)
@@ -462,9 +472,13 @@ class CliHistory(private val root: File) {
     }
 
     /** Deletes the folders of conversations that no longer exist, not even as deleted-but-restorable ones. */
-    suspend fun sweep(exists: suspend (conversationId: String) -> Boolean) {
+    suspend fun sweep(cleanBefore: Long = 0L, exists: suspend (conversationId: String) -> Boolean) {
         root.listFiles()?.forEach { dir ->
             if (!exists(dir.name)) delete(dir.name)
+            else if (cleanBefore > 0L && !Files.isSymbolicLink(dir.toPath())) synchronized(lock) {
+                dir.listFiles()?.filter { it.name.startsWith("view-") && it.lastModified() < cleanBefore }
+                    ?.forEach { deleteTree(it.toPath()) }
+            }
         }
     }
 
@@ -681,6 +695,8 @@ class CliHistory(private val root: File) {
             val totalEntries: Int = 0,
             val completeEntries: Int = totalEntries,
             val partialEntries: Int = 0,
+            val completeIds: Set<Uuid> = emptySet(),
+            val partialIds: Set<Uuid> = emptySet(),
         )
 
         /** Reserve the current request first, including the two newlines added by cliContextBlock. */
@@ -736,7 +752,8 @@ class CliHistory(private val root: File) {
                     for (entry in entries) append(header(entry, false)).append(entry.body).append("\n\n")
                     append(suffix)
                 }
-                return InlineHistoryResult(text, false, totalEntries = entries.size)
+                return InlineHistoryResult(text, false, totalEntries = entries.size,
+                    completeIds = entries.mapNotNullTo(mutableSetOf()) { it.messageId })
             }
 
             val lookup = when {
@@ -810,7 +827,9 @@ class CliHistory(private val root: File) {
                 included.values.forEach { append(it) }
                 append(suffix)
             }
-            return InlineHistoryResult(text, true, omitted, entries.size, included.size - clipped.size, clipped.size)
+            return InlineHistoryResult(text, true, omitted, entries.size, included.size - clipped.size, clipped.size,
+                completeIds = (included.keys - clipped).mapNotNullTo(mutableSetOf()) { entries[it].messageId },
+                partialIds = clipped.mapNotNullTo(mutableSetOf()) { entries[it].messageId })
         }
 
         private fun boundedText(text: String, maxBytes: Int): String? {

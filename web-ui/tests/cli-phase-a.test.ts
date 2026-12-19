@@ -600,7 +600,7 @@ test("AGY history controls require an editable body and keep the rest of the mes
   assert.match(render({ ...reply, stopReason: "incomplete" }), button);
   assert.match(render(m), /aria-label="Next branch"/);
   const shell = { ...result, metadata: { acp: { local: true } } };
-  assert.equal(isAgyLocalCommand(m, { ...reply, parts: [shell] }), true);
+  assert.equal(isAgyLocalCommand({ ...m, parts: [{ type: "text", text: "!ls" }] }, { ...reply, parts: [shell] }), true);
   assert.equal(isAgyLocalCommand(m, { ...reply, parts: [result] }), false);
   assert.equal(isAgyLocalCommand(m, { ...reply, parts: [] }), false);
   assert.equal(isAgyLocalCommand(m), false);
@@ -646,7 +646,7 @@ test("AGY history edits keep the draft across stale identity, upload and commit 
   for (const changed of [
     { activeId: "other" }, { detail: null }, { canEditAgyHistory: false },
     { editingSession: { ...editor, messageId: "other" } },
-    ...[{ assistantId: "b" }, { generation: 3 }, { sessionId: "another" }, { nodeId: "other" }].map(change =>
+    ...[{ assistantId: "b" }, { generation: 3 }, { nodeId: "other" }].map(change =>
       ({ editingSession: { ...editor, history: { ...editor.history, ...change } } })),
   ]) await assert.rejects(commit(changed)("m", parts), /picker_changed/);
   await assert.rejects(commit()("m", [...parts, { type: "image", url: "test" }]), /edit_text_only/);
@@ -728,7 +728,7 @@ test("branch arrows send both IDs, reject invalid indices and report a stale sel
   ]);
 });
 
-test("a revised AGY chat keeps a save-only draft while plain chat still accepts it", async () => {
+test("a revised AGY chat saves without requesting a reply and retains a rejected draft", async () => {
   const output: boolean[] = [];
   const submit = (active: boolean, errorCode?: string) => extractExecutable("routes/conversations.tsx", "handleSendNoAnswer", {
     React: { useCallback: (fn: unknown) => fn },
@@ -738,22 +738,22 @@ test("a revised AGY chat keeps a save-only draft while plain chat still accepts 
       output.push(answer);
     },
   });
-  await assert.rejects(submit(true)(), /needs_reply/);
+  await submit(true)();
   await assert.rejects(submit(false, "AGY_REVISION_NEEDS_REPLY")(), /needs_reply/);
-  assert.equal(output.length, 0);
-  await submit(false)();
   assert.deepEqual(output, [false]);
+  await submit(false)();
+  assert.deepEqual(output, [false, false]);
 });
 
-test("last version removal is scoped to a revision and lets the server check an unwritten final question", async () => {
+test("deleting a message and deleting a version keep distinct intents in a revised conversation", async () => {
   const events: string[] = [];
   const ask = { id: "q", role: "USER" };
   const reply = { id: "a", role: "ASSISTANT" };
   const remove = (revised: boolean, nodes: unknown[], seeded = false, serverRejected = false) => extractExecutable(
     "routes/conversations.tsx", "handleDeleteMessage", {
       React: { useCallback: (fn: unknown) => fn },
-      activeId: "c", deleteBlocked: false, deletableNodes: nodes, agyRevisionActive: revised,
-      detail: { cliSession: { needsHistorySeed: seeded } }, ApiError,
+      activeId: "c", deleteBlocked: false, deletableNodes: nodes, showDeleteUndo: () => {},
+      detail: { cliSession: { agentId: revised ? "builtin:agy" : "other", needsHistorySeed: seeded } }, ApiError,
       t: (s: string) => s, toast: { error: (msg: string) => events.push(msg) },
       affectedCheckpointsForMessage: () => [],
       api: { delete: async (path: string) => {
@@ -762,17 +762,21 @@ test("last version removal is scoped to a revision and lets the server check an 
       } },
     },
   );
-  const pair = [{ messages: [ask] }, { messages: [reply] }];
+  const pair = [{ messages: [ask], selectIndex: 0 }, { messages: [reply], selectIndex: 0 }];
   await remove(true, pair)("a");
   await remove(true, pair)("q");
   await remove(true, [pair[0]], true)("q");
   await remove(false, pair)("a");
   await remove(true, [pair[0]])("q");
-  await remove(true, [{ messages: [reply, { id: "other", role: "ASSISTANT" }] }])("a");
+  await remove(true, [{ messages: [reply, { id: "other", role: "ASSISTANT" }], selectIndex: 0 }])("a");
   await remove(true, [pair[0]], false, true)("q");
   assert.deepEqual(events, [
-    "conversations.cli.last_version", "conversations.cli.last_version", "conversations.cli.last_version",
-    "conversations/c/messages/a", "conversations/c/messages/q", "conversations/c/messages/a",
+    "conversations/c/messages/a?intent=message&selected=a",
+    "conversations/c/messages/q?intent=message&selected=q",
+    "conversations/c/messages/q?intent=message&selected=q",
+    "conversations/c/messages/a",
+    "conversations/c/messages/q?intent=message&selected=q",
+    "conversations/c/messages/a?intent=version&selected=a",
     "conversations.cli.last_version",
   ]);
 });
@@ -846,7 +850,7 @@ test("only changing a version behind a later checkpoint requires confirmation an
   const later = { id: "after", messages: [
     { id: "unused", isContextCheckpoint: true }, { id: "later", isContextCheckpoint: true },
   ], selectIndex: 1 };
-  const reset = { id: "reset", messages: [{ id: "clear", isContextCheckpoint: true }], selectIndex: 0 };
+  const reset = { id: "reset", messages: [{ id: "clear", isContextCheckpoint: true, checkpointMeta: { kind: "clear" } }], selectIndex: 0 };
   const node = { id: "n", messages: [{ id: "old" }, { id: "new" }], selectIndex: 0 };
   const identity = { expectedCurrentId: "old", expectedTargetId: "new" };
   const click = (messages: unknown[], confirm: boolean, probe: "ready" | "stale" | "required" = "ready") =>
@@ -857,18 +861,20 @@ test("only changing a version behind a later checkpoint requires confirmation an
       affectedCheckpointsForMessage,
       checkAgyHistory: async (id: string) => { assert.equal(id, "sid"); return probe === "stale" ? null : true; },
       t: (_: string, { count }: { count: number }) => count,
-      window: { confirm: (count: number) => { dialogs.push(count); return confirm; } },
+      setSummaryChoice: (choice: { count: number; choose: (value: boolean | null) => void } | null) => {
+        if (choice) { dialogs.push(choice.count); choice.choose(confirm ? true : null); }
+      },
       api: { post: async (...args: unknown[]) => { calls.push(args); } },
     })("n", 1, identity);
   await click([earlier, node], false);
   await click([earlier, node, later, reset], false);
   await click([earlier, node, later], true, "stale");
   await click([earlier, node, later, reset], true, "required");
-  assert.deepEqual(dialogs, [2, 2]);
+  assert.deepEqual(dialogs, [1, 1]);
   assert.deepEqual(calls, [
     ["conversations/c/nodes/n/select", { selectIndex: 1, ...identity }, { retry: 0 }],
     ["conversations/c/nodes/n/select", {
-      selectIndex: 1, ...identity, revokeAffectedCheckpoints: true, expectedAffectedCheckpoints: ["later", "clear"],
+      selectIndex: 1, ...identity, revokeAffectedCheckpoints: true, expectedAffectedCheckpoints: ["later"],
     }, { retry: 0 }],
   ]);
 });

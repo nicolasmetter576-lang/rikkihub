@@ -19,6 +19,36 @@ internal object AgyMixedHistory {
     private const val CHECKPOINT = 23
     private const val TOOL_RESULT = 132
 
+    fun verifyTurns(steps: List<Step>, history: List<Entry>) {
+        val users = steps.filter { it.explicitUser }
+        require(users.size * 2 == history.size)
+        for ((turn, step) in users.withIndex()) {
+            val question = history[turn * 2]
+            if (question.before.isNotEmpty()) AgyHistoryText.replay(step.payload, false, question)
+            val end = users.getOrNull(turn + 1)?.index ?: steps.size
+            val answer = history[turn * 2 + 1]
+            val last = steps.subList(step.index + 1, end).lastOrNull { it.kind == RESPONSE || it.kind == TOOL_RESULT }
+            val text = last?.takeIf { it.kind == RESPONSE }?.payload?.message(20)?.text(1).orEmpty()
+            if (text.isNotEmpty()) require(answer.before == text || answer.before == "\n\n$text")
+            else require(answer.before.isEmpty() || steps.subList(step.index + 1, end).any { it.kind == 17 })
+        }
+    }
+
+    /** The old question and everything it caused belong to the old selection. */
+    fun truncate(copy: WorkingCopy, history: List<Entry>, keepTurns: Int): Int {
+        val steps = copy.steps()
+        val users = steps.filter { it.explicitUser }
+        require(users.size * 2 == history.size)
+        val boundary = users[keepTurns]
+        verifyTurns(steps, history)
+        val cut = if (keepTurns == 0) 0 else boundary.index
+        val firstRemovedGeneration = if (cut == 0) 0 else
+            requireNotNull(boundary.payload.message(5)?.message(20)?.number(3)).toInt()
+        copy.db.execSQL("DELETE FROM gen_metadata WHERE idx>=?", arrayOf(firstRemovedGeneration))
+        project(copy, copy, copy.root, steps, steps.take(cut), null)
+        return steps.size - cut
+    }
+
     fun rewrite(copy: WorkingCopy, history: List<Entry>, start: Int, revoke: Boolean, conversationId: Uuid?): Int {
         var steps = copy.steps()
         val users = steps.filter { it.explicitUser }
@@ -38,7 +68,24 @@ internal object AgyMixedHistory {
             }
         }
         if (start == 0) return 0
-        val first = if (start == 0) 0 else users.getOrNull(start / 2)?.index?.plus(start % 2) ?: Int.MAX_VALUE
+        val first = users.getOrNull(start / 2)?.index?.plus(start % 2) ?: Int.MAX_VALUE
+        if (conversationId != null) {
+            val records = mutableMapOf<Int, JsonObject>()
+            for ((turn, user) in users.withIndex()) {
+                if (user.index < first) continue
+                val input = user.payload.message(19) ?: continue
+                val next = AgyEarlierHistory.withoutReminder(input, history[turn * 2], conversationId) ?: continue
+                copy.db.execSQL("UPDATE steps SET step_payload=? WHERE idx=?",
+                    arrayOf(user.payload.rewrite(19 to listOf(next)), user.index))
+                val logged = AgyHistoryText.logBody(user.row.str("content").orEmpty(),
+                    input.text(2).orEmpty(), AgyProto(next).text(2).orEmpty())
+                records[user.index] = JsonObject(user.row + ("content" to JsonPrimitive(logged)))
+            }
+            if (records.isNotEmpty()) {
+                copy.logs.amend(records)
+                steps = copy.steps()
+            }
+        }
         val visible = steps.filter { it.index >= first && it.kind != CHECKPOINT }
         // An empty native trajectory would trigger another title generation on the next prompt.
         // Retain one blank text step, with no out-of-window tool call, media or reasoning.
@@ -161,7 +208,7 @@ internal object AgyMixedHistory {
         AgyHistoryRewriter.withCopy(active, sid, SQLiteDatabase.OPEN_READONLY) { source ->
             val steps = source.steps()
             verify(steps.take(prefix))
-            val appended = steps.drop(prefix).filterNot { it.kind == CHECKPOINT }
+            val appended = steps.drop(prefix)
             val users = appended.filter { it.explicitUser }
             require(users.size * 2 == added.size)
             for ((turn, user) in users.withIndex()) {
@@ -203,8 +250,8 @@ internal object AgyMixedHistory {
         val append = source !== target
         val base = if (append) target.rowCount("steps") else 0
         val positions = kept.mapIndexed { i, step -> step.index to base + i }.toMap()
-        val first = kept.first()
-        val firstGen = if (first.index == 0) 0 else first.payload.message(5)?.message(20)?.number(3)?.toInt() ?: 0
+        val first = kept.firstOrNull()
+        val firstGen = if (first == null || first.index == 0) 0 else first.payload.message(5)?.message(20)?.number(3)?.toInt() ?: 0
         val generationOffset = (if (append) target.rowCount("gen_metadata") else 0) - firstGen
         val rows = mutableListOf<JsonObject>()
         val previews = mutableListOf<JsonObject>()
@@ -265,6 +312,9 @@ internal object AgyMixedHistory {
                     val gen = (link.number(3) ?: 0L).toInt() + generationOffset
                     val next = AgyProto(link.move(2, index)).move(3, gen)
                     payload = AgyProto(payload.rewrite(5 to listOf(metadata.rewrite(20 to listOf(next)))))
+                }
+                if (step.kind == CHECKPOINT) payload.message(30)?.let { checkpoint ->
+                    payload = AgyProto(payload.rewrite(30 to listOf(checkpoint.move(12, index))))
                 }
                 if (step.kind == TOOL_RESULT) payload = relocateResult(payload, step.index, index)
                 if (step.kind == 101) payload = relocateCompletion(payload, positions, source.sessionId)

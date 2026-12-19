@@ -34,7 +34,11 @@ data class SendMessageRequest(
 
 @Serializable
 data class RegenerateRequest(
-    val messageId: String
+    val messageId: String,
+    val operationId: String? = null,
+    val includeOnce: Boolean = false,
+    val confirmedFollowing: List<String>? = null,
+    val replacementFiles: Map<Int, Long> = emptyMap(),
 )
 
 @Serializable
@@ -54,6 +58,7 @@ data class EditMessageRequest(
     val revokeAffectedCheckpoints: Boolean = false,
     val expectedNodeId: String? = null,
     val expectedAgySessionId: String? = null,
+    val expectedSummary: String? = null,
     val expectedAffectedCheckpoints: List<String>? = null,
 )
 
@@ -514,6 +519,17 @@ fun Conversation.toDto(
         agyRevision = null,
         agyRevisionPending = false,
         agyRevisionProof = null,
+        agyFirstNode = null,
+        agyHistoryCopies = emptyMap(),
+        agyQuestionByAnswer = emptyMap(),
+        agyCarried = emptySet(),
+        agyPartlyCarried = emptySet(),
+        agyOmitted = emptySet(),
+        agyPreviousSid = null,
+        agyPendingTurn = null,
+        agyVariableChange = null,
+        agyRestoreStamp = null,
+        agyUnsettled = emptyList(),
         inheritedThoughtLevel = false,
         localBinding = null,
         historyLookup = false,

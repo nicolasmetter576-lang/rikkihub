@@ -71,6 +71,9 @@ class BackupManager(
     private val database: AppDatabase,
     private val settingsStore: SettingsStore,
     private val json: Json,
+    private val openStagedDatabase: (File) -> AppDatabase = { file ->
+        AppDatabaseFactory.create(context, file.absolutePath, initFts = false)
+    },
 ) {
     private val restoreMutex = Mutex()
     private val activeOperations = AtomicInteger(0)
@@ -192,6 +195,14 @@ class BackupManager(
                 val snapshot = File(staging, SQLiteConfiguration.DATABASE_NAME)
                 try {
                     DatabaseBackup.createSnapshot(database.openHelper.writableDatabase, snapshot)
+                    val copy = openStagedDatabase(snapshot)
+                    try {
+                        detachAgySessions(copy)
+                        DatabaseBackup.checkpoint(copy.openHelper.writableDatabase)
+                    } finally {
+                        copy.close()
+                    }
+                    DatabaseBackup.removeSidecars(snapshot)
                     databaseBytes = snapshot.length()
                     conversationCount = database.conversationDao().countAll()
                     messageNodeCount = database.messageNodeDao().countAll()
@@ -323,35 +334,14 @@ class BackupManager(
                     if (stagedDatabase.exists()) {
                         DatabaseBackup.normalize(context, stagedDatabase)
                         // Reject unsupported schemas before publishing; run supported old migrations on the copy.
-                        val room = AppDatabaseFactory.create(context, stagedDatabase.absolutePath, initFts = false)
+                        val room = openStagedDatabase(stagedDatabase)
                         try {
                             WorkArchive(room).verifyContents()
                             WorkLedger(room).freezeOnStart()
                             // PendingRestore rotates the local binding generation even for SNAPSHOT and UNDO.
                             // No live ACP grant or session number can survive that change of owner.
                             val db = room.openHelper.writableDatabase
-                            val sessions = db.query("SELECT id, cli_session FROM conversationentity WHERE cli_session <> ''").use { cursor ->
-                                buildMap {
-                                    while (cursor.moveToNext()) {
-                                        val session = runCatching {
-                                            json.decodeFromString<ConversationCliSession>(cursor.getString(1))
-                                        }.getOrNull()
-                                        if (session?.isFreehandAgy == true) put(cursor.getString(0), session.reset())
-                                    }
-                                }
-                            }
-                            for ((id, session) in sessions) {
-                                db.execSQL("UPDATE conversationentity SET cli_session = ? WHERE id = ?",
-                                    arrayOf(json.encodeToString(session), id))
-                                val nodes = room.messageNodeDao()
-                                for (node in nodes.findNodesContaining(id, "acp_run_command")) {
-                                    val messages = decodeStoredMessages(node.messages)
-                                    val detached = messages.map(AcpParts::detachFreehandCommands)
-                                    if (detached == messages) continue
-                                    val encoded = encodeStoredMessages(detached, CodemodeRunLogStore.MAX_NODE_UTF8_BYTES)
-                                    db.execSQL("UPDATE message_node SET messages = ? WHERE id = ?", arrayOf(encoded, node.id))
-                                }
-                            }
+                            detachAgySessions(room)
                             DatabaseBackup.checkpoint(db)
                             tavernAssistantIds = runCatching {
                                 room.openHelper.readableDatabase.query(TAVERN_CONVERSATION_ASSISTANTS_SQL).use { cursor ->
@@ -395,6 +385,34 @@ class BackupManager(
             }
         } finally {
             activeOperations.decrementAndGet()
+        }
+    }
+
+    private suspend fun detachAgySessions(room: AppDatabase) {
+        val db = room.openHelper.writableDatabase
+        db.execSQL("DELETE FROM operation_receipts WHERE operation_id LIKE 'agy:%' OR operation_id LIKE 'agy-restore:%'")
+        val sessions = db.query("SELECT id, cli_session FROM conversationentity WHERE cli_session <> ''").use { cursor ->
+            buildMap {
+                while (cursor.moveToNext()) {
+                    val session = runCatching {
+                        json.decodeFromString<ConversationCliSession>(cursor.getString(1))
+                    }.getOrNull()
+                    if (session?.agentId == CliAgent.AGY) put(cursor.getString(0), session.reset().copy(agyQuestionByAnswer = session.agyQuestionByAnswer))
+                }
+            }
+        }
+        for ((id, session) in sessions) {
+            db.execSQL("UPDATE conversationentity SET cli_session = ? WHERE id = ?",
+                arrayOf(json.encodeToString(session), id))
+            if (!session.isFreehandAgy) continue
+            val nodes = room.messageNodeDao()
+            for (node in nodes.findNodesContaining(id, "acp_run_command")) {
+                val messages = decodeStoredMessages(node.messages)
+                val detached = messages.map(AcpParts::detachFreehandCommands)
+                if (detached == messages) continue
+                val encoded = encodeStoredMessages(detached, CodemodeRunLogStore.MAX_NODE_UTF8_BYTES)
+                db.execSQL("UPDATE message_node SET messages = ? WHERE id = ?", arrayOf(encoded, node.id))
+            }
         }
     }
 

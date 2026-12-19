@@ -462,8 +462,11 @@ class ChatServiceAgyRevisionInstrumentedTest {
             edit(good, 3, "正常保留")
             read(source, original.toMutableList().apply { this[2] = "水色橙黄"; this[3] = "正常保留" })
             assertTrue(runCatching { edit(source, 2, "过时请求") }.exceptionOrNull() is MutationConflictException)
-            assertTrue(runCatching { chat.deleteMessage(source.id, source.currentMessages.last().id) }
-                .exceptionOrNull() is MutationConflictException)
+            val last = good.currentMessages.last().id
+            val undo = checkNotNull(chat.deleteMessage(source.id, last, deleteVersion = false, expectedSelection = last))
+            assertFalse(checkNotNull(repo.getConversationById(source.id, false)).currentMessages.any { it.id == last })
+            chat.undoAgyDeletion(source.id, undo)
+            assertEquals(last, checkNotNull(repo.getConversationById(source.id, false)).currentMessages.last().id)
         }
     }
 
@@ -487,7 +490,7 @@ class ChatServiceAgyRevisionInstrumentedTest {
     }
 
     @Test(timeout = 60_000)
-    fun unavailableRevisionStopsBeforeOpeningAProcessAndKeepsTheQuestionExactlyOnce() = runBlocking {
+    fun missingRuntimeKeepsOneQuestionEvenWhenTheRevisionIsUnavailable() = runBlocking {
         fixture { source, _ ->
             edit(source, 2, "河面转绿")
             val current = read(source, original.toMutableList().apply { this[2] = "河面转绿" })
@@ -502,7 +505,7 @@ class ChatServiceAgyRevisionInstrumentedTest {
                     chat.errors.first { errors -> errors.any { it.conversationId == source.id } }
                     chat.getGenerationJobStateFlow(source.id).first { it == null }
                 }
-                assertTrue(chat.getMessageQueueStateIfLoaded(source.id)?.paused == true)
+                assertTrue(chat.getMessageQueueStateIfLoaded(source.id)?.messages.orEmpty().isEmpty())
                 assertNull(sessions.liveSession(source.id))
                 val stored = checkNotNull(repo.getConversationById(source.id, seedBaseline = false))
                 assertEquals(cli, stored.cliSession)

@@ -13,7 +13,6 @@ import kotlinx.coroutines.CompletableDeferred
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonObject
-import me.rerere.rikkihub.data.ai.tools.isFreehandCommandEnabled
 import me.rerere.rikkihub.data.cli.AgyProfileMode
 import me.rerere.rikkihub.data.cli.FREEHAND_AGY_UNAVAILABLE
 import me.rerere.rikkihub.data.cli.withCliDefault
@@ -220,11 +219,10 @@ internal fun Route.cliSelectionRoutes(
             else -> current.cli?.profileMode ?: current.mode
         }
         val unavailable = when {
-            current.freehand && current.cli?.matchesFreehandWorkspace(current.assistant, current.workspace) != true -> FREEHAND_AGY_UNAVAILABLE
+            current.freehand && current.cli?.belongsToFreehandWorkspace(current.assistant, current.workspace) != true -> FREEHAND_AGY_UNAVAILABLE
             current.remote -> "这台电脑不支持从这里启动 Antigravity。"
             current.workspace == null -> "使用 Freehand 需要绑定本机工作区。"
             !current.localFreehand -> "当前工作区未开启 Freehand。"
-            !current.workspace.isFreehandCommandEnabled() -> "工作区的命令工具已禁用。"
             installed != null && "agy" !in installed -> "手机上尚未安装 Antigravity。"
             else -> null
         }

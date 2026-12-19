@@ -16,7 +16,9 @@ import kotlin.uuid.Uuid
 class ChatInputState(@StringRes internal val agyHistoryLabel: Int? = null) {
     internal val agyHistoryEditor get() = agyHistoryLabel != null
     internal var savingHistoryEdit by mutableStateOf(false)
-    val textContent = TextFieldState()
+    internal var historyFields = listOf(TextFieldState())
+    internal var historyIndex by mutableStateOf(0)
+    val textContent get() = historyFields[historyIndex]
     internal var importedArguments by mutableStateOf<Pair<List<Uri>, String?>?>(null)
     internal var savingSketch by mutableStateOf(false)
     private var quoteInserted = false
@@ -52,6 +54,8 @@ class ChatInputState(@StringRes internal val agyHistoryLabel: Int? = null) {
 
     fun clearInput() {
         quoteInserted = false
+        historyIndex = 0
+        if (historyFields.size > 1) historyFields = historyFields.take(1)
         textContent.setTextAndPlaceCursorAtEnd("")
         messageContent = emptyList()
         editingMessage = null
@@ -128,6 +132,7 @@ class ChatInputState(@StringRes internal val agyHistoryLabel: Int? = null) {
     }
 
     fun getContents(): List<UIMessagePart> {
+        if (historyFields.size > 1) return historyFields.map { UIMessagePart.Text(it.text.toString()) }
         val text = textContent.text.toString()
         val main = if (materialTargets.isEmpty()) messageContent else messageContent.filter { materialTarget(it) == null }
         if (isEditing()) {
@@ -178,7 +183,7 @@ class ChatInputState(@StringRes internal val agyHistoryLabel: Int? = null) {
     }
 
     fun isEmpty(): Boolean {
-        return textContent.text.isBlank() && messageContent.isEmpty()
+        return historyFields.all { it.text.isBlank() } && messageContent.isEmpty()
     }
 
     fun addImages(uris: List<Uri>) {

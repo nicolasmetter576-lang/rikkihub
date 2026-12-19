@@ -117,6 +117,7 @@ class LocalSnapshotServiceConcurrencyTest {
         } as SupportSQLiteOpenHelper
 
         override fun clearAllTables() = Unit
+        override fun close() = Unit
         override fun createInvalidationTracker(): InvalidationTracker =
             InvalidationTracker(this, emptyMap(), emptyMap(), "conversationentity")
 
@@ -197,7 +198,15 @@ class LocalSnapshotServiceConcurrencyTest {
         val settingsStore = SettingsStore.forTesting(ds, MutationRuntime(File(root, "mut"), File(root, "marker")), scope)
         val stateStore = BackupDeviceStateStore(BackupDeviceStateStore.stateDir(context))
         val snapshotStore = LocalSnapshotStore(LocalSnapshotStore.directory(context))
-        val backupManager = BackupManager(context, database, settingsStore, JsonInstant)
+        val backupManager = BackupManager(context, database, settingsStore, JsonInstant) {
+            FakeSnapshotAppDatabase(onQuery = { sql ->
+                when {
+                    sql.startsWith("SELECT id, cli_session") -> intCursor()
+                    sql == "PRAGMA wal_checkpoint(TRUNCATE)" -> intCursor(0)
+                    else -> error("Unexpected staged query: $sql")
+                }
+            })
+        }
         val service = LocalSnapshotService(context, backupManager, snapshotStore, stateStore)
         return Env(context, dbFile, walFile, settingsFile, stateStore, snapshotStore, service)
     }

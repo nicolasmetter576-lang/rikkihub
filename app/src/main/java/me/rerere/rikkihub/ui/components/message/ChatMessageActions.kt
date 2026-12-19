@@ -86,6 +86,7 @@ fun ColumnScope.ChatMessageActionButtons(
     onUpdate: (MessageNode) -> Unit,
     onRegenerate: () -> Unit,
     onOpenActionSheet: () -> Unit,
+    confirmInChat: Boolean = false,
     onTranslate: ((UIMessage, Locale) -> Unit)? = null,
     onClearTranslation: (UIMessage) -> Unit = {},
 ) {
@@ -117,7 +118,7 @@ fun ColumnScope.ChatMessageActionButtons(
             modifier = Modifier
                 .clip(CircleShape)
                 .clickable {
-                    if (message.role == MessageRole.USER) {
+                    if (message.role == MessageRole.USER && !confirmInChat) {
                         showRegenerateConfirm = true
                     } else {
                         onRegenerate()

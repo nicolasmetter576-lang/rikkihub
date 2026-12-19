@@ -11,7 +11,7 @@ import me.rerere.rikkihub.web.BadRequestException
 import me.rerere.rikkihub.web.dto.ConversationMetadataPatch
 
 private val privateCliBindings = setOf(
-    "cliSession", "agyRevision", "agyRevisionProof", "agyRevisionPending", "agyRevisionActive",
+    "cliSession", "agyRevision", "agyRevisionProof", "agyRevisionPending", "agyRevisionActive", "agyPreviousSid", "agyFirstNode", "agyHistoryCopies", "agyQuestionByAnswer", "agyCarried", "agyPartlyCarried", "agyOmitted", "agyPendingTurn", "agyVariableChange", "agyRestoreStamp", "agyUnsettled",
     "localBinding", "hostKey", "runtimeGeneration", "agyVersion",
 )
 

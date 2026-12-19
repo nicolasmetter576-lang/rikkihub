@@ -467,7 +467,8 @@ internal fun WorkDocument(
 internal fun ColumnScope.TransferDocument(
     work: WorkCoordinator,
     version: String,
-    resolve: suspend () -> WorkVersion,
+    resolve: (suspend () -> WorkVersion)? = null,
+    redirect: WorkTask? = null,
     file: VaultEntry? = null,
     open: ((Screen.Work) -> Unit)? = null,
     onDone: () -> Unit,
@@ -524,7 +525,12 @@ internal fun ColumnScope.TransferDocument(
     val allowed by produceState(true, file, id) {
         value = fresh || file == null || vault.readable(id, file.id)
     }
-    val operation = rememberSaveable(id) { Uuid.random().toString() }
+    val anchors by produceState<Map<String, String>>(emptyMap(), id, chat?.revision, redirect?.id) {
+        value = if (redirect != null && !fresh) work.anchors(id) else emptyMap()
+    }
+    var anchor by rememberSaveable(id, chat?.revision) { mutableStateOf<String?>(null) }
+    var choosing by remember(id) { mutableStateOf(false) }
+    val operation = rememberSaveable(id, anchor) { Uuid.random().toString() }
     val newId = rememberSaveable(id) { Uuid.random().toString() }
     fun send(companion: Boolean?) {
         if (sending) return
@@ -532,7 +538,7 @@ internal fun ColumnScope.TransferDocument(
         error = null
         scope.launch {
             try {
-                val doc = resolve()
+                val doc = resolve?.invoke()
                 val receiver = if (fresh) {
                     val next = Uuid.parse(newId)
                     chatService.materializeConversation(next, preferredAssistantId = selectedAssistant)
@@ -541,8 +547,11 @@ internal fun ColumnScope.TransferDocument(
                 check(receiver != null && receiver.assistantId == selectedAssistant)
                 val recipient = WorkLedger.Recipient(receiver)
                 val key = receiver.id.toString()
-                val ok = if (companion == null) work.ledger.reference(key, doc.id, recipient)
-                    else work.transfer(doc.id, key, recipient, companion, operation)
+                val ok = when {
+                    redirect != null -> work.redirect(redirect, key, recipient, companion == true, operation, anchor)
+                    companion == null -> work.ledger.reference(key, checkNotNull(doc).id, recipient)
+                    else -> work.transfer(checkNotNull(doc).id, key, recipient, companion, operation)
+                }
                 if (!ok) {
                     error = R.string.work_conflict
                     return@launch
@@ -574,6 +583,18 @@ internal fun ColumnScope.TransferDocument(
             return@Column
         }
         Hint(stringResource(R.string.work_transfer_note))
+        if (anchors.size > 1) {
+            val selected = anchor ?: anchors.keys.first()
+            TextButton(enabled = !sending, onClick = { choosing = !choosing }) {
+                Text(stringResource(R.string.work_anchor) + " · " + anchors[selected].orEmpty().ifBlank { selected.take(8) },
+                    maxLines = 2, overflow = TextOverflow.Ellipsis)
+            }
+            if (choosing) anchors.forEach { (key, text) ->
+                TextButton(enabled = !sending, onClick = { anchor = key; choosing = false }) {
+                    Text(text.ifBlank { key.take(8) }, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                }
+            }
+        }
         if (!allowed && open != null && file != null) {
             Hint(stringResource(R.string.vault_no_read))
             TextButton(enabled = !sending, onClick = { open(Screen.Work("vault", id, "permissions", file.id)) }) {
@@ -582,7 +603,7 @@ internal fun ColumnScope.TransferDocument(
         }
         error?.let { Hint(stringResource(it), warning = true) }
         if (sending) LinearProgressIndicator(Modifier.fillMaxWidth())
-        TextButton(enabled = !sending, onClick = { send(null) }) { Text(stringResource(R.string.work_attach)) }
+        if (redirect == null) TextButton(enabled = !sending, onClick = { send(null) }) { Text(stringResource(R.string.work_attach)) }
         TextButton(enabled = !sending, onClick = { send(false) }) { Text(stringResource(R.string.vault_send_main)) }
         if (mode != null && mode != CollaborationMode.SOLO) {
             TextButton(enabled = !sending, onClick = { send(true) }) { Text(stringResource(R.string.vault_send_companion)) }

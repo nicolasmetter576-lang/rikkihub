@@ -113,12 +113,20 @@ private data class WebWorkDetail(
 )
 
 @Serializable
+private data class ContinueFragment(
+    val operationId: String, val attempt: Int, val revision: Long,
+    val draftId: String, val fragmentId: String, val offset: Int,
+)
+
+@Serializable
 private data class ControlRequest(
     val operationId: String,
     val attempt: Int,
     val revision: Long,
     val action: WorkAction,
     val scope: Map<String, Long>? = null,
+    val redirect: Boolean = false,
+    val destination: DocumentTarget? = null,
 )
 
 @Serializable
@@ -137,6 +145,7 @@ private data class TargetChat(val id: String, val title: String, val recipient: 
 @Serializable
 private data class DocumentTarget(
     val conversationId: String, val recipient: WorkLedger.Recipient, val companion: Boolean = false, val operationId: String,
+    val anchor: String? = null,
 )
 
 internal fun Route.workRoutes(
@@ -207,6 +216,13 @@ internal fun Route.workRoutes(
                 val task = call.task()
                 call.respond(webWorkTasks(ledger.previewTree(task.id)))
             }
+            post("/continue-text") {
+                val request = call.receive<ContinueFragment>()
+                val task = call.task().copy(attempt = request.attempt, revision = request.revision)
+                call.accepted(ledger.resumeText(task,
+                    request.draftId.toUuid("draft id").toString(), request.fragmentId.toUuid("fragment id").toString(),
+                    request.offset, request.operationId.toUuid("operation id").toString()))
+            }
             post("/control") {
                 val request = call.receive<ControlRequest>()
                 val task = call.task()
@@ -214,10 +230,17 @@ internal fun Route.workRoutes(
                 if ((request.action == WorkAction.STOP_TREE) != (request.scope != null)) {
                     throw BadRequestException("Tree scope required only for recursive stop")
                 }
+                if (request.destination != null) {
+                    if (!request.redirect || request.action != WorkAction.RETRY) throw BadRequestException("Expected a redirect")
+                    val destination = request.destination
+                    call.accepted(work.redirect(task.copy(attempt = request.attempt, revision = request.revision),
+                        target(destination.conversationId), destination.recipient, destination.companion, operation, destination.anchor))
+                    return@post
+                }
                 // The ledger checks the recorded operation before checking the current revision.
                 call.accepted(work.control(
                     task.copy(attempt = request.attempt, revision = request.revision),
-                    operation, request.action, request.scope,
+                    operation, request.action, request.scope, request.redirect,
                 ))
             }
             post("/instruct") {
@@ -229,6 +252,11 @@ internal fun Route.workRoutes(
                     request.text, request.operationId.toUuid("operation id").toString(),
                 ))
             }
+        }
+        get("/targets/{id}/questions") {
+            call.response.header(HttpHeaders.CacheControl, "private, no-store")
+            val id = call.parameters["id"].toUuid("conversation id").toString()
+            call.respond(work.anchors(target(id)))
         }
         get("/targets") {
             call.response.header(HttpHeaders.CacheControl, "private, no-store")

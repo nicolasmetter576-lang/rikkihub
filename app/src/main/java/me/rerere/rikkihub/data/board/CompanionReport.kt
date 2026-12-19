@@ -94,7 +94,7 @@ data class CompanionRevision(
     )
 
     companion object {
-        private const val KEY = "companion_revision"
+        internal const val KEY = "companion_revision"
 
         fun of(reply: UIMessage): CompanionRevision? {
             val record = reply.parts.messageRecord(KEY) as? JsonObject ?: return null

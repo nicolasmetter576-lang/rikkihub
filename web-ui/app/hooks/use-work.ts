@@ -61,7 +61,7 @@ export interface WorkDiagnosis {
     | "INTERRUPTED" | "UNCONFIRMED" | "OPERATION";
   cause: "TARGET" | "ACCESS" | "INPUT" | "LIMIT" | "STORAGE" | "CONNECTIVITY" | "SERVER"
     | "RATE" | "PROCESS" | "TIMEOUT" | "HANDOFF" | "UNKNOWN";
-  next: "PUBLISH" | "KEEP" | "DELIVER" | "CONTINUE" | "RESTART" | "VERIFY" | "APPROVAL" | "WAIT" | "RESUME";
+  next: "PUBLISH" | "KEEP" | "REDIRECT" | "DELIVER" | "CONTINUE" | "RESTART" | "VERIFY" | "APPROVAL" | "WAIT" | "RESUME";
   code: string | null;
   evidenceAt: number;
 }
@@ -72,6 +72,7 @@ export function retryLabel(task: WorkTask, diagnosis?: WorkDiagnosis | null) {
   }
   switch (diagnosis.next) {
     case "PUBLISH": return "retrySave";
+    case "REDIRECT": return "redirectDelivery";
     case "DELIVER": return "retryDelivery";
     case "CONTINUE": return "retryProcessing";
     case "RESTART": return "actions.RETRY";
@@ -290,7 +291,10 @@ export function useWork(conversationId?: string) {
     }
     if (action === "DETACH" && !window.confirm(t("confirmDetach"))) return;
     const accepted = await execute(async () => {
-      await api.post(`work/tasks/${task.id}/control`, controlRequest(task, action, uuid(), tree),
+      await api.post(`work/tasks/${task.id}/control`, {
+        ...controlRequest(task, action, uuid(), tree),
+        ...(action === "RETRY" && diagnosis?.next === "REDIRECT" && { redirect: true }),
+      },
         { retry: 0, timeout: false });
     });
     if (tree) {

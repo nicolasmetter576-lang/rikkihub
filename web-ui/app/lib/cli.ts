@@ -55,14 +55,18 @@ export function isUnsupportedWebCliInput(text: string): boolean {
 }
 
 export function isAgyLocalCommand(message: MessageDto, next?: MessageDto): boolean {
-  const result = message.role === "USER" ? next : message;
-  return !!result?.parts.length && result.parts.every(
-    part => part.type === "tool" && parseAcpMetadata(part)?.local === true,
-  );
+  if (message.cliHistoryStatus === "action" || message.parts.length && message.parts.every(p =>
+    "metadata" in p && (p.type === "tool" ? parseAcpMetadata(p)?.local : p.type === "text" && parseAcpMetadata(p)?.localPair)
+  )) return true;
+  if (message.role !== "USER" || next?.parts.length !== 1) return false;
+  const card = next.parts[0];
+  const acp = card.type === "tool" ? parseAcpMetadata(card) : null;
+  const text = message.parts.find(p => p.type === "text")?.text;
+  return !!(acp?.local && !acp.localPair && text?.startsWith("!") && (!acp.title || acp.title === text.slice(1)));
 }
 
 export function agyEditableBody(message: MessageDto): string | null {
-  if (message.isContextCheckpoint || message.isSynthetic || message.companionRevision ||
+  if (message.isContextCheckpoint || message.isSynthetic || message.companionRevision?.complete === false ||
       (message.role !== "USER" && message.role !== "ASSISTANT")) return null;
   let body = "";
   for (const part of message.parts) {
@@ -640,6 +644,7 @@ export interface AcpToolMetadata {
   title?: string;
   status?: string;
   local?: boolean;
+  localPair?: string;
   locations?: unknown[];
   content?: unknown[];
 }

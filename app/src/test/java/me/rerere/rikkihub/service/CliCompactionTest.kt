@@ -112,7 +112,7 @@ class CliCompactionTest {
 
     @Test fun sameIdsCannotMaskContentChangesAndLiveOptionWins() {
         val frozen = CliCompaction(chat, BoardAgyHost.Target("host",null,CliAgent.BUILT_IN.first(),cli),
-            CompressionConfig(), chat.cliSummaryRange(),false,"op",false,false)
+            CompressionConfig(), chat.cliSummaryRange(), false, "op", false, null)
         assertTrue(frozen.matches(chat))
         val changed = chat.messageNodes.first().let { n ->
             n.copy(messages = listOf(n.currentMessage.copy(parts = listOf(UIMessagePart.Text("replaced")))))

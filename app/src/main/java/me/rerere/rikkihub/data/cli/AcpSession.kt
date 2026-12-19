@@ -550,6 +550,8 @@ class AcpSession(
         @Volatile internal var lastPromptUsed: Long? = null
             private set
         @Volatile private var turn: Turn? = null
+        internal val commandChannel = kotlin.uuid.Uuid.random().toString()
+        @Volatile internal var runningCommands = false
         @Volatile internal var onBackgroundUpdate: ((JsonObject) -> Unit)? = null
         @Volatile internal var replayHadHistory = false
         @Volatile internal var verifyingRevision = false
@@ -625,7 +627,7 @@ class AcpSession(
             val record = currentCoroutineContext()[ContextRun]
             while (last.hasExplicitStopReason && last.stopReason == "max_tokens" && !unsafe.get() && !work.waiting) {
                 val original = draft.toString()
-                val boundary = TextContinuation.plan(
+                val boundary = TextContinuation.forAgy(
                     original, last.stopReason, last.tokenUsage(), null, runtime.value.contextTokens, lastPromptUsed,
                 ) ?: break
                 currentCoroutineContext().ensureActive()
@@ -649,12 +651,16 @@ class AcpSession(
                 val candidate = StringBuilder()
                 val next = try {
                     work.continuingText = true
+                    currentCoroutineContext()[AgyRevisionSend]?.continueText(sessionId, boundary.anchor)
                     promptTurn(listOf(resource), { collect(it, candidate) }, onCancel) {
                         unsafe.set(true)
                         AcpPermissionOutcome.Cancelled
                     }
+                } catch (failure: Throwable) {
+                    if (candidate.isNotBlank()) withContext(NonCancellable) { work.keepContinuation(candidate.toString()) }
+                    throw failure
                 } finally {
-                    work.continuingText = false
+                    work.continuingText = work.resumedText != null
                 }
                 total = next.usage?.let { extra ->
                     val previous = total
@@ -665,10 +671,14 @@ class AcpSession(
                         }
                     })
                 } ?: total
-                if (next.stopReason == "cancelled") return next.copy(usage = total)
+                if (next.stopReason == "cancelled") {
+                    if (candidate.isNotBlank()) work.keepContinuation(candidate.toString())
+                    return next.copy(usage = total)
+                }
                 val suffix = if (unsafe.get() || !next.hasExplicitStopReason) null
-                    else boundary.suffix(candidate.toString(), next.stopReason)
+                    else boundary.continuedText(candidate.toString(), next.stopReason)
                 if (suffix == null) {
+                    if (candidate.isNotBlank()) work.keepContinuation(candidate.toString())
                     record?.add("status", "续写衔接待核实", "保留原稿，未合并本次输出。", "continuation", failed = true)
                     break
                 }
@@ -719,10 +729,11 @@ class AcpSession(
                 val delivering = work != null && blocks.any { it.obj("resource")?.str("uri") == work.resourceUri }
                 if (work != null) {
                     check(work.ledger.bind(work.task, sessionId, connectionId))
-                    if (delivering) work.beforeSend()
                 }
                 val response = withContext(NonCancellable) {
-                    client.call("session/prompt", params) { value ->
+                    client.call("session/prompt", params, beforeOutput = if (delivering) {
+                        { checkNotNull(work).beforeSend() }
+                    } else null) { value ->
                         if (providerUsage != null) (value as? JsonObject)?.obj("usage")?.let(providerUsage)
                     }
                 }
@@ -765,8 +776,8 @@ class AcpSession(
 
         // A session load can return just the modes after a catalog fetch failure. Wait for an
         // ordered update first. An empty acknowledgement must never stand in for the selected model.
-        internal suspend fun recoverRevisedModel(target: String, legacy: Boolean): Boolean {
-            check(reopened && isOpen && turn == null)
+        internal suspend fun confirmSelectedModel(target: String, legacy: Boolean): Boolean {
+            check(isOpen && turn == null)
             if (!modelUnconfirmed) {
                 if (withTimeoutOrNull(1_000L) { runtime.first { it.hasModelCatalog } } != null) return false
                 if (runtime.value.hasModelCatalog) return false

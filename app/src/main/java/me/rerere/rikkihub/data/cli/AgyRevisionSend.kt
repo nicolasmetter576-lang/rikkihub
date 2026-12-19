@@ -5,14 +5,81 @@ import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkihub.data.model.Conversation
+import me.rerere.rikkihub.data.ai.tavern.PreparedTurn
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
 import kotlin.uuid.Uuid
 
+@kotlinx.serialization.Serializable
+internal data class AgyPendingTurn(
+    val question: Uuid,
+    val reply: Uuid,
+    val originalHistory: String,
+    val promptHash: String?,
+    val cursor: AgyProfileStore.Companion.TranscriptCursor?,
+    val candidate: ConversationCliSession,
+    val operations: Map<Uuid, Uuid> = emptyMap(),
+    val media: List<String> = emptyList(),
+    val continuations: List<String> = emptyList(),
+    val includeOnce: Boolean = false,
+    val rerolled: UIMessage? = null,
+    val metadata: JsonObject? = null,
+    val globals: AgyVariableChange? = null,
+    val workId: String? = null,
+    val workAttempt: Int? = null,
+    val workDelivery: Boolean = false,
+    val resumedVersion: String? = null,
+)
+
+@kotlinx.serialization.Serializable
+internal data class AgyReplySave(val reply: UIMessage, val cli: ConversationCliSession, val metadata: JsonObject)
+
+@kotlinx.serialization.Serializable
+internal data class AgyVariableChange(val before: JsonObject, val after: JsonObject) {
+    fun apply(current: JsonObject): JsonObject {
+        val updated = current.toMutableMap()
+        for (key in before.keys + after.keys) {
+            if (current[key] != before[key]) continue
+            val value = after[key]
+            if (value == null) updated.remove(key) else updated[key] = value
+        }
+        return JsonObject(updated)
+    }
+
+    companion object {
+        fun between(before: JsonObject, after: JsonObject?): AgyVariableChange? {
+            if (after == null || after == before) return null
+            val changed = (before.keys + after.keys).filterTo(mutableSetOf()) { before[it] != after[it] }
+            return AgyVariableChange(JsonObject(before.filterKeys { it in changed }), JsonObject(after.filterKeys { it in changed }))
+        }
+    }
+}
+
 /** Scoped to one revised turn. A failed pipe write is already ambiguous, even if flush never returns. */
-internal class AgyRevisionSend(val sessionId: String) : AbstractCoroutineContextElement(Key) {
+internal class AgyRevisionSend(
+    sessionId: String, val fresh: Boolean = false, val projection: ConversationCliSession? = null,
+) : AbstractCoroutineContextElement(Key) {
     companion object Key : CoroutineContext.Key<AgyRevisionSend>
 
+    class Reopen(cause: Exception? = null) : IllegalStateException("AGY session cannot be resumed", cause)
+
+    var sessionId = sessionId
+        private set
+    var preparedTurn: PreparedTurn? = null
+    var registered: ConversationCliSession? = null
+    private var continuation = false
+    var saveContinuation: (suspend (String) -> Unit)? = null
+
+    fun bind(id: String) {
+        check(!attempted)
+        sessionId = id
+    }
+
+    suspend fun continueText(id: String, anchor: String) {
+        check(attempted && id == sessionId)
+        saveContinuation?.invoke(anchor)
+        continuation = true
+    }
     @Volatile var attempted = false
         private set
     @Volatile var exactPrompt: String? = null
@@ -21,15 +88,20 @@ internal class AgyRevisionSend(val sessionId: String) : AbstractCoroutineContext
     @Volatile var verifyChoices: (() -> Unit)? = null
 
     @Synchronized
-    fun beforeWrite(params: JsonObject) {
-        check(!attempted && sessionId.isNotBlank() && params.str("sessionId") == sessionId) {
+    fun beforeWrite(params: JsonObject, markAttempt: Boolean = true) {
+        check((!attempted || continuation) && sessionId.isNotBlank() && params.str("sessionId") == sessionId) {
             "本轮已发出或会话已变化，请先核对已有结果。"
         }
+        continuation = false
         verifyChoices?.invoke()
         val prompt = params.arr("prompt")
         if (prompt.isNotEmpty() && prompt.all { it is JsonObject && it.str("type") == "text" && it.str("text") != null }) {
             exactPrompt = prompt.joinToString("") { (it as JsonObject).str("text").orEmpty() }
         }
+        if (markAttempt) attempted = true
+    }
+
+    fun writing() {
         attempted = true
     }
 
@@ -41,20 +113,22 @@ internal class AgyRevisionSend(val sessionId: String) : AbstractCoroutineContext
         ) return null
         val source = input.cliSession ?: return null
         val latest = current.cliSession ?: return null
-        if (source.agentId != CliAgent.AGY || source.acpSessionId != sessionId || source.agyRevision == null ||
-            source.needsHistorySeed || latest.copy(
-                needsHistorySeed = source.needsHistorySeed, agyRevisionPending = source.agyRevisionPending,
-            ) != source
+        if (source.agentId != CliAgent.AGY) return null
+        if (registered != null) {
+            if (latest != registered) return null
+        } else if (source.acpSessionId != sessionId || source.agyRevision == null || source.needsHistorySeed ||
+            latest.copy(needsHistorySeed = source.needsHistorySeed, agyRevisionPending = source.agyRevisionPending) != source
         ) return null
         val size = input.messageNodes.size
-        if (input.messageNodes.lastOrNull()?.role != MessageRole.USER || current.messageNodes.size !in size..size + 1 ||
+        if (registered == null && input.messageNodes.lastOrNull()?.role != MessageRole.USER ||
+            current.messageNodes.size !in size..size + 1 ||
             current.messageNodes.subList(0, size) != input.messageNodes
         ) return null
         if (current.messageNodes.size > size) {
             val reply = current.messageNodes.last().messages.singleOrNull() ?: return null
             if (reply.id != replyId || reply.role != MessageRole.ASSISTANT || reply.parts.isNotEmpty()) return null
         }
-        return current.copy(messageNodes = input.messageNodes, cliSession = source)
+        return current.copy(messageNodes = input.messageNodes, cliSession = source, tavernMetadata = input.tavernMetadata)
     }
 
     /** The pending reply must still be the only change to the selected message tree. */
@@ -70,10 +144,11 @@ internal class AgyRevisionSend(val sessionId: String) : AbstractCoroutineContext
         if (input.id != current.id || input.generation != current.generation || current.deletedAt != null ||
             input.assistantId != current.assistantId || input.workspaceCwd != current.workspaceCwd ||
             input.workspaceCwdScoped != current.workspaceCwdScoped || current.cliSession != candidate ||
-            original.agentId != CliAgent.AGY || original.acpSessionId != sessionId || original.needsHistorySeed ||
-            original.agyRevision == null || original.agyRevisionProof == null || candidate.acpSessionId != sessionId ||
-            original.agyRevision != candidate.agyRevision || original.agyRevisionProof != candidate.agyRevisionProof ||
-            original.hostKey != candidate.hostKey || original.localBinding != candidate.localBinding ||
+            original.agentId != CliAgent.AGY || candidate.acpSessionId != sessionId ||
+            candidate.agyPendingTurn == null && (original.acpSessionId != sessionId || original.needsHistorySeed ||
+                original.agyRevision == null || original.agyRevisionProof == null ||
+                original.agyRevision != candidate.agyRevision || original.agyRevisionProof != candidate.agyRevisionProof ||
+                original.hostKey != candidate.hostKey || original.localBinding != candidate.localBinding) ||
             input.messageNodes.lastOrNull()?.role != MessageRole.USER ||
             current.messageNodes.size != input.messageNodes.size + 1 ||
             current.messageNodes.dropLast(1) != input.messageNodes ||

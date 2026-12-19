@@ -73,6 +73,7 @@ data class CliLaunch(
     /** A different audience or specialist catalogue must not inherit a previous process's MCP cache. */
     val collaborationIdentity: String? = null,
     val historyCheckpointId: Uuid? = null,
+    val historyViewId: Uuid? = null,
     val freehandMountIsolation: Boolean = false,
     val agyRevisionLinux: java.io.File? = null,
     val agyRevisionSession: String? = null,
@@ -160,6 +161,7 @@ class AcpSessionManager internal constructor(
         initialMonoMs: Long = System.nanoTime() / 1_000_000L,
         private val scope: CoroutineScope,
     ) {
+        internal var profileMount = launch.agyProfileMountSource
         internal var revisionPrefix: AgyRevisionStore.Replay? = null
         internal var token: WorkspaceHandleToken? = null
         internal var catalogObserver: Job? = null
@@ -234,6 +236,7 @@ class AcpSessionManager internal constructor(
     private val timerLock = Any()
     @Volatile
     private var live: Live? = null
+    private val finishing = java.util.concurrent.ConcurrentHashMap<AcpSession, Live>()
     private var starting: PendingStart? = null
     private var retireJob: Job? = null
     private var retireGeneration: Long = 0L
@@ -336,23 +339,15 @@ class AcpSessionManager internal constructor(
         val id = channel.sessionId
         val launch = process.launch
         val store = checkNotNull(profileStore)
-        val profile = checkNotNull(launch.agyProfileMountSource)
+        val profile = checkNotNull(process.profileMount)
         val hash = checkNotNull(launch.agyProfileHash)
-        if (process.session.agent.version != "1.6.0") {
-            check(bridge.guardStarted(id)) { "未收到 Antigravity 执行检查回执，本轮未发送。" }
-            // Preserve the verified origin if this installation upgrades AGY after this turn.
-            withContext(Dispatchers.IO) {
-                if (!store.hasFreehandOrigin(launch.conversationId, id, binding, hash)) {
-                    store.rememberFreehandOrigin(launch.conversationId, id, binding, hash)
-                }
-            }
-            return null
-        }
+        // SessionStart may arrive either before session/new returns or during the first prompt.
+        val earlyStart = bridge.guardStarted(id)
         suspend fun ready(): Boolean = withContext(Dispatchers.IO) {
             process.mainChannel === channel && channel.isOpen && process.process.isAlive &&
                 process.token?.let { workspaceRepository.runtimeGate.isHandleFresh(it) } == true &&
                 store.freehandHookCurrent(profile, bridge) &&
-                (!restored || store.hasFreehandOrigin(launch.conversationId, id, binding, hash))
+                (!restored || earlyStart || store.hasFreehandOrigin(launch.conversationId, id, binding, hash))
         }
         check(launch.freehandMountIsolation && launch.agent.id == CliAgent.AGY &&
             !launch.usesSharedWorkspace && ready()) { FREEHAND_CHECK_FAILED }
@@ -421,7 +416,7 @@ class AcpSessionManager internal constructor(
                 if (requiredChannel != null && (existing?.mainChannel !== requiredChannel || !requiredChannel.isOpen)) {
                     throw AcpClosedException("CLI session changed")
                 }
-                if (existing != null && reusable(existing, launch)) {
+                if (existing != null && reusable(existing, launch) && (requiredChannel != null || existing.mainChannel?.runningCommands != true)) {
                     existing.busy = true
                     acquired = existing
                     synchronized(timerLock) { cancelRetireLocked() }
@@ -430,7 +425,7 @@ class AcpSessionManager internal constructor(
                 }
                 if (existing?.busy == true) throw CliBusyException(existing.launch.conversationId)
                 if (requiredChannel != null) throw AcpClosedException("CLI session expired")
-                if (existing != null) victimToRetire = detachLiveLocked(existing)
+                if (existing != null) victimToRetire = detachOrFinishLocked(existing)
                 starting?.let { active ->
                     if (active.launch.conversationId != launch.conversationId) {
                         throw CliBusyException(active.launch.conversationId)
@@ -599,7 +594,7 @@ class AcpSessionManager internal constructor(
             }
             starting?.let { active -> throw CliBusyException(active.launch.conversationId) }
             if (existing != null) {
-                victimToRetire = detachLiveLocked(existing)
+                victimToRetire = detachOrFinishLocked(existing)
             }
             pending = PendingStart(probeLaunch).also { starting = it }
             null
@@ -736,6 +731,10 @@ class AcpSessionManager internal constructor(
             live?.takeIf { it.launch.conversationId == conversationId }?.let {
                 // A rejected revision load leaves an idle authenticated process with no main channel.
                 check(!it.busy && (it.mainChannel?.sessionId ?: it.launch.agyRevisionSession) == id)
+                if (it.mainChannel?.runningCommands == true) {
+                    detachOrFinishLocked(it)
+                    throw AgyRevisionSend.Reopen()
+                }
                 detachLiveLocked(it)
             }
         } ?: return
@@ -746,6 +745,9 @@ class AcpSessionManager internal constructor(
     }
 
     suspend fun closeConversation(conversationId: Uuid) {
+        finishing.values.filter { it.launch.conversationId == conversationId }.forEach {
+            if (finishing.remove(it.session, it)) retireHandle(it)
+        }
         val victim = mutex.withLock {
             starting?.takeIf { it.launch.conversationId == conversationId }?.cancelStart()
             live?.takeIf { it.launch.conversationId == conversationId }?.let { detachLiveLocked(it) }
@@ -756,6 +758,9 @@ class AcpSessionManager internal constructor(
     }
 
     suspend fun closeWorkspace(workspaceId: String) {
+        finishing.values.filter { it.launch.workspaceId == workspaceId }.forEach {
+            if (finishing.remove(it.session, it)) retireHandle(it)
+        }
         var pendingJob: Job? = null
         val victim = mutex.withLock {
             starting?.takeIf { it.launch.workspaceId == workspaceId }?.let {
@@ -776,6 +781,38 @@ class AcpSessionManager internal constructor(
             token != null && workspaceRepository.runtimeGate.isHandleFresh(token)
     }
 
+    private fun detachOrFinishLocked(existing: Live): Live? {
+        detachLiveLocked(existing)
+        if (existing.mainChannel?.runningCommands != true || existing.session.isClosed) return existing
+        finishing[existing.session] = existing
+        existing.session.closed.invokeOnCompletion {
+            scope.launch {
+                if (finishing.remove(existing.session, existing)) retireHandle(existing)
+            }
+        }
+        return null
+    }
+
+    internal fun mountedRevisions(id: Uuid): Set<String> =
+        (listOfNotNull(live) + finishing.values).mapNotNullTo(mutableSetOf()) {
+            it.launch.agyRevisionLinux?.parentFile?.name?.takeIf { _ -> it.launch.conversationId == id }
+        }
+
+    internal fun runningCommands(id: Uuid, sid: String? = null): Boolean =
+        (listOfNotNull(live).asSequence() + finishing.values.asSequence()).any { process ->
+            process.launch.conversationId == id && !process.session.isClosed && process.mainChannel?.let {
+                it.runningCommands && (sid == null || it.sessionId == sid)
+            } == true
+        }
+
+    internal suspend fun finishCommands(acp: AcpSession, channel: AcpSession.Channel) {
+        val victim = mutex.withLock {
+            channel.runningCommands = false
+            finishing.remove(acp)
+        }
+        if (victim != null) retireHandle(victim)
+    }
+
     private fun detachLiveLocked(existing: Live): Live {
         if (live === existing) {
             live = null
@@ -790,7 +827,7 @@ class AcpSessionManager internal constructor(
             val existing = live ?: return@withLock null
             if (expected != null && existing.session !== expected) return@withLock null
             val hasPendingApproval = pendingApprovals.keys.any { it.first == existing.launch.conversationId }
-            if (existing.busy || hasPendingApproval) return@withLock null
+            if (existing.busy || hasPendingApproval || existing.mainChannel?.runningCommands == true) return@withLock null
             detachLiveLocked(existing)
         }
         if (victim != null) {
@@ -805,7 +842,7 @@ class AcpSessionManager internal constructor(
             val stillCurrent = synchronized(timerLock) { retireGeneration == expectedGen }
             if (!stillCurrent) return@withLock null
             val hasPendingApproval = pendingApprovals.keys.any { it.first == existing.launch.conversationId }
-            if (existing.busy || hasPendingApproval) return@withLock null
+            if (existing.busy || hasPendingApproval || existing.mainChannel?.runningCommands == true) return@withLock null
             if (nowMonoMs() - existing.lastUsedMonoMs < minIdleMs) return@withLock null
             detachLiveLocked(existing)
         }
@@ -828,7 +865,7 @@ class AcpSessionManager internal constructor(
                 }
             }.onFailure { Log.w(TAG, "closing CLI process failed", it) }
             runCatching { existing.bridge?.close() }
-            existing.launch.agyProfileMountSource?.let { profileStore?.clearRuntimeEnv(it) }
+            if (token == null) existing.profileMount?.let { profileStore?.clearRuntimeEnv(it, existing.bridge) }
             deletePromptFileQuietly(existing.launch.workspaceId, existing.promptFile, existing.promptHostFile)
         }
     }
@@ -889,7 +926,10 @@ class AcpSessionManager internal constructor(
                 } finally {
                     it.stopObservers()
                     runCatching { it.bridge?.close() }
-                    it.launch.agyProfileMountSource?.let { dir -> profileStore?.clearRuntimeEnv(dir) }
+                    it.profileMount?.let { dir -> profileStore?.clearRuntimeEnv(dir, it.bridge) }
+                    it.launch.historyViewId?.let { view ->
+                        runCatching { history.releaseView(it.launch.conversationId, view) }
+                    }
                     deletePromptFileQuietly(it.launch.workspaceId, it.promptFile, it.promptHostFile)
                 }
             },
@@ -902,10 +942,14 @@ class AcpSessionManager internal constructor(
                 } else null
                 var promptFile: String? = null
                 var promptHostFile: java.io.File? = null
+                var profileMount = launch.agyProfileMountSource
                 try {
+                    if (launch.freehandMountIsolation) {
+                        profileMount = checkNotNull(profileStore).freehandMount(checkNotNull(profileMount), checkNotNull(launch.agyAgentName))
+                    }
                     if (hasAgyProfile && bridge != null) {
                         profileStore?.writeRuntimeEnv(
-                            profileDir = launch.agyProfileMountSource!!,
+                            profileDir = checkNotNull(profileMount),
                             hookUrl = bridge.hookEndpointUrl,
                             hookToken = bridge.hookToken,
                         )
@@ -930,9 +974,14 @@ class AcpSessionManager internal constructor(
                     // create or rotate SQLite side files even before the first session/load.
                     val prefix = revision?.let {
                         check(agent.id == CliAgent.AGY)
-                        AgyRevisionStore(appContext.noBackupFilesDir).verified(
-                            it, checkNotNull(revisionId), checkNotNull(launch.agyRevisionProof), prefix = true,
-                        )
+                        try {
+                            AgyRevisionStore(appContext.noBackupFilesDir).verified(
+                                it, checkNotNull(revisionId), checkNotNull(launch.agyRevisionProof), prefix = true,
+                            )
+                        } catch (error: Exception) {
+                            currentCoroutineContext().ensureActive()
+                            throw AgyRevisionSend.Reopen(error)
+                        }
                     }
                     val inbox = revision?.let { AgyRevisionStore.inbox(it, checkNotNull(revisionId)) }
                     val extraBinds = buildList {
@@ -940,7 +989,7 @@ class AcpSessionManager internal constructor(
                         if (launch.mountConversationFolders) {
                             add(
                                 WorkspaceBindMount(
-                                    source = history.mountSource(launch.conversationId, launch.historyCheckpointId),
+                                    source = history.mountSource(launch.conversationId, launch.historyCheckpointId, launch.historyViewId),
                                     target = CliHistory.GUEST_DIR,
                                     required = true,
                                 ),
@@ -953,7 +1002,7 @@ class AcpSessionManager internal constructor(
                                 ),
                             )
                         }
-                        launch.agyProfileMountSource?.let { profileSrc ->
+                        profileMount?.let { profileSrc ->
                             add(
                                 WorkspaceBindMount(
                                     source = profileSrc,
@@ -992,11 +1041,14 @@ class AcpSessionManager internal constructor(
                         bridge = bridge,
                         initialMonoMs = nowMonoMs(),
                         scope = scope,
-                    ).also { it.revisionPrefix = prefix }
+                    ).also {
+                        it.revisionPrefix = prefix
+                        it.profileMount = profileMount
+                    }
                 } catch (t: Throwable) {
                     withContext(NonCancellable) {
                         runCatching { bridge?.close() }
-                        if (hasAgyProfile) profileStore?.clearRuntimeEnv(launch.agyProfileMountSource!!)
+                        if (hasAgyProfile) profileMount?.let { profileStore?.clearRuntimeEnv(it, bridge) }
                         deletePromptFileQuietly(launch.workspaceId, promptFile, promptHostFile)
                     }
                     throw t

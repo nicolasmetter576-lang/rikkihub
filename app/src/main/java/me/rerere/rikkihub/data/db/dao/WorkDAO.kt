@@ -61,6 +61,9 @@ interface WorkDAO {
     @Query("SELECT * FROM work_task WHERE conversation_id = :conversationId AND status NOT IN ('COMPLETED','FAILED','STOPPED')")
     suspend fun unfinished(conversationId: String): List<WorkTask>
 
+    @Query("SELECT * FROM work_task WHERE status = 'SLEEPING' AND instr(wait_ids, :memberId) > 0")
+    suspend fun waitingFor(memberId: String): List<WorkTask>
+
     @Query("SELECT * FROM work_task WHERE id = :id")
     suspend fun get(id: String): WorkTask?
 

@@ -101,6 +101,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import me.rerere.rikkihub.ui.components.ui.toast.ToastType
+import me.rerere.rikkihub.ui.components.ui.toast.ToastAction
 import dev.chrisbanes.haze.hazeSource
 import dev.chrisbanes.haze.rememberHazeState
 import kotlinx.coroutines.CancellationException
@@ -176,10 +177,14 @@ import me.rerere.rikkihub.service.CompressRequest
 import me.rerere.rikkihub.service.CompressSuggestion
 import me.rerere.rikkihub.service.ContextCheckpointRecord
 import me.rerere.rikkihub.service.ContextJournal
+import me.rerere.rikkihub.service.excludedAgyQuestion
+import me.rerere.rikkihub.service.agyQuestion
+import me.rerere.rikkihub.service.agyFollowing
+import me.rerere.rikkihub.service.isAgyLocalCommand
 import me.rerere.rikkihub.service.ContextMeter
 import me.rerere.rikkihub.service.contextMeter
 import me.rerere.rikkihub.data.ai.tools.WorkspaceSubagentPresets
-import me.rerere.rikkihub.service.affectedCheckpointsForMessage
+import me.rerere.rikkihub.service.affectedByEdit
 import me.rerere.rikkihub.service.canClearContext
 import me.rerere.rikkihub.service.compressionInputBudget
 import me.rerere.rikkihub.service.listContextRecords
@@ -810,7 +815,7 @@ private fun ChatPageContent(
     var pendingStaleSelection by remember(conversation.draftOwner, conversation.cliSession?.acpSessionId, inputState) {
         mutableStateOf<Triple<MessageNode, MessageNode, List<Uuid>>?>(null)
     }
-    var pendingStaleDelete by remember { mutableStateOf<Pair<UIMessage, Int>?>(null) }
+    var pendingStaleDelete by remember { mutableStateOf<Triple<UIMessage, MessageNode, List<Uuid>>?>(null) }
     var pendingCascadeCheckpoint by remember { mutableStateOf<ContextCheckpointRecord?>(null) }
     var lastCompressState by remember(conversation.id) { mutableStateOf<CompressState?>(null) }
     val completedToast = compressState?.takeIf { it.status == CompressStatus.SUCCEEDED }?.let {
@@ -1266,7 +1271,6 @@ private fun ChatPageContent(
         }
         val main = inputState.getContents()
         if (main.isNotEmpty()) {
-            if (!answer && vm.blockUnansweredRevision()) return true
             if (conversation.cliSession == null && currentChatModel == null) {
                 toaster.show(context.getString(R.string.media_creation_page_select_model_first), type = ToastType.Error)
                 return true
@@ -1338,8 +1342,61 @@ private fun ChatPageContent(
             showContextRecordsSheet = true
         }
     }
-    val handleRegenerate = remember(vm, board) {
-        { msg: UIMessage -> if (board.canLeaveEditor()) vm.regenerateAtMessage(msg) }
+    val replacementPicker = androidx.activity.compose.rememberLauncherForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.OpenDocument(), vm::replaceMissingAttachment,
+    )
+    vm.attachmentRequest?.takeIf { it.source.id == conversation.id }?.let { request ->
+        LaunchedEffect(request) {
+            toaster.show(context.getString(R.string.history_replace_file, request.missing.name))
+            replacementPicker.launch(arrayOf(request.missing.mime.ifBlank { "*/*" }))
+        }
+    }
+    var pendingRegeneration by remember(conversation.id) { mutableStateOf<Triple<UIMessage, Boolean, List<Uuid>>?>(null) }
+    val handleRegenerate = remember(vm, board, context, toaster) {
+        regenerate@{ msg: UIMessage ->
+            if (!board.canLeaveEditor()) return@regenerate
+            val current = latestConversation
+            if (current.cliSession == null) {
+                vm.regenerateAtMessage(msg)
+                return@regenerate
+            }
+            val agy = current.cliSession?.agentId == CliAgent.AGY
+            val question = if (agy) current.agyQuestion(msg) else msg
+            if (question == null) {
+                toaster.show(context.getString(if (current.isAgyLocalCommand(msg.id)) R.string.history_edit_command
+                    else R.string.history_question_missing))
+                return@regenerate
+            }
+            val excluded = current.excludedAgyQuestion(msg).isNotEmpty()
+            val later = if (agy) current.agyFollowing(question) else emptyList()
+            if (excluded || later.isNotEmpty() || !agy && msg.role == MessageRole.USER) {
+                pendingRegeneration = Triple(msg, excluded, later)
+            }
+            else vm.regenerateAtMessage(msg)
+        }
+    }
+    pendingRegeneration?.let { (message, excluded, later) ->
+        AlertDialog(
+            onDismissRequest = { pendingRegeneration = null },
+            title = { Text(stringResource(R.string.regenerate)) },
+            text = {
+                Column {
+                    if (excluded) Text(stringResource(R.string.history_answer_once_question))
+                    if (later.isNotEmpty() || !excluded) Text(stringResource(R.string.regenerate_confirm_message))
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    pendingRegeneration = null
+                    val current = latestConversation
+                    if (current.cliSession?.agentId == CliAgent.AGY &&
+                        current.agyQuestion(message)?.let { current.agyFollowing(it) } != later
+                    ) toaster.show(context.getString(R.string.history_edit_changed))
+                    else vm.regenerateAtMessage(message, includeOnce = excluded)
+                }) { Text(stringResource(if (excluded) R.string.history_answer_once else R.string.regenerate)) }
+            },
+            dismissButton = { TextButton(onClick = { pendingRegeneration = null }) { Text(stringResource(R.string.cancel)) } },
+        )
     }
     val handleEdit = remember(vm, inputState, context, toaster) {
         { msg: UIMessage ->
@@ -1360,7 +1417,15 @@ private fun ChatPageContent(
             Unit
         }
     }
-    val handleDelete = remember(vm, board) {
+    val undoDeletedMessage = remember(toaster, context) {
+        { undo: () -> Unit ->
+            toaster.show(
+                context.getString(R.string.history_message_deleted),
+                action = ToastAction(context.getString(R.string.history_page_undo), undo),
+            )
+        }
+    }
+    val handleDelete = remember(vm, board, undoDeletedMessage) {
         delete@{ msg: UIMessage ->
             if (!board.canLeaveEditor()) return@delete
             val currentConversation = latestConversation
@@ -1372,14 +1437,16 @@ private fun ChatPageContent(
                 if (record != null && record.laterCheckpointNodeIds.isNotEmpty()) {
                     pendingCascadeCheckpoint = record
                 } else {
-                    vm.deleteMessage(msg)
+                    vm.deleteMessage(msg, onUndo = undoDeletedMessage)
                 }
             } else {
-                val affected = affectedCheckpointsForMessage(currentConversation.messageNodes, msg.id)
+                val node = currentConversation.getMessageNodeByMessageId(msg.id) ?: return@delete
+                val remaining = node.messages.filterNot { it.id == msg.id }
+                val affected = currentConversation.affectedByEdit(msg.id, remaining.getOrNull(node.selectIndex) ?: remaining.lastOrNull())
                 if (affected.isNotEmpty()) {
-                    pendingStaleDelete = msg to affected.size
+                    pendingStaleDelete = Triple(msg, node, affected.map { it.currentMessage.id })
                 } else {
-                    vm.deleteMessage(msg)
+                    vm.deleteMessage(msg, onUndo = undoDeletedMessage)
                 }
             }
         }
@@ -1965,7 +2032,7 @@ private fun ChatPageContent(
                                     if (!board.canLeaveEditor()) return@rememberSendAction
                                     val editingId = inputState.editingMessage!!
                                     val editedParts = inputState.getContents()
-                                    val affected = affectedCheckpointsForMessage(conversation.messageNodes, editingId)
+                                    val affected = conversation.affectedByEdit(editingId)
                                     if (affected.isNotEmpty()) {
                                         pendingStaleEdit = Triple(editingId, editedParts, affected.map { it.currentMessage.id })
                                     } else {
@@ -1990,7 +2057,7 @@ private fun ChatPageContent(
                                     if (!board.canLeaveEditor()) return@rememberSendAction
                                     val editingId = inputState.editingMessage!!
                                     val editedParts = inputState.getContents()
-                                    val affected = affectedCheckpointsForMessage(conversation.messageNodes, editingId)
+                                    val affected = conversation.affectedByEdit(editingId)
                                     if (affected.isNotEmpty()) {
                                         pendingStaleEdit = Triple(editingId, editedParts, affected.map { it.currentMessage.id })
                                     } else {
@@ -2687,7 +2754,14 @@ private fun ChatPageContent(
                     ) { Text(stringResource(R.string.history_select_confirm)) }
                 },
                 dismissButton = {
-                    TextButton(onClick = { pendingStaleSelection = null }) { Text(stringResource(R.string.cancel)) }
+                    Row {
+                        TextButton(onClick = { pendingStaleSelection = null }) { Text(stringResource(R.string.cancel)) }
+                        if (checkpoints.isNotEmpty()) TextButton(onClick = {
+                            if (!board.canLeaveEditor()) return@TextButton
+                            pendingStaleSelection = null
+                            vm.updateMessageNode(original, updated, confirmedCheckpoints = checkpoints, revokeSummaries = false)
+                        }) { Text(stringResource(R.string.history_keep_summaries)) }
+                    }
                 },
             )
         }
@@ -2718,11 +2792,12 @@ private fun ChatPageContent(
                         TextButton(onClick = { pendingStaleEdit = null }) {
                             Text(stringResource(R.string.cancel))
                         }
-                        if (!inputState.agyHistoryEditor) TextButton(
+                        if (!inputState.agyHistoryEditor || checkpoints.isNotEmpty()) TextButton(
                             onClick = {
                                 if (!board.canLeaveEditor()) return@TextButton
                                 pendingStaleEdit = null
-                                vm.handleMessageEdit(editedParts, messageId, revokeAffectedCheckpoints = false)
+                                vm.handleMessageEdit(editedParts, messageId, revokeAffectedCheckpoints = false,
+                                    confirmedCheckpoints = checkpoints.takeIf { inputState.agyHistoryEditor })
                             },
                             modifier = Modifier.testTag("stale_edit_only"),
                         ) {
@@ -2733,7 +2808,8 @@ private fun ChatPageContent(
             )
         }
 
-        pendingStaleDelete?.let { (message, count) ->
+        pendingStaleDelete?.let { (message, node, checkpoints) ->
+            val count = checkpoints.size
             AlertDialog(
                 onDismissRequest = { pendingStaleDelete = null },
                 title = { Text(stringResource(R.string.chat_page_stale_delete_title)) },
@@ -2742,7 +2818,7 @@ private fun ChatPageContent(
                     TextButton(
                         onClick = {
                             pendingStaleDelete = null
-                            vm.deleteMessage(message, revokeAffectedCheckpoints = true)
+                            vm.deleteMessage(message, true, undoDeletedMessage, node, checkpoints)
                         },
                         modifier = Modifier.testTag("stale_delete_and_revoke"),
                     ) {
@@ -2760,7 +2836,7 @@ private fun ChatPageContent(
                         TextButton(
                             onClick = {
                                 pendingStaleDelete = null
-                                vm.deleteMessage(message, revokeAffectedCheckpoints = false)
+                                vm.deleteMessage(message, false, undoDeletedMessage, node, checkpoints)
                             },
                             modifier = Modifier.testTag("stale_delete_only"),
                         ) {

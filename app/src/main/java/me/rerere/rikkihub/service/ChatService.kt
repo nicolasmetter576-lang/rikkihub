@@ -90,6 +90,7 @@ import me.rerere.rikkihub.data.ai.tavern.ProcessedInput
 import me.rerere.rikkihub.data.ai.tools.isBuiltinParallel
 import me.rerere.rikkihub.data.model.CollaborationMode
 import me.rerere.rikkihub.data.cli.str
+import me.rerere.rikkihub.data.cli.obj
 import me.rerere.rikkihub.data.cli.FREEHAND_AGY_UNAVAILABLE
 import me.rerere.rikkihub.data.cli.FreehandCommandGate
 import me.rerere.rikkihub.data.cli.FreehandPrompt
@@ -123,6 +124,9 @@ import me.rerere.rikkihub.data.cli.forSharedWorkspace
 import me.rerere.rikkihub.data.cli.AgyProfileStore
 import me.rerere.rikkihub.data.cli.AgyHistoryRewriter
 import me.rerere.rikkihub.data.cli.AgyRevisionStore
+import me.rerere.rikkihub.data.cli.AgyPendingTurn
+import me.rerere.rikkihub.data.cli.AgyReplySave
+import me.rerere.rikkihub.data.cli.AgyVariableChange
 import me.rerere.rikkihub.data.cli.AgyRevisionSend
 import me.rerere.rikkihub.data.cli.afterAgyVersionDeletion
 import me.rerere.rikkihub.data.cli.AgyReconstruction
@@ -195,6 +199,7 @@ import me.rerere.rikkihub.data.board.BoardRecord
 import me.rerere.rikkihub.data.board.CompanionEngine
 import me.rerere.rikkihub.data.board.CollaborationStatus
 import me.rerere.rikkihub.data.board.CompanionRevision
+import me.rerere.rikkihub.data.ai.transformers.withoutMessageRecord
 import me.rerere.rikkihub.data.board.RevisionRequest
 import me.rerere.rikkihub.data.board.completedApiTurn
 import me.rerere.rikkihub.data.board.completedAgyTurn
@@ -209,6 +214,7 @@ import me.rerere.rikkihub.data.ai.GenerationLoop
 import me.rerere.rikkihub.data.ai.StepMessages
 import me.rerere.rikkihub.data.ai.COLLABORATION_GRANT
 import me.rerere.rikkihub.utils.JsonInstant
+import okio.ByteString.Companion.decodeBase64
 import me.rerere.rikkihub.data.ai.tools.BuiltinToolCatalog
 import me.rerere.rikkihub.data.ai.tools.resolvedName
 import me.rerere.rikkihub.data.ai.tools.BuiltinToolIds
@@ -617,6 +623,91 @@ class ChatService(
     // 统一会话管理
     private val sessions = ConcurrentHashMap<Uuid, ConversationSession>()
     private val cliReplacements = ConcurrentHashMap<ConversationSession, CliReplacement>()
+    private val agyDeletions = ConcurrentHashMap<Uuid, DeletedAgyRows>()
+    private val unsavedAnswers = ConcurrentHashMap<Uuid, AgyReplySave>()
+    private val recoveringChats = ConcurrentHashMap.newKeySet<Uuid>()
+    private val recoveryRequested = ConcurrentHashMap.newKeySet<Uuid>()
+    private class Regeneration(
+        val original: Conversation, val question: Uuid, val includeOnce: Set<String>,
+        val owner: Uuid, val source: Uuid, val reroll: Boolean = false,
+    ) {
+        val requests = mapOf(owner to source)
+        @Volatile var published = false
+        @Volatile var saving = false
+    }
+    private val activeRegenerations = ConcurrentHashMap<Uuid, Regeneration>()
+
+    internal fun regenerationSource(id: Uuid): Conversation? = activeRegenerations[id]?.original
+
+    internal suspend fun submitAgyRequest(
+        conversation: Conversation, message: UIMessage, operation: Uuid, includeOnce: Boolean, reroll: Boolean,
+        replacementFiles: Map<Int, Long> = emptyMap(),
+    ): String {
+        val id = conversation.id
+        val session = getOrCreateSession(id)
+        return session.cliChoiceMutex.withLock {
+            val running = activeRegenerations[id]
+            val current = running?.original ?: session.state.value
+            val target = current.agyQuestion(message) ?: throw MutationConflictException("AGY selection changed")
+            val once = if (includeOnce) current.excludedAgyQuestion(target) else emptySet()
+            if (current.generation != conversation.generation || current.cliSession?.agentId != CliAgent.AGY ||
+                current.messageNodes.map { it.currentMessage.id } != conversation.messageNodes.map { it.currentMessage.id }
+            ) throw MutationConflictException("AGY selection changed")
+            if (running != null) {
+                if (running.question != target.id || running.reroll != reroll || running.includeOnce != once) {
+                    throw ConversationBusyException(id.toString(), listOf("GENERATING"))
+                }
+                if (operation != running.owner) {
+                    conversationRepo.rememberAgyRequest(id, operation, message.id, "JOINED", "agy:$id:${running.owner}")
+                }
+                return@withLock if (running.published) "completed" else "accepted"
+            }
+            val attachments = readAgyAttachments(current, target, replacementFiles).takeIf { it != target.parts }
+            if (session.state.value.generation != current.generation ||
+                session.state.value.getMessageNodeByMessageId(target.id)?.currentMessage?.id != target.id
+            ) throw MutationConflictException("AGY question changed")
+            val kind = if (reroll) "roll" else if (includeOnce) "once" else "reply"
+            val selection = "$kind:${conversation.generation}:${CliPrompts.historyFingerprint(conversation.currentMessages)}" +
+                if (replacementFiles.isEmpty()) "" else "|" + JsonInstant.encodeToString(replacementFiles)
+            val phase = conversationRepo.rememberAgyRequest(id, operation, message.id, "QUEUED", selection)
+            if (phase != "QUEUED") return@withLock if (phase == "APPLIED") "completed" else phase.lowercase()
+            try {
+                if (reroll) rerollDice(id, message.id, operationId = operation, repaired = attachments)
+                else synchronized(session) {
+                    regenerateAtMessageLocked(session, message, includeOnce = includeOnce, operationId = operation,
+                        repaired = attachments)
+                }
+            } catch (failure: Exception) {
+                conversationRepo.rememberAgyRequest(id, operation, message.id, "FAILED")
+                throw failure
+            }
+            "accepted"
+        }
+    }
+
+    private fun trackRegeneration(id: Uuid, job: Job) {
+        val request = activeRegenerations.getValue(id)
+        job.invokeOnCompletion { failure ->
+            activeRegenerations.remove(id, request)
+            if (request.saving) return@invokeOnCompletion
+            appScope.launch(Dispatchers.IO) {
+                val phase = when {
+                    request.published -> "APPLIED"
+                    failure is CancellationException -> "CANCELLED"
+                    else -> "FAILED"
+                }
+                for ((operation, message) in request.requests) {
+                    conversationRepo.rememberAgyRequest(id, operation, message, phase)
+                }
+            }
+        }
+    }
+
+    private fun turnPolicy(chat: Conversation): ContextPolicy {
+        val policy = ContextJournal.cliPolicy(chat.id, chat.cliSession?.agentId)
+        val once = activeRegenerations[chat.id]?.includeOnce.orEmpty()
+        return if (once.isEmpty()) policy else policy.copy(excluded = policy.excluded - once)
+    }
     internal val work = ledger?.let { WorkCoordinator(it, context, appScope, settingsStore, this) }
 
     private val runtimeGate get() = workspaceRepository.runtimeGate
@@ -643,6 +734,17 @@ class ChatService(
     )
 
     init {
+        val startup = System.currentTimeMillis()
+        if (work != null) appScope.launch(Dispatchers.IO) {
+            work.awaitRecovery()
+            recoverAcceptedRequests(startup)
+            for (id in conversationRepo.pendingAgyChats()) {
+                withConversationSession(id) { session ->
+                    if (!session.isInitialized && conversationRepo.existsConversationById(id)) initializeSession(session)
+                }
+            }
+        }
+
         // claudelife：会话删除 → 立即停止该会话保活并取消在途重放。
         appScope.launch {
             conversationRepo.deletedConversationIds.collect { id ->
@@ -791,25 +893,43 @@ class ChatService(
                         val saved = conversationRepo.getConversationById(id) ?: return@withConversationSession
                         session.initialize { saved }
                     }
-                    session.getJob()?.join()
-                    session.withPersistence {
-                        val current = session.state.value
-                        if (current.generation != generation || current.cliSession?.acpSessionId != sid ||
-                            !current.cliSession.isFreehandAgy || session.getJob()?.isActive == true
-                        ) return@withPersistence
-                        val next = if (update == null) current.finishStaleCliState("连接已断开") else {
-                            current.applyAgyBackgroundReceipt(sid, update)
+                    while (true) {
+                        session.getJob()?.join()
+                        val settled = session.withPersistence {
+                            if (session.getJob()?.isActive == true) return@withPersistence null
+                            val current = session.state.value
+                            if (current.generation != generation) return@withPersistence true
+                            val next = current.applyAgyBackgroundReceipt(sid, update, channel.commandChannel)
+                            if (next !== current) {
+                                val cli = current.cliSession
+                                val policy = ContextJournal.cliPolicy(id, cli?.agentId)
+                                fun fingerprint(chat: Conversation) = CliPrompts.historyFingerprint(
+                                    policy.project(chat).withoutProjectHistory().cliHistoryMessages())
+                                val updated = if (cli?.acpSessionId == sid && cli.historyFingerprint == fingerprint(current)) {
+                                    next.copy(cliSession = cli.copy(historyFingerprint = fingerprint(next)))
+                                } else next
+                                val saved = conversationRepo.updateConversation(updated)
+                                session.updateState { it.copy(messageNodes = updated.messageNodes,
+                                    cliSession = updated.cliSession, revision = saved.revision) }
+                                trackAgyCommands(updated)
+                            }
+                            next.messageNodes.none { node ->
+                                node.messages.any { message -> message.getTools().any { AcpParts.backgroundCommand(it, sid, channel.commandChannel) } }
+                            }
+                        } ?: continue
+                        if (settled) {
+                            acpSessionManager?.finishCommands(acp, channel)
+                            recoverAnswers(id)
                         }
-                        if (next === current) return@withPersistence
-                        session.updateState { it.copy(messageNodes = next.messageNodes) }
-                        persistConversationSnapshot(session.state.value)
-                        trackAgyCommands(session.state.value)
+                        break
                     }
                 }
             }
         }
         channel.onBackgroundUpdate = { receive(it) }
-        acp.closed.invokeOnCompletion { receive(null) }
+        acp.closed.invokeOnCompletion {
+            if (channel.runningCommands) receive(null)
+        }
     }
 
     private fun onSettingsPossiblyChanged(old: Settings, new: Settings) {
@@ -877,7 +997,7 @@ class ChatService(
                                     workspaceCwdScoped = true,
                                     cliSession = when {
                                         current.cliSession?.isFreehandAgy == true -> current.cliSession.reset()
-                                        newWs == null -> current.cliSession
+                                        newWs == null && current.cliSession?.agentId != CliAgent.AGY -> current.cliSession
                                         newWsRemote -> null
                                         else -> current.cliSession?.reset()
                                     },
@@ -886,7 +1006,7 @@ class ChatService(
                             persist = { updated ->
                                 conversationRepo.updateWorkspaceCwd(session.id, updated.workspaceCwd)
                                 conversationRepo.updateWorkspaceCwdScoped(session.id, updated.workspaceCwdScoped)
-                                if (newWs != null || updated.cliSession?.isFreehandAgy == true) {
+                                if (newWs != null || updated.cliSession?.agentId == CliAgent.AGY) {
                                     conversationRepo.updateCliSession(session.id, updated.cliSession)
                                 }
                             },
@@ -1152,10 +1272,11 @@ class ChatService(
                     // pause 队列——未开始的禁用调用由 pending 清理写实，与用户
                     // 主动停止的 pause 语义区分。
                     if (cause != null) session?.discardMessageRun()
-                    if (shouldPauseQueueOnGenerationFinished(cause)) {
+                    val agy = session?.state?.value?.cliSession?.agentId == CliAgent.AGY
+                    if (!agy && shouldPauseQueueOnGenerationFinished(cause)) {
                         session?.messageQueue?.pause()
                     }
-                    if (session?.state?.value?.hasPendingApproval == true) {
+                    if (!agy && session?.state?.value?.hasPendingApproval == true) {
                         session.messageQueue.failReplyWaiters(context.getString(R.string.chat_page_voice_tool_approval))
                     }
                     appScope.launch { dispatchNextQueuedMessage(id) }
@@ -1354,12 +1475,17 @@ class ChatService(
         withConversationSession(conversationId) { session ->
             initializeSession(session)
             synchronized(session) {
-                if (session.getJob() != null ||
-                    session.state.value.hasPendingApproval ||
-                    session.isCompressing
+                val running = activeRegenerations[conversationId]
+                if (running != null) return@synchronized !running.reroll && running.original.messageNodes
+                    .withoutLocalCommands().lastOrNull { it.role == MessageRole.USER }?.currentMessage?.id == running.question
+                if (session.getJob() != null || session.state.value.hasPendingApproval || session.isCompressing) return@synchronized false
+                val state = session.state.value
+                val last = (if (state.cliSession?.agentId == CliAgent.AGY) state.messageNodes.withoutLocalCommands()
+                    else state.messageNodes).lastOrNull()?.currentMessage
+                    ?.takeIf { it.role == MessageRole.ASSISTANT && !it.isContextCheckpoint } ?: return@synchronized false
+                if (state.cliSession?.agentId == CliAgent.AGY &&
+                    (state.agyQuestion(last) == null || state.excludedAgyQuestion(last).isNotEmpty())
                 ) return@synchronized false
-                val last = session.state.value.currentMessages.lastOrNull()
-                    ?.takeIf { it.role == MessageRole.ASSISTANT } ?: return@synchronized false
                 regenerateAtMessageLocked(session, last)
                 true
             }
@@ -1436,6 +1562,207 @@ class ChatService(
         return try { block(session) } finally { session.release() }
     }
 
+    private suspend fun recoverAcceptedRequests(startup: Long) {
+        // Older builds could store a second QUEUED row for the answer after dispatching its question.
+        val byChat = conversationRepo.queuedAgyRequests(startup).groupBy { it.objectKey }
+        for ((key, receipts) in byChat) {
+            val id = Uuid.parse(key.substringAfter("conversation:"))
+            val saved = conversationRepo.getConversationById(id, seedBaseline = false)
+            val cli = saved?.cliSession
+            val pending = cli?.pendingTurns().orEmpty().map { JsonInstant.decodeFromString<AgyPendingTurn>(it) }
+            val groups = receipts.groupBy { receipt ->
+                val selected = saved?.getMessageNodeByMessageId(Uuid.parse(receipt.beforeToken))?.currentMessage
+                receipt.afterToken to selected?.let { saved.agyQuestion(it)?.id }
+            }
+            val ready = mutableListOf<Triple<Uuid, UIMessage, String>>()
+            for ((identity, requests) in groups) {
+                val (request, question) = identity
+                val selection = request.substringBefore('|')
+                val action = selection.substringBefore(':')
+                val ids = requests.associate { Uuid.parse(it.operationId.substringAfterLast(':')) to Uuid.parse(it.beforeToken) }
+                val accepted = pending.firstOrNull { item -> item.operations.keys.any(ids::containsKey) }
+                    ?: pending.firstOrNull { item ->
+                        item.originalHistory == selection.substringAfterLast(':') && item.question == question &&
+                            item.includeOnce == (action == "once") && (item.rerolled != null) == (action == "roll")
+                    }
+                if (accepted != null) {
+                    val owner = accepted.operations.keys.firstOrNull() ?: accepted.reply
+                    for ((operation, message) in ids) {
+                        if (operation == owner) conversationRepo.rememberAgyRequest(id, operation, message, "DISPATCHING")
+                        else conversationRepo.rememberAgyRequest(id, operation, message, "JOINED", "agy:$id:$owner")
+                    }
+                    continue
+                }
+                if (saved == null || cli?.agentId != CliAgent.AGY || question == null ||
+                    selection != "$action:${saved.generation}:${CliPrompts.historyFingerprint(saved.currentMessages)}"
+                ) {
+                    for ((operation, message) in ids) conversationRepo.rememberAgyRequest(id, operation, message, "CANCELLED")
+                    continue
+                }
+                val owner = ids.keys.first()
+                for ((operation, message) in ids) {
+                    if (operation != owner) conversationRepo.rememberAgyRequest(id, operation, message, "JOINED", "agy:$id:$owner")
+                }
+                val selected = saved.getMessageNodeByMessageId(ids.getValue(owner))?.currentMessage ?: continue
+                if (selected.id == ids.getValue(owner)) ready += Triple(owner, selected, request)
+                else conversationRepo.rememberAgyRequest(id, owner, ids.getValue(owner), "CANCELLED")
+            }
+            for ((operation, message, request) in ready) {
+                try {
+                    initializeConversation(id)
+                    val action = request.substringBefore(':')
+                    val files = if ('|' in request) JsonInstant.decodeFromString<Map<Int, Long>>(request.substringAfter('|'))
+                        else emptyMap()
+                    submitAgyRequest(checkNotNull(saved), message, operation, action == "once", action == "roll", files)
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (failure: Exception) {
+                    addError(failure, id)
+                }
+            }
+        }
+    }
+
+    private fun storageUnavailable(error: Throwable): Boolean = generateSequence(error) { it.cause }.any {
+        it is android.database.sqlite.SQLiteException || it is java.io.IOException ||
+            it is android.system.ErrnoException || it.javaClass.name.startsWith("io.requery.android.database.sqlite.SQLite")
+    }
+
+    private fun recoverAnswers(id: Uuid) {
+        recoveryRequested.add(id)
+        if (!recoveringChats.add(id)) return
+        appScope.launch(Dispatchers.IO) {
+            recoveryRequested.remove(id)
+            try {
+                withConversationSession(id) { active ->
+                    var delayMs = 250L
+                    while (true) {
+                        active.generationJob.first { it == null }
+                        val before = active.state.value
+                        val cli = before.cliSession ?: break
+                        if (before.deletedAt != null) break
+                        try {
+                            val receipts = cli.pendingTurns().asReversed()
+                            if (receipts.isEmpty() && cli.isFreehandAgy && cli.agyRevisionPending && cli.needsHistorySeed) {
+                                val restored = recoverFreehandText(before)
+                                if (restored !== before) active.updateState { if (it == before) restored else it }
+                            }
+                            for (receipt in receipts) {
+                                val saved = active.state.value
+                                if (receipt !in saved.cliSession?.pendingTurns().orEmpty()) continue
+                                val next = recoverPendingTurn(saved, receipt)
+                                if (next === saved) continue
+                                val pending = JsonInstant.decodeFromString<AgyPendingTurn>(receipt)
+                                active.withPersistence {
+                                    if (active.getJob() != null || active.state.value != saved) {
+                                        recoveryRequested.add(id)
+                                        return@withPersistence
+                                    }
+                                    val version = conversationRepo.commitRecoveredAgyTurn(next, pending)
+                                    active.updateState { next.copy(revision = version.revision) }
+                                    unsavedAnswers.remove(pending.reply)
+                                    trackAgyCommands(next)
+                                    pruneAgyHistory(next)
+                                }
+                            }
+                            if (active.getJob() == null) settleAgyVariables(active)
+                            val current = active.state.value
+                            if (current == before || current.cliSession?.pendingTurns().isNullOrEmpty()) break
+                        } catch (cancel: CancellationException) {
+                            throw cancel
+                        } catch (failure: Exception) {
+                            if (!storageUnavailable(failure) && failure !is MutationConflictException) throw failure
+                            if (failure is MutationConflictException) {
+                                val durable = conversationRepo.getConversationById(id, seedBaseline = false) ?: break
+                                if (durable.generation != before.generation) break
+                                active.updateState { if (it == before) durable else it }
+                            }
+                            delay(delayMs)
+                            delayMs = (delayMs * 2).coerceAtMost(10_000L)
+                        }
+                    }
+                }
+            } finally {
+                recoveringChats.remove(id)
+                if (recoveryRequested.remove(id)) recoverAnswers(id)
+            }
+        }
+    }
+
+    private suspend fun recoverPendingTurn(saved: Conversation, encoded: String): Conversation {
+        val cli = saved.cliSession ?: return saved
+        if (saved.deletedAt != null) return saved
+        return try {
+            val pending = JsonInstant.decodeFromString<AgyPendingTurn>(encoded)
+            val local = unsavedAnswers[pending.reply] ?: agyRevisions.answer(saved.id, pending.reply)
+            val candidate = pending.candidate
+            val sid = candidate.acpSessionId ?: return saved
+            val host = candidate.hostKey ?: return saved
+            val settings = settingsStore.settingsFlowRaw.first()
+            val assistant = settings.getAssistantById(saved.assistantId)
+            if (local == null && (assistant == null || resolveCliWorkspace(assistant, settings).first != host ||
+                    saved.cliBinding(cliHostBinding(host), sid) != candidate.localBinding)) return saved
+            val question = saved.messageNodes.indexOfFirst { node -> node.messages.any { it.id == pending.question } }
+            if (question < 0 && !pending.workDelivery) return saved
+            val partial = saved.getMessageNodeByMessageId(pending.reply)?.messages?.find { it.id == pending.reply }
+            val received = local?.reply ?: withContext(Dispatchers.IO) {
+                val linux = agyLinuxDir(saved.id, candidate, host)
+                agyRevisions.completedTurn(saved.id, linux, pending, partial)
+            }?.copy(
+                finishedAt = Clock.System.now().toLocalDateTime(TimeZone.currentSystemDefault()),
+                stopReason = null, cliHistoryStatus = null,
+            ) ?: return saved
+            val prefixText = pending.resumedVersion?.takeIf { local == null }?.let { work?.ledger?.text(it) }
+            val reply = if (prefixText == null) received else received.copy(parts = listOf(UIMessagePart.Text(prefixText)) + received.parts)
+            val previous = saved.currentMessages.filterNot { it.id == pending.reply }
+            val stillSelected = cli.agyPendingTurn == encoded &&
+                CliPrompts.historyFingerprint(previous) == pending.originalHistory
+            val remaining = cli.pendingTurns() - encoded
+            if (!stillSelected && pending.workDelivery && partial == null) return saved
+            val next = if (stillSelected) {
+                val prefix = if (pending.workDelivery) saved.messageNodes
+                    .filterNot { it.currentMessage.id == pending.reply }.toMutableList()
+                    else saved.messageNodes.take(question + 1).toMutableList()
+                pending.rerolled?.let { rolled ->
+                    val node = prefix.last()
+                    prefix[question] = node.copy(messages = node.messages + rolled, selectIndex = node.messages.size)
+                }
+                val recovered = saved.copy(messageNodes = prefix + reply.toMessageNode(),
+                    tavernMetadata = local?.metadata ?: pending.metadata ?: saved.tavernMetadata, cliSession = candidate)
+                val selected = if (pending.workDelivery) recovered else saved.withAgyReply(question + 1, recovered)
+                val projected = ContextJournal.cliPolicy(saved.id, candidate.agentId).project(selected).withoutProjectHistory()
+                val fingerprint = CliPrompts.historyFingerprint(
+                    projected.withoutPendingHistory().cliHistoryMessages().dropLast(1).limitContext(assistant?.contextMessageLimit ?: 0) + reply)
+                val binding = local?.cli ?: if (pending.includeOnce) candidate.rebuildHistory() else candidate.copy(
+                    needsHistorySeed = false, agyRevisionPending = false, historyFingerprint = fingerprint,
+                    lastActiveAtMillis = System.currentTimeMillis(),
+                )
+                selected.copy(cliSession = binding.copy(agyPendingTurn = null, agyUnsettled = remaining,
+                    agyVariableChange = local?.cli?.agyVariableChange ?: pending.globals?.let { JsonInstant.encodeToString(it) }))
+            } else {
+                // A late answer may fill its own old version, but must never change the current selection.
+                val node = saved.getMessageNodeByMessageId(pending.reply)
+                    ?: saved.messageNodes.getOrNull(question + 1)?.takeIf { it.role == MessageRole.ASSISTANT }
+                    ?: return saved
+                if (node.currentMessage.id == pending.reply && node.currentMessage != partial) return saved
+                val versions = if (partial == null) node.messages + reply else node.messages.map {
+                    if (it.id == pending.reply) reply else it
+                }
+                saved.copy(
+                    messageNodes = saved.messageNodes.map { if (it.id == node.id) node.copy(messages = versions) else it },
+                    cliSession = cli.copy(agyPendingTurn = cli.agyPendingTurn?.takeUnless { it == encoded },
+                        agyUnsettled = cli.agyUnsettled - encoded),
+                )
+            }
+            next
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (error: Exception) {
+            if (storageUnavailable(error)) throw error
+            saved
+        }
+    }
+
     // A closed process can leave one completed text answer on disk after the last saved question.
     // Reading it never supplies an execution receipt or reissues a prompt.
     private suspend fun recoverFreehandText(saved: Conversation): Conversation {
@@ -1461,7 +1788,7 @@ class ChatService(
                 if (drawerConversationBusy(saved.id) || manager.liveSession(saved.id) != null) return false
                 val settings = settingsStore.settingsFlowRaw.first()
                 val assistant = settings.getAssistantById(saved.assistantId) ?: return false
-                if (!assistant.enabled || !cli.matchesFreehandWorkspace(assistant, workspaceRepository.getById(host)) ||
+                if (!assistant.enabled || !cli.belongsToFreehandWorkspace(assistant, workspaceRepository.getById(host)) ||
                     resolveCliWorkspace(assistant, settings).first != host || saved.cliBinding(cliHostBinding(host), sid) != binding
                 ) return false
                 val policy = ContextJournal.cliPolicy(saved.id, cli.agentId)
@@ -1505,8 +1832,9 @@ class ChatService(
         preferredAssistantId: Uuid? = null,
         unsent: Conversation? = null,
     ) {
+        var loaded: Conversation? = null
         session.initialize {
-            conversationRepo.getConversationById(session.id)?.let { recoverFreehandText(it) } ?: unsent ?: run {
+            conversationRepo.getConversationById(session.id)?.also { loaded = it } ?: unsent ?: run {
                 val settings = settingsStore.settingsFlowRaw.first()
                 val assistant = preferredAssistantId?.let { id ->
                     settings.assistants.firstOrNull { it.id == id && it.enabled }
@@ -1544,6 +1872,26 @@ class ChatService(
                 }
             }
         }
+        val saved = loaded
+        if (saved?.cliSession?.agentId == CliAgent.AGY && saved.generation >= 2 && saved.cliSession.localBinding != null) appScope.launch(Dispatchers.IO) {
+            withConversationSession(saved.id) { active ->
+                active.cliChoiceMutex.withLock {
+                    if (active.getJob() == null && active.state.value == saved) resumeRestoredAgy(active)
+                }
+            }
+        }
+        if (saved?.cliSession?.agentId == CliAgent.AGY && saved.cliSession.agyRevision != null) {
+            appScope.launch(Dispatchers.IO) {
+                session.withPersistence {
+                    if (session.getJob() == null && session.pendingCliChoices == 0 &&
+                        session.state.value == saved && !session.isCompressing
+                    ) pruneAgyHistory(saved)
+                }
+            }
+        }
+        if (saved?.cliSession?.let { it.agyVariableChange != null || it.agyPendingTurn != null || it.agyUnsettled.isNotEmpty() ||
+                it.isFreehandAgy && it.agyRevisionPending && it.needsHistorySeed } == true
+        ) recoverAnswers(saved.id)
         if (session.modelOverrideId == null) {
             val remembered = synchronized(assistiveBoundModelMap) { assistiveBoundModelMap[session.id] }
             val assignment = if (remembered == null) projects?.ready()?.member(session.id.toString()) else null
@@ -1889,7 +2237,6 @@ class ChatService(
         skipActiveQubaguRefine(conversationId)
         val session = getOrCreateSession(conversationId)
         synchronized(session) {
-            if (!answer && session.state.value.cliSession?.agyRevision != null) revisionUnavailable()
             // A pending choice can change the recipient before the queue dispatches this message.
             if (expectedFreehand != null && (session.pendingCliChoices > 0 ||
                     (session.state.value.cliSession?.isFreehandAgy == true) != expectedFreehand) ||
@@ -2051,13 +2398,6 @@ class ChatService(
             if (session.isCompressing) return null
             val peeked = session.messageQueue.peekNext() ?: return null
             val state = session.state.value
-            if (state.cliSession?.agyRevision != null && (state.cliSession.needsHistorySeed || !peeked.answer ||
-                    state.messageNodes.lastOrNull()?.role == MessageRole.USER &&
-                    state.cliSession.historyFingerprint != CliPrompts.historyFingerprint(state.cliHistoryMessages()))) {
-                session.messageQueue.pause()
-                addError(IllegalStateException(context.getString(R.string.agy_revision_pending)), conversationId)
-                return null
-            }
             if (peeked.cliRevision != null && peeked.cliRevision != cliRevision(session)) {
                 session.messageQueue.pause()
                 addError(IllegalStateException("本机 CLI 来源已变化，请重新发送"), conversationId)
@@ -2088,7 +2428,7 @@ class ChatService(
         val cli = checkNotNull(conversation.cliSession) { FREEHAND_AGY_UNAVAILABLE }
         val assistant = settingsStore.settingsFlow.value.getAssistantById(conversation.assistantId)
         val workspace = cli.freehandWorkspaceId?.let { workspaceRepository.getById(it) }
-        check(assistant?.enabled == true && cli.matchesFreehandWorkspace(assistant, workspace)) { FREEHAND_AGY_UNAVAILABLE }
+        check(assistant?.enabled == true && cli.belongsToFreehandWorkspace(assistant, workspace)) { FREEHAND_AGY_UNAVAILABLE }
         return checkNotNull(workspace)
     }
 
@@ -2096,8 +2436,6 @@ class ChatService(
         val workspace = requireFreehandAgy(conversation)
         val agent = checkNotNull(CliAgent.find(settingsStore.settingsFlow.value, CliAgent.AGY))
         val id = workspace.id
-        val disabled = ContextJournal.cliPolicy(conversation.id, CliAgent.AGY).disabledNativeTools(AgyProfileMode.FREEHAND, true)
-        check("run_command" !in disabled) { "当前对话已禁用 run_command，请先恢复命令权限。" }
         check(agyProfileStore != null && acpSessionManager != null) { "Antigravity 执行检查无法启动。" }
         try {
             withContext(Dispatchers.IO) {
@@ -2113,6 +2451,69 @@ class ChatService(
             throw cliError(error, agent, id)
         }
         return workspace
+    }
+
+    private suspend fun readAgyAttachments(
+        chat: Conversation, message: UIMessage, replacements: Map<Int, Long>? = null,
+    ): List<UIMessagePart> {
+        if (message.parts.none { it.agyFileUrl != null }) return message.parts
+        return withContext(Dispatchers.IO) {
+            val assistant = settingsStore.settingsFlow.value.getAssistantById(chat.assistantId)
+            val workspace = assistant?.workspaceId?.toString()
+            val root = if (workspace != null && message.parts.any { it.workspacePath != null }) {
+                try {
+                    workspaceRepository.localFilesDir(workspace)
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (_: java.io.IOException) {
+                    null
+                }
+            } else null
+            val scope = if (chat.workspaceCwdScoped) WorkspaceFilesScope.normalize(chat.workspaceCwd) else null
+            val uploads = listOf(filesManager.uploadDir())
+            val selected = message.parts.mapIndexed { index, part ->
+                val url = part.agyFileUrl ?: return@mapIndexed part
+                val type = when (part) {
+                    is UIMessagePart.Image -> "image/*"
+                    is UIMessagePart.Audio -> "audio/*"
+                    is UIMessagePart.Video -> "video/*"
+                    is UIMessagePart.Document -> part.mime
+                    else -> return@mapIndexed part
+                }
+                val name = (part as? UIMessagePart.Document)?.fileName ?: part.workspacePath?.substringAfterLast('/')
+                    ?: url.substringAfterLast('/').substringBefore('?')
+                val workspaceFile = if (part.workspacePath != null && root != null) {
+                    runCatching { freehandAttachmentFile(part, root, scope) }.getOrNull()
+                } else null
+                val local = resolveSafeLocalFile(url, uploads)
+                val file = if (part.workspacePath == null) local else workspaceFile
+                val digest = file?.let { runCatching { it.attachmentDigest() }.getOrNull() }
+                if (replacements == null) return@mapIndexed part.identifiedFile(digest)
+                val expected = part.agyFileDigest
+                if (digest != null && (expected == null || digest == expected)) return@mapIndexed part
+                val match = if (expected == null) null else chat.getMessageNodeByMessageId(message.id)?.messages
+                    ?.asSequence()?.mapNotNull { it.parts.getOrNull(index)?.agyFileUrl }
+                    ?.distinct()?.mapNotNull { resolveSafeLocalFile(it, uploads) }
+                    ?.firstOrNull { runCatching { it.attachmentDigest() }.getOrNull() == expected }
+                if (match != null && (part is UIMessagePart.Image || part is UIMessagePart.Audio)) {
+                    return@mapIndexed part.identifiedFile(expected, match.toUri().toString())
+                }
+                val upload = replacements[index]?.let { filesManager.resolveUploadEntity(it) }
+                    ?: throw MissingAgyFile(index, name, type)
+                val (entity, replacement) = upload
+                if (part !is UIMessagePart.Document && !entity.mimeType.startsWith(type.substringBefore('/') + "/")) {
+                    throw MissingAgyFile(index, name, type)
+                }
+                val attached = part.identifiedFile(replacement.attachmentDigest(), replacement.toUri().toString())
+                if (attached is UIMessagePart.Document) attached.copy(fileName = entity.displayName, mime = entity.mimeType)
+                else attached
+            }
+            if (replacements == null || selected == message.parts) return@withContext selected
+            val imported = if (chat.cliSession?.isFreehandAgy == true) {
+                prepareFreehandAgyAttachments(chat, requireFreehandAgy(chat), selected)
+            } else importAttachmentsIntoScope(selected, chat, checkNotNull(assistant))
+            collectAttachments(imported)
+        }
     }
 
     private suspend fun prepareFreehandAgyAttachments(
@@ -2211,7 +2612,11 @@ class ChatService(
                 val freehandAgy = currentConversation.cliSession?.isFreehandAgy == true
                 val freehand = freehandWorkspace != null || freehandAgy
                 preparingFreehand = freehand || queued.freehandBinding != null
-                check(queued.freehandBinding == currentConversation.queuedFreehandBinding(runtimeGate::currentEpoch) && !(queued.literalInput && freehandAgy)) {
+                val binding = currentConversation.queuedFreehandBinding(runtimeGate::currentEpoch)
+                check(queued.freehandBinding?.copy(
+                    policyEpoch = binding?.policyEpoch,
+                    permissionMode = binding?.permissionMode ?: queued.freehandBinding.permissionMode,
+                ) == binding && !(queued.literalInput && freehandAgy)) {
                     FREEHAND_AGY_UNAVAILABLE
                 }
                 if (!freehand && !queued.literalInput) projects?.userActivity(conversationId, stopped = false)
@@ -2257,9 +2662,10 @@ class ChatService(
                     }
                     currentConversation.copy(messageNodes = currentConversation.messageNodes + message.toMessageNode())
                 } else if (freehandAgy) {
-                    val workspace = if (answer) preflightFreehandAgy(currentConversation) else requireFreehandAgy(currentConversation)
                     val stripped = CliInput.markAgyCommand(content, DiceRecord.strip(content))
-                    val parts = if (answer) prepareFreehandAgyAttachments(currentConversation, workspace, stripped) else stripped
+                    val parts = if (answer) prepareFreehandAgyAttachments(
+                        currentConversation, preflightFreehandAgy(currentConversation), stripped,
+                    ) else stripped
                     val message = UIMessage(id = userMessageId, role = MessageRole.USER, parts = parts)
                     if (answer && prepared == null) {
                         val resolved = policy.assistant(assistant)
@@ -2268,10 +2674,10 @@ class ChatService(
                             GenerationType.NORMAL, commit = false, freehandMode = true)
                     }
                     if (answer) CliTavernAdapter.buildFreehandStablePromptDetailed(checkNotNull(prepared))
-                    check(queued.freehandBinding == session.state.value.queuedFreehandBinding(runtimeGate::currentEpoch)) {
+                    check(binding == session.state.value.queuedFreehandBinding(runtimeGate::currentEpoch)) {
                         FREEHAND_AGY_UNAVAILABLE
                     }
-                    requireFreehandAgy(currentConversation)
+                    if (answer) requireFreehandAgy(currentConversation)
                     currentConversation.copy(messageNodes = currentConversation.messageNodes + message.toMessageNode())
                 } else if (cli) {
                     if (answer) {
@@ -2366,7 +2772,16 @@ class ChatService(
                         tavernMetadata = sent.metadata ?: currentConversation.tavernMetadata,
                     )
                 }
-                saveConversation(conversationId, newConversation)
+                val submitted = if (currentConversation.cliSession?.agentId == CliAgent.AGY) {
+                    val node = newConversation.messageNodes.last()
+                    val stamped = node.currentMessage.copy(
+                        parts = readAgyAttachments(newConversation, node.currentMessage),
+                        cliHistoryStatus = if (answer) node.currentMessage.cliHistoryStatus else "unsent",
+                    )
+                    newConversation.copy(messageNodes = newConversation.messageNodes.dropLast(1) +
+                        node.copy(messages = listOf(stamped)))
+                } else newConversation
+                saveConversation(conversationId, submitted)
                 // Only a saved message has delivered its letters; if saving failed, the next message takes them.
                 letters?.let { boardSteward?.markDelivered(it, userMessageId) }
                 session.submittingMessage = null
@@ -2374,9 +2789,7 @@ class ChatService(
                 // 开始补全
                 if (answer) {
                     if (cli) {
-                        withAgyWindow(session) {
-                            handleCliMessageComplete(conversationId, previewTurn = prepared, draft = content, historyStamp = preview?.historyStamp)
-                        }
+                        handleCliMessageComplete(conversationId, previewTurn = prepared, draft = content, historyStamp = preview?.historyStamp)
                     } else handleMessageComplete(conversationId, reusePreparedTurn = prepared, draft = content,
                         siwcPermit = queued.siwcPermit, assisted = queued.literalInput, preparedFreehand = executor)
                 }
@@ -2384,7 +2797,7 @@ class ChatService(
 
                 queued.reply?.completeWith(runCatching {
                     val messages = session.state.value.currentMessages
-                    check(!session.messageQueue.state.value.paused) { context.getString(R.string.chat_page_voice_generation_failed) }
+                    check(!session.messageQueue.userPaused) { context.getString(R.string.chat_page_voice_generation_failed) }
                     check(messages.none { message -> message.parts.any { it is UIMessagePart.Tool && it.isPending } }) {
                         context.getString(R.string.chat_page_voice_tool_approval)
                     }
@@ -2407,7 +2820,10 @@ class ChatService(
                     ) {
                         session.messageQueue.returnToFront(queued)
                     }
-                    session.messageQueue.pause()
+                    if (session.state.value.cliSession?.agentId != CliAgent.AGY) session.messageQueue.pause()
+                    else if (session.messageQueue.state.value.messages.firstOrNull()?.id == queued.id) {
+                        session.messageQueue.holdForChoice { it.id == queued.id }
+                    }
                 }
                 addError(e, conversationId, title = context.getString(R.string.error_title_send_message))
             }
@@ -2543,8 +2959,10 @@ class ChatService(
         regenerateAssistantMsg: Boolean = true,
         siwcPermit: SiwcPermit? = null,
         recovery: ChatRequestRecovery? = null,
+        includeOnce: Boolean = false,
+        operationId: Uuid? = null,
     ) = synchronized(getOrCreateSession(conversationId)) {
-        regenerateAtMessageLocked(getOrCreateSession(conversationId), message, regenerateAssistantMsg, siwcPermit = siwcPermit, recovery = recovery)
+        regenerateAtMessageLocked(getOrCreateSession(conversationId), message, regenerateAssistantMsg, siwcPermit = siwcPermit, recovery = recovery, includeOnce = includeOnce, operationId = operationId)
     }
 
     private fun regenerateAtMessageLocked(
@@ -2555,10 +2973,24 @@ class ChatService(
         dryRunTurnPreparation: Boolean = false,
         siwcPermit: SiwcPermit? = null,
         recovery: ChatRequestRecovery? = null,
+        includeOnce: Boolean = false,
+        operationId: Uuid? = null,
+        repaired: List<UIMessagePart>? = null,
     ) {
         val conversationId = session.id
         requireNotCompressing(session)
         val previousJob = session.getJob()
+        val state = session.state.value
+        val question = if (state.cliSession?.agentId == CliAgent.AGY) {
+            val running = activeRegenerations[conversationId]
+            val source = running?.original ?: state
+            val target = source.agyQuestion(message) ?: return
+            val permitted = if (includeOnce) source.excludedAgyQuestion(target) else emptySet()
+            if (running?.question == target.id && !running.reroll && running.includeOnce == permitted) return
+            if (previousJob?.isActive == true) throw ConversationBusyException(conversationId.toString(), listOf("GENERATING"))
+            activeRegenerations[conversationId] = Regeneration(source, target.id, permitted, operationId ?: Uuid.random(), message.id)
+            target
+        } else null
 
         val job = launchGenerationJob(
             conversationId = conversationId,
@@ -2576,8 +3008,8 @@ class ChatService(
                 if (message.role == MessageRole.USER || regenerateAssistantMsg) {
                     val index = conversation.messageNodes.indexOf(conversation.getMessageNodeByMessage(message))
                     val target = if (message.role == MessageRole.USER) index else index - 1
-                    val original = conversation.messageNodes.getOrNull(target)?.currentMessage
-                    val policy = ContextJournal.policy(conversation.id)
+                    val original = question ?: conversation.messageNodes.getOrNull(target)?.currentMessage
+                    val policy = if (question != null) turnPolicy(conversation) else ContextJournal.policy(conversation.id)
                     if (original != null && (original.id.toString() in policy.excluded ||
                             original.id.toString() in policy.invalidated || original.projectTemporary(policy)?.projectTools(policy) == null)) {
                         error(context.getString(R.string.ctx_excluded_retry))
@@ -2588,24 +3020,32 @@ class ChatService(
                     val settings = settingsStore.settingsFlow.first()
                     val assistant = settings.getAssistantById(conversation.assistantId)
                     resolveCliWorkspace(assistant, settings)
-                    val nodeIndex = conversation.messageNodes.indexOfFirst { it.currentMessage.id == message.id }
-                    val keep = if (message.role == MessageRole.USER) nodeIndex + 1 else nodeIndex
+                    val nodeIndex = conversation.messageNodes.indexOfFirst { it.currentMessage.id == (question ?: message).id }
+                    val keep = if ((question ?: message).role == MessageRole.USER) nodeIndex + 1 else nodeIndex
                     if (keep <= 0 || conversation.messageNodes[keep - 1].role != MessageRole.USER) {
                         throw MutationConflictException("CLI request changed")
                     }
-                    val candidate = conversation.copy(messageNodes = conversation.messageNodes.take(keep))
+                    val input = conversation.messageNodes.take(keep).toMutableList()
+                    val last = input.last()
+                    if (repaired != null) {
+                        val revised = last.currentMessage.copy(id = Uuid.random(), parts = repaired, cliHistoryStatus = null)
+                        input[input.lastIndex] = last.copy(messages = last.messages + revised, selectIndex = last.messages.size)
+                    } else if (last.currentMessage.cliHistoryStatus == "unsent") {
+                        input[input.lastIndex] = last.copy(messages = last.messages.map {
+                            if (it.id == last.currentMessage.id) it.copy(cliHistoryStatus = null) else it
+                        })
+                    }
+                    val candidate = conversation.copy(messageNodes = input)
                     val regenerate = message.role != MessageRole.USER ||
                         conversation.messageNodes.getOrNull(keep)?.currentMessage?.role == MessageRole.ASSISTANT
-                    if (conversation.cliSession.agentId == CliAgent.AGY && keep < conversation.messageNodes.size) {
+                    if (conversation.cliSession.agentId == CliAgent.AGY && (keep < conversation.messageNodes.size || repaired != null)) {
                         replaceCliReply(session, conversation, candidate, retry = true, regenerate = regenerate)
                     } else {
                         saveConversation(conversationId, candidate)
-                        withAgyWindow(session) {
-                            handleCliMessageComplete(
-                                conversationId, retry = keep < conversation.messageNodes.size,
-                                generationType = if (regenerate) GenerationType.REGENERATE else GenerationType.NORMAL,
-                            )
-                        }
+                        handleCliMessageComplete(
+                            conversationId, retry = keep < conversation.messageNodes.size,
+                            generationType = if (regenerate) GenerationType.REGENERATE else GenerationType.NORMAL,
+                        )
                     }
                 } else if (message.role == MessageRole.USER) {
                     withContext(recovery ?: kotlin.coroutines.EmptyCoroutineContext) {
@@ -2624,16 +3064,23 @@ class ChatService(
                 _generationDoneFlow.emit(conversationId)
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
-                session.messageQueue.pause()
+                if (question == null) session.messageQueue.pause()
                 addError(e, conversationId, title = context.getString(R.string.error_title_regenerate_message))
             }
         }
 
+        if (question != null) trackRegeneration(conversationId, job)
         session.setJob(job)
     }
 
     /** The new path is live for approvals. Disk retains the original selection until the reply commits. */
     private class CliReplacement(val original: Conversation, val input: List<MessageNode>) {
+        val viewId = Uuid.random()
+        var globals: AgyVariableChange? = null
+        var pending: String? = null
+        val durableCli get() = original.cliSession?.let { cli ->
+            if (pending == null) cli else cli.copy(agyPendingTurn = pending, agyUnsettled = cli.pendingTurns())
+        }
         fun matches(current: Conversation, replyId: Uuid?): Boolean {
             val nodes = current.messageNodes
             return current.generation == original.generation && current.assistantId == original.assistantId &&
@@ -2665,7 +3112,48 @@ class ChatService(
                     nodes.add(input.size, reply.toMessageNode())
                 }
             }
-            return current.copy(messageNodes = nodes, tavernMetadata = original.tavernMetadata)
+            return current.copy(messageNodes = nodes, tavernMetadata = original.tavernMetadata, cliSession = durableCli)
+        }
+    }
+
+    private suspend fun prepareAgyReply(original: Conversation, input: Conversation): ConversationCliSession {
+        val cli = checkNotNull(original.cliSession)
+        val sid = cli.acpSessionId ?: return cli
+        if (activeRegenerations[original.id]?.includeOnce?.isNotEmpty() == true ||
+            cli.needsHistorySeed || !ownsAgyHistory(original)
+        ) return cli.rebuildHistory()
+        val policy = ContextJournal.cliPolicy(original.id, cli.agentId)
+        val source = policy.project(original).withoutProjectHistory()
+        val prior = policy.project(input).withoutProjectHistory().withoutPendingHistory().cliHistoryMessages().dropLast(1)
+        val target = original.messageNodes[input.messageNodes.lastIndex].currentMessage
+        val layout = AgyHistoryEdit(source, source, omitLastQuestion = false)
+        val host = checkNotNull(cli.hostKey)
+        return try {
+            checkNotNull(acpSessionManager).retireForRevision(original.id, sid)
+            withContext(Dispatchers.IO) {
+                val linux = if (cli.agyRevision == null) checkNotNull(workspaceRepository.localLinuxDir(host))
+                    else agyRevisions.linux(original.id, cli)
+                val window = if (cli.agyRevision != null) {
+                    agyRevisions.verifyReplayPrefix(linux, sid, checkNotNull(cli.agyRevisionProof))
+                    agyRevisions.window(original.id, cli)
+                } else null
+                val turns = agyRevisions.userTurns(linux, sid, window)
+                val keep = layout.turnsBefore(target.id, turns)
+                if (keep == 0 && prior.isNotEmpty()) return@withContext cli.rebuildHistory()
+                val entries = layout.nativeRows(turns, false) { error("Unchanged history") }
+                val key = agyRevisions.prepare(original.id, cli, linux, entries, keepTurns = keep)
+                val staged = cli.copy(
+                    agyRevision = key, agyRevisionPending = true,
+                    historyFingerprint = CliPrompts.historyFingerprint(prior),
+                    lastProtection = null, lastPromptTokens = null,
+                )
+                staged.copy(agyRevisionProof = agyRevisions.replayProof(agyRevisions.linux(original.id, staged), sid))
+            }
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (error: Exception) {
+            Log.i(TAG, "Rebuilding AGY prefix before dispatch: ${error.javaClass.simpleName}")
+            cli.rebuildHistory()
         }
     }
 
@@ -2677,8 +3165,9 @@ class ChatService(
         regenerate: Boolean,
         rolledGlobals: JsonObject? = null,
     ) {
+        val prepared = prepareAgyReply(original, candidate)
         val replacement = CliReplacement(original, candidate.messageNodes)
-        val priorGlobals = settingsStore.settingsFlow.value.tavern.globalVariables
+        replacement.globals = AgyVariableChange.between(settingsStore.settingsFlow.value.tavern.globalVariables, rolledGlobals)
         session.withPersistence {
             synchronized(session) {
                 if (session.state.value !== original || cliReplacements.putIfAbsent(session, replacement) != null) {
@@ -2686,16 +3175,15 @@ class ChatService(
                 }
                 invalidateOverflowRetryLocked(session)
                 session.replaceConversation(candidate)
+                session.updateState { it.copy(cliSession = prepared) }
             }
         }
         try {
-            if (rolledGlobals != null) settingsStore.update {
-                it.copy(tavern = it.tavern.copy(globalVariables = rolledGlobals))
-            }
             handleCliMessageComplete(
                 session.id, retry = retry,
                 generationType = if (regenerate) GenerationType.REGENERATE else GenerationType.NORMAL,
             )
+            if (!cliReplacements.containsKey(session)) settleAgyVariables(session)
         } finally {
             withContext(NonCancellable) {
                 val rollback = session.withPersistence {
@@ -2707,24 +3195,70 @@ class ChatService(
                     }
                     true
                 }
-                if (rollback && rolledGlobals != null) settingsStore.update {
-                    if (it.tavern.globalVariables == rolledGlobals) it.copy(tavern = it.tavern.copy(globalVariables = priorGlobals)) else it
+                if (rollback && replacement.pending == null && prepared.agyRevision != null && prepared.agyRevision != original.cliSession?.agyRevision) {
+                    withContext(Dispatchers.IO) { agyRevisions.discard(original.id, prepared.agyRevision) }
                 }
             }
         }
     }
 
+    private suspend fun settleAgyVariables(session: ConversationSession) {
+        val current = session.state.value
+        val cli = current.cliSession ?: return
+        val change = cli.agyVariableChange?.let { JsonInstant.decodeFromString<AgyVariableChange>(it) } ?: return
+        settingsStore.update { it.copy(tavern = it.tavern.copy(globalVariables = change.apply(it.tavern.globalVariables))) }
+        commitCliSession(session, current, cli.copy(agyVariableChange = null))
+    }
+
+    private fun Conversation.withAgyReply(keep: Int, finished: Conversation): Conversation {
+        val tail = messageNodes.drop(keep)
+        val answer = tail.firstOrNull { !isAgyLocalCommand(it.currentMessage.id) }?.takeIf {
+            it.role == MessageRole.ASSISTANT && agyQuestion(it.currentMessage)?.id == messageNodes[keep - 1].currentMessage.id
+        }
+        val newReply = finished.messageNodes.last()
+        val reply = if (answer == null) newReply else {
+            val previous = answer.messages.filterNot { it.id == newReply.currentMessage.id }
+            answer.copy(messages = previous + newReply.currentMessage, selectIndex = previous.size)
+        }
+        val retained = tail.mapNotNull { node ->
+            if (node === answer) return@mapNotNull null
+            if (isAgyLocalCommand(node.currentMessage.id)) return@mapNotNull node
+            val actions = node.messages.flatMap { it.getTools() }.filter { AcpParts.unconfirmedWorkspace(it) != null }
+                .distinctBy { it.toolCallId }
+            if (actions.isEmpty()) null else UIMessage(role = MessageRole.ASSISTANT, parts = actions,
+                cliHistoryStatus = "action").toMessageNode()
+        }
+        return finished.copy(messageNodes = finished.messageNodes.take(keep) + reply + retained)
+    }
+
     private suspend fun saveCliReply(session: ConversationSession, finished: Conversation, complete: Boolean): Boolean {
         val replacement = cliReplacements[session]
         if (replacement == null || !complete) {
-            persistConversationSnapshot(finished)
+            val operations = activeRegenerations[session.id]?.requests.orEmpty()
+            if (replacement == null && complete && operations.isNotEmpty()) {
+                adoptDurableVersion(session.id, conversationRepo.updateConversation(finished, agyOperations = operations))
+            } else persistConversationSnapshot(finished)
+            if (replacement == null && finished.cliSession != session.state.value.cliSession) {
+                session.updateState { it.copy(cliSession = finished.cliSession) }
+            }
+            if (replacement == null && complete) {
+                activeRegenerations[session.id]?.published = true
+                if (finished.cliSession?.agentId == CliAgent.AGY) pruneAgyHistory(finished)
+            }
             return replacement == null
         }
         if (!replacement.matches(finished, session.replyMessageId.value)) throw MutationConflictException("CLI reply changed")
-        val version = conversationRepo.updateConversation(finished)
+        val published = replacement.original.withAgyReply(replacement.input.size, finished.copy(
+            cliSession = finished.cliSession?.copy(agyVariableChange = replacement.globals?.let { JsonInstant.encodeToString(it) }),
+        ))
+        val version = conversationRepo.updateConversation(published,
+            agyOperations = activeRegenerations[session.id]?.requests.orEmpty())
+        session.updateState { it.copy(messageNodes = published.messageNodes, cliSession = published.cliSession) }
         adoptDurableVersion(session.id, version)
+        activeRegenerations[session.id]?.published = true
         cliReplacements.remove(session, replacement)
-        checkFilesDelete(finished, replacement.original)
+        pruneAgyHistory(published)
+        checkFilesDelete(published, replacement.original)
         return true
     }
 
@@ -4325,7 +4859,6 @@ class ChatService(
             session.pendingCliChoices++
             session.state.value
         }
-        var success = false
         try {
             session.cliChoiceMutex.withLock {
                 val current = session.state.value
@@ -4379,15 +4912,16 @@ class ChatService(
                     }
                 } catch (failure: Throwable) {
                     // A partial option change or a failed durable commit makes this process unsafe to reuse.
+                    if (before.agentId == CliAgent.AGY && session.messageQueue.state.value.messages.isNotEmpty() &&
+                        (before.modelId != next.modelId || before.configValues != next.configValues)
+                    ) session.messageQueue.holdForChoice { it.answer }
                     if (process != null) withContext(NonCancellable) { manager.retireIdleImmediate(process) }
                     throw failure
                 }
             }
-            success = true
         } finally {
             synchronized(session) {
                 session.pendingCliChoices--
-                if (!success && session.messageQueue.state.value.messages.isNotEmpty()) session.messageQueue.pause()
                 if (session.pendingCliChoices == 0) dispatchNextQueuedMessage(conversationId)
             }
         }
@@ -4746,12 +5280,12 @@ class ChatService(
         val (workspaceId, usesShared) = runCatching { resolveCliWorkspace(assistant, settings) }.getOrNull() ?: return null
         val isStandaloneShared = workspaceId == me.rerere.rikkihub.data.workspace.WorkspaceRuntimeIds.SHARED_CLI_HOST_ID
         val workspace = if (isStandaloneShared) null else (workspaceRepository.getById(workspaceId) ?: return null)
-        if (workspace?.remoteEnabled == true || freehand && !cli.matchesFreehandWorkspace(assistant, workspace)) return null
+        if (workspace?.remoteEnabled == true || freehand && !cli.belongsToFreehandWorkspace(assistant, workspace)) return null
         val filesScope = if (!usesShared && conversation.workspaceCwdScoped) {
             me.rerere.workspace.WorkspaceFilesScope.normalize(conversation.workspaceCwd)
         } else null
-        val messages = (if (freehand) conversation.activeHistory() else conversation.currentMessages)
-            .limitContext(assistant.contextMessageLimit)
+        val messages = (if (!settings.cliHistoryPrompt.enabled) conversation.withoutPendingHistory() else conversation)
+            .cliHistoryMessages().limitContext(assistant.contextMessageLimit)
         val hostBinding = cliHostBinding(workspaceId)
         val sameOwner = cli.acpSessionId?.let { cli.localBinding == conversation.cliBinding(hostBinding, it) } ?: true
         val hasUploadAttachments = messages.any { msg ->
@@ -4797,7 +5331,7 @@ class ChatService(
             conversation.currentMessages.any { it.isClearContextCheckpoint } || messages.size < conversation.activeHistory().size
         val transcript = if (settings.cliHistoryPrompt.enabled && !isolated) withContext(Dispatchers.IO) {
             acpSessionManager?.history?.deliveryEntries(conversationId, rawTranscript,
-                conversation.messageNodes.lastOrNull { it.currentMessage.isContextCheckpoint }?.id) ?: rawTranscript
+                conversation.messageNodes.lastOrNull { it.currentMessage.activeCheckpoint }?.id) ?: rawTranscript
         } else rawTranscript
         val userNotes = if (!isolated && messages.isNotEmpty()) {
             withContext(Dispatchers.IO) { acpSessionManager?.history?.readUserNotes(conversationId) }
@@ -4989,7 +5523,7 @@ class ChatService(
         if (profileDiverged) reasons += "AGENT_PROFILE_CHANGED"
         if (hostKeyDiverged) reasons += "HOST_CHANGED"
         if (generationDiverged) reasons += "RUNTIME_GENERATION_CHANGED"
-        if (cli.historyFingerprint != CliPrompts.historyFingerprint(messages)) reasons += "HISTORY_CHANGED"
+        if (cli.historyFingerprint != CliPrompts.historyFingerprint(messages.filterNot(cli::awaitingHistory))) reasons += "HISTORY_CHANGED"
         return reasons
     }
 
@@ -5398,6 +5932,10 @@ class ChatService(
         )
         val policy = ContextJournal.cliPolicy(conversationId, cli.agentId)
         val before = policy.project(conversation).cliHistoryMessages()
+        val commandPair = AcpParts.run {
+            listOf(UIMessage.user("!$command"), UIMessage(role = MessageRole.ASSISTANT, parts = listOf(card)))
+                .map { it.tagLocalCommand(card.toolCallId).toMessageNode() }
+        }
         persistConversationUpdate(conversationId) { latest ->
             if (latest.generation != conversation.generation || latest.assistantId != conversation.assistantId ||
                 latest.workspaceCwd != conversation.workspaceCwd || latest.workspaceCwdScoped != conversation.workspaceCwdScoped ||
@@ -5405,9 +5943,7 @@ class ChatService(
                 session.isGenerating || session.isCompressing || session.submittingMessage != null
             ) throw MutationConflictException("CLI session changed")
             latest.copy(
-                messageNodes = latest.messageNodes +
-                    UIMessage(role = MessageRole.USER, parts = listOf(UIMessagePart.Text("!$command"))).toMessageNode() +
-                    UIMessage(role = MessageRole.ASSISTANT, parts = listOf(card)).toMessageNode(),
+                messageNodes = latest.messageNodes + commandPair,
             )
         }
         if (cli.agentId != CliAgent.AGY && cli.historyFingerprint == CliPrompts.fingerprint(before)) {
@@ -5433,11 +5969,84 @@ class ChatService(
         historyStamp: String? = null,
     ) {
         val session = sessions[conversationId] ?: return
-        if (session.state.value.cliSession?.isFreehandAgy == true || work == null || currentCoroutineContext()[WorkRun] != null || revision != null) {
-            completeCliSegment(conversationId, revision, retry, generationType, previewTurn, draft, historyStamp)
-        } else work.main(session.state.value, model = null) {
-            completeCliSegment(conversationId, revision, retry, generationType, previewTurn, draft, historyStamp)
+        suspend fun runSegment() {
+            if (session.state.value.cliSession?.agentId == CliAgent.AGY && revision == null) {
+                withAgyWindow(session) {
+                    completeCliSegment(conversationId, null, retry, generationType, previewTurn, draft, historyStamp)
+                }
+            } else completeCliSegment(conversationId, revision, retry, generationType, previewTurn, draft, historyStamp)
         }
+        if (session.state.value.cliSession?.isFreehandAgy == true || work == null ||
+            currentCoroutineContext()[WorkRun] != null || revision != null
+        ) runSegment() else work.main(session.state.value, model = null) { runSegment() }
+    }
+
+    private suspend fun pendingAgyTurn(
+        session: ConversationSession,
+        snapshot: Conversation,
+        candidate: ConversationCliSession,
+        question: UIMessage,
+        reply: UIMessage,
+        blocks: List<JsonObject>,
+        linux: File?,
+    ): AgyPendingTurn {
+        val cursor = if (linux == null) null else withContext(Dispatchers.IO) {
+            runCatching {
+                AgyProfileStore.transcriptCursor(AgyProfileStore.cliDataDir(linux), checkNotNull(candidate.acpSessionId))
+            }.getOrNull()
+        }
+        val work = currentCoroutineContext()[WorkRun]
+        val text = buildString {
+            for (block in blocks) when (block.str("type")) {
+                "text" -> append(block.str("text").orEmpty())
+                "resource" -> block.obj("resource")?.let { resource ->
+                    if (isNotEmpty()) append('\n')
+                    append("Content of ").append(resource.str("uri")).append(":\n")
+                    append(resource.str("text")).append('\n')
+                }
+            }
+        }
+        val media = blocks.filter { it.str("type") in setOf("image", "audio") }.map {
+            it.str("data")?.decodeBase64()?.sha256()?.hex().orEmpty()
+        }
+        val replacement = cliReplacements[session]
+        val original = replacement?.original ?: snapshot
+        val prior = replacement?.let { original.messageNodes[it.input.lastIndex].currentMessage }
+        return AgyPendingTurn(prior?.id ?: question.id, reply.id, CliPrompts.historyFingerprint(original.currentMessages),
+            CliPrompts.hash(text), cursor, candidate.copy(agyPendingTurn = null, agyUnsettled = emptyList()),
+            activeRegenerations[snapshot.id]?.requests.orEmpty(), media,
+            includeOnce = activeRegenerations[snapshot.id]?.includeOnce?.isNotEmpty() == true,
+            rerolled = question.takeIf { prior != null && prior.id != it.id },
+            metadata = session.state.value.tavernMetadata.takeIf { it != original.tavernMetadata },
+            globals = replacement?.globals, workId = work?.task?.id, workAttempt = work?.task?.attempt,
+            workDelivery = work?.resuming == true, resumedVersion = work?.resumedVersion)
+    }
+
+    private suspend fun confirmedAgyQuote(
+        message: UIMessage, pending: AgyPendingTurn?, linux: File?,
+    ): Boolean {
+        if (linux == null || pending?.cursor == null || !message.toRawText().hasAgyExecutorError()) return false
+        return withContext(Dispatchers.IO) {
+            runCatching {
+                val data = AgyProfileStore.cliDataDir(linux)
+                val row = AgyProfileStore.transcriptSince(data, pending.cursor)?.steps?.lastOrNull()
+                row?.str("source") == "MODEL" && row.str("type") == "PLANNER_RESPONSE" &&
+                    row.str("status") == "DONE" && row.str("content")?.trim() == message.agyRevisionText()?.trim()
+            }.getOrDefault(false)
+        }
+    }
+
+    private suspend fun openRevisedChat(
+        live: AcpSessionManager.Live, cli: ConversationCliSession, cwd: String, servers: JsonArray, meta: JsonObject?,
+    ) = try {
+        val id = checkNotNull(cli.acpSessionId)
+        val expected = checkNotNull(live.revisionPrefix)
+        if (servers.isNotEmpty()) {
+            checkNotNull(live.bridge).openRevisedMcp(live.session, id, cwd, meta, expected, !cli.agyRevisionPending)
+        } else live.session.openRevised(id, cwd, servers, meta, expected, !cli.agyRevisionPending)
+    } catch (error: Exception) {
+        currentCoroutineContext().ensureActive()
+        throw AgyRevisionSend.Reopen(error)
     }
 
     private suspend fun completeCliSegment(
@@ -5456,8 +6065,14 @@ class ChatService(
         finishStaleCliTools(conversationId)
         val settings = settingsStore.settingsFlow.first()
         val snapshot = session.state.value
-        val policy = ContextJournal.cliPolicy(conversationId, snapshot.cliSession?.agentId)
-        val conversation = policy.project(snapshot).withoutProjectHistory()
+        val policy = turnPolicy(snapshot)
+        val selected = policy.project(snapshot).withoutProjectHistory()
+        val dispatch = currentCoroutineContext()[AgyRevisionSend]
+        val conversation = when {
+            dispatch?.fresh == true -> selected.copy(cliSession = selected.cliSession?.rebuildHistory())
+            dispatch?.projection != null -> selected.copy(cliSession = dispatch.projection)
+            else -> selected
+        }
         val cli = conversation.cliSession ?: return
         val freehand = cli.isFreehandAgy
         if (freehand) {
@@ -5477,14 +6092,16 @@ class ChatService(
         val agent = CliAgent.find(settings, cli.agentId)
             ?: throw IllegalStateException(context.getString(R.string.cli_error_agent_missing))
         val replyHistory = snapshot.messageNodes.toList()
-        val checkpoint = conversation.messageNodes.lastOrNull { it.currentMessage.isContextCheckpoint }
+        val checkpoint = conversation.messageNodes.lastOrNull { it.currentMessage.activeCheckpoint }
             ?.takeIf { agent.id == CliAgent.AGY }
         val agy = agent.id == CliAgent.AGY
         val hostBinding = if (agy) cliHostBinding(workspaceId) else null
         val sameOwner = !agy || cli.acpSessionId?.let {
             cli.localBinding == conversation.cliBinding(checkNotNull(hostBinding), it)
         } ?: true
-        val source = conversation.cliHistoryMessages()
+        val source = if (agy && !settings.cliHistoryPrompt.enabled) {
+            conversation.withoutPendingHistory().cliHistoryMessages()
+        } else conversation.cliHistoryMessages()
         val beforeReply = if (revision == null) source else source.dropLast(1)
         val active = if (agy) beforeReply.limitContext(assistant.contextMessageLimit) else beforeReply
         val archiveOwner = hostBinding?.let { conversation.cliBinding(it, "archive") }
@@ -5495,13 +6112,14 @@ class ChatService(
             policy.invalidated.isNotEmpty() || policy.temporary.isNotEmpty() ||
             agy && (conversation.currentMessages.any { it.isClearContextCheckpoint } ||
                 active.size < beforeReply.size)
-        val isolatedHistory = freehand || archiveChanged || restrictedHistory || cli.agyRevision != null
+        val viewId = cliReplacements[session]?.viewId?.takeIf { agy && !freehand }
+        val isolatedHistory = freehand || archiveChanged || restrictedHistory || cli.agyRevision != null || viewId != null
         val historyView = checkpoint?.id ?: conversationId.takeIf { isolatedHistory || agy }
         val messages = active
-        val original = if (resume?.target?.version != null) {
+        val original = if (resume?.target?.version != null || resume?.target?.deliveryAnchor == conversationId.toString()) {
             UIMessage.user(checkNotNull(resume.delivery)).copy(isSynthetic = true)
         } else if (resume != null) {
-            checkNotNull(source.lastOrNull { it.id.toString() == resume.task.anchor && it.role == MessageRole.USER && !it.isContextCheckpoint }) {
+            checkNotNull(source.lastOrNull { it.id.toString() == (resume.target.deliveryAnchor ?: resume.task.anchor) && it.role == MessageRole.USER && !it.isContextCheckpoint }) {
                 "原始任务已不在有效上下文中，成果保留。"
             }
         } else messages.lastOrNull()?.takeIf { it.role == MessageRole.USER && !it.isContextCheckpoint } ?: return
@@ -5552,8 +6170,7 @@ class ChatService(
             }
         } else null
         if (freehand) check(effectiveMode == AgyProfileMode.FREEHAND &&
-            cli.matchesFreehandWorkspace(assistant, workspace) && guardConfig.enabled &&
-            selection?.effective == listOf("run_command")
+            cli.belongsToFreehandWorkspace(assistant, workspace) && guardConfig.enabled
         ) { FREEHAND_AGY_UNAVAILABLE }
         val baseBuiltinTools = selection?.base.orEmpty()
         val hasReadFileTool = if (selection != null) {
@@ -5565,7 +6182,10 @@ class ChatService(
         val boardAware = !freehand && companionVisible(conversation, assistant)
         val revisionHistory = isolatedRevision && settings.cliHistoryPrompt.enabled
         val canReadHistory = hasReadFileTool && (!agy || !usesSharedWorkspace)
-        val historyHash = if (agy) CliPrompts.historyFingerprint(history) else CliPrompts.fingerprint(history)
+        val awaiting = if (agy && resume == null && !isolatedRevision) {
+            history.filter { cli.awaitingHistory(it) && it.id.toString() !in cli.agyOmitted }.mapTo(hashSetOf()) { it.id }
+        } else emptySet()
+        val historyHash = if (agy) CliPrompts.historyFingerprint(history.filterNot(cli::awaitingHistory)) else CliPrompts.fingerprint(history)
         val priorChanged = cli.historyFingerprint != historyHash
         val toolScope = hostBinding?.let {
             conversation.toolScope(it, effectiveMode, selection?.effective.orEmpty(), guardConfig)
@@ -5629,7 +6249,7 @@ class ChatService(
         ).takeIf { it.isNotBlank() }
         val memoryFiles = if (freehand) emptyList() else memoriesFor(assistant).projectMemory(policy, assistant.memoryId)
         val cliModel = cliVirtualModel(cli)
-        val preparedTurn = previewTurn ?: prepareTurn(
+        val preparedTurn = previewTurn ?: dispatch?.preparedTurn ?: prepareTurn(
             conversation = conversation,
             assistant = assistant,
             model = cliModel,
@@ -5639,6 +6259,7 @@ class ChatService(
             commit = false,
             freehandMode = freehand,
         )
+        dispatch?.preparedTurn = preparedTurn
         val appendix = if (freehand) "" else if (isolatedRevision) buildString {
             memoryFiles.filter { it.path == me.rerere.rikkihub.data.model.MemoryFile.PROFILE_PATH ||
                 it.path == me.rerere.rikkihub.data.model.MemoryFile.PREFERENCES_PATH
@@ -5703,7 +6324,7 @@ class ChatService(
         val historyIds = if (historyView == null) emptyList() else history.map { it.id }
         suspend fun writeHistory(): Boolean = withContext(Dispatchers.IO) {
             if (isolatedHistory) {
-                manager.history.project(conversationId, checkNotNull(historyView), transcript)
+                manager.history.project(conversationId, checkNotNull(historyView), transcript, viewId = viewId)
                 transcript.isNotEmpty()
             } else if (transcript.isEmpty()) {
                 manager.history.clearGenerated(conversationId, historyView)
@@ -5716,13 +6337,18 @@ class ChatService(
             !boardAware && cli.systemPromptHash != promptHash ||
                 historyView != null && (cli.needsHistorySeed || cli.historyFingerprint != CliPrompts.fingerprint(history))
             )
-        if (replacedHistory || cli.agyRevision != null && !isolatedRevision && !freehand) writeHistory()
+        if (replacedHistory || agy && !isolatedRevision && !freehand &&
+            (cli.agyRevision != null || viewId != null || isolatedHistory && cli.acpSessionId != null)
+        ) writeHistory()
 
         val revisionRoot = if (cli.agyRevision != null && !isolatedRevision) withContext(Dispatchers.IO) {
-            check(agy && sameOwner && cli.hostKey == workspaceId) {
-                context.getString(R.string.agy_revision_unavailable)
+            if (!agy || !sameOwner || cli.hostKey != workspaceId) throw AgyRevisionSend.Reopen()
+            try {
+                agyRevisions.linux(conversationId, cli)
+            } catch (error: Exception) {
+                currentCoroutineContext().ensureActive()
+                throw AgyRevisionSend.Reopen(error)
             }
-            agyRevisions.linux(conversationId, cli)
         } else null
         val launch = CliLaunch(
             conversationId = conversationId,
@@ -5736,6 +6362,7 @@ class ChatService(
             agyProfileHash = preparedAgy?.agentProfileHash?.takeIf { isManagedAgy },
             collaborationIdentity = cliTools.collaborationIdentity,
             historyCheckpointId = historyView,
+            historyViewId = viewId,
             mountConversationFolders = !freehand,
             freehandMountIsolation = freehand,
             agyRevisionLinux = revisionRoot,
@@ -5781,6 +6408,7 @@ class ChatService(
         var cliBoardEligible = false
         var completeCliReply = false
         var replyDelivery: AgyDelivery? = null
+        var verifiedModelText = false
         val activeBookHistory = bookHistory ?: runCatching {
             org.koin.java.KoinJavaComponent.getKoin().get<BookHistory>()
         }.getOrNull()
@@ -5876,6 +6504,18 @@ class ChatService(
             replyDelivery = AgyDelivery.ANSWER
         }
 
+        suspend fun commitTurnVariables() {
+            if (!preparedTurn.globalVariablesChanged) return
+            val updated = preparedTurn.newGlobalVariables()
+            val replacement = cliReplacements[session]
+            if (replacement == null) settingsStore.update {
+                it.copy(tavern = it.tavern.copy(globalVariables = updated))
+            } else {
+                val combined = replacement.globals?.apply(updated) ?: updated
+                replacement.globals = AgyVariableChange.between(settings.tavern.globalVariables, combined)
+            }
+        }
+
         suspend fun runCliTurn() {
             contextRun?.recordInput(original, draft)
             if (isolatedRevision) {
@@ -5897,17 +6537,13 @@ class ChatService(
                 val diverged = cli.needsHistorySeed || cli.systemPromptHash != promptHash ||
                     profileDiverged || hostDiverged || !sameOwner || priorChanged
                 val avoidCheckpoint = !freehand && agy && !diverged && cli.acpSessionId != null &&
+                    (history.isEmpty() || settings.cliHistoryPrompt.enabled) &&
                     cli.needsFreshAgyInput(
                         userMessage, resume?.delivery, agent.maxMessageBytes ?: 190_000, acp.agent.compactThreshold(),
                         if (settings.cliHistoryPrompt.enabled && !CliInput.isDirectCommand(userMessage)) transcript else emptyList(),
                     )
-                check(!avoidCheckpoint || history.isEmpty() || settings.cliHistoryPrompt.enabled) {
-                    context.getString(R.string.cli_continuity_no_room)
-                }
-                if (revisionRoot != null) {
-                    check(!diverged && acp.agent.loadSession && cli.acpSessionId != null) {
-                        context.getString(R.string.agy_revision_unavailable)
-                    }
+                if (revisionRoot != null && (diverged || !acp.agent.loadSession || cli.acpSessionId == null)) {
+                    throw AgyRevisionSend.Reopen()
                 }
                 val saved = cli.verifiedAgyResumeId(diverged, avoidCheckpoint)
                 if (revisionRoot == null && (diverged || avoidCheckpoint) && sameOwner && !hostDiverged) {
@@ -5977,19 +6613,21 @@ class ChatService(
                                 state.assistantId == snapshot.assistantId && state.workspaceCwd == snapshot.workspaceCwd &&
                                 state.workspaceCwdScoped == snapshot.workspaceCwdScoped && active == pendingCli &&
                                 active?.acpSessionId == activeAcpSessionRef.get() &&
-                                active?.matchesFreehandWorkspace(settingsStore.settingsFlow.value.getAssistantById(assistant.id),
+                                active?.belongsToFreehandWorkspace(settingsStore.settingsFlow.value.getAssistantById(assistant.id),
                                     workspaceRepository.getById(workspaceId)) == true &&
                                 guard.isProjectionCurrent?.invoke() == true &&
                                 workspaceRepository.cliHostGeneration(workspaceId) == effectiveRuntimeGeneration
                         },
-                        authorize = { id, args ->
+                        authorize = authorize@{ id, args ->
+                            if ("run_command" !in baseBuiltinTools) return@authorize false
                             val request = AcpPermissionRequest(id, AcpParts.commandCall(id, args, "pending"),
                                 listOf(AcpPermissionOption("once", "允许一次", "allow_once")))
                             askCliPermission(conversationId, reply.id, request, ::publish,
                                 commandNeedsApproval = cli.commandNeedsApproval(target)) == AcpPermissionOutcome.Selected("once")
                         },
                         checkpoint = { id, args ->
-                            publish { AcpParts.startCommand(it, id, args, workspaceId, checkNotNull(activeAcpSessionRef.get())) }
+                            val channel = checkNotNull(live.mainChannel)
+                            publish { AcpParts.startCommand(it, id, args, workspaceId, channel.sessionId, channel.commandChannel) }
                             val saved = saveMidTurn(session)
                             if (saved) trackAgyCommands(session.state.value)
                             else publish { AcpParts.checkpointFailed(it, id) }
@@ -6033,19 +6671,16 @@ class ChatService(
                         } else {
                             JsonArray(emptyList())
                         }
-                        // Empirically verified on agy 1.5.24 (P1-2 gate): on a freshly started process with
-                        // HTTP MCP servers, `session/resume` drops `call_mcp_tool` from tool validation even
-                        // after re-syncing `tools/list`. Open a fresh session and restore prior chat via history.
                         val reopened = if (revisionRoot != null) {
-                            val id = checkNotNull(saved)
-                            val expected = live.revisionPrefix ?: revisionUnavailable()
-                            val allowAdditional = !cli.agyRevisionPending
-                            if (mcpServers.isNotEmpty()) {
-                                checkNotNull(live.bridge).openRevisedMcp(acp, id, cwd, meta, expected, allowAdditional)
-                            } else acp.openRevised(id, cwd, mcpServers, meta, expected, allowAdditional)
+                            openRevisedChat(live, cli, cwd, mcpServers, meta)
                         } else {
                             val reopenId = agyResumeId(saved, isManagedAgy, mcpServers, acp.agent.version)
-                            acp.open(reopenId, cwd, meta, mcpServers, reopenMeta = meta.takeIf { agent.id == CliAgent.AGY })
+                            try {
+                                acp.open(reopenId, cwd, meta, mcpServers, reopenMeta = meta.takeIf { agent.id == CliAgent.AGY })
+                            } catch (error: AcpException) {
+                                if (!agy || reopenId == null || error.code == AcpException.AUTH_REQUIRED) throw error
+                                throw AgyRevisionSend.Reopen(error)
+                            }
                         }
                         channel = reopened.channel
                         live.useMainChannel(channel)
@@ -6094,9 +6729,9 @@ class ChatService(
                     if (fresh && !freehand) {
                         val written = if (agy) withContext(Dispatchers.IO) {
                             val published = manager.history.publish(
-                                conversationId, rawTranscript, delivery, checkpoint?.id, isolatedHistory, userNotes, archiveOwner,
+                                conversationId, rawTranscript, delivery, checkpoint?.id, isolatedHistory, userNotes, archiveOwner, viewId,
                             )
-                            if (published && archiveChanged && !restrictedHistory && archiveOwner != null &&
+                            if (published && viewId == null && archiveChanged && !restrictedHistory && archiveOwner != null &&
                                 settings.cliHistoryPrompt.enabled && resume == null
                             ) {
                                 manager.history.adoptGeneratedArchive(conversationId, archiveOwner, rawTranscript, checkpoint?.id)
@@ -6240,20 +6875,28 @@ class ChatService(
                         imminent
                     } else false
                     val protect = atRisk && historyEnabled && incoming == null && !directCommand
-                    val assembled = if (agy && historyEnabled && incoming == null && (fresh || protect)) {
+                    var submittedHistory: CliHistory.Companion.InlineHistoryResult? = null
+                    val supplement = !fresh && !protect && awaiting.isNotEmpty()
+                    val assembled = if (agy && historyEnabled && incoming == null && (fresh || protect || supplement)) {
                         val room = CliHistory.historyBudget(agent, systemTextForCap, required)
                         val entries = if (protect && !isolatedHistory && canReadHistory) {
                             withContext(Dispatchers.IO) { manager.history.deliveryEntries(conversationId, rawTranscript, checkpoint?.id) }
                         } else delivery
-                        val carry = earlier(if (fresh) room else minOf(room, 4096), entries)
+                        val carry = if (supplement) CliHistory.buildInlineHistory(
+                            entries.filter { it.messageId in awaiting }, maxBytes = room,
+                            disabledTools = policy.disabledTools + "rk__history_read",
+                        ) else earlier(if (fresh) room else minOf(room, 4096), entries)
                         if (protect && carry.truncated && canReadHistory) withContext(Dispatchers.IO) {
-                            manager.history.publish(conversationId, rawTranscript, entries, checkpoint?.id, isolatedHistory, userNotes, archiveOwner)
+                            manager.history.publish(conversationId, rawTranscript, entries, checkpoint?.id, isolatedHistory, userNotes, archiveOwner, viewId)
                         }
                         incompleteHistory = carry.truncated
                         val text = carry.blockText.takeIf { it.isNotBlank() }
-                        if (fresh && text == null) throw IllegalStateException(context.getString(R.string.cli_continuity_no_room))
                         if (protect && text != null) protectedAt = CliPrompts.hash(text)
-                        if (text == null || protect && protectedAt == cli.lastProtection) required else {
+                        if (text == null || protect && protectedAt == cli.lastProtection) {
+                            if (text == null) submittedHistory = carry
+                            required
+                        } else {
+                            submittedHistory = carry
                             historyGuide = text
                             if (protect && acp.agent.embeddedContext) {
                                 required + buildJsonObject {
@@ -6288,14 +6931,12 @@ class ChatService(
                     if (newTavernMeta != session.state.value.tavernMetadata) {
                         updateConversationState(conversationId) { it.copy(tavernMetadata = newTavernMeta) }
                     }
-                    if (preparedTurn.globalVariablesChanged) {
-                        val updatedGlobals = preparedTurn.newGlobalVariables()
-                        settingsStore.update { it.copy(tavern = it.tavern.copy(globalVariables = updatedGlobals)) }
-                    }
+                    commitTurnVariables()
                     val rebuilding = agy && fresh && history.isNotEmpty()
                     val status = when {
                         rebuilding && !settings.cliHistoryPrompt.enabled -> "disabled"
-                        rebuilding && (incompleteHistory || historyGuide == null) -> "partial"
+                        rebuilding && (incompleteHistory || historyGuide == null) ||
+                            awaiting.isNotEmpty() && submittedHistory?.truncated == true -> "partial"
                         rebuilding -> "restored"
                         else -> null
                     }
@@ -6340,10 +6981,31 @@ class ChatService(
                         requireFreehandAgy(session.state.value)
                         check(guardContext?.isProjectionCurrent?.invoke() == true) { FREEHAND_AGY_UNAVAILABLE }
                     }
-                    currentCoroutineContext()[AgyRevisionSend]?.verifyChoices?.invoke()
-                    val candidate = cli.copy(
+                    currentCoroutineContext()[AgyRevisionSend]?.let {
+                        it.verifyChoices?.invoke()
+                        it.bind(opened.sessionId)
+                    }
+                    val openedCli = cli.copy(
                         acpSessionId = opened.sessionId,
                         agyVersion = acp.agent.version.takeIf { agy },
+                        agyRestoreStamp = null,
+                        agyCarried = cli.agyCarried + awaiting.intersect(submittedHistory?.completeIds.orEmpty()).map { it.toString() },
+                        agyPartlyCarried = cli.agyPartlyCarried +
+                            awaiting.intersect(submittedHistory?.partialIds.orEmpty()).map { it.toString() },
+                        agyOmitted = cli.agyOmitted + submittedHistory?.let {
+                            (awaiting - it.completeIds - it.partialIds).map(Uuid::toString)
+                        }.orEmpty(),
+                        agyHistoryCopies = if (agy) {
+                            val retained = if (fresh) emptyMap() else cli.agyHistoryCopies
+                            val node = conversation.getMessageNodeByMessageId(original.id)
+                            val copy = historyGuide?.trimEnd()
+                            if (node == null || copy.isNullOrBlank() || incoming != null) retained
+                            else retained + (node.id.toString() to CliPrompts.hash(copy))
+                        } else emptyMap(),
+                        agyPreviousSid = if (agy && fresh) snapshot.cliSession?.acpSessionId ?: cli.agyPreviousSid else cli.agyPreviousSid,
+                        agyFirstNode = if (agy && fresh) conversation.getMessageNodeByMessageId(original.id)?.id?.toString()
+                            else cli.agyFirstNode ?: conversation.messageNodes.withoutLocalCommands()
+                                .firstOrNull { it.role == MessageRole.USER && !it.currentMessage.isContextCheckpoint }?.id?.toString()?.takeIf { agy },
                         agyRevision = cli.agyRevision.takeIf { revisionRoot != null },
                         agyRevisionPending = cli.agyRevisionPending && revisionRoot != null,
                         agyRevisionProof = cli.agyRevisionProof.takeIf { revisionRoot != null },
@@ -6357,29 +7019,46 @@ class ChatService(
                         historyLookup = agy && lookup,
                         needsHistorySeed = true,
                     )
+                    val attempt = currentCoroutineContext()[AgyRevisionSend]
+                    val sourceLinux = if (attempt == null) null else revisionRoot ?: workspaceRepository.localLinuxDir(workspaceId)
+                    val pending = if (attempt != null) pendingAgyTurn(
+                        session, snapshot, openedCli, original, reply, blocks, sourceLinux,
+                    ) else null
+                    val candidate = if (pending == null) openedCli else openedCli.copy(
+                        agyPendingTurn = JsonInstant.encodeToString(pending), agyUnsettled = snapshot.cliSession?.pendingTurns().orEmpty(),
+                    )
                     // Leave the old history unconfirmed until the actual response is durable.
-                    updateCliSession(conversationId, cli, snapshot.generation) { candidate }
+                    updateCliSession(conversationId, snapshot.cliSession, snapshot.generation) { candidate }
                     pendingCli = candidate
+                    attempt?.registered = candidate
+                    if (attempt != null && pending != null) {
+                        for ((op, message) in pending.operations) {
+                            conversationRepo.rememberAgyRequest(conversationId, op, message, "DISPATCHING")
+                        }
+                        var segment: AgyPendingTurn = pending
+                        attempt.saveContinuation = { anchor ->
+                            segment = segment.copy(continuations = segment.continuations + anchor)
+                            val prior = checkNotNull(pendingCli)
+                            val next = prior.copy(agyPendingTurn = JsonInstant.encodeToString(segment))
+                            updateCliSession(conversationId, prior, snapshot.generation) { next }
+                            pendingCli = next
+                        }
+                    }
                     started = true
                     publish { it }
                     activeBridge?.activateTurn(turnContext.copy(
                         guardContext = guardContext?.copy(readablePaths = resume?.documentPaths.orEmpty()),
                     ), freehandPrompt)
-                    val attempt = currentCoroutineContext()[AgyRevisionSend]
-                    if (revisionRoot != null && attempt != null && attempt.sessionId == opened.sessionId &&
-                        !fresh && resume == null && projectDelivery == null && !CliInput.isDirectCommand(userMessage) &&
+                    if (sourceLinux != null && attempt != null && attempt.sessionId == opened.sessionId &&
+                        resume == null && projectDelivery == null && !CliInput.isDirectCommand(userMessage) &&
                         blocks.all { it.str("type") == "text" } && userMessage.agyRevisionText() != null
                     ) {
                         // An earlier completed local turn is never evidence for this send.
-                        val cursor = withContext(Dispatchers.IO) {
-                            runCatching {
-                                AgyProfileStore.transcriptCursor(AgyProfileStore.cliDataDir(revisionRoot), opened.sessionId)
-                            }.getOrNull()
-                        }
+                        val cursor = pending?.cursor
                         if (cursor != null) {
                             verifyStoppedTurn = stopped@{ partial ->
                                 val sent = attempt.exactPrompt ?: return@stopped false
-                                if (workRun != null || freehandPrompt?.observedAction == true ||
+                                if (revisionRoot == null || workRun != null || freehandPrompt?.observedAction == true ||
                                     hostBinding != cliHostBinding(workspaceId)) return@stopped false
                                 manager.retireForRevision(conversationId, opened.sessionId)
                                 withContext(Dispatchers.IO) {
@@ -6400,7 +7079,7 @@ class ChatService(
                                     missing?.prompt?.observedAction == true
                                 ) return@recover null
                                 val (before, after) = withContext(Dispatchers.IO) {
-                                    agyRevisions.deliveryHistory(conversationId, candidate, cursor)
+                                    agyRevisions.deliveryHistory(conversationId, candidate, cursor, sourceLinux)
                                 }
                                 if (hostBinding != cliHostBinding(workspaceId)) return@recover null
                                 val state = session.state.value
@@ -6473,6 +7152,9 @@ class ChatService(
                             activeBridge = null
                         }
                     }
+                    if (freehand && reply.getTools().any { AcpParts.backgroundCommand(it, opened.sessionId, channel.commandChannel) }) {
+                        channel.runningCommands = true
+                    }
                     interruptedReply = null
                     workRun?.checkAgy(result)
                     projectDelivery?.received()
@@ -6527,7 +7209,9 @@ class ChatService(
                     }
                     // An internal failure ends the turn normally: agy reports it as one line of reply text, others may send nothing.
                     val observed = synchronized(lock) { reply }
-                    replyDelivery = if (agy) observed.agyDelivery(result) else null
+                    verifiedModelText = agy && confirmedAgyQuote(observed, pending, sourceLinux)
+                    replyDelivery = if (agy) observed.agyDelivery(result, verifiedModelText) else null
+                    if (replyDelivery == AgyDelivery.ANSWER) workRun?.acknowledgeAgy(result)
                     val failedInside = if (agy) replyDelivery == AgyDelivery.INTERNAL_ERROR else agent.internalErrorMarker?.let { marker ->
                         observed.parts.any { it is UIMessagePart.Text && marker in it.text }
                     } == true
@@ -6552,7 +7236,6 @@ class ChatService(
                     accepted = result.hasExplicitStopReason && result.stopReason == "end_turn" &&
                         !failedInside && !result.handoffUncertain && replyDelivery != AgyDelivery.INCOMPLETE && (!silentReply || result.parked)
                     if (agy && (failedInside || silentReply)) {
-                        session.messageQueue.pause()
                         publish { it.copy(stopReason = MessageStopReason.INCOMPLETE) }
                     }
                     confirmedModel = runtime.effectiveModelId
@@ -6562,7 +7245,7 @@ class ChatService(
                     }
                     val eligible = !result.parked && !failedInside && !silentReply && (!agy || replyDelivery == AgyDelivery.ANSWER)
                     cliBoardEligible = !freehand && eligible
-                    completeCliReply = eligible && synchronized(lock) { completedAgyTurn(result, reply) }
+                    completeCliReply = if (agy) eligible else eligible && synchronized(lock) { completedAgyTurn(result, reply) }
                     if (tokenUsage != null) {
                         usageRecorder?.recordCliUsage(
                             agentId = agent.id,
@@ -6593,6 +7276,9 @@ class ChatService(
         }
 
         suspend fun recoverCliTurn(error: Throwable) {
+            if (dispatch != null && !dispatch.attempted && !dispatch.fresh && error is AcpClosedException) {
+                throw AgyRevisionSend.Reopen(error)
+            }
             val missing = error as? FreehandPrompt.MissingReceipt
             val recovered = if (error is AcpClosedException || missing != null) try {
                 currentCoroutineContext().ensureActive()
@@ -6651,42 +7337,84 @@ class ChatService(
                     ).single()
                 }.getOrElse { finishedBase }
                 val rendered = regexed.extractMessageTitle()?.let { extracted -> regexed.copy(title = extracted) } ?: regexed
-                val titled = if (replyDelivery == AgyDelivery.ANSWER && rendered.agyNotificationPreview() == null) {
+                val titled = if (replyDelivery == AgyDelivery.ANSWER && rendered.agyNotificationPreview(verifiedModelText) == null) {
                     // A final display rule can hide every character. Never expose the pre-transform body as a preview.
                     accepted = false
                     completeCliReply = false
                     cliBoardEligible = false
                     cliShouldGenerateTitle = false
                     workRun?.failure = context.getString(R.string.chat_message_stop_reason_incomplete)
-                    session.messageQueue.pause()
                     rendered.copy(stopReason = MessageStopReason.INCOMPLETE, cliHistoryStatus = "uncertain")
                 } else rendered
                 val activationRecord = ActivationRecord.encode(preparedTurn.activations)
+                val resumed = workRun?.resumedText
+                val joined = if (resumed != null && completeCliReply) {
+                    titled.copy(parts = listOf(UIMessagePart.Text(resumed)) + titled.parts)
+                } else titled
                 val finalReply = if (activationRecord != null) {
                     val knownIds = messages.mapTo(HashSet()) { it.id }
-                    ActivationRecord.attach(messages + titled, knownIds, activationRecord).last()
-                } else {
-                    titled
-                }
+                    ActivationRecord.attach(messages + joined, knownIds, activationRecord).last()
+                } else joined
                 if (!isolatedRevision && workRun?.waiting != true) {
                     val postMeta = preparedTurn.newConversationState().toMetadata()
                     if (postMeta != session.state.value.tavernMetadata) {
                         updateConversationState(conversationId) { it.copy(tavernMetadata = postMeta) }
                     }
-                    if (preparedTurn.globalVariablesChanged) {
-                        val updatedGlobals = preparedTurn.newGlobalVariables()
-                        settingsStore.update { it.copy(tavern = it.tavern.copy(globalVariables = updatedGlobals)) }
-                    }
+                    commitTurnVariables()
                 }
                 publish { finalReply }
-                if (freehand && trackAgyCommands(session.state.value)) session.messageQueue.pause()
+                if (freehand) trackAgyCommands(session.state.value)
                 if (revision != null) {
                     session.updateState { revision.settle(it, finalReply.id, cause == null && completeCliReply) }
+                }
+                val settledCli = pendingCli?.let { candidate ->
+                    val stopped = cancelledCalls != null && !accepted && session.state.value.cliSession == candidate &&
+                        runCatching { verifyStoppedTurn?.invoke(finalReply) }.getOrNull() == true
+                    if (!(cause == null && (accepted || !agy) || stopped)) return@let null
+                    if (activeRegenerations[conversationId]?.includeOnce?.isNotEmpty() == true) return@let candidate.rebuildHistory().copy(agyUnsettled = candidate.agyUnsettled)
+                    val settled = policy.project(session.state.value).withoutProjectHistory()
+                    val fingerprint = if (agy) {
+                        val included = active.mapTo(hashSetOf()) { it.id }
+                        included += finalReply.id
+                        CliPrompts.historyFingerprint(settled.cliHistoryMessages().filter {
+                            it.id in included && !candidate.awaitingHistory(it)
+                        })
+                    } else CliPrompts.fingerprint(settled.cliHistoryMessages())
+                    (confirmedCli ?: candidate).copy(
+                        needsHistorySeed = false, agyRevisionPending = false, agyPendingTurn = null,
+                        agyUnsettled = candidate.agyUnsettled,
+                        historyFingerprint = fingerprint, lastActiveAtMillis = System.currentTimeMillis(),
+                        lastPromptTokens = confirmedUsage, lastPromptModel = confirmedModel,
+                        lastProtection = protectedAt, injectedWorldInfo = confirmedWorldInfo,
+                    )
                 }
                 session.finishGenerationAfterStream(
                     cause = cause,
                     save = { finished ->
-                        if (!saveCliReply(session, finished, cause == null && accepted && (completeCliReply || workRun?.waiting == true))) {
+                        val ready = if (settledCli != null && finished.cliSession == pendingCli)
+                            finished.copy(cliSession = settledCli) else finished
+                        val complete = cause == null && accepted && completeCliReply
+                        val saved = try {
+                            saveCliReply(session, ready, complete)
+                        } catch (error: Exception) {
+                            if (!complete || pendingCli?.agyPendingTurn == null || error is CancellationException ||
+                                !storageUnavailable(error) && error !is MutationConflictException
+                            ) throw error
+                            val variables = cliReplacements[session]?.globals
+                            val item = AgyReplySave(finalReply, checkNotNull(ready.cliSession).copy(
+                                agyVariableChange = variables?.let { JsonInstant.encodeToString(it) },
+                                agyPendingTurn = null, agyUnsettled = emptyList(),
+                            ), ready.tavernMetadata)
+                            unsavedAnswers[finalReply.id] = item
+                            activeRegenerations[session.id]?.saving = true
+                            withContext(Dispatchers.IO) {
+                                runCatching { agyRevisions.saveAnswer(session.id, item) }
+                                    .onFailure { Log.w(TAG, "Retaining received AGY answer in memory until storage returns", it) }
+                            }
+                            recoverAnswers(session.id)
+                            false
+                        }
+                        if (!saved) {
                             accepted = false
                             cliBoardEligible = false
                             cliShouldGenerateTitle = false
@@ -6696,30 +7424,6 @@ class ChatService(
                 )
                 if (cause == null && cliBoardEligible) {
                     settleBoardTurn(session, finalReply.id, cause == null && completeCliReply, contextRun)
-                }
-                pendingCli?.let { candidate ->
-                    val stopped = cancelledCalls != null && !accepted && session.state.value.cliSession == candidate &&
-                        runCatching { verifyStoppedTurn?.invoke(finalReply) }.getOrNull() == true
-                    if (cause == null && (accepted || !agy) || stopped) {
-                        val settled = policy.project(session.state.value).withoutProjectHistory()
-                        val fingerprint = if (agy) {
-                            val included = active.mapTo(hashSetOf()) { it.id }
-                            included += finalReply.id
-                            CliPrompts.historyFingerprint(settled.activeHistory().filter { it.id in included })
-                        } else CliPrompts.fingerprint(settled.cliHistoryMessages())
-                        updateCliSession(conversationId, candidate, snapshot.generation) {
-                            (confirmedCli ?: it).copy(
-                                needsHistorySeed = false,
-                                agyRevisionPending = false,
-                                historyFingerprint = fingerprint,
-                                lastActiveAtMillis = System.currentTimeMillis(),
-                                lastPromptTokens = confirmedUsage,
-                                lastPromptModel = confirmedModel,
-                                lastProtection = protectedAt,
-                                injectedWorldInfo = confirmedWorldInfo,
-                            )
-                        }
-                    }
                 }
                 if (cause == null && cliShouldGenerateTitle) {
                     val finalConversation = session.state.value
@@ -6734,9 +7438,9 @@ class ChatService(
                 if (!agy) return reply.toText().take(50).trim()
                 return if (cause == null && replyDelivery == AgyDelivery.ANSWER && completeCliReply &&
                     (accepted || isolatedRevision) && session.state.value.currentMessages.lastOrNull()?.id == finalReply.id
-                ) finalReply.agyNotificationPreview() else null
+                ) finalReply.agyNotificationPreview(verifiedModelText) else null
             }
-            if (started) withContext(NonCancellable) {
+            if (started && dispatch?.attempted != false) withContext(NonCancellable) {
                 var preview: String? = null
                 try {
                     preview = finishCliTurn()
@@ -6888,6 +7592,15 @@ class ChatService(
             expectedRevision != null && current.revision != expectedRevision
         ) throw MutationConflictException("CLI session changed")
         if (current.cliSession == next) return@withPersistence
+        cliReplacements[session]?.let { replacement ->
+            val receipt = next?.agyPendingTurn
+            val revision = if (receipt != null && receipt != replacement.pending) {
+                val stored = replacement.original.cliSession?.let { it.copy(agyPendingTurn = receipt, agyUnsettled = it.pendingTurns()) }
+                conversationRepo.updateCliSessionIfCurrent(current, stored).also { replacement.pending = receipt }
+            } else current.revision
+            session.updateState { it.copy(cliSession = next, revision = revision) }
+            return@withPersistence
+        }
         withContext(NonCancellable) {
             val revision = conversationRepo.updateCliSessionIfCurrent(current, next)
             session.updateState { it.copy(cliSession = next, revision = revision) }
@@ -6938,7 +7651,7 @@ class ChatService(
         val session = sessions[conversationId] ?: return
         if (acpSessionManager?.isRunning(conversationId) == true) return
         val interrupted = context.getString(R.string.cli_tool_interrupted)
-        val keepBackground = liveCliSession(conversationId)?.isOpen == true
+        val keepBackground = liveCliSession(conversationId)?.isOpen == true || acpSessionManager?.runningCommands(conversationId) == true
         var changed = false
         session.updateState { current ->
             val updated = current.finishStaleCliState(interrupted, keepBackground = keepBackground)
@@ -7228,7 +7941,7 @@ class ChatService(
 
     private fun adoptDurableVersion(conversationId: Uuid, version: ConversationVersion) {
         sessions[conversationId]?.updateState { current ->
-            current.copy(revision = version.revision, generation = version.generation)
+            current.copy(revision = version.revision, generation = version.generation, newConversation = false)
         }
     }
 
@@ -7631,10 +8344,10 @@ class ChatService(
             throw CompressRejectedException(CompressErrorCodes.CLI_APP_SUMMARY_REQUIRED, context.getString(R.string.cli_compact_fallback))
         }
         val keepRecent = if (native) 0 else projected.messageNodes.size - range.size -
-            (projected.messageNodes.indexOfLast { it.currentMessage.isContextCheckpoint } + 1)
+            (projected.messageNodes.indexOfLast { it.currentMessage.activeCheckpoint } + 1)
         val plan = CliCompaction(
             original, target.copy(cli = cli.withLiveChoices(runtime)), config, range,
-            native, operationId, confirmMultiple, followUp.isNotEmpty(), projected,
+            native, operationId, confirmMultiple, Uuid.random().takeIf { followUp.isNotEmpty() }, projected,
         )
         if (!native) {
             if (!settings.cliHistoryPrompt.enabled) {
@@ -7661,7 +8374,8 @@ class ChatService(
             val job = beginCompressionLocked(session, request, origin, cliPlan = plan)
             if (followUp.isNotEmpty()) {
                 session.messageQueue.resume()
-                session.messageQueue.enqueue(QueuedMessage(parts = followUp, freehandBinding = original.queuedFreehandBinding(runtimeGate::currentEpoch)))
+                session.messageQueue.enqueue(QueuedMessage(id = checkNotNull(plan.followUpId), parts = followUp,
+                    freehandBinding = original.queuedFreehandBinding(runtimeGate::currentEpoch)))
             }
             job to checkNotNull(session.compressState.value)
         }
@@ -7896,7 +8610,7 @@ class ChatService(
             session.autoCompressHistoryKey = null
             return false
         }
-        val checkpointId = conversation.messageNodes.lastOrNull { it.currentMessage.isContextCheckpoint }?.id
+        val checkpointId = conversation.messageNodes.lastOrNull { it.currentMessage.activeCheckpoint }?.id
         if (config.mode == AutoCompressMode.NOTIFY) {
             // 每越过一次阈值（之间没有新的检查点）只弹一次：还开着就跟着更新用量，关掉后不再弹
             val key = "notify:$checkpointId"
@@ -7910,7 +8624,7 @@ class ChatService(
         val key = "auto:${conversation.messageNodes.size}:$checkpointId"
         if (session.autoCompressHistoryKey == key) return false
         session.autoCompressHistoryKey = key
-        val checkpointIndex = conversation.messageNodes.indexOfLast { it.currentMessage.isContextCheckpoint }
+        val checkpointIndex = conversation.messageNodes.indexOfLast { it.currentMessage.activeCheckpoint }
         val keep = autoKeepRecent(
             tailTokens = conversation.messageNodes.drop(checkpointIndex + 1).map { it.currentMessage.estimatedTokens() },
             preferred = config.keepRecent,
@@ -8180,12 +8894,15 @@ class ChatService(
 
     /** Write nodes and the invalidated ACP identity in one CAS, then publish. Never retry on a newer branch. */
     private suspend fun persistCliCheckpoint(session: ConversationSession, updated: Conversation) {
-        val candidate = updated.copy(cliSession = updated.cliSession?.reset(), chatSuggestions = emptyList())
+        val candidate = updated.copy(newConversation = false, cliSession = updated.cliSession?.let {
+            if (it.agentId == CliAgent.AGY) it.rebuildHistory() else it.reset()
+        }, chatSuggestions = emptyList())
         val version = conversationRepo.updateConversation(candidate)
         session.updateState { current ->
             current.copy(
                 messageNodes = candidate.messageNodes,
                 cliSession = candidate.cliSession,
+                newConversation = false,
                 chatSuggestions = emptyList(),
                 revision = version.revision,
                 generation = version.generation,
@@ -8396,7 +9113,9 @@ class ChatService(
                 session.messageQueue.pause()
                 session.autoCompressHistoryKey = null
             }
-            if (cliPlan?.hasFollowUp == true && final.status != CompressStatus.SUCCEEDED) session.messageQueue.pause()
+            if (cliPlan?.followUpId != null && final.status != CompressStatus.SUCCEEDED) {
+                session.messageQueue.holdForChoice { it.id == cliPlan.followUpId }
+            }
             session.compressJob = null
             session.compressState.value = final
             val current = session.state.value
@@ -8615,7 +9334,7 @@ class ChatService(
                 CompressErrorCodes.NOTHING_TO_COMPRESS,
                 context.getString(R.string.chat_page_compress_nothing_to_compress),
             )
-        val checkpointIndex = snapshot.messageNodes.indexOfLast { it.currentMessage.isContextCheckpoint }
+        val checkpointIndex = snapshot.messageNodes.indexOfLast { it.currentMessage.activeCheckpoint }
         val previousCheckpointNode = snapshot.messageNodes.getOrNull(checkpointIndex)
         val previousSummaryNode = if (request.fromOriginal) {
             null
@@ -8963,7 +9682,7 @@ class ChatService(
                             context.getString(R.string.chat_page_compress_nothing_to_compress),
                         )
                     }
-                    val prevCpIdx = latest.messageNodes.indexOfLast { it.currentMessage.isContextCheckpoint }
+                    val prevCpIdx = latest.messageNodes.indexOfLast { it.currentMessage.activeCheckpoint }
                     val prevCpNode = latest.messageNodes.getOrNull(prevCpIdx)
                     val coveredNodes = latest.messageNodes.drop(prevCpIdx + 1)
                         .filterNot { it.currentMessage.isContextCheckpoint }
@@ -9016,7 +9735,11 @@ class ChatService(
                     cascadeLater = cascadeLater,
                 ) ?: throw NotFoundException("Context checkpoint not found")
                 invalidateOverflowRetryLocked(session)
-                val candidate = latest.copy(messageNodes = nextNodes, chatSuggestions = emptyList())
+                val remaining = if (!cascadeLater && latest.cliSession?.agentId == CliAgent.AGY) {
+                    latest.markDependentSummaries(latest.messageNodes.indexOfFirst { it.id == checkpointNodeId })
+                        .messageNodes.filterNot { it.id == checkpointNodeId }
+                } else nextNodes
+                val candidate = latest.copy(messageNodes = remaining, chatSuggestions = emptyList())
                 (if (latest.cliSession?.agentId == CliAgent.AGY) candidate else session.replaceConversation(candidate)) to removedIds
             }
             if (updated.cliSession?.agentId == CliAgent.AGY) {
@@ -9050,7 +9773,11 @@ class ChatService(
         val historyStamp = if (cli != null && !cli.isFreehandAgy && settings.cliHistoryPrompt.enabled) {
             withContext(Dispatchers.IO) { acpSessionManager?.history?.previewStamp(conversationId) }
         } else null
-        val before = if (cli != null) conversation.activeHistory() else conversation.currentMessages
+        val before = when {
+            cli == null -> conversation.currentMessages
+            settings.cliHistoryPrompt.enabled -> conversation.cliHistoryMessages()
+            else -> conversation.withoutPendingHistory().cliHistoryMessages()
+        }
         val freehand = if (cli != null) null else freehandWorkspace(assistant)?.let {
             freehandExecutor(it, base, assistant, model)
         }
@@ -9074,7 +9801,8 @@ class ChatService(
             val parts = if (cli == null) attachFirstMessageFileSnapshot(it.parts, base, assistant) else it.parts
             UIMessage(role = MessageRole.USER, parts = StewardRecord.attach(parts, letters))
         }
-        val all = if (message == null) before else before + message
+        val input = if (message == null) before else before + message
+        val all = if (cli != null) input.limitContext(assistant.contextMessageLimit) else input
         val preparedSettings = sent?.globalVariables?.let { settings.copy(tavern = settings.tavern.copy(globalVariables = it)) } ?: settings
         val turn = prepareTurn(
             conversation.copy(tavernMetadata = sent?.metadata ?: conversation.tavernMetadata), assistant, model, all,
@@ -9123,10 +9851,11 @@ class ChatService(
             val visible = !freehandMode && companionVisible(conversation, assistant)
             // A live CLI owns the retained history. A file mounted for a rebuild does not prove it was read.
             val history = conversation.messageNodes.withoutLocalCommands().mapTo(hashSetOf()) { it.currentMessage.id }
-            before.filter { it.id in history }.forEach { prior ->
+            all.filter { it.id in history }.forEach { prior ->
                 val id = prior.id.toString()
                 contributing += id
-                sections += ContextSection("history", prior.role.name, prior.inspectionText(), "AGY", id, omitted = "retained")
+                sections += ContextSection("history", prior.role.name, prior.inspectionText(), "AGY", id,
+                    omitted = "retained".takeUnless { cli.awaitingHistory(prior) }, delivery = "ACP".takeIf { cli.awaitingHistory(prior) })
             }
             if (!freehandMode) DiceRecord.systemBlocks(all).forEach { sections += ContextSection("dice", "Dice", it, "RikkiHub") }
             if (message != null) addMessage(if (freehandMode) message else cliUserBlocks(message, visible), "ACP")
@@ -9248,7 +9977,7 @@ class ChatService(
             }
             if (origin != null) section.copy(origin = origin) else section
         }
-        ContextPreview(role, meter, policy, linked, tools.toList(), token, cli != null, rebuild, memory)
+        ContextPreview(role, meter, policy.selectedExclusions(base), linked, tools.toList(), token, cli != null, rebuild, memory)
     }
 
     internal suspend fun getFreehandMemorySummary(conversationId: Uuid): FreehandMemorySummary =
@@ -9294,7 +10023,9 @@ class ChatService(
         val base = session.state.value
         val engine = boardSteward
         suspend fun applyEdit() {
-            require(ContextJournal.policy(conversationId, edit.role) == edit.previous)
+            val originalPolicy = ContextJournal.policy(conversationId, edit.role)
+            require(originalPolicy == edit.previous || edit.role == "main" &&
+                originalPolicy.selectedExclusions(base) == edit.previous)
             val companion = if ("companion" in roles && engine != null) {
                 engine.virtualConversation(conversationId, base.assistantId, engine.observeMessages(conversationId).first())
             } else null
@@ -9311,11 +10042,16 @@ class ChatService(
                     invalidateOverflowRetryLocked(session, resetQuota = true)
                     if (base.cliSession != null && (base.cliSession.agentId == CliAgent.AGY || edit.previous.temporary != edit.policy.temporary)) {
                         acpSessionManager?.closeConversation(conversationId)
-                        if (!base.newConversation) persistCliCheckpoint(session, base)
-                        else session.updateState { it.copy(cliSession = it.cliSession?.reset()) }
+                        if (base.newConversation && base.revision == 0L && conversationRepo.currentVersion(base.id) == null) {
+                            session.updateState { chat ->
+                                chat.copy(cliSession = chat.cliSession?.let {
+                                    if (it.agentId == CliAgent.AGY) it.rebuildHistory() else it.reset()
+                                })
+                            }
+                        } else persistCliCheckpoint(session, base)
                     }
                 }
-                ContextJournal.updatePolicies(conversationId, edit, base, companion)
+                ContextJournal.updatePolicies(conversationId, edit.copy(previous = originalPolicy), base, companion)
                 if (changed && "main" in roles && base.cliSession == null) withContext(Dispatchers.IO) {
                     FreehandTranscriptStore.clear(context.noBackupFilesDir, conversationId.toString())
                 }
@@ -9857,7 +10593,7 @@ class ChatService(
         val assistant = settings.getAssistantById(before.assistantId) ?: return null
         if (resolveCliWorkspace(assistant, settings).first != host) return null
         val workspace = workspaceRepository.getById(host)
-        if (workspace?.remoteEnabled == true || cli.isFreehandAgy && !cli.matchesFreehandWorkspace(assistant, workspace)) return null
+        if (workspace?.remoteEnabled == true || cli.isFreehandAgy && !cli.belongsToFreehandWorkspace(assistant, workspace)) return null
         val native = workspaceRepository.localLinuxDir(host) ?: return null
         val identity = cliHostBinding(host)
         if (before.cliBinding(identity, sid) != old) return null
@@ -9886,6 +10622,26 @@ class ChatService(
         return binding.takeIf { cliHostBinding(host) == identity }
     }
 
+    private suspend fun resumeRestoredAgy(session: ConversationSession) {
+        val saved = session.state.value
+        val cli = saved.cliSession ?: return
+        val stamp = cli.agyRestoreStamp ?: conversationRepo.pendingRestore(saved) ?: return
+        val rebound = try {
+            if (!withContext(Dispatchers.IO) { agyRevisions.ownsDeletion(saved.id, stamp) }) return
+            val binding = reclaimDeletedAgy(saved.copy(generation = saved.generation - 2), saved.generation) ?: return
+            cli.copy(localBinding = binding, agyRestoreStamp = null)
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (_: Exception) {
+            return
+        }
+        session.withPersistence {
+            if (session.state.value != saved) return@withPersistence
+            val revision = conversationRepo.commitRestoredBinding(saved, checkNotNull(rebound.localBinding))
+            session.updateState { it.copy(cliSession = rebound, revision = revision) }
+        }
+    }
+
     internal suspend fun restoreConversation(
         conversationId: Uuid,
         expectedGeneration: Long,
@@ -9896,7 +10652,16 @@ class ChatService(
                 val restored = conversationRepo.restoreConversation(
                     conversationId, expectedGeneration, operationId, ::reclaimDeletedAgy,
                 )
-                if (session.isInitialized) session.updateState { restored }
+                if (session.isInitialized) {
+                    session.updateState { restored }
+                    if (restored.cliSession?.agentId == CliAgent.AGY && conversationRepo.pendingRestore(restored) != null) {
+                        appScope.launch(Dispatchers.IO) {
+                            session.cliChoiceMutex.withLock {
+                                if (session.state.value == restored && session.getJob() == null) resumeRestoredAgy(session)
+                            }
+                        }
+                    }
+                }
                 restored
             }
         }
@@ -10364,16 +11129,7 @@ class ChatService(
         return cli.agentId == CliAgent.AGY && (cli.acpSessionId != null || cli.agyRevision == null)
     }
 
-    internal fun canEditAgyHistory(chat: Conversation): Boolean {
-        if (!usesAgyRevision(chat)) return false
-        val cli = chat.cliSession ?: return false
-        if (cli.acpSessionId == null) return true
-        if (cli.localBinding == null || cli.hostKey == null) return false
-        val settings = settingsStore.settingsFlow.value
-        val assistant = settings.getAssistantById(chat.assistantId) ?: return false
-        val workspace = assistant.workspaceId?.toString() ?: settings.sharedCliWorkspaceId?.trim()
-        return workspace == Settings.SHARED_CLI_WORKSPACE_AUTO || workspace == cli.hostKey
-    }
+    internal fun canEditAgyHistory(chat: Conversation): Boolean = chat.cliSession?.agentId == CliAgent.AGY
 
     private suspend fun ownsAgyHistory(chat: Conversation): Boolean {
         if (!canEditAgyHistory(chat)) return false
@@ -10391,55 +11147,109 @@ class ChatService(
     private fun revisionUnavailable(): Nothing =
         throw MutationConflictException(context.getString(R.string.agy_revision_unavailable))
 
+    private suspend fun pruneAgyHistory(conversation: Conversation) = withContext(Dispatchers.IO) {
+        val cli = conversation.cliSession ?: return@withContext
+        val mounted = acpSessionManager?.mountedRevisions(conversation.id).orEmpty()
+        runCatching { agyRevisions.prune(conversation.id, cli, mounted) }
+            .onFailure { Log.w(TAG, "Could not reclaim unused AGY history", it) }
+        Unit
+    }
+
     private suspend fun withAgyWindow(session: ConversationSession, send: suspend () -> Unit) {
-        prepareAgyWindow(session)
+        if (session.state.value.generation >= 2 && session.state.value.cliSession?.localBinding != null &&
+            !cliReplacements.containsKey(session)) {
+            session.cliChoiceMutex.withLock { resumeRestoredAgy(session) }
+        }
+        val initial = session.state.value
+        val originalCli = checkNotNull(initial.cliSession)
+        val resume = currentCoroutineContext()[WorkRun]?.resuming == true
+        val prepared = if (originalCli.acpSessionId != null &&
+            acpSessionManager?.runningCommands(initial.id, originalCli.acpSessionId) == true
+        ) null else if (originalCli.agyRevision == null) originalCli else try {
+            prepareAgyWindow(session, resume)
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (conflict: MutationConflictException) {
+            throw conflict
+        } catch (e: Exception) {
+            // Only local projection/ownership failures qualify. Input, model and tool failures are not replay errors.
+            if (e !is AgyRevisionSend.Reopen && e !is IllegalArgumentException && !storageUnavailable(e)) throw e
+            null
+        }
         val input = session.state.value
-        val attempt = input.cliSession?.takeIf { it.agyRevision != null }?.acpSessionId?.let(::AgyRevisionSend)
-        try {
-            withContext(attempt ?: kotlin.coroutines.EmptyCoroutineContext) {
-                send()
-            }
-        } catch (error: Throwable) {
-            if (attempt != null && !attempt.attempted) {
-                withContext(NonCancellable) {
+        if (input != initial) throw MutationConflictException("CLI conversation changed")
+        suspend fun dispatch(attempt: AgyRevisionSend) {
+            try {
+                withContext(attempt) { send() }
+            } catch (failure: Throwable) {
+                if (!attempt.attempted && attempt.registered != null) withContext(NonCancellable) {
                     session.withPersistence {
-                        val latest = session.state.value
-                        val restored = attempt.restoreUnwritten(input, latest, session.replyMessageId.value)
-                        if (restored != null && restored != latest) {
-                            val version = conversationRepo.updateConversation(restored)
-                            session.updateState { it.copy(
-                                messageNodes = restored.messageNodes, cliSession = restored.cliSession, revision = version.revision,
-                            ) }
-                        }
+                        val current = session.state.value
+                        val restored = attempt.restoreUnwritten(input, current, session.replyMessageId.value)
+                            ?: throw MutationConflictException("CLI request changed")
+                        val replacement = cliReplacements[session]
+                        val previous = replacement?.original?.cliSession ?: input.cliSession
+                        val version = conversationRepo.updateCliSessionIfCurrent(current, previous)
+                        replacement?.pending = null
+                        session.updateState { restored.copy(revision = version) }
                     }
                 }
+                throw failure
             }
-            throw error
+        }
+        val attempt = AgyRevisionSend(originalCli.acpSessionId.orEmpty(), fresh = prepared == null, projection = prepared)
+        try {
+            dispatch(attempt)
+        } catch (failure: AgyRevisionSend.Reopen) {
+            currentCoroutineContext().ensureActive()
+            val latest = session.state.value
+            if (attempt.attempted || attempt.fresh || latest.messageNodes != input.messageNodes ||
+                latest.cliSession != input.cliSession || latest.generation != input.generation ||
+                latest.assistantId != input.assistantId || latest.workspaceCwd != input.workspaceCwd ||
+                latest.workspaceCwdScoped != input.workspaceCwdScoped
+            ) throw failure
+            dispatch(AgyRevisionSend("", fresh = true).also { it.preparedTurn = attempt.preparedTurn })
         }
     }
 
-    private suspend fun prepareAgyWindow(session: ConversationSession) {
+    private suspend fun prepareAgyWindow(session: ConversationSession, resume: Boolean): ConversationCliSession {
         val input = session.state.value
-        val cli = input.cliSession?.takeIf { it.agyRevision != null } ?: return
+        val cli = checkNotNull(input.cliSession)
         val host = cli.hostKey ?: revisionUnavailable()
         val sid = cli.acpSessionId ?: revisionUnavailable()
         val assistant = settingsStore.settingsFlow.value.getAssistantById(input.assistantId) ?: revisionUnavailable()
-        val messages = input.cliHistoryMessages()
-        val historical = messages.dropLast(1)
-        val selected = messages.limitContext(assistant.contextMessageLimit).dropLast(1)
+        val projected = turnPolicy(input).project(input).withoutProjectHistory().withoutPendingHistory()
+        val messages = projected.cliHistoryMessages()
+        val currentCount = if (resume) 0 else 1
+        val historical = messages.dropLast(currentCount)
+        val selected = messages.limitContext(assistant.contextMessageLimit).dropLast(currentCount)
         val start = historical.size - selected.size
         val window = withContext(Dispatchers.IO) { agyRevisions.window(input.id, cli) }
-        if (start == 0 && window == null) return
-        if (cli.needsHistorySeed || messages.lastOrNull()?.role != MessageRole.USER ||
+        if (window == null && cli.agyFirstNode == null && !cli.needsHistorySeed && !resume) {
+            // Before explicit send boundaries existed, two identical saved-only questions could
+            // be mistaken for the first native input. Compare the whole selected exchange once.
+            val layout = AgyHistoryEdit(projected, projected, omitLastQuestion = true)
+            withContext(Dispatchers.IO) {
+                val linux = agyRevisions.linux(input.id, cli)
+                val steps = AgyHistoryRewriter.mixedReplay(AgyProfileStore.cliDataDir(linux), sid)
+                val count = steps.count { it.explicitUser }
+                if (count > 0) {
+                    val rows = layout.nativeRows(count, false) { error("Unchanged history") }
+                    me.rerere.rikkihub.data.cli.AgyMixedHistory.verifyTurns(steps, rows)
+                } else require(historical.isEmpty())
+            }
+        }
+        if (start == 0 && window == null) return cli
+        if (cli.needsHistorySeed || !resume && messages.lastOrNull()?.role != MessageRole.USER ||
             cli.localBinding != input.cliBinding(cliHostBinding(host), sid) ||
             resolveCliWorkspace(assistant, settingsStore.settingsFlow.value).first != host
-        ) revisionUnavailable()
+        ) throw IllegalArgumentException("AGY history binding changed")
         // Stay on a verified live channel while the context limit keeps the same suffix.
         // After a cold start or a moved boundary, validate all appended pairs before projecting.
         if (window != null && cli.matchesUnsentWindow(window, historical, start) &&
             acpSessionManager?.liveChannel(input.id)?.let { it.isOpen && it.sessionId == sid } == true
-        ) return
-        val layout = AgyHistoryEdit(input, input, omitLastQuestion = true)
+        ) return cli
+        val layout = AgyHistoryEdit(projected, projected, omitLastQuestion = !resume)
         checkNotNull(acpSessionManager).retireForRevision(input.id, sid)
         var key: String? = null
         var committed = false
@@ -10462,12 +11272,8 @@ class ChatService(
                 staged.copy(agyRevisionProof = agyRevisions.replayProof(agyRevisions.linux(input.id, staged), sid))
             }
             currentCoroutineContext().ensureActive()
-            withContext(NonCancellable) {
-                if (session.state.value != input) revisionUnavailable()
-                commitCliSession(session, input, next, input.revision)
-                committed = true
-                withContext(Dispatchers.IO) { runCatching { agyRevisions.discard(input.id, checkNotNull(cli.agyRevision)) } }
-            }
+            committed = true
+            return next
         } finally {
             if (!committed) key?.let { unused ->
                 withContext(NonCancellable + Dispatchers.IO) { runCatching { agyRevisions.discard(input.id, unused) } }
@@ -10497,16 +11303,36 @@ class ChatService(
                     requireIdle(session, source.id, allowQueued = true, allowCliChoices = true)
                     if (current.generation != source.generation || current.cliSession != cli ||
                         current.messageNodes != source.messageNodes || current.assistantId != source.assistantId ||
-                        specialistApprovals.pending.value.any { it.conversationId == source.id.toString() } ||
-                        !ownsAgyHistory(current)
+                        specialistApprovals.pending.value.any { it.conversationId == source.id.toString() }
                     ) revisionUnavailable()
                     val changed = transform(current)
                     val settings = settingsStore.settingsFlow.first()
-                    val nextCli = if (sid == null) cli else {
+                    val nativeBefore = current.withoutPendingHistory()
+                    val nativeAfter = changed.withoutPendingHistory()
+                    val nextCli = if (sid == null || nativeBefore.currentMessages == nativeAfter.currentMessages) cli else try {
+                        if (!ownsAgyHistory(current)) throw IllegalStateException("Origin unavailable")
                         val host = cli.hostKey ?: revisionUnavailable()
                         val policy = ContextJournal.cliPolicy(source.id, cli.agentId)
-                        val original = policy.project(current).withoutProjectHistory()
-                        val projected = policy.project(changed).withoutProjectHistory()
+                        val original = policy.project(nativeBefore).withoutProjectHistory()
+                        val projected = policy.project(nativeAfter).withoutProjectHistory()
+                        val oldById = original.messageNodes.associateBy { it.id }
+                        val switched = projected.messageNodes.filter { node ->
+                            oldById[node.id]?.currentMessage?.id != node.currentMessage.id &&
+                                node.currentMessage.parts.any { it.agyFileUrl != null }
+                        }.mapTo(hashSetOf()) { it.id }
+                        suspend fun comparable(chat: Conversation): Conversation {
+                            if (switched.isEmpty()) return chat
+                            return chat.copy(messageNodes = chat.messageNodes.map { node ->
+                                if (node.id !in switched) return@map node
+                                val message = node.currentMessage
+                                if (message.parts.none { it.agyFileUrl != null && it.agyFileDigest == null }) return@map node
+                                val measured = readAgyAttachments(chat, message)
+                                val normalized = message.copy(parts = message.parts.mapIndexed { index, part ->
+                                    if (part.agyFileDigest == null) measured[index] else part
+                                })
+                                node.copy(messages = node.messages.map { if (it.id == message.id) normalized else it })
+                            })
+                        }
                         val window = if (cli.agyRevision == null) null else withContext(Dispatchers.IO) {
                             agyRevisions.window(current.id, cli)
                         }
@@ -10515,15 +11341,19 @@ class ChatService(
                         val unsent = !cli.needsHistorySeed && previous.lastOrNull()?.role == MessageRole.USER &&
                             (cli.historyFingerprint == CliPrompts.historyFingerprint(prior) ||
                                 window != null && cli.matchesUnsentWindow(window, prior))
-                        val layout = AgyHistoryEdit(original, projected, unsent)
+                        val layout = AgyHistoryEdit(comparable(original), comparable(projected), unsent)
+                        require(layout.sameLayout)
+                        require(original.currentMessages.filter { it.isContextCheckpoint } ==
+                            projected.currentMessages.filter { it.isContextCheckpoint } || revokeAffectedCheckpoints)
                         val removedCheckpoint = current.messageNodes.count { it.currentMessage.isContextCheckpoint } !=
                             changed.messageNodes.count { it.currentMessage.isContextCheckpoint }
                         val selected = layout.selected
                         // A selection covered by an active checkpoint needs the same explicit revocation as editing.
-                        if (layout.changedBehindCheckpoint) revisionUnavailable()
+                        require(!layout.changedBehindCheckpoint || !layout.changedBody)
                         val fingerprint = CliPrompts.historyFingerprint(selected)
+                        val firstRevision = cli.agyRevision == null && !layout.changedBehindCheckpoint
                         val needsWrite = removedCheckpoint || layout.changedBody ||
-                            layout.changedVersion && (cli.agyRevision == null || cli.needsHistorySeed)
+                            layout.changedVersion && (firstRevision || cli.needsHistorySeed)
                         var proof = cli.agyRevisionProof
                         if (needsWrite) {
                             val manager = acpSessionManager ?: revisionUnavailable()
@@ -10562,22 +11392,44 @@ class ChatService(
                             lastProtection = null,
                             lastPromptTokens = null,
                         )
+                    } catch (cancel: CancellationException) {
+                        throw cancel
+                    } catch (covered: AgyHistoryRewriter.CoveredBySummary) {
+                        if (deletedMessageIds.isEmpty()) throw covered
+                        cli.rebuildHistory()
+                    } catch (failure: Exception) {
+                        // A local edit remains authoritative even if the old native projection cannot be reused.
+                        Log.i(TAG, "Saved AGY history will be reprojected: ${failure.javaClass.simpleName}")
+                        cli.rebuildHistory()
                     }
                     currentCoroutineContext().ensureActive()
                     val latest = session.state.value
                     requireIdle(session, source.id, allowQueued = true, allowCliChoices = true)
                     if (latest != current) revisionUnavailable()
-                    val next = changed.copy(cliSession = nextCli).fillModelSnapshots(settings)
+                    val selectedIds = changed.messageNodes.mapTo(hashSetOf()) { it.id.toString() }
+                    val owners = cli.agyQuestionByAnswer.filterKeys { it in selectedIds }.toMutableMap()
+                    val sequence = current.messageNodes.withoutLocalCommands()
+                    for ((position, answer) in sequence.withIndex()) {
+                        if (answer.role != MessageRole.ASSISTANT) continue
+                        val question = sequence.getOrNull(position - 1) ?: continue
+                        if (question.role == MessageRole.USER && !question.currentMessage.isContextCheckpoint &&
+                            question.id.toString() !in selectedIds && answer.id.toString() in selectedIds
+                        ) owners.putIfAbsent(answer.id.toString(), question.id.toString())
+                    }
+                    val next = changed.copy(cliSession = nextCli.copy(agyQuestionByAnswer = owners)).fillModelSnapshots(settings)
                     withContext(NonCancellable) {
-                        val version = conversationRepo.updateConversation(next, deletedMessageIds)
+                        val retention = if (deletedMessageIds.isEmpty()) emptyList() else {
+                            conversationRepo.retentionForReleasedFiles(current.id,
+                                current.localFileUrls() - next.localFileUrls(), "AGY_MESSAGE_DELETE")
+                        }
+                        val version = conversationRepo.updateConversation(next, deletedMessageIds, retention)
                         committed = true
                         synchronized(session) {
                             invalidateOverflowRetryLocked(session)
                             session.updateState { it.copy(messageNodes = next.messageNodes, cliSession = next.cliSession, revision = version.revision) }
                         }
-                        if (staged != null && cli.agyRevision != null) withContext(Dispatchers.IO) {
-                            runCatching { agyRevisions.discard(source.id, cli.agyRevision) }
-                        }
+                        ContextJournal.followAgySelection(current, next)
+                        if (cli.agyRevision != null || staged != null) pruneAgyHistory(next)
                     }
                 }
             }
@@ -10597,7 +11449,6 @@ class ChatService(
             }
             synchronized(session) {
                 session.pendingCliChoices--
-                if (!committed && session.messageQueue.state.value.messages.isNotEmpty()) session.messageQueue.pause()
                 if (session.pendingCliChoices == 0) dispatchNextQueuedMessage(source.id)
             }
         }
@@ -10613,36 +11464,63 @@ class ChatService(
         expectedNodeId: Uuid? = null,
         expectedAgySessionId: String? = null,
         expectedAffectedCheckpoints: List<Uuid>? = null,
+        expectedSummary: String? = null,
     ) {
         if (editedParts.isEmptyInputMessage()) return
         if (sessions[conversationId]?.qubaguProgress?.value?.messageId == messageId) skipActiveQubaguRefine(conversationId)
         val currentConversation = getConversationFlow(conversationId).value
         val originalNode = currentConversation.getMessageNodeByMessageId(messageId)
         val nativeEdit = usesAgyRevision(currentConversation) && originalNode?.currentMessage?.isContextCheckpoint != true
-        if (expectedNodeId != null && (!nativeEdit || originalNode?.id != expectedNodeId ||
-                currentConversation.cliSession?.acpSessionId != expectedAgySessionId)
+        if (expectedNodeId != null && (!usesAgyRevision(currentConversation) || originalNode?.id != expectedNodeId ||
+                currentConversation.cliSession?.acpSessionId != expectedAgySessionId &&
+                (expectedAgySessionId == null || currentConversation.cliSession?.agyPreviousSid != expectedAgySessionId))
         ) revisionUnavailable()
+        if (usesAgyRevision(currentConversation) && originalNode?.currentMessage?.isContextCheckpoint == true) {
+            if (originalNode.currentMessage.id != messageId || originalNode.currentMessage.isClearContextCheckpoint ||
+                expectedSummary != null && originalNode.currentMessage.toRawText() != expectedSummary
+            ) revisionUnavailable()
+            val body = editedParts.singleOrNull() as? UIMessagePart.Text ?: revisionUnavailable()
+            saveAgyRevision(currentConversation) { current ->
+                val summaryIndex = current.messageNodes.indexOf(originalNode)
+                val dependent = if (body.text == originalNode.currentMessage.toRawText()) current
+                    else current.markDependentSummaries(summaryIndex)
+                val updated = dependent.messageNodes.map { node ->
+                    if (node.id != originalNode.id) node else node.copy(messages = node.messages.map {
+                        if (it.id == messageId) it.copy(parts = listOf(body), cliHistoryStatus = "manual") else it
+                    })
+                }
+                current.copy(messageNodes = updated)
+            }
+            return
+        }
         if (nativeEdit) {
-            val text = (editedParts.singleOrNull() as? UIMessagePart.Text)?.text
+            val texts = editedParts.filterIsInstance<UIMessagePart.Text>()
             if (originalNode?.currentMessage?.id != messageId || originalNode.currentMessage.agyRevisionText() == null ||
-                text.isNullOrBlank() || currentConversation.isAgyLocalCommand(messageId)
+                texts.size != editedParts.size || texts.none { it.text.isNotBlank() } ||
+                texts.size != 1 && texts.size != originalNode.currentMessage.agyBodyParts().size ||
+                currentConversation.isAgyLocalCommand(messageId)
             ) revisionUnavailable()
             val removed = mutableSetOf<Uuid>()
             saveAgyRevision(currentConversation, removed, revokeAffectedCheckpoints) { current ->
                 val settings = settingsStore.settingsFlow.value
                 val assistant = settings.getAssistantById(current.assistantId) ?: revisionUnavailable()
-                val parts = listOf(UIMessagePart.Text(text))
+                val parts = texts.map { UIMessagePart.Text(it.text) }
                 val revised = if (current.cliSession?.isFreehandAgy == true) parts
                     else tavernInput.processEdit(parts, assistant, settings, activeCharacterOf(current, settings))
-                val body = (revised.singleOrNull() as? UIMessagePart.Text)?.text ?: revisionUnavailable()
-                val updated = current.editAgyText(messageId, body)
-                val affected = affectedCheckpointsForMessage(current.messageNodes, messageId)
+                val fragments = revised.filterIsInstance<UIMessagePart.Text>().map { it.text }
+                val updated = current.editAgyText(messageId, fragments.joinToString(""),
+                    fragments.takeIf { it.size > 1 }.orEmpty())
+                val affected = current.affectedByEdit(messageId, updated.getMessageNodeByMessageId(messageId)?.currentMessage)
                 if (expectedAffectedCheckpoints != null &&
                     expectedAffectedCheckpoints != affected.map { it.currentMessage.id }
                 ) revisionUnavailable()
-                if (!revokeAffectedCheckpoints && affected.isNotEmpty()) revisionUnavailable()
-                affected.forEach { checkpoint -> checkpoint.messages.mapTo(removed) { it.id } }
-                updated.copy(messageNodes = updated.messageNodes.filterNot { it.currentMessage.id in removed })
+                if (affected.isEmpty()) return@saveAgyRevision updated
+                if (revokeAffectedCheckpoints && expectedAffectedCheckpoints != null) {
+                    affected.filterNot { it.currentMessage.cliHistoryStatus == "manual" }
+                        .forEach { checkpoint -> checkpoint.messages.mapTo(removed) { it.id } }
+                }
+                val revisedChat = updated.markDependentSummaries(current.messageNodes.indexOf(originalNode))
+                revisedChat.copy(messageNodes = revisedChat.messageNodes.filterNot { it.currentMessage.id in removed })
             }
             return
         }
@@ -10677,14 +11555,20 @@ class ChatService(
      * CLI 会话不留分支：和 CLI 的编辑、重新生成一样原地换成新消息，截掉后面的回复再跑一轮。
      * 会话必须空闲；重掷、建分支、生成在同一个生成任务里做完。
      */
-    fun rerollDice(conversationId: Uuid, messageId: Uuid, siwcPermit: SiwcPermit? = null) {
+    fun rerollDice(
+        conversationId: Uuid, messageId: Uuid, siwcPermit: SiwcPermit? = null, operationId: Uuid? = null,
+        repaired: List<UIMessagePart>? = null,
+    ) {
         val session = getOrCreateSession(conversationId)
         synchronized(session) {
+            val running = activeRegenerations[conversationId]
+            if (running?.reroll == true && running.question == messageId) return
             requireIdle(session, conversationId)
             val conversation = session.state.value
             val cli = conversation.cliSession
             val messages = conversation.currentMessages
-            val index = messages.indexOfLast { it.role == MessageRole.USER && !it.isContextCheckpoint }
+            val index = messages.indexOfLast { it.role == MessageRole.USER && !it.isContextCheckpoint &&
+                (cli?.agentId != CliAgent.AGY || !conversation.isAgyLocalCommand(it.id)) }
             val message = messages.getOrNull(index)
             require(message?.id == messageId && !message.literalInput) { "Only the latest user message can be rerolled" }
             val nodeId = conversation.getMessageNodeByMessageId(messageId)?.id
@@ -10692,6 +11576,10 @@ class ChatService(
             val assistant = settings.getAssistantById(conversation.assistantId) ?: settings.getCurrentAssistant()
             val dice = DiceRecord.selected(assistant, settings, conversation.diceIds)
             check(dice.isNotEmpty()) { "No dice are selected for this conversation" }
+            if (cli?.agentId == CliAgent.AGY) {
+                activeRegenerations[conversationId] = Regeneration(conversation, messageId, emptySet(),
+                    operationId ?: Uuid.random(), messageId, reroll = true)
+            }
 
             val job = launchGenerationJob(conversationId) {
                 try {
@@ -10702,7 +11590,7 @@ class ChatService(
                         ?: settings.findModelById(assistant.chatModelId ?: settings.chatModelId) ?: Model()
                     val rolled = tavernInput.processReroll(
                         variableOverrides = ContextJournal.policy(conversationId).variables,
-                        parts = message.parts,
+                        parts = repaired ?: message.parts,
                         dice = dice,
                         assistant = assistant,
                         settings = settings,
@@ -10717,7 +11605,7 @@ class ChatService(
                     )
                     if (cli?.agentId == CliAgent.AGY) {
                         val (nodes, edited) = applyEditedMessageNodes(
-                            conversation.messageNodes, messageId, rolled.parts, isCli = true,
+                            conversation.messageNodes, messageId, rolled.parts, isCli = false,
                             dice = DiceRecord.of(rolled.parts).orEmpty(),
                         )
                         if (!edited) throw MutationConflictException("CLI request changed")
@@ -10754,10 +11642,11 @@ class ChatService(
                     _generationDoneFlow.emit(conversationId)
                 } catch (e: Exception) {
                     if (e is CancellationException) throw e
-                    session.messageQueue.pause()
+                    if (cli?.agentId != CliAgent.AGY) session.messageQueue.pause()
                     addError(e, conversationId, title = context.getString(R.string.error_title_regenerate_message))
                 }
             }
+            if (cli?.agentId == CliAgent.AGY) trackRegeneration(conversationId, job)
             session.setJob(job)
         }
     }
@@ -10774,7 +11663,9 @@ class ChatService(
             throw NotFoundException("Message not found")
         }
 
-        val copiedNodes = currentConversation.messageNodes
+        val forkFiles = mutableMapOf<String, String>()
+        val agy = currentConversation.cliSession?.agentId == CliAgent.AGY
+        val copiedNodes = withContext(Dispatchers.IO) { currentConversation.messageNodes
             .subList(0, targetNodeIndex + 1)
             .map { node ->
                 node.copy(
@@ -10782,12 +11673,19 @@ class ChatService(
                     messages = node.messages.map { message ->
                         message.copy(
                             parts = message.parts.map { part ->
-                                part.copyWithForkedFileUrl()
+                                if (!agy || part.agyFileUrl == null) part.copyWithForkedFileUrl(forkFiles) else {
+                                    val file = resolveSafeLocalFile(checkNotNull(part.agyFileUrl), listOf(filesManager.uploadDir()))
+                                    val actual = file?.let { runCatching { it.attachmentDigest() }.getOrNull() }
+                                    val previous = part.agyFileDigest
+                                    if (actual == null || previous != null && previous != actual) part
+                                    else part.identifiedFile(actual).copyWithForkedFileUrl(forkFiles)
+                                }
                             }
                         )
                     }
                 )
             }
+        }
 
         val existingTitles = conversationRepo.getConversationTitlesOfAssistant(currentConversation.assistantId)
         val settings = settingsStore.settingsFlow.first()
@@ -10833,14 +11731,17 @@ class ChatService(
             if (source.isAgyLocalCommand(node.currentMessage.id)) revisionUnavailable()
             val removed = mutableSetOf<Uuid>()
             saveAgyRevision(source, removed, revokeAffectedCheckpoints) { current ->
-                val affected = affectedCheckpointsForMessage(current.messageNodes, node.currentMessage.id)
+                val affected = current.affectedByEdit(node.currentMessage.id, target)
+                if (expectedAffectedCheckpoints != null && expectedAffectedCheckpoints != affected.map { it.currentMessage.id }) {
+                    revisionUnavailable()
+                }
                 if (revokeAffectedCheckpoints) {
-                    if (expectedCurrentId == null || expectedTargetId == null ||
-                        expectedAffectedCheckpoints != affected.map { it.currentMessage.id }
-                    ) revisionUnavailable()
-                    affected.forEach { checkpoint -> checkpoint.messages.mapTo(removed) { it.id } }
-                } else if (affected.isNotEmpty()) revisionUnavailable()
-                current.copy(messageNodes = current.messageNodes.mapNotNull {
+                    if (expectedCurrentId == null || expectedTargetId == null || expectedAffectedCheckpoints == null) revisionUnavailable()
+                    affected.filterNot { it.currentMessage.cliHistoryStatus == "manual" }
+                        .forEach { checkpoint -> checkpoint.messages.mapTo(removed) { it.id } }
+                }
+                val base = if (affected.isEmpty()) current else current.markDependentSummaries(current.messageNodes.indexOf(node))
+                base.copy(messageNodes = base.messageNodes.mapNotNull {
                     when {
                         it.id == nodeId -> it.copy(selectIndex = selectIndex)
                         it.currentMessage.id in removed -> null
@@ -10891,42 +11792,146 @@ class ChatService(
         dispatchNextQueuedMessage(conversationId)
     }
 
+    @kotlinx.serialization.Serializable
+    private data class DeletedRow(val index: Int, val value: MessageNode, val source: String? = null)
+
+    @kotlinx.serialization.Serializable
+    private data class DeletedAgyRows(
+        val conversation: Uuid,
+        val generation: Long,
+        val assistant: Uuid,
+        val rows: List<DeletedRow>,
+        val after: Map<Uuid, MessageNode>,
+        val order: List<Uuid>,
+        val expires: Long,
+    )
+
+    suspend fun undoAgyDeletion(conversationId: Uuid, token: Uuid) {
+        val undo = agyDeletions[token] ?: withContext(Dispatchers.IO) {
+            agyRevisions.readUndo(conversationId, token)?.let { JsonInstant.decodeFromString<DeletedAgyRows>(it) }
+        } ?: revisionUnavailable()
+        val source = getConversationFlow(conversationId).value
+        if (undo.expires < System.currentTimeMillis() || undo.conversation != conversationId ||
+            undo.generation != source.generation || undo.assistant != source.assistantId || !usesAgyRevision(source)
+        ) revisionUnavailable()
+        saveAgyRevision(source) { current ->
+            var nodes = current.messageNodes.toMutableList()
+            for ((index, old, dependencies) in undo.rows) {
+                val existing = nodes.indexOfFirst { it.id == old.id }
+                val after = undo.after[old.id]
+                val live = nodes.getOrNull(existing)
+                val position = if (existing >= 0) existing else {
+                    val next = undo.order.drop(index + 1).firstNotNullOfOrNull { id ->
+                        nodes.indexOfFirst { it.id == id }.takeIf { it >= 0 }
+                    }
+                    next ?: (undo.order.take(index).asReversed().firstNotNullOfOrNull { id ->
+                        nodes.indexOfFirst { it.id == id }.takeIf { it >= 0 }
+                    }?.plus(1) ?: 0)
+                }
+                if (dependencies != null) {
+                    if (live?.currentMessage?.id != after?.currentMessage?.id ||
+                        live?.currentMessage?.parts != after?.currentMessage?.parts ||
+                        live?.currentMessage?.cliHistoryStatus != after?.currentMessage?.cliHistoryStatus) continue
+                    val restored = if (live == null) old else live.copy(messages = live.messages.map { message ->
+                        if (message.id == old.currentMessage.id) message.copy(cliHistoryStatus = old.currentMessage.cliHistoryStatus)
+                        else message
+                    })
+                    if (live == null) nodes.add(position, restored) else nodes[position] = restored
+                    if (nodes.summarySource(position) != dependencies && !old.currentMessage.isClearContextCheckpoint) {
+                        nodes[position] = restored.copy(messages = restored.messages.map {
+                            if (it.id == restored.currentMessage.id) it.copy(cliHistoryStatus = "stale") else it
+                        })
+                    }
+                    continue
+                }
+                if (after != null && live == null) continue
+                if (live == null) nodes.add(position, old) else {
+                    val versions = live.messages.toMutableList()
+                    old.messages.forEachIndexed { i, message ->
+                        if (after?.messages?.none { it.id == message.id } == true && versions.none { it.id == message.id }) {
+                            versions.add(i.coerceAtMost(versions.size), message)
+                        }
+                    }
+                    val choose = if (after != null && live.currentMessage.id == after.currentMessage.id &&
+                        live.currentMessage.parts == after.currentMessage.parts) old.currentMessage.id else live.currentMessage.id
+                    val selected = versions.indexOfFirst { it.id == choose }.takeIf { it >= 0 }
+                        ?: versions.indexOfFirst { it.id == live.currentMessage.id }
+                    nodes[position] = live.copy(messages = versions, selectIndex = selected)
+                }
+                val restored = current.copy(messageNodes = nodes)
+                if (live?.currentMessage?.id != nodes[position].currentMessage.id &&
+                    !restored.isAgyLocalCommand(nodes[position].currentMessage.id)
+                ) nodes = restored.markDependentSummaries(position).messageNodes.toMutableList()
+            }
+            current.copy(messageNodes = nodes)
+        }
+        agyDeletions.remove(token)
+        withContext(Dispatchers.IO) { agyRevisions.removeUndo(conversationId, token, undo.expires) }
+    }
+
     suspend fun deleteMessage(
         conversationId: Uuid,
         messageId: Uuid,
         failIfMissing: Boolean = true,
         revokeAffectedCheckpoints: Boolean = false,
-    ) {
+        deleteVersion: Boolean? = null,
+        expectedSelection: Uuid? = null,
+        expectedAffectedCheckpoints: List<Uuid>? = null,
+    ): Uuid? {
         val removed = mutableSetOf(messageId)
         val flow = getConversationFlow(conversationId)
         val retire = work?.beforeMessageDeletion(conversationId)
         val source = flow.value
         val node = source.getMessageNodeByMessageId(messageId)
         val agyCli = source.cliSession
-        if (agyCli?.agyRevision != null && node != null && node.messages.size == 1) {
-            if (source.messageNodes.lastOrNull()?.id != node.id || node.role != MessageRole.USER || agyCli.needsHistorySeed) {
-                revisionUnavailable()
+        if (usesAgyRevision(source) && node != null) {
+            if (expectedSelection != null && node.currentMessage.id != expectedSelection ||
+                deleteVersion != null && deleteVersion != (node.messages.size > 1)
+            ) revisionUnavailable()
+            if (deleteVersion == null && agyCli?.agyRevision != null && node.messages.size == 1 &&
+                !node.currentMessage.isContextCheckpoint && (node.role != MessageRole.USER ||
+                    source.messageNodes.withoutLocalCommands().lastOrNull()?.id != node.id)
+            ) revisionUnavailable()
+            val remaining = node.messages.filterNot { it.id == messageId }
+            val alternative = remaining.getOrNull(node.selectIndex) ?: remaining.lastOrNull()
+            val dependencies = source.affectedByEdit(messageId, alternative)
+            if (revokeAffectedCheckpoints && expectedAffectedCheckpoints != null &&
+                dependencies.map { it.currentMessage.id } != expectedAffectedCheckpoints
+            ) revisionUnavailable()
+            val index = source.messageNodes.indexOf(node)
+            val before = source.markShellBeforeRemoval(index)
+            val selected = node.currentMessage.id == messageId
+            val base = if (selected && (dependencies.isNotEmpty() || node.currentMessage.activeCheckpoint)) before.markDependentSummaries(index) else before
+            val updated = if (node.messages.size > 1) base.afterAgyVersionDeletion(messageId) ?: revisionUnavailable()
+                else base.copy(messageNodes = base.messageNodes.filterNot { it.id == node.id })
+            val affected = if (revokeAffectedCheckpoints && selected) {
+                dependencies.filterNot { it.currentMessage.cliHistoryStatus == "manual" }.mapTo(HashSet()) { it.id }
+            } else emptySet()
+            val result = updated.copy(messageNodes = updated.messageNodes.filterNot {
+                if (it.id !in affected) return@filterNot false
+                it.messages.mapTo(removed) { message -> message.id }
+                true
+            })
+            val after = result.messageNodes.associateBy { it.id }
+            val changedRows = before.messageNodes.mapIndexedNotNull { position, original ->
+                if (original == after[original.id]) null else DeletedRow(position, original,
+                    if (original.currentMessage.isContextCheckpoint) before.messageNodes.summarySource(position) else null)
             }
-            val prior = source.activeHistory().dropLast(1)
-            if (agyCli.historyFingerprint != CliPrompts.historyFingerprint(prior)) {
-                val window = withContext(Dispatchers.IO) { agyRevisions.window(source.id, agyCli) }
-                if (window == null || !agyCli.matchesUnsentWindow(window, prior)) revisionUnavailable()
-            }
-        }
-        if (usesAgyRevision(source) && node != null && node.messages.size > 1) {
-            saveAgyRevision(source, removed, revokeAffectedCheckpoints) { current ->
-                val updated = current.afterAgyVersionDeletion(messageId) ?: revisionUnavailable()
-                val affected = if (revokeAffectedCheckpoints) {
-                    affectedCheckpointsForMessage(current.messageNodes, messageId).mapTo(HashSet()) { it.id }
-                } else emptySet()
-                updated.copy(messageNodes = updated.messageNodes.filterNot { node ->
-                    if (node.id !in affected) return@filterNot false
-                    node.messages.mapTo(removed) { it.id }
-                    true
-                })
+            saveAgyRevision(source, removed, revokeAffectedCheckpoints) { result }
+            val token = Uuid.random()
+            val undo = DeletedAgyRows(source.id, source.generation, source.assistantId, changedRows,
+                after.filterKeys { id -> changedRows.any { it.value.id == id } }, before.messageNodes.map { it.id },
+                System.currentTimeMillis() + 30_000L)
+            agyDeletions[token] = undo
+            appScope.launch(Dispatchers.IO) {
+                runCatching { agyRevisions.saveUndo(source.id, token, undo.expires, JsonInstant.encodeToString(undo)) }
+                    .onFailure { Log.w(TAG, "Keeping undo in this session", it) }
+                delay((undo.expires - System.currentTimeMillis()).coerceAtLeast(0L))
+                agyDeletions.remove(token)
+                agyRevisions.removeUndo(source.id, token, undo.expires)
             }
             retire?.invoke()
-            return
+            return token
         }
         persistConversationUpdate(conversationId, invalidateOverflow = true, deletedMessageIds = removed) { latest ->
             if (agyCli?.agyRevision != null && (latest.generation != source.generation || latest.cliSession != agyCli ||
@@ -10946,6 +11951,7 @@ class ChatService(
             })
         }
         retire?.invoke()
+        return null
     }
 
     suspend fun deleteMessage(
@@ -10987,11 +11993,13 @@ class ChatService(
         return conversation.copy(messageNodes = updatedNodes)
     }
 
-    private fun UIMessagePart.copyWithForkedFileUrl(): UIMessagePart {
+    private fun UIMessagePart.copyWithForkedFileUrl(copies: MutableMap<String, String> = mutableMapOf()): UIMessagePart {
         fun copyLocalFileIfNeeded(url: String): String {
             if (!url.startsWith("file:")) return url
-            val copied = filesManager.createChatFilesByContents(listOf(url.toUri())).firstOrNull()
-            return copied?.toString() ?: url
+            val contentKey = agyFileDigest?.let { "${this::class.simpleName}:$it:${url.substringAfterLast('.', "")}" }
+            return copies.getOrPut(contentKey ?: url) {
+                filesManager.createChatFilesByContents(listOf(url.toUri())).firstOrNull()?.toString() ?: url
+            }
         }
 
         return when (this) {
@@ -11033,6 +12041,30 @@ class ChatService(
         }
     }
 
+    private suspend fun saveQubaguChange(
+        id: Uuid, messageId: Uuid, transform: (UIMessage) -> UIMessage,
+    ) {
+        val source = getConversationFlow(id).value
+        if (!usesAgyRevision(source)) {
+            updateConversationNodeMessage(id, messageId, transform)
+            saveConversation(id, getConversationFlow(id).value)
+            return
+        }
+        val node = source.getMessageNodeByMessageId(messageId) ?: return
+        val original = node.currentMessage.takeIf { it.id == messageId } ?: return
+        val result = transform(original)
+        if (original.parts == result.parts) return
+        val next = original.copy(id = Uuid.random(), parts = result.parts.withoutMessageRecord(CompanionRevision.KEY),
+            title = null, translation = null)
+        saveAgyRevision(source) { current ->
+            val at = current.messageNodes.indexOfFirst { it.id == node.id }
+            val base = current.markDependentSummaries(at)
+            base.copy(messageNodes = base.messageNodes.map {
+                if (it.id == node.id) it.copy(messages = node.messages + next, selectIndex = node.messages.size) else it
+            })
+        }
+    }
+
     // ---- 去八股 ----
 
     /** 正在等 AI 精修结果的消息。 */
@@ -11045,13 +12077,12 @@ class ChatService(
      */
     suspend fun setQubaguApplied(conversationId: Uuid, messageId: Uuid, part: Int?, edit: Int?, applied: Boolean) {
         if (sessions[conversationId]?.qubaguProgress?.value?.messageId == messageId) skipActiveQubaguRefine(conversationId)
-        updateConversationNodeMessage(conversationId, messageId) { message ->
+        saveQubaguChange(conversationId, messageId) { message ->
             message.copy(parts = message.parts.mapIndexed { index, it ->
                 if (it !is UIMessagePart.Text || (part != null && part != index)) it
                 else it.withQubagu { _, record -> if (edit == null) record.withAllApplied(applied) else record.withApplied(edit, applied) }
             })
         }
-        saveConversation(conversationId, getConversationFlow(conversationId).value)
     }
 
     /**
@@ -11074,8 +12105,7 @@ class ChatService(
             found += record.edits.size
             part.withQubaguRecord(original, record)
         }
-        updateConversationNodeMessage(conversationId, messageId) { it.copy(parts = parts) }
-        saveConversation(conversationId, getConversationFlow(conversationId).value)
+        saveQubaguChange(conversationId, messageId) { if (it.parts == message.parts) it.copy(parts = parts) else it }
         return found
     }
 
@@ -11099,6 +12129,10 @@ class ChatService(
                 val session = getOrCreateSession(conversationId)
                 val next = qubaguRefiner.refineMessage(message, 0, settings, fallback,
                     UsageTag(UsageSource.QUBAGU, assistant?.id, conversationId), QubaguRun(session.qubaguProgress), automatic = false)
+                if (usesAgyRevision(conversation)) {
+                    saveQubaguChange(conversationId, messageId) { if (it.parts == message.parts) next else it }
+                    return
+                }
                 session.updateState { current ->
                     if (current.currentMessages != conversation.currentMessages || current.currentMessages.lastOrNull() != message) current
                     else current.updateCurrentMessages(current.currentMessages.dropLast(1) + next)
@@ -11120,14 +12154,13 @@ class ChatService(
             }.filterNotNull().toMap()
             if (refined.isEmpty()) throw failure ?: QubaguRefineException(QubaguRefineException.Reason.NOTHING_TO_REFINE)
             // 等模型的这段时间里消息可能被改过：只在没变的段上落结果
-            updateConversationNodeMessage(conversationId, messageId) { current ->
+            saveQubaguChange(conversationId, messageId) { current ->
                 current.copy(parts = current.parts.mapIndexed { index, part ->
                     val next = refined[index]
                     if (next == null || part !is UIMessagePart.Text || part != message.parts.getOrNull(index)) part
                     else part.withQubagu { _, _ -> next }
                 })
             }
-            saveConversation(conversationId, getConversationFlow(conversationId).value)
         } finally {
             _qubaguRefining.update { it - messageId }
         }
@@ -11383,9 +12416,9 @@ internal suspend fun applyCliChoices(acp: AcpSession.Channel, cli: ConversationC
     if (revised && model != null && (!acp.isOpen || !acp.reopened || acp.sessionId != cli.acpSessionId)) {
         return listOf(model)
     }
-    if (revised && model != null && (acp.modelUnconfirmed || !initial.hasModelCatalog)) {
+    if (agy && model != null && (acp.modelUnconfirmed || !initial.hasModelCatalog && !initial.matchesModel(model))) {
         change(model) {
-            restored = acp.recoverRevisedModel(model, legacy = !cli.modelId.isNullOrBlank())
+            restored = acp.confirmSelectedModel(model, legacy = !cli.modelId.isNullOrBlank())
         }
         if (failed.isNotEmpty()) return failed
     }
@@ -11405,6 +12438,7 @@ internal suspend fun applyCliChoices(acp: AcpSession.Channel, cli: ConversationC
                 wanted[option.id] = target
                 if (option.currentValue != target) change(target) { acp.setConfigOption(option.id, target) }
             }
+            category == "model" && agy && !acp.modelUnconfirmed && runtime.matchesModel(target) -> Unit
             category == "model" && runtime.models.any { it.id == target } -> {
                 if (if (agy) !runtime.matchesModel(target) else runtime.currentModelId != target) {
                     change(target) { acp.setModel(target) }
@@ -11443,13 +12477,13 @@ internal suspend fun applyCliChoices(acp: AcpSession.Channel, cli: ConversationC
         for ((id, value) in wanted) {
             if (final.configOptions.none { it.id == id && it.currentValue == value }) failed += "$id=$value"
         }
-        if (revised && model != null) {
-            if (!acp.isOpen || acp.sessionId != cli.acpSessionId || !final.matchesModel(model)) failed += model
+        if (model != null) {
+            if (!acp.isOpen || revised && acp.sessionId != cli.acpSessionId || !final.matchesModel(model)) failed += model
             if (failed.isEmpty()) currentCoroutineContext()[AgyRevisionSend]?.verifyChoices = {
                 val now = acp.runtime.value
-                check(acp.isOpen && !acp.modelUnconfirmed && now.matchesModel(model) && wanted.all { (id, value) ->
-                    now.configOptions.any { it.id == id && it.currentValue == value }
-                }) { "Antigravity 的模型配置已改变，本轮未发送。" }
+                if (!acp.isOpen || acp.modelUnconfirmed || !now.matchesModel(model) || wanted.any { (id, value) ->
+                        now.configOptions.none { it.id == id && it.currentValue == value }
+                    }) throw AgyRevisionSend.Reopen()
             }
         }
     }
@@ -11508,7 +12542,12 @@ internal fun applyMoveConversationToAssistant(
         )
     }
     if (!workspaceChanged) {
-        return if (newWorkspaceRemote) moved.copy(cliSession = null) else moved
+        return when {
+            newWorkspaceRemote -> moved.copy(cliSession = null)
+            current.cliSession?.agentId == CliAgent.AGY && current.assistantId != targetAssistantId ->
+                moved.copy(cliSession = current.cliSession.reset())
+            else -> moved
+        }
     }
     return moved.copy(
         workspaceCwd = null,
@@ -11803,17 +12842,17 @@ internal suspend fun cliPromptBlocks(
     }
 }
 
-internal fun Conversation.applyAgyBackgroundReceipt(sid: String, update: JsonObject): Conversation {
-    if (cliSession?.acpSessionId != sid || !cliSession.isFreehandAgy) return this
-    val matches = messageNodes.mapNotNull { node ->
-        val message = node.currentMessage
-        val result = AcpParts.backgroundReceipt(message, sid, update)
-        if (result === message) null else node to result
+internal fun Conversation.applyAgyBackgroundReceipt(sid: String, update: JsonObject?, channel: String? = null): Conversation {
+    var changed = false
+    val nodes = messageNodes.map { node ->
+        val versions = node.messages.map { message ->
+            val next = if (update == null) AcpParts.disconnected(message, sid, channel) else AcpParts.backgroundReceipt(message, sid, update, channel)
+            if (next !== message) changed = true
+            next
+        }
+        if (versions == node.messages) node else node.copy(messages = versions)
     }
-    val (node, result) = matches.singleOrNull() ?: return this
-    return copy(messageNodes = messageNodes.map {
-        if (it !== node) it else node.copy(messages = node.messages.map { old -> if (old.id == result.id) result else old })
-    })
+    return if (changed) copy(messageNodes = nodes) else this
 }
 
 internal fun Conversation.hasStaleCliState(): Boolean =

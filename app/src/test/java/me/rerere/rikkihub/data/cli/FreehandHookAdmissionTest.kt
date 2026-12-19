@@ -153,7 +153,8 @@ class FreehandHookAdmissionTest {
         assertFalse(cold.hasFreehandOrigin(id, "other", "binding", "test"))
         assertFalse(cold.hasFreehandOrigin(id, "sid", "other", "test"))
         assertFalse(cold.hasFreehandOrigin(id, "sid", "binding", "other"))
-        cold.profileDir(id.toString()).resolve(".freehand-origin").writeText("truncated")
+        cold.profileDir(id.toString()).listFiles()!!.single { it.name.startsWith(".freehand-origin-") }
+            .writeText("truncated")
         assertFalse(cold.hasFreehandOrigin(id, "sid", "binding", "test"))
     }
 

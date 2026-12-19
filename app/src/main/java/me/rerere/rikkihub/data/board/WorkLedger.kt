@@ -155,6 +155,53 @@ class WorkLedger(private val db: AppDatabase) {
         true
     }
 
+    internal suspend fun redirect(
+        task: WorkTask, recipient: Recipient, dispatch: Spec, operation: String,
+    ): Boolean = db.withTransaction {
+        val current = dao.get(task.id) ?: return@withTransaction false
+        val redirectKey = key("redirect", operation)
+        val destination = key(dispatch.conversationId, dispatch.role, dispatch.anchor, task.attempt.toString(), task.revision.toString())
+        dao.operation(task.id, redirectKey)?.let { return@withTransaction it.parametersHash == destination }
+        if (task.revision != current.revision || current.attempt != task.attempt) return@withTransaction false
+        val batch = inbox(current)
+        if (current.diagnose(batch + dao.pending(task.id), dao.operations(task.id))?.next != WorkDiagnosis.Next.REDIRECT) return@withTransaction false
+        val chat = db.conversationDao().getLightConversationsByIds(listOf(dispatch.conversationId)).singleOrNull()
+            ?: return@withTransaction false
+        if (recipient != Recipient(chat.assistantId, chat.generation, chat.revision)) return@withTransaction false
+        val receiver = accept(dispatch, operation, parent = null, wait = false, start = false)
+            ?: return@withTransaction false
+        current.draftId?.let { id ->
+            val draft = checkNotNull(dao.version(id))
+            archive.publish(draft.copy(taskId = null), "DOCUMENT")
+            if (draft.conversationId != receiver.conversationId) dao.insert(WorkReference(receiver.conversationId, id))
+        }
+        for (event in batch + dao.pending(task.id)) {
+            if (event.sentAt != null || event.receivedAt != null || event.stage !in setOf(WorkStage.PENDING, WorkStage.FAILED)) continue
+            if (receiver.conversationId != current.conversationId && event.versionId != null) {
+                val version = dao.version(event.versionId)
+                if (version?.kind == "DOCUMENT") dao.insert(WorkReference(receiver.conversationId, version.id))
+            }
+            dao.update(event.copy(targetId = receiver.id, stage = WorkStage.PENDING, attempt = null,
+                goalRevision = receiver.goalRevision, error = null, coverage = WorkCoverage.UNKNOWN,
+                updatedAt = System.currentTimeMillis()))
+        }
+        // A child keeps its original task and lease. The recipient inherits only unfulfilled waits.
+        val waiting = current.waitIds.filter { id ->
+            val member = dao.get(id) ?: return@filter false
+            dao.delivery(resultKey(member, current)) == null
+        }
+        val remaining = if (current.waitAny && waiting.size < current.waitIds.size) emptyList() else waiting
+        if (remaining.isNotEmpty() || current.questionId != null) {
+            change(receiver.copy(waitIds = remaining, waitAny = current.waitAny && remaining.isNotEmpty(),
+                questionId = current.questionId))
+        }
+        change(current.copy(status = WorkStatus.STOPPED, draftId = null, resultId = current.draftId,
+            error = null, waitIds = emptyList(), waitAny = false, questionId = null))
+        dao.insert(WorkOperation(task.id, redirectKey, task.attempt, "REDIRECT", destination, receiver.id,
+            WorkStage.PROCESSED, System.currentTimeMillis()))
+        true
+    }
+
     suspend fun forgetConversation(id: String, deleteVersions: Boolean = false) =
         archive.forget(id, deleteVersions)
 
@@ -225,6 +272,7 @@ class WorkLedger(private val db: AppDatabase) {
     suspend fun claim(id: String): WorkTask? = db.withTransaction {
         val task = dao.get(id)?.takeIf { it.status == WorkStatus.QUEUED } ?: return@withTransaction null
         val active = startSegment(task)
+        if (dao.operations(task.id).any { it.attempt == active.attempt && it.name == "RESUME_TEXT" }) return@withTransaction active
         for (event in dao.pending(task.id)) {
             dao.update(event.copy(stage = WorkStage.CLAIMED, attempt = active.attempt, updatedAt = active.updatedAt))
         }
@@ -280,6 +328,35 @@ class WorkLedger(private val db: AppDatabase) {
         val attempt = checkNotNull(dao.attempt(task.id, task.attempt))
         dao.update(attempt.copy(tokens = tokens, cost = cost))
         true
+    }
+
+    internal suspend fun resumeText(
+        task: WorkTask, draftId: String, fragmentId: String, offset: Int, operationId: String,
+    ): Boolean {
+        val draft = dao.version(draftId) ?: return false
+        val fragment = dao.version(fragmentId) ?: return false
+        if (draft.taskId != task.id || fragment.taskId != task.id || fragment.kind != "DOCUMENT" ||
+            fragment.label != "未合并的续写片段" || task.role != "main" || !task.backend.startsWith("AGY")
+        ) return false
+        val suffix = archive.text(fragmentId)
+        require(offset in 0..suffix.length && suffix.getOrNull(offset)?.isLowSurrogate() != true)
+        val text = archive.text(draftId) + suffix.substring(offset)
+        return db.withTransaction {
+            val current = dao.get(task.id) ?: return@withTransaction false
+            val op = key("resume-text", operationId)
+            val params = key(draftId, fragmentId, offset.toString())
+            dao.operation(task.id, op)?.let { return@withTransaction it.parametersHash == params }
+            if (task.revision != current.revision || current.attempt != task.attempt || current.draftId != draftId ||
+                current.status !in setOf(WorkStatus.FAILED, WorkStatus.INTERRUPTED, WorkStatus.STOPPED, WorkStatus.UNKNOWN)
+            ) return@withTransaction false
+            val piece = dao.operations(task.id).lastOrNull { it.name == "CONTINUATION" }
+            if (piece != null && (piece.attempt != current.attempt || piece.scope != fragmentId)) return@withTransaction false
+            val joined = archive.publish(archive.stage(current.conversationId, current.id, current.label, text), "DOCUMENT")
+            dao.insert(WorkOperation(task.id, op, task.attempt + 1, "RESUME_TEXT", params, joined.id,
+                WorkStage.PROCESSED, System.currentTimeMillis()))
+            change(current.copy(status = WorkStatus.QUEUED, error = null, resumeStatus = null, pauseRequested = false))
+            true
+        }
     }
 
     suspend fun checkpoint(
@@ -475,8 +552,8 @@ class WorkLedger(private val db: AppDatabase) {
         key("result", member.id, member.attempt.toString(), recipient.id)
 
     private suspend fun notifyWaiters(member: WorkTask) {
-        for (task in dao.unfinished(member.conversationId)) {
-            if (task.status == WorkStatus.SLEEPING && member.id in task.waitIds) evaluate(task)
+        for (task in dao.waitingFor(member.id)) {
+            if (member.id in task.waitIds) evaluate(task)
         }
     }
 
@@ -485,7 +562,8 @@ class WorkLedger(private val db: AppDatabase) {
     private suspend fun evaluate(task: WorkTask, manual: Boolean = false): WorkTask {
         val pending = dao.pending(task.id)
         val requested = pending.any { it.wake }
-        val members = task.waitIds.map { checkNotNull(dao.get(it)) }
+        val members = task.waitIds.mapNotNull { dao.get(it) }
+        if (!manual && members.size != task.waitIds.size && !requested) return task
         val selected = task.selectResults(members, manual)
         val ready = selected != null && task.questionId == null
         var newResult = false
@@ -530,11 +608,24 @@ class WorkLedger(private val db: AppDatabase) {
                 return@withTransaction it.takeIf { it.requestHash == requestHash }
             }
             val source = sender?.let { running(it) }
-            val recipient = dao.get(target.id)
-            if (recipient == null || recipient.attempt != target.attempt || recipient.status.terminal ||
+            val original = dao.get(target.id)
+            val replyTo = if (kind == WorkKind.REPLY && questionId != null) dao.delivery(questionId) else null
+            var recipient = original
+            if (source != null && original != null && replyTo?.senderId == original.id && replyTo.targetId == source.id &&
+                canSend(source, original.copy(questionId = questionId), kind, questionId)
+            ) {
+                while (recipient?.status == WorkStatus.STOPPED) {
+                    val forward = dao.operations(recipient.id).lastOrNull {
+                        it.name == "REDIRECT" && it.stage == WorkStage.PROCESSED
+                    } ?: break
+                    recipient = dao.get(forward.scope)
+                }
+            }
+            val redirected = recipient != null && recipient.id != original?.id
+            if (recipient == null || original?.attempt != target.attempt || recipient.status.terminal ||
                 recipient.status == WorkStatus.STOPPING || sender != null && source == null ||
                 sender == null && recipient.revision != target.revision ||
-                !canSend(source, recipient, kind, questionId)
+                (if (redirected) recipient.questionId != questionId else !canSend(source, recipient, kind, questionId))
             ) {
                 archive.discard(staged)
                 return@withTransaction null
@@ -542,7 +633,9 @@ class WorkLedger(private val db: AppDatabase) {
             val goal = if (kind == WorkKind.INSTRUCTION) recipient.goalRevision + 1 else recipient.goalRevision
             val letter = WorkDelivery(
                 id = eventId, senderId = source?.id, targetId = recipient.id, kind = kind,
-                versionId = archive.publish(staged, "MESSAGE").id, createdAt = System.currentTimeMillis(),
+                versionId = archive.publish(if (redirected) staged.copy(
+                    conversationId = recipient.conversationId, taskId = recipient.id) else staged, "MESSAGE").id,
+                createdAt = System.currentTimeMillis(),
                 goalRevision = goal, questionId = questionId, requestHash = requestHash,
                 wake = wake || kind != WorkKind.MESSAGE,
             )
@@ -724,7 +817,9 @@ class WorkLedger(private val db: AppDatabase) {
 
     // A local observation has no send/ack window. Store only the existing log reference.
     internal suspend fun linkRecord(task: WorkTask, name: String, recordId: String) = db.withTransaction {
-        running(task) ?: return@withTransaction
+        if (name == "CONTINUATION") {
+            if (dao.get(task.id)?.attempt != task.attempt) return@withTransaction
+        } else running(task) ?: return@withTransaction
         val id = key(name, task.attempt.toString(), recordId)
         if (dao.operation(task.id, id) == null) {
             dao.insert(WorkOperation(
@@ -780,6 +875,24 @@ class WorkLedger(private val db: AppDatabase) {
         true
     }
 
+    internal suspend fun recoverAgyReply(id: String, attempt: Int, sid: String, conversationId: String) {
+        val task = dao.get(id) ?: return
+        if (task.attempt != attempt || task.conversationId != conversationId || task.role != "main" ||
+            task.status !in setOf(WorkStatus.INTERRUPTED, WorkStatus.UNKNOWN) || task.resumeStatus != WorkStatus.RUNNING ||
+            dao.operations(id).any { it.stage == WorkStage.UNKNOWN || it.stage == WorkStage.SENT }) return
+        val prior = dao.attempt(id, attempt)?.takeIf { it.sessionId == sid } ?: return
+        val batch = inbox(task)
+        if (batch.any { it.sentAt == null || it.stage !in setOf(WorkStage.UNKNOWN, WorkStage.PROCESSED) }) return
+        val now = System.currentTimeMillis()
+        for (event in batch) {
+            if (event.stage == WorkStage.PROCESSED) continue
+            dao.update(event.copy(stage = WorkStage.PROCESSED, receivedAt = event.receivedAt ?: now,
+                awakenedAt = event.awakenedAt ?: now, processedAt = now, updatedAt = now, error = null))
+        }
+        val active = change(task.copy(status = WorkStatus.RUNNING, lease = prior.lease, resumeStatus = null, error = null))
+        finishSegment(active, null)
+    }
+
     suspend fun freezeOnStart() = db.withTransaction {
         freezeOpen(dao.active(), "PROCESS_INTERRUPTED")
     }
@@ -800,6 +913,23 @@ class WorkLedger(private val db: AppDatabase) {
 
     internal suspend fun invalidateHistory(task: WorkTask) {
         val reason = "原派发消息已编辑、删除或不在当前分支。成果保留，未投递。"
+        if (task.role == "main" && task.backend.startsWith("AGY")) {
+            if (task.status == WorkStatus.UNKNOWN) return
+            val inFlight = task.lease != null
+            val sent = inFlight && interruptDeliveries(task, reason, unknown = true)
+            val uncertain = inFlight && uncertainOperations(task)
+            val waiting = task.waitIds.isNotEmpty() || task.questionId != null
+            val status = when {
+                sent || uncertain -> WorkStatus.UNKNOWN
+                task.status == WorkStatus.PAUSED || task.status == WorkStatus.INTERRUPTED -> task.status
+                waiting -> WorkStatus.SLEEPING
+                else -> WorkStatus.FAILED
+            }
+            if (inFlight) closeSegment(task, status, reason)
+            val updated = change(task.copy(status = status, lease = null, error = reason))
+            if (status == WorkStatus.SLEEPING) evaluate(updated)
+            return
+        }
         if (task.lease != null) {
             interruptDeliveries(task, reason, unknown = true)
             uncertainOperations(task)

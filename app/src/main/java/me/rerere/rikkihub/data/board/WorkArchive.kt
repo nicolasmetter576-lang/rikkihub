@@ -95,7 +95,14 @@ internal class WorkArchive(private val db: AppDatabase) {
         if (tasks.isEmpty()) return emptySet()
         val anchors = deleted.mapTo(hashSetOf()) { it.toString() }
         val children = tasks.values.groupBy { it.parentId }
-        val queue = ArrayDeque(children[null].orEmpty().filter { it.role == "main" && it.anchor in anchors })
+        val anchored = children[null].orEmpty().filter { it.role == "main" && it.anchor in anchors }
+        val retained = anchored.filterTo(mutableSetOf()) {
+            it.backend.startsWith("AGY") && (it.draftId != null || it.waitIds.isNotEmpty() ||
+                it.questionId != null || dao.pending(it.id).isNotEmpty() ||
+                dao.operations(it.id).any { record -> record.name == "REDIRECT" && record.stage == WorkStage.PROCESSED } ||
+                dao.inbox(it.id, it.attempt).any { event -> event.receivedAt == null && event.stage != WorkStage.PROCESSED })
+        }
+        val queue = ArrayDeque(anchored.filterNot { it in retained })
         val removed = mutableSetOf<String>()
         while (queue.isNotEmpty()) {
             val task = queue.removeFirst()
@@ -104,7 +111,7 @@ internal class WorkArchive(private val db: AppDatabase) {
         }
         for (id in removed) dao.deleteTask(id)
 
-        val invalidated = mutableSetOf<WorkTask>()
+        val invalidated = retained
         val ids = anchors.map { "\"id\":\"$it\"" }
         for (version in dao.ownedVersions(conversationId)) {
             if (version.kind == "DOCUMENT") continue

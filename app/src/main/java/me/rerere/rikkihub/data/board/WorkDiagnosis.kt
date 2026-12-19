@@ -14,7 +14,7 @@ internal data class WorkDiagnosis(
 ) {
     enum class Fact { EXECUTION, SAVE, FILE, UNSENT, RECEIPT, WAKE, PROCESSING, INTERRUPTED, UNCONFIRMED, OPERATION }
     enum class Cause { TARGET, ACCESS, INPUT, LIMIT, STORAGE, CONNECTIVITY, SERVER, RATE, PROCESS, TIMEOUT, HANDOFF, UNKNOWN }
-    enum class Next { PUBLISH, KEEP, DELIVER, CONTINUE, RESTART, VERIFY, APPROVAL, WAIT, RESUME }
+    enum class Next { PUBLISH, KEEP, REDIRECT, DELIVER, CONTINUE, RESTART, VERIFY, APPROVAL, WAIT, RESUME }
 }
 
 // Providers and tools can include URLs, credentials and the entire prompt in an exception.
@@ -102,6 +102,9 @@ internal fun WorkTask.diagnose(
                 (waitIds.isNotEmpty() || questionId != null) -> WorkDiagnosis.Next.WAIT
             else -> WorkDiagnosis.Next.RESUME
         }
+        role == "main" && backend.startsWith("AGY") && cause == WorkDiagnosis.Cause.TARGET &&
+            (fact == WorkDiagnosis.Fact.UNSENT || event == null && (draftId != null ||
+                deliveries.any { it.targetId == id && it.stage == WorkStage.PENDING })) -> WorkDiagnosis.Next.REDIRECT
         fact == WorkDiagnosis.Fact.UNSENT -> WorkDiagnosis.Next.DELIVER
         event?.receivedAt != null -> WorkDiagnosis.Next.CONTINUE
         else -> WorkDiagnosis.Next.RESTART

@@ -228,7 +228,10 @@ class AcpRevisedSessionTest {
         app.cancelAndJoin()
         assertTrue(app.isCancelled)
         assertFalse(applyCliChoices(channel, selection.copy(acpSessionId = "another")).isEmpty())
-        assertFalse(applyCliChoices(channel, selection.copy(agyRevision = null)).isEmpty())
+        val independent = scope.async { applyCliChoices(channel, selection.copy(agyRevision = null)) }
+        val model = agent.configCall("model", "chosen")
+        agent.reply(model.getValue("id"), buildJsonObject { put("configOptions", choices("chosen")) })
+        assertTrue(withTimeout(5_000L) { independent.await() }.isEmpty())
         agent.notifyOptions(choices("other"))
         withTimeout(5_000L) { channel.runtime.first { it.effectiveModelId == "other" } }
         assertFalse(applyCliChoices(channel, selection).isEmpty())

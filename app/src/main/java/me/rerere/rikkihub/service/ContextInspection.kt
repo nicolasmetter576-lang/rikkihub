@@ -49,22 +49,43 @@ internal data class ContextPolicy(
         if (variables.isNotEmpty()) append("\n\n").append(variables)
     })
 
+    internal fun selectedExclusions(conversation: Conversation): ContextPolicy {
+        if (conversation.cliSession?.agentId != me.rerere.rikkihub.data.cli.CliAgent.AGY || excluded.isEmpty()) return this
+        val current = excluded.toMutableSet()
+        for (node in conversation.messageNodes) {
+            if (node.messages.any { it.id.toString() in excluded }) {
+                for (message in node.messages) current.remove(message.id.toString())
+                current.add(node.currentMessage.id.toString())
+            }
+        }
+        return if (excluded == current) this else copy(excluded = current)
+    }
+
     fun project(conversation: Conversation): Conversation {
-        if (excluded.isEmpty() && corrections.isEmpty() && invalidated.isEmpty() && temporary.keys.none { it.startsWith("message/") }) return conversation
+        if (excluded.isEmpty() && corrections.isEmpty() && invalidated.isEmpty() &&
+            temporary.keys.none { it.startsWith("message/") } && conversation.messageNodes.none {
+                it.currentMessage.isContextCheckpoint && it.currentMessage.cliHistoryStatus == "stale"
+            }
+        ) return conversation
         val history = conversation.messageNodes
-        fun local(index: Int): Boolean = history.getOrNull(index)?.currentMessage?.parts?.let { parts ->
-            parts.isNotEmpty() && parts.all(AcpParts::isLocalCommand)
-        } == true
+        fun local(index: Int): Boolean {
+            val node = history.getOrNull(index) ?: return false
+            return AcpParts.isLocalRecord(node.currentMessage, history.getOrNull(index + 1)?.currentMessage)
+        }
         val nodes = history.mapIndexedNotNull { index, node ->
             val message = node.currentMessage
+            if (message.isContextCheckpoint && message.cliHistoryStatus == "stale") return@mapIndexedNotNull null
             if (message.isClearContextCheckpoint) return@mapIndexedNotNull node
             val id = message.id.toString()
             val paired = when {
-                local(index) -> index - 1
+                !local(index) -> null
                 message.role == MessageRole.USER && local(index + 1) -> index + 1
-                else -> null
+                history.getOrNull(index - 1)?.role == MessageRole.USER && local(index - 1) -> index - 1
+                else -> index
             }
             if (id in excluded || id in invalidated ||
+                conversation.cliSession?.agentId == me.rerere.rikkihub.data.cli.CliAgent.AGY &&
+                excluded.isNotEmpty() && node.messages.any { it.id.toString() in excluded } ||
                 paired != null && history.getOrNull(paired)?.currentMessage?.id?.toString() in excluded
             ) return@mapIndexedNotNull null
             if (paired != null) return@mapIndexedNotNull node

@@ -12,26 +12,18 @@ import me.rerere.rikkihub.data.cli.ConversationCliSession
 import me.rerere.rikkihub.data.model.Conversation
 import me.rerere.rikkihub.data.model.MessageNode
 
-internal fun List<MessageNode>.withoutLocalCommands(): List<MessageNode> {
-    fun isShell(index: Int): Boolean {
-        val parts = getOrNull(index)?.currentMessage?.parts ?: return false
-        return parts.isNotEmpty() && parts.all(AcpParts::isLocalCommand)
-    }
-    return filterIndexed { index, node ->
-        !isShell(index) && !(node.currentMessage.role == MessageRole.USER && isShell(index + 1))
-    }
-}
+internal fun List<MessageNode>.withoutLocalCommands(): List<MessageNode> =
+    filterIndexed { index, node -> !AcpParts.isLocalRecord(node.currentMessage, getOrNull(index + 1)?.currentMessage) }
 
 internal fun Conversation.cliHistoryMessages(): List<UIMessage> =
     when {
         cliSession?.agentId != CliAgent.AGY -> currentMessages
-        cliSession.agyRevision == null -> activeHistory()
         else -> copy(messageNodes = messageNodes.withoutLocalCommands()).activeHistory()
     }
 
 /** The last complete exchange stays verbatim. Local terminal cards do not count as an agy turn. */
 internal fun Conversation.cliSummaryRange(): List<MessageNode> {
-    val first = messageNodes.indexOfLast { it.currentMessage.isContextCheckpoint } + 1
+    val first = messageNodes.indexOfLast { it.currentMessage.activeCheckpoint } + 1
     var start = -1
     var lastComplete = -1
     var priorComplete = -1
@@ -78,10 +70,10 @@ internal data class CliCompaction(
     val native: Boolean,
     val operationId: String,
     val allowMultiple: Boolean,
-    val hasFollowUp: Boolean,
+    val followUpId: kotlin.uuid.Uuid?,
     val projected: Conversation = original,
 ) {
-    val previous = projected.messageNodes.lastOrNull { it.currentMessage.isContextCheckpoint }
+    val previous = projected.messageNodes.lastOrNull { it.currentMessage.activeCheckpoint }
     val priorSummary = previous?.currentMessage?.takeUnless { it.isClearContextCheckpoint }?.toText()
     val input = projected.copy(cliSession = target.cli)
 

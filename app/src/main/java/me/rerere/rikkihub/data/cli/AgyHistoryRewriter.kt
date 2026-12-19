@@ -23,6 +23,7 @@ internal object AgyHistoryRewriter {
         val textParts: List<String> = emptyList(),
         val originalTextParts: List<String> = emptyList(),
         val earlierChange: Entry? = null,
+        val historyCopy: String? = null,
     ) {
         val changed get() = before != after || earlier != null || interrupted != stoppedAfter
     }
@@ -47,6 +48,7 @@ internal object AgyHistoryRewriter {
         start: Int = 0,
         revoke: Boolean = false,
         conversationId: Uuid? = null,
+        keepTurns: Int? = null,
     ): Int {
         require(history.isNotEmpty() && history.size % 2 == 0 && start in 0..history.size)
         history.forEachIndexed { i, entry -> require(entry.assistant == (i % 2 == 1)) }
@@ -54,7 +56,9 @@ internal object AgyHistoryRewriter {
             val db = copy.db
             db.beginTransaction()
             val removed = try {
-                val result = AgyMixedHistory.rewrite(copy, history, start, revoke, conversationId)
+                val result = if (keepTurns == null) {
+                    AgyMixedHistory.rewrite(copy, history, start, revoke, conversationId)
+                } else AgyMixedHistory.truncate(copy, history, keepTurns)
                 db.setTransactionSuccessful()
                 result
             } finally {
@@ -114,7 +118,7 @@ internal object AgyHistoryRewriter {
         fun steps(physical: Int? = null): List<Step> {
             val total = rowCount("steps")
             val size = physical ?: total
-            require(size in 1..total)
+            require(size in 0..total)
             val rows = logs.rows(size)
             return db.rawQuery(
                 "SELECT idx,step_type,length(step_payload) FROM steps ORDER BY idx LIMIT ?",

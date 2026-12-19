@@ -240,6 +240,21 @@ function TaskDetail({ work, task, view }: {
   const diagnosis = data?.diagnosis?.attempt === task.attempt && data.diagnosis.revision === task.revision
     ? data.diagnosis : undefined;
   const retry = retryLabel(task, diagnosis);
+  const [redirect, setRedirect] = React.useState<WorkTask>();
+  const [joining, setJoining] = React.useState(false);
+  const [offset, setOffset] = React.useState(0);
+  const continuation = data?.operations.filter(item => item.name === "CONTINUATION").at(-1);
+  const fragmentId = continuation ? (continuation.attempt === task.attempt ? continuation.scope : undefined)
+    : data?.files.filter(file => file.label === "未合并的续写片段").at(-1)?.id;
+  const draftId = task.draftId;
+  const canJoin = !!draftId && !!fragmentId && task.role === "main" && task.backend.startsWith("AGY") &&
+    ["FAILED", "INTERRUPTED", "STOPPED", "UNKNOWN"].includes(task.status);
+  const pieces = useQuery({
+    queryKey: ["work-join", draftId, fragmentId], enabled: canJoin && joining,
+    queryFn: ({ signal }) => Promise.all([readWorkVersion(draftId!, signal), readWorkVersion(fragmentId!, signal)]),
+    retry: false, gcTime: 0,
+  });
+  React.useEffect(() => { setJoining(false); setOffset(0); }, [task.id, task.attempt, draftId, fragmentId]);
   const backend = useSettingsStore(store => store.settings?.providers
     .flatMap(provider => provider.models).find(model => model.id === task.backend));
   const related = (id: string) => {
@@ -274,6 +289,34 @@ function TaskDetail({ work, task, view }: {
     </div>
     <div className="flex flex-wrap gap-1.5">
       <Button size="sm" variant="secondary" onClick={() => view(task.inputId)}>{t("input")}</Button>
+      {canJoin && <Button size="sm" variant="outline" onClick={() => setJoining(true)}>{t("joinFragment")}</Button>}
+      {canJoin && joining && <Dialog open onOpenChange={setJoining}>
+        <DialogContent className="max-h-[85dvh] overflow-y-auto">
+          <DialogHeader>
+            <DialogTitle>{t("joinFragment")}</DialogTitle>
+            <DialogDescription>{t("joinPoint")}</DialogDescription>
+          </DialogHeader>
+          {pieces.isError && <p role="alert">{t("readFailed")}</p>}
+          {pieces.data && <>
+            <Textarea className="min-h-44" readOnly value={pieces.data[1].text} aria-label={t("joinFragment")}
+              onSelect={event => setOffset(event.currentTarget.selectionStart)} />
+            <p className="whitespace-pre-wrap break-words">{pieces.data[0].text.slice(-160)}
+              <strong>{pieces.data[1].text.slice(offset, offset + 160)}</strong></p>
+          </>}
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setJoining(false)}>{t("cancel")}</Button>
+            <Button disabled={!pieces.data || work.pending} onClick={() => void work.execute(async () => {
+              await api.post(`work/tasks/${task.id}/continue-text`, {
+                operationId: uuid(), attempt: task.attempt, revision: task.revision, draftId, fragmentId, offset,
+              }, { retry: 0, timeout: false });
+              setJoining(false);
+            })}>{t("joinContinue")}</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>}
+      {diagnosis?.next === "REDIRECT" && <Button size="sm" variant="outline" onClick={() => setRedirect(task)}>{t("forward")}</Button>}
+      {redirect && <VersionDialog work={work} id={redirect.draftId ?? redirect.inputId} redirect={redirect}
+        view={() => setRedirect(undefined)} />}
       {task.draftId && <Button size="sm" variant="secondary" onClick={() => view(task.draftId!)}>{t("draft")}</Button>}
       {task.resultId && <Button size="sm" onClick={() => view(task.resultId!)}><FileText />{t("result")}</Button>}
       {role && <Button size="sm" variant="outline" onClick={() => setContext(true)}><BookOpen />{t("context")}</Button>}
@@ -388,7 +431,7 @@ function DocumentList({ work, view }: { work: WorkController; view: (id: string)
   </div>;
 }
 
-function VersionDialog({ id, work, view }: { work: WorkController; id: string; view: (id?: string) => void }) {
+function VersionDialog({ id, work, view, redirect }: { work: WorkController; id: string; view: (id?: string) => void; redirect?: WorkTask }) {
   const { t } = useTranslation("page", { keyPrefix: "work" });
   const query = useQuery({
     queryKey: ["work-content", id], enabled: !!id,
@@ -399,7 +442,7 @@ function VersionDialog({ id, work, view }: { work: WorkController; id: string; v
   const version = data?.version;
   const document = version?.kind === "DOCUMENT";
   const settings = useSettingsStore(store => store.settings);
-  const [forward, setForward] = React.useState(false);
+  const [forward, setForward] = React.useState(!!redirect);
   const assistants = settings?.assistants.filter(item => item.enabled !== false && !isCreatorConversation(item.id)) ?? [];
   const [assistant, setAssistant] = React.useState(settings?.assistantId ?? "");
   const [filter, setFilter] = React.useState("");
@@ -412,6 +455,14 @@ function VersionDialog({ id, work, view }: { work: WorkController; id: string; v
   });
   const choices = (targets.isSuccess ? targets.data : []).filter(item =>
     (item.title + item.id).toLowerCase().includes(filter.trim().toLowerCase()));
+  const destinationId = choices.find(item => recipientKey(item) === target)?.id;
+  const anchors = useQuery({
+    queryKey: ["work-questions", target], enabled: !!redirect && !!destinationId,
+    queryFn: ({ signal }) => api.get<Record<string, string>>(`work/targets/${destinationId}/questions`, { signal, cache: "no-store" }),
+    retry: false, gcTime: 0,
+  });
+  const [anchor, setAnchor] = React.useState("");
+  React.useEffect(() => { setAnchor(""); }, [target]);
   const [draft, setDraft] = React.useState<{ label: string; text: string; previousId?: string } | null>(
     id ? null : { label: "", text: "" });
   const save = () => {
@@ -425,20 +476,26 @@ function VersionDialog({ id, work, view }: { work: WorkController; id: string; v
       view(saved.id);
     });
   };
-  const submission = React.useRef<{ target: string; companion: boolean; id: string } | null>(null);
+  const submission = React.useRef<{ target: string; companion: boolean; anchor: string; id: string } | null>(null);
   const send = (action: "reference" | "transfer", companion = false) => {
     const destination = choices.find(chat => recipientKey(chat) === target);
-    if (!destination || !document) return;
+    if (!destination || !version || (!document && !redirect)) return;
     if (action === "transfer" && !window.confirm(t("confirmSend", {
       label: destination.title || short(target), role: t(companion ? "companion" : "main"), version: version.version,
     }))) return;
     void work.execute(async () => {
-      if (submission.current?.target !== target || submission.current.companion !== companion) {
-        submission.current = { target, companion, id: uuid() };
+      if (submission.current?.target !== target || submission.current.companion !== companion || submission.current.anchor !== anchor) {
+        submission.current = { target, companion, anchor, id: uuid() };
       }
-      await api.post(`work/versions/${id}/${action}`, {
-        conversationId: destination.id, recipient: destination.recipient, companion, operationId: submission.current.id,
-      }, { retry: 0, timeout: false });
+      const operationId = submission.current.id;
+      const receiver = { conversationId: destination.id, recipient: destination.recipient, companion, operationId };
+      if (redirect) {
+        await api.post(`work/tasks/${redirect.id}/control`, {
+          action: "RETRY", operationId, attempt: redirect.attempt, revision: redirect.revision, redirect: true,
+          destination: { ...receiver, ...(anchor ? { anchor } : {}) },
+        }, { retry: 0, timeout: false });
+        view();
+      } else await api.post(`work/versions/${id}/${action}`, receiver, { retry: 0, timeout: false });
       submission.current = null;
       toast.success(t(action === "reference" ? "referenced" : "forwarded"));
     });
@@ -482,7 +539,7 @@ function VersionDialog({ id, work, view }: { work: WorkController; id: string; v
           <Button size="sm" variant="outline" onClick={() => setDraft({ label: version.label, text: data.text })}>{t("saveAs")}</Button>
           {version.previousId && <Button size="sm" variant="ghost" onClick={() => view(version.previousId!)}>{t("previous")}</Button>}
         </div>
-        {document && <details className="shrink-0 text-sm" onToggle={event => setForward(event.currentTarget.open)}>
+        {(document || redirect) && <details open={forward} className="shrink-0 text-sm" onToggle={event => setForward(event.currentTarget.open)}>
           <summary className="cursor-pointer font-medium">{t("forward")}</summary>
           <div className="mt-2 flex flex-wrap items-center gap-1.5">
             {assistants.length > 1 && <select className={cn(selectClass, "flex-1 basis-40")} value={assistant}
@@ -499,7 +556,13 @@ function VersionDialog({ id, work, view }: { work: WorkController; id: string; v
               <option value="">{t("target")}</option>
               {choices.map(chat => <option key={chat.id} value={recipientKey(chat)}>{chat.title || short(chat.id)} · {short(chat.id)}</option>)}
             </select>
-            <Button size="sm" variant="outline" disabled={!target || work.pending} onClick={() => send("reference")}>{t("reference")}</Button>
+            {redirect && anchors.data && Object.keys(anchors.data).length > 1 &&
+              <select className={cn(selectClass, "w-full")} aria-label={t("anchor")}
+                value={anchor || Object.keys(anchors.data)[0]} onChange={event => setAnchor(event.target.value)}>
+                {Object.entries(anchors.data).map(([id, text]) =>
+                  <option key={id} value={id}>{t("anchor")} · {text || short(id)}</option>)}
+              </select>}
+            {!redirect && <Button size="sm" variant="outline" disabled={!target || work.pending} onClick={() => send("reference")}>{t("reference")}</Button>}
             <Button size="sm" disabled={!target || work.pending} onClick={() => send("transfer")}><ArrowUpRight />{t("main")}</Button>
             <Button size="sm" disabled={!target || work.pending} onClick={() => send("transfer", true)}>{t("companion")}</Button>
           </div>

@@ -1843,7 +1843,7 @@ class CompanionEngine(
                     var retain = false
                     val saver = launch { finished.collect { (index, count) -> if (count > 0) saveRunning(index) } }
                     try {
-                        val failedChoices = applyCliChoices(session.channel, target.cli)
+                        val failedChoices = applyCliChoices(session.channel, target.cli.reset())
                         val problem = failedChoices.takeIf { it.isNotEmpty() }?.let { collaborationStatus.agyOptions(it.joinToString()) }
                         _modelWarnings.update { if (problem == null) it - key else it + (key to problem) }
                         if (problem != null) throw IncompleteAgyReply(problem)

@@ -49,13 +49,14 @@ private fun UIMessage.finalAgyText(): String {
     return parts.subList(boundary + 1, parts.size).filterIsInstance<UIMessagePart.Text>().joinToString("\n") { displayTextOf(it) }
 }
 
-internal fun UIMessage.agyDelivery(result: AcpPromptResult): AgyDelivery {
+internal fun UIMessage.agyDelivery(result: AcpPromptResult, verifiedModelText: Boolean = false): AgyDelivery {
     if (role != MessageRole.ASSISTANT || !result.hasExplicitStopReason || result.stopReason != "end_turn" ||
         result.handoffUncertain || stopReason != null
     ) return AgyDelivery.INCOMPLETE
-    if (toRawText().hasAgyExecutorError()) return AgyDelivery.INTERNAL_ERROR
+    if (!verifiedModelText && toRawText().hasAgyExecutorError()) return AgyDelivery.INTERNAL_ERROR
     if (result.parked || getTools().any {
-        it.isPending || AcpParts.status(it) == "background" || it.toolName == AcpParts.ASK_QUESTION &&
+        it.isPending || AcpParts.status(it) == "background" && !finalAgyText().hasVisibleAgyText() ||
+            it.toolName == AcpParts.ASK_QUESTION &&
             it.approvalState !is ToolApprovalState.Denied &&
             (!it.isExecuted || AcpParts.status(it) == "pending")
     }) return AgyDelivery.WAITING
@@ -64,10 +65,10 @@ internal fun UIMessage.agyDelivery(result: AcpPromptResult): AgyDelivery {
 
 private val agyGrapheme = Regex("""\X""")
 
-internal fun UIMessage.agyNotificationPreview(): String? {
+internal fun UIMessage.agyNotificationPreview(verifiedModelText: Boolean = false): String? {
     if (role != MessageRole.ASSISTANT || stopReason != null || cliHistoryStatus == "uncertain") return null
     val text = finalAgyText()
-    if (text.hasAgyExecutorError()) return null
+    if (!verifiedModelText && text.hasAgyExecutorError()) return null
     return agyGrapheme.findAll(text)
         .dropWhile { !it.value.hasVisibleAgyText() }
         .take(50)

@@ -85,6 +85,9 @@ class MessageQueuePausedException : IllegalStateException()
 class MessageQueue {
     private val mutableState = MutableStateFlow(MessageQueueState())
     val state = mutableState.asStateFlow()
+    private val awaitingChoice = mutableSetOf<Uuid>()
+    @Volatile internal var userPaused = false
+        private set
 
     fun enqueue(parts: List<UIMessagePart>, answer: Boolean = true, reply: CompletableDeferred<String?>? = null) =
         enqueue(QueuedMessage(parts = parts, answer = answer, reply = reply))
@@ -97,6 +100,7 @@ class MessageQueue {
         }
         mutableState.value = state.value.copy(
             messages = state.value.messages + message.copy(parts = message.parts.toList()),
+            paused = userPaused,
         )
     }
 
@@ -105,15 +109,17 @@ class MessageQueue {
     fun peekNext(): QueuedMessage? {
         val current = state.value
         if (current.paused) return null
-        return current.messages.firstOrNull()?.takeUnless { it.isEditing }
+        return current.messages.firstOrNull { it.isEditing || it.id !in awaitingChoice }?.takeUnless { it.isEditing }
     }
 
     @Synchronized
     fun takeNext(): QueuedMessage? {
         val current = state.value
         if (current.paused) return null
-        val next = current.messages.firstOrNull()?.takeUnless { it.isEditing } ?: return null
-        mutableState.value = current.copy(messages = current.messages.drop(1))
+        val next = peekNext() ?: return null
+        val remaining = current.messages.filterNot { it.id == next.id }
+        mutableState.value = current.copy(messages = remaining,
+            paused = remaining.isNotEmpty() && remaining.all { it.id in awaitingChoice })
         return next
     }
 
@@ -125,8 +131,10 @@ class MessageQueue {
     fun remove(id: Uuid): QueuedMessage? {
         val removed = synchronized(this) {
             state.value.messages.find { it.id == id }?.also {
-                mutableState.value =
-                    state.value.copy(messages = state.value.messages.filterNot { msg -> msg.id == id })
+                awaitingChoice.remove(id)
+                val remaining = state.value.messages.filterNot { msg -> msg.id == id }
+                mutableState.value = state.value.copy(messages = remaining,
+                    paused = userPaused || remaining.isNotEmpty() && remaining.all { msg -> msg.id in awaitingChoice })
             }
         }
         removed?.reply?.complete(null)
@@ -162,8 +170,17 @@ class MessageQueue {
         return previous.takeIf { parts != null }
     }
 
+    @Synchronized
+    internal fun holdForChoice(affected: (QueuedMessage) -> Boolean) {
+        val messages = state.value.messages
+        messages.filter(affected).mapTo(awaitingChoice) { it.id }
+        mutableState.value = state.value.copy(paused = userPaused || messages.isNotEmpty() &&
+            messages.all { it.id in awaitingChoice })
+    }
+
     fun pause() {
         val waiters = synchronized(this) {
+            userPaused = true
             mutableState.value = state.value.copy(paused = true)
             state.value.messages.mapNotNull { it.reply }
         }
@@ -179,6 +196,8 @@ class MessageQueue {
 
     @Synchronized
     fun resume() {
+        userPaused = false
+        awaitingChoice.clear()
         mutableState.value = state.value.copy(paused = false)
     }
 }

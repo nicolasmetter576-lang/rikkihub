@@ -248,7 +248,7 @@ class BoardAgyHost internal constructor(
         return lease(target) { lease ->
             val session = lease.open(null, serverName, system, tools) { emptyList() }
             try {
-                check(applyCliChoices(session.channel, target.cli).isEmpty()) { optionsError }
+                check(applyCliChoices(session.channel, target.cli.reset()).isEmpty()) { optionsError }
                 val runtime = session.channel.runtime.value
                 val modelId = runtime.effectiveModelId ?: target.cli.modelId ?: target.agent.id
                 beforePrompt(modelId)

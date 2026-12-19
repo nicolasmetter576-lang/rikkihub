@@ -210,7 +210,8 @@ class AcpLocalBridge(
         check(guard.freehand && !context.allowExecution && source.job.isActive &&
             owner.isActive && context.sessionId?.invoke() == sessionId) { FREEHAND_CHECK_FAILED }
         val challenge = generateToken()
-        val prompt = FreehandPrompt(sessionId, owner, checkNotNull(guard.turnKey), challenge, restored, current, persistOrigin)
+        val prompt = FreehandPrompt(sessionId, owner, checkNotNull(guard.turnKey), challenge, restored, current,
+            persistOrigin, earlyStart = source.earlyStart == sessionId)
         source.prompt = prompt
         val ok = probe(buildJsonObject {
             put("hookEventName", "RikkiHubPreflight")

@@ -102,7 +102,6 @@ import me.rerere.hugeicons.stroke.Tick02
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.cli.AcpConfigOption
 import me.rerere.rikkihub.data.cli.AcpRuntimeInfo
-import me.rerere.rikkihub.data.ai.tools.isFreehandCommandEnabled
 import me.rerere.rikkihub.data.ai.tools.resolveFreehandBashApproval
 import me.rerere.rikkihub.data.db.entity.WorkspaceMode
 import me.rerere.rikkihub.service.resolveInitialCliSession
@@ -745,7 +744,7 @@ internal fun CliSessionSheet(
         } else if (boundFreehand) {
             installed = null
             curlAvailable = null
-            if (workspace.shellReady && workspace.isFreehandCommandEnabled()) {
+            if (workspace.shellReady) {
                 val executable = agents.first { it.id == CliAgent.AGY }.executable
                 try {
                     val dir = workspaceRepository.localWorkspaceDir(workspaceId, createIfMissing = false)
@@ -1146,7 +1145,6 @@ internal fun CliSessionSheet(
                             assistant.workspaceId == null -> R.string.freehand_bind_phone
                             !workspaceResolved -> R.string.cli_status_checking
                             !boundFreehand -> R.string.freehand_changed
-                            !workspace.isFreehandCommandEnabled() -> R.string.freehand_commands_off
                             !workspace.shellReady -> R.string.freehand_linux_needed
                             checkFailed -> R.string.freehand_check_failed
                             installed == null -> R.string.cli_status_checking
@@ -1182,7 +1180,7 @@ internal fun CliSessionSheet(
                             else -> TextButton(onClick = onOpenWorkspace) { Text(stringResource(R.string.cli_open_workspace)) }
                         }
                         if (reason != null || cli == null) return@Column
-                        if (cli.isFreehandAgy && !cli.matchesFreehandWorkspace(assistant, workspace)) return@Column
+                        if (cli.isFreehandAgy && !cli.belongsToFreehandWorkspace(assistant, workspace)) return@Column
                     } else {
                         if (assistant.workspaceId == null) {
                             Text(stringResource(R.string.freehand_bind_phone), style = MaterialTheme.typography.bodySmall)

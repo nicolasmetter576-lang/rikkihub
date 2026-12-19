@@ -867,30 +867,31 @@ class AgyProfileStore(private val root: File) {
                 it.write(sha256("$sessionId\u0000$binding\u0000$profile").toByteArray())
                 it.fd.sync()
             }
-            moveAtomically(temp, owner.resolve(".freehand-origin").toPath())
+            moveAtomically(temp, owner.resolve(".freehand-origin-${sha256(sessionId)}").toPath())
         } finally {
             Files.deleteIfExists(temp)
         }
         Unit
     }
 
-    private fun originFile(id: Uuid): File? {
+    private fun originFile(id: Uuid, sessionId: String): File? {
         val owner = profileDir(id.toString())
         if (!Files.isDirectory(owner.toPath(), LinkOption.NOFOLLOW_LINKS) ||
             owner.canonicalFile != root.canonicalFile.resolve(id.toString())
         ) return null
-        return owner.canonicalFile.resolve(".freehand-origin")
+        val scoped = owner.canonicalFile.resolve(".freehand-origin-${sha256(sessionId)}")
+        return if (scoped.exists()) scoped else owner.canonicalFile.resolve(".freehand-origin")
     }
 
     internal fun hasFreehandOrigin(id: Uuid, sessionId: String, binding: String, profile: String): Boolean = synchronized(lock) {
-        val file = originFile(id) ?: return@synchronized false
+        val file = originFile(id, sessionId) ?: return@synchronized false
         AgyRestoreOwnership.matches(file, sha256("$sessionId\u0000$binding\u0000$profile"))
     }
 
     internal fun prepareRestoredFreehandOrigin(
         id: Uuid, sessionId: String, oldBinding: String, newBinding: String, profile: String,
     ) = synchronized(lock) {
-        val file = checkNotNull(originFile(id)) { FREEHAND_CHECK_FAILED }
+        val file = checkNotNull(originFile(id, sessionId)) { FREEHAND_CHECK_FAILED }
         AgyRestoreOwnership.stage(
             file,
             sha256("$sessionId\u0000$oldBinding\u0000$profile"),
@@ -898,9 +899,29 @@ class AgyProfileStore(private val root: File) {
         )
     }
 
+    internal fun freehandMount(profile: File, name: String): File = synchronized(lock) {
+        val dir = Files.createTempDirectory(profile.parentFile.toPath(), ".running-")
+        try {
+            ensureAntigravityCliSymlink(dir)
+            val config = profile.resolve("config")
+            writeConfig(dir.toFile(), mapOf("$name.md" to config.resolve("agents/$name.md").readText()),
+                config.resolve("skills.json").readText(), config.resolve("plugins.json").readText(), freehand = true)
+            dir.toFile()
+        } catch (failure: Throwable) {
+            deleteTreeNoFollow(dir)
+            throw failure
+        }
+    }
+
     /** Removes `runtime.env` when a process retires so stale ports/tokens never remain on disk. */
-    fun clearRuntimeEnv(profileDir: File) = synchronized(lock) {
-        runCatching { Files.deleteIfExists(File(profileDir, RUNTIME_ENV_FILE).toPath()) }
+    fun clearRuntimeEnv(profileDir: File, bridge: AcpLocalBridge? = null) = synchronized(lock) {
+        val env = File(profileDir, RUNTIME_ENV_FILE)
+        runCatching {
+            if (profileDir.name.startsWith(".running-")) return@runCatching deleteTreeNoFollow(profileDir.toPath())
+            if (bridge == null || env.isFile && env.useLines { lines -> lines.any { it == "RIKKI_HOOK_TOKEN='${bridge.hookToken}'" } }) {
+                Files.deleteIfExists(env.toPath())
+            }
+        }
     }
 
     /** Deletes one conversation's profile directory strictly without following symlinks. */
@@ -909,10 +930,16 @@ class AgyProfileStore(private val root: File) {
     }
 
     /** Remove only physically deleted conversations. An undo still needs the original receipt. */
-    suspend fun sweep(exists: suspend (conversationId: String) -> Boolean) {
+    suspend fun sweep(cleanBefore: Long = 0L, exists: suspend (conversationId: String) -> Boolean) {
         val entries = synchronized(lock) { root.listFiles()?.map { it.name }.orEmpty() }
         for (name in entries) {
             if (!exists(name)) delete(name)
+            else if (cleanBefore > 0L) synchronized(lock) {
+                val owner = profileDir(name)
+                if (!Files.isSymbolicLink(owner.toPath())) owner.listFiles()?.filter {
+                    it.name.startsWith(".running-") && it.lastModified() < cleanBefore
+                }?.forEach { deleteTreeNoFollow(it.toPath()) }
+            }
         }
     }
 
@@ -1614,6 +1641,7 @@ class AgyProfileStore(private val root: File) {
 
         internal fun cliDataDir(linuxDir: File) = File(linuxDir, CONTAINER_ANTIGRAVITY_CLI_DIR.removePrefix("/"))
 
+        @kotlinx.serialization.Serializable
         internal data class TranscriptCursor(
             val sessionId: String,
             val fileName: String,
@@ -1643,7 +1671,9 @@ class AgyProfileStore(private val root: File) {
 
         internal data class TranscriptDelta(val fileName: String, val steps: List<JsonObject>, val digest: String)
 
-        internal fun transcriptSince(dataDir: File, cursor: TranscriptCursor, allowFork: Boolean = false): TranscriptDelta? {
+        internal fun transcriptSince(
+            dataDir: File, cursor: TranscriptCursor, allowFork: Boolean = false, singleInput: Boolean = true,
+        ): TranscriptDelta? {
             val log = resolveSafeTranscriptFile(dataDir, cursor.sessionId, cursor.fileName.ifEmpty { "transcript_full.jsonl" })
             val file = if (cursor.fileName.isEmpty() && log.errorCode == "FILE_MISSING") {
                 resolveSafeTranscriptFile(dataDir, cursor.sessionId, "transcript.jsonl").file
@@ -1665,7 +1695,7 @@ class AgyProfileStore(private val root: File) {
                 if (actual != first + index) return null
                 step
             }
-            if (steps.count { it.str("type") == "USER_INPUT" } != 1) return null
+            if (singleInput && steps.count { it.str("type") == "USER_INPUT" } != 1) return null
             return TranscriptDelta(file.name, steps, sha256(lines.last()))
         }
 

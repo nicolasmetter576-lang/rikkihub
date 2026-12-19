@@ -95,14 +95,35 @@ data class ConversationCliSession(
     val agyRevision: String? = null,
     val agyRevisionPending: Boolean = false,
     val agyRevisionProof: String? = null,
+    val agyFirstNode: String? = null,
+    val agyHistoryCopies: Map<String, String> = emptyMap(),
+    val agyQuestionByAnswer: Map<String, String> = emptyMap(),
+    val agyCarried: Set<String> = emptySet(),
+    val agyPartlyCarried: Set<String> = emptySet(),
+    val agyOmitted: Set<String> = emptySet(),
+    val agyPreviousSid: String? = null,
+    val agyPendingTurn: String? = null,
+    val agyVariableChange: String? = null,
+    val agyRestoreStamp: String? = null,
+    val agyUnsettled: List<String> = emptyList(),
 ) {
     val isFreehandAgy: Boolean
         get() = agentId == CliAgent.AGY && (profileMode == AgyProfileMode.FREEHAND || !freehandWorkspaceId.isNullOrBlank())
 
+    internal fun pendingTurns(): List<String> = agyPendingTurn?.let { agyUnsettled + it } ?: agyUnsettled
+
+    internal fun rebuildHistory() = reset().copy(
+        agyUnsettled = pendingTurns(), agyPreviousSid = acpSessionId ?: agyPreviousSid,
+        agyQuestionByAnswer = agyQuestionByAnswer,
+    )
+
     internal fun matchesFreehandWorkspace(assistant: Assistant?, workspace: WorkspaceEntity?): Boolean =
+        workspace != null && workspace.isFreehandCommandEnabled() && belongsToFreehandWorkspace(assistant, workspace)
+
+    internal fun belongsToFreehandWorkspace(assistant: Assistant?, workspace: WorkspaceEntity?): Boolean =
         isFreehandAgy && !usesSharedWorkspace && workspace != null && workspace.id == freehandWorkspaceId &&
             assistant?.workspaceId?.toString() == workspace.id && !workspace.remoteEnabled &&
-            workspace.mode == WorkspaceMode.FREEHAND && workspace.isFreehandCommandEnabled()
+            workspace.mode == WorkspaceMode.FREEHAND
 
     internal fun commandNeedsApproval(workspace: WorkspaceEntity): Boolean =
         permissionMode == CliPermissionMode.ASK || resolveFreehandBashApproval(workspace.toolApprovalOverrides(), false)
@@ -128,6 +149,17 @@ data class ConversationCliSession(
         agyRevision = null,
         agyRevisionPending = false,
         agyRevisionProof = null,
+        agyFirstNode = null,
+        agyHistoryCopies = emptyMap(),
+        agyQuestionByAnswer = emptyMap(),
+        agyCarried = emptySet(),
+        agyPartlyCarried = emptySet(),
+        agyOmitted = emptySet(),
+        agyPreviousSid = null,
+        agyPendingTurn = null,
+        agyVariableChange = null,
+        agyRestoreStamp = null,
+        agyUnsettled = emptyList(),
         systemPromptHash = null,
         agentProfileHash = null,
         hostKey = null,

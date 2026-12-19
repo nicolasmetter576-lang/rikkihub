@@ -1014,6 +1014,12 @@ private fun TextInputRow(
                         text = stringResource(state.agyHistoryLabel ?: R.string.editing),
                         modifier = Modifier.weight(1f),
                     )
+                    if (state.historyFields.size > 1) {
+                        TextButton(enabled = state.historyIndex > 0, onClick = { state.historyIndex-- }) { Text("‹") }
+                        Text("${state.historyIndex + 1}/${state.historyFields.size}")
+                        TextButton(enabled = state.historyIndex < state.historyFields.lastIndex,
+                            onClick = { state.historyIndex++ }) { Text("›") }
+                    }
                     if (state.editingReasoning != null) {
                         TextButton(onClick = { isEditingReasoning = true }) {
                             Text(stringResource(R.string.chat_input_edit_reasoning))

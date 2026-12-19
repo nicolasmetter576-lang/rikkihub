@@ -66,6 +66,7 @@ interface ChatMessageProps {
   message: MessageDto;
   loading?: boolean;
   isLastMessage?: boolean;
+  confirmRegeneration?: boolean;
   isCliSession?: boolean;
   canEditAgyHistory?: boolean;
   assistant?: AssistantProfile | null;
@@ -321,6 +322,7 @@ const ChatMessageActionsRow = React.memo(
     isCliSession = false,
     canEditAgyHistory = false,
     alignRight,
+    confirmRegeneration,
     onEdit,
     onRegenerate,
     onSelectBranch,
@@ -339,6 +341,7 @@ const ChatMessageActionsRow = React.memo(
     isCliSession?: boolean;
     canEditAgyHistory?: boolean;
     alignRight: boolean;
+    confirmRegeneration?: boolean;
     onEdit?: (message: MessageDto) => void | Promise<void>;
     onRegenerate?: (messageId: string) => void | Promise<void>;
     onSelectBranch?: ChatMessageProps["onSelectBranch"];
@@ -389,7 +392,7 @@ const ChatMessageActionsRow = React.memo(
     const handleRegenerate = React.useCallback(async () => {
       if (!onRegenerate) return;
 
-      if (message.role === "USER") {
+      if (confirmRegeneration ?? message.role === "USER") {
         const confirmed = window.confirm(t("chat_message.regenerate_from_user_confirm"));
         if (!confirmed) return;
       }
@@ -400,7 +403,7 @@ const ChatMessageActionsRow = React.memo(
       } finally {
         setRegenerating(false);
       }
-    }, [message.id, message.role, onRegenerate, t]);
+    }, [confirmRegeneration, message.id, message.role, onRegenerate, t]);
 
     const handleSwitchBranch = React.useCallback(
       async (selectIndex: number) => {
@@ -760,6 +763,7 @@ export const ChatMessage = React.memo(
     message,
     loading = false,
     isLastMessage = false,
+    confirmRegeneration,
     isCliSession = false,
     canEditAgyHistory = false,
     assistant,
@@ -781,7 +785,8 @@ export const ChatMessage = React.memo(
     const { t } = useTranslation("message");
     const isUser = message.role === "USER";
     const diceResults = React.useMemo(() => (isUser ? diceResultsOfParts(message.parts) : null), [isUser, message.parts]);
-    const historyStatus = message.cliHistoryStatus;
+    const historyStatus = message.role === "ASSISTANT" && message.cliHistoryStatus !== "action" &&
+      message.cliHistoryStatus !== "stale" && message.cliHistoryStatus !== "unsent" ? message.cliHistoryStatus : null;
     const hasMessageContent = message.parts.some(hasRenderablePart) || Boolean(message.stopReason || historyStatus);
     const showActions = isLastMessage ? !loading : hasMessageContent;
     const citationUrlMap = React.useMemo(() => buildCitationUrlMap(message.parts), [message.parts]);
@@ -798,7 +803,7 @@ export const ChatMessage = React.memo(
       return (
         <ChatMessageCheckpoint
           message={message}
-          onEdit={isCliSession ? undefined : onEdit}
+          onEdit={isCliSession && !canEditAgyHistory ? undefined : onEdit}
           onDelete={onDelete}
         />
       );
@@ -900,6 +905,7 @@ export const ChatMessage = React.memo(
               isCliSession={isCliSession}
               canEditAgyHistory={canEditAgyHistory}
               alignRight={isUser}
+              confirmRegeneration={confirmRegeneration}
               onEdit={onEdit}
               onRegenerate={onRegenerate}
               onSelectBranch={onSelectBranch}

@@ -388,6 +388,8 @@ class MessageFtsManager(private val database: AppDatabase) {
             FROM message_fts
             JOIN conversationentity AS conversation ON conversation.id = message_fts.conversation_id
             WHERE message_fts.text MATCH jieba_query(?)
+            AND NOT EXISTS (SELECT 1 FROM operation_receipts r
+                WHERE r.operation_id='agy-search:' || conversation.id AND r.phase='PENDING')
             $assistantFilter
             ORDER BY ${sort.orderBy}
             LIMIT 50

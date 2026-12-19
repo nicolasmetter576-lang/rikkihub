@@ -59,14 +59,16 @@ object AcpParts {
 
     internal fun startCommand(
         message: UIMessage, id: String, input: JsonObject, workspaceId: String, sessionId: String,
+        commandChannel: String? = null,
     ): UIMessage {
         val started = fold(message, commandCall(id, input, "in_progress"))
         return started.copy(parts = started.parts.map { part ->
             if (part !is UIMessagePart.Tool || part.toolCallId != id) part else {
-                val acp = part.metadata?.obj(META_KEY).orEmpty() + mapOf(
-                    "freehandWorkspaceId" to JsonPrimitive(workspaceId),
-                    "sessionId" to JsonPrimitive(sessionId),
-                )
+                val acp = part.metadata?.obj(META_KEY).orEmpty() + buildMap {
+                    commandChannel?.let { put("commandChannel", JsonPrimitive(it)) }
+                    put("freehandWorkspaceId", JsonPrimitive(workspaceId))
+                    put("sessionId", JsonPrimitive(sessionId))
+                }
                 part.copy(metadata = JsonObject(part.metadata.orEmpty() + (META_KEY to JsonObject(acp))))
             }
         })
@@ -133,12 +135,24 @@ object AcpParts {
     }
 
     /** A delayed receipt can only close the original card in the original ACP session. */
-    internal fun backgroundReceipt(message: UIMessage, sessionId: String, update: JsonObject): UIMessage {
+    internal fun backgroundCommand(tool: UIMessagePart.Tool, sid: String, channel: String?): Boolean {
+        val info = tool.metadata?.obj(META_KEY) ?: return false
+        return info.str("sessionId") == sid && info.str("commandChannel") == channel && status(tool) == "background"
+    }
+
+    internal fun disconnected(message: UIMessage, sid: String, channel: String?): UIMessage {
+        if (message.getTools().none { backgroundCommand(it, sid, channel) }) return message
+        return message.copy(parts = message.parts.map {
+            if (it is UIMessagePart.Tool && backgroundCommand(it, sid, channel)) unconfirmed(it) else it
+        })
+    }
+
+    internal fun backgroundReceipt(message: UIMessage, sessionId: String, update: JsonObject, channel: String? = null): UIMessage {
         val candidate = message.getTools().singleOrNull { tool ->
             val acp = tool.metadata?.obj(META_KEY)
             val id = update.str("toolCallId")
             val task = taskId(update, outputText(update))
-            acp?.str("sessionId") == sessionId && status(tool) in setOf("background", "interrupted_unconfirmed") &&
+            acp?.str("sessionId") == sessionId && acp.str("commandChannel") == channel && status(tool) in setOf("background", "interrupted_unconfirmed") &&
                 (id == tool.toolCallId || id == null && task != null && task == acp.str("backgroundTaskId")) &&
                 (task == null || acp.str("backgroundTaskId") == null || task == acp.str("backgroundTaskId"))
         } ?: return message
@@ -169,6 +183,33 @@ object AcpParts {
     /** A `!command` card: run by rikkihub itself, never seen by the agent. */
     fun isLocalCommand(part: UIMessagePart): Boolean =
         part is UIMessagePart.Tool && (part.metadata?.obj(META_KEY)?.get("local") as? JsonPrimitive)?.booleanOrNull == true
+
+    internal fun isLocalRecord(message: UIMessage, next: UIMessage? = null): Boolean {
+        if (message.cliHistoryStatus == "action" || message.parts.isNotEmpty() && message.parts.all(::isLocalCommand)) return true
+        if (message.role != MessageRole.USER || message.literalInput) return false
+        if (message.parts.isNotEmpty() && message.parts.all {
+                it is UIMessagePart.Text && it.metadata?.obj(META_KEY)?.str("localPair") != null
+            }) return true
+        val tool = next?.parts?.singleOrNull() as? UIMessagePart.Tool ?: return false
+        if (!isLocalCommand(tool) || tool.metadata?.obj(META_KEY)?.str("localPair") != null) return false
+        val text = message.toRawText()
+        if (!text.startsWith("!")) return false
+        val command = tool.metadata?.obj(META_KEY)?.str("title")
+            ?: runCatching { (JsonInstant.parseToJsonElement(tool.input) as? JsonObject)?.str("command") }.getOrNull()
+        return command == null || command == text.drop(1)
+    }
+
+    internal fun UIMessage.tagLocalCommand(pair: String): UIMessage = copy(parts = parts.map { part ->
+        val info = JsonObject(part.metadata?.obj(META_KEY).orEmpty() + mapOf(
+            "local" to JsonPrimitive(true), "localPair" to JsonPrimitive(pair),
+        ))
+        val metadata = JsonObject(part.metadata.orEmpty() + (META_KEY to info))
+        when (part) {
+            is UIMessagePart.Text -> part.copy(metadata = metadata)
+            is UIMessagePart.Tool -> part.copy(metadata = metadata)
+            else -> part
+        }
+    })
 
     fun titleOf(tool: UIMessagePart.Tool): String {
         val title = tool.metadata?.obj(META_KEY)?.str("title")?.replace("\n", " ")?.trim()
@@ -241,7 +282,7 @@ object AcpParts {
                     task != null && it.metadata?.obj(META_KEY)?.str("backgroundTaskId") == task
                 }
                 val session = tool?.metadata?.obj(META_KEY)?.str("sessionId")
-                if (session == null) message else backgroundReceipt(message, session, update)
+                if (session == null) message else backgroundReceipt(message, session, update, tool.metadata?.obj(META_KEY)?.str("commandChannel"))
             }
             "plan" -> message.copy(parts = upsertPlan(closeReasoning(message.parts, now), update))
             else -> message

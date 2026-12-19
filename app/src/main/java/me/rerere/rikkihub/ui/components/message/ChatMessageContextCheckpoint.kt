@@ -77,6 +77,7 @@ fun ChatMessageContextCheckpoint(
             Text(
                 text = stringResource(
                     if (isClear) R.string.chat_page_context_cleared_title
+                    else if (message.cliHistoryStatus == "stale") R.string.history_stale_summary
                     else R.string.chat_page_compress_checkpoint_title
                 ),
                 style = MaterialTheme.typography.labelMedium,

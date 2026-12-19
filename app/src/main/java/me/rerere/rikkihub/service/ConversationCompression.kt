@@ -258,7 +258,7 @@ internal fun planOverflowRetry(
     val requestEnd = if (failure?.isHistoricalRegenerate == true) {
         nodes.indexOfLast { it.id == failure.requestEndNodeId }
     } else nodes.lastIndex
-    val checkpointIndex = nodes.indexOfLast { it.currentMessage.isContextCheckpoint }
+    val checkpointIndex = nodes.indexOfLast { it.currentMessage.activeCheckpoint }
     val lastUserIndex = (requestEnd downTo 0).firstOrNull { index ->
         nodes[index].currentMessage.let { it.role == MessageRole.USER && !it.isContextCheckpoint }
     } ?: -1
@@ -333,7 +333,7 @@ internal fun compressionRange(
     keepRecent: Int = 0,
     fromOriginal: Boolean = false,
 ): List<MessageNode>? {
-    val checkpointIndex = nodes.indexOfLast { it.currentMessage.isContextCheckpoint }
+    val checkpointIndex = nodes.indexOfLast { it.currentMessage.activeCheckpoint }
     val end = nodes.size - keepRecent.coerceAtLeast(0)
     if (!fromOriginal) {
         if (end <= checkpointIndex + 1) return null
@@ -628,9 +628,12 @@ internal fun Conversation.contextUsage(pendingText: String = ""): ContextUsage {
 internal fun Conversation.fixedContextTokens(): Int =
     lastContextTokens()?.let { (it - activeHistory().sumOf { message -> message.estimatedTokens() }).coerceAtLeast(0) } ?: 0
 
+internal val UIMessage.activeCheckpoint: Boolean
+    get() = isContextCheckpoint && cliHistoryStatus != "stale"
+
 /** 会发给模型的历史：最后一个检查点（若为清空检查点则跳过它本身）及之后的消息。 */
 internal fun Conversation.activeHistory(): List<UIMessage> {
-    val messages = currentMessages
+    val messages = currentMessages.filterNot { it.isContextCheckpoint && it.cliHistoryStatus == "stale" }
     val checkpoint = messages.indexOfLast { it.isContextCheckpoint }
     if (checkpoint < 0) return messages
     val start = if (messages[checkpoint].isClearContextCheckpoint) checkpoint + 1 else checkpoint
@@ -688,7 +691,7 @@ internal fun planCarriedOriginals(
         ?: return CarriedOriginalsPlan(emptyList(), 0, 0, 0, overBudget = false, budgetTokens = null)
 
     val summarizedTokens = precomputedSummarizedTokens ?: run {
-        val checkpointIndex = conversation.messageNodes.indexOfLast { it.currentMessage.isContextCheckpoint }
+        val checkpointIndex = conversation.messageNodes.indexOfLast { it.currentMessage.activeCheckpoint }
         val previousSummary = if (fromOriginal) {
             null
         } else {
@@ -1243,7 +1246,7 @@ internal fun Conversation.estimateCompression(
 ): CompressionEstimate? {
     val projected = withoutProjectHistory()
     val range = compressionRange(projected.messageNodes, keepRecent, fromOriginal) ?: return null
-    val checkpointIndex = messageNodes.indexOfLast { it.currentMessage.isContextCheckpoint }
+    val checkpointIndex = messageNodes.indexOfLast { it.currentMessage.activeCheckpoint }
     val hasPrevCheckpoint = checkpointIndex >= 0
     val previousSummaryNode = if (fromOriginal) {
         null
@@ -1455,7 +1458,7 @@ internal fun canClearContext(nodes: List<MessageNode>): Boolean =
 internal fun affectedCheckpointsForMessage(nodes: List<MessageNode>, messageId: Uuid): List<MessageNode> {
     val idx = nodes.indexOfFirst { node -> node.messages.any { it.id == messageId } }
     if (idx < 0 || nodes[idx].currentMessage.isContextCheckpoint) return emptyList()
-    return nodes.drop(idx + 1).filter { it.currentMessage.isContextCheckpoint }
+    return nodes.drop(idx + 1).filter { it.currentMessage.activeCheckpoint }
 }
 
 /** 撤销指定检查点（及可选的后续检查点）；找不到或不是检查点返回 null。 */

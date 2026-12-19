@@ -472,7 +472,7 @@ class BoardWorker(
             val tools = AcpLocalBridge.withManagedTools(AcpLocalBridge.buildExposedTools(nativeTools = bridgeTools), policy.disabledTools)
             val session = lease.open(null, "rikkihub-board-${job.runId.take(8)}", system, tools) { emptyList() }
             try {
-                val failed = applyCliChoices(session.channel, target.cli)
+                val failed = applyCliChoices(session.channel, target.cli.reset())
                 check(failed.isEmpty()) { collaborationStatus.agyOptions(failed.joinToString()) }
                 check(current(job)) { collaborationStatus.boardStale }
                 val lock = Any()

@@ -143,6 +143,7 @@ import {
   type ConversationCliSession,
   type CustomCliAgentConfig,
   type MessageNodeDto,
+  type UploadFilesResponseDto,
   type MessageDto,
   type ProviderModel,
   type SendMessageRequest,
@@ -195,12 +196,46 @@ interface EditDraft {
   textPartIndex: number | null;
 }
 
+interface FileRequest {
+  name: string;
+  choose: (file: File | null) => void;
+}
+
+async function sendWithAttachments(
+  send: (files: Record<number, number>) => Promise<unknown>,
+  show: (request: FileRequest | null) => void,
+) {
+  const replacements: Record<number, number> = {};
+  while (true) {
+    try {
+      await send(replacements);
+      return;
+    } catch (error) {
+      const slot = error instanceof ApiError && /^AGY_FILE_(\d+)$/.exec(error.errorCode ?? "");
+      if (!slot || !(error instanceof ApiError)) throw error;
+      const file = await new Promise<File | null>(choose => show({ name: error.message, choose }));
+      show(null);
+      if (!file) return;
+      const data = new FormData();
+      data.append("files", file, file.name);
+      const uploaded = await api.postMultipart<UploadFilesResponseDto>("files/upload", data);
+      if (!uploaded.files.length) {
+        toast.error(uploaded.rejected?.[0]?.fileName ?? file.name);
+        return;
+      }
+      replacements[Number(slot[1])] = uploaded.files[0].id;
+    }
+  }
+}
+
 interface EditingSession {
   history?: {
     nodeId: string;
     assistantId: string;
     generation: number;
     sessionId: string | null;
+    fragmentKeys?: string[];
+    originalSummary?: string;
   };
   conversationId: string;
   key: string;
@@ -1454,7 +1489,8 @@ const ConversationTimeline = React.memo(
                       skipDeleteConfirm={Boolean(message.isContextCheckpoint) || affectedMessageIds.has(message.id)}
                       onFork={onFork}
                       onOpenContextUsage={onOpenContextUsage}
-                      onRegenerate={onRegenerate}
+                      onRegenerate={isCliSession && isAgyLocalCommand(message, selectedNodeMessages[index + 1]?.message) ? undefined : onRegenerate}
+                      confirmRegeneration={canEditAgyHistory ? false : undefined}
                       onRerollDice={
                         !isGenerating && message.id === latestUserMessageId ? onRerollDice : undefined
                       }
@@ -1684,8 +1720,10 @@ function ConversationsPageInner() {
       delete next[session.conversationId];
       return next;
     });
-    openHistoryDrafts.current.delete(session.key);
-    useChatInputStore.getState().clearDraft(session.key);
+    for (const key of session.history?.fragmentKeys ?? [session.key]) {
+      openHistoryDrafts.current.delete(key);
+      useChatInputStore.getState().clearDraft(key);
+    }
   }, []);
   React.useEffect(() => {
     if (!editor) return;
@@ -1870,11 +1908,9 @@ function ConversationsPageInner() {
   });
   const cliSnapshot = runtimeQuery.data?.conversationId === activeId &&
     (!runtimeQuery.data?.agentId || runtimeQuery.data.agentId === cliAgent) ? runtimeQuery.data : null;
-  const canEditAgyHistory = cliAgent === "builtin:agy" && cliSnapshot?.agentId === cliAgent &&
-    cliSnapshot.canEditAgyHistory === true && !runtimeQuery.isError;
+  const canEditAgyHistory = cliAgent === "builtin:agy";
   const mayCheckAgyHistory = cliAgent === "builtin:agy" && cliSnapshot?.agentId === cliAgent &&
     cliSnapshot.agyHistoryCheckAvailable === true && !runtimeQuery.isError;
-  const agyRevisionActive = cliAgent === "builtin:agy" && detail?.agyRevisionActive === true;
   const historyCheck = React.useRef(0);
   React.useEffect(() => () => { historyCheck.current++; },
     [activeId, detail?.assistantId, detail?.generation, detail?.cliSession?.acpSessionId, cliAgent]);
@@ -1956,6 +1992,13 @@ function ConversationsPageInner() {
   }
   const [clearConfirmOpen, setClearConfirmOpen] = React.useState(false);
   const [clearingContext, setClearingContext] = React.useState(false);
+  const [missingFile, setMissingFile] = React.useState<FileRequest | null>(null);
+  React.useEffect(() => () => missingFile?.choose(null), [missingFile, activeId]);
+  const [summaryChoice, setSummaryChoice] = React.useState<{
+    count: number;
+    choose: (remove: boolean | null) => void;
+  } | null>(null);
+  React.useEffect(() => () => summaryChoice?.choose(null), [summaryChoice, activeId]);
   const [pendingStaleEdit, setPendingStaleEdit] = React.useState<{
     messageId: string;
     parts: ReturnType<typeof stripEditDraftMetadata>;
@@ -1964,6 +2007,7 @@ function ConversationsPageInner() {
   } | null>(null);
   const [pendingStaleDelete, setPendingStaleDelete] = React.useState<{
     messageId: string;
+    intent: string;
     affectedCount: number;
   } | null>(null);
   const [pendingCascadeCheckpoint, setPendingCascadeCheckpoint] = React.useState<{
@@ -2068,7 +2112,7 @@ function ConversationsPageInner() {
     pureText,
     onCliConflict: handleCliConflict,
     homeDraftId,
-    editKey: editingSession?.key,
+    editKey: historyEditor?.history?.fragmentKeys?.[historyEditor.textPartIndex ?? 0] ?? editingSession?.key,
     setHomeDraftId,
     useConversationPromptInjection: currentAssistant?.allowConversationPromptInjection === true,
     folderId: selectedFolderId,
@@ -2106,6 +2150,8 @@ function ConversationsPageInner() {
     setEditingSession(null);
     setPendingStaleEdit(null);
     setPendingStaleDelete(null);
+    setSummaryChoice(null);
+    setMissingFile(null);
     setPendingCascadeCheckpoint(null);
     setDiscardDraft(null);
     setPreview(null);
@@ -2202,12 +2248,44 @@ function ConversationsPageInner() {
         toast.info(t("conversations.compress.wait"));
         return;
       }
+      if (detail?.cliSession?.agentId === "builtin:agy") {
+        const path = `conversations/${activeId}/regenerate`;
+        const request = { messageId, operationId: uuidv4() };
+        const selected = detail.messages.map(node => node.messages[node.selectIndex]);
+        const history = selected.filter((item, i) => !isAgyLocalCommand(item, selected[i + 1]));
+        const index = history.findIndex(item => item.id === messageId);
+        const start = index + (history[index]?.role === "USER" && history[index + 1]?.role === "ASSISTANT" &&
+          !history[index + 1]?.isContextCheckpoint ? 2 : 1);
+        const following = history.slice(start).map(item => item.id);
+        try {
+          await sendWithAttachments(replacementFiles =>
+            api.post(path, { ...request, confirmedFollowing: [], replacementFiles }, { retry: 0 }), setMissingFile);
+        } catch (error) {
+          if (!(error instanceof ApiError)) throw error;
+          if (error.errorCode === "AGY_NO_QUESTION") {
+            toast.info(t("conversations.cli.question_missing"));
+            return;
+          }
+          const includeOnce = error.errorCode === "AGY_EXCLUDED" || error.errorCode === "AGY_EXCLUDED_FOLLOWING";
+          const removesLater = error.errorCode === "AGY_FOLLOWING" || error.errorCode === "AGY_EXCLUDED_FOLLOWING";
+          if (!includeOnce && !removesLater) throw error;
+          const prompt = [
+            includeOnce && t("conversations.cli.answer_once"),
+            removesLater && t("conversations.cli.remove_following"),
+          ].filter(Boolean).join("\n");
+          if (window.confirm(prompt)) {
+            await sendWithAttachments(replacementFiles =>
+              api.post(path, { ...request, includeOnce, confirmedFollowing: following, replacementFiles }, { retry: 0 }), setMissingFile);
+          }
+        }
+        return;
+      }
       await api.post<{ status: string }>(`conversations/${activeId}/${pureText ? "cli/" : ""}regenerate`, {
         messageId,
         ...(pureText && { pureTextWithoutTools: true }),
       });
     },
-    [activeId, compressRunning, pureText, t],
+    [activeId, compressRunning, detail, pureText, t],
   );
 
   const handleRerollDice = React.useCallback(
@@ -2218,12 +2296,20 @@ function ConversationsPageInner() {
         return;
       }
       try {
-        await api.post<{ status: string }>(`conversations/${activeId}/messages/${messageId}/reroll-dice`);
+        const path = `conversations/${activeId}/messages/${messageId}/reroll-dice`;
+        if (detail?.cliSession?.agentId === "builtin:agy") {
+          const operationId = uuidv4();
+          await sendWithAttachments(files => {
+            const params = new URLSearchParams({ operationId });
+            for (const [index, id] of Object.entries(files)) params.append("file", `${index}:${id}`);
+            return api.post(`${path}?${params}`, undefined, { retry: 0 });
+          }, setMissingFile);
+        } else await api.post<{ status: string }>(path);
       } catch (error) {
         toast.error(extractErrorMessage(error, t("conversations.dice_reroll_failed")));
       }
     },
-    [activeId, compressRunning, t],
+    [activeId, compressRunning, detail?.cliSession?.agentId, t],
   );
 
   const checkAgyHistory = React.useCallback(async (sessionId: string) => {
@@ -2249,7 +2335,7 @@ function ConversationsPageInner() {
       }
       let revoke;
       if (expected && detail?.id === activeId && detail.cliSession?.agentId === "builtin:agy") {
-        const affected = affectedCheckpointsForMessage(detail.messages, expected.expectedCurrentId);
+        const affected = affectedCheckpointsForMessage(detail.messages, expected.expectedCurrentId, true, expected.expectedTargetId);
         if (affected.length > 0) {
           const sessionId = detail.cliSession.acpSessionId;
           const supported = canEditAgyHistory || (mayCheckAgyHistory && sessionId
@@ -2257,8 +2343,10 @@ function ConversationsPageInner() {
           if (supported === null) return;
           if (supported) {
             const ids = affected.map(item => item.messages[item.selectIndex].id);
-            if (!window.confirm(t("conversations.cli.select_revoke", { count: ids.length }))) return;
-            revoke = { revokeAffectedCheckpoints: true, expectedAffectedCheckpoints: ids };
+            const remove = await new Promise<boolean | null>(choose => setSummaryChoice({ count: ids.length, choose }));
+            setSummaryChoice(null);
+            if (remove === null) return;
+            revoke = { revokeAffectedCheckpoints: remove, expectedAffectedCheckpoints: ids };
           }
         }
       }
@@ -2278,6 +2366,15 @@ function ConversationsPageInner() {
 
   const deleteBlocked = Boolean(detail?.isGenerating);
   const deletableNodes = deleteBlocked ? undefined : detail?.messages;
+  const showDeleteUndo = React.useCallback((conversationId: string, token: string) => {
+    toast(t("conversations.cli.removed"), {
+      action: {
+        label: t("conversations.context_records.undo"),
+        onClick: () => { void api.post(`conversations/${conversationId}/messages/restore/${token}`, {}, { retry: 0 })
+          .catch(() => toast.error(t("conversations.cli.delete_failed"))); },
+      },
+    });
+  }, [t]);
   const handleDeleteMessage = React.useCallback(
     async (messageId: string) => {
       if (!activeId) return;
@@ -2290,12 +2387,9 @@ function ConversationsPageInner() {
       const nodes = deletableNodes ?? [];
       const targetNode = nodes.find((node) => node.messages.some((msg) => msg.id === messageId));
       const targetMsg = targetNode?.messages.find((msg) => msg.id === messageId);
-      const canWithdraw = targetMsg?.role === "USER" && detail?.cliSession?.needsHistorySeed === false &&
-        nodes.at(-1) === targetNode;
-      if (agyRevisionActive && !canWithdraw && targetNode?.messages.length === 1 && !targetMsg?.isContextCheckpoint) {
-        toast.error(t("conversations.cli.last_version"));
-        return;
-      }
+      const intent = detail?.cliSession?.agentId === "builtin:agy" && targetNode
+        ? `?intent=${targetNode.messages.length === 1 ? "message" : "version"}&selected=${targetNode.messages[targetNode.selectIndex].id}`
+        : "";
       if (targetMsg?.isContextCheckpoint) {
         const info = laterCheckpointsForCheckpointMessage(nodes, messageId);
         if (info && info.laterCount > 0) {
@@ -2303,23 +2397,26 @@ function ConversationsPageInner() {
           return;
         }
       } else {
-        const affected = affectedCheckpointsForMessage(nodes, messageId);
+        const affected = affectedCheckpointsForMessage(nodes, messageId, Boolean(intent),
+          targetNode?.messages.filter(item => item.id !== messageId)[Math.min(targetNode.selectIndex, targetNode.messages.length - 2)]?.id);
         if (affected.length > 0) {
           setPendingStaleDelete({
             messageId,
+            intent: intent ? intent + "&checkpoints=" + affected.map(item => item.messages[item.selectIndex].id).join(",") : "",
             affectedCount: affected.length,
           });
           return;
         }
       }
       try {
-        await api.delete<{ status: string }>(`conversations/${activeId}/messages/${messageId}`);
+        const result = await api.delete<{ status: string; undo?: string }>(`conversations/${activeId}/messages/${messageId}${intent}`);
+        if (result?.undo) showDeleteUndo(activeId, result.undo);
       } catch (error) {
         toast.error(t(error instanceof ApiError && error.errorCode === "AGY_LAST_VERSION"
           ? "conversations.cli.last_version" : "conversations.cli.delete_failed"));
       }
     },
-    [activeId, agyRevisionActive, deleteBlocked, deletableNodes, detail?.cliSession?.needsHistorySeed, t],
+    [activeId, deleteBlocked, deletableNodes, detail?.cliSession?.agentId, showDeleteUndo, t],
   );
 
   const handleToggleFavorite = React.useCallback(
@@ -2402,7 +2499,8 @@ function ConversationsPageInner() {
         }
         const node = detail?.messages.find(node => node.messages[node.selectIndex]?.id === message.id);
         const sessionId = detail?.cliSession?.acpSessionId ?? null;
-        const text = agyEditableBody(message);
+        const text = message.isContextCheckpoint ? message.parts.map(p => p.type === "text" ? p.text : "").join("\n") || null
+          : agyEditableBody(message);
         if (detail?.id !== activeId || !detail.cliSession || !node || text === null) {
           toast.error(t("conversations.cli.edit_unavailable"));
           return;
@@ -2417,11 +2515,19 @@ function ConversationsPageInner() {
           }
         }
         const key = "edit-" + uuidv4();
-        useChatInputStore.getState().setText(key, text);
-        openHistoryDrafts.current.add(key);
+        const boundary = message.role === "ASSISTANT" ? message.parts.reduce((start, part, index) =>
+          part.type === "tool" || part.type === "server_tool" ? index + 1 : start, 0) : 0;
+        const fragments = message.isContextCheckpoint ? [{ text }] : message.parts.slice(boundary).filter(part => part.type === "text");
+        const fragmentKeys = fragments.map((part, index) => {
+          const id = index ? `${key}-${index}` : key;
+          useChatInputStore.getState().setText(id, part.text);
+          openHistoryDrafts.current.add(id);
+          return id;
+        });
         const session: EditingSession = {
           key, conversationId: activeId, messageId: message.id,
-          history: { nodeId: node.id, assistantId: detail.assistantId, generation: detail.generation ?? 0, sessionId },
+          history: { nodeId: node.id, assistantId: detail.assistantId, generation: detail.generation ?? 0, sessionId, fragmentKeys,
+            originalSummary: message.isContextCheckpoint ? text : undefined },
           sourceParts: [{ type: "text", text }], textPartIndex: 0,
         };
         setHistoryEditors(current => ({ ...current, [activeId]: session }));
@@ -2468,26 +2574,31 @@ function ConversationsPageInner() {
         const original = node?.messages[node.selectIndex];
         if (!canEditAgyHistory || detail?.id !== activeId || detail.assistantId !== target.assistantId ||
             (detail.generation ?? 0) !== target.generation || !detail.cliSession ||
-            target.sessionId !== (detail.cliSession.acpSessionId ?? null) ||
-            !original || original.id !== messageId || agyEditableBody(original) === null) {
+              target.sessionId === null && detail.cliSession.acpSessionId != null ||
+          !original || original.id !== messageId || (!original.isContextCheckpoint && agyEditableBody(original) === null) ||
+          target.originalSummary !== undefined &&
+            original.parts.map(p => p.type === "text" ? p.text : "").join("\n") !== target.originalSummary) {
           throw new Error(t("conversations.cli.picker_changed"));
         }
-        const part = strippedParts[0];
-        if (strippedParts.length !== 1 || part.type !== "text" || !part.text.trim()) {
+        const texts = strippedParts.filter(part => part.type === "text");
+        if (texts.length !== strippedParts.length || texts.length !== (target.fragmentKeys?.length ?? 1) ||
+            !texts.some(part => part.text.trim())) {
           throw new Error(t("conversations.cli.edit_text_only"));
         }
         const key = editingSession.key;
         if (savingHistory.current.has(key)) return;
-        const submitted = useChatInputStore.getState().drafts[key];
+        const keys = target.fragmentKeys ?? [key];
+        const submitted = keys.map(id => useChatInputStore.getState().drafts[id]);
         savingHistory.current.add(key);
         try {
           await api.post<{ status: string }>(
             `conversations/${activeId}/messages/${messageId}/edit`,
             {
-              parts: [{ type: "text", text: part.text }],
+              parts: texts.map(({ text }) => ({ type: "text", text })),
               revokeAffectedCheckpoints,
               expectedNodeId: target.nodeId,
               expectedAgySessionId: target.sessionId,
+              ...(target.originalSummary !== undefined ? { expectedSummary: target.originalSummary } : {}),
               ...(expectedAffectedCheckpoints ? { expectedAffectedCheckpoints } : {}),
             },
             { retry: 0 },
@@ -2501,7 +2612,9 @@ function ConversationsPageInner() {
         } finally {
           savingHistory.current.delete(key);
         }
-        if (useChatInputStore.getState().drafts[key] === submitted) closeHistoryEditor(editingSession);
+        if (keys.every((id, index) => useChatInputStore.getState().drafts[id] === submitted[index])) {
+          closeHistoryEditor(editingSession);
+        }
         return;
       }
       if (isCliSession) throw new Error(t("conversations.cli.picker_changed"));
@@ -2524,11 +2637,14 @@ function ConversationsPageInner() {
     if (!activeId) return;
 
     const draftParts = getCurrentSubmitParts();
-    if (draftParts.length === 0) return;
+    const keys = editingSession.history?.fragmentKeys;
+    if (draftParts.length === 0 && !keys) return;
 
-    const nextParts = buildEditedParts(editingSession, draftParts);
+    const nextParts = keys ? keys.map(id => ({
+      type: "text" as const, text: useChatInputStore.getState().drafts[id]?.text ?? "",
+    })) : buildEditedParts(editingSession, draftParts);
     const stripped = stripEditDraftMetadata(nextParts);
-    const affected = affectedCheckpointsForMessage(detail?.messages ?? [], editingSession.messageId);
+    const affected = affectedCheckpointsForMessage(detail?.messages ?? [], editingSession.messageId, Boolean(editingSession.history));
     if (affected.length > 0) {
       setPendingStaleEdit({
         messageId: editingSession.messageId,
@@ -2544,7 +2660,6 @@ function ConversationsPageInner() {
 
   const handleSendNoAnswer = React.useCallback(async () => {
     if (editingSession) return;
-    if (agyRevisionActive) throw new Error(t("conversations.cli.needs_reply"));
     try {
       await handleSubmit(false);
     } catch (error) {
@@ -2553,7 +2668,7 @@ function ConversationsPageInner() {
       }
       throw error;
     }
-  }, [agyRevisionActive, editingSession, handleSubmit, t]);
+  }, [editingSession, handleSubmit, t]);
 
   const handleTogglePinConversation = React.useCallback(
     async (conversationId: string) => {
@@ -3213,6 +3328,20 @@ function ConversationsPageInner() {
             </> : t("input:chat.cli_checking")}
           </div>
         )}
+        {historyEditor?.history?.fragmentKeys && historyEditor.history.fragmentKeys.length > 1 && (
+          <div className="flex items-center gap-1 overflow-x-auto px-3">
+            {historyEditor.history.fragmentKeys.map((id, index, keys) => (
+              <Button key={id} type="button" size="xs" disabled={staleActionBusy}
+                variant={index === historyEditor.textPartIndex ? "default" : "outline"}
+                aria-pressed={index === historyEditor.textPartIndex}
+                onClick={() => setHistoryEditors(state => ({
+                  ...state, [historyEditor.conversationId]: { ...historyEditor, textPartIndex: index },
+                }))}>
+                {index + 1}/{keys.length}
+              </Button>
+            ))}
+          </div>
+        )}
         <ChatInput
           value={inputText}
           attachments={inputAttachments}
@@ -3391,6 +3520,29 @@ function ConversationsPageInner() {
             </DialogContent>
           </Dialog>
         )}
+        <Dialog open={missingFile !== null} onOpenChange={open => { if (!open) missingFile?.choose(null); }}>
+          <DialogContent>
+            <DialogHeader>
+              <DialogTitle>{t("conversations.cli.replace_file")}</DialogTitle>
+              <DialogDescription className="break-all">{missingFile?.name}</DialogDescription>
+            </DialogHeader>
+            <input type="file" className="w-full text-sm" aria-label={t("conversations.cli.replace_file")}
+              onChange={event => missingFile?.choose(event.target.files?.[0] ?? null)} />
+          </DialogContent>
+        </Dialog>
+        <Dialog open={summaryChoice !== null} onOpenChange={open => { if (!open) summaryChoice?.choose(null); }}>
+          <DialogContent>
+            <DialogHeader>
+              <DialogTitle>{t("conversations.cli.switch_version")}</DialogTitle>
+              <DialogDescription>{t("conversations.cli.select_revoke", { count: summaryChoice?.count ?? 0 })}</DialogDescription>
+            </DialogHeader>
+            <DialogFooter className="flex-wrap gap-2">
+              <Button variant="outline" onClick={() => summaryChoice?.choose(null)}>{t("conversations.stale.cancel")}</Button>
+              <Button variant="secondary" onClick={() => summaryChoice?.choose(true)}>{t("conversations.cli.remove_summaries")}</Button>
+              <Button onClick={() => summaryChoice?.choose(false)}>{t("conversations.cli.keep_summaries")}</Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
         <Dialog open={pendingStaleEdit !== null} onOpenChange={(next) => !next && !staleActionBusy && setPendingStaleEdit(null)}>
           <DialogContent data-testid="stale-edit-dialog">
             <DialogHeader>
@@ -3404,7 +3556,7 @@ function ConversationsPageInner() {
               <Button type="button" variant="outline" disabled={staleActionBusy} onClick={() => setPendingStaleEdit(null)}>
                 {t("conversations.stale.cancel")}
               </Button>
-              {!historyEditor && <Button
+              {(!historyEditor || !!pendingStaleEdit?.affectedIds.length) && <Button
                 type="button"
                 variant="secondary"
                 disabled={staleActionBusy}
@@ -3412,7 +3564,7 @@ function ConversationsPageInner() {
                   if (!pendingStaleEdit) return;
                   const current = pendingStaleEdit;
                   setStaleActionBusy(true);
-                  void commitEditedMessage(current.messageId, current.parts)
+                  void commitEditedMessage(current.messageId, current.parts, false, historyEditor ? current.affectedIds : undefined)
                     .then(() => setPendingStaleEdit(pending => pending === current ? null : pending))
                     .catch((error) => toast.error(error instanceof Error ? error.message : String(error)))
                     .finally(() => setStaleActionBusy(false));
@@ -3460,8 +3612,11 @@ function ConversationsPageInner() {
                   if (!pendingStaleDelete || !activeId) return;
                   const current = pendingStaleDelete;
                   setStaleActionBusy(true);
-                  void api.delete(`conversations/${activeId}/messages/${current.messageId}`)
-                    .then(() => setPendingStaleDelete(pending => pending === current ? null : pending))
+                  void api.delete<{ undo?: string }>(`conversations/${activeId}/messages/${current.messageId}${current.intent}`)
+                    .then((result) => {
+                      if (result?.undo) showDeleteUndo(activeId, result.undo);
+                      setPendingStaleDelete(pending => pending === current ? null : pending);
+                    })
                     .catch((error) => toast.error(error instanceof Error ? error.message : String(error)))
                     .finally(() => setStaleActionBusy(false));
                 }}
@@ -3477,8 +3632,11 @@ function ConversationsPageInner() {
                   if (!pendingStaleDelete || !activeId) return;
                   const current = pendingStaleDelete;
                   setStaleActionBusy(true);
-                  void api.delete(`conversations/${activeId}/messages/${current.messageId}?revokeAffectedCheckpoints=true`)
-                    .then(() => setPendingStaleDelete(pending => pending === current ? null : pending))
+                  void api.delete<{ undo?: string }>(`conversations/${activeId}/messages/${current.messageId}${current.intent ? current.intent + "&" : "?"}revokeAffectedCheckpoints=true`)
+                    .then((result) => {
+                      if (result?.undo) showDeleteUndo(activeId, result.undo);
+                      setPendingStaleDelete(pending => pending === current ? null : pending);
+                    })
                     .catch((error) => toast.error(error instanceof Error ? error.message : String(error)))
                     .finally(() => setStaleActionBusy(false));
                 }}

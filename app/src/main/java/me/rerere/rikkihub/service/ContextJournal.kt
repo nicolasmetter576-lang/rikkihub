@@ -315,6 +315,23 @@ internal object ContextJournal {
         }
     }
 
+    suspend fun followAgySelection(previous: Conversation, next: Conversation) {
+        if (policy(previous.id).excluded.isEmpty()) return
+        withContext(io) {
+            val current = policy(previous.id)
+            val excluded = current.excluded.toMutableSet()
+            val originals = previous.messageNodes.associateBy { it.id }
+            for (node in next.messageNodes) {
+                val old = originals[node.id] ?: continue
+                if (old.messages.none { it.id.toString() in current.excluded }) continue
+                old.messages.forEach { excluded.remove(it.id.toString()) }
+                excluded.add(node.currentMessage.id.toString())
+            }
+            if (excluded != current.excluded) save(options.copy(policies = options.policies +
+                ("${previous.id}/main" to current.copy(excluded = excluded))))
+        }
+    }
+
     suspend fun updatePolicies(
         conversationId: Uuid,
         edit: ContextEdit,

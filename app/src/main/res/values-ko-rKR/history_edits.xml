@@ -6,11 +6,21 @@
     <string name="history_edit_command">이 기기에서 이미 실행한 명령은 변경할 수 없습니다. 다른 메시지는 수정할 수 있습니다.</string>
     <string name="history_edit_body">본문 수정 · 첨부 파일과 도구 기록 유지</string>
     <string name="history_edit_local">로컬 대화만 수정 · 원래 기기에 연결하지 않음</string>
-    <string name="history_edit_revoke">저장하면 이 메시지를 포함하는 요약과 컨텍스트 초기화 기록이 취소됩니다. 더 이전 기록은 유지되며 이번 수정에 영향을 주지 않습니다.</string>
+    <string name="history_edit_revoke">관련 요약이 만료됩니다. 직접 편집한 내용과 컨텍스트 초기화 기록은 유지됩니다.</string>
     <string name="history_select_title">이 버전으로 전환할까요?</string>
-    <string name="history_select_revoke">이 메시지를 포함하는 요약 또는 컨텍스트 초기화 기록 %1$d개가 취소됩니다. 이전 기록은 유지됩니다.</string>
+    <string name="history_select_revoke">관련 요약 %1$d개가 만료됩니다. 직접 편집한 내용과 컨텍스트 초기화 기록은 유지됩니다.</string>
     <string name="history_select_confirm">취소 후 전환</string>
-    <string name="history_edit_needs_reply">초안이 유지되었습니다. 이전 메시지를 수정한 후에는 보내기를 짧게 눌러 답변을 받으세요.</string>
-    <string name="history_edit_last_version">이 메시지의 마지막 버전입니다. 기존 대화는 그대로 유지됩니다. 내용을 고치려면 본문을 편집하세요.</string>
-    <string name="agy_revision_pending">먼저 이전 응답 상태를 확인하세요. 새 질문은 대기열에 보관되어 있습니다.</string>
+    <string name="history_message_deleted">메시지를 삭제했습니다</string>
+    <string name="history_answer_once_question">제외한 질문에 이번만 다시 답할까요? 이후에도 계속 제외됩니다.</string>
+    <string name="history_answer_once">이번만 다시 답하기</string>
+    <string name="history_stale_summary">이 요약은 오래되어 기록만 유지되고 대화 맥락에서 제외됩니다.</string>
+    <string name="work_redirect">현재 대화로 보내기</string>
+    <string name="work_redirect_hint">대기 중인 메시지 또는 초안을 이 대화에서 선택한 분기로 보냅니다. 보낸 쪽은 다시 실행되지 않습니다.</string>
+    <string name="history_question_missing">원래 질문이 없습니다. 답변을 편집하거나 여기서 분기할 수 있습니다.</string>
+    <string name="history_keep_summaries">요약 유지</string>
+    <string name="history_replace_file">%1$s 파일이 없거나 변경되었습니다. 다시 선택하세요.</string>
+    <string name="work_join_fragment">이어 쓴 글 연결</string>
+    <string name="work_join_point">유지할 첫 글자 앞에 커서를 놓고 아래에서 연결 부분을 확인하세요. 새 텍스트만 요청합니다.</string>
+    <string name="work_join_continue">연결하고 계속 쓰기</string>
+    <string name="work_anchor">이어갈 질문</string>
 </resources>

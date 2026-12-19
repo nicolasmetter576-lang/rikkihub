@@ -95,7 +95,7 @@ class AcpClient(
         params: JsonObject = JsonObject(emptyMap()),
         beforeResume: ((JsonElement) -> Unit)? = null,
     ): JsonElement {
-        val response = call(method, params, beforeResume)
+        val response = call(method, params, beforeResume = beforeResume)
         return try {
             response.await()
         } finally {
@@ -107,6 +107,7 @@ class AcpClient(
     suspend fun call(
         method: String,
         params: JsonObject = JsonObject(emptyMap()),
+        beforeOutput: (suspend () -> Unit)? = null,
         beforeResume: ((JsonElement) -> Unit)? = null,
     ): Deferred<JsonElement> {
         failure.get()?.let { throw it }
@@ -126,7 +127,7 @@ class AcpClient(
                 put("id", id)
                 put("method", method)
                 put("params", params)
-            })
+            }, beforeOutput)
         } catch (error: Throwable) {
             response.completeExceptionally(error)
             throw error
@@ -150,7 +151,7 @@ class AcpClient(
         readers.forEach { it.join() }
     }
 
-    private suspend fun write(frame: JsonObject) {
+    private suspend fun write(frame: JsonObject, beforeOutput: (suspend () -> Unit)? = null) {
         val bytes = (JsonInstant.encodeToString(JsonObject.serializer(), frame) + "\n").toByteArray()
         writeMutex.withLock {
             try {
@@ -159,11 +160,18 @@ class AcpClient(
                     val prompt = if (params != null) currentCoroutineContext()[FreehandPrompt] else null
                     val revision = if (params != null) currentCoroutineContext()[AgyRevisionSend] else null
                     fun send() {
-                        revision?.beforeWrite(checkNotNull(params))
                         output.write(bytes)
                         output.flush()
                     }
-                    if (prompt == null) send() else prompt.write(params?.str("sessionId"), ::send)
+                    if (prompt == null) {
+                        revision?.beforeWrite(checkNotNull(params), markAttempt = false)
+                        beforeOutput?.invoke()
+                        revision?.writing()
+                        send()
+                    } else prompt.write(params?.str("sessionId")) {
+                        revision?.beforeWrite(checkNotNull(params))
+                        send()
+                    }
                 }
             } catch (error: IOException) {
                 throw failure.get() ?: AcpClosedException("Agent stdin closed", error)

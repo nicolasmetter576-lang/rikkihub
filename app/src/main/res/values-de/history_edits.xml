@@ -6,11 +6,21 @@
     <string name="history_edit_command">Dieser Befehl wurde auf diesem Gerät bereits ausgeführt. Andere Nachrichten lassen sich bearbeiten.</string>
     <string name="history_edit_body">Text bearbeiten · Anhänge und Werkzeugprotokolle bleiben erhalten</string>
     <string name="history_edit_local">Nur lokalen Chat bearbeiten · Keine Verbindung zum ursprünglichen Gerät</string>
-    <string name="history_edit_revoke">Beim Speichern werden die Zusammenfassungen und Kontextlöschungen für diese Nachricht rückgängig gemacht. Frühere Einträge bleiben erhalten und verhindern die Bearbeitung nicht.</string>
+    <string name="history_edit_revoke">Abhängige Zusammenfassungen werden ungültig. Bearbeitete Texte und Kontextlöschungen bleiben erhalten.</string>
     <string name="history_select_title">Version wechseln?</string>
-    <string name="history_select_revoke">Beim Wechsel werden die Zusammenfassungen und Kontextlöschungen für diese Nachricht rückgängig gemacht (%1$d). Frühere Einträge bleiben erhalten.</string>
+    <string name="history_select_revoke">%1$d Zusammenfassungen werden ungültig. Bearbeitete Texte und Kontextlöschungen bleiben erhalten.</string>
     <string name="history_select_confirm">Aufheben und wechseln</string>
-    <string name="history_edit_needs_reply">Dein Entwurf bleibt erhalten. Tippe auf Senden, damit der Assistent im bearbeiteten Chat antwortet.</string>
-    <string name="history_edit_last_version">Das ist die einzige Version dieser Nachricht. Der Chat bleibt unverändert. Bearbeite den Text, um ihn zu korrigieren.</string>
-    <string name="agy_revision_pending">Prüfe zuerst die letzte Antwort. Deine Frage bleibt in der Warteschlange.</string>
+    <string name="history_message_deleted">Nachricht gelöscht</string>
+    <string name="history_answer_once_question">Diese ausgeschlossene Frage einmal neu beantworten? Sie bleibt später ausgeschlossen.</string>
+    <string name="history_answer_once">Einmal beantworten</string>
+    <string name="history_stale_summary">Diese Zusammenfassung bleibt erhalten, wird aber nicht mehr als Kontext verwendet.</string>
+    <string name="work_redirect">An aktuellen Chat senden</string>
+    <string name="work_redirect_hint">Ausstehende Nachrichten oder den Entwurf an den gewählten Zweig dieses Chats senden. Der Absender wird nicht erneut ausgeführt.</string>
+    <string name="history_question_missing">Die ursprüngliche Frage fehlt. Du kannst die Antwort bearbeiten oder verzweigen.</string>
+    <string name="history_keep_summaries">Texte behalten</string>
+    <string name="history_replace_file">%1$s fehlt oder wurde geändert. Bitte erneut auswählen.</string>
+    <string name="work_join_fragment">Fortsetzung einfügen</string>
+    <string name="work_join_point">Setze den Cursor vor das erste zu behaltende Zeichen. Prüfe unten den Übergang. Nur neuer Text wird angefordert.</string>
+    <string name="work_join_continue">Einfügen und fortsetzen</string>
+    <string name="work_anchor">An diese Frage anknüpfen</string>
 </resources>

@@ -398,7 +398,9 @@ class RikkihubApp : Application(), SingletonImageLoader.Factory {
             runCatching { MutationRuntime.forContext(this@RikkihubApp).deleteRetiredFiles() }
                 .onFailure { Log.e(TAG, "deleting retired mutation files failed", it) }
             // Deleted conversations past their undo window are dropped for good.
-            runCatching { get<ConversationRepository>().purgeExpiredDeletedConversations() }
+            val processStart = System.currentTimeMillis() - (android.os.SystemClock.elapsedRealtime() -
+                android.os.Process.getStartElapsedRealtime())
+            runCatching { get<ConversationRepository>().purgeExpiredDeletedConversations(cleanBefore = processStart) }
                 .onFailure { Log.e(TAG, "purging deleted conversations failed", it) }
             runCatching {
                 val dao = get<me.rerere.rikkihub.data.db.dao.ConversationDAO>()
@@ -409,8 +411,8 @@ class RikkihubApp : Application(), SingletonImageLoader.Factory {
                 val history = get<me.rerere.rikkihub.data.cli.CliHistory>()
                 history.load()
                 val dao = get<me.rerere.rikkihub.data.db.dao.ConversationDAO>()
-                history.sweep { dao.existsByIdIncludingDeleted(it) }
-                get<me.rerere.rikkihub.data.cli.AgyProfileStore>().sweep { dao.existsByIdIncludingDeleted(it) }
+                history.sweep(processStart) { dao.existsByIdIncludingDeleted(it) }
+                get<me.rerere.rikkihub.data.cli.AgyProfileStore>().sweep(processStart) { dao.existsByIdIncludingDeleted(it) }
             }.onFailure { Log.e(TAG, "CLI history sweep failed", it) }
             runCatching {
                 me.rerere.rikkihub.data.ai.tools.codemode.CodemodeRunLogStore.cleanupStaleTempImages(cacheDir)

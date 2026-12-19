@@ -167,11 +167,35 @@ export function getContextUsageBreakdown(
 export function affectedCheckpointsForMessage(
   nodes: MessageNodeDto[],
   messageId: string,
+  agy = false,
+  replacementId?: string,
 ): MessageNodeDto[] {
   const idx = nodes.findIndex((node) => node.messages.some((msg) => msg.id === messageId));
   if (idx < 0) return [];
   const target = nodes[idx].messages[nodes[idx].selectIndex] ?? nodes[idx].messages[0];
   if (target?.isContextCheckpoint) return [];
+  if (agy) {
+    if (target?.id !== messageId) return [];
+    const replacement = nodes[idx].messages.find(item => item.id === replacementId);
+    if (replacement && target.parts && target.role === replacement.role && target.stopReason === replacement.stopReason &&
+      target.cliHistoryStatus === replacement.cliHistoryStatus && JSON.stringify(target.parts) === JSON.stringify(replacement.parts)) return [];
+    const positions = new Map(nodes.map((node, index) => [node.id, index]));
+    const affected = new Set<string>();
+    let previous = -1;
+    return nodes.filter((node, position) => {
+      const message = node.messages[node.selectIndex];
+      if (!message?.isContextCheckpoint || message.cliHistoryStatus === "stale") return false;
+      const meta = message.checkpointMeta;
+      const start = positions.get(meta?.rangeStartNodeId ?? "") ?? (meta?.fromOriginal ? 0 : previous + 1);
+      const end = positions.get(meta?.rangeEndNodeId ?? "") ?? position - 1;
+      const prior = meta?.supersededCheckpointNodeId ?? nodes[previous]?.id;
+      const inherits = !meta?.fromOriginal && affected.has(prior);
+      previous = position;
+      if (position <= idx || meta?.kind === "clear" || (!inherits && (idx < start || idx > end))) return false;
+      affected.add(node.id);
+      return true;
+    });
+  }
   return nodes.slice(idx + 1).filter((node) => {
     const current = node.messages[node.selectIndex] ?? node.messages[0];
     return Boolean(current?.isContextCheckpoint);

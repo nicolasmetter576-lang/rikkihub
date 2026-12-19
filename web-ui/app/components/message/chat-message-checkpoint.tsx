@@ -27,6 +27,7 @@ export function ChatMessageCheckpoint({ message, onEdit, onDelete }: ChatMessage
   const { t } = useTranslation("message");
   const [expanded, setExpanded] = React.useState(false);
   const body = checkpointText(message);
+  const stale = message.cliHistoryStatus === "stale";
   const isClear = message.checkpointMeta?.kind === "clear" || !body.trim();
 
   return (
@@ -39,14 +40,14 @@ export function ChatMessageCheckpoint({ message, onEdit, onDelete }: ChatMessage
       >
         <span className="h-px flex-1 bg-border" />
         {isClear ? <Eraser className="size-3.5" /> : <Package className="size-3.5" />}
-        <span>{t(isClear ? "chat_message.checkpoint_cleared_title" : "chat_message.checkpoint_title")}</span>
+        <span>{t(stale ? "page:conversations.cli.stale_summary" : isClear ? "chat_message.checkpoint_cleared_title" : "chat_message.checkpoint_title")}</span>
         {expanded ? <ChevronUp className="size-3.5" /> : <ChevronDown className="size-3.5" />}
         <span className="h-px flex-1 bg-border" />
       </button>
       {expanded ? (
         <div className="flex flex-col gap-2 rounded-lg bg-muted/60 px-4 pt-3 pb-1 text-sm">
           <p className="text-xs text-muted-foreground">
-            {t(isClear ? "chat_message.checkpoint_cleared_hint" : "chat_message.checkpoint_hint")}
+            {t(stale ? "page:conversations.cli.stale_summary" : isClear ? "chat_message.checkpoint_cleared_hint" : "chat_message.checkpoint_hint")}
           </p>
           {!isClear ? <Markdown content={body} /> : null}
           <div className="flex justify-end gap-1">

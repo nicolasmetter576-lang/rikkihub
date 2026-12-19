@@ -72,7 +72,12 @@ import me.rerere.rikkihub.service.ChatError
 import me.rerere.rikkihub.service.ChatErrorSolution
 import me.rerere.rikkihub.service.ChatService
 import me.rerere.rikkihub.service.agyRevisionText
+import me.rerere.rikkihub.service.agyBodyParts
+import me.rerere.rikkihub.service.agyQuestion
+import me.rerere.rikkihub.service.agyFollowing
 import me.rerere.rikkihub.service.isAgyLocalCommand
+import me.rerere.rikkihub.service.MissingAgyFile
+import me.rerere.rikkihub.service.excludedAgyQuestion
 import me.rerere.rikkihub.service.MessageQueueState
 import me.rerere.rikkihub.web.BadRequestException
 import me.rerere.rikkihub.web.ConflictException
@@ -492,13 +497,10 @@ fun Route.conversationRoutes(
                 throw CodedApiException(HttpStatusCode.Conflict, "ASSISTANT_CHANGED", "The active assistant changed")
             }
             val current = chatService.getConversationFlow(uuid).value
-            if (!request.answer && current.cliSession?.agentId == CliAgent.AGY && current.cliSession.agyRevision != null) {
-                throw CodedApiException(HttpStatusCode.Conflict, "AGY_REVISION_NEEDS_REPLY", "Send normally to continue this revision")
-            }
             if (expectedFreehand != null && expectedFreehand != (current.cliSession?.isFreehandAgy == true) ||
                 current.cliSession?.isFreehandAgy == true && expectedFreehand == null
             ) throw CodedApiException(HttpStatusCode.Conflict, "CLI_CHANGED", "CLI selection changed")
-            if (current.cliSession?.isFreehandAgy == true) {
+            if (request.answer && current.cliSession?.isFreehandAgy == true) {
                 try {
                     chatService.requireFreehandAgy(current)
                 } catch (e: IllegalStateException) {
@@ -633,15 +635,16 @@ fun Route.conversationRoutes(
                 val conversation = chatService.getConversationIfLoaded(uuid) ?: throw ConflictException("Conversation changed")
                 val original = conversation.messageNodes.firstOrNull { it.id == expectedNodeId }?.currentMessage
                 val cli = conversation.cliSession
-                if (cli?.agentId != CliAgent.AGY || cli.acpSessionId != request.expectedAgySessionId ||
-                    original?.id != messageId || original.isSynthetic || CompanionRevision.of(original) != null ||
+                if (cli?.agentId != CliAgent.AGY || cli.acpSessionId != request.expectedAgySessionId &&
+                    (request.expectedAgySessionId == null || cli.agyPreviousSid != request.expectedAgySessionId) ||
+                    original?.id != messageId || original.isSynthetic || CompanionRevision.of(original)?.complete == false ||
                     conversation.isAgyLocalCommand(messageId) || !chatService.canEditAgyHistory(conversation)
                 ) throw ConflictException("Conversation changed")
-                val next = request.parts.singleOrNull() as? UIMessagePart.Text
-                if (original.agyRevisionText() == null || next == null) {
-                    throw BadRequestException("Expected an editable message and a single replacement text")
-                }
-                listOf(UIMessagePart.Text(next.text))
+                val texts = request.parts.filterIsInstance<UIMessagePart.Text>()
+                if ((!original.isContextCheckpoint && original.agyRevisionText() == null) || texts.size != request.parts.size ||
+                    texts.size != 1 && (original.isContextCheckpoint || texts.size != original.agyBodyParts().size)
+                ) throw BadRequestException("Expected replacement text or one text per original fragment")
+                texts.map { UIMessagePart.Text(it.text) }
             }
             try {
                 chatService.editMessage(
@@ -650,6 +653,7 @@ fun Route.conversationRoutes(
                     failIfMissing = true,
                     expectedNodeId = expectedNodeId,
                     expectedAgySessionId = request.expectedAgySessionId,
+                    expectedSummary = request.expectedSummary,
                     expectedAffectedCheckpoints = request.expectedAffectedCheckpoints?.map { it.toUuid("checkpoint message id") },
                 )
             } catch (_: AgyHistoryRewriter.CoveredBySummary) {
@@ -667,7 +671,28 @@ fun Route.conversationRoutes(
 
             chatService.initializeConversation(uuid)
             try {
-                chatService.rerollDice(uuid, messageId, call.planPermit(uuid))
+                val chat = chatService.regenerationSource(uuid) ?: chatService.getConversationFlow(uuid).first()
+                val operation = call.request.queryParameters["operationId"]?.toUuid("operation id")
+                if (chat.cliSession?.agentId == CliAgent.AGY && operation != null) {
+                    val prior = conversationRepo.operationReceipt("agy:$uuid:$operation")
+                    if (prior != null) {
+                        if (prior.beforeToken != messageId.toString()) throw ConflictException("Reroll target changed")
+                        call.respond(HttpStatusCode.Accepted, mapOf("status" to
+                            if (prior.phase == "APPLIED") "completed" else prior.phase.lowercase()))
+                        return@post
+                    }
+                    val message = chat.currentMessages.singleOrNull { it.id == messageId }
+                        ?: throw ConflictException("Reroll target changed")
+                    val replacements = call.request.queryParameters.getAll("file").orEmpty().associate { item ->
+                        val index = item.substringBefore(':').toIntOrNull() ?: throw BadRequestException("Invalid attachment slot")
+                        val file = item.substringAfter(':').toLongOrNull() ?: throw BadRequestException("Invalid upload")
+                        index to file
+                    }
+                    chatService.submitAgyRequest(chat, message, operation, includeOnce = false, reroll = true,
+                        replacementFiles = replacements)
+                } else chatService.rerollDice(uuid, messageId, call.planPermit(uuid))
+            } catch (missing: MissingAgyFile) {
+                throw CodedApiException(HttpStatusCode.Conflict, "AGY_FILE_${missing.index}", missing.name)
             } catch (e: IllegalArgumentException) {
                 throw BadRequestException(e.message ?: "Cannot reroll this message")
             } catch (e: IllegalStateException) {
@@ -695,9 +720,19 @@ fun Route.conversationRoutes(
             val messageId = call.parameters["messageId"].toUuid("message id")
 
             chatService.initializeConversation(uuid)
-            try {
+            val undo = try {
                 chatService.deleteMessage(
                     uuid, messageId,
+                    deleteVersion = when (call.request.queryParameters["intent"]) {
+                        "version" -> true
+                        "message" -> false
+                        null -> null
+                        else -> throw BadRequestException("Unknown deletion intent")
+                    },
+                    expectedSelection = call.request.queryParameters["selected"]?.toUuid("selected message"),
+                    expectedAffectedCheckpoints = call.request.queryParameters["checkpoints"]?.split(',')?.map {
+                        it.toUuid("affected checkpoint")
+                    },
                     revokeAffectedCheckpoints = call.request.queryParameters["revokeAffectedCheckpoints"] == "true",
                 )
             } catch (changed: MutationConflictException) {
@@ -709,7 +744,17 @@ fun Route.conversationRoutes(
                 throw changed
             }
 
-            call.respond(HttpStatusCode.OK, mapOf("status" to "deleted"))
+            call.respond(HttpStatusCode.OK, buildMap {
+                put("status", "deleted")
+                if (undo != null) put("undo", undo.toString())
+            })
+        }
+
+        post("/{id}/messages/restore/{token}") {
+            val uuid = call.parameters["id"].toUuid("conversation id")
+            chatService.initializeConversation(uuid)
+            chatService.undoAgyDeletion(uuid, call.parameters["token"].toUuid("deletion id"))
+            call.respond(HttpStatusCode.OK, mapOf("status" to "restored"))
         }
 
         // POST /api/conversations/{id}/nodes/{nodeId}/select - Switch branch selection for a message node
@@ -722,7 +767,7 @@ fun Route.conversationRoutes(
             }
             if (request.revokeAffectedCheckpoints &&
                 (request.expectedCurrentId == null || request.expectedAffectedCheckpoints == null) ||
-                !request.revokeAffectedCheckpoints && request.expectedAffectedCheckpoints != null
+                request.expectedAffectedCheckpoints != null && request.expectedCurrentId == null
             ) throw BadRequestException("A confirmed selection requires both versions and the affected checkpoints")
 
             chatService.initializeConversation(uuid)
@@ -824,12 +869,50 @@ fun Route.conversationRoutes(
             val messageId = request.messageId.toUuid("message id")
 
             chatService.initializeConversation(uuid)
-            val conversation = chatService.getConversationFlow(uuid).first()
+            val conversation = chatService.regenerationSource(uuid) ?: chatService.getConversationFlow(uuid).first()
+            val operation = request.operationId?.toUuid("operation id")
+            if (operation != null && conversation.cliSession?.agentId == CliAgent.AGY) {
+                val receipt = conversationRepo.operationReceipt("agy:$uuid:$operation")
+                if (receipt != null) {
+                    if (receipt.beforeToken != messageId.toString()) throw ConflictException("Regeneration target changed")
+                    call.respond(HttpStatusCode.Accepted, mapOf("status" to
+                        if (receipt.phase == "APPLIED") "completed" else receipt.phase.lowercase()))
+                    return@post
+                }
+            }
             val node = conversation.getMessageNodeByMessageId(messageId)
             val message = node?.messages?.find { it.id == messageId }
                 ?: throw NotFoundException("Message not found")
-
-            chatService.regenerateAtMessage(uuid, message, siwcPermit = call.planPermit(uuid))
+            if (conversation.cliSession?.agentId == CliAgent.AGY) {
+                if (node.currentMessage.id != messageId || conversation.isAgyLocalCommand(messageId)) {
+                    throw ConflictException("No model question at this position")
+                }
+                val question = conversation.agyQuestion(message)
+                    ?: throw CodedApiException(HttpStatusCode.Conflict, "AGY_NO_QUESTION", "The original question is missing")
+                if (request.confirmedFollowing != null) {
+                    val following = conversation.agyFollowing(question).map { it.toString() }
+                    if (request.confirmedFollowing != following) {
+                        if (request.confirmedFollowing.isNotEmpty()) throw ConflictException("Following messages changed")
+                        val excluded = conversation.excludedAgyQuestion(question).isNotEmpty()
+                        throw CodedApiException(HttpStatusCode.Conflict,
+                            if (excluded) "AGY_EXCLUDED_FOLLOWING" else "AGY_FOLLOWING", "Confirm following messages")
+                    }
+                }
+                if (!request.includeOnce && conversation.excludedAgyQuestion(message).isNotEmpty()) {
+                    throw CodedApiException(HttpStatusCode.Conflict, "AGY_EXCLUDED", "This question was excluded")
+                }
+            }
+            if (conversation.cliSession?.agentId == CliAgent.AGY) {
+                try {
+                    val status = chatService.submitAgyRequest(conversation, message, operation ?: Uuid.random(), request.includeOnce,
+                        reroll = false, replacementFiles = request.replacementFiles)
+                    call.respond(HttpStatusCode.Accepted, mapOf("status" to status))
+                    return@post
+                } catch (missing: MissingAgyFile) {
+                    throw CodedApiException(HttpStatusCode.Conflict, "AGY_FILE_${missing.index}", missing.name)
+                }
+            } else chatService.regenerateAtMessage(uuid, message, siwcPermit = call.planPermit(uuid),
+                operationId = operation, includeOnce = request.includeOnce)
             call.respond(HttpStatusCode.Accepted, mapOf("status" to "accepted"))
         }
 

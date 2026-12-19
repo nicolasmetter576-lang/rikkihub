@@ -379,6 +379,7 @@ fun ChatMessage(
             ) {
                 ChatMessageActionButtons(
                     message = message,
+                    confirmInChat = isCliSession,
                     onRegenerate = onRegenerate,
                     node = node,
                     onUpdate = onUpdate,

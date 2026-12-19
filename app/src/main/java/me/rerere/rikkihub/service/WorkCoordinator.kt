@@ -42,6 +42,7 @@ import me.rerere.rikkihub.data.db.entity.BoardStewardInboxEntity
 import me.rerere.rikkihub.data.model.CollaborationMode
 import me.rerere.rikkihub.data.model.Conversation
 import me.rerere.rikkihub.utils.JsonInstant
+import me.rerere.ai.ui.limitContext
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.uuid.Uuid
 
@@ -189,12 +190,17 @@ internal class WorkCoordinator(
         val mode = if (cli != null) chat.resolveCliProfileMode(conversation) else null
         if (cli != null && (cli.agentId != CliAgent.AGY || mode == AgyProfileMode.RAW_AGY)) return null
         val policy = ContextJournal.policy(conversation.id)
-        val messages = policy.project(conversation).currentMessages
+        val projected = policy.project(conversation)
+        val messages = if (cli?.agentId == CliAgent.AGY) projected.messageNodes.withoutLocalCommands()
+            .map { it.currentMessage } else projected.currentMessages
         val at = messages.indexOfFirst { it.id.toString() == anchor }
         if (at < 0 && anchor != conversation.id.toString() || messages.drop(at + 1).any { it.isClearContextCheckpoint }) return null
+        val prefix = messages.take(at + 1)
+        val dependencies = if (cli?.agentId == CliAgent.AGY) {
+            prefix.limitContext(route.assistant.contextMessageLimit)
+        } else prefix
         val branch = CliPrompts.hash(buildString {
-            for (index in 0..at) {
-                val message = messages[index]
+            for (message in dependencies) {
                 appendLine(message.id)
                 appendLine(message.toRawText())
                 for (tool in message.getTools()) appendLine(JsonInstant.encodeToString(tool))
@@ -248,7 +254,7 @@ internal class WorkCoordinator(
 
     private suspend fun valid(task: WorkTask, destination: WorkTarget): Boolean {
         val source = route(task.conversationId) ?: return false
-        val now = target(source, task.anchor, destination.model) ?: return false
+        val now = target(source, destination.deliveryAnchor ?: task.anchor, destination.model) ?: return false
         return now.branch == destination.branch && now.authorization == destination.authorization &&
             (destination.process != process || now.permissionEpoch == destination.permissionEpoch)
     }
@@ -260,7 +266,7 @@ internal class WorkCoordinator(
         block: suspend () -> Unit,
     ) {
         ready.await()
-        val anchor = conversation.currentMessages.lastOrNull { it.role == MessageRole.USER } ?: return block()
+        val anchor = conversation.cliHistoryMessages().lastOrNull { it.role == MessageRole.USER } ?: return block()
         val source = chat.boardSteward?.route(conversation) ?: return block()
         val destination = target(source, anchor.id.toString(), model?.toString()) ?: return block()
         val spec = WorkLedger.Spec(
@@ -290,12 +296,26 @@ internal class WorkCoordinator(
             val destination = JsonInstant.decodeFromString<WorkTarget>(task.payload)
             val source = checkNotNull(route(task.conversationId)) { "原会话已删除或角色不可用。" }
             check(valid(task, destination)) { "目标分支、角色、模型、上下文或权限已改变。原成果已保留。" }
-            if (!approval) checkDispatch(task, source)
+            val resumeVersion = if (task.role == "main" && task.attempt > 1 && task.backend.startsWith("AGY")) {
+                ledger.operations(task.id).singleOrNull { it.name == "RESUME_TEXT" && it.attempt == task.attempt }?.scope
+            } else null
+            val prefix = resumeVersion?.let { ledger.text(it) }
+            if (!approval && prefix == null) checkDispatch(task, source)
             val events = ledger.inbox(task)
             val resuming = !approval && (task.attempt > 1 || events.isNotEmpty() || destination.version != null)
-            val delivery = if (resuming) delivery(task, destination, events) else null
+            val delivery = when {
+                prefix != null -> buildJsonObject {
+                    put("source", "RikkiHub")
+                    put("type", "continue_truncated_text")
+                    put("task", task.id)
+                    put("instruction", "Continue the accepted text below. Return only new text after its last character. Do not use tools.")
+                    put("progress", prefix.takeLast(8192).dropWhile { it.isLowSurrogate() })
+                }.toString()
+                resuming -> delivery(task, destination, events)
+                else -> null
+            }
             val run = WorkRun(ledger, task, destination, source.config, events, delivery, resuming,
-                workspaceId = source.assistant.workspaceId?.toString()) {
+                workspaceId = source.assistant.workspaceId?.toString(), resumedText = prefix, resumedVersion = resumeVersion) {
                 valid(task, destination) && (delivery?.contains("\"files\":") != true ||
                     chat.canReadWorkFiles(checkNotNull(route(task.conversationId)), task.role, destination.model))
             }
@@ -341,11 +361,14 @@ internal class WorkCoordinator(
             val sender = event.senderId?.let { ledger.get(it) }
             val version = event.versionId?.let { checkNotNull(ledger.version(it)) }
             val text = version?.let { ledger.text(it.id) }
-            val files = if (event.kind == WorkKind.RESULT && sender != null) {
-                check(valid(sender, JsonInstant.decodeFromString<WorkTarget>(sender.payload))) {
+            val recipient = if (destination.forwardedFrom != null && sender?.parentId == destination.forwardedFrom) {
+                ledger.get(destination.forwardedFrom)
+            } else task
+            val files = if (event.kind == WorkKind.RESULT && sender != null && sender.parentId == recipient?.id && recipient != null) {
+                if (recipient.id == task.id) check(valid(sender, JsonInstant.decodeFromString<WorkTarget>(sender.payload))) {
                     "成果的来源授权或目标已变更，未自动转交。"
                 }
-                WorkFiles.forDelivery(ledger, sender, task) {
+                WorkFiles.forDelivery(ledger, sender, recipient) {
                     chat.canReadWorkFiles(checkNotNull(route(task.conversationId)), task.role, destination.model)
                 }
             } else null
@@ -389,8 +412,14 @@ internal class WorkCoordinator(
 
     suspend fun control(
         task: WorkTask, operationId: String, action: WorkAction, scope: Map<String, Long>? = null,
+        redirect: Boolean = false,
     ): Boolean {
         ready.await()
+        if (redirect) {
+            if (action != WorkAction.RETRY) return false
+            val source = route(task.conversationId) ?: return false
+            return redirect(task, task.conversationId, WorkLedger.Recipient(source.conversation), false, operationId)
+        }
         val changed = ledger.control(task.id, task.attempt, task.revision, operationId, action, scope) ?: return false
         for (affected in changed) {
             when (affected.status) {
@@ -438,6 +467,40 @@ internal class WorkCoordinator(
                 }
             }
         }
+    }
+
+    private fun deliveryQuestions(chat: Conversation): List<UIMessage> =
+        ContextJournal.policy(chat.id).project(chat).cliHistoryMessages().afterContextClear()
+            .filter { it.role == MessageRole.USER && !it.isContextCheckpoint && !it.isSynthetic }
+
+    suspend fun anchors(id: String): Map<String, String> {
+        val recipient = route(id)?.conversation ?: return emptyMap()
+        return deliveryQuestions(recipient).asReversed().associate { message ->
+            message.id.toString() to message.toRawText().trim().take(100)
+        }
+    }
+
+    suspend fun redirect(
+        task: WorkTask, conversationId: String, recipient: WorkLedger.Recipient, companion: Boolean, operation: String,
+        selectedAnchor: String? = null,
+    ): Boolean {
+        ready.await()
+        val source = route(conversationId) ?: return false
+        if (recipient != WorkLedger.Recipient(source.conversation) || companion && source.mode == CollaborationMode.SOLO) return false
+        val questions = deliveryQuestions(source.conversation)
+        if (selectedAnchor != null && questions.none { it.id.toString() == selectedAnchor }) return false
+        val anchor = selectedAnchor ?: questions.lastOrNull()?.id?.toString() ?: conversationId
+        val model = source.assistant.chatModelId ?: source.settings.chatModelId
+        val destination = target(source, anchor, model.toString())?.copy(
+            version = task.draftId, deliveryAnchor = anchor, forwardedFrom = task.id,
+        ) ?: return false
+        val spec = WorkLedger.Spec(
+            conversationId, anchor, if (companion) "companion" else "main", ledger.input(task),
+            backend = if (if (companion) source.usesAgy else source.conversation.cliSession != null) "AGY" else model.toString(),
+            label = task.label, contextKey = destination.branch, autoWake = source.config.autoWake,
+            payload = JsonInstant.encodeToString(destination),
+        )
+        return ledger.redirect(task, recipient, spec, operation)
     }
 
     suspend fun transfer(

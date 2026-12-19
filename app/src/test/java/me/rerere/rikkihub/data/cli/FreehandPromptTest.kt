@@ -98,7 +98,7 @@ class FreehandPromptTest {
             }
             val error = runCatching { f.permit.confirm(end) }.exceptionOrNull()
             assertTrue(case, error is IllegalStateException)
-            assertEquals(case, case == "restored", error is FreehandPrompt.MissingReceipt)
+            assertEquals(case, case == "restored" || case == "new", error is FreehandPrompt.MissingReceipt)
             if (error is FreehandPrompt.MissingReceipt) assertTrue(error.prompt === f.permit)
             assertFalse(case, f.permit.canExecute("sid"))
             assertFalse(case, f.permit.preInvocation("sid"))

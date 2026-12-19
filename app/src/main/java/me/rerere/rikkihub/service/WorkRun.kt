@@ -69,6 +69,8 @@ internal data class WorkTarget(
     val workerModel: String? = null,
     val inboxId: String? = null,
     val parentAttempt: Int = 0,
+    val deliveryAnchor: String? = null,
+    val forwardedFrom: String? = null,
     val process: String = "",
     val permissionEpoch: String? = null,
 )
@@ -83,6 +85,8 @@ internal class WorkRun(
     val delivery: String?,
     val resuming: Boolean,
     workspaceId: String? = null,
+    val resumedText: String? = null,
+    val resumedVersion: String? = null,
     private val current: suspend () -> Boolean,
 ) : AbstractCoroutineContextElement(Key) {
 
@@ -91,7 +95,7 @@ internal class WorkRun(
         private set
     @Volatile var uncertain = false
         private set
-    @Volatile var continuingText = false
+    @Volatile var continuingText = resumedText != null
     suspend fun mayContinueText(): Boolean = config.autoContinue && !waiting && current()
     var approvalMessage: String? = null
     @Volatile var failure: String? = null
@@ -380,8 +384,13 @@ internal class WorkRun(
         body = text
     }
 
+    suspend fun keepContinuation(text: String) {
+        val piece = ledger.save(task.conversationId, "未合并的续写片段", text, taskId = task.id)
+        ledger.linkRecord(task, "CONTINUATION", piece.id)
+    }
+
     suspend fun checkpoint(text: String) {
-        if (text.isNotEmpty()) ledger.checkpoint(task, text)
+        if (text.isNotEmpty()) ledger.checkpoint(task, resumedText.orEmpty() + text)
     }
 
     suspend fun beforeSend(assembled: List<UIMessage>? = null) {

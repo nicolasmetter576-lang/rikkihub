@@ -8,7 +8,7 @@ export type MessageStopReason =
   | "step_limit"
   | "incomplete";
 
-export type CliHistoryStatus = "restored" | "partial" | "disabled" | "uncertain" | "compressed";
+export type CliHistoryStatus = "restored" | "partial" | "disabled" | "uncertain" | "compressed" | "stale" | "manual" | "action" | "unsent";
 
 /**
  * UI Message

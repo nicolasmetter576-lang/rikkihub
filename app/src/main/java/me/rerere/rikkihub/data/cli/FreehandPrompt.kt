@@ -14,6 +14,7 @@ internal class FreehandPrompt(
     private val restored: Boolean,
     private val current: suspend () -> Boolean,
     private val persistOrigin: suspend () -> Unit,
+    earlyStart: Boolean = false,
 ) : AbstractCoroutineContextElement(Key) {
     companion object Key : CoroutineContext.Key<FreehandPrompt> {
         private const val MISSING_RECEIPT = "未收到本次 Antigravity 执行检查回执，请核对本轮结果。"
@@ -25,7 +26,7 @@ internal class FreehandPrompt(
     private var active: (() -> Boolean)? = null
     private var claimed = false
     private var sent = false
-    private var started = false
+    private var started = earlyStart
     private var invoked = false
     private var stopped = false
     @Volatile var observedAction = false
@@ -116,7 +117,7 @@ internal class FreehandPrompt(
         if (!confirmed) {
             // The permit is already revoked. This failure only identifies a candidate for
             // read-only transcript verification after process exit. It never grants execution.
-            check(restored && sent && !observedAction && result?.hasExplicitStopReason == true &&
+            check(sent && !observedAction && result?.hasExplicitStopReason == true &&
                 result.stopReason == "end_turn" && !result.parked && !result.handoffUncertain
             ) { MISSING_RECEIPT }
             val live = try {

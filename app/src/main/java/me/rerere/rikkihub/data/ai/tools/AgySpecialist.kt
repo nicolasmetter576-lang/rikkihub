@@ -198,7 +198,7 @@ internal suspend fun runAgySpecialist(
             val session = lease.open(resumeId, "rikkihub-specialist-${run.runId}", system, registered) { emptyList() }
             try {
                 sessionBinding = owner?.let { target.binding(it, session.opened.sessionId) }
-                val failed = applyCliChoices(session.channel, target.cli)
+                val failed = applyCliChoices(session.channel, target.cli.reset())
                 check(failed.isEmpty()) { context.getString(R.string.collab_status_agy_options, failed.joinToString()) }
                 model = session.channel.runtime.value.effectiveModelId ?: model
                 run.requireCurrent()

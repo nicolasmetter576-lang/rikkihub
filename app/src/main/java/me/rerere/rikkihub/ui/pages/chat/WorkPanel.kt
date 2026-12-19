@@ -573,6 +573,7 @@ private val WorkDiagnosis.Next.label: Int
     get() = when (this) {
         WorkDiagnosis.Next.PUBLISH -> R.string.work_diag_next_publish
         WorkDiagnosis.Next.KEEP -> R.string.work_diag_next_keep
+        WorkDiagnosis.Next.REDIRECT -> R.string.work_redirect_hint
         WorkDiagnosis.Next.DELIVER -> R.string.work_diag_next_deliver
         WorkDiagnosis.Next.CONTINUE -> R.string.work_diag_next_continue
         WorkDiagnosis.Next.RESTART -> R.string.work_diag_next_restart
@@ -632,6 +633,12 @@ private fun ColumnScope.WorkDetails(
     }
     val diagnosis = trace.diagnosis?.takeIf { it.attempt == task.attempt && it.revision == task.revision }
     var retry by remember(task.id, task.attempt, task.revision) { mutableStateOf(false) }
+    var redirect by remember(task.id, task.attempt, task.revision) { mutableStateOf(false) }
+    if (redirect) {
+        TextButton(onClick = { redirect = false }) { Text(stringResource(R.string.cancel)) }
+        TransferDocument(work, task.name(), redirect = task, onDone = { redirect = false })
+        return
+    }
     var writing by rememberSaveable { mutableStateOf(false) }
     var note by rememberSaveable { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
@@ -649,6 +656,41 @@ private fun ColumnScope.WorkDetails(
                 busy = false
             }
         }
+    }
+    val continuation = trace.operations.lastOrNull { it.name == "CONTINUATION" }
+    val piece = if (continuation == null) trace.files.lastOrNull { it.label == "未合并的续写片段" }?.id
+        else continuation.scope.takeIf { continuation.attempt == task.attempt }
+    val draftId = task.draftId
+    var joining by remember(task.id, task.revision, piece) { mutableStateOf(false) }
+    val canJoin = draftId != null && piece != null && task.backend.startsWith("AGY") && task.role == "main" &&
+        task.status in setOf(WorkStatus.FAILED, WorkStatus.INTERRUPTED, WorkStatus.STOPPED, WorkStatus.UNKNOWN)
+    if (joining && canJoin && piece != null && draftId != null) {
+        val pieces by produceState<Pair<String, String>?>(null, draftId, piece) {
+            value = work.ledger.text(draftId) to work.ledger.text(piece)
+        }
+        val original = pieces?.first.orEmpty()
+        var tail by remember(pieces) { mutableStateOf(androidx.compose.ui.text.input.TextFieldValue(pieces?.second.orEmpty())) }
+        AlertDialog(
+            onDismissRequest = { joining = false },
+            title = { Text(stringResource(R.string.work_join_fragment)) },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Hint(stringResource(R.string.work_join_point))
+                    androidx.compose.material3.OutlinedTextField(
+                        value = tail, onValueChange = { tail = it }, readOnly = true, maxLines = 7,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Text(original.takeLast(160) + tail.text.drop(tail.selection.min).take(160))
+                }
+            },
+            confirmButton = {
+                TextButton(enabled = pieces != null && !busy, onClick = {
+                    val offset = tail.selection.min
+                    act { work.ledger.resumeText(task, draftId, piece, offset, Uuid.random().toString()) }
+                }) { Text(stringResource(R.string.work_join_continue)) }
+            },
+            dismissButton = { TextButton(onClick = { joining = false }) { Text(stringResource(R.string.cancel)) } },
+        )
     }
     val settings = LocalSettings.current
     val model = Uuid.parseOrNull(task.backend)?.let { settings.findModelById(it)?.displayName }
@@ -669,7 +711,7 @@ private fun ColumnScope.WorkDetails(
         confirmButton = {
             TextButton(enabled = !busy, onClick = {
                 retry = false
-                act { work.control(task, Uuid.random().toString(), WorkAction.RETRY) }
+                act { work.control(task, Uuid.random().toString(), WorkAction.RETRY, redirect = diagnosis.next == WorkDiagnosis.Next.REDIRECT) }
             }) { Text(stringResource(R.string.common_confirm)) }
         },
         dismissButton = {
@@ -690,6 +732,10 @@ private fun ColumnScope.WorkDetails(
         item {
             FlowRow(verticalArrangement = Arrangement.spacedBy(2.dp), itemVerticalAlignment = Alignment.CenterVertically) {
                 TextButton(onClick = { onVersion(task.inputId) }) { Text(stringResource(R.string.work_input)) }
+                if (canJoin) TextButton(enabled = !busy, onClick = { joining = true }) { Text(stringResource(R.string.work_join_fragment)) }
+                if (diagnosis?.next == WorkDiagnosis.Next.REDIRECT) {
+                    TextButton(enabled = !busy, onClick = { redirect = true }) { Text(stringResource(R.string.work_transfer)) }
+                }
                 task.draftId?.let { id ->
                     TextButton(onClick = { onVersion(id) }) { Text(stringResource(R.string.work_progress)) }
                 }
@@ -710,6 +756,7 @@ private fun ColumnScope.WorkDetails(
                         WorkAction.RESUME -> R.string.auto_translate_resume
                         WorkAction.RETRY -> when (diagnosis?.next) {
                             WorkDiagnosis.Next.PUBLISH -> R.string.work_retry_save
+                            WorkDiagnosis.Next.REDIRECT -> R.string.work_redirect
                             WorkDiagnosis.Next.DELIVER -> R.string.work_retry_delivery
                             WorkDiagnosis.Next.CONTINUE -> R.string.work_retry_after
                             else -> R.string.collab_retry

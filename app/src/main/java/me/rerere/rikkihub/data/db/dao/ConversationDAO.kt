@@ -89,6 +89,11 @@ interface ConversationDAO {
     @Query("SELECT * FROM conversationentity WHERE id = :id AND deleted_at IS NULL")
     suspend fun getConversationById(id: String): ConversationEntity?
 
+    @Query("""SELECT id FROM conversationentity WHERE deleted_at IS NULL AND
+        (instr(cli_session, '"agyPendingTurn":"') > 0 OR instr(cli_session, '"agyUnsettled":["') > 0 OR
+            instr(cli_session, '"agyVariableChange":"') > 0)""")
+    suspend fun pendingAgyChats(): List<String>
+
     /** 包括 tombstone（软删除）的行；恢复/ABA 校验专用，普通读路径不得用它。 */
     @Query("SELECT * FROM conversationentity WHERE id = :id")
     suspend fun getConversationByIdIncludingDeleted(id: String): ConversationEntity?

@@ -24,6 +24,7 @@ import me.rerere.rikkihub.data.board.WorkArchive
 import me.rerere.rikkihub.data.board.WorkLedger
 import me.rerere.rikkihub.data.board.WorkStatus
 import me.rerere.rikkihub.data.cli.AgyProfileStore
+import me.rerere.rikkihub.data.cli.AgyPendingTurn
 import me.rerere.rikkihub.data.cli.AgyRevisionStore
 import me.rerere.rikkihub.data.cli.CliAgent
 import me.rerere.rikkihub.data.cli.CliPrompts
@@ -630,8 +631,15 @@ class ConversationRepository(
     suspend fun updateConversation(
         conversation: Conversation,
         deletedMessageIds: Set<Uuid> = emptySet(),
+        retainedFiles: List<AttachmentRetentionEntity> = emptyList(),
+        agyOperations: Map<Uuid, Uuid> = emptyMap(),
     ): ConversationVersion =
-        ConversationVersion(0, conversation.generation, persistConversation(conversation, deletedMessageIds = deletedMessageIds))
+        ConversationVersion(0, conversation.generation, persistConversation(
+            conversation, deletedMessageIds = deletedMessageIds, retainedFiles = retainedFiles, agyOperations = agyOperations,
+        ))
+
+    internal suspend fun commitRecoveredAgyTurn(chat: Conversation, pending: AgyPendingTurn): ConversationVersion =
+        ConversationVersion(0, chat.generation, persistConversation(chat, agyOperations = pending.operations, recovered = pending))
 
     /**
      * Import of a conversation whose id may have been used before (backup importers derive stable
@@ -727,9 +735,33 @@ class ConversationRepository(
         )
     }
 
+    internal suspend fun rememberAgyRequest(
+        id: Uuid, operation: Uuid, message: Uuid, phase: String, selection: String = "",
+    ): String = database.withTransaction {
+        val key = "agy:$id:$operation"
+        val prior = database.operationReceiptDao().get(key)
+        if (prior != null) {
+            if (prior.beforeToken != message.toString()) throw MutationConflictException("Regeneration target changed")
+            if (phase == "QUEUED" || prior.phase == "APPLIED") return@withTransaction prior.phase
+        }
+        val owner = if (phase == "JOINED") database.operationReceiptDao().get(selection) else null
+        val terminal = owner?.takeIf { it.phase in setOf("APPLIED", "FAILED", "CANCELLED") }
+        val actual = terminal?.phase ?: phase
+        writeReceipt(key, id.toString(), actual, before = message.toString(), after = terminal?.afterToken ?: selection)
+        if (actual == "APPLIED" || actual == "FAILED" || actual == "CANCELLED") {
+            database.operationReceiptDao().finishJoinedRequests("conversation:$id", key, actual, selection, System.currentTimeMillis())
+        }
+        actual
+    }
+
     /** Durable operation receipt (written in the same Room transaction as the business row). */
-    suspend fun operationReceipt(operationId: String): me.rerere.rikkihub.data.db.entity.OperationReceiptEntity? =
-        database.operationReceiptDao().get(operationId)
+    suspend fun operationReceipt(operationId: String): OperationReceiptEntity? {
+        val dao = database.operationReceiptDao()
+        val receipt = dao.get(operationId) ?: return null
+        if (receipt.phase != "JOINED") return receipt
+        val owner = dao.get(receipt.afterToken) ?: return receipt.copy(phase = "DISPATCHING")
+        return receipt.copy(phase = owner.phase, afterToken = owner.afterToken)
+    }
 
     /** Retention rows for managed upload files a command stopped referencing (never immediate deletion). */
     fun retentionForReleasedFiles(conversationId: Uuid, urls: Collection<String>, reason: String): List<AttachmentRetentionEntity> {
@@ -768,13 +800,22 @@ class ConversationRepository(
         operationId: String = "",
         retainedFiles: List<AttachmentRetentionEntity> = emptyList(),
         deletedMessageIds: Set<Uuid> = emptySet(),
+        agyOperations: Map<Uuid, Uuid> = emptyMap(),
+        recovered: AgyPendingTurn? = null,
     ): Long {
         val conversationId = conversation.id.toString()
         val dirty = conversationId in dirtyConversationIds
+        val deferSearch = conversation.cliSession?.agentId == CliAgent.AGY
         val (prevBaseline, mySeq) = beginBaselineWrite(conversationId)
         var newRevision = conversation.revision
         var committed = false
         var nextBaseline: PersistedConversationBaseline? = null
+        var deferredIndex: (() -> Map<String, Map<String, PersistedFtsEntry>>?)? = null
+        fun index(write: () -> Map<String, Map<String, PersistedFtsEntry>>?): Map<String, Map<String, PersistedFtsEntry>>? {
+            if (!deferSearch) return write()
+            deferredIndex = write
+            return null
+        }
         val detachedCodemodeLogs = LinkedHashSet<String>()
         try {
             database.withTransaction {
@@ -840,13 +881,13 @@ class ConversationRepository(
                         }
                         batch.flush()
                         changed.forEach { signatures[it.id.toString()] = nodeSignature(it) }
-                        messageFtsManager.indexConversationSync(conversation)
+                        index { messageFtsManager.indexConversationSync(conversation) }
                     } else {
                         Log.d(TAG, "dirty conversation $conversationId: no node changes to persist")
                     }
                 } else if (existing == null) {
                     val nodes = saveMessageNodes(conversationId, conversation.messageNodes)
-                    val nextFts = messageFtsManager.insertNewConversationSync(conversation)
+                    val nextFts = index { messageFtsManager.insertNewConversationSync(conversation) }
                     nextBaseline = PersistedConversationBaseline(
                         generation = durableGeneration,
                         nodes = nodes,
@@ -909,13 +950,15 @@ class ConversationRepository(
                         messageNodeDAO.updatePositionAndSelection(conversationId, nodeId, nodeIndex, selectIndex)
                     }
 
-                    val nextFts = messageFtsManager.indexConversationDeltaSync(
-                        conversationId = conversationId,
-                        changedNodes = contentUpsertNodes,
-                        removedNodeIds = removedNodeIds,
-                        currentFtsByNode = prevBaseline.ftsByNode,
-                        validNodeIds = nextNodes.keys,
-                    )
+                    val nextFts = index {
+                        messageFtsManager.indexConversationDeltaSync(
+                            conversationId = conversationId,
+                            changedNodes = contentUpsertNodes,
+                            removedNodeIds = removedNodeIds,
+                            currentFtsByNode = prevBaseline.ftsByNode,
+                            validNodeIds = nextNodes.keys,
+                        )
+                    }
                     nextBaseline = PersistedConversationBaseline(
                         generation = durableGeneration,
                         nodes = nextNodes,
@@ -925,7 +968,7 @@ class ConversationRepository(
                     messageNodeDAO.deleteByConversation(conversationId)
                     val nodes = saveMessageNodes(conversationId, conversation.messageNodes)
                     deleteFavoritesOfRemovedNodes(conversationId, conversation.messageNodes)
-                    val nextFts = messageFtsManager.indexConversationSync(conversation)
+                    val nextFts = index { messageFtsManager.indexConversationSync(conversation) }
                     nextBaseline = PersistedConversationBaseline(
                         generation = durableGeneration,
                         nodes = nodes,
@@ -943,7 +986,28 @@ class ConversationRepository(
                         }
                     }
                 }
+                if (deferredIndex != null) {
+                    if (database.operationReceiptDao().get("agy-search:$conversationId") != null) {
+                        deferredIndex = { messageFtsManager.indexConversationSync(conversation) }
+                    }
+                    markPendingIndex(conversationId, durableGeneration, newRevision)
+                }
                 writeRetentionSync(retainedFiles)
+                if (recovered?.workId != null && recovered.workAttempt != null) {
+                    workLedger.recoverAgyReply(recovered.workId, recovered.workAttempt,
+                        checkNotNull(recovered.candidate.acpSessionId), conversationId)
+                }
+                if (recovered != null && agyOperations.isEmpty()) {
+                    database.operationReceiptDao().finishJoinedRequests("conversation:$conversationId",
+                        "agy:$conversationId:${recovered.reply}", "APPLIED", "$durableGeneration:$newRevision", System.currentTimeMillis())
+                }
+                agyOperations.forEach { (operation, message) ->
+                    val owner = "agy:$conversationId:$operation"
+                    val version = "$durableGeneration:$newRevision"
+                    writeReceipt(owner, conversationId, "APPLIED", before = message.toString(), after = version)
+                    database.operationReceiptDao().finishJoinedRequests("conversation:$conversationId", owner,
+                        "APPLIED", version, System.currentTimeMillis())
+                }
                 if (operationId.isNotBlank()) {
                     writeReceipt(
                         operationId = operationId,
@@ -954,6 +1018,10 @@ class ConversationRepository(
                 }
             }
             committed = true
+            deferredIndex?.let { write ->
+                val indexed = finishPendingIndex(conversationId, "${conversation.generation}:$newRevision", write)
+                nextBaseline = nextBaseline?.let { PersistedConversationBaseline(it.generation, it.nodes, indexed) }
+            }
         } finally {
             finishBaselineWrite(conversationId, mySeq, committed, nextBaseline)
         }
@@ -961,6 +1029,40 @@ class ConversationRepository(
             cleanupOrphanCodemodeLogs(detachedCodemodeLogs)
         }
         return newRevision
+    }
+
+    private suspend fun markPendingIndex(id: String, generation: Long, revision: Long) {
+        val now = System.currentTimeMillis()
+        database.operationReceiptDao().upsert(OperationReceiptEntity(
+            operationId = "agy-search:$id", domain = "AGY_SEARCH", objectKey = id, phase = "PENDING",
+            afterToken = "$generation:$revision", createdAt = now, updatedAt = now,
+        ))
+    }
+
+    private suspend fun finishPendingIndex(
+        id: String,
+        version: String? = null,
+        write: (() -> Map<String, Map<String, PersistedFtsEntry>>?)? = null,
+    ): Map<String, Map<String, PersistedFtsEntry>>? = try {
+        database.withTransaction {
+            val dao = database.operationReceiptDao()
+            val pending = dao.get("agy-search:$id") ?: return@withTransaction null
+            if (version != null && version != pending.afterToken) return@withTransaction null
+            val current = conversationDAO.getConversationById(id)
+            val result = when {
+                current == null -> null
+                write != null && version == "${current.generation}:${current.revision}" -> write()
+                else -> messageFtsManager.indexConversationSync(
+                    conversationEntityToConversation(current, loadMessageNodes(id, seedBaseline = false)))
+            }
+            dao.deleteByIds(listOf(pending.operationId))
+            result
+        }
+    } catch (cancel: CancellationException) {
+        throw cancel
+    } catch (error: Exception) {
+        Log.w(TAG, "Message search update deferred", error)
+        null
     }
 
     private fun ConversationEntity.deletionStamp() = CliPrompts.hash(
@@ -977,6 +1079,27 @@ class ConversationRepository(
             runCatching { agyProfiles?.delete(id) }
             runCatching { store.delete(owner) }
         }
+    }
+
+    internal suspend fun pendingRestore(chat: Conversation): String? {
+        val receipt = database.operationReceiptDao().get("agy-restore:${chat.id}") ?: return null
+        val row = conversationDAO.getConversationById(chat.id.toString()) ?: return null
+        return receipt.afterToken.takeIf { row.generation == chat.generation &&
+            receipt.beforeToken == "${row.generation}:${CliPrompts.hash(row.cliSession)}" }
+    }
+
+    internal suspend fun commitRestoredBinding(chat: Conversation, binding: String): Long = database.withTransaction {
+        val id = chat.id.toString()
+        val row = conversationDAO.getConversationById(id) ?: throw MutationConflictException("Conversation removed")
+        val raw = JsonInstant.parseToJsonElement(row.cliSession) as JsonObject
+        val updated = raw.toMutableMap()
+        updated["localBinding"] = JsonPrimitive(binding)
+        if (chat.cliSession?.agyRestoreStamp != null) updated["agyRestoreStamp"] = kotlinx.serialization.json.JsonNull
+        if (conversationDAO.updateCliSessionIfCurrent(id, JsonObject(updated).toString(), chat.revision, chat.generation) != 1) {
+            throw MutationConflictException("Conversation changed")
+        }
+        database.operationReceiptDao().deleteByIds(listOf("agy-restore:$id"))
+        chat.revision + 1
     }
 
     private suspend fun rememberedOwner(
@@ -1087,11 +1210,19 @@ class ConversationRepository(
                     (expectedGeneration == null || expectedGeneration == it.generation)
             }
         }
+        var retryStamp: String? = null
         val rebound = if (candidate == null || reclaimAgy == null) null else try {
             rememberedOwner(candidate, reclaimAgy)
         } catch (e: CancellationException) {
             throw e
-        } catch (_: Exception) {
+        } catch (failure: Exception) {
+            val transient = when (failure) {
+                is java.io.FileNotFoundException, is java.nio.file.NoSuchFileException -> false
+                is android.system.ErrnoException -> failure.errno != android.system.OsConstants.ENOENT
+                is java.io.IOException, is android.database.sqlite.SQLiteException -> true
+                else -> false
+            }
+            if (transient) retryStamp = candidate.deletionStamp()
             null
         }
         val (_, mySeq) = beginBaselineWrite(id)
@@ -1109,6 +1240,11 @@ class ConversationRepository(
                     )
                 }
                 val session = rebound?.takeIf { candidate == existing }
+                if (candidate == existing && retryStamp != null) {
+                    writeReceipt("agy-restore:$id", id, "PENDING",
+                        before = "${existing.generation + 1}:${CliPrompts.hash(existing.cliSession)}",
+                        after = checkNotNull(retryStamp))
+                }
                 check(conversationDAO.restoreDeletedCas(
                     id = id, expectedGeneration = existing.generation, restoredCli = session,
                 ) == 1) {
@@ -1117,7 +1253,8 @@ class ConversationRepository(
                 val nodes = loadMessageNodes(id, seedBaseline = false)
                 val entity = conversationDAO.getConversationByIdIncludingDeleted(id)!!
                 restored = conversationEntityToConversation(entity, nodes)
-                messageFtsManager.indexConversationSync(restored)
+                if (restored.cliSession?.agentId == CliAgent.AGY) markPendingIndex(id, restored.generation, restored.revision)
+                else messageFtsManager.indexConversationSync(restored)
                 if (operationId.isNotBlank()) {
                     writeReceipt(operationId, id, "APPLIED", after = "${restored.generation}:${restored.revision}")
                 }
@@ -1125,6 +1262,7 @@ class ConversationRepository(
         } finally {
             finishBaselineWrite(id, mySeq, committed = false, nextBaseline = null)
         }
+        if (restored.cliSession?.agentId == CliAgent.AGY) finishPendingIndex(id)
         return restored
     }
 
@@ -1132,14 +1270,19 @@ class ConversationRepository(
      * 删除的会话在附件保留期（[RETENTION_TTL_MILLIS]）内可撤销恢复；超过保留期的物理删除。
      * 启动维护时调用。
      */
-    suspend fun purgeExpiredDeletedConversations(now: Long = System.currentTimeMillis()): Int {
+    suspend fun purgeExpiredDeletedConversations(now: Long = System.currentTimeMillis(), cleanBefore: Long = 0L): Int {
         val store = revisions
         if (store != null && !database.inTransaction()) {
             val owners = withContext(Dispatchers.IO) {
                 runCatching { store.storedIds() }.getOrDefault(emptyList())
             }
             for (id in owners) {
-                if (!conversationDAO.existsByIdIncludingDeleted(id)) clearAgyData(id)
+                val row = conversationDAO.getConversationByIdIncludingDeleted(id)
+                if (row == null) clearAgyData(id)
+                else if (cleanBefore > 0L && row.deletedAt == null) withContext(Dispatchers.IO) {
+                    val current = conversationEntityToConversation(row, emptyList())
+                    store.prune(current.id, current.cliSession, emptySet(), cleanBefore)
+                }
             }
         }
         val cutoff = now - RETENTION_TTL_MILLIS
@@ -1452,15 +1595,24 @@ class ConversationRepository(
         _deletedConversationIds.tryEmit(conversation.id)
     }
 
+    internal suspend fun pendingAgyChats() = conversationDAO.pendingAgyChats().map(Uuid::parse)
+
+    internal suspend fun queuedAgyRequests(before: Long) = database.operationReceiptDao().queuedAgyRequests(before)
+
     suspend fun searchMessages(
         keyword: String,
         sort: MessageSearchSort = MessageSearchSort.RELEVANCE,
         assistantId: Uuid? = null,
-    ) = messageFtsManager.search(keyword, sort, assistantId?.let { listOf(it.toString()) })
+    ): List<MessageSearchResult> {
+        for (id in database.operationReceiptDao().pendingSearchIndexes()) finishPendingIndex(id)
+        return messageFtsManager.search(keyword, sort, assistantId?.let { listOf(it.toString()) })
+    }
 
     /** 只在 [assistantIds] 这些助手的对话里搜索 */
-    suspend fun searchMessagesOfAssistants(keyword: String, assistantIds: Set<Uuid>) =
-        messageFtsManager.search(keyword, MessageSearchSort.RELEVANCE, assistantIds.map { it.toString() })
+    suspend fun searchMessagesOfAssistants(keyword: String, assistantIds: Set<Uuid>): List<MessageSearchResult> {
+        for (id in database.operationReceiptDao().pendingSearchIndexes()) finishPendingIndex(id)
+        return messageFtsManager.search(keyword, MessageSearchSort.RELEVANCE, assistantIds.map { it.toString() })
+    }
 
     // An old FTS snippet may embed a CLI result. User search keeps its original record.
     internal suspend fun modelSearchHits(hits: List<MessageSearchResult>): List<MessageSearchResult> {

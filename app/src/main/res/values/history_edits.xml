@@ -6,11 +6,21 @@
     <string name="history_edit_command">This command has already run on this device. You can edit other messages.</string>
     <string name="history_edit_body">Editing text · Attachments and tool records stay unchanged</string>
     <string name="history_edit_local">Editing the local chat only · No connection to the original device</string>
-    <string name="history_edit_revoke">Saving removes the summaries and context resets covering this message. Earlier records stay in place and do not block this edit.</string>
+    <string name="history_edit_revoke">Dependent summaries will expire. You can keep their text or remove auto-generated summaries. Edited summaries and context resets stay.</string>
     <string name="history_select_title">Switch versions?</string>
-    <string name="history_select_revoke">This removes the summaries and context resets covering this message (%1$d). Earlier records stay in place.</string>
+    <string name="history_select_revoke">%1$d summaries will expire. Edited summaries and context resets stay.</string>
     <string name="history_select_confirm">Remove and switch</string>
-    <string name="history_edit_needs_reply">Your draft is still here. Tap Send to continue this revised conversation with a reply.</string>
-    <string name="history_edit_last_version">This is the only version of this message. The conversation is unchanged. Edit the text to correct it.</string>
-    <string name="agy_revision_pending">Check the previous turn before sending. Your question is still in the queue.</string>
+    <string name="history_message_deleted">Message removed</string>
+    <string name="history_answer_once_question">Use this question just this once? It will stay excluded from future context.</string>
+    <string name="history_answer_once">Answer once</string>
+    <string name="history_stale_summary">This summary is out of date. It is kept here and omitted from the conversation context.</string>
+    <string name="work_redirect">Deliver to current conversation</string>
+    <string name="work_redirect_hint">Send the pending messages or draft to the selected branch of this chat. The sender will not run again.</string>
+    <string name="history_question_missing">The original question is missing. You can still edit or fork this reply.</string>
+    <string name="history_keep_summaries">Keep summaries</string>
+    <string name="history_replace_file">%1$s is missing or changed. Select a replacement to continue.</string>
+    <string name="work_join_fragment">Join continuation</string>
+    <string name="work_join_point">Place the cursor at the first character to keep. Check the join below. Only new text will be requested.</string>
+    <string name="work_join_continue">Join and continue</string>
+    <string name="work_anchor">Question to continue from</string>
 </resources>

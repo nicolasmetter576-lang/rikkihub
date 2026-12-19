@@ -463,11 +463,8 @@ object CliPrompts {
         return digest.digest().toHexString()
     }
 
-    private fun List<UIMessage>.isLocalExchange(index: Int): Boolean {
-        fun local(message: UIMessage?) =
-            message != null && message.parts.isNotEmpty() && message.parts.all(AcpParts::isLocalCommand)
-        return local(this[index]) || this[index].role == MessageRole.USER && local(getOrNull(index + 1))
-    }
+    private fun List<UIMessage>.isLocalExchange(index: Int): Boolean =
+        AcpParts.isLocalRecord(this[index], getOrNull(index + 1))
 
     /** [number] counts from 1 within the effective context, including any prior summary. */
     data class TranscriptEntry(

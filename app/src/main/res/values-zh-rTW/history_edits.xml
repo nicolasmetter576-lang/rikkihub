@@ -6,11 +6,21 @@
     <string name="history_edit_command">這條指令已在本機執行，無法改寫。可以編輯其他訊息。</string>
     <string name="history_edit_body">編輯正文，保留附件和工具記錄</string>
     <string name="history_edit_local">僅修改本機聊天，不連線至原裝置</string>
-    <string name="history_edit_revoke">儲存會撤銷涵蓋這則訊息的摘要和清空記錄。更早的記錄會保留，不影響本次編輯。</string>
+    <string name="history_edit_revoke">相關摘要將失效。可保留原文，也可撤銷自動摘要。手改稿和清空記錄保留。</string>
     <string name="history_select_title">切換到這個版本？</string>
-    <string name="history_select_revoke">切換時會撤銷涵蓋這則訊息的 %1$d 筆摘要或清空記錄。更早的記錄會保留。</string>
+    <string name="history_select_revoke">有 %1$d 則相關摘要將失效。手改稿和清空記錄保留。</string>
     <string name="history_select_confirm">撤銷並切換</string>
-    <string name="history_edit_needs_reply">草稿已保留。修改歷史訊息後，請輕點傳送，讓助手正常回覆。</string>
-    <string name="history_edit_last_version">這則訊息只剩一個版本，已保留原對話。需要更正時，請編輯正文。</string>
-    <string name="agy_revision_pending">請先核對上一輪的狀態。新問題已保留在佇列中。</string>
+    <string name="history_message_deleted">訊息已刪除</string>
+    <string name="history_answer_once_question">僅這次使用已排除的問題重新回答？之後仍會排除。</string>
+    <string name="history_answer_once">僅這次重答</string>
+    <string name="history_stale_summary">這份摘要已過期，原文仍保留，不再計入上下文。</string>
+    <string name="work_redirect">改投目前對話</string>
+    <string name="work_redirect_hint">將待投訊息或草稿交給此聊天目前選取的分支。傳送方不會重新執行。</string>
+    <string name="history_question_missing">找不到這則回覆的原問題。仍可編輯或從這裡分支。</string>
+    <string name="history_keep_summaries">保留摘要</string>
+    <string name="history_replace_file">附件 %1$s 遺失或內容已變更，請重新選擇後繼續。</string>
+    <string name="work_join_fragment">接回續寫片段</string>
+    <string name="work_join_point">將游標放在要保留的第一個字前，下方可預覽銜接處。只會要求續寫新文字。</string>
+    <string name="work_join_continue">接回並續寫</string>
+    <string name="work_anchor">接續的問題</string>
 </resources>

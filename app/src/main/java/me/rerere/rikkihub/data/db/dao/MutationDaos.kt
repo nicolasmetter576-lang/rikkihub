@@ -25,6 +25,17 @@ interface OperationReceiptDAO {
     @Query("SELECT * FROM operation_receipts WHERE operation_id = :operationId LIMIT 1")
     suspend fun get(operationId: String): OperationReceiptEntity?
 
+    @Query("SELECT object_key FROM operation_receipts WHERE domain='AGY_SEARCH' AND phase='PENDING'")
+    suspend fun pendingSearchIndexes(): List<String>
+
+    @Query("""SELECT * FROM operation_receipts WHERE operation_id LIKE 'agy:%' AND phase='QUEUED'
+        AND created_at < :before ORDER BY created_at""")
+    suspend fun queuedAgyRequests(before: Long): List<OperationReceiptEntity>
+
+    @Query("""UPDATE operation_receipts SET phase=:phase, after_token=:result, updated_at=:now
+        WHERE object_key=:chat AND phase='JOINED' AND after_token=:owner""")
+    suspend fun finishJoinedRequests(chat: String, owner: String, phase: String, result: String, now: Long)
+
     @Query("SELECT * FROM operation_receipts WHERE object_key = :objectKey ORDER BY created_at DESC")
     suspend fun listByObject(objectKey: String): List<OperationReceiptEntity>
 
