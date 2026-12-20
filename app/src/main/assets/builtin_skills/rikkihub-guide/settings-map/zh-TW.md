@@ -220,6 +220,7 @@ A path reads: 設定 › <page> › <item>. `##` headings are the groups on the 
 
 - 角色
 - 使用者設定
+- 全域腳本
 - 全域正規表示式腳本
 
 ## 資料設定

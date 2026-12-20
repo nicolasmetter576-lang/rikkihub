@@ -3,7 +3,6 @@ package me.rerere.rikkihub.web.routes
 import io.ktor.http.ContentType
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.request.receive
-import io.ktor.server.request.receiveText
 import io.ktor.server.response.respond
 import io.ktor.server.response.respondText
 import io.ktor.server.routing.Route
@@ -21,12 +20,11 @@ import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.export.ExportSerializer
 import me.rerere.rikkihub.data.export.LorebookSerializer
 import me.rerere.rikkihub.data.model.Lorebook
+import me.rerere.rikkihub.data.model.withoutEntry
 import me.rerere.rikkihub.web.BadRequestException
 import me.rerere.rikkihub.web.NotFoundException
 import me.rerere.tavern.worldinfo.WorldInfoCodec
 import kotlin.uuid.Uuid
-
-private const val MAX_IMPORT_CHARS = 16 * 1024 * 1024
 
 /**
  * 提示词库与世界书的网页接口。网页端和 App 说同一种数据：库条目是酒馆的提示词 JSON，世界书条目是酒馆世界书条目 JSON。
@@ -87,12 +85,12 @@ fun Route.tavernLibraryRoutes(settingsStore: SettingsStore) {
 
         // 导入：酒馆世界书文件，或本应用导出的文件。body 是文件原文，文件名放 ?name=
         post("/import") {
-            val text = call.receiveText()
-            if (text.length > MAX_IMPORT_CHARS) throw BadRequestException("Lorebook file is too large")
             val fileName = call.request.queryParameters["name"]?.removeSuffix(".json")?.takeIf { it.isNotBlank() }
-            val imported = LorebookSerializer.tryImportNative(text)
-                ?: LorebookSerializer.tryImportSillyTavern(text, fileName)
-                ?: throw BadRequestException("Unsupported lorebook file")
+            val imported = try {
+                LorebookSerializer.importObject(call.receiveTavernJson(), fileName)
+            } catch (e: IllegalArgumentException) {
+                throw BadRequestException("Unsupported lorebook file")
+            }
             settingsStore.update { settings -> settings.copy(lorebooks = settings.lorebooks + imported) }
             call.respond(HttpStatusCode.Created, imported.fullJson())
         }
@@ -195,7 +193,7 @@ fun Route.tavernLibraryRoutes(settingsStore: SettingsStore) {
             settingsStore.update { settings ->
                 val book = settings.lorebooks.find { it.id == id } ?: throw NotFoundException("Lorebook not found")
                 if (book.entries.none { it.uid == uid }) throw NotFoundException("Lorebook entry not found")
-                result = book.copy(entries = book.entries.filter { it.uid != uid })
+                result = book.withoutEntry(uid)
                 settings.copy(lorebooks = settings.lorebooks.map { if (it.id == id) result else it })
             }
             call.respond(HttpStatusCode.OK, buildJsonObject { put("rev", result.lorebookRevision()) })

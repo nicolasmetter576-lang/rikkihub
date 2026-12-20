@@ -220,6 +220,7 @@ A path reads: 设置 › <page> › <item>. `##` headings are the groups on the 
 
 - 角色
 - 用户设定
+- 全局脚本
 - 全局正则脚本
 
 ## 数据设置

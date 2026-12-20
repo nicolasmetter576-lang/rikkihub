@@ -82,6 +82,7 @@ import me.rerere.rikkihub.ui.components.ui.AppTopBar
 import me.rerere.rikkihub.ui.components.ui.Button
 import me.rerere.rikkihub.ui.components.ui.Card
 import me.rerere.rikkihub.ui.components.ui.CardGroup
+import me.rerere.rikkihub.ui.components.ai.TavernScriptSettings
 import me.rerere.rikkihub.ui.components.ui.CommitOnDoneTextField
 import me.rerere.rikkihub.ui.components.ui.ConnectedChoiceButtons
 import me.rerere.rikkihub.ui.components.ui.Select
@@ -340,6 +341,7 @@ private fun PromptSettings(
             onCheckedChange = { enabled -> onUpdate { it.copy(allowConversationPromptInjection = enabled) } },
         ) { Text(stringResource(R.string.assistant_page_allow_conversation_prompt_injection)) }
     }
+    if (assistant.tavernMode) TavernScriptSettings(assistant)
     PromptSettingCard(
         title = R.string.assistant_page_message_template,
         summary = assistant.messageTemplate,

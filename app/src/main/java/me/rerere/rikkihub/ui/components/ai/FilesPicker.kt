@@ -167,6 +167,7 @@ internal fun FilesPicker(
     val workspaceRepository: WorkspaceRepository = koinInject()
     val workspaces by workspaceRepository.listFlow().collectAsStateWithLifecycle(initialValue = emptyList())
     var showTavernSheet by rememberSaveable { mutableStateOf(false) }
+    var showScripts by rememberSaveable { mutableStateOf(false) }
     var showReasoningPicker by rememberSaveable { mutableStateOf(false) }
     val toaster = LocalToaster.current
     val noQubaguRules = stringResource(R.string.qubagu_no_rules)
@@ -349,6 +350,9 @@ internal fun FilesPicker(
                 }
                 add(AttachmentAction(HugeIcons.TextFont, R.string.reading_appearance, onOpenReading, testTag = "chat_more_reading"))
                 if (!isStewardView) add(projectAction)
+                if (assistant.tavernMode && !isStewardView) {
+                    add(AttachmentAction(HugeIcons.Codesandbox, R.string.tavern_scripts, { showScripts = true }))
+                }
             }
         )
 
@@ -360,6 +364,7 @@ internal fun FilesPicker(
             )
         }
 
+        if (showScripts) TavernScriptSheet(assistant, { showScripts = false }, conversation.id)
         if (showTavernSheet) {
             ConversationTavernSheet(conversation = conversation, settings = settings, onDismiss = { showTavernSheet = false })
         }

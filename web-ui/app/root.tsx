@@ -52,7 +52,7 @@ function DraftLeases() {
   const drafts = useChatInputStore(state => state.drafts);
   const firstSends = useChatInputStore(state => state.firstSends);
   useAttachmentDraftLeases(collectLocalAttachmentUrls([
-    ...Object.values(drafts).flatMap(draft => draft.parts),
+    ...Object.values(drafts).flatMap(draft => draft.webAttempt ? draft.parts.concat(draft.webAttempt.parts) : draft.parts),
     ...Object.values(firstSends).flatMap(send => send.draft.parts),
   ]));
   return null;

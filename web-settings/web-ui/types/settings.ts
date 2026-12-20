@@ -134,6 +134,7 @@ export interface AssistantProfile {
   allowConversationPromptInjection?: boolean;
   /** SillyTavern mode: the full prompt layout applies; off sends only the main prompt and the user's own entries. */
   tavernMode?: boolean;
+  tavernScriptsEnabled?: boolean;
   allowConversationSystemPrompt?: boolean;
   name: string;
   /** false hides the assistant wherever one is picked (the current one stays usable); missing means enabled. */

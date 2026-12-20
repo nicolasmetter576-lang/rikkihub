@@ -1,4 +1,4 @@
-import { ApiError, sse } from "~/services/api";
+import api, { ApiError, sse } from "~/services/api";
 
 /**
  * Multiplexed SSE client for `/api/events`.
@@ -42,6 +42,7 @@ let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let reconnectAttempts = 0;
 let authFailed = false;
 let visibilityListenerInstalled = false;
+let settingsSubscribed: (() => void) | undefined;
 
 function hasListeners(): boolean {
   for (const set of listeners.values()) {
@@ -117,16 +118,69 @@ function startConnection() {
   const controller = new AbortController();
   abortController = controller;
 
+  const current = () => abortController === controller && !controller.signal.aborted && !authFailed;
+  let reading = false;
+  let changed = false;
+  let snapshotTimer: ReturnType<typeof setTimeout> | undefined;
+  let failures = 0;
+  let announced = false;
+
+  // Serialize reads so a slow earlier fetch cannot overtake a later one.
+  // Changes during a fetch require one more read, never a discarded first load.
+  async function readSettings() {
+    if (!current() || !listeners.get(EVENT_SETTINGS)?.size) return;
+    changed = true;
+    if (reading || snapshotTimer !== undefined) return;
+    reading = true;
+    try {
+      while (current() && changed) {
+        changed = false;
+        const subscribers = listeners.get(EVENT_SETTINGS);
+        if (!subscribers?.size) return;
+        const snapshot = await api.get("settings/snapshot", {
+          signal: controller.signal,
+          timeout: false,
+          retry: 0,
+          cache: "no-store",
+        });
+        if (!current()) return;
+        failures = 0;
+        if (listeners.get(EVENT_SETTINGS) === subscribers) dispatch(EVENT_SETTINGS, snapshot);
+      }
+    } catch (error) {
+      if (!current()) return;
+      if (error instanceof ApiError && error.code === 401) {
+        authFailed = true;
+        controller.abort();
+        return;
+      }
+      const wait = Math.min(RECONNECT_DELAY_MAX_MS, RECONNECT_DELAY_MIN_MS * 2 ** failures++);
+      snapshotTimer = setTimeout(() => {
+        snapshotTimer = undefined;
+        void readSettings();
+      }, wait);
+    } finally {
+      reading = false;
+    }
+  }
+  settingsSubscribed = () => { if (announced) void readSettings(); };
+  controller.signal.addEventListener("abort", () => clearTimeout(snapshotTimer), { once: true });
+
   void sse<unknown>(
     "events",
     {
       onMessage: ({ event, data }) => {
-        dispatch(event, data);
+        if (!current()) return;
+        if (event === "settings_changed") {
+          announced = true;
+          void readSettings();
+        } else dispatch(event, data);
       },
       onOpen: () => {
-        reconnectAttempts = 0;
+        if (current()) reconnectAttempts = 0;
       },
       onError: (error) => {
+        if (!current()) return;
         // 401 is terminal for this page session: the token was cleared and the
         // auth gate will reload once the user re-authenticates.
         if (error instanceof ApiError && error.code === 401) {
@@ -135,17 +189,18 @@ function startConnection() {
         console.error("Events SSE error:", error);
       },
       onClose: () => {
+        if (abortController !== controller) return;
+        const reconnect = current() && hasListeners();
         running = false;
-        if (abortController === controller) {
-          abortController = null;
-        }
-        // Reconnect on unexpected drop while listeners remain; skip intentional aborts.
-        if (!controller.signal.aborted && hasListeners() && !authFailed) {
+        abortController = null;
+        settingsSubscribed = undefined;
+        controller.abort();
+        if (reconnect) {
           scheduleReconnect();
         }
       },
     },
-    { signal: controller.signal },
+    { signal: controller.signal, searchParams: { settings: "stream" } },
   );
 }
 
@@ -157,6 +212,7 @@ function stopIfIdle() {
   }
   abortController?.abort();
   abortController = null;
+  settingsSubscribed = undefined;
   running = false;
   authFailed = false;
   reconnectAttempts = 0;
@@ -174,11 +230,14 @@ export function subscribeToEvent<T>(eventType: string, listener: (data: T) => vo
     listeners.set(eventType, set);
   }
   const wrapped = listener as EventListener;
+  const resumeSettings = eventType === EVENT_SETTINGS && !set.size && running;
   set.add(wrapped);
   startConnection();
+  if (resumeSettings) settingsSubscribed?.();
 
   return () => {
     set.delete(wrapped);
+    if (!set.size && listeners.get(eventType) === set) listeners.delete(eventType);
     stopIfIdle();
   };
 }

@@ -153,6 +153,7 @@ export interface MessageNodeDto {
 
 export interface ConversationDto {
   id: string;
+  linkedTavernSources?: string[];
   generation?: number;
   assistantId: string;
   title: string;
@@ -186,6 +187,8 @@ export interface ConversationDto {
  * @see app/src/main/java/me/rerere/rikkihub/web/dto/WebDto.kt - SendMessageRequest
  */
 export interface SendMessageRequest {
+  scriptVisit?: string;
+  webOperation?: string;
   initialTitle?: string;
   expectedAssistantId?: string;
   /** Empty string selects ordinary chat. Omitted by clients that do not check the route. */

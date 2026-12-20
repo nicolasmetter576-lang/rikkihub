@@ -49,6 +49,10 @@ class ConversationSession(
 ) {
     // 会话状态
     val state = MutableStateFlow(initial)
+    internal var tavernChat: TavernChat? = null
+    internal var webResults: Pair<String, me.rerere.rikkihub.data.ai.tavern.TavernScriptEdits>? = null
+    internal val leftScriptVisits = java.util.concurrent.ConcurrentHashMap.newKeySet<Uuid>()
+    internal val acceptedWebSends = java.util.concurrent.ConcurrentHashMap.newKeySet<Uuid>()
     private val initializationMutex = Mutex()
     private val persistenceMutex = Mutex()
     internal val cliChoiceMutex = Mutex()
@@ -500,6 +504,8 @@ class ConversationSession(
     @Synchronized
     fun cleanup() {
         cleanedUp = true
+        tavernChat?.close()
+        tavernChat = null
         if (lastPendingApproval) {
             lastPendingApproval = false
             onPendingApprovalChanged(this, false)

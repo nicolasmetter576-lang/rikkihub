@@ -1,5 +1,10 @@
 package me.rerere.rikkihub.web.routes
 
+import io.ktor.server.application.ApplicationCall
+import io.ktor.server.request.receiveChannel
+import io.ktor.utils.io.jvm.javaio.toInputStream
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
@@ -10,10 +15,13 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.put
 import me.rerere.rikkihub.data.model.LibraryEntryMeta
+import me.rerere.rikkihub.data.export.readTavernJson
 import me.rerere.rikkihub.data.model.Lorebook
 import me.rerere.rikkihub.data.model.libraryAnchor
 import me.rerere.rikkihub.data.model.libraryEnabled
+import me.rerere.rikkihub.data.model.withAllEntriesEnabled
 import me.rerere.rikkihub.data.model.withLibraryMeta
+import me.rerere.rikkihub.data.model.withNewEntry
 import me.rerere.rikkihub.web.BadRequestException
 import me.rerere.tavern.core.PromptRole
 import me.rerere.tavern.prompt.PromptEntry
@@ -21,6 +29,15 @@ import me.rerere.tavern.regex.RegexScript
 import me.rerere.tavern.worldinfo.WorldInfoCodec
 import me.rerere.tavern.worldinfo.WorldInfoEntry
 import kotlin.uuid.Uuid
+
+internal suspend fun ApplicationCall.receiveTavernJson(): JsonObject {
+    val channel = receiveChannel()
+    return try {
+        withContext(Dispatchers.IO) { channel.toInputStream().readTavernJson() }
+    } catch (e: IllegalArgumentException) {
+        throw BadRequestException("The file is not a valid JSON object")
+    }
+}
 
 /*
  * 网页端保存酒馆数据（提示词库、世界书、全局正则）的纯函数。
@@ -95,14 +112,14 @@ internal fun Lorebook.summaryJson(entries: JsonArray = entriesJson()): JsonObjec
     put("name", name)
     put("description", description)
     put("enabled", enabled)
-    put("entryCount", entries.size)
+    put("entryCount", this@summaryJson.entries.count { it.scriptBinding == null })
     put("rev", entries.revision())
 }
 
 /** 整本书的网页端形状：摘要加全部条目（酒馆世界书条目 JSON，42 个字段原样）。 */
 internal fun Lorebook.fullJson(): JsonObject = buildJsonObject {
     for ((k, v) in summaryJson()) put(k, v)
-    put("entries", JsonArray(entries.map { it.webJson() }))
+    put("entries", JsonArray(entries.mapNotNull { if (it.scriptBinding == null) it.webJson() else null }))
 }
 
 /** 条目改动：uid 不能改；其余字段叠在最新的条目上。 */
@@ -111,17 +128,18 @@ internal fun worldInfoEntryMerged(existing: WorldInfoEntry, patch: JsonObject): 
     return WorldInfoCodec.decodeEntry(merged, fallbackUid = existing.uid).copy(uid = existing.uid)
 }
 
-/** 新增一条：uid 取现有最大值加一；[fields] 是新条目要带的字段（没有就是一条空条目）。 */
+/** 网页与手机使用同一套编号规则。 */
 internal fun Lorebook.withNewEntryFrom(fields: JsonObject?): Pair<Lorebook, WorldInfoEntry> {
-    val uid = (entries.maxOfOrNull { it.uid } ?: -1) + 1
-    val base = WorldInfoEntry(uid = uid)
-    val entry = if (fields == null || fields.isEmpty()) base else worldInfoEntryMerged(base, fields)
+    val (next, base) = withNewEntry()
+    if (fields.isNullOrEmpty()) return next to base
+    val entry = worldInfoEntryMerged(base, fields)
     return copy(entries = entries + entry) to entry
 }
 
 /** 批量启停：[uids] 为 null 是全部条目，否则只动这些 uid。 */
 internal fun Lorebook.withEntriesEnabled(enabled: Boolean, uids: Set<Int>?): Lorebook =
-    copy(entries = entries.map { if (uids == null || it.uid in uids) it.copy(disable = !enabled) else it })
+    if (uids == null) withAllEntriesEnabled(enabled)
+    else copy(entries = entries.map { if (it.scriptBinding == null && it.uid in uids) it.copy(disable = !enabled) else it })
 
 /** 只改书自己的字段（名称、说明、总开关）；条目和其余内容保留。 */
 internal fun Lorebook.withMetaPatch(patch: JsonObject): Lorebook {

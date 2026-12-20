@@ -26,6 +26,8 @@ data class SendMessageRequest(
     val diceIds: List<String>? = null,
     val answer: Boolean = true,
     val previewToken: String? = null,
+    val scriptVisit: String? = null,
+    val webOperation: String? = null,
     val initialTitle: String? = null,
     val expectedAssistantId: String? = null,
     /** Absent for older clients, empty for ordinary chat, otherwise the selected CLI agent. */
@@ -36,6 +38,7 @@ data class SendMessageRequest(
 @Serializable
 data class RegenerateRequest(
     val messageId: String,
+    val scriptVisit: String? = null,
     val operationId: String? = null,
     val includeOnce: Boolean = false,
     val confirmedFollowing: List<String>? = null,
@@ -282,6 +285,7 @@ data class ConversationDto(
     val queuePaused: Boolean = false,
     val replyMessageId: String? = null,
     val generation: Long = 0,
+    val linkedTavernSources: List<String> = emptyList(),
 )
 
 @Serializable

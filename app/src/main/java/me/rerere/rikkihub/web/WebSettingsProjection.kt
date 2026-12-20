@@ -160,7 +160,7 @@ fun projectSettingsForWeb(settings: Settings, canUseSiwc: Boolean = false): Json
         tree["dice"]?.let { put("dice", it) }
         // 世界书只带摘要（名称、条目数、内容指纹）；整本和条目走 /api/lorebooks/{id}
         put("lorebooks", JsonArray(settings.lorebooks.map(::cachedLorebookSummary)))
-        tree["tavern"]?.let { put("tavern", it) }
+        (tree["tavern"] as? JsonObject)?.let { put("tavern", JsonObject(it - "scriptState")) }
         // 去八股的规则包可能很大，快照里不带；设置页走 /api/qubagu/config
         (projected["qubagu"] as? JsonObject)?.let { put("qubagu", JsonObject(it - "packs")) }
     }
@@ -176,7 +176,7 @@ fun projectMcpServerForWeb(server: McpServerConfig): JsonObject =
     projectSettingsTree(JsonInstant.encodeToJsonElement(McpServerConfig.serializer(), server).jsonObject)
 
 private fun projectAssistantTree(tree: JsonObject): JsonObject {
-    val projected = projectSettingsTree(JsonObject(tree - "promptPreset" - "subagents"))
+    val projected = projectSettingsTree(JsonObject(tree - "promptPreset" - "subagents" - "localPresetFields" - "presetImportReceipt"))
     // 预设 JSON（提示词、顺序、选项、助手正则、导入时带进来的字段）是用户内容，不按键名遍历
     return buildJsonObject {
         for ((key, value) in projected) put(key, value)

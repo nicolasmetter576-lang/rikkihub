@@ -104,7 +104,10 @@ data class WorldInfoEntry(
     val extra: JsonObject = JsonObject(emptyMap()),
     /** 解码时的键顺序与非规范写法，见类注释。新建的条目为 null。 */
     val layout: EntryLayout? = null,
-)
+) {
+    val scriptBinding: JsonObject?
+        get() = (extra["extra"] as? JsonObject)?.get("tavern_helper") as? JsonObject
+}
 
 /** 条目 JSON 的原貌：键顺序，以及与规范写法不同的原始值。 */
 data class EntryLayout(

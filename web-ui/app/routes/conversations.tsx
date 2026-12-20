@@ -1,5 +1,5 @@
-import { CliQueue, CliRecovery, RefineAnchor, RefineStatus, skipRefine, useCliFeedback } from "~/components/cli-feedback";
-import { chatChoice, choiceDetails, isCliModel } from "~/lib/cli-models";
+import { CliQueue, CliRecovery, RefineAnchor, RefineStatus, skipRefine } from "~/components/cli-feedback";
+import { chatChoice, choiceDetails, isCliModel, setCliTitleFailures } from "~/lib/cli-models";
 import { sendRecovery, type RefineProgress } from "~/lib/cli-recovery";
 import { saveModelSlot } from "~/components/input/cli-catalog";
 import { diceResultsOfParts } from "@overlay/lib/dice";
@@ -35,6 +35,7 @@ import {
   scrollToMatch,
 } from "~/components/conversation-quick-jump";
 import { ConversationQueuePanel } from "~/components/conversation-queue-panel";
+import { PreviousDrafts } from "~/components/previous-drafts";
 import {
   AgySpecialistPreview, CompanionDraftProvider, CompanionFrame, CompanionReports, CompanionRevisionLabel, CompanionToggle,
 } from "~/components/companion-panel";
@@ -375,7 +376,8 @@ function shouldDeleteAttachmentFileOnRemove(part: UIMessagePart): boolean {
   if (fileId == null) return true;
   if (Object.values(firstSends).some(send => send.draft.parts.some(other => other.metadata?.fileId === fileId))) return false;
   return !Object.values(drafts).some(draft =>
-    draft.parts.some(other => other !== part && other.metadata?.fileId === fileId)
+    draft.webAttempt?.parts.some(other => other.metadata?.fileId === fileId) ||
+    draft.parts.some(other => (other !== part || draft.recovery) && other.metadata?.fileId === fileId)
   );
 }
 
@@ -463,7 +465,7 @@ function useConversationDetail(
   // not one effect later. Even A -> B -> A cannot reuse A's old callbacks/state.
   const stream = React.useMemo(() => createConversationStream(activeId, {
     awaitingFirstSave: Boolean(activeId && useAppStore.getState().firstSends?.[activeId]),
-    connect: (handlers, signal) => sse(`conversations/${activeId}/stream`, handlers, { signal }),
+    connect: (handlers, signal) => sse(`conversations/${activeId}/stream`, handlers, { signal, searchParams: { feedback: true } }),
     onSummary: (conversation) => {
       const { firstSends } = useAppStore.getState();
       if (firstSends?.[conversation.id]) {
@@ -516,6 +518,9 @@ function useConversationDetail(
     compressState: state.compressState,
     compressSuggestion: state.compressSuggestion,
     generationErrors: state.generationErrors,
+    cliErrors: state.cliErrors,
+    cliTitleFailures: state.cliTitleFailures,
+    refineProgress: state.refineProgress,
     syncing,
     syncStatus: state.status,
     syncNotice: syncing && detail
@@ -568,6 +573,40 @@ function useDraftInputController({
     React.useCallback((state) => (draftKey ? state.drafts[draftKey] : undefined), [draftKey]),
   );
 
+  // A re-opened editor can check an outstanding receipt without re-sending its content.
+  React.useEffect(() => {
+    if (!draftKey) return;
+    const old = useChatInputStore.getState().drafts[draftKey]?.webAttempt;
+    if (!old) return;
+    const controller = new AbortController();
+    const check = async () => {
+      const status = await api.get<{ accepted: boolean }>(
+        `conversations/${old.conversation}/send-receipt/${old.operation}`,
+        { signal: controller.signal, retry: 0 },
+      ).catch(() => undefined);
+      if (controller.signal.aborted) return;
+      const state = useChatInputStore.getState();
+      const current = state.drafts[draftKey];
+      if (!status?.accepted) {
+        if (current?.webAttempt?.operation === old.operation && !current.webAttempt.handled && !state.drafts["previous:" + old.operation]) {
+          state.keepPrevious(draftKey, old.operation, { text: old.text, parts: old.parts, webAttempt: old }, status ? "missing" : "unknown");
+        }
+        return;
+      }
+      state.clearDraft("previous:" + old.operation);
+      if (current?.webAttempt?.operation !== old.operation) return;
+      const same = !current.webAttempt.replaced && current.text === old.text && current.parts === old.parts;
+      state.finishDraftSubmission(draftKey, draftKey, same ? current : { text: old.text, parts: old.parts, webAttempt: old });
+      toast.info(i18n.t("tavern:scripts.alreadyReceived"));
+    };
+    void check();
+    window.addEventListener("online", check);
+    return () => {
+      controller.abort();
+      window.removeEventListener("online", check);
+    };
+  }, [draftKey]);
+
   const setDraftText = useChatInputStore((state) => state.setText);
   const addDraftParts = useChatInputStore((state) => state.addParts);
   const removeDraftPart = useChatInputStore((state) => state.removePartAt);
@@ -575,7 +614,12 @@ function useDraftInputController({
 
   const [inputBusy, setInputBusy] = React.useState(false);
   const [changing, setChanging] = React.useState(false);
-  const visit = React.useRef<{ sends: number; changing: boolean } | null>(null);
+  const visit = React.useRef<{ sends: number; changing: boolean; scriptChat?:string } | null>(null);
+  const reserveScriptChat = React.useCallback(() => {
+    const source=visit.current;
+    if(!source||source.changing)throw new Error(i18n.t("page:conversations.assistant_changed"));
+    return activeId??(source.scriptChat??=uuidv4());
+  },[activeId]);
   React.useLayoutEffect(() => {
     setChanging(false);
     if ((routeId ?? null) !== activeId) return;
@@ -626,8 +670,23 @@ function useDraftInputController({
       const parts = store.getSubmitParts(draftKey);
       if (parts.length === 0) return;
 
-      const submitted = store.drafts[draftKey];
-      const conversationId = activeId ?? uuidv4();
+      let submitted = store.drafts[draftKey];
+      const track = !expectedCliAgentId && currentAssistantId &&
+        useSettingsStore.getState().settings?.assistants.some(item => item.id === currentAssistantId && item.tavernMode);
+      const key = track ? JSON.stringify([currentAssistantId, parts, answer, previewToken, submitted.title,
+        submitted.modeInjectionIds, submitted.lorebookIds, submitted.diceIds]) : "";
+      const retry = key && submitted.webAttempt?.key === key && !submitted.webAttempt.replaced ? submitted.webAttempt : undefined;
+      const conversationId = activeId ?? retry?.conversation ?? source.scriptChat ?? uuidv4();
+      const webOperation = track ? retry?.operation ?? uuidv4() : undefined;
+      // Track the submitted prefix before the first await. Deleting and then
+      // retyping the same characters creates a new draft, even after reload.
+      if (webOperation) {
+        submitted = { ...submitted, webAttempt: {
+          key, operation: webOperation, conversation: conversationId, text: submitted.text, parts: submitted.parts,
+          position: store.draftPositions[draftKey],
+        } };
+        useChatInputStore.setState(state => ({ drafts: { ...state.drafts, [draftKey]: submitted } }));
+      }
       protectSubmittedUploads(parts);
       source.sends++;
       const recovery = sendRecovery(pureText, answer, previewToken, expectedCliAgentId, expectedFreehand);
@@ -635,6 +694,8 @@ function useDraftInputController({
         ...recovery,
         parts,
         answer,
+        ...(answer && !recovery && currentAssistantId && scriptVisitFor(conversationId, currentAssistantId)),
+        ...(webOperation && !recovery && { webOperation }),
         previewToken,
         expectedCliAgentId,
         expectedFreehand,
@@ -645,7 +706,32 @@ function useDraftInputController({
         ...(!activeId && useConversationPromptInjection
           ? store.getPromptInjectionIds(draftKey)
           : {}),
-      } satisfies SendMessageRequest & { expectedFreehand: boolean }).catch(error => {
+      } satisfies SendMessageRequest & { expectedFreehand: boolean }).catch(async error => {
+        if (webOperation && !recovery && (!(error instanceof ApiError) || error.code >= 500)) {
+          const checkDelivery = () => api.get<{ accepted: boolean }>(
+            `conversations/${conversationId}/send-receipt/${webOperation}`, { retry: 0 },
+          ).then(result => result.accepted).catch(() => undefined);
+          const received = await checkDelivery();
+          if (received) {
+            toast.info(i18n.t("tavern:scripts.alreadyReceived"));
+            return;
+          }
+          store.keepPrevious(draftKey, webOperation, submitted, received === undefined ? "unknown" : "missing");
+          if (received === undefined) {
+            const reconcile = async () => {
+              if (!await checkDelivery()) return;
+              const current = useChatInputStore.getState();
+              current.clearDraft("previous:" + webOperation);
+              if (current.drafts[draftKey]?.webAttempt?.operation !== webOperation) return;
+              current.finishDraftSubmission(draftKey, draftKey, submitted);
+              toast.info(i18n.t("tavern:scripts.alreadyReceived"));
+              refreshList();
+            };
+            window.addEventListener("online", reconcile, { once: true });
+          }
+          throw new Error(i18n.t("tavern:scripts.checkDelivery"));
+        }
+        if (webOperation && !recovery) store.keepPrevious(draftKey, webOperation, submitted, "missing");
         if (error instanceof ApiError && error.errorCode === "BRANCH_CHANGED") {
           throw new Error(i18n.t("page:conversations.cli.picker_changed"));
         }
@@ -765,6 +851,7 @@ function useDraftInputController({
 
   return {
     draftKey,
+    reserveScriptChat,
     changing,
     changeConversation,
     inputBusy,
@@ -1320,6 +1407,7 @@ const ConversationTimeline = React.memo(
     canEditAgyHistory = false,
     settings,
     conversationAssistantId,
+    linkedTavernSources,
     translatingIds,
     contentClassName,
     onQuote,
@@ -1349,6 +1437,7 @@ const ConversationTimeline = React.memo(
     canEditAgyHistory?: boolean;
     settings: Settings | null;
     conversationAssistantId: string | null;
+    linkedTavernSources?: string[];
     translatingIds: ReadonlySet<string>;
     contentClassName?: string;
     onQuote: (text: string) => void;
@@ -1469,6 +1558,7 @@ const ConversationTimeline = React.memo(
                   <PreviewMessageContext value={`${activeId}:${message.id}`}>
                     <ChatMessage
                       conversationId={activeId}
+                      linkedTavernSources={linkedTavernSources}
                       result={results ? results.get(message.id) ?? null : undefined}
                       resultVersion={results && node.messages.length > 1 && !results.has(message.id)
                         ? node.messages.reduce((last, version, i) => results.has(version.id) ? i : last, -1) : -1}
@@ -1544,6 +1634,85 @@ export function meta() {
       content: i18n.t("page:conversations.meta.description"),
     },
   ];
+}
+
+// A visit belongs to this browser tab and this conversation. A different
+// observer leaving the same chat must not cancel the sender's continuation.
+const scriptVisits = new Map<string, { id: string; owner: string }>();
+
+function scriptVisitFor(chat: string, owner?: string | null) {
+  const assistant = useSettingsStore.getState().settings?.assistants.find(item => item.id === owner);
+  if (!assistant?.tavernMode) return {};
+  const old = scriptVisits.get(chat);
+  if (old?.owner === assistant.id) return {scriptVisit: old.id};
+  const view = { id: uuidv4(), owner: assistant.id };
+  scriptVisits.set(chat, view);
+  return {scriptVisit:view.id};
+}
+
+const undeliveredVisits = "tavern:leaving";
+type LeavingVisit = { id: string; owner: string; chat: string };
+const leaving = new Map<string, LeavingVisit>();
+const checkingVisits = new Set<string>();
+
+function storeLeavingVisits() {
+  try {
+    if (leaving.size) sessionStorage.setItem(undeliveredVisits, JSON.stringify([...leaving.values()]));
+    else sessionStorage.removeItem(undeliveredVisits);
+  } catch {
+    // The current tab can still retry while browser storage is disabled.
+  }
+}
+
+async function deliverLeave({ id, owner, chat }: LeavingVisit, checkReceipt: boolean) {
+  if (checkingVisits.has(id)) return;
+  checkingVisits.add(id);
+  const path = "assistants/" + owner + "/scripts/running";
+  try {
+    const acknowledged = checkReceipt && (await api.get<{ left: boolean }>(path, {
+      searchParams: { chat, visit: id }, retry: 0,
+    })).left;
+    if (!acknowledged) {
+      await api.post(path, { chat, id, choice: "leave" }, { keepalive: true, retry: 0 });
+    }
+    leaving.delete(id);
+    storeLeavingVisits();
+  } catch {
+    // Keep the original visit until this receipt arrives or the session is gone.
+    if (!checkReceipt) window.setTimeout(recoverScriptVisits, 1000);
+  } finally {
+    checkingVisits.delete(id);
+  }
+}
+
+function recoverScriptVisits() {
+  try {
+    const saved = sessionStorage.getItem(undeliveredVisits);
+    if (saved) for (const entry of JSON.parse(saved) as LeavingVisit[]) {
+      if (entry?.id && entry.owner && entry.chat) leaving.set(entry.id, entry);
+    }
+  } catch { /* The in-memory records remain usable. */ }
+  for (const visit of leaving.values()) void deliverLeave(visit, true);
+}
+
+function endScriptVisit(chat: string, unloading = false) {
+  const view = scriptVisits.get(chat);
+  if (!view) return;
+  scriptVisits.delete(chat);
+  const visit = { ...view, chat };
+  leaving.set(view.id, visit);
+  storeLeavingVisits();
+  if (!unloading) {
+    void deliverLeave(visit, false);
+    return;
+  }
+  // Queue the receipt synchronously. A new document in this tab checks the
+  // server acknowledgement before attempting to deliver a missing receipt.
+  const body = new Blob([JSON.stringify({ chat, id: view.id, choice: "leave" })], { type: "application/json" });
+  const url = "/api/assistants/" + view.owner + "/scripts/running";
+  if (!navigator.sendBeacon?.(url, body)) {
+    void fetch(url, { method: "POST", body, keepalive: true, credentials: "same-origin" }).catch(() => {});
+  }
 }
 
 export default function ConversationsPage() {
@@ -1651,6 +1820,26 @@ function ConversationsPageInner() {
     autoSelectFirst: !isHomeRoute,
     folderId: selectedFolderId,
   });
+
+  React.useEffect(() => {
+    recoverScriptVisits();
+    const leave = () => {
+      for (const chat of scriptVisits.keys()) endScriptVisit(chat, true);
+    };
+    window.addEventListener("online", recoverScriptVisits);
+    window.addEventListener("pageshow", recoverScriptVisits);
+    window.addEventListener("pagehide", leave);
+    return () => {
+      window.removeEventListener("online", recoverScriptVisits);
+      window.removeEventListener("pageshow", recoverScriptVisits);
+      window.removeEventListener("pagehide", leave);
+      // On the first send the new chat already has an ID, but routing waits
+      // for the receipt. Only the transition into that same chat keeps it.
+      for (const chat of scriptVisits.keys()) {
+        if (chat === activeId || !window.location.pathname.endsWith("/c/" + chat)) endScriptVisit(chat);
+      }
+    };
+  }, [activeId, routeId]);
 
   const work = useWork(activeId ?? undefined);
   const owner = currentAssistantId ?? "";
@@ -1771,6 +1960,9 @@ function ConversationsPageInner() {
     compressState,
     compressSuggestion,
     generationErrors,
+    cliErrors,
+    cliTitleFailures,
+    refineProgress,
     syncing,
     syncStatus,
     syncNotice,
@@ -1838,8 +2030,12 @@ function ConversationsPageInner() {
     [assistants, detail?.assistantId],
   );
   const isCliSession = Boolean(detail?.cliSession);
-  const cliFeedback = useCliFeedback(activeId && detail?.id === activeId && !isCliSession ? activeId : null);
-  const refine = cliFeedback.progress;
+  const showFeedback = !!activeId && detail?.id === activeId && !isCliSession;
+  React.useEffect(() => {
+    if (showFeedback && cliTitleFailures) setCliTitleFailures(cliTitleFailures);
+  }, [showFeedback, cliTitleFailures]);
+  const recoveryErrors = showFeedback ? cliErrors : [];
+  const refine = showFeedback ? refineProgress : null;
   const refining = !!refine && refine.active !== false;
   const choice = chatChoice(settings, conversationAssistant ?? currentAssistant ?? undefined);
   const selected = choiceDetails(settings, choice, key => t("cli:" + key, { defaultValue: key }));
@@ -2086,6 +2282,7 @@ function ConversationsPageInner() {
 
   const {
     draftKey,
+    reserveScriptChat,
     changing,
     changeConversation,
     inputBusy,
@@ -2102,7 +2299,7 @@ function ConversationsPageInner() {
   } = useDraftInputController({
     activeId,
     routeId,
-    currentAssistantId,
+    currentAssistantId: activeId ? (detail?.id === activeId ? detail.assistantId : null) : currentAssistantId,
     expectedCliAgentId: effectiveAgent ?? "",
     expectedFreehand: effectiveFreehand,
     pureText,
@@ -2279,6 +2476,7 @@ function ConversationsPageInner() {
       }
       await api.post<{ status: string }>(`conversations/${activeId}/${pureText ? "cli/" : ""}regenerate`, {
         messageId,
+        ...(!pureText && detail?.assistantId && scriptVisitFor(activeId, detail.assistantId)),
         ...(pureText && { pureTextWithoutTools: true }),
       });
     },
@@ -2940,6 +3138,7 @@ function ConversationsPageInner() {
           {
             parts: [{ type: "text", text }],
             answer: true,
+            ...(detail?.assistantId && scriptVisitFor(targetId, detail.assistantId)),
             expectedAssistantId: detail?.assistantId,
             expectedCliAgentId: effectiveAgent ?? "",
             expectedFreehand: effectiveFreehand,
@@ -3212,6 +3411,7 @@ function ConversationsPageInner() {
                 isCliSession={isCliSession}
                 settings={settings}
                 conversationAssistantId={detail?.assistantId ?? null}
+                linkedTavernSources={detail?.linkedTavernSources}
                 translatingIds={translatingIds}
                 canEditAgyHistory={canEditAgyHistory || mayCheckAgyHistory}
                 onEdit={!isCliSession || canEditAgyHistory || mayCheckAgyHistory ? handleStartEdit : undefined}
@@ -3260,7 +3460,7 @@ function ConversationsPageInner() {
           <ConversationNotices
             compressState={compressState}
             compressFailure={compressFailure}
-            generationErrors={generationErrors.filter(e => !retryMessageId || !cliFeedback.errors.some(cli => cli.id === e.id))}
+            generationErrors={generationErrors.filter(e => !retryMessageId || !recoveryErrors.some(cli => cli.id === e.id))}
             sizeInfo={sizeInfo}
             sizeWarningDismissed={sizeWarningDismissedFor === activeId}
             isCliSession={isCliSession}
@@ -3279,7 +3479,7 @@ function ConversationsPageInner() {
         ) : null}
         {activeId && detail?.id === activeId && !isCliSession && <>
           {localQueue && detail.isGenerating && !refining && <CliQueue key={activeId} id={activeId} />}
-          {retryMessageId && cliFeedback.errors.map(error => <CliRecovery key={error.id} id={activeId}
+          {retryMessageId && recoveryErrors.map(error => <CliRecovery key={error.id} id={activeId}
             messageId={retryMessageId} assistantId={detail.assistantId} choice={choice} pure={pureText}
             error={error} busy={detail.isGenerating || compressRunning || syncing}
             onPure={() => { if (choice.modelId) setPureModels(state => ({ ...state, [activeId]: choice.modelId! })); }}
@@ -3296,6 +3496,7 @@ function ConversationsPageInner() {
         {activeId ? (
           <ConversationQueuePanel
             key={activeId}
+            draftKey={mainKey}
             conversationId={activeId}
             queue={queue}
             queueSize={detail?.queueSize ?? 0}
@@ -3304,6 +3505,7 @@ function ConversationsPageInner() {
             className="pb-2"
           />
         ) : null}
+        {draftKey && !editingSession && <PreviousDrafts key={draftKey} draftKey={draftKey} />}
         <WorkProgress work={work} composerStop={!!activeId && !!detail?.isGenerating} />
         {!companion.open && <SpecialistMemoryReviews c={companion} />}
         {isNewChat && pendingFirstSend && (
@@ -3370,6 +3572,7 @@ function ConversationsPageInner() {
           onOpenCliSection={(section) => setCliShortcut({ section })}
           onCliCompact={compactCli}
           draftKey={draftKey}
+          reserveScriptChat={reserveScriptChat}
           ready={draftKey !== null}
           isGenerating={!!detail?.isGenerating || refining}
           pureText={pureText}

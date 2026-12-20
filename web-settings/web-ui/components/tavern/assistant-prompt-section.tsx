@@ -7,6 +7,8 @@ import type { PromptPreset } from "../../types/tavern";
 import { PromptLayoutEditor } from "./prompt-layout-editor";
 import { useRegexTools } from "./regex-tools";
 import { RegexScriptList } from "./regex-script-list";
+import { ScriptManager } from "./tavern-scripts";
+import { Button } from "~/components/ui/button";
 import { Hint, SwitchField } from "./tavern-ui";
 
 /**
@@ -35,6 +37,7 @@ export function AssistantPromptSection({
 }) {
   const { t } = useTranslation("tavern");
   const tools = useRegexTools(assistantId);
+  const [manage, setManage] = React.useState(false);
   return (
     <div className="flex flex-col gap-6">
       <section className="flex flex-col gap-3" data-section="tavern-mode">
@@ -45,6 +48,12 @@ export function AssistantPromptSection({
           onCheckedChange={onTavernModeChange}
         />
       </section>
+      {tavernMode && (
+        <Button type="button" size="sm" variant="outline" onClick={() => setManage(true)}>
+          {t("scripts.title")}
+        </Button>
+      )}
+      {manage && <ScriptManager assistantId={assistantId} onClose={() => setManage(false)} />}
       <section className="flex flex-col gap-3" data-section="prompt-layout">
         <h3 className="text-sm font-medium">{t("layout.title")}</h3>
         <PromptLayoutEditor

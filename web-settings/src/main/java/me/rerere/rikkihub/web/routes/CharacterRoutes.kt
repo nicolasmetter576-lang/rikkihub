@@ -46,7 +46,6 @@ import me.rerere.rikkihub.web.PayloadTooLargeException
 import me.rerere.tavern.card.CardFormatException
 import kotlin.uuid.Uuid
 
-private const val MAX_CARD_FILE_BYTES = 64L * 1024 * 1024
 private const val MAX_AVATAR_BYTES = 8L * 1024 * 1024
 
 /**
@@ -91,7 +90,7 @@ fun Route.characterRoutes(
 
         post("/import") {
             val name = call.request.queryParameters["name"].orEmpty()
-            val temp = readBodyToTempFile(call, MAX_CARD_FILE_BYTES, "Character file")
+            val temp = readBodyToTempFile(call)
             val imported = try {
                 service.importFile(temp, name)
             } catch (e: CardFormatException) {
@@ -125,8 +124,7 @@ fun Route.characterRoutes(
         delete("/{id}") {
             val id = characterId(call)
             val deleteBook = call.request.queryParameters["deleteBook"] == "true"
-            if (repository.get(id) == null) throw NotFoundException("Character not found")
-            service.delete(id, deleteBook)
+            if (!service.delete(id, deleteBook)) throw NotFoundException("Character not found")
             call.respond(HttpStatusCode.NoContent)
         }
 
@@ -163,13 +161,18 @@ fun Route.characterRoutes(
             val temp = withContext(Dispatchers.IO) { Files.createTempFile("character-export-", ".${format.extension}").toFile() }
             var deleteOnExit = true
             try {
+                var partialBook = false
                 val fileName = try {
-                    withContext(Dispatchers.IO) { temp.outputStream().use { service.exportTo(id, format, it) } }
+                    withContext(Dispatchers.IO) {
+                        temp.outputStream().use { service.exportTo(id, format, it, onBookReadFailure = { partialBook = true }) }
+                    }
                 } catch (e: NoSuchElementException) {
                     throw NotFoundException("Character not found")
                 }
                 val length = temp.length()
-                call.response.header(HttpHeaders.ContentDisposition, attachmentHeader(fileName))
+                if (partialBook) call.response.header("X-RikkiHub-Book-Export", "active-entries-only")
+                val downloadName = if (partialBook) "recovered-$fileName" else fileName
+                call.response.header(HttpHeaders.ContentDisposition, attachmentHeader(downloadName))
                 deleteOnExit = false
                 try {
                     call.respondOutputStream(ContentType.parse(format.mimeType), contentLength = length) {
@@ -263,7 +266,7 @@ private suspend fun readBody(call: ApplicationCall, limit: Long, what: String): 
     return bytes
 }
 
-private suspend fun readBodyToTempFile(call: ApplicationCall, limit: Long, what: String): File {
+private suspend fun readBodyToTempFile(call: ApplicationCall): File {
     val channel = call.receiveChannel()
     val temp = withContext(Dispatchers.IO) { Files.createTempFile("character-import-", ".tmp").toFile() }
     try {
@@ -275,11 +278,10 @@ private suspend fun readBodyToTempFile(call: ApplicationCall, limit: Long, what:
                 if (n < 0) break
                 if (n == 0) continue
                 total += n
-                if (total > limit) throw PayloadTooLargeException("$what is too large (max ${limit / (1024 * 1024)} MiB)")
                 withContext(Dispatchers.IO) { out.write(buffer, 0, n) }
             }
         }
-        if (total == 0L) throw BadRequestException("$what is empty")
+        if (total == 0L) throw BadRequestException("Character file is empty")
         return temp
     } catch (e: Throwable) {
         withContext(NonCancellable + Dispatchers.IO) { temp.delete() }

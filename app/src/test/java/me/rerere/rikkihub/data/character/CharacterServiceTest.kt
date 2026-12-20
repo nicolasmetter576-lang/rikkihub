@@ -283,7 +283,7 @@ class CharacterServiceTest {
     }
 
     @Test
-    fun importFileRollsBackFilesAndBookWhenUnpackedCharxExceedsLimitAndToleratesCorruptOtherSettings() = runBlocking {
+    fun largeCharxIsRetainedAndInterruptedWritesRollBackEvenWithCorruptOtherSettings() = runBlocking {
         val baseCard = CardCodec.parse(String(fixture("v2-harbor-cartographer.json"))).card.withData(
             "assets",
             JsonArray(
@@ -310,12 +310,32 @@ class CharacterServiceTest {
                 val zeros = ByteArray(64 * 1024)
                 repeat(4120) { zip.write(zeros) } // > 256 MiB unpacked
                 zip.closeEntry()
+                zip.putNextEntry(java.util.zip.ZipEntry("assets/unlisted.txt"))
+                zip.write("extra".toByteArray())
+                zip.closeEntry()
             }
-            val failed = runCatching { service.importFile(bomb, "bomb.charx") }.exceptionOrNull()
-            assertTrue(failed is me.rerere.tavern.card.CardFormatException)
+            val interrupted = CharacterService(repository, { settings }, {
+                throw java.io.IOException("Unable to save the imported book")
+            })
+            val failed = runCatching { interrupted.importFile(bomb, "large.charx") }.exceptionOrNull()
+            assertTrue(failed is java.io.IOException)
             assertEquals(0, repository.count())
             assertTrue(settings.lorebooks.isEmpty())
             assertTrue(root.listFiles().orEmpty().isEmpty())
+
+            val imported = service.importFile(bomb, "large.charx")
+            assertFalse(repository.assetFiles(imported.record.id).containsKey("assets/huge.bin"))
+            val copy = Files.createTempFile("retained-", ".charx").toFile()
+            try {
+                copy.outputStream().use { service.exportTo(imported.record.id, CharacterExportFormat.CHARX, it) }
+                java.util.zip.ZipFile(copy).use { zip ->
+                    assertEquals(4120L * 64 * 1024, zip.getEntry("assets/huge.bin").size)
+                    assertEquals("extra", zip.getInputStream(zip.getEntry("assets/unlisted.txt")).bufferedReader().use { it.readText() })
+                }
+            } finally {
+                copy.delete()
+            }
+            assertTrue(service.delete(imported.record.id, deleteEmbeddedBook = true))
         } finally {
             bomb.delete()
         }

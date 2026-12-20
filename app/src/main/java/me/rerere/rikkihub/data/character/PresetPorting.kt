@@ -1,6 +1,9 @@
 package me.rerere.rikkihub.data.character
 
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.encodeToStream
+import java.io.OutputStream
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
@@ -8,7 +11,13 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.doubleOrNull
+import me.rerere.rikkihub.data.ai.SENSITIVE_HEADER_NAMES
 import me.rerere.rikkihub.data.ai.SENSITIVE_QUERY_PARAMS
+import me.rerere.rikkihub.data.datastore.SettingsStore
+import me.rerere.rikkihub.data.repository.ConversationRepository
+import me.rerere.rikkihub.utils.JsonInstant
+import java.security.MessageDigest
+import kotlin.uuid.Uuid
 import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.data.model.AssistantPresets
 import me.rerere.rikkihub.data.model.regexScripts
@@ -17,6 +26,9 @@ import me.rerere.tavern.prompt.PromptOrderEntry
 import me.rerere.tavern.prompt.PromptOrderList
 import me.rerere.tavern.prompt.PromptPreset
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import org.yaml.snakeyaml.LoaderOptions
+import org.yaml.snakeyaml.Yaml
+import org.yaml.snakeyaml.constructor.SafeConstructor
 
 class PresetFormatException(message: String) : Exception(message)
 
@@ -33,6 +45,48 @@ data class PresetImportReport(
 
 class PresetImport(val assistant: Assistant, val report: PresetImportReport)
 
+@OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+private fun Assistant.importStamp(): String {
+    val digest = MessageDigest.getInstance("SHA-256")
+    JsonInstant.encodeToStream(Assistant.serializer(), copy(presetImportReceipt = null), object : OutputStream() {
+        override fun write(value: Int) = digest.update(value.toByte())
+        override fun write(bytes: ByteArray, offset: Int, length: Int) = digest.update(bytes, offset, length)
+    })
+    return digest.digest().toHexString()
+}
+
+internal suspend fun SettingsStore.savePresetImport(imported: Assistant, operation: Uuid): Assistant {
+    val fresh = imported.copy(id = operation, presetImportReceipt = null)
+    val tagged = fresh.copy(presetImportReceipt = fresh.importStamp())
+    mutate(operationId = "preset-import:$operation", requestFingerprint = "preset-import") { current ->
+        check(operation !in current.deletedAssistantIds) { "This import was undone" }
+        val prior = current.assistants.firstOrNull { it.id == operation }
+        if (prior == null) current.copy(assistants = current.assistants + tagged)
+        else {
+            check(prior.presetImportReceipt != null) { "Assistant identifier already in use" }
+            current
+        }
+    }
+    return checkNotNull(settingsFlow.value.assistants.firstOrNull { it.id == operation }) { "This import was undone" }
+}
+
+internal suspend fun SettingsStore.undoPresetImport(operation: Uuid, repository: ConversationRepository): Boolean {
+    return repository.ifUnusedAssistant(operation) {
+        var undone = false
+        update { current ->
+            val assistant = current.assistants.firstOrNull { it.id == operation }
+            if (assistant == null) {
+                undone = operation in current.deletedAssistantIds
+                return@update current
+            }
+            if (assistant.presetImportReceipt != assistant.importStamp() || current.assistantId == operation) return@update current
+            undone = true
+            current.copy(assistants = current.assistants - assistant)
+        }
+        undone
+    }
+}
+
 /**
  * 酒馆（OpenAI / Chat Completion）预设与助手的互转。预设 JSON 本身就是助手的提示词（`promptPreset`），
  * 采样参数提到助手字段，保留正则开关。非敏感连接参数只随预设往返，不改变当前提供商。
@@ -40,25 +94,94 @@ class PresetImport(val assistant: Assistant, val report: PresetImportReport)
 object PresetPorting {
     private const val MODEL_MAX_OUTPUT_TOKENS = 32_768
 
-    private fun isPrivateConnectionField(key: String, value: JsonElement): Boolean {
-        val k = key.lowercase()
-        if (k.contains("api_key") || k.contains("password") || k.contains("secret") ||
-            k.startsWith("custom_include") || k in SENSITIVE_QUERY_PARAMS
-        ) return true
-        if (k != "reverse_proxy" && k != "api_url_scale" && !k.endsWith("_url")) return false
-        val address = (value as? JsonPrimitive)?.contentOrNull ?: return true
-        if (address.isBlank()) return false
-        val url = address.toHttpUrlOrNull() ?: return true
-        return url.username.isNotEmpty() || url.password.isNotEmpty() ||
-            url.queryParameterNames.any { it.lowercase() in SENSITIVE_QUERY_PARAMS }
+    // Only connection fields have transport semantics. Names in the user's preset
+    // and extension objects (including a dictionary's "key") are ordinary data.
+    private val connectionKeys = setOf("api_key", "apikey", "proxy_password", "password", "access_token", "token", "secret")
+    private val privateNames = connectionKeys + SENSITIVE_HEADER_NAMES
+
+    private fun publicConnectionValue(key: String, value: JsonElement): JsonElement? {
+        val field = key.lowercase()
+        if (field in connectionKeys) return null
+        if (field == "custom_include_headers" || field == "custom_include_body") {
+            return publicInclude(value)
+        }
+        if (field != "reverse_proxy" && field != "api_url_scale" && !field.endsWith("_url")) return value
+        val address = (value as? JsonPrimitive)?.contentOrNull ?: return value
+        val url = address.toHttpUrlOrNull()
+        val privateUrl = if (url != null) {
+            url.username.isNotEmpty() || url.password.isNotEmpty() ||
+                url.queryParameterNames.any { it.lowercase() in SENSITIVE_QUERY_PARAMS }
+        } else {
+            val query = address.substringAfter('?', "").substringBefore('#')
+            '@' in address.substringAfter("://", "").substringBefore('/') ||
+                query.split('&').any { it.substringBefore('=').lowercase() in SENSITIVE_QUERY_PARAMS }
+        }
+        return value.takeUnless { privateUrl }
+    }
+
+    private fun publicParameters(value: JsonElement): JsonElement? = when (value) {
+        is JsonObject -> {
+            val name = (value["name"] as? JsonPrimitive)?.contentOrNull
+            if (name?.lowercase() in privateNames && "value" in value) null
+            else JsonObject(buildMap {
+                for ((key, child) in value) {
+                    if (key.lowercase() !in privateNames) publicParameters(child)?.let { put(key, it) }
+                }
+            })
+        }
+        is JsonArray -> JsonArray(value.mapNotNull(::publicParameters))
+        is JsonPrimitive -> value
+    }
+
+    private fun publicInclude(value: JsonElement): JsonElement? {
+        if (value !is JsonPrimitive || !value.isString) return publicParameters(value)
+        val text = value.content
+        val parsed = runCatching { Json.parseToJsonElement(text) }.getOrNull()
+        if (parsed != null) {
+            val safe = publicParameters(parsed)
+            return if (safe == parsed) value else safe?.let { JsonPrimitive(it.toString()) }
+        }
+        // SillyTavern also accepts YAML flow and block mappings in these fields.
+        val yaml = Yaml(SafeConstructor(LoaderOptions()))
+        val tree = runCatching { yaml.load<Any?>(text) }.getOrElse { return null }
+        val visited = java.util.IdentityHashMap<Any, Any>()
+        var changed = false
+        fun project(node: Any?): Any? {
+            if (node !is Map<*, *> && node !is List<*>) return node
+            visited[node]?.let { return it }
+            if (node is List<*>) {
+                val projected = mutableListOf<Any?>()
+                visited[node] = projected
+                node.mapTo(projected, ::project)
+                return projected
+            }
+            val values = node as Map<*, *>
+            val projected = linkedMapOf<Any?, Any?>()
+            visited[node] = projected
+            val sensitivePair = (values["name"] as? String)?.lowercase() in privateNames
+            for ((key, item) in values) {
+                if ((key as? String)?.lowercase() in privateNames || sensitivePair && key == "value") {
+                    changed = true
+                } else projected[key] = project(item)
+            }
+            return projected
+        }
+        val safe = project(tree)
+        return if (changed) JsonPrimitive(yaml.dump(safe)) else value
     }
 
     fun isPreset(json: JsonObject): Boolean = json["prompts"] is JsonArray && json["prompt_order"] is JsonArray
 
     fun import(json: JsonObject, fileName: String): PresetImport {
         if (!isPreset(json)) throw PresetFormatException("This file is not a SillyTavern chat completion preset (it needs prompts and prompt_order)")
-        val skipped = json.filter { (key, value) -> isPrivateConnectionField(key, value) }.keys.toList()
-        val kept = JsonObject(json.filterKeys { it !in skipped })
+        val local = linkedMapOf<String, JsonElement>()
+        val kept = JsonObject(buildMap {
+            for ((key, value) in json) {
+                val projected = publicConnectionValue(key, value)
+                if (projected != value) local[key] = value
+                if (projected != null) put(key, projected)
+            }
+        })
         val decoded = PromptPreset.fromJson(kept)
         if (decoded.prompts.isEmpty()) throw PresetFormatException("The preset has no prompts")
 
@@ -87,12 +210,14 @@ object PresetPorting {
         val assistant = Assistant(
             name = name,
             promptPreset = preset,
+            localPresetFields = JsonObject(local),
             temperature = temperature, topP = topP, maxTokens = maxTokens,
             topK = topK, frequencyPenalty = frequency, presencePenalty = presence, repetitionPenalty = repetition,
             minP = minP, topA = topA, seed = seed,
             streamOutput = stream ?: true,
             // 酒馆预设本来就是给完整组装用的
             tavernMode = true,
+            tavernScriptsEnabled = true,
         )
         return PresetImport(
             assistant,
@@ -100,7 +225,7 @@ object PresetPorting {
                 promptCount = preset.prompts.size,
                 regexScriptsDisabled = preset.regexScripts.count { it.disabled },
                 samplingImported = imported,
-                connectionKeysSkipped = skipped,
+                connectionKeysSkipped = local.keys.toList(),
             ),
         )
     }

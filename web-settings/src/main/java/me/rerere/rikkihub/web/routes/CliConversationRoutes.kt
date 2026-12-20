@@ -10,6 +10,7 @@ import io.ktor.server.routing.route
 import io.ktor.server.sse.heartbeat
 import io.ktor.server.sse.sse
 import io.ktor.sse.ServerSentEvent
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.merge
@@ -133,16 +134,20 @@ internal fun Route.cliConversationRoutes(chat: ChatService, settingsStore: Setti
                     period = 15.seconds
                     event = ServerSentEvent(comments = "hb")
                 }
-                val progress = chat.getQubaguProgressFlow(id).map { "qubagu_progress" to JsonInstant.encodeToString(it) }
-                val errors = chat.errors.map { list ->
-                    list.filter { it.conversationId == id }.mapNotNull { it.error.cliError(it.id.toString()) }
-                }.distinctUntilChanged().map { "cli_errors" to JsonInstant.encodeToString(it) }
-                val titleFailures = chat.cliTitleFailures.map { set -> set.map(Uuid::toString) }
-                    .distinctUntilChanged().map { "cli_title_failures" to JsonInstant.encodeToString(it) }
-                merge(progress, errors, titleFailures).collect { (event, data) -> send(data = data, event = event) }
+                chat.cliFeedbackEvents(id).collect { (event, data) -> send(data = data, event = event) }
             } finally {
                 chat.removeConversationReference(id)
             }
         }
     }
+}
+
+internal fun ChatService.cliFeedbackEvents(id: Uuid): Flow<Pair<String, String>> {
+    val progress = getQubaguProgressFlow(id).map { "qubagu_progress" to JsonInstant.encodeToString(it) }
+    val errors = this.errors.map { list ->
+        list.filter { it.conversationId == id }.mapNotNull { it.error.cliError(it.id.toString()) }
+    }.distinctUntilChanged().map { "cli_errors" to JsonInstant.encodeToString(it) }
+    val titleFailures = cliTitleFailures.map { set -> set.map(Uuid::toString) }
+        .distinctUntilChanged().map { "cli_title_failures" to JsonInstant.encodeToString(it) }
+    return merge(progress, errors, titleFailures)
 }

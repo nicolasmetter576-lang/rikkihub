@@ -44,6 +44,12 @@ import kotlinx.coroutines.flow.first
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.Transient
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import java.lang.ref.WeakReference
+import java.util.WeakHashMap
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.core.ReasoningLevel
 import me.rerere.ai.ccdisguise.ClaudeCodeDisguiseConfig
@@ -122,6 +128,7 @@ import me.rerere.rikkihub.data.sync.s3.S3Config
 import me.rerere.rikkihub.ui.theme.CustomTheme
 import me.rerere.rikkihub.ui.theme.PresetThemes
 import me.rerere.rikkihub.utils.JsonInstant
+import me.rerere.rikkihub.utils.encodeBuffered
 import me.rerere.rikkihub.utils.toMutableStateFlow
 import me.rerere.search.SearchCommonOptions
 import me.rerere.search.SearchServiceOptions
@@ -496,7 +503,7 @@ class SettingsStore private constructor(
                     preferences[PROVIDERS] = JsonInstant.encodeToString(settings.providers)
 
                 if (old == null || old.assistants != settings.assistants) {
-                    preferences[ASSISTANTS] = JsonInstant.encodeToString(settings.assistants)
+                    preferences[ASSISTANTS] = JsonInstant.encodeBuffered(ListSerializer(Assistant.serializer()), settings.assistants)
                 }
                 if (old == null || old.deletedAssistantIds != settings.deletedAssistantIds)
                     preferences[DELETED_ASSISTANT_IDS] = JsonInstant.encodeToString(settings.deletedAssistantIds)
@@ -547,9 +554,9 @@ class SettingsStore private constructor(
                         ListSerializer(PromptEntrySerializer), settings.promptLibrary,
                     )
                 if (old == null || old.tavern != settings.tavern)
-                    preferences[TAVERN_SETTINGS] = JsonInstant.encodeToString(settings.tavern)
+                    preferences[TAVERN_SETTINGS] = JsonInstant.encodeBuffered(TavernSettings.serializer(), settings.tavern)
                 if (old == null || old.lorebooks != settings.lorebooks)
-                    preferences[LOREBOOKS] = JsonInstant.encodeToString(settings.lorebooks)
+                    preferences[LOREBOOKS] = JsonInstant.encodeBuffered(ListSerializer(Lorebook.serializer()), settings.lorebooks)
                 if (old == null || old.quickMessages != settings.quickMessages)
                     preferences[QUICK_MESSAGES] = JsonInstant.encodeToString(settings.quickMessages)
                 if (old == null || old.dice != settings.dice)
@@ -625,11 +632,32 @@ class SettingsStore private constructor(
     private val providersMemo = RawJsonMemo<List<ProviderSetting>> { raw ->
         JsonInstant.decodeFromString<List<ProviderSetting>>(raw).map(::backfillBuiltInProviderMeta)
     }
+    // A single script edit re-decodes the whole assistant list. The 64 snapshots
+    // used for optimistic merging can share immutable text, even across reorders.
+    // Only the serialized assistantsMemo decoder accesses this weak index.
+    private val presetText = WeakHashMap<String, WeakReference<String>>()
+
+    private fun sharePresetText(value: JsonElement): JsonElement = when (value) {
+        is JsonObject -> JsonObject(value.mapValues { (_, child) -> sharePresetText(child) })
+        is JsonArray -> JsonArray(value.map(::sharePresetText))
+        is JsonPrimitive -> {
+            val text = value.content
+            if (!value.isString || text.length < 4096) value else {
+                val prior = presetText[text]?.get()
+                if (prior == null) {
+                    presetText[text] = WeakReference(text)
+                    value
+                } else JsonPrimitive(prior)
+            }
+        }
+    }
+
     private val assistantsMemo = RawJsonMemo<List<Assistant>> { raw ->
-        val entries = JsonInstant.parseToJsonElement(raw) as kotlinx.serialization.json.JsonArray
-        entries.map { element ->
+        val entries = JsonInstant.parseToJsonElement(raw) as JsonArray
+        entries.map { entry ->
+            val element = if (raw.length < 1024 * 1024) entry else sharePresetText(entry)
             val owner = JsonInstant.decodeFromJsonElement(Assistant.serializer(), element)
-            if ("subagents" in (element as kotlinx.serialization.json.JsonObject)) owner
+            if ("subagents" in (element as JsonObject)) owner
             else owner.copy(subagents = SubagentPolicy(
                 legacyWorkspaceId = owner.workspaceId?.toString(),
                 legacySoloOptOut = owner.collaboration?.let {

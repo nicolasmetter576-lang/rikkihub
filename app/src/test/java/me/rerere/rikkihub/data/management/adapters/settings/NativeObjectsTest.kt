@@ -104,15 +104,25 @@ class NativeObjectsTest {
 
     @Test fun everyTavernSettingsAndBookAndAssistantFieldIsReachable() {
         val tavern = TavernSettings::class.java.declaredFields.map { it.name }.filter { it != "Companion" && !it.startsWith("$") }.toSet()
-        assertEquals("regexScripts is REGEX_SCRIPT (global)", tavern - "regexScripts", NativeViews.TAVERN_FIELDS.map { it.name }.toSet())
+        val scriptEditorFields = setOf("globalScripts", "scriptSources", "scriptState")
+        assertEquals("Regex and script trees have their own editors", tavern - "regexScripts" - scriptEditorFields,
+            NativeViews.TAVERN_FIELDS.map { it.name }.toSet())
+        val withScripts = TavernSettings(globalScripts = JsonArray(listOf(JsonObject(mapOf("name" to JsonPrimitive("script"))))),
+            scriptSources = setOf("character:1", "worldbook:2"),
+            scriptState = JsonObject(mapOf("extensions" to JsonObject(emptyMap()))))
+        val view = NativeViews.tavernJson(withScripts)
+        assertTrue(view.keys.intersect(scriptEditorFields).isEmpty())
+        assertEquals(withScripts, NativeViews.tavernFrom(view, withScripts))
         val bookFields = Lorebook::class.java.declaredFields.map { it.name }.filter { it != "Companion" && !it.startsWith("$") }.toSet()
-        assertEquals("entries are LOREBOOK_ENTRY objects", bookFields - "entries" - "id", NativeViews.BOOK_FIELDS.map { it.name }.toSet())
+        assertEquals("Entry identities belong to the original book", bookFields - "entries" - "entryOrigins" - "id",
+            NativeViews.BOOK_FIELDS.map { it.name }.toSet())
 
         // Every serialised Assistant key must be covered or explicitly excluded from generic patches.
         val keys = Json { encodeDefaults = true }.encodeToJsonElement(Assistant.serializer(), Assistant()).jsonObject.keys
         val covered = SettingsCollectionInterpreter.assistantFields + setOf("id", "promptPreset", "libraryEntryIds")
         val deliberately = setOf(
-            "customHeaders", "customBodies", // may carry credentials
+            "customHeaders", "customBodies", "localPresetFields", // may carry credentials
+            "presetImportReceipt", "tavernScriptsEnabled", // import identity and script activation belong to their dedicated UI
             "deletedAt", "createdAt",
             "defaultCliAgentId", "defaultCliPermissionMode", // CLI command approval stays the user's choice (CLI panel)
             "freehandAgyWorkspaceIds", "disabledFreehandAgyWorkspaceIds", // Freehand CLI default per workspace stays the user's choice (CLI panel)

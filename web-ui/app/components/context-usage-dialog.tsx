@@ -1,5 +1,5 @@
 import * as React from "react";
-import { BarChart3 } from "lucide-react";
+import { BarChart3, ChevronDown, RefreshCw } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 
@@ -42,18 +42,27 @@ export function ContextUsageDialog({
   const { t } = useTranslation("page");
   const [breakdown, setBreakdown] = React.useState<ContextUsageBreakdownDto | null>(null);
   const [loading, setLoading] = React.useState(false);
+  const [loadError, setLoadError] = React.useState<string | null>(null);
+  const [errorOpen, setErrorOpen] = React.useState(false);
+  const [reloadTick, setReloadTick] = React.useState(0);
 
   React.useEffect(() => {
     if (!open) return;
     let alive = true;
     setLoading(true);
+    setLoadError(null);
+    setErrorOpen(false);
     getContextUsageBreakdown(conversationId, { draftText, draftImageCount })
       .then((res) => {
         if (alive) setBreakdown(res);
       })
       .catch((error) => {
         if (alive) {
-          toast.error(error instanceof Error ? error.message : t("conversations.context_usage.load_failed"));
+          const detail = error instanceof Error && error.message
+            ? error.message
+            : t("conversations.context_usage.load_failed");
+          setLoadError(detail);
+          toast.error(t("conversations.context_usage.load_failed"));
         }
       })
       .finally(() => {
@@ -62,7 +71,7 @@ export function ContextUsageDialog({
     return () => {
       alive = false;
     };
-  }, [open, conversationId, draftText, draftImageCount, t]);
+  }, [open, conversationId, draftText, draftImageCount, reloadTick, t]);
 
   const segments: Segment[] = React.useMemo(() => {
     if (!breakdown) return [];
@@ -168,6 +177,42 @@ export function ContextUsageDialog({
               : t("conversations.context_usage.loading")}
           </DialogDescription>
         </DialogHeader>
+
+        {loadError ? (
+          <div
+            role="alert"
+            className="rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+            data-testid="context-usage-error"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <button
+                type="button"
+                aria-expanded={errorOpen}
+                className="flex min-w-0 flex-1 items-center gap-1 text-left font-medium"
+                onClick={() => setErrorOpen((prev) => !prev)}
+              >
+                <span className="truncate">
+                  {t("conversations.context_usage.load_failed")} · {t("context.errors.tapDetail")}
+                </span>
+                <ChevronDown className={`size-3.5 shrink-0 transition-transform ${errorOpen ? "rotate-180" : ""}`} />
+              </button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-xs"
+                aria-label={t("context.refresh")}
+                onClick={() => setReloadTick((tick) => tick + 1)}
+              >
+                <RefreshCw />
+              </Button>
+            </div>
+            {errorOpen ? (
+              <p className="mt-1.5 select-text whitespace-pre-wrap border-t border-destructive/20 pt-1.5 leading-relaxed text-foreground">
+                {loadError}
+              </p>
+            ) : null}
+          </div>
+        ) : null}
 
         {loading && !breakdown ? (
           <p className="py-6 text-center text-sm text-muted-foreground">

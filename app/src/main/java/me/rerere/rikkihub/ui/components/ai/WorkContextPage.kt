@@ -4,6 +4,7 @@ import android.content.Context
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
@@ -13,10 +14,13 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
+import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.LocalMinimumInteractiveComponentSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -27,11 +31,18 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.disabled
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -46,6 +57,7 @@ import me.rerere.rikkihub.data.model.CollaborationMode
 import me.rerere.rikkihub.data.repository.ConversationRepository
 import me.rerere.rikkihub.service.*
 import me.rerere.rikkihub.ui.components.ui.AlertDialog
+import me.rerere.rikkihub.ui.components.ui.Card
 import me.rerere.rikkihub.ui.components.ui.Checkbox
 import me.rerere.rikkihub.ui.components.ui.ConnectedChoiceButtons
 import me.rerere.rikkihub.ui.components.ui.ConnectedChoiceLabel
@@ -54,6 +66,7 @@ import me.rerere.rikkihub.ui.components.ui.MatchedText
 import me.rerere.rikkihub.ui.components.ui.textSearchField
 import me.rerere.rikkihub.ui.components.ui.OutlinedTextField
 import me.rerere.rikkihub.ui.context.LocalNavController
+import me.rerere.rikkihub.ui.context.LocalToaster
 import me.rerere.rikkihub.ui.pages.extensions.workspace.WorkspaceMarkdownEditor
 import me.rerere.rikkihub.ui.pages.work.HubRow
 import me.rerere.rikkihub.ui.pages.work.LocalWorkLeaveGuard
@@ -86,62 +99,140 @@ internal fun FreehandWorkingMemory(
     onUndo: () -> Unit,
     onRestore: () -> Unit,
 ) {
+    if (!memory.active && !memory.pending && !memory.canUndo) return
     val colors = MaterialTheme.colorScheme
-    Surface(
+    val toaster = LocalToaster.current
+    val busyReason = stringResource(R.string.freehand_context_busy)
+    val noUndoReason = stringResource(R.string.freehand_memory_no_undo)
+    val originalReason = stringResource(R.string.freehand_memory_original)
+    val badgeText = when {
+        memory.pending -> stringResource(R.string.freehand_memory_pending)
+        memory.active -> stringResource(R.string.freehand_memory_active)
+        else -> originalReason
+    }
+    val badgeBg = when {
+        memory.pending -> colors.tertiaryContainer
+        memory.active -> colors.primaryContainer
+        else -> colors.surfaceContainerHigh
+    }
+    val badgeFg = when {
+        memory.pending -> colors.onTertiaryContainer
+        memory.active -> colors.onPrimaryContainer
+        else -> colors.onSurfaceVariant
+    }
+    val note = if (busy) R.string.freehand_context_busy else R.string.freehand_memory_scope
+    val canUndoNow = !busy && memory.canUndo
+    val canRestoreNow = !busy && (memory.active || memory.pending)
+    Card(
         modifier = Modifier.fillMaxWidth().testTag("freehand_memory"),
-        color = colors.surfaceContainerLow,
-        shape = MaterialTheme.shapes.medium,
+        colors = CardDefaults.cardColors(containerColor = colors.surfaceContainerLow),
     ) {
-        Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text(stringResource(R.string.freehand_memory), style = MaterialTheme.typography.titleSmall)
-            Text(
-                stringResource(if (memory.active) R.string.freehand_memory_active else R.string.freehand_memory_original),
-                style = MaterialTheme.typography.labelLarge,
-                color = colors.primary,
-            )
-            if (memory.active) {
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
                 Text(
-                    stringResource(R.string.freehand_memory_counts, memory.omittedTurnCount,
-                        memory.customBlockCount, memory.attachedImageCount),
-                    style = MaterialTheme.typography.bodySmall,
+                    stringResource(R.string.freehand_memory),
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                val badgeShape = RoundedCornerShape(6.dp)
+                Surface(
+                    shape = badgeShape,
+                    color = badgeBg,
+                    modifier = if (badgeBg == colors.surfaceContainerHigh) Modifier.border(
+                        width = 0.75.dp,
+                        color = colors.outlineVariant,
+                        shape = badgeShape,
+                    ) else Modifier,
+                ) {
+                    Text(
+                        badgeText,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = badgeFg,
+                        maxLines = 1,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                    )
+                }
+            }
+            if (memory.active || memory.pending) {
+                Text(
+                    stringResource(
+                        R.string.freehand_memory_counts,
+                        memory.omittedTurnCount,
+                        memory.customBlockCount,
+                        memory.attachedImageCount,
+                    ),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = colors.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
-            val note = when {
-                busy -> R.string.freehand_context_busy
-                memory.active && !memory.canUndo -> R.string.freehand_memory_no_undo
-                else -> R.string.freehand_memory_scope
-            }
-            Text(stringResource(note), style = MaterialTheme.typography.bodySmall)
-            FlowRow {
-                TextButton(onClick = onUndo, enabled = !busy && memory.canUndo) {
-                    Text(stringResource(R.string.freehand_memory_undo))
-                }
-                TextButton(onClick = onRestore, enabled = !busy && memory.active) {
-                    Text(stringResource(R.string.freehand_memory_restore))
-                }
-            }
-            if (memory.messages.isNotEmpty()) {
-                var expanded by rememberSaveable { mutableStateOf(false) }
-                TextButton(onClick = { expanded = !expanded }) {
-                    Text(stringResource(if (expanded) R.string.prompt_layout_collapse else R.string.freehand_memory_preview))
-                }
-                if (expanded) LazyColumn(Modifier.fillMaxWidth().heightIn(max = 280.dp)) {
-                    items(memory.messages) { message ->
-                        val role = when (message.role) {
-                            "user" -> stringResource(R.string.prompt_layout_role_user)
-                            "assistant" -> stringResource(R.string.prompt_layout_role_assistant)
-                            "system" -> stringResource(R.string.prompt_layout_role_system)
-                            "tool" -> stringResource(R.string.setting_provider_page_tool)
-                            else -> message.role
-                        }
-                        SelectionContainer {
-                            Text("$role · ${message.text.take(500)}" + if (message.text.length > 500) "…" else "",
-                                Modifier.padding(vertical = 3.dp), style = MaterialTheme.typography.bodySmall)
-                        }
-                    }
+            Text(
+                stringResource(note),
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.onSurfaceVariant,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    FreehandActionButton(
+                        label = stringResource(R.string.freehand_memory_undo),
+                        available = canUndoNow,
+                        onClick = onUndo,
+                        onUnavailableClick = { toaster.show(if (busy) busyReason else noUndoReason) },
+                    )
+                    FreehandActionButton(
+                        label = stringResource(R.string.freehand_memory_restore),
+                        available = canRestoreNow,
+                        onClick = onRestore,
+                        onUnavailableClick = { toaster.show(if (busy) busyReason else originalReason) },
+                    )
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun FreehandActionButton(
+    label: String,
+    available: Boolean,
+    onClick: () -> Unit,
+    onUnavailableClick: () -> Unit,
+) {
+    val shape = MaterialTheme.shapes.small
+    Box(
+        modifier = Modifier
+            .heightIn(min = 30.dp)
+            .clip(shape)
+            .clickable(role = Role.Button) {
+                if (available) onClick() else onUnavailableClick()
+            }
+            .then(if (!available) Modifier.semantics { disabled() }.alpha(0.38f) else Modifier)
+            .padding(horizontal = 6.dp, vertical = 4.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = FontWeight.Medium,
+            color = MaterialTheme.colorScheme.primary,
+            maxLines = 1,
+        )
     }
 }
 

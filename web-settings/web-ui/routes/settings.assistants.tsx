@@ -1,4 +1,5 @@
 import * as React from "react";
+import { create } from "zustand";
 
 import { useNavigate, useSearchParams } from "react-router";
 import { ChevronDown, ChevronUp, Plus, Upload } from "lucide-react";
@@ -17,14 +18,80 @@ import {
 import { getAssistantDisplayName } from "~/lib/display";
 import { isDefaultAssistant } from "@overlay/lib/settings";
 import { promptPreviewText } from "@overlay/lib/tavern";
+import { createId } from "@overlay/lib/id";
+import { ScriptManager, scriptCounts } from "@overlay/components/tavern/tavern-scripts";
 import { presetApi } from "@overlay/lib/characters";
 import { extractErrorMessage } from "~/lib/error";
-import api from "~/services/api";
+import api, { ApiError } from "~/services/api";
 import { useSettingsStore } from "~/stores";
 import type { AssistantProfile } from "@overlay/types/settings";
 
 /** A fixed fallback: a fresh `[]` in the selector makes the store hook re-render forever while settings are still loading. */
 const NO_ASSISTANTS: AssistantProfile[] = [];
+
+type Receipt = {
+  name: string;
+  id: string;
+  count: number;
+  active: number;
+  enabled: boolean;
+  used?: boolean;
+  error?: string;
+};
+
+type Transfer = {
+  operation?: string;
+  file?: File;
+  controller?: AbortController;
+  progress?: number;
+  checking?: boolean;
+  receipt?: Receipt;
+  stopped?: boolean;
+  failure?: string;
+};
+
+// A settings route can unmount while its transfer continues. Only the operation
+// number is needed to check a committed import after a full page reload.
+const useTransfer = create<Transfer>(() => ({}));
+const receiptKey = "rikkihub-preset-receipt";
+function rememberOperation(id?: string) {
+  try {
+    if (id) sessionStorage.setItem(receiptKey, id);
+    else sessionStorage.removeItem(receiptKey);
+  } catch {
+    /* Keep the in-memory transfer in private browsing. */
+  }
+}
+function setReceipt(change: (old: Receipt | undefined) => Receipt | undefined) {
+  const current = useTransfer.getState();
+  const receipt = change(current.receipt);
+  if (receipt === current.receipt) return;
+  if (!receipt) rememberOperation();
+  useTransfer.setState(receipt ? { operation: receipt.id, receipt } : {}, true);
+}
+
+async function checkImport(operation: string) {
+  const pending = useTransfer.getState();
+  if (
+    pending.controller ||
+    pending.checking ||
+    pending.receipt ||
+    pending.failure ||
+    pending.operation !== operation
+  )
+    return;
+  useTransfer.setState({ checking: true });
+  const checking = useTransfer.getState();
+  const saved = await api
+    .get<Receipt & { undone: boolean }>("assistants/import-preset/" + operation, { retry: 0 })
+    .catch(() => undefined);
+  if (useTransfer.getState() !== checking) return;
+  if (saved?.undone) {
+    rememberOperation();
+    useTransfer.setState({}, true);
+  } else if (saved?.id === operation) setReceipt(() => saved);
+  else useTransfer.setState({ checking: false });
+}
 
 export default function SettingsAssistantsPage() {
   const { t } = useTranslation("settings");
@@ -41,14 +108,52 @@ export default function SettingsAssistantsPage() {
   }, [params, setParams]);
   const [creating, setCreating] = React.useState(false);
   const [moving, setMoving] = React.useState<string | null>(null);
-  const [importing, setImporting] = React.useState(false);
+  const { t: tv } = useTranslation("tavern");
+  const { operation, file, controller, checking, progress, receipt, stopped, failure } =
+    useTransfer();
+  const [scripts, setScripts] = React.useState(false);
   const presetInput = React.useRef<HTMLInputElement>(null);
+  const importing = !!controller;
+  React.useEffect(() => {
+    const check = () => {
+      let id = useTransfer.getState().operation;
+      if (!id) {
+        try {
+          id = sessionStorage.getItem(receiptKey) ?? undefined;
+        } catch {
+          return;
+        }
+        if (id) useTransfer.setState({ operation: id });
+      }
+      if (id) void checkImport(id);
+    };
+    check();
+    window.addEventListener("online", check);
+    return () => window.removeEventListener("online", check);
+  }, []);
+  const present = operation && assistants.some((a) => a.id === operation);
+  React.useEffect(() => {
+    if (present && operation && !importing && !receipt) void checkImport(operation);
+  }, [present, operation, importing, receipt]);
 
-  /** A SillyTavern preset file becomes a new assistant; the toast says what was left out or switched off. */
-  const importPreset = async (file: File) => {
-    setImporting(true);
+  const importPreset = async (file: File, id = createId()) => {
+    const job = new AbortController();
+    rememberOperation(id);
+    setScripts(false);
+    useTransfer.setState({ operation: id, file, controller: job, progress: 0 }, true);
+    const current = () => useTransfer.getState().controller === job;
     try {
-      const { assistant, report } = await presetApi.import(file);
+      const { assistant, report } = await presetApi.import(file, id, job.signal, (percent) => {
+        if (current()) useTransfer.setState({ progress: percent });
+      });
+      if (!current()) return;
+      setReceipt(() => ({
+        id: assistant.id,
+        name: assistant.name,
+        count: report.scriptCount ?? 0,
+        active: report.enabledScripts ?? 0,
+        enabled: assistant.tavernScriptsEnabled === true,
+      }));
       toast.success(
         t("assistants.preset_imported", {
           prompts: report.promptCount,
@@ -56,11 +161,21 @@ export default function SettingsAssistantsPage() {
           skipped: report.connectionKeysSkipped.length,
         }),
       );
-      void navigate(`/settings/assistants/${assistant.id}`, { state: { assistant } });
     } catch (error) {
-      toast.error(extractErrorMessage(error, t("assistants.import_preset_failed")));
-    } finally {
-      setImporting(false);
+      if (!current()) return;
+      if (error instanceof ApiError && error.code === 400) {
+        rememberOperation();
+        useTransfer.setState({
+          controller: undefined,
+          failure: extractErrorMessage(error, t("assistants.import_preset_failed")),
+        });
+        return;
+      }
+      useTransfer.setState({ controller: undefined, stopped: job.signal.aborted });
+      await checkImport(id);
+      const latest = useTransfer.getState();
+      if (!job.signal.aborted && latest.operation === id && !latest.receipt && !latest.controller)
+        toast.error(extractErrorMessage(error, t("assistants.import_preset_failed")));
     }
   };
 
@@ -100,7 +215,12 @@ export default function SettingsAssistantsPage() {
                 if (file) void importPreset(file);
               }}
             />
-            <Button type="button" variant="outline" disabled={importing} onClick={() => presetInput.current?.click()}>
+            <Button
+              type="button"
+              variant="outline"
+              disabled={importing}
+              onClick={() => presetInput.current?.click()}
+            >
               <Upload className="size-4" />
               {importing ? t("assistants.importing_preset") : t("assistants.import_preset")}
             </Button>
@@ -112,6 +232,163 @@ export default function SettingsAssistantsPage() {
         }
       />
 
+      {operation && !receipt && (
+        <div className="flex flex-wrap items-center gap-2 text-sm" role="status">
+          <span className="min-w-0 break-all">{file?.name}</span>
+          {controller ? (
+            <>
+              {progress === 100 ? (
+                tv("scripts.savingPreset")
+              ) : (
+                <>
+                  <progress max={100} value={progress} className="w-24" />
+                  {progress}%
+                </>
+              )}
+              <Button type="button" variant="outline" onClick={() => controller.abort()}>
+                {tv("scripts.cancel")}
+              </Button>
+            </>
+          ) : failure ? (
+            <>
+              <span role="alert" className="text-destructive">
+                {failure}
+              </span>
+              <Button type="button" onClick={() => presetInput.current?.click()}>
+                {tv("scripts.selectAgain")}
+              </Button>
+              <Button variant="ghost" onClick={() => useTransfer.setState({}, true)}>
+                {tv("scripts.back")}
+              </Button>
+            </>
+          ) : checking ? (
+            tv("scripts.checkPreset")
+          ) : (
+            <>
+              <span>{tv(stopped ? "scripts.stoppedPreset" : "scripts.unknownPreset")}</span>
+              <Button type="button" variant="outline" onClick={() => void checkImport(operation)}>
+                {tv("scripts.checkReceipt")}
+              </Button>
+              {file && (
+                <Button type="button" onClick={() => void importPreset(file, operation)}>
+                  {tv("scripts.retry")}
+                </Button>
+              )}
+              <Button
+                variant="ghost"
+                onClick={() => {
+                  rememberOperation();
+                  useTransfer.setState({}, true);
+                }}
+              >
+                {tv("scripts.back")}
+              </Button>
+            </>
+          )}
+        </div>
+      )}
+      {receipt && (
+        <div
+          role="status"
+          className="sticky top-0 z-10 flex flex-wrap items-center gap-2 bg-background py-2"
+        >
+          <span className="min-w-0 flex-1 break-words text-sm">{receipt.name}</span>
+          <Button
+            size="sm"
+            onClick={async () => {
+              try {
+                await api.post("settings/assistant", { assistantId: receipt.id });
+                void navigate("/");
+              } catch (e) {
+                reportSettingsError(e, t("common.save_failed"));
+              }
+            }}
+          >
+            {tv("scripts.start")}
+          </Button>
+          {receipt.count > 0 && (
+            <Button size="sm" variant="outline" onClick={() => setScripts(true)}>
+              {tv("scripts.title")} {receipt.active}/{receipt.count}
+            </Button>
+          )}
+          {!receipt.used && (
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={async () => {
+                const id = receipt.id;
+                try {
+                  await api.delete("assistants/import-preset/" + id);
+                  setReceipt((old) => (old?.id === id ? undefined : old));
+                } catch (e) {
+                  const used = e instanceof ApiError && e.errorCode === "IMPORT_IN_USE";
+                  setReceipt((old) =>
+                    old?.id === id
+                      ? {
+                          ...old,
+                          used,
+                          error: used ? undefined : extractErrorMessage(e, t("common.save_failed")),
+                        }
+                      : old,
+                  );
+                }
+              }}
+            >
+              {receipt.error ? tv("scripts.retry") : tv("scripts.undo")}
+            </Button>
+          )}
+          {receipt.used && receipt.count > 0 && (
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={async () => {
+                const id = receipt.id;
+                try {
+                  const latest = await api.put<{ rows: unknown[]; enabled: boolean }>(
+                    "assistants/" + id + "/scripts",
+                    { source: "preset", enabled: !receipt.enabled },
+                  );
+                  setReceipt((old) =>
+                    old?.id === id
+                      ? { ...old, ...scriptCounts(latest.rows, latest.enabled), error: undefined }
+                      : old,
+                  );
+                } catch (e) {
+                  reportSettingsError(e, t("common.save_failed"));
+                }
+              }}
+            >
+              {tv(receipt.enabled ? "scripts.off" : "scripts.enable")}
+            </Button>
+          )}
+          <Button size="sm" variant="ghost" onClick={() => setReceipt(() => undefined)}>
+            {tv("scripts.back")}
+          </Button>
+          {receipt.error && (
+            <p className="w-full text-xs text-destructive" role="alert">
+              {receipt.error}
+            </p>
+          )}
+          {(receipt.used || receipt.count > 0) && (
+            <p className="w-full text-xs text-muted-foreground">
+              {tv(receipt.used ? "scripts.kept" : "scripts.note")}
+            </p>
+          )}
+          {scripts && (
+            <ScriptManager
+              key={receipt.id}
+              assistantId={receipt.id}
+              onClose={() => setScripts(false)}
+              onChange={(s) => {
+                if (s.source === "preset")
+                  setReceipt((old) =>
+                    old?.id === receipt.id ? { ...old, ...scriptCounts(s.rows, s.enabled) } : old,
+                  );
+              }}
+            />
+          )}
+        </div>
+      )}
       {assistants.length === 0 ? (
         <p className="rounded-xl border border-dashed px-4 py-10 text-center text-sm text-muted-foreground">
           {t("assistants.empty")}
@@ -187,7 +464,6 @@ export default function SettingsAssistantsPage() {
             });
             toast.success(t("common.created"));
             setCreateOpen(false);
-            void navigate(`/settings/assistants/${assistant.id}`, { state: { assistant } });
           } catch (error) {
             reportSettingsError(error, t("common.create_failed"));
           } finally {

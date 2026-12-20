@@ -5,6 +5,7 @@ import kotlinx.serialization.json.JsonObject
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkihub.data.ai.tavern.ActiveCharacter
+import me.rerere.rikkihub.data.ai.tavern.linkedTavernSources
 import me.rerere.rikkihub.data.ai.tavern.RegexScripts
 import me.rerere.rikkihub.data.ai.tavern.TavernRegexes
 import me.rerere.rikkihub.data.ai.tavern.TavernRuntime
@@ -68,9 +69,16 @@ class WebDisplayProjector(
         conversation: Conversation,
         isGenerating: Boolean = dto.isGenerating,
     ): ConversationDto {
-        val context = contextFor(conversation.assistantId, conversation.characterId) ?: return dto
+        val settings = settingsStore.settingsFlow.value
+        val owner = settings.assistants.find { it.id == conversation.assistantId }
+        val sources = if (owner?.tavernMode == true && conversation.cliSession == null) {
+            conversation.linkedTavernSources(owner, settings, activeCharacter(settings, conversation.characterId))
+        } else emptyList()
+        val context = contextFor(conversation.assistantId, conversation.characterId)
+        if (context == null) return if (sources.isEmpty()) dto else dto.copy(linkedTavernSources = sources)
         val last = dto.messages.lastIndex
         return dto.copy(
+            linkedTavernSources = sources,
             messages = dto.messages.mapIndexed { index, node ->
                 projectNode(context, node, last - index, isGenerating)
             }

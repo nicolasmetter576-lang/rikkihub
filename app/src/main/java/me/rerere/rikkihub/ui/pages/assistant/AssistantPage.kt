@@ -54,6 +54,8 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.Screen
+import me.rerere.rikkihub.data.ai.tavern.helperScripts
+import me.rerere.rikkihub.data.ai.tavern.scriptItems
 import me.rerere.rikkihub.data.datastore.DEFAULT_ASSISTANTS_IDS
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.model.Assistant
@@ -85,7 +87,9 @@ import androidx.compose.foundation.lazy.items as lazyItems
 import me.rerere.rikkihub.ui.components.ui.CompactListItem
 
 @Composable
-fun AssistantPage(vm: AssistantVM = koinViewModel()) {
+fun AssistantPage(vm: AssistantVM = koinViewModel(
+    viewModelStoreOwner = androidx.compose.ui.platform.LocalContext.current as androidx.activity.ComponentActivity,
+)) {
     val settings by vm.settings.collectAsStateWithLifecycle()
     val createState = useEditState<Assistant> {
         vm.addAssistant(it)
@@ -143,7 +147,7 @@ fun AssistantPage(vm: AssistantVM = koinViewModel()) {
                 actions = {
                     IconButton(
                         onClick = {
-                            createState.open(Assistant())
+                            createState.open(Assistant(name=vm.newName))
                         }) {
                         Icon(HugeIcons.Add01, stringResource(R.string.assistant_page_add))
                     }
@@ -185,6 +189,9 @@ fun AssistantPage(vm: AssistantVM = koinViewModel()) {
             )
 
             // 标签过滤器
+            PresetReceipt(vm) {
+                navController.navigate(Screen.Chat(id = Uuid.random().toString()))
+            }
             AssistantTagsFilterRow(
                 settings = settings,
                 vm = vm,
@@ -225,7 +232,7 @@ fun AssistantPage(vm: AssistantVM = koinViewModel()) {
         }
     }
 
-    AssistantCreationSheet(createState)
+    AssistantCreationSheet(createState,vm)
 
     // 操作菜单 Bottom Sheet
     actionSlot?.let { (assistantId, autoExpanded) ->
@@ -342,6 +349,7 @@ private fun AssistantTagsFilterRow(
 @Composable
 internal fun AssistantCreationSheet(
     state: EditState<Assistant>,
+    vm: AssistantVM,
 ) {
     state.EditStateContent { assistant, update ->
         ModalBottomSheet(
@@ -370,6 +378,7 @@ internal fun AssistantCreationSheet(
                     ) {
                         OutlinedTextField(
                             value = assistant.name, onValueChange = {
+                                vm.newName = it
                                 update(
                                     assistant.copy(
                                         name = it
@@ -380,9 +389,9 @@ internal fun AssistantCreationSheet(
                     }
 
                     AssistantImporter(
-                        onUpdate = {
-                            update(it)
-                            state.confirm()
+                        onPick = { context, uri ->
+                            vm.importPreset(context, AssistantVM.Import(uri))
+                            state.dismiss()
                         },
                         modifier = Modifier.fillMaxWidth(),
                     )
@@ -399,6 +408,7 @@ internal fun AssistantCreationSheet(
                     }
                     TextButton(
                         onClick = {
+                            vm.newName=""
                             state.confirm()
                         }) {
                         Text(stringResource(R.string.assistant_page_save))
@@ -532,5 +542,62 @@ private fun AssistantActionSheet(
                 }
             },
         )
+    }
+}
+
+@Composable
+internal fun PresetReceipt(vm: AssistantVM, start: (Assistant) -> Unit) {
+    val receipts by vm.presetImports.collectAsStateWithLifecycle()
+    val result = receipts.firstOrNull() ?: return
+    val settings by vm.settings.collectAsStateWithLifecycle()
+    val target = settings.assistants.firstOrNull { it.id == result.id }
+    val context = androidx.compose.ui.platform.LocalContext.current
+    var showScripts by rememberSaveable(result.id.toString()) { mutableStateOf(false) }
+    Column(Modifier.fillMaxWidth().padding(horizontal=10.dp)) {
+        Row(verticalAlignment=Alignment.CenterVertically) {
+            Text(
+                target?.name ?: result.error ?: listOfNotNull(
+                    result.name.takeIf { it.isNotBlank() },
+                    if (result.committing) stringResource(R.string.board_label_saving)
+                    else result.percent?.let { "$it%" } ?: stringResource(R.string.assistant_importer_importing),
+                ).joinToString(" · "),
+                modifier=Modifier.weight(1f),
+                maxLines=2,
+                overflow=androidx.compose.ui.text.style.TextOverflow.Ellipsis
+            )
+            if (result.error != null && !result.saved && target == null) {
+                TextButton(onClick={vm.importPreset(context.applicationContext,result)}) { Text(stringResource(R.string.chat_page_voice_retry)) }
+            }
+            TextButton(onClick={vm.dismissImport(result.id)}) {
+                Text(stringResource(if(target==null && !result.committing)R.string.cancel else R.string.chat_page_compress_hide))
+            }
+        }
+        if(target!=null) {
+            result.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+            if (result.used) Text(stringResource(R.string.tavern_import_kept),style=MaterialTheme.typography.bodySmall)
+            val scripts=remember(target.promptPreset.extra) { target.promptPreset.helperScripts.scriptItems().filterNot{it.folder} }
+            if(scripts.isNotEmpty()) Text(stringResource(R.string.tavern_script_description),style=MaterialTheme.typography.bodySmall)
+            androidx.compose.foundation.layout.FlowRow(Modifier.fillMaxWidth()) {
+                TextButton(onClick={vm.startImported(result){start(target)}}) {Text(stringResource(R.string.character_start_chat))}
+                if(scripts.isNotEmpty())TextButton(onClick={showScripts=true}) {
+                    Text(stringResource(R.string.tavern_scripts)+" "+(if (target.tavernScriptsEnabled) scripts.count { it.runnable } else 0)+"/"+scripts.size)
+                }
+                if (!result.used) {
+                    TextButton(onClick = { vm.undoImport(result) }) { Text(stringResource(R.string.qubagu_mark_undo)) }
+                } else if (scripts.isNotEmpty()) {
+                    TextButton(onClick = {
+                        vm.updateSettings { latest ->
+                            latest.copy(assistants = latest.assistants.map { item ->
+                                if (item.id == target.id) item.copy(tavernScriptsEnabled = !target.tavernScriptsEnabled) else item
+                            })
+                        }
+                    }) {
+                        Text(stringResource(if (target.tavernScriptsEnabled) R.string.tavern_script_disable
+                            else R.string.tavern_script_enable))
+                    }
+                }
+            }
+            if(showScripts)me.rerere.rikkihub.ui.components.ai.TavernScriptSheet(target,{showScripts=false})
+        }
     }
 }

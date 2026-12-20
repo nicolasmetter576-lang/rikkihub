@@ -7,6 +7,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.decodeFromJsonElement
+import kotlinx.serialization.json.decodeFromStream
 import kotlinx.serialization.json.encodeToJsonElement
 import me.rerere.rikkihub.data.datastore.migration.TavernSettingsMigration
 import me.rerere.rikkihub.data.model.Dice
@@ -17,10 +18,19 @@ import me.rerere.tavern.prompt.PromptEntry
 import me.rerere.tavern.worldinfo.WorldInfoBook
 import me.rerere.tavern.worldinfo.WorldInfoCodec
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import me.rerere.rikkihub.utils.toLocalString
 import java.time.LocalDateTime
+import java.io.InputStream
 import kotlin.uuid.Uuid
+
+@OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+internal fun InputStream.readTavernJson(): JsonObject = buffered().use { input ->
+    input.mark(3)
+    if (input.read() != 0xef || input.read() != 0xbb || input.read() != 0xbf) input.reset()
+    Json.decodeFromStream(JsonObject.serializer(), input)
+}
 
 @Serializable
 data class ExportData(
@@ -120,41 +130,30 @@ object LorebookSerializer : ExportSerializer<Lorebook> {
     /** 酒馆世界书文件（`entries` 是以 uid 为键的对象），可以直接放进酒馆。 */
     fun exportSillyTavern(data: Lorebook): String = WorldInfoBook(
         entries = data.entries, name = data.name.ifEmpty { null }, description = data.description.ifEmpty { null },
-        extra = data.extra,
+        extra = data.extra, entryOrigins = data.entryOrigins,
     ).toJson().toString()
 
     override fun import(context: Context, uri: Uri): Result<Lorebook> {
         return runCatching {
-            val json = readUri(context, uri)
-            tryImportNative(json)
-                ?: tryImportSillyTavern(json, getUriFileName(context, uri)?.removeSuffix(".json"))
-                ?: throw IllegalArgumentException("Unsupported format")
+            val json = context.contentResolver.openInputStream(uri)?.readTavernJson() ?: error("Failed to read file")
+            importObject(json, getUriFileName(context, uri)?.removeSuffix(".json"))
         }
     }
 
-    internal fun tryImportNative(json: String): Lorebook? {
-        return runCatching {
-            val exportData = ExportSerializer.DefaultJson.decodeFromString(ExportData.serializer(), json)
-            if (exportData.type != type) return null
-            // 旧格式的条目是 RegexInjection（没有 uid / key），先按迁移规则转成酒馆条目
-            val book = TavernSettingsMigration.migrateLorebook(exportData.data.jsonObject)
-            ExportSerializer.DefaultJson.decodeFromJsonElement<Lorebook>(book).copy(id = Uuid.random())
-        }.getOrNull()
-    }
-
-    internal fun tryImportSillyTavern(json: String, fileName: String?): Lorebook? {
-        return runCatching {
-            val book = WorldInfoCodec.decodeBook(json)
-            require(book.entries.isNotEmpty() || json.contains("\"entries\""))
-            Lorebook(
-                id = Uuid.random(),
-                name = book.name ?: fileName ?: LocalDateTime.now().toLocalString(),
-                description = book.description.orEmpty(),
-                enabled = true,
-                entries = book.entries,
-                extra = book.extra,
-            )
-        }.getOrNull()
+    internal fun importObject(json: JsonObject, fileName: String?): Lorebook {
+        if (json["type"] == JsonPrimitive(type) && json["data"] is JsonObject) {
+            val book = TavernSettingsMigration.migrateLorebook(json.getValue("data").jsonObject)
+            return ExportSerializer.DefaultJson.decodeFromJsonElement<Lorebook>(book).copy(id = Uuid.random())
+        }
+        require("entries" in json) { "Unsupported lorebook file" }
+        val book = WorldInfoCodec.decodeBook(json)
+        return Lorebook(
+            name = book.name ?: fileName ?: LocalDateTime.now().toLocalString(),
+            description = book.description.orEmpty(),
+            entries = book.entries,
+            extra = book.extra,
+            entryOrigins = book.entryOrigins,
+        )
     }
 }
 

@@ -25,8 +25,16 @@ internal class FakeCharacterDAO : CharacterDAO {
         return rows.value.filter { it.searchText.contains(needle) }.map { it.id }
     }
 
-    override suspend fun get(id: String): CharacterEntity? = rows.value.find { it.id == id }
-    override suspend fun getMany(ids: List<String>): List<CharacterEntity> = rows.value.filter { it.id in ids }
+    override suspend fun cardRows(ids: List<String>, chunkSize: Int) = rows.value.filter { it.id in ids }.map {
+        val size = it.cardJson.toByteArray().size
+        CharacterDAO.CardRow(if (size <= chunkSize) it else it.copy(cardJson = ""), size)
+    }
+
+    override suspend fun cardChunk(id: String, offset: Int, chunkSize: Int): ByteArray {
+        val bytes = rows.value.single { it.id == id }.cardJson.toByteArray()
+        return bytes.copyOfRange(offset, minOf(bytes.size, offset + chunkSize))
+    }
+
     override suspend fun getOtherLocalSettings(excludedId: String): List<String> =
         rows.value.filter { it.id != excludedId }.map { it.localSettings }
     override suspend fun count(): Int = rows.value.size
@@ -34,6 +42,10 @@ internal class FakeCharacterDAO : CharacterDAO {
     override suspend fun insert(entity: CharacterEntity) {
         check(rows.value.none { it.id == entity.id }) { "duplicate id" }
         rows.value = rows.value + entity
+    }
+
+    override suspend fun writeCardBytes(id: String, json: ByteArray) {
+        rows.value = rows.value.map { if (it.id == id) it.copy(cardJson = json.decodeToString()) else it }
     }
 
     override suspend fun updateCas(

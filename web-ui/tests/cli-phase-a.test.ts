@@ -344,6 +344,7 @@ test("Primary routes CLI actions, while save-only never executes controls", asyn
         React: { useCallback: (cb: unknown) => cb },
         actionDisabled: false,
         secondaryDisabled: false,
+        commitBeforeSend: () => false,
         companion: undefined,
         canStop: false,
         canSend: true,

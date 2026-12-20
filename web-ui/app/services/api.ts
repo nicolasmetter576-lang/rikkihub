@@ -172,7 +172,7 @@ const api = {
   },
   async postMultipart<T>(url: string, formData: FormData, options?: Options): Promise<T> {
     try {
-      return await kyInstance.post(url, { ...options, body: formData, timeout: 120_000 }).json<T>();
+      return await kyInstance.post(url, { ...options, body: formData, timeout: options?.timeout ?? 120_000 }).json<T>();
     } catch (error) {
       return handleError(error);
     }
@@ -180,7 +180,7 @@ const api = {
   /** Send a file's bytes as the request body (character cards, avatars). */
   async postBinary<T>(url: string, body: Blob, options?: Options): Promise<T> {
     try {
-      return await kyInstance.post(url, { ...options, body, timeout: 120_000 }).json<T>();
+      return await kyInstance.post(url, { ...options, body, timeout: options?.timeout ?? 120_000 }).json<T>();
     } catch (error) {
       return handleError(error);
     }

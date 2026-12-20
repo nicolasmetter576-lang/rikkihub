@@ -2,6 +2,7 @@ package me.rerere.rikkihub.data.model
 
 import kotlinx.serialization.json.JsonObject
 import me.rerere.tavern.prompt.PromptPreset
+import me.rerere.tavern.worldinfo.WorldInfoBook
 import me.rerere.tavern.worldinfo.WorldInfoEntry
 import kotlinx.serialization.Serializable
 import me.rerere.ai.provider.CustomBody
@@ -24,6 +25,9 @@ data class Assistant(
     // 酒馆预设：提示词条目 + 顺序 + 组装选项 + 助手作用域正则（extensions.regex_scripts）。取代旧的整块/分块系统提示词
     @Serializable(with = PromptPresetSerializer::class)
     val promptPreset: PromptPreset = AssistantPresets.withSystemPrompt(""),
+    /** 导入时从公开预设中分离的原始连接字段。仅随本人的设置保存。 */
+    val localPresetFields: JsonObject = JsonObject(emptyMap()),
+    val presetImportReceipt: String? = null,
     val temperature: Float? = null,
     val topP: Float? = null,
     // 上下文消息条数上限, 超出后阶梯式截断; 0 表示不限制
@@ -67,6 +71,7 @@ data class Assistant(
     // 酒馆模式：开时按完整布局组装（角色卡、用户设定、作者注释、组装选项）；
     // 关时用精简布局，提示词库和手动选用的世界书照常生效。新建助手默认关，导入酒馆预设的助手开
     val tavernMode: Boolean = false,
+    val tavernScriptsEnabled: Boolean = false,
     // 每轮标题：在系统提示词末尾附上约定，让模型在回复末行写 <rk-title>（普通模式与酒馆模式共用）
     val enableMessageTitle: Boolean = false,
     // 新对话默认开启的工作区 CLI（agentId）；null = 普通对话。更换工作区时清空
@@ -118,4 +123,5 @@ data class Lorebook(
     val enabled: Boolean = true,
     val entries: List<@Serializable(with = WorldInfoEntrySerializer::class) WorldInfoEntry> = emptyList(),
     val extra: JsonObject = JsonObject(emptyMap()),
+    val entryOrigins: Map<Int, WorldInfoBook.EntryOrigin> = emptyMap(),
 )

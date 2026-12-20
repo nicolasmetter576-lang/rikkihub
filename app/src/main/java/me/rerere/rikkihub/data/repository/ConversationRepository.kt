@@ -393,6 +393,11 @@ class ConversationRepository(
     )
 
     /** Metadata-only rescue scan; does not load potentially large message trees. */
+    internal suspend fun ifUnusedAssistant(id: Uuid, change: suspend () -> Boolean): Boolean =
+        database.withTransaction {
+            if (conversationDAO.usesAssistantIncludingTrash(id.toString())) false else change()
+        }
+
     suspend fun countConversationsByAssistant(): List<me.rerere.rikkihub.data.db.dao.ConversationAssistantCount> =
         conversationDAO.countByAssistant()
 

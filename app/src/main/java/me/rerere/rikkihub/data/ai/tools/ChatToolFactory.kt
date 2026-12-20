@@ -318,7 +318,7 @@ class ChatToolFactory(
                         )
                     } else {
                         val filesScope = scopeResult.getOrNull()
-                        val targets = if (readOnly) workspaceRepository.exposedTargetsReadOnly(entity.id, filesScope)
+                        val targets = if (readOnly) workspaceRepository.previewMountTargets(entity, filesScope)
                             else workspaceRepository.executionMountTargets(entity, filesScope)
                         val remotePath = if (entity.remoteEnabled) workspaceRepository.remotePath(workspaceId) else null
                         createWorkspaceToolSnapshot(

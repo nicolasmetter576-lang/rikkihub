@@ -1,6 +1,8 @@
 package me.rerere.tavern.card
 
+import java.io.InputStream
 import kotlinx.serialization.SerializationException
+import kotlinx.serialization.json.decodeFromStream
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -50,6 +52,19 @@ object CardCodec {
     )
 
     private const val CREATOR_NOTES_PLACEHOLDER = "Creator's notes go here."
+
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    fun parse(stream: InputStream): ParsedCard {
+        val input = stream.buffered()
+        input.mark(3)
+        if (input.read() != 0xef || input.read() != 0xbb || input.read() != 0xbf) input.reset()
+        val root = try {
+            json.decodeFromStream(JsonObject.serializer(), input)
+        } catch (e: IllegalArgumentException) {
+            throw CardFormatException("The file is not valid JSON", e)
+        }
+        return parse(root)
+    }
 
     fun parse(text: String): ParsedCard {
         val element = try {

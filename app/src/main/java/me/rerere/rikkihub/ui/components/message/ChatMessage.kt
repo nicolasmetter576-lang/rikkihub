@@ -893,6 +893,9 @@ internal fun MessagePartsBlock(
                             val end = accent.copy(alpha = accent.alpha * opacity)
                             paper?.bubbleGradient(start, end) ?: (start to end)
                         }
+                        val views = if (!loading && !isCliSession && role == MessageRole.ASSISTANT &&
+                            LocalTavernViewEnabled.current && "```" in displayText
+                        ) remember(displayText) { messageViews(displayText) } else emptyList()
                         val textContent = @Composable {
                             if (user) {
                                 Surface(
@@ -923,6 +926,8 @@ internal fun MessagePartsBlock(
                                         }
                                     }
                                 }
+                            } else if (views.isNotEmpty() && conversationId != null && messageId != null) {
+                                TavernMessageView(conversationId, messageId, block.index, displayText, views, handleClickCitation)
                             } else {
                                 val assistantStreaming = loading && role == MessageRole.ASSISTANT
                                 if (settings.displaySetting.showAssistantBubble) {

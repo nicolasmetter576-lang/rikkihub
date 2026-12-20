@@ -2342,18 +2342,28 @@ class WorkspaceRepository(
         return executionMountTargets(workspace, filesScope)
     }
 
+    /** Use the same guest names as execution without preparing mounts or publishing skills. */
+    internal suspend fun previewMountTargets(workspace: WorkspaceEntity, filesScope: String?): Set<String> {
+        val exposed = workspace.exposedMountTargets()
+        if (filesScope != null) return exposed intersect SCOPED_MOUNT_TARGETS
+        val aliases = if (workspace.remoteEnabled) emptyList()
+            else deviceDirectoryService?.resolveMounts(workspace.id).orEmpty().map { it.alias }
+        return agentTargets(exposed, aliases)
+    }
+
     /** Entity-reusing overload for snapshot assembly under admission lock. */
     suspend fun executionMountTargets(workspace: WorkspaceEntity, filesScope: String? = null): Set<String> =
         agentMounts(workspace, filesScope).let { mounts ->
-            WorkspaceManager.OPTIONAL_AGENT_MOUNT_TARGETS.filter { target ->
-                when (target) {
-                    "/skills", "/builtin_skills" -> "/skills" in mounts.exposedTargets
-                    else -> target in mounts.exposedTargets
-                }
-            }.toCollection(linkedSetOf()) + mounts.deviceMounts.map {
-                "${me.rerere.workspace.WorkspaceDeviceDirectoryGuard.DEVICE_GUEST_ROOT}/${it.alias}"
-            }
+            agentTargets(mounts.exposedTargets, mounts.deviceMounts.map { it.alias })
         }
+
+    private fun agentTargets(exposed: Set<String>, aliases: List<String>): Set<String> =
+        WorkspaceManager.OPTIONAL_AGENT_MOUNT_TARGETS.filterTo(linkedSetOf()) { target ->
+            when (target) {
+                "/skills", "/builtin_skills" -> "/skills" in exposed
+                else -> target in exposed
+            }
+        } + aliases.map { "${me.rerere.workspace.WorkspaceDeviceDirectoryGuard.DEVICE_GUEST_ROOT}/$it" }
 
     private suspend fun cleanupAssistantReferences(workspaceId: String) {
         settingsStore.update { settings ->

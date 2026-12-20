@@ -167,6 +167,7 @@ export function groupMessageParts(
 }
 
 interface MessagePartsProps {
+  tavernView?: boolean;
   conversationId?: string;
   messageId?: string;
   parts: UIMessagePart[];
@@ -226,7 +227,8 @@ export const MessageParts = React.memo(
     display,
     charts,
     loading = false,
-    isCliSession: _isCliSession = false,
+    isCliSession = false,
+    tavernView = false,
     role,
     onToolApproval,
     onClickCitation,
@@ -332,6 +334,13 @@ export const MessageParts = React.memo(
             return <ChartPart key={`chart-${block.index}`} spec={block.spec} />;
           }
 
+          if (tavernView && !isCliSession && !loading && role === "ASSISTANT" &&
+            messageId && conversationId && block.part.type === "text" && block.part.text.includes("```")) {
+            return (
+              <TextPart key={`content-${block.index}`} text={block.part.text} onClickCitation={onClickCitation}
+                view={{ conversationId, messageId, part: block.index }} />
+            );
+          }
           return (
             <React.Fragment key={`content-${block.index}`}>
               {renderContentPart(block.part, t, loading, onClickCitation)}

@@ -162,14 +162,18 @@ fun AssistantDetailPage(id: String) {
     val scope = rememberCoroutineScope()
     val toaster = LocalToaster.current
     var menuOpen by remember { mutableStateOf(false) }
+    var includeLocal by androidx.compose.runtime.saveable.rememberSaveable(assistant.id) { mutableStateOf(false) }
     val exportPreset = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
         val snapshot = assistant
+        val personal = includeLocal
         scope.launch {
             try {
                 withContext(Dispatchers.IO) {
                     val out = context.contentResolver.openOutputStream(uri, "wt") ?: error("Cannot open the file for writing")
-                    out.use { it.write(PresetPorting.export(snapshot).toString().toByteArray(Charsets.UTF_8)) }
+                    val public = PresetPorting.export(snapshot)
+                    val data = if (personal) kotlinx.serialization.json.JsonObject(public + snapshot.localPresetFields) else public
+                    out.bufferedWriter().use { it.write(data.toString()) }
                 }
                 toaster.show(context.getString(R.string.character_export_done))
             } catch (e: Exception) {
@@ -192,7 +196,16 @@ fun AssistantDetailPage(id: String) {
                             text = { Text(stringResource(R.string.assistant_export_preset)) },
                             onClick = {
                                 menuOpen = false
+                                includeLocal = false
                                 exportPreset.launch(presetFileName(assistant.name))
+                            },
+                        )
+                        if (assistant.localPresetFields.isNotEmpty()) DropdownMenuItem(
+                            text = { Text(stringResource(R.string.tavern_export_private_copy)) },
+                            onClick = {
+                                menuOpen = false
+                                includeLocal = true
+                                exportPreset.launch("private-" + presetFileName(assistant.name))
                             },
                         )
                     }

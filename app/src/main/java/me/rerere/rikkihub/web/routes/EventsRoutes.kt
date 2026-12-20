@@ -1,6 +1,11 @@
 package me.rerere.rikkihub.web.routes
 
+import io.ktor.http.ContentType
+import io.ktor.server.response.respondOutputStream
 import io.ktor.server.routing.Route
+import io.ktor.server.routing.get
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.encodeToStream
 import io.ktor.server.sse.heartbeat
 import io.ktor.server.sse.sse
 import kotlinx.coroutines.delay
@@ -23,6 +28,7 @@ import me.rerere.rikkihub.data.repository.WorkspaceRepository
 import me.rerere.rikkihub.data.repository.SubagentPresetRepository
 import me.rerere.rikkihub.service.ChatService
 import me.rerere.rikkihub.utils.JsonInstant
+import me.rerere.rikkihub.utils.encodeBuffered
 import me.rerere.rikkihub.web.canUseSiwc
 import me.rerere.rikkihub.web.projectSettingsForWeb
 import me.rerere.rikkihub.web.dto.ConversationListInvalidateEvent
@@ -44,6 +50,7 @@ import kotlin.uuid.Uuid
  * Per-conversation streaming (generation updates) keeps its own dedicated connection
  * at `/api/conversations/{id}/stream`.
  */
+@OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
 fun Route.eventsRoutes(
     chatService: ChatService,
     conversationRepo: ConversationRepository,
@@ -55,6 +62,12 @@ fun Route.eventsRoutes(
     boardChanges: kotlinx.coroutines.flow.Flow<Unit>? = null,
     creatorSkill: me.rerere.rikkihub.data.creator.CreatorSkillService? = null,
 ) {
+    get("/settings/snapshot") {
+        val snapshot = projectSettingsForWeb(settingsStore.settingsFlow.value, call.canUseSiwc())
+        call.respondOutputStream(ContentType.Application.Json) {
+            JsonInstant.encodeToStream(JsonObject.serializer(), snapshot, this)
+        }
+    }
     sse("/events") {
         heartbeat {
             period = 15.seconds
@@ -64,10 +77,14 @@ fun Route.eventsRoutes(
         // immediately on connect. NEVER serialize the raw Settings — it
         // contains live credentials (provider keys, MCP oauth, proxy/webdav
         // passwords). The projection masks secrets to "+Configured flags (see WebSettingsProjection).
-        val settingsEvents = settingsStore.settingsFlow.map { settings ->
+        val settingsEvents = if (call.request.queryParameters["settings"] == "stream") {
+            // Clients opt in to a streamed snapshot so large presets are never
+            // serialized as one SSE line. Keep the existing wire for older clients.
+            settingsStore.settingsFlow.map { EventPayload("settings_changed", "{}") }
+        } else settingsStore.settingsFlow.map { settings ->
             EventPayload(
                 event = "settings",
-                json = JsonInstant.encodeToString(projectSettingsForWeb(settings, call.canUseSiwc()))
+                json = JsonInstant.encodeBuffered(JsonObject.serializer(), projectSettingsForWeb(settings, call.canUseSiwc()))
             )
         }.distinctUntilChanged()
 

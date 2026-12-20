@@ -315,7 +315,18 @@ class ChatVM internal constructor(
 
     val messageQueue = chatService.getMessageQueueFlow(_conversationId)
 
-    fun removeQueuedMessage(id: Uuid) = chatService.removeQueuedMessage(_conversationId, id)
+    fun removeQueuedMessage(id: Uuid) {
+        val current = currentDraft ?: return
+        val chat = conversation.value
+        if (current.owner.chat != chat.draftOwner.chat) return
+        val withdrawn = chatService.removeQueuedMessage(_conversationId, id, recover = true) ?: return
+        val text = withdrawn.parts.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text }
+        current.withdrawn[id] = ChatInputState.Draft(
+            text, text.length, text.length, withdrawn.containsQuote,
+            withdrawn.parts.filterNot { it is UIMessagePart.Text }, emptyMap(),
+        )
+        drafts.save(chat, current)
+    }
 
     fun beginEditQueuedMessage(id: Uuid) = chatService.beginEditQueuedMessage(_conversationId, id)
 

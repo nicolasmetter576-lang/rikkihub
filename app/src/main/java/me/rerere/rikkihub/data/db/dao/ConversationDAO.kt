@@ -275,6 +275,9 @@ interface ConversationDAO {
     @Query("SELECT assistant_id AS assistantId, COUNT(*) AS count FROM conversationentity WHERE deleted_at IS NULL GROUP BY assistant_id")
     suspend fun countByAssistant(): List<ConversationAssistantCount>
 
+    @Query("SELECT EXISTS(SELECT 1 FROM conversationentity WHERE assistant_id = :assistantId)")
+    suspend fun usesAssistantIncludingTrash(assistantId: String): Boolean
+
     @Query("SELECT COUNT(*) FROM conversationentity WHERE deleted_at IS NULL")
     suspend fun countAll(): Int
 

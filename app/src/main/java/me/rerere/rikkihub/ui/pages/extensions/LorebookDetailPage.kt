@@ -143,7 +143,8 @@ fun LorebookDetailPage(id: String, vm: PromptVM = koinViewModel()) {
             return@Scaffold
         }
         var query by rememberSaveable { mutableStateOf("") }
-        val shown = remember(book.entries, query) { book.entries.filter { it.matchesQuery(query) } }
+        val ordinary = remember(book.entries) { book.entries.filter { it.scriptBinding == null } }
+        val shown = remember(ordinary, query) { ordinary.filter { it.matchesQuery(query) } }
 
         LazyColumn(
             modifier = Modifier
@@ -181,14 +182,14 @@ fun LorebookDetailPage(id: String, vm: PromptVM = koinViewModel()) {
                     HorizontalDivider()
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
-                            text = stringResource(R.string.prompt_page_entries_format, book.entries.size),
+                            text = stringResource(R.string.prompt_page_entries_format, ordinary.size),
                             style = MaterialTheme.typography.titleSmall,
                             modifier = Modifier.weight(1f),
                         )
-                        TextButton(onClick = { updateBook { it.withAllEntriesEnabled(true) } }, enabled = book.entries.isNotEmpty()) {
+                        TextButton(onClick = { updateBook { it.withAllEntriesEnabled(true) } }, enabled = ordinary.isNotEmpty()) {
                             Text(stringResource(R.string.worldinfo_enable_all))
                         }
-                        TextButton(onClick = { updateBook { it.withAllEntriesEnabled(false) } }, enabled = book.entries.isNotEmpty()) {
+                        TextButton(onClick = { updateBook { it.withAllEntriesEnabled(false) } }, enabled = ordinary.isNotEmpty()) {
                             Text(stringResource(R.string.worldinfo_disable_all))
                         }
                     }
@@ -201,7 +202,7 @@ fun LorebookDetailPage(id: String, vm: PromptVM = koinViewModel()) {
                     )
                 }
             }
-            if (shown.isEmpty() && book.entries.isNotEmpty()) {
+            if (shown.isEmpty() && ordinary.isNotEmpty()) {
                 item(key = "no-match") {
                     Text(
                         text = stringResource(R.string.worldinfo_no_match),

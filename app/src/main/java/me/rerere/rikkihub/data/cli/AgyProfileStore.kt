@@ -807,9 +807,21 @@ class AgyProfileStore(private val root: File) {
                 ),
             )
         } else {
+            val effectiveStablePromptSections = if (freehand && hasMcpTools && !bridgedToolGuide.isNullOrBlank()) {
+                val baseSections = if (stablePromptSections.isNotEmpty()) stablePromptSections else listOf(
+                    CliPrompts.PromptSection(
+                        "freehand_runtime",
+                        "Antigravity · Freehand",
+                        stableSystemPrompt.ifBlank { AGY_FREEHAND_RUNTIME_PROMPT },
+                    ),
+                )
+                baseSections + CliPrompts.PromptSection("bridged_tools", "Bridged tools", bridgedToolGuide)
+            } else {
+                stablePromptSections
+            }
             buildStableContextSections(
                 stableSystemPrompt = previewPromptText,
-                stablePromptSections = stablePromptSections,
+                stablePromptSections = effectiveStablePromptSections,
                 delivery = "AGENT_MD_BODY",
                 layer = "STABLE_PROMPT",
                 usesDefaultNeutralFallback = !freehand && stableSystemPrompt.isBlank(),

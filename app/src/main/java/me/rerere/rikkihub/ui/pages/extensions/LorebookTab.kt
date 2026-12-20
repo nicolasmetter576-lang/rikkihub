@@ -272,7 +272,9 @@ private fun LorebookCard(
                         overflow = TextOverflow.Ellipsis,
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Tag(type = TagType.INFO) { Text(stringResource(R.string.prompt_page_entries_count_format, book.entries.size)) }
+                        Tag(type = TagType.INFO) {
+                            Text(stringResource(R.string.prompt_page_entries_count_format, book.entries.count { it.scriptBinding == null }))
+                        }
                         if (book.description.isNotBlank()) {
                             Text(
                                 text = book.description,

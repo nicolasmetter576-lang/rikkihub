@@ -347,6 +347,8 @@ for (const [name, args] of [
       conversationId: "A",
       message: oldQueue.messages[0],
       queue: oldQueue,
+      draftKey: "A/assistant/0/",
+      useChatInputStore: { getState: () => ({ keepPrevious: () => {}, drafts: {} }) },
       disabled: false,
       pendingAction: null,
       mounted: { current: true },

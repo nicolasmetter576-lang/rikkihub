@@ -6,47 +6,9 @@ import { useStickToBottomContext } from "use-stick-to-bottom";
 import { ModelPicker } from "./input/model-list";
 import { saveModelSlot } from "./input/cli-catalog";
 import { recoveryActions, recoveryBody, type CliFailure, type RecoveryAction, type RefineProgress } from "~/lib/cli-recovery";
-import { cliPath, setCliTitleFailures, type CliStatus } from "~/lib/cli-models";
-import api, { ApiError, sse } from "~/services/api";
+import { cliPath, type CliStatus } from "~/lib/cli-models";
+import api from "~/services/api";
 import type { ModelChoice } from "@overlay/types/settings";
-
-interface Feedback {
-  id: string | null;
-  errors: CliFailure[];
-  progress: RefineProgress | null;
-}
-
-export function useCliFeedback(id: string | null) {
-  const [state, setState] = React.useState<Feedback>({ id: null, errors: [], progress: null });
-  React.useEffect(() => {
-    setState({ id, errors: [], progress: null });
-    if (!id) return;
-    const controller = new AbortController();
-    let timer: ReturnType<typeof setTimeout>;
-    let delay = 1000;
-    let denied = false;
-    function connect() {
-      void sse<CliFailure[] | RefineProgress | string[] | null>(`conversations/${id}/cli/stream`, {
-        onMessage: ({ event, data }) => {
-          if (controller.signal.aborted) return;
-          delay = 1000;
-          if (event === "cli_errors" && Array.isArray(data)) setState(s => ({ ...s, errors: data as CliFailure[] }));
-          if (event === "cli_title_failures" && Array.isArray(data)) setCliTitleFailures(data as string[]);
-          if (event === "qubagu_progress" && !Array.isArray(data)) setState(s => ({ ...s, progress: data }));
-        },
-        onError: e => { denied = e instanceof ApiError && [401, 403, 404].includes(e.code); },
-        onClose: () => {
-          if (controller.signal.aborted || denied) return;
-          timer = setTimeout(connect, delay);
-          delay = Math.min(delay * 2, 15_000);
-        },
-      }, { signal: controller.signal });
-    }
-    connect();
-    return () => { controller.abort(); clearTimeout(timer); };
-  }, [id]);
-  return state.id === id ? state : { id, errors: [], progress: null };
-}
 
 export function CliQueue({ id }: { id: string }) {
   const { t } = useTranslation("cli");

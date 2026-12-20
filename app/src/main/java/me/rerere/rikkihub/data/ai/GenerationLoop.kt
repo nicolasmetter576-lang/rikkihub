@@ -56,6 +56,7 @@ import me.rerere.ai.core.MessageRole
 import me.rerere.ai.core.TokenUsage
 import me.rerere.ai.core.sum
 import me.rerere.ai.core.Tool
+import me.rerere.rikkihub.data.ai.tavern.TavernGeneration
 import me.rerere.ai.core.ToolExecutionContext
 import me.rerere.ai.core.ToolProgressException
 import me.rerere.ai.core.mayRunInParallel
@@ -981,6 +982,7 @@ class GenerationLoop(
                         val reply = transformed.lastOrNull()
                         if (pass != VisualPass.SETTLED_PREVIEW || reply != lastShownReply) {
                             lastShownReply = reply
+                            if (reply != null) currentCoroutineContext()[TavernGeneration]?.stream(reply)
                             send(GenerationChunk.Messages(transformed))
                         }
                     },
@@ -1057,7 +1059,11 @@ class GenerationLoop(
                 // 不用最新 Override 反解 alias。
                 val issuedSnapshot = stepOutcome.toolSnapshot ?: fixedSnapshot
                 lastIssuedSnapshot = issuedSnapshot
-                val settled = stepOutcome.messages.last().withStepStartMarked(newPartsFrom).let { last ->
+                val script = currentCoroutineContext()[TavernGeneration]
+                val receivedReply = stepOutcome.messages.last()
+                script?.reportResponse(receivedReply, stepOutcome.usage, stepOutcome.finishReason)
+                val scriptedReply = script?.handleFunctions(receivedReply, newPartsFrom) ?: receivedReply
+                val settled = scriptedReply.withStepStartMarked(newPartsFrom).let { last ->
                     // An incomplete argument batch is a draft, not a request for another tool round.
                     val incomplete = classifyProviderFinishReason(stepOutcome.finishReason) == MessageStopReason.MAX_TOKENS &&
                         last.parts.drop(newPartsFrom).any {
@@ -1158,6 +1164,9 @@ class GenerationLoop(
                     part.copy(metadata = meta.takeIf { it.isNotEmpty() }?.let(::JsonObject))
                 }
                 messages = messages.replaceLast(reply.copy(parts = issuedParts))
+                if (script != null && !settled.retry && issuedParts.none { it is UIMessagePart.Tool && !it.isExecuted }) {
+                    messages = messages.replaceLast(script.finish(messages.last()))
+                }
                 if (refineLocal != null && issuedParts.drop(newPartsFrom).any {
                         it is UIMessagePart.Text && me.rerere.rikkihub.data.ai.qubagu.QubaguRecord.of(it) != null
                     }) {
@@ -2655,8 +2664,10 @@ class GenerationLoop(
             allowStreamedToolArguments = allowStreamedToolArguments,
             requestConversationTitle = requestConversationTitle,
         )
-        ProviderAttemptRequest(snapshot, internalMessages, params, boardDelivery?.takeIf { delivery ->
-            internalMessages.any { message -> message.parts.any { it is UIMessagePart.Text && delivery.text in it.text } }
+        val scripted = currentCoroutineContext()[TavernGeneration]?.prepare(internalMessages, params)
+        val outgoing = scripted?.messages ?: internalMessages
+        ProviderAttemptRequest(snapshot, outgoing, scripted?.params ?: params, boardDelivery?.takeIf { delivery ->
+            outgoing.any { message -> message.parts.any { it is UIMessagePart.Text && delivery.text in it.text } }
         })
     }
 

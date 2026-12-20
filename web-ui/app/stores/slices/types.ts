@@ -2,6 +2,11 @@ import type { Settings, UIMessagePart } from "~/types";
 
 export interface Draft {
   materialAttempt?: { key: string; operation: string };
+  webAttempt?: {
+    key: string; operation: string; conversation: string; text: string; parts: UIMessagePart[];
+    replaced?: boolean; cleared?: boolean; handled?: boolean; position?: { start: number; end: number; offset: number };
+  };
+  recovery?: { owner: string; kind: "withdrawn" | "missing" | "unknown" };
   title?: string;
   text: string;
   parts: UIMessagePart[];
@@ -62,6 +67,7 @@ export interface ChatInputSlice {
     lorebookIds: string[];
     diceIds: string[];
   };
+  keepPrevious: (owner: string, id: string, previous: Draft, kind: NonNullable<Draft["recovery"]>["kind"]) => void;
   clearDraft: (conversationId: string) => void;
   moveDraft: (source: string, target: string, editor?: EditingSession) => void;
   finishDraftSubmission: (sourceKey: string, targetKey: string, submitted: Draft) => void;

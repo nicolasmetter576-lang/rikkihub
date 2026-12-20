@@ -12,8 +12,6 @@ import type { AssistantProfile } from "../types/settings";
 export const charactersQueryKey = ["characters"] as const;
 export const characterQueryKey = (id: string) => ["characters", id] as const;
 
-/** Same bounds as the server (CharacterRoutes.kt); checked first so a huge file is not sent. */
-export const CHARACTER_FILE_MAX_BYTES = 64 * 1024 * 1024;
 export const AVATAR_MAX_BYTES = 8 * 1024 * 1024;
 
 /** A card edit: the fields it names change, the rest stay. `expectedRevision` makes the server refuse a stale base. */
@@ -26,7 +24,7 @@ export const charactersApi = {
   create: (name: string) => api.post<CharacterDetail>("characters", { name }),
   /** The card file's bytes (PNG, CHARX or JSON; the server tells them apart by content). */
   import: (file: File) =>
-    api.postBinary<CharacterImportResult>("characters/import", file, { searchParams: { name: file.name } }),
+    api.postBinary<CharacterImportResult>("characters/import", file, { timeout: false, searchParams: { name: file.name } }),
   patch: (id: string, patch: CharacterPatch) => api.put<CharacterDetail>(`characters/${id}`, patch),
   remove: (id: string, deleteBook: boolean) =>
     api.delete(`characters/${id}`, deleteBook ? { searchParams: { deleteBook: "true" } } : undefined),
@@ -45,20 +43,36 @@ export const personaApi = {
 };
 
 export const presetApi = {
-  /** The preset file's text; it becomes a new assistant. */
-  import: (file: File) => importPreset(file),
+  import(file: File, operation: string, signal: AbortSignal, progress: (percent: number) => void) {
+    return api.postBinary<{ assistant: AssistantProfile; report: PresetImportReport }>("assistants/import-preset", file, {
+      searchParams: { name: file.name, operation },
+      signal,
+      timeout: false,
+      // Fetch upload streams require HTTP/2, while the phone also serves HTTP/1.1.
+      fetch: (input) => new Promise<Response>((resolve, reject) => {
+        const request = input as Request;
+        const transfer = new XMLHttpRequest();
+        const cancel = () => transfer.abort();
+        signal.throwIfAborted();
+        transfer.open(request.method, request.url);
+        request.headers.forEach((value, name) => transfer.setRequestHeader(name, value));
+        transfer.responseType = "blob";
+        transfer.upload.onprogress = e => {
+          if (e.lengthComputable && e.total) progress(Math.floor(100 * e.loaded / e.total));
+        };
+        transfer.upload.onload = () => progress(100);
+        transfer.onerror = () => reject(new TypeError("Failed to fetch"));
+        transfer.onabort = () => reject(signal.reason);
+        transfer.onload = () => resolve(new Response(transfer.response, {
+          status: transfer.status, statusText: transfer.statusText,
+        }));
+        signal.addEventListener("abort", cancel, { once: true });
+        transfer.onloadend = () => signal.removeEventListener("abort", cancel);
+        transfer.send(file);
+      }),
+    });
+  },
 };
-
-async function importPreset(file: File): Promise<{ assistant: AssistantProfile; report: PresetImportReport }> {
-  const text = await file.text();
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(text);
-  } catch {
-    throw new Error("Not a JSON file");
-  }
-  return api.post("assistants/import-preset", parsed, { searchParams: { name: file.name } });
-}
 
 /** Where the browser downloads the preset of an assistant (the server sends it as an attachment). */
 export const presetExportHref = (assistantId: string) => `/api/assistants/${encodeURIComponent(assistantId)}/export-preset`;
@@ -145,13 +159,6 @@ export function inOrder<T extends { id: string }>(ids: readonly string[], list: 
 /** The first [pages] pages of [list]; the rest is drawn only when the list is scrolled to its end. */
 export function pageOf<T>(list: readonly T[], pages: number, pageSize: number = CHARACTER_PAGE_SIZE): T[] {
   return list.slice(0, Math.max(1, pages) * pageSize);
-}
-
-/** A character file the picker offered: right size, otherwise the server judges the content. */
-export function checkCharacterFile(file: File): "ok" | "too_large" | "empty" {
-  if (file.size === 0) return "empty";
-  if (file.size > CHARACTER_FILE_MAX_BYTES) return "too_large";
-  return "ok";
 }
 
 export function checkAvatarFile(file: File): "ok" | "too_large" | "not_image" {

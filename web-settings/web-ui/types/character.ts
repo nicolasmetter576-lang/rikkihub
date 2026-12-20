@@ -81,6 +81,8 @@ export interface CharacterImportResult {
 
 /** What a SillyTavern preset brought along (`POST /api/assistants/import-preset`). */
 export interface PresetImportReport {
+  scriptCount?: number;
+  enabledScripts?: number;
   promptCount: number;
   regexScriptsDisabled: number;
   samplingImported: string[];

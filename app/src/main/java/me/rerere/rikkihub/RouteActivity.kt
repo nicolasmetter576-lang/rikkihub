@@ -1002,6 +1002,10 @@ class RouteActivity : ComponentActivity() {
                             SettingWorldInfoPage()
                         }
 
+                        entry<Screen.GlobalTavernScripts> {
+                            me.rerere.rikkihub.ui.components.ai.TavernScriptSheet(null, onDismiss = { navigator.popBackStack() })
+                        }
+
                         entry<Screen.SettingRegex> {
                             SettingRegexPage()
                         }
@@ -1444,6 +1448,9 @@ sealed interface Screen : NavKey {
 
     @Serializable
     data object SettingRegex : Screen
+
+    @Serializable
+    data object GlobalTavernScripts : Screen
 
     @Serializable
     data class BoardLibrary(val assistantId: String? = null) : Screen

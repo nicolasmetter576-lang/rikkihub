@@ -220,6 +220,7 @@ A path reads: Einstellungen › <page> › <item>. `##` headings are the groups 
 
 - Charaktere
 - Deine Persona
+- Globale Skripte
 - Globale Regex-Skripte
 
 ## Dateneinstellungen

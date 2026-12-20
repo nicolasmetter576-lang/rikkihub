@@ -220,6 +220,7 @@ A path reads: 설정 › <page> › <item>. `##` headings are the groups on the 
 
 - 캐릭터
 - 사용자 설정
+- 전역 스크립트
 - 전체 정규식 스크립트
 
 ## 데이터 설정

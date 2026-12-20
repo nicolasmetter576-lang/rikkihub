@@ -11,7 +11,7 @@ internal fun JsonObject.tokenCount(key: String): Int? =
     (this[key] as? JsonPrimitive)?.intOrNull?.takeIf { it >= 0 }
 
 internal fun UsageUpdate.reportedOrNull(): UsageUpdate? = takeIf {
-    promptTokens != null || completionTokens != null || cachedTokens != null || totalTokens != null
+    promptTokens != null || completionTokens != null || cachedTokens != null || cacheWriteTokens != null || totalTokens != null
 }
 
 /** Non-streaming uses the very same request normalization as the streaming handler. */

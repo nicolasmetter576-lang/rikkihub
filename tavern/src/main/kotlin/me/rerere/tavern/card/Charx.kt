@@ -101,11 +101,12 @@ object Charx {
 
     /**
      * 按文件流式读取 CHARX（[sfxOffset] > 0 时先跳过前置自解压头拷出纯 ZIP 临时文件），
-     * 校验条目上限与总解压大小上限，被引用的包内资源直接流式交给 [writeAsset] 落盘。
+     * 按卡片的引用读取包内资源，直接交给 [writeAsset] 落盘，不解压无关文件。
      */
     fun readFile(
         file: File,
         sfxOffset: Int = 0,
+        retainArchive: ((File) -> Unit)? = null,
         writeAsset: (path: String, input: InputStream) -> Unit = { _, _ -> },
     ): StreamedCharxContents {
         var tempZip: File? = null
@@ -129,12 +130,10 @@ object Charx {
             zip.use { archive ->
                 val rawEntries = LinkedHashMap<String, ZipEntry>()
                 var hasExactCardJson = false
-                var count = 0
                 val en = archive.entries()
                 while (en.hasMoreElements()) {
                     val e = en.nextElement()
                     if (e.isDirectory) continue
-                    if (++count > MAX_ENTRIES) throw CardFormatException("The CHARX archive has too many files")
                     val path = normalize(e.name) ?: continue
                     if (path == CARD_JSON_PATH) {
                         val exact = e.name == CARD_JSON_PATH
@@ -147,15 +146,11 @@ object Charx {
                     }
                 }
                 val cardEntry = rawEntries[CARD_JSON_PATH] ?: throw CardFormatException("The CHARX archive has no card.json")
-                var total = 0L
-                val cardBytes = try {
-                    archive.getInputStream(cardEntry).use { readLimitedStream(it, MAX_CARD_JSON.toLong(), "A file in the CHARX archive is too large") }
+                val parsed = try {
+                    archive.getInputStream(cardEntry).use { CardCodec.parse(it) }
                 } catch (e: ZipException) {
                     throw CardFormatException("The file is not a valid CHARX (zip) archive", e)
                 }
-                total += cardBytes.size
-                if (total > MAX_TOTAL) throw CardFormatException("The CHARX archive is too large when unpacked")
-                val parsed = CardCodec.parse(String(cardBytes, Charsets.UTF_8))
                 val referencedEntries = LinkedHashMap<String, ZipEntry>()
                 val iconCandidates = ArrayList<Triple<String, String, String>>()
                 for (asset in parsed.card.assets) {
@@ -171,25 +166,22 @@ object Charx {
                     }
                 }
                 val chosenIcon = iconCandidates.firstOrNull { it.first == "main" } ?: iconCandidates.firstOrNull()
+                // Keep a compressed source when eager extraction would cost too much
+                // disk space, or when the author bundled files outside the asset list.
+                val unreferenced = rawEntries.keys.any { it != CARD_JSON_PATH && it !in referencedEntries }
+                val expansion = referencedEntries.values.sumOf { (it.size - it.compressedSize).coerceAtLeast(0) }
+                val defer = retainArchive != null && expansion > MAX_TOTAL
+                if (defer || unreferenced) retainArchive?.invoke(zipTarget)
                 var avatarBytes: ByteArray? = null
                 for ((path, entry) in referencedEntries) {
+                    if (defer && (path != chosenIcon?.second || entry.size > MAX_CARD_JSON)) continue
                     try {
                         if (path == chosenIcon?.second) {
-                            val data = archive.getInputStream(entry).use {
-                                readLimitedStream(it, MAX_TOTAL - total, "The CHARX archive is too large when unpacked")
-                            }
-                            total += data.size
-                            if (total > MAX_TOTAL) throw CardFormatException("The CHARX archive is too large when unpacked")
+                            val data = archive.getInputStream(entry).use { it.readBytes() }
                             avatarBytes = data
                             writeAsset(path, ByteArrayInputStream(data))
                         } else {
-                            archive.getInputStream(entry).use { raw ->
-                                val bounded = CharxCountingInputStream(raw) { n ->
-                                    total += n
-                                    if (total > MAX_TOTAL) throw CardFormatException("The CHARX archive is too large when unpacked")
-                                }
-                                writeAsset(path, bounded)
-                            }
+                            archive.getInputStream(entry).use { writeAsset(path, it) }
                         }
                     } catch (e: ZipException) {
                         throw CardFormatException("The file is not a valid CHARX (zip) archive", e)
@@ -228,6 +220,7 @@ object Charx {
         avatarExt: String?,
         assetPaths: Set<String>,
         openAsset: (String) -> InputStream?,
+        retained: ZipFile? = null,
     ) {
         var cardOut = card
         val assetPathMap = LinkedHashMap<String, String>()
@@ -236,7 +229,12 @@ object Charx {
             if (normalized == CARD_JSON_PATH) continue
             assetPathMap.putIfAbsent(normalized, rawPath)
         }
-        val allPaths = LinkedHashSet<String>(assetPathMap.keys)
+        val archived = LinkedHashMap<String, ZipEntry>()
+        retained?.entries()?.asSequence()?.filterNot { it.isDirectory }?.forEach { entry ->
+            val path = normalize(entry.name) ?: return@forEach
+            if (path != CARD_JSON_PATH && path !in assetPathMap) archived[path] = entry
+        }
+        val allPaths = LinkedHashSet<String>(assetPathMap.keys).apply { addAll(archived.keys) }
         var injectedAvatarPath: String? = null
         val hasIcon = card.assets.any { asset ->
             val type = (asset["type"] as? JsonPrimitive)?.contentOrNull?.lowercase()
@@ -268,11 +266,14 @@ object Charx {
         ReleasingZipOutputStream(buffered).use { zip ->
             val copyBuf = ByteArray(STREAM_BUFFER_BYTES)
             zip.putNextEntry(ZipEntry(CARD_JSON_PATH))
-            zip.write(CardCodec.encodeV3(cardOut).toString().toByteArray(Charsets.UTF_8))
+            CardFiles.writeJson(cardOut, zip)
             zip.closeEntry()
             for (path in allPaths) {
-                val stream = (if (path == injectedAvatarPath) avatarStream?.invoke() else assetPathMap[path]?.let(openAsset))
-                    ?: continue
+                val stream = when (path) {
+                    injectedAvatarPath -> avatarStream?.invoke()
+                    in archived -> checkNotNull(retained).getInputStream(archived.getValue(path))
+                    else -> assetPathMap[path]?.let(openAsset)
+                } ?: continue
                 stream.use { input ->
                     zip.putNextEntry(ZipEntry(path))
                     copyStream(input, zip, copyBuf)
@@ -351,25 +352,6 @@ object Charx {
             output.write(buffer, 0, n)
         }
     }
-}
-
-private class CharxCountingInputStream(
-    private val delegate: InputStream,
-    private val onBytesRead: (Int) -> Unit,
-) : InputStream() {
-    override fun read(): Int {
-        val b = delegate.read()
-        if (b >= 0) onBytesRead(1)
-        return b
-    }
-
-    override fun read(b: ByteArray, off: Int, len: Int): Int {
-        val n = delegate.read(b, off, len)
-        if (n > 0) onBytesRead(n)
-        return n
-    }
-
-    override fun close() = delegate.close()
 }
 
 /** 确保即使在写入失败导致 `finish()` 抛错时，原生 `Deflater` 也一定被 `end()` 释放。 */

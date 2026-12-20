@@ -1,6 +1,7 @@
 import * as React from "react";
 import { NavLink, Outlet, Link, useLocation } from "react-router";
-import { ArrowLeft, Menu } from "lucide-react";
+import { ScriptManager } from "@overlay/components/tavern/tavern-scripts";
+import { ArrowLeft, CodeXml, Menu } from "lucide-react";
 import { AppearanceIcon, settingIcons } from "~/components/appearance-icon";
 import { Sheet, SheetContent, SheetTitle } from "~/components/ui/sheet";
 import { useTranslation } from "react-i18next";
@@ -56,6 +57,8 @@ export default function SettingsLayout() {
   const { t } = useTranslation("settings");
 
   const [open, setOpen] = React.useState(false);
+  const [scripts, setScripts] = React.useState(false);
+  const { t: tavern } = useTranslation("tavern");
   const { pathname } = useLocation();
   const navigation = (
     <nav className="rk-settings-nav" aria-label={t("nav.title")}>
@@ -76,6 +79,16 @@ export default function SettingsLayout() {
               {t(`nav.${settingIcons[item.slot][0]}`)}
             </NavLink>
           ))}
+          {group.title === "nav.tavern" && (
+            <button
+              className="flex w-full items-center gap-2 rounded-md px-2 py-2 text-sm hover:bg-accent/60"
+              type="button"
+              onClick={() => { setOpen(false); setScripts(true); }}
+            >
+              <CodeXml className="size-5 shrink-0" />
+              {tavern("scripts.globalTitle")}
+            </button>
+          )}
         </section>
       ))}
     </nav>
@@ -101,6 +114,7 @@ export default function SettingsLayout() {
         </aside>
         <main className="min-w-0 px-4 py-4 lg:px-6"><Outlet /></main>
       </div>
+      {scripts && <ScriptManager onClose={() => setScripts(false)} />}
       <Sheet open={open} onOpenChange={setOpen}>
         <SheetContent side="left" className="w-64 overflow-y-auto px-4 py-5">
           <SheetTitle>{t("nav.title")}</SheetTitle>

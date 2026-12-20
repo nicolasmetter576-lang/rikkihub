@@ -1,5 +1,9 @@
 package me.rerere.tavern.card
 
+import java.io.InputStream
+import java.io.OutputStream
+import me.rerere.tavern.core.writeTavernJson
+
 /** 一个导入的角色：规范化后的卡，加上头像和 CHARX 里带的资源。 */
 class ImportedCharacter(
     val card: CharacterCard,
@@ -17,6 +21,15 @@ class ImportedCharacter(
 /** 角色卡文件的读入与写出：按内容（不看扩展名）认 PNG、CHARX（zip）、JSON。 */
 object CardFiles {
     fun read(bytes: ByteArray): ImportedCharacter = unsetPrivate(readRaw(bytes))
+
+    fun readJson(input: InputStream): ImportedCharacter {
+        val parsed = CardCodec.parse(input)
+        return unsetPrivate(ImportedCharacter(parsed.card, null, null, emptyMap(), "json", parsed.sourceFormat))
+    }
+
+    fun writeJson(card: CharacterCard, output: OutputStream) {
+        CardCodec.encodeV3(card).writeTavernJson(output)
+    }
 
     /** 导入的卡不带别人的“收藏”标记（酒馆的 `unsetPrivateFields`）。 */
     private fun unsetPrivate(c: ImportedCharacter): ImportedCharacter {

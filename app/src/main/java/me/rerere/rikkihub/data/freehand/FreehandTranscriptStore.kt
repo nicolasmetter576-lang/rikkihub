@@ -29,6 +29,7 @@ internal data class FreehandMemorySummary(
     val customBlockCount: Int,
     val attachedImageCount: Int,
     val messages: List<Preview>,
+    val pending: Boolean = false,
 ) {
     @Serializable
     data class Preview(val role: String, val text: String)
@@ -169,10 +170,17 @@ internal class FreehandTranscriptStore(
 
     fun summary(history: List<UIMessage>, projected: List<UIMessage> = project(history, readOnly = true)): FreehandMemorySummary {
         val saved = load(history, readOnly = true)
-        val current = saved?.current
-        return FreehandMemorySummary(current != null, saved?.previous?.let { matches(it.anchor, history) } == true,
-            current?.omittedTurnCount ?: 0, current?.customBlockCount ?: 0, current?.attachedImageCount ?: 0,
-            projected.map { message ->
+        val active = saved?.current != null && matches(saved.current.anchor, history)
+        val pending = saved?.pending != null
+        val effective = saved?.pending ?: saved?.current?.takeIf { active }
+        val canUndo = (pending && active) || saved?.previous?.let { matches(it.anchor, history) } == true
+        return FreehandMemorySummary(
+            active = active,
+            canUndo = canUndo,
+            omittedTurnCount = effective?.omittedTurnCount ?: 0,
+            customBlockCount = effective?.customBlockCount ?: 0,
+            attachedImageCount = effective?.attachedImageCount ?: 0,
+            messages = projected.map { message ->
                 FreehandMemorySummary.Preview(message.role.name.lowercase(), message.parts.joinToString("\n") {
                     when (it) {
                         is UIMessagePart.Text -> it.text
@@ -183,7 +191,9 @@ internal class FreehandTranscriptStore(
                         else -> "[媒体或推理]"
                     }
                 })
-            })
+            },
+            pending = pending,
+        )
     }
 
     fun propose(history: List<UIMessage>, edit: FreehandTranscript.Edit) {
@@ -207,7 +217,13 @@ internal class FreehandTranscriptStore(
     }
 
     fun undo(history: List<UIMessage>) {
-        val previous = load(history)?.previous
+        val saved = load(history)
+        if (saved?.pending != null && saved.current != null && matches(saved.current.anchor, history)) {
+            save(saved.copy(pending = null))
+            pruneUnusedImages()
+            return
+        }
+        val previous = saved?.previous
         check(previous != null && matches(previous.anchor, history)) { "当前分支没有可撤销的整理。" }
         save(State(previous))
         pruneUnusedImages()

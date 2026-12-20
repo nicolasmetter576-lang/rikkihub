@@ -9,8 +9,8 @@ export async function readJsonFile(file: File): Promise<unknown> {
 }
 
 /** Offer [data] as a downloaded .json file. */
-export function downloadJson(fileName: string, data: unknown): void {
-  const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+export function downloadJson(fileName: string, data: ArrayBuffer): void {
+  const blob = new Blob([data], { type: "application/json" });
   const url = URL.createObjectURL(blob);
   const link = document.createElement("a");
   link.href = url;

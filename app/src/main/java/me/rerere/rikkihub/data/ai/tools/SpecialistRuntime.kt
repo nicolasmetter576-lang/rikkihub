@@ -40,7 +40,11 @@ import me.rerere.rikkihub.service.ContextJournal
 import me.rerere.rikkihub.service.ContextMeter
 import me.rerere.rikkihub.service.ContextPreview
 import me.rerere.rikkihub.service.ContextSection
+import me.rerere.rikkihub.service.ContextSegment
 import me.rerere.rikkihub.service.WorkRun
+import me.rerere.rikkihub.service.buildRequestPromptParts
+import me.rerere.rikkihub.service.splitWorkspacePromptSegments
+import me.rerere.rikkihub.service.withSanitizedOrigins
 import me.rerere.rikkihub.data.freehand.withFreehandWorker
 import me.rerere.rikkihub.utils.JsonInstant
 import me.rerere.rikkihub.data.board.CollaborationStatus
@@ -1102,10 +1106,11 @@ internal class SpecialistRuntime(
         } else null
         val ids = if (restriction == null) files.ids else files.ids.intersect(restriction.actions)
         val supportsTools = agy || model?.let(::isToolCapableChatModel) == true
-        val workspace = WorkerWorkspaceTools(
+        val surface = WorkerWorkspaceTools(
             scope.workspace, if (supportsTools) ids else emptySet(), route.settings.toolOverrides,
             policy.disabledTools, scriptAvailable = restriction == null,
-        ).labels(context.getString(R.string.external_asks))
+        )
+        val workspace = surface.labels(context.getString(R.string.external_asks))
         val sources = if (restriction != null) emptySet() else route.assistant.workerSources(id, preset.capabilities, defaults.takeIf { generic })
         val external = if (!supportsTools || scope.workspace?.mode == WorkspaceMode.FREEHAND) emptyMap()
             else externalTools(route.settings, route.assistant, sources)
@@ -1125,8 +1130,158 @@ internal class SpecialistRuntime(
             }
             if (!generic || agy) append("\n\n").append(preset.systemPrompt)
         }
+        val expertOrigin = when {
+            generic -> "generic_subagent/${route.assistant.id}"
+            !local -> "subagent/${preset.id}"
+            else -> null
+        }
+        val ws = scope.workspace
+        val workspaceOrigin = ws?.id?.let { "workspace/$it" }
+        val baseSystem = policy.instructions(system)
+        val systemSegments = mutableListOf(
+            ContextSegment("role_prompt", preset.name, baseSystem, preset.key, expertOrigin),
+        )
+        val activeNonWsTools = (external.values.flatten() + draft?.tools.orEmpty() + listOfNotNull(contact))
+            .filterNot { it.name in policy.disabledTools }
+        val fullSystem = when {
+            agy -> {
+                val agyWsTools = if (ws != null && surface.exposed.isNotEmpty()) {
+                    val wsMode = if (ws.mode == WorkspaceMode.FREEHAND) me.rerere.ai.ui.WorkspaceToolMode.FREEHAND
+                        else me.rerere.ai.ui.WorkspaceToolMode.NORMAL
+                    surface.exposed.map { (stableId, wireName) ->
+                        Tool(
+                            name = wireName,
+                            description = "",
+                            workspaceIdentity = me.rerere.ai.ui.WorkspaceToolIdentity(ws.id, stableId, mode = wsMode),
+                            execute = { emptyList() },
+                        )
+                    }
+                } else emptyList()
+                val full = route.agyWorkspaceInstructions(baseSystem, agyWsTools)
+                if (full != baseSystem) {
+                    val extra = full.removePrefix(baseSystem).trim()
+                    if (extra.isNotEmpty()) {
+                        systemSegments += ContextSegment(
+                            kind = "workspace_instructions",
+                            label = context.getString(R.string.ctx_seg_workspace_guide),
+                            text = extra,
+                            source = "workspace",
+                            origin = workspaceOrigin,
+                        )
+                    }
+                }
+                full
+            }
+            ws?.mode == WorkspaceMode.FREEHAND && model != null -> {
+                val executor = runCatching {
+                    me.rerere.rikkihub.data.freehand.FreehandBashExecutor.create(
+                        context.noBackupFilesDir,
+                        java.io.File(context.filesDir, me.rerere.rikkihub.data.files.FileFolders.UPLOAD),
+                        workspaces, ws, route.conversation, model, route.assistant,
+                        workerId = "preview", role = role,
+                    )
+                }.getOrNull()
+                val freehandPrompt = try {
+                    val wireName = surface.exposed[BuiltinToolIds.BASH]
+                    val previewTools = listOfNotNull(wireName?.let { Tool(name = it, description = "", execute = { emptyList() }) }) + activeNonWsTools
+                    executor?.prompt(wireName, previewTools)
+                } finally {
+                    executor?.close()
+                }
+                if (!freehandPrompt.isNullOrBlank()) {
+                    systemSegments += ContextSegment(
+                        kind = "freehand_guide",
+                        text = freehandPrompt.trim(),
+                        source = "Freehand",
+                        origin = workspaceOrigin,
+                    )
+                    "$baseSystem\n$freehandPrompt"
+                } else baseSystem
+            }
+            model != null -> {
+                val toolTexts = route.settings.promptTexts(route.assistant)
+                    .withToolNames { BuiltinToolCatalog[it]?.resolvedName(route.settings.toolOverrides) }
+                val wsSnapshot = if (ws != null && surface.exposed.isNotEmpty()) {
+                    runCatching {
+                        workspaces.runtimeGate.withSnapshot(ws.id) { epochs ->
+                            createWorkspaceToolSnapshot(
+                                workspace = ws,
+                                workspaceRepository = workspaces,
+                                cwd = route.conversation.workspaceCwd,
+                                includeSubagent = false,
+                                toolRunner = WorkspaceGateToolRunner(workspaces.runtimeGate),
+                                caller = WorkspaceToolCaller.SUBAGENT_CHILD,
+                                loadWorkspace = { ws },
+                                placeholders = builtinToolPlaceholders(cwd = route.conversation.workspaceCwd, workspaceName = ws.name),
+                                snapshotEpochs = epochs,
+                                exposedTargets = workspaces.executionMountTargets(ws, scope.filesScope),
+                                filesScope = scope.filesScope,
+                                remotePath = if (ws.remoteEnabled) workspaces.remotePath(ws.id) else null,
+                                useSkillWireName = null,
+                                texts = toolTexts,
+                                overrides = route.settings.toolOverrides,
+                                childToolIds = surface.actions.keys,
+                                disabledTools = policy.disabledTools,
+                            ).forSubagent(if (generic) null else preset, ids)
+                        }
+                    }.getOrNull()
+                } else null
+                val combinedTools = ((wsSnapshot?.tools.orEmpty()) + activeNonWsTools)
+                    .distinctBy { it.name }
+                    .filterNot { it.name in policy.disabledTools }
+                val chatSnapshot = policy.filter(
+                    ChatToolSnapshot(
+                        tools = combinedTools,
+                        bindings = combinedTools.associateBy { it.name },
+                        workspaceCapabilities = wsSnapshot?.capabilities,
+                        texts = toolTexts,
+                        globalTexts = route.settings.promptTexts(null),
+                    ),
+                )
+                val (ownRaw, ownSegments) = buildRequestPromptParts(
+                    assistant = route.assistant,
+                    memories = emptyList(),
+                    settings = route.settings,
+                    snapshot = chatSnapshot,
+                    model = model,
+                    messages = emptyList(),
+                    includeMemory = false,
+                )
+                systemSegments += ownSegments
+                val withOwn = baseSystem + ownRaw
+                if (ws != null && wsSnapshot != null) {
+                    val beforeMsg = me.rerere.ai.ui.UIMessage.system(withOwn).copy(isSynthetic = true)
+                    val ctx = me.rerere.rikkihub.data.ai.transformers.TransformerContext(
+                        context = context,
+                        model = model,
+                        assistant = route.assistant,
+                        settings = route.settings,
+                        workspaceCwd = route.conversation.workspaceCwd,
+                        exposeUpload = true,
+                        workspaceCwdScoped = route.conversation.workspaceCwdScoped,
+                        workspaceCapabilities = wsSnapshot.capabilities,
+                    )
+                    val afterMsgs = runCatching {
+                        me.rerere.rikkihub.data.ai.transformers.WorkspaceReminderTransformer(workspaces)
+                            .transform(ctx, listOf(beforeMsg))
+                    }.getOrDefault(listOf(beforeMsg))
+                    val afterText = afterMsgs.firstOrNull()?.toRawText() ?: withOwn
+                    if (afterText != withOwn && afterText.startsWith(withOwn)) {
+                        val added = afterText.removePrefix(withOwn).removePrefix("\n\n")
+                        systemSegments += splitWorkspacePromptSegments(added, ws.name, workspaceOrigin)
+                    }
+                    afterText
+                } else withOwn
+            }
+            else -> baseSystem
+        }
         val sections = buildList {
-            add(ContextSection("prompt", preset.name, policy.instructions(system), preset.key))
+            add(ContextSection(
+                "prompt", preset.name, fullSystem, preset.key,
+                tokens = me.rerere.tavern.token.TokenCounter.count(fullSystem),
+                origin = expertOrigin,
+                segments = systemSegments,
+            ))
             if (generic && workspace.isNotEmpty() && scope.workspace?.mode != WorkspaceMode.FREEHAND) {
                 model?.providerToolPreview(context)?.let { add(it) }
             }
@@ -1145,7 +1300,7 @@ internal class SpecialistRuntime(
                 add(item.copy(omitted = if (item.messageId in policy.excluded) "excluded" else "resume_run_id"))
             }
             files.problem?.let { add(ContextSection("error", preset.name, it.second, preset.key)) }
-        }
+        }.map { it.withSanitizedOrigins() }
         return ContextPreview(
             role, ContextMeter(model = model?.modelId ?: route.conversation.cliSession?.modelId.orEmpty(), window = model?.contextLength),
             policy, sections, (tools + policy.disabledTools).distinct(), cli = agy,

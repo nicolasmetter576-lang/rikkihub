@@ -42,6 +42,8 @@ data class QueuedMessage(
     val postAction: AssistivePostAction = AssistivePostAction.NONE,
     val freehandBinding: FreehandBinding? = null,
     val expectedBranch: String? = null,
+    val scriptVisit: Uuid? = null,
+    val webOperation: Uuid? = null,
 ) {
     internal fun matchesBranch(chat: Conversation): Boolean = expectedBranch == null || expectedBranch == chat.selectedBranch
 

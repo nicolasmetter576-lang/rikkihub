@@ -30,6 +30,7 @@ internal class ClaudeUsageNormalizer {
             } else null,
             completionTokens = output,
             cachedTokens = cacheRead,
+            cacheWriteTokens = cacheWrite,
             // Claude does not report total. The shared accumulator derives it, without losing provenance.
             partial = input == null,
         )

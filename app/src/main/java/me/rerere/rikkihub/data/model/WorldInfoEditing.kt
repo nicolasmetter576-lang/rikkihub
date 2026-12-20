@@ -100,10 +100,18 @@ fun TriState.toBoolean(): Boolean? = when (this) {
     TriState.OFF -> false
 }
 
-/** 新增一条空条目：uid 取现有最大值加一（空书从 0 起）。返回新的书和新条目。 */
+/** 绑定行常用单独的高编号。普通编号照常递增，避开已经占用的编号和原文件对象键。 */
+fun Lorebook.nextEntryUid(): Int {
+    val used = entries.mapTo(HashSet()) { it.uid }
+    entryOrigins.values.mapNotNullTo(used) { it.key?.toIntOrNull() }
+    val last = entries.asSequence().filter { it.scriptBinding == null }.maxOfOrNull { it.uid } ?: -1
+    var uid = (last + 1).coerceAtLeast(0)
+    while (uid in used) uid = (uid + 1).coerceAtLeast(0)
+    return uid
+}
+
 fun Lorebook.withNewEntry(): Pair<Lorebook, WorldInfoEntry> {
-    val uid = (entries.maxOfOrNull { it.uid } ?: -1) + 1
-    val entry = WorldInfoEntry(uid = uid)
+    val entry = WorldInfoEntry(uid = nextEntryUid())
     return copy(entries = entries + entry) to entry
 }
 
@@ -111,7 +119,9 @@ fun Lorebook.withNewEntry(): Pair<Lorebook, WorldInfoEntry> {
 fun Lorebook.withEntryUpdated(uid: Int, transform: (WorldInfoEntry) -> WorldInfoEntry): Lorebook =
     copy(entries = entries.map { if (it.uid == uid) transform(it).copy(uid = uid) else it })
 
-fun Lorebook.withoutEntry(uid: Int): Lorebook = copy(entries = entries.filter { it.uid != uid })
+fun Lorebook.withoutEntry(uid: Int): Lorebook =
+    copy(entries = entries.filter { it.uid != uid }, entryOrigins = entryOrigins - uid)
 
 /** 开关全部条目（书内批量启停）。 */
-fun Lorebook.withAllEntriesEnabled(enabled: Boolean): Lorebook = copy(entries = entries.map { it.copy(disable = !enabled) })
+fun Lorebook.withAllEntriesEnabled(enabled: Boolean): Lorebook =
+    copy(entries = entries.map { if (it.scriptBinding == null) it.copy(disable = !enabled) else it })

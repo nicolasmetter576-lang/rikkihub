@@ -79,7 +79,11 @@ fun CharacterDetailPage(id: String, vm: CharacterVM = koinViewModel()) {
     val navController = LocalNavController.current
     val toaster = LocalToaster.current
     val uuid = remember(id) { runCatching { Uuid.parse(id) }.getOrNull() }
-    val record by remember(uuid) { uuid?.let { vm.observe(it) } ?: kotlinx.coroutines.flow.MutableStateFlow(null) }.collectAsStateWithLifecycle()
+    var attempt by remember(uuid) { mutableIntStateOf(0) }
+    val loaded by remember(uuid, attempt) {
+        uuid?.let(vm::observe) ?: kotlinx.coroutines.flow.flowOf(Result.success(null))
+    }.collectAsStateWithLifecycle(initialValue = null)
+    val record = loaded?.getOrNull()
     val settings by vm.settings.collectAsStateWithLifecycle()
     val persistentBoards by vm.persistentBoards.collectAsStateWithLifecycle()
     val scrollBehavior = TopAppBarDefaults.pinnedScrollBehavior()
@@ -166,7 +170,14 @@ fun CharacterDetailPage(id: String, vm: CharacterVM = koinViewModel()) {
         val r = record
         if (r == null) {
             Column(Modifier.fillMaxSize().padding(innerPadding).padding(32.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
-                Text(stringResource(R.string.character_not_found), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                when {
+                    loaded == null -> androidx.compose.material3.CircularProgressIndicator()
+                    loaded?.isFailure == true -> {
+                        Text(loaded?.exceptionOrNull()?.message.orEmpty(), color = MaterialTheme.colorScheme.error)
+                        TextButton(onClick = { attempt++ }) { Text(stringResource(R.string.chat_page_voice_retry)) }
+                    }
+                    else -> Text(stringResource(R.string.character_not_found), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
             }
             return@Scaffold
         }

@@ -146,7 +146,8 @@ object SettingsCollectionInterpreter {
      */
     fun assistantView(assistant: Assistant): JsonObject {
         val base = objectJson(Assistant.serializer(), assistant).filterKeys {
-            it != "promptPreset" && it != "libraryEntryIds" && it != "collaboration" && it != "subagents"
+            it !in setOf("promptPreset", "localPresetFields", "presetImportReceipt", "tavernScriptsEnabled",
+                "libraryEntryIds", "collaboration", "subagents")
         }
         return JsonObject(base + mapOf(
             "modeInjectionIds" to JsonArray(assistant.libraryEntryIds.map { JsonPrimitive(it.toString()) }),
@@ -273,7 +274,13 @@ object SettingsCollectionInterpreter {
                 "promptPreset" to strictJson.encodeToJsonElement(PromptPresetSerializer, current.promptPreset),
                 "libraryEntryIds" to JsonArray(ids.map { JsonPrimitive(it.toString()) }),
             ))).let { decoded ->
-            decoded.copy(collaboration = current.collaboration, subagents = current.withWorkspace(decoded.workspaceId).subagents)
+            decoded.copy(
+                collaboration = current.collaboration,
+                subagents = current.withWorkspace(decoded.workspaceId).subagents,
+                localPresetFields = current.localPresetFields,
+                presetImportReceipt = current.presetImportReceipt,
+                tavernScriptsEnabled = current.tavernScriptsEnabled,
+            )
         }
         // json 是当前对象加上改动，分不出「没写」和「写了同样的值」：和当前值一样就当没写，跟着 copyFrom / fromPreset 走
         val tavernModeSet = out.tavernMode != current.tavernMode

@@ -25,20 +25,32 @@ import me.rerere.tavern.worldinfo.isJsTruthy
 object CharacterBooks {
     /** 卡内世界书 → 世界书文件；条目按 `id`（缺省取下标）升序。 */
     fun toWorldInfo(characterBook: JsonObject): WorldInfoBook {
-        val src = (characterBook["entries"] as? JsonArray)?.mapNotNull { it as? JsonObject } ?: emptyList()
-        val byUid = LinkedHashMap<Int, WorldInfoEntry>()
-        src.forEachIndexed { index, entry ->
+        val source = characterBook["entries"] as? JsonArray ?: JsonArray(emptyList())
+        val indices = source.indices.filter { source[it] is JsonObject }
+        val lastByUid = mutableMapOf<Int, Int>()
+        val rows = indices.mapIndexed { index, offset ->
+            val entry = source[offset] as JsonObject
             val uid = idOf(entry, index)
-            byUid[uid] = WorldInfoCodec.decodeEntry(convertEntry(entry, uid, index), uid)
+            val key = ((entry["extensions"] as? JsonObject)?.get(BOOK_KEY) as? JsonPrimitive)
+                ?.takeIf { it.isString }?.content
+            val decoded = WorldInfoCodec.decodeEntry(convertEntry(entry, uid, index), uid)
+            if (key == null && decoded.scriptBinding == null) lastByUid[uid] = index
+            key to decoded
         }
-        val entries = byUid.entries.sortedBy { it.key }.map { it.value }
+        // Unmarked duplicates in character cards have always used the last row.
+        val active = rows.indices.filter { index ->
+            val (key, row) = rows[index]
+            key != null || row.scriptBinding != null || lastByUid[row.uid] == index
+        }
+        val book = WorldInfoCodec.importEntries(active.map(rows::get), active.map(indices::get))
         val name = (characterBook["name"] as? JsonPrimitive)?.contentOrNull
         val description = (characterBook["description"] as? JsonPrimitive)?.contentOrNull
-        return WorldInfoBook(
-            entries = entries,
+        return book.copy(
+            entries = book.entries.sortedBy { book.entryOrigins[it.uid]?.uid ?: it.uid },
             name = name,
             description = description,
-            extra = JsonObject(mapOf("originalData" to JsonObject(characterBook - "entries"))),
+            extra = JsonObject((characterBook - setOf("entries", "name", "description")) +
+                ("originalData" to JsonObject(characterBook - "entries"))),
         )
     }
 
@@ -96,28 +108,92 @@ object CharacterBooks {
         out["matchCharacterDepthPrompt"] = e2("match_character_depth_prompt") ?: JsonPrimitive(false)
         out["matchScenario"] = e2("match_scenario") ?: JsonPrimitive(false)
         out["matchCreatorNotes"] = e2("match_creator_notes") ?: JsonPrimitive(false)
-        out["extensions"] = e["extensions"] ?: JsonObject(emptyMap())
+        out["extensions"] = if (ext[BOOK_KEY] is JsonPrimitive) JsonObject(ext - BOOK_KEY) else ext
         out["triggers"] = e2("triggers")?.takeIf { truthy(it) } ?: JsonArray(emptyList())
         out["ignoreBudget"] = e2("ignore_budget") ?: JsonPrimitive(false)
+        for ((key, value) in e) if (key !in CARD_FIELDS) out.putIfAbsent(key, value)
         return JsonObject(out)
     }
+
+    private const val BOOK_KEY = "rikkihub_world_info_key"
+    private val CARD_FIELDS = setOf("id", "name", "keys", "secondary_keys", "enabled", "insertion_order", "use_regex")
 
     /**
      * 世界书 → 卡内世界书。书里留着 `originalData`（从卡里转进来时存的原书）就以它为底，只换 `name` 和 `entries`，
      * 书级的 `scan_depth`、`token_budget`、`recursive_scanning`、`extensions` 不丢。
      */
-    fun fromWorldInfo(book: WorldInfoBook, name: String): JsonObject {
-        val base = LinkedHashMap<String, JsonElement>((book.extra["originalData"] as? JsonObject) ?: JsonObject(emptyMap()))
+    fun fromWorldInfo(book: WorldInfoBook, name: String, original: JsonObject? = null): JsonObject {
+        val base = LinkedHashMap<String, JsonElement>()
+        if (original != null) {
+            base.putAll(original)
+        } else {
+            (book.extra["originalData"] as? JsonObject)?.let(base::putAll)
+            base.putAll(book.extra - "originalData")
+        }
         base["name"] = JsonPrimitive(name)
-        base["entries"] = JsonArray(book.entries.map { toCardEntry(it) })
+        val source = original?.get("entries") as? JsonArray
+        val entries = if (book.entryOrigins.values.any { it.key != null } || book.entries.any { it.scriptBinding != null }) {
+            book.entries.sortedBy { book.entryOrigins[it.uid]?.cardIndex ?: Int.MAX_VALUE }
+        } else book.entries
+        val output = entries.map { entry ->
+            val origin = book.entryOrigins[entry.uid]
+            toCardEntry(entry, origin?.uid ?: entry.uid, origin?.key)
+        }
+        base["entries"] = if (source == null) JsonArray(output) else mergeCardEntries(source, entries, output, book)
         if (!base.containsKey("description") && !book.description.isNullOrEmpty()) base["description"] = JsonPrimitive(book.description)
         return JsonObject(base)
     }
 
-    private fun toCardEntry(e: WorldInfoEntry): JsonObject {
+    private fun mergeCardEntries(
+        source: JsonArray,
+        entries: List<WorldInfoEntry>,
+        output: List<JsonObject>,
+        book: WorldInfoBook,
+    ): JsonArray {
+        val originalProjection = toWorldInfo(JsonObject(mapOf("entries" to source)))
+        val oldByIndex = originalProjection.entries.associateBy { originalProjection.entryOrigins.getValue(it.uid).cardIndex }
+        val currentByIndex = mutableMapOf<Int, JsonObject>()
+        val appended = mutableListOf<JsonObject>()
+        for ((i, entry) in entries.withIndex()) {
+            val origin = book.entryOrigins[entry.uid]
+            // A fresh row may reuse a deleted row's number. Only imported rows
+            // have a layout. Old installations did not yet persist source offsets.
+            val index = if (entry.layout == null) null else origin?.cardIndex
+                ?: originalProjection.entryOrigins[entry.uid]?.cardIndex?.takeIf {
+                    book.entryOrigins.isEmpty() && "extensions" in entry.extra
+                }
+            if (index == null) appended += output[i] else currentByIndex[index] = output[i]
+        }
+        val survivingIds = currentByIndex.keys.mapNotNullTo(HashSet()) { originalProjection.entryOrigins[oldByIndex[it]?.uid]?.uid }
+        val result = mutableListOf<JsonElement>()
+        var rowNumber = 0
+        for ((index, original) in source.withIndex()) {
+            if (original !is JsonObject) {
+                result += original
+                continue
+            }
+            val uid = idOf(original, rowNumber++)
+            val previous = oldByIndex[index]
+            if (previous == null) {
+                if (uid in survivingIds) result += original
+                continue
+            }
+            val replacement = currentByIndex[index] ?: continue
+            val old = toCardEntry(previous, uid, originalProjection.entryOrigins[previous.uid]?.key)
+            val merged = LinkedHashMap(original)
+            for ((key, value) in replacement) if (value != old[key]) merged[key] = value
+            for (key in old.keys - replacement.keys) merged.remove(key)
+            result += JsonObject(merged)
+        }
+        result.addAll(appended)
+        return JsonArray(result)
+    }
+
+    private fun toCardEntry(e: WorldInfoEntry, uid: Int, bookKey: String?): JsonObject {
         fun nullable(v: Int?): JsonElement = v?.let { JsonPrimitive(it) } ?: JsonNull
         fun nullableB(v: Boolean?): JsonElement = v?.let { JsonPrimitive(it) } ?: JsonNull
         val ext = LinkedHashMap<String, JsonElement>((e.extra["extensions"] as? JsonObject) ?: JsonObject(emptyMap()))
+        if (bookKey != null) ext[BOOK_KEY] = JsonPrimitive(bookKey)
         ext["position"] = JsonPrimitive(e.position)
         ext["exclude_recursion"] = JsonPrimitive(e.excludeRecursion)
         ext["display_index"] = nullable(e.displayIndex)
@@ -149,8 +225,8 @@ object CharacterBooks {
         ext["match_creator_notes"] = JsonPrimitive(e.matchCreatorNotes)
         ext["triggers"] = JsonArray(e.triggers.map { JsonPrimitive(it) })
         ext["ignore_budget"] = JsonPrimitive(e.ignoreBudget)
-        val out = LinkedHashMap<String, JsonElement>()
-        out["id"] = JsonPrimitive(e.uid)
+        val out = LinkedHashMap(e.extra)
+        out["id"] = JsonPrimitive(uid)
         out["keys"] = JsonArray(e.key.map { JsonPrimitive(it) })
         out["secondary_keys"] = JsonArray(e.keysecondary.map { JsonPrimitive(it) })
         out["comment"] = JsonPrimitive(e.comment)

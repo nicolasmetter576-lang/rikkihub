@@ -54,6 +54,7 @@ import { ActivationsButton } from "./chat-message-activations";
 import { QubaguButton } from "./chat-message-qubagu";
 import { DiceBar } from "./chat-message-dice";
 import { diceResultsOfParts } from "@overlay/lib/dice";
+import { scriptCounts } from "@overlay/components/tavern/tavern-scripts";
 import { ChatMessageAnnotationsRow } from "./chat-message-annotations";
 import { ChatMessageAvatarRow } from "./chat-message-avatar-row";
 import { ChatMessageCheckpoint } from "./chat-message-checkpoint";
@@ -61,6 +62,7 @@ import { ChatMessageTranslation, TranslateActionsButton } from "./chat-message-t
 import { MessageParts } from "./message-part";
 
 interface ChatMessageProps {
+  linkedTavernSources?: string[];
   result?: ConfigurationResult | null;
   resultVersion?: number;
   onQuote?: (text: string) => void;
@@ -789,6 +791,7 @@ export const ChatMessage = React.memo(
     translating = false,
     onQuote,
     resultVersion = -1,
+    linkedTavernSources,
     onEdit,
     onRegenerate,
     onSelectBranch,
@@ -804,6 +807,9 @@ export const ChatMessage = React.memo(
   }: ChatMessageProps) => {
     const { t } = useTranslation("message");
     const isUser = message.role === "USER";
+    const hasScriptSources = useSettingsStore((state) =>
+      !!state.settings?.tavern?.scriptSources?.some((key) => linkedTavernSources?.includes(key)) ||
+      scriptCounts(state.settings?.tavern?.globalScripts, true).active > 0);
     const diceResults = React.useMemo(() => (isUser ? diceResultsOfParts(message.parts) : null), [isUser, message.parts]);
     const historyStatus = message.role === "ASSISTANT" && message.cliHistoryStatus !== "action" &&
       message.cliHistoryStatus !== "stale" && message.cliHistoryStatus !== "unsent" ? message.cliHistoryStatus : null;
@@ -858,6 +864,7 @@ export const ChatMessage = React.memo(
                 messageId={message.id}
                 parts={message.parts}
                 display={message.display}
+                tavernView={!!assistant?.tavernMode && (assistant.tavernScriptsEnabled || hasScriptSources)}
                 charts={message.charts}
                 loading={loading}
                 isCliSession={isCliSession}

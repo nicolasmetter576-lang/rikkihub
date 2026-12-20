@@ -178,7 +178,8 @@ internal fun streamClaudeWithPauseTurn(
             emit(StreamChunk.Usage(UsageUpdate(
                 promptTokens = usage?.promptTokens,
                 completionTokens = usage?.completionTokens,
-                cachedTokens = usage?.cachedTokens,
+                cachedTokens = usage?.reportedCacheRead,
+                cacheWriteTokens = usage?.reportedCacheWrite,
                 // Every Claude pass has a derived total; do not label p+c as upstream total.
                 partial = !completedHasCompleteUsage || !handler.hasCompleteUsage,
             )))

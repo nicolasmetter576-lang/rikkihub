@@ -227,11 +227,15 @@ test("unknown exit and explicit denial have distinct receipts for Antigravity an
   assert.match(command({ approvalState: { type: "denied", reason: "" } }), /已拒绝，命令未执行/);
 });
 
-function context(managed: boolean, active: boolean, canUndo: boolean, busy = false) {
+function context(managed: boolean, active: boolean, canUndo: boolean, busy = false, pending = false) {
   const client = new QueryClient();
   client.setQueryDefaults(["context-preview"], { initialData: {
-    role: "main", cli: managed, meter: {}, sections: [], tools: [],
-    freehand: { active, canUndo, omittedTurnCount: 2, customBlockCount: 3, attachedImageCount: 1,
+    role: "main", cli: managed, meter: {}, tools: [],
+    sections: [{
+      kind: "history", title: "USER", text: "outbound <text>", source: "history",
+      messageId: "m1", tokens: 5, omitted: null, delivery: null, origin: null,
+    }],
+    freehand: { active, pending, canUndo, omittedTurnCount: 2, customBlockCount: 3, attachedImageCount: 1,
       messages: [{ role: "user", text: "outbound <text>" }] },
   } });
   // Render the dialog body inline because a portal has no target during SSR.
@@ -245,15 +249,30 @@ function context(managed: boolean, active: boolean, canUndo: boolean, busy = fal
   return render(createElement(InlineManager), client);
 }
 
-test("working copy previews are escaped, with undo and restore gated independently", () => {
+test("working copy hides when inactive, shows pending/active badges, escapes content, and uses clickable aria-disabled gates", () => {
   const html = context(false, true, false);
+  assert.match(html, /Freehand 工作稿/);
   assert.match(html, /工作稿生效中/);
-  assert.match(html, /略过 2 轮 · 新增 3 段 · 附图 1 张/);
+  assert.match(html, /略去 2 轮 · 新增 3 段 · 附图 1 张/);
+  assert.match(html, /由模型经 transcript\.json 整理/);
   assert.match(html, /outbound &lt;text&gt;/);
-  assert.match(html, /disabled=""[^>]*>撤销本次整理/);
-  assert.doesNotMatch(html, /disabled=""[^>]*>恢复原文参与发送/);
-  assert.match(context(false, false, false), /当前按原始对话发送/);
-  assert.match(context(false, true, true, true), /disabled=""[^>]*>恢复原文参与发送/);
+  assert.doesNotMatch(html, /预览发送内容/);
+  assert.match(html, /aria-disabled="true"[^>]*>撤销本次整理/);
+  assert.doesNotMatch(html, /aria-disabled="true"[^>]*>恢复原文参与发送/);
+
+  const pendingHtml = context(false, false, false, false, true);
+  assert.match(pendingHtml, /data-testid="freehand-memory"/);
+  assert.match(pendingHtml, /待下轮生效/);
+  assert.match(pendingHtml, /aria-disabled="true"[^>]*>撤销本次整理/);
+  assert.doesNotMatch(pendingHtml, /aria-disabled="true"[^>]*>恢复原文参与发送/);
+
+  const inactive = context(false, false, false, false, false);
+  assert.doesNotMatch(inactive, /data-testid="freehand-memory"/);
+  assert.doesNotMatch(inactive, /Freehand 工作稿/);
+
+  const busyHtml = context(false, true, true, true);
+  assert.match(busyHtml, /aria-disabled="true"[^>]*>撤销本次整理/);
+  assert.match(busyHtml, /aria-disabled="true"[^>]*>恢复原文参与发送/);
 });
 
 test("Antigravity explains the missing native command and keeps app summary independent", () => {

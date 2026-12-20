@@ -1,5 +1,6 @@
 import type { CacheWarmState } from "@overlay/lib/cache-keep-alive";
 import type { SSECallbacks } from "../services/api";
+import type { CliFailure, RefineProgress } from "./cli-recovery";
 import type {
   CompressStateDto,
   CompressSuggestionEventDto,
@@ -27,6 +28,9 @@ export type ConversationSyncStatus =
   | "not-found";
 
 export interface ConversationStreamState {
+  cliErrors: CliFailure[];
+  cliTitleFailures: string[] | null;
+  refineProgress: RefineProgress | null;
   detail: ConversationDto | null;
   queue: MessageQueueDto | null;
   cacheWarm: CacheWarmState | null;
@@ -76,6 +80,9 @@ interface StreamDependencies {
  */
 export function createConversationStream(id: string | null, deps: StreamDependencies) {
   const empty = {
+    cliErrors: [] as CliFailure[],
+    cliTitleFailures: null,
+    refineProgress: null,
     detail: null,
     queue: null,
     cacheWarm: null,
@@ -188,7 +195,22 @@ export function createConversationStream(id: string | null, deps: StreamDependen
     void deps.connect(
       {
         onMessage: ({ event, data }) => {
-          if (!current() || !data || typeof data !== "object") return;
+          if (!current()) return;
+          if (event === "qubagu_progress") {
+            if (data === null || (typeof data === "object" && !Array.isArray(data))) {
+              publish({ refineProgress: data as RefineProgress | null });
+            }
+            return;
+          }
+          if (!data || typeof data !== "object") return;
+          if (event === "cli_errors" && Array.isArray(data)) {
+            publish({ cliErrors: data as CliFailure[] });
+            return;
+          }
+          if (event === "cli_title_failures" && Array.isArray(data)) {
+            publish({ cliTitleFailures: data as string[] });
+            return;
+          }
           if (event === "snapshot" || event === "node_update") {
             const payload = data as ConversationSnapshotEventDto | ConversationNodeUpdateEventDto;
             if (payload.type !== event) return;

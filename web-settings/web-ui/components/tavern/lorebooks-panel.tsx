@@ -9,7 +9,7 @@ import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
 import { Switch } from "~/components/ui/switch";
 import api from "~/services/api";
-import { downloadJson, readJsonFile } from "../../lib/lorebook-files";
+import { downloadJson } from "../../lib/lorebook-files";
 import type { Lorebook, LorebookSummary } from "../../types/tavern";
 import { ConfirmDeleteDialog, SettingsList, reportSettingsError } from "../settings/settings-ui";
 
@@ -37,8 +37,7 @@ export function LorebooksPanel({ books }: { books: LorebookSummary[] }) {
   const importFile = async (file: File) => {
     setBusy(true);
     try {
-      const parsed = await readJsonFile(file);
-      const imported = await api.post<Lorebook>("lorebooks/import", parsed, { searchParams: { name: file.name } });
+      const imported = await api.postBinary<Lorebook>("lorebooks/import", file, { timeout: false, searchParams: { name: file.name } });
       toast.success(t("worldinfo.imported", { p1: imported.name, p2: imported.entryCount }));
     } catch (error) {
       reportSettingsError(error, t("worldinfo.importFailed"));
@@ -157,7 +156,7 @@ export async function exportBook(
   t: (key: string) => string,
 ) {
   try {
-    const data = await api.get<unknown>(`lorebooks/${book.id}/export`, { searchParams: { format } });
+    const data = await api.getBytes(`lorebooks/${book.id}/export`, { searchParams: { format } });
     downloadJson(`${book.name.trim() || t("worldinfo.unnamedBook")}.json`, data);
   } catch (error) {
     reportSettingsError(error, t("worldinfo.exportFailed"));

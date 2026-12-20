@@ -48,7 +48,8 @@ fun Route.installWebSettingsRoutes(
     )
     assistantQuickConfigRoutes(settingsStore)
     if (fileManager != null) fileManagerRoutes(fileManager, filesManager)
-    assistantPresetRoutes(settingsStore)
+    assistantPresetRoutes(settingsStore, conversationRepo)
+    if (chatService != null) tavernScriptRoutes(settingsStore, chatService, conversationRepo, characterRepository)
     memoryRoutes(settingsStore, memoryRepo, memoryScheduler)
     if (skillManager != null) skillRoutes(skillManager) { settingsStore.settingsFlow.value.assistants }
     providerRoutes(settingsStore, providerManager, chatService)

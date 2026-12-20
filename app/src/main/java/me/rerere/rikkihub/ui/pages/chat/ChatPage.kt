@@ -121,6 +121,9 @@ import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Cancel01
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.ui.components.message.LocalActiveCharacter
+import me.rerere.rikkihub.ui.components.message.LocalTavernViewEnabled
+import me.rerere.rikkihub.data.ai.tavern.linkedTavernSources
+import me.rerere.rikkihub.data.ai.tavern.scriptItems
 import me.rerere.rikkihub.ui.components.message.DiceActions
 import me.rerere.rikkihub.ui.components.message.LocalDiceActions
 import me.rerere.rikkihub.ui.components.message.LocalQubaguActions
@@ -193,6 +196,7 @@ import me.rerere.rikkihub.ui.components.ai.compressResultMetaLine
 import me.rerere.rikkihub.ui.components.ai.ChatAttachmentPickerActions
 import me.rerere.rikkihub.ui.components.ai.AssistantSwitchSheet
 import me.rerere.rikkihub.ui.components.ai.ChatInput
+import me.rerere.rikkihub.ui.components.ai.TavernScriptControls
 import me.rerere.rikkihub.ui.components.message.tools.isRunningCommand
 import me.rerere.rikkihub.ui.components.ai.ChatInputTools
 import me.rerere.rikkihub.ui.components.ai.ComposerHeaderAction
@@ -524,9 +528,15 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, ch
         }
         val handleDismissError = remember(vm) { { id: Uuid -> vm.dismissError(id) } }
         val handleClearAllErrors = remember(vm) { { vm.clearAllErrors() } }
+        val activeGlobalScript = remember(assistant.tavernMode, setting.tavern.globalScripts) {
+            assistant.tavernMode && setting.tavern.globalScripts.scriptItems().any { it.runnable }
+        }
         CompositionLocalProvider(
             LocalChatWorkspaceId provides workspaceId,
             LocalActiveCharacter provides activeCharacter,
+            LocalTavernViewEnabled provides (assistant.tavernMode &&
+                (assistant.tavernScriptsEnabled || activeGlobalScript ||
+                    conversation.linkedTavernSources(assistant, setting, activeCharacter).any { it in setting.tavern.scriptSources })),
             LocalQubaguActions provides qubaguActions,
             LocalDiceActions provides diceActions,
         ) {
@@ -1968,6 +1978,8 @@ private fun ChatPageContent(
                                 )
                             }
                         }
+                        if (inputState === draft.main) WithdrawnDrafts(draft) { vm.drafts.save(conversation, draft) }
+                        if (!cliEnabled) TavernScriptControls(assistant, conversation, inputState)
                         ChatInput(
                             currentCliEffort = effort,
                             pureText = pureText,
@@ -2702,36 +2714,21 @@ private fun ChatPageContent(
                     showContextBreakdownSheet = false
                     showContextRecordsSheet = true
                 },
+                onDestination = { destination ->
+                    showContextBreakdownSheet = false
+                    navController.navigate(destination)
+                },
                 onSource = { section ->
-                    val origin = section.origin.orEmpty()
-                    val id = origin.substringAfter('/')
-                    val destination = when (origin.substringBefore('/')) {
-                        "memory" -> Screen.AssistantMemory(id)
-                        "skills" -> Screen.Skills
-                        "character" -> Screen.CharacterDetail(id)
-                        "book" -> Screen.Lorebook(id)
-                        "tools" -> Screen.SettingTools
-                        "assistant" -> Screen.AssistantPrompt(id)
-                        "dice" -> Screen.Prompts(2)
-                        "library" -> Screen.Prompts(0)
-                        "cli" -> Screen.SettingCli
-                        else -> null
-                    }
-                    if (destination != null) {
+                    val sourceId = section.messageId?.substringBefore("/tool/") ?: return@ContextUsageBreakdownSheet
+                    val index = conversation.messageNodes.indexOfFirst { it.currentMessage.id.toString() == sourceId }
+                    if (index >= 0) {
                         showContextBreakdownSheet = false
-                        navController.navigate(destination)
+                        stewardViewActive = false
+                        chatListState.requestScrollToItem(index)
                     } else {
-                        val sourceId = section.messageId?.substringBefore("/tool/")
-                        val index = conversation.messageNodes.indexOfFirst { it.currentMessage.id.toString() == sourceId }
-                        if (index >= 0) {
-                            showContextBreakdownSheet = false
-                            stewardViewActive = false
-                            chatListState.requestScrollToItem(index)
-                        } else {
-                            contextAnchor = sourceId
-                            showContextBreakdownSheet = false
-                            showContextRecordsSheet = true
-                        }
+                        contextAnchor = sourceId
+                        showContextBreakdownSheet = false
+                        showContextRecordsSheet = true
                     }
                 },
                 onLoad = { vm.inspectContext(inspectorRole, draftSnapshot) },

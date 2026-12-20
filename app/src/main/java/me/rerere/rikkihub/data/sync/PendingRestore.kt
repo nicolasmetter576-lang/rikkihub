@@ -98,7 +98,9 @@ internal class PendingRestore(
         val hasSettings = settings.isFile
         val databaseEntry = entries.firstOrNull { it.install && it.path == "database/${databaseFile.name}" }
         val restoredDatabase = databaseEntry != null
-        val restoredFilesCount = entries.count { it.install && it.path.startsWith("files/") }
+        val restoredFilesCount = entries.count {
+            it.install && it.path.startsWith("files/") && !isCharacterBookSource(it.path.removePrefix("files/"))
+        }
 
         try {
             // A file-only restore may also replace a pinned source. Never reuse an old generation on rollback.

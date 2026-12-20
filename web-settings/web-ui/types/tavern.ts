@@ -175,6 +175,8 @@ export interface TavernSettings {
   globalVariables: Record<string, unknown>;
   regexScripts: RegexScript[];
   regexAllowed: string[];
+  globalScripts?: unknown[];
+  scriptSources?: string[];
   /** The user's persona description (the nickname is `displaySetting.userNickname`). */
   personaDescription?: string;
 }

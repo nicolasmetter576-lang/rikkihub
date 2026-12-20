@@ -16,6 +16,7 @@ import me.rerere.rikkihub.data.repository.BoardRepository
 import me.rerere.rikkihub.data.repository.CharacterRepository
 import me.rerere.tavern.card.CardFormatException
 import me.rerere.tavern.card.CardFiles
+import me.rerere.tavern.card.ImportedCharacter
 import me.rerere.tavern.card.CharacterBooks
 import me.rerere.tavern.card.CharacterCard
 import me.rerere.tavern.card.Charx
@@ -24,6 +25,7 @@ import me.rerere.tavern.worldinfo.WorldInfoBook
 import me.rerere.tavern.worldinfo.WorldInfoCodec
 import java.io.File
 import java.io.OutputStream
+import java.util.zip.ZipFile
 import kotlin.uuid.Uuid
 
 enum class CharacterExportFormat(val extension: String, val mimeType: String) {
@@ -85,21 +87,21 @@ class CharacterService(
     private val boardPresetRegistry: BoardPresetRegistry? = null,
 ) {
     /** 读一个卡文件并建成角色（PNG / CHARX / JSON，按内容认）。 */
-    suspend fun import(bytes: ByteArray, fileName: String): ImportedRecord {
-        val imported = CardFiles.read(bytes)
+    suspend fun import(bytes: ByteArray, fileName: String): ImportedRecord = importCard(CardFiles.read(bytes), fileName)
+
+    private suspend fun importCard(imported: ImportedCharacter, fileName: String): ImportedRecord {
         val card = imported.card
         val book = card.characterBook?.takeIf { (it["entries"] as? JsonArray)?.isNotEmpty() == true }
             ?.let { importBook(CharacterBooks.toWorldInfo(it), card) }
-        val storedCard = if (book != null) card.withData("character_book", null) else card
         val record = repository.create(
-            card = storedCard,
+            card = card,
             avatar = imported.avatar,
             avatarExt = imported.avatarExt,
             assets = imported.assets,
             sourceName = fileName,
             local = CharacterLocalSettings(embeddedBookId = book?.bookId),
         )
-        val bundledBoard = BoardCharacterPackBridge.extractBundledPack(storedCard, boardPresetRegistry)
+        val bundledBoard = BoardCharacterPackBridge.extractBundledPack(record.card, boardPresetRegistry)
         return ImportedRecord(
             record,
             ImportReport(
@@ -134,7 +136,6 @@ class CharacterService(
         val header = if (readCount == rawHeader.size) rawHeader else rawHeader.copyOf(readCount)
         when {
             PngCards.isPng(header) -> {
-                if (file.length() > MAX_PNG_CARD_BYTES) throw CardFormatException("The file is too large")
                 import(file.readBytes(), fileName)
             }
             isStandardZipHeader(header) -> importCharxFile(file, sfxOffset = 0, fileName = fileName)
@@ -143,8 +144,14 @@ class CharacterService(
                 if (sfxOffset > 0) {
                     importCharxFile(file, sfxOffset = sfxOffset, fileName = fileName)
                 } else {
-                    if (file.length() > MAX_JSON_CARD_BYTES) throw CardFormatException("The file is too large")
-                    import(file.readBytes(), fileName)
+                    // When the file fits, the string lexer can slice a single long
+                    // script directly. The stream lexer doubles a UTF-16 scratch array
+                    // for each token. Keep streaming for larger, multi-entry files.
+                    if (file.length() <= Runtime.getRuntime().maxMemory() / 6) {
+                        import(file.readBytes(), fileName)
+                    } else {
+                        importCard(file.inputStream().use(CardFiles::readJson), fileName)
+                    }
                 }
             }
         }
@@ -154,22 +161,24 @@ class CharacterService(
         val id = Uuid.random()
         val dir = repository.directory(id)
         try {
-            val unpacked = Charx.readFile(file, sfxOffset = sfxOffset) { path, input ->
+            val unpacked = Charx.readFile(file, sfxOffset = sfxOffset, retainArchive = { source ->
+                dir.mkdirs()
+                source.copyTo(File(dir, RETAINED_CHARX))
+            }) { path, input ->
                 repository.writeAssetStream(dir, path, input)
             }
             val card = if (unpacked.card.fav) unpacked.card.withExtension("fav", JsonPrimitive(false)) else unpacked.card
             val book = card.characterBook?.takeIf { (it["entries"] as? JsonArray)?.isNotEmpty() == true }
                 ?.let { importBook(CharacterBooks.toWorldInfo(it), card) }
-            val storedCard = if (book != null) card.withData("character_book", null) else card
             val record = repository.createWithPreparedAssets(
                 id = id,
-                card = storedCard,
+                card = card,
                 avatar = unpacked.avatar,
                 avatarExt = unpacked.avatarExt,
                 sourceName = fileName,
                 local = CharacterLocalSettings(embeddedBookId = book?.bookId),
             )
-            val bundledBoard = BoardCharacterPackBridge.extractBundledPack(storedCard, boardPresetRegistry)
+            val bundledBoard = BoardCharacterPackBridge.extractBundledPack(record.card, boardPresetRegistry)
             return ImportedRecord(
                 record,
                 ImportReport(
@@ -199,7 +208,12 @@ class CharacterService(
         var outcome: BookOutcome? = null
         updateSettings { s ->
             val sameName = s.lorebooks.filter { it.name == baseName || it.name.matches(numbered(baseName)) }
-            sameName.firstOrNull { it.entries.map { e -> WorldInfoCodec.encodeEntry(e) } == signature }?.let {
+            sameName.firstOrNull { saved ->
+                (saved.entryOrigins == book.entryOrigins || saved.entryOrigins.isEmpty() &&
+                    book.entryOrigins.none { (uid, source) -> uid != source.uid || source.key != null }) &&
+                    saved.extra["originalData"] == book.extra["originalData"] &&
+                    saved.entries.map { WorldInfoCodec.encodeEntry(it) } == signature
+            }?.let {
                 outcome = BookOutcome.Reused(it.id, it.name)
                 return@updateSettings s
             }
@@ -207,9 +221,9 @@ class CharacterService(
             val name = if (baseName !in taken) baseName else generateSequence(2) { it + 1 }.map { "$baseName ($it)" }.first { it !in taken }
             val created = Lorebook(
                 id = Uuid.random(), name = name, description = book.description.orEmpty(), enabled = true,
-                entries = book.entries, extra = book.extra,
+                entries = book.entries, extra = book.extra, entryOrigins = book.entryOrigins,
             )
-            outcome = BookOutcome.Created(created.id, name, created.entries.size)
+            outcome = BookOutcome.Created(created.id, name, created.entries.count { it.scriptBinding == null })
             s.copy(lorebooks = s.lorebooks + created)
         }
         return outcome!!
@@ -236,9 +250,10 @@ class CharacterService(
         boardExportOption: CharacterBoardExportOption = CharacterBoardExportOption.KeepExisting,
         boardRepository: BoardRepository? = this.boardRepository,
         boardPresetRegistry: BoardPresetRegistry? = this.boardPresetRegistry,
+        onBookReadFailure: () -> Unit = {},
     ): String = withContext(Dispatchers.IO) {
         val record = repository.get(id) ?: throw NoSuchElementException("No character with id $id")
-        val baseCard = cardForExport(record)
+        val baseCard = cardForExport(record, onBookReadFailure)
         val card = when (boardExportOption) {
             CharacterBoardExportOption.KeepExisting -> baseCard
             CharacterBoardExportOption.Remove -> BoardCharacterPackBridge.removeBoardPack(baseCard)
@@ -261,52 +276,42 @@ class CharacterService(
             CharacterExportFormat.PNG -> {
                 val avatar = avatarFile?.readBytes()
                 val pngBytes = CardFiles.toPng(card, avatar?.let { if (ext == "png") it else toPng(it, ext) })
-                if (pngBytes.size.toLong() > MAX_PNG_CARD_BYTES) {
-                    throw CardFormatException("The exported PNG card exceeds the 128 MiB limit")
-                }
                 output.write(pngBytes)
                 output.flush()
             }
             CharacterExportFormat.JSON -> {
-                val jsonBytes = CardFiles.toJson(card)
-                if (jsonBytes.size.toLong() > MAX_JSON_CARD_BYTES) {
-                    throw CardFormatException("The exported JSON card exceeds the 32 MiB limit")
-                }
-                output.write(jsonBytes)
+                CardFiles.writeJson(card, output)
                 output.flush()
             }
             CharacterExportFormat.CHARX -> {
-                val cardJsonSize = CardFiles.toJson(card).size.toLong()
-                if (cardJsonSize > MAX_JSON_CARD_BYTES) {
-                    throw CardFormatException("The exported CHARX card metadata exceeds the 32 MiB limit")
-                }
                 val assets = repository.assetFiles(id)
-                val estimatedTotal = cardJsonSize +
-                    (avatarFile?.takeIf { it.isFile }?.length() ?: 0L) +
-                    assets.values.sumOf { if (it.isFile) it.length() else 0L }
-                if (boardExportOption is CharacterBoardExportOption.ReplaceWithBoard && estimatedTotal > MAX_JSON_CARD_BYTES) {
-                    throw CardFormatException("The exported CHARX card with attached board exceeds the 32 MiB limit")
+                val source = File(repository.directory(id), RETAINED_CHARX)
+                source.takeIf { it.isFile }?.let(::ZipFile).use { archive ->
+                    Charx.writeTo(
+                        output = output,
+                        card = card,
+                        avatarStream = avatarFile?.let { file -> { file.inputStream() } },
+                        avatarExt = ext,
+                        assetPaths = assets.keys,
+                        openAsset = { path -> assets[path]?.takeIf { it.isFile }?.inputStream() },
+                        retained = archive,
+                    )
                 }
-                Charx.writeTo(
-                    output = output,
-                    card = card,
-                    avatarStream = avatarFile?.let { file -> { file.inputStream() } },
-                    avatarExt = ext,
-                    assetPaths = assets.keys,
-                    openAsset = { path -> assets[path]?.takeIf { it.isFile }?.inputStream() },
-                )
             }
         }
         fileName
     }
 
     /** 导出用的那张卡（也给 Web 预览用）。 */
-    fun cardForExport(record: CharacterRecord): CharacterCard {
+    fun cardForExport(record: CharacterRecord, onBookReadFailure: () -> Unit = {}): CharacterCard {
         var card = record.card.withExtension("fav", JsonPrimitive(false))
         val book = record.local.embeddedBookId?.let { bid -> readSettings().lorebooks.firstOrNull { it.id == bid } }
         if (book != null) {
-            val worldInfo = WorldInfoBook(entries = book.entries, name = book.name, description = book.description, extra = book.extra)
-            card = card.withData("character_book", CharacterBooks.fromWorldInfo(worldInfo, book.name))
+            val worldInfo = WorldInfoBook(
+                entries = book.entries, name = book.name, description = book.description,
+                extra = book.extra, entryOrigins = book.entryOrigins,
+            )
+            card = card.withData("character_book", CharacterBooks.fromWorldInfo(worldInfo, book.name, repository.originalBook(record, onBookReadFailure)))
                 .withExtension("world", JsonPrimitive(book.name))
         }
         return card
@@ -318,9 +323,8 @@ class CharacterService(
 
     /** 删除角色；[deleteEmbeddedBook] 为真时连同它的卡内世界书一起删（没有别的角色在用的情况下）。 */
     suspend fun delete(id: Uuid, deleteEmbeddedBook: Boolean = false): Boolean {
-        val record = repository.get(id)
+        val bookId = if (deleteEmbeddedBook) repository.get(id)?.local?.embeddedBookId else null
         val removed = repository.delete(id)
-        val bookId = record?.local?.embeddedBookId
         if (removed) setRegexAllowed(id, false)
         if (removed && deleteEmbeddedBook && bookId != null) {
             if (!repository.isBookUsedByOtherCharacters(id, bookId)) {
@@ -343,8 +347,7 @@ class CharacterService(
 
     private companion object {
         const val SFX_SCAN_LIMIT = 1 shl 20
-        const val MAX_JSON_CARD_BYTES = 32L * 1024 * 1024
-        const val MAX_PNG_CARD_BYTES = 128L * 1024 * 1024
+        const val RETAINED_CHARX = "original.charx"
 
         fun isStandardZipHeader(b: ByteArray): Boolean =
             b.size >= 4 && b[0] == 0x50.toByte() && b[1] == 0x4B.toByte() && (b[2] == 0x03.toByte() || b[2] == 0x05.toByte())

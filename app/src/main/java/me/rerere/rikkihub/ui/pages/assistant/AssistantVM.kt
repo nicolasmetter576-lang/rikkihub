@@ -1,12 +1,27 @@
 package me.rerere.rikkihub.ui.pages.assistant
 
 import androidx.core.net.toUri
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlin.uuid.Uuid
+import kotlinx.coroutines.withContext
+import me.rerere.rikkihub.data.character.savePresetImport
+import me.rerere.rikkihub.data.character.undoPresetImport
+import me.rerere.rikkihub.ui.pages.assistant.detail.readPreset
+import android.content.Context
+import android.net.Uri
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.files.FilesManager
@@ -31,6 +46,87 @@ class AssistantVM(
     fun updateSettings(transform: (Settings) -> Settings) {
         viewModelScope.launch {
             settingsStore.tryUpdate(transform)
+        }
+    }
+
+    internal data class Import(
+        val uri: Uri,
+        val id: kotlin.uuid.Uuid = kotlin.uuid.Uuid.random(),
+        val error: String? = null,
+        val committing: Boolean = false,
+        val name: String = "",
+        val percent: Int? = null,
+        val saved: Boolean = false,
+        val used: Boolean = false,
+    )
+
+    internal val presetImports = MutableStateFlow<List<Import>>(emptyList())
+    internal var newName by androidx.compose.runtime.mutableStateOf("")
+    private val importing = mutableMapOf<Uuid, Job>()
+
+    private fun replaceReceipt(operation: Import) {
+        presetImports.update { rows -> rows.map { if (it.id == operation.id) operation else it } }
+    }
+
+    internal fun importPreset(context: Context, operation: Import) {
+        if (operation.id in importing) return
+        var pending = operation.copy(error = null, committing = false, percent = null)
+        presetImports.update { rows -> listOf(pending) + rows.filterNot { it.id == operation.id } }
+        importing[operation.id] = viewModelScope.launch {
+            try {
+                val preset = withContext(Dispatchers.IO) {
+                    readPreset(context.applicationContext, operation.uri) { name, percent ->
+                        ensureActive()
+                        if (pending.percent != percent || pending.name != name) {
+                            pending = pending.copy(name = name, percent = percent)
+                            replaceReceipt(pending)
+                        }
+                    }
+                }
+                replaceReceipt(pending.copy(committing = true))
+                settingsStore.savePresetImport(preset.assistant, operation.id)
+                replaceReceipt(pending.copy(saved = true))
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (failure: Exception) {
+                replaceReceipt(pending.copy(error = failure.message ?: failure.javaClass.simpleName))
+            } finally {
+                importing.remove(operation.id)
+            }
+        }
+    }
+
+    internal fun dismissImport(operation: Uuid) {
+        val receipt = presetImports.value.firstOrNull { it.id == operation } ?: return
+        if (!receipt.committing) importing.remove(operation)?.cancel()
+        presetImports.update { rows -> rows.filterNot { it.id == operation } }
+    }
+
+    internal fun undoImport(receipt: Import) {
+        viewModelScope.launch {
+            try {
+                if (settingsStore.undoPresetImport(receipt.id, conversationRepo)) dismissImport(receipt.id)
+                else replaceReceipt(receipt.copy(used = true, error = null))
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (e: Exception) {
+                replaceReceipt(receipt.copy(error = e.message ?: e.javaClass.simpleName))
+            }
+        }
+    }
+
+    internal fun startImported(receipt: Import, navigate: () -> Unit) {
+        viewModelScope.launch {
+            try {
+                settingsStore.updateAssistant(receipt.id)
+                val current = presetImports.value.firstOrNull()?.id == receipt.id
+                dismissImport(receipt.id)
+                if (current) navigate()
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (e: Exception) {
+                replaceReceipt(receipt.copy(error = e.message ?: e.javaClass.simpleName))
+            }
         }
     }
 

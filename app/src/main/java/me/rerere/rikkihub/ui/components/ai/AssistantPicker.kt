@@ -147,7 +147,7 @@ private fun AssistantPickerSheet(
     val vm = koinViewModel<AssistantVM>()
     val createState = useEditState<Assistant> { vm.addAssistant(it) }
     var query by remember { mutableStateOf("") }
-    AssistantCreationSheet(createState)
+    AssistantCreationSheet(createState,vm)
 
     // 标签过滤状态
     var selectedTagIds by remember { mutableStateOf(emptySet<Uuid>()) }
@@ -181,12 +181,13 @@ private fun AssistantPickerSheet(
                 query = query,
                 placeholder = stringResource(R.string.assistant_page_search_placeholder),
                 onQueryChange = { query = it },
-                onCreate = { createState.open(Assistant()) },
+                onCreate = { createState.open(Assistant(name=vm.newName)) },
                 onManage = {
                     onDismiss()
                     navController.navigate(Screen.Assistant)
                 },
             )
+            me.rerere.rikkihub.ui.pages.assistant.PresetReceipt(vm) { onAssistantSelected(it) }
             // 标签过滤器
             if (settings.assistantTags.isNotEmpty()) {
                 LazyRow(

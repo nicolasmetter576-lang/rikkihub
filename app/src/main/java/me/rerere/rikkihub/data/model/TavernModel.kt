@@ -65,6 +65,9 @@ data class TavernSettings(
     val globalVariables: JsonObject = JsonObject(emptyMap()),
     val regexScripts: List<@Serializable(with = RegexScriptSerializer::class) RegexScript> = emptyList(),
     val regexAllowed: Set<String> = emptySet(),
+    val globalScripts: JsonArray = JsonArray(emptyList()),
+    val scriptSources: Set<String> = emptySet(),
+    val scriptState: JsonObject = JsonObject(emptyMap()),
     /** 用户设定的描述（酒馆的 persona description）；名字用用户昵称。进提示词里 `personaDescription` 标记所在的位置，宏 `{{persona}}` 也读它。 */
     val personaDescription: String = "",
 )

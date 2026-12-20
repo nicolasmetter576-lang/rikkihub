@@ -15,6 +15,7 @@ import {
 } from "~/components/ui/dialog";
 import { Textarea } from "~/components/ui/textarea";
 import { cn } from "~/lib/utils";
+import { useChatInputStore } from "~/stores";
 import { collectLocalAttachmentUrls } from "@overlay/lib/draft-attachments";
 import { useAttachmentDraftLeases } from "@overlay/hooks/use-attachment-draft-leases";
 import api from "~/services/api";
@@ -205,6 +206,7 @@ function QueueEditDialog({ conversationId, message, onClose }: QueueEditDialogPr
 
 export interface ConversationQueuePanelProps {
   conversationId: string;
+  draftKey?: string;
   queue: MessageQueueDto | null;
   queueSize: number;
   queuePaused: boolean;
@@ -214,6 +216,7 @@ export interface ConversationQueuePanelProps {
 
 export function ConversationQueuePanel({
   conversationId,
+  draftKey,
   queue,
   queueSize,
   queuePaused,
@@ -242,7 +245,19 @@ export function ConversationQueuePanel({
       if (disabled || pendingAction) return;
       setPendingAction(`remove:${queuedId}`);
       try {
-        await api.delete(`conversations/${conversationId}/queue/${queuedId}`);
+        const snapshot = queue?.messages.find(item => item.id === queuedId);
+        const retain = (item: QueuedMessageDto, kind: "withdrawn" | "unknown") => {
+          if (draftKey) useChatInputStore.getState().keepPrevious(draftKey, item.id, {
+            text: item.parts.flatMap(part => part.type === "text" ? [part.text] : []).join("\n"),
+            parts: item.parts.filter(part => part.type !== "text"),
+          }, kind);
+        };
+        // A connection can close after the phone has already removed the item.
+        if (snapshot) retain(snapshot, "unknown");
+        const withdrawn = await api.delete<QueuedMessageDto>(`conversations/${conversationId}/queue/${queuedId}`,
+          draftKey ? {searchParams: {recover: true}, retry: 0} : undefined);
+        if (withdrawn.id === queuedId && draftKey &&
+            (!snapshot || useChatInputStore.getState().drafts["previous:" + queuedId])) retain(withdrawn, "withdrawn");
       } catch (removeError) {
         toast.error(
           removeError instanceof Error ? removeError.message : t("queue_panel.update_failed"),
@@ -251,7 +266,7 @@ export function ConversationQueuePanel({
         setPendingAction(null);
       }
     },
-    [conversationId, disabled, pendingAction, t],
+    [conversationId, draftKey, queue, disabled, pendingAction, t],
   );
 
   const handleBeginEdit = React.useCallback(

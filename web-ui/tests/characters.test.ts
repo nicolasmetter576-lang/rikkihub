@@ -3,12 +3,10 @@ import test from "node:test";
 
 import {
   AVATAR_MAX_BYTES,
-  CHARACTER_FILE_MAX_BYTES,
   CHARACTER_PAGE_SIZE,
   QUICK_CHARACTER_LIMIT,
   characterExportHref,
   checkAvatarFile,
-  checkCharacterFile,
   inOrder,
   keepOrder,
   pageOf,
@@ -41,11 +39,7 @@ test("favourites sort first, then names without regard to case", () => {
   assert.deepEqual(list.map((c) => c.id), ["1", "2", "3", "4"]);
 });
 
-test("files are checked by size before they are sent", () => {
-  assert.equal(checkCharacterFile(file(0)), "empty");
-  assert.equal(checkCharacterFile(file(1024)), "ok");
-  assert.equal(checkCharacterFile(file(CHARACTER_FILE_MAX_BYTES)), "ok");
-  assert.equal(checkCharacterFile(file(CHARACTER_FILE_MAX_BYTES + 1)), "too_large");
+test("avatars are checked for media type and size before sending", () => {
   assert.equal(checkAvatarFile(file(10, "text/html")), "not_image");
   assert.equal(checkAvatarFile(file(10, "")), "not_image");
   assert.equal(checkAvatarFile(file(AVATAR_MAX_BYTES + 1, "image/png")), "too_large");

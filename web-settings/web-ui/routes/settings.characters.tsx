@@ -28,7 +28,6 @@ import {
   characterQueryKey,
   charactersApi,
   charactersQueryKey,
-  checkCharacterFile,
   sortCharacters,
 } from "@overlay/lib/characters";
 import type { CharacterImportResult, CharacterSummary } from "@overlay/types/character";
@@ -67,9 +66,8 @@ export default function SettingsCharactersPage() {
   });
 
   const importFile = async (file: File) => {
-    const check = checkCharacterFile(file);
-    if (check !== "ok") {
-      toast.error(check === "empty" ? t("characters.fileEmpty") : t("characters.fileTooLarge"));
+    if (file.size === 0) {
+      toast.error(t("characters.fileEmpty"));
       return;
     }
     setImporting(true);

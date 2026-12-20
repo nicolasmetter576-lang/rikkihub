@@ -111,7 +111,9 @@ class TurnPreparation(private val runtime: TavernRuntime) {
         val policy = request.conversationId?.let { ContextJournal.policy(it) }
         val local = state.localScope(request.variableOverrides)
         val global = VariableScope(settings.tavern.globalVariables)
-        val chat = chatLines(request.messages, request.userName, request.charName)
+        val attributes = request.metadata.messageAttributes
+        val history = attributes.visibleHistory(request.messages)
+        val chat = chatLines(history, request.userName, request.charName, attributes)
         fun session(card: MacroEnvCharacter) = MacroSession(
             engine = runtime.macroEngine,
             names = MacroEnvNames.solo(user = request.userName, char = request.charName),
@@ -253,7 +255,7 @@ class TurnPreparation(private val runtime: TavernRuntime) {
         val origins = mutableMapOf<String, Pair<String, String>>()
         val host = FrozenPromptHost(
             evaluate = macros::evaluate,
-            history = request.messages,
+            history = history,
             exactHistoryTokens = options.contextSize < UNLIMITED_CONTEXT,
             project = { id, text, overridden ->
                 val origin = owner(id, overridden)
@@ -283,6 +285,7 @@ class TurnPreparation(private val runtime: TavernRuntime) {
             authorsNote = if (tavern && !freehand) state.authorsNote else null,
         )
         val turn = PreparedTurn(
+            attributes = attributes,
             characterRevision = request.character?.takeUnless { freehand }?.record?.revision,
             freehandMode = freehand,
             base = base,
@@ -323,14 +326,14 @@ class TurnPreparation(private val runtime: TavernRuntime) {
         const val UNLIMITED_CONTEXT = AssistantPresets.UNLIMITED_CONTEXT
 
         /** 世界书扫描与宏看到的聊天：只含有文字的真实消息（工具调用步骤和请求期合成的消息不算）。 */
-        internal fun chatLines(messages: List<UIMessage>, userName: String, charName: String): List<ChatLine> =
+        internal fun chatLines(messages: List<UIMessage>, userName: String, charName: String, attributes: JsonObject? = null): List<ChatLine> =
             messages.mapNotNull { message ->
                 if (message.isSynthetic || message.role == MessageRole.SYSTEM) return@mapNotNull null
                 val text = message.toText()
                 if (text.isBlank()) return@mapNotNull null
                 val isUser = message.role == MessageRole.USER
                 ChatLine(
-                    name = if (isUser) userName else charName,
+                    name = (attributes?.get(message.id.toString()) as? JsonObject)?.get("name")?.let { (it as? kotlinx.serialization.json.JsonPrimitive)?.content } ?: if (isUser) userName else charName,
                     isUser = isUser,
                     isSystem = false,
                     text = text,
@@ -344,6 +347,7 @@ class TurnPreparation(private val runtime: TavernRuntime) {
  * 冻结后的回合。[build] 可以反复调用（每个工具步骤、每次重试一次），输出只取决于传入的历史和 rikkihub 自有段。
  */
 class PreparedTurn internal constructor(
+    private val attributes: JsonObject = JsonObject(emptyMap()),
     internal val characterRevision: Long? = null,
     internal val freehandMode: Boolean = false,
     internal val base: AssemblyInput,
@@ -421,14 +425,14 @@ class PreparedTurn internal constructor(
      * 供上下文用量分项准确区分系统提示词、世界书与酒馆注入。
      */
     internal suspend fun inspect(messages: List<UIMessage>, rikkihubContext: String): List<AssembledItem> {
-        val prompted = applyPromptRegexes(messages)
+        val prompted = applyPromptRegexes(attributes.visibleHistory(messages))
         host.history = prompted
         val input = base.copy(
             options = base.options.copy(squashSystemMessages = false),
             history = prompted.map { message ->
                 HistoryItem(
                     role = message.role.toPromptRole(),
-                    name = null,
+                    name = ((attributes[message.id.toString()] as? JsonObject)?.get("name") as? kotlinx.serialization.json.JsonPrimitive)?.content,
                     text = OPAQUE_PREFIX + message.toRawText(),
                 )
             },
@@ -444,13 +448,13 @@ class PreparedTurn internal constructor(
      * @param rikkihubContext rikkihub 自有段（记忆、工具说明），放在 `rikkihubContext` 标记处，不求宏
      */
     suspend fun build(messages: List<UIMessage>, rikkihubContext: String): List<UIMessage> {
-        val prompted = applyPromptRegexes(messages)
+        val prompted = applyPromptRegexes(attributes.visibleHistory(messages))
         host.history = prompted
         val input = base.copy(
             history = prompted.map { message ->
                 HistoryItem(
                     role = message.role.toPromptRole(),
-                    name = null,
+                    name = ((attributes[message.id.toString()] as? JsonObject)?.get("name") as? kotlinx.serialization.json.JsonPrimitive)?.content,
                     // 带前缀 = 原样使用；空文本（只有工具调用或图片）也要有内容，否则组装器会当空消息丢掉
                     text = OPAQUE_PREFIX + message.toRawText(),
                 )

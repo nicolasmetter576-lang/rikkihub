@@ -16,10 +16,12 @@ import kotlin.uuid.Uuid
 data class CharacterLocalSettings(
     val embeddedBookId: Uuid? = null,
     val extraBookIds: List<Uuid> = emptyList(),
+    val scriptReceipts: List<String> = emptyList(),
 ) {
     val bookIds: List<Uuid> get() = listOfNotNull(embeddedBookId) + extraBookIds.filter { it != embeddedBookId }
 
     fun toJson(): JsonObject = JsonObject(buildMap {
+        if (scriptReceipts.isNotEmpty()) put("scriptReceipts", JsonArray(scriptReceipts.map { JsonPrimitive(it) }))
         embeddedBookId?.let { put("embeddedBookId", JsonPrimitive(it.toString())) }
         if (extraBookIds.isNotEmpty()) put("extraBookIds", JsonArray(extraBookIds.map { JsonPrimitive(it.toString()) }))
     })
@@ -29,6 +31,7 @@ data class CharacterLocalSettings(
             fun id(el: kotlinx.serialization.json.JsonElement?): Uuid? =
                 (el as? JsonPrimitive)?.contentOrNull?.let { runCatching { Uuid.parse(it) }.getOrNull() }
             return CharacterLocalSettings(
+                scriptReceipts = (obj["scriptReceipts"] as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }.orEmpty(),
                 embeddedBookId = id(obj["embeddedBookId"]),
                 extraBookIds = (obj["extraBookIds"] as? JsonArray)?.mapNotNull { id(it) } ?: emptyList(),
             )

@@ -22,16 +22,16 @@ object WorldInfoCodec {
     fun decodeBook(element: JsonElement): WorldInfoBook {
         val obj = element as? JsonObject ?: return WorldInfoBook()
         val entriesEl = obj["entries"]
-        val entries = ArrayList<WorldInfoEntry>()
+        val rows = ArrayList<Pair<String?, WorldInfoEntry>>()
         when (entriesEl) {
             // Object.keys 的顺序：数组下标形式的键升序在前。
             is JsonObject -> jsKeyOrder(entriesEl.keys).forEachIndexed { index, k ->
                 val v = entriesEl.getValue(k) as? JsonObject ?: return@forEachIndexed
-                entries += decodeEntry(v, k.toIntOrNull() ?: index)
+                rows += k to decodeEntry(v, k.toIntOrNull() ?: index)
             }
 
             is JsonArray -> entriesEl.forEachIndexed { index, v ->
-                (v as? JsonObject)?.let { entries += decodeEntry(it, index) }
+                (v as? JsonObject)?.let { rows += null to decodeEntry(it, index) }
             }
 
             else -> Unit
@@ -47,13 +47,41 @@ object WorldInfoCodec {
                 else -> extra[k] = v
             }
         }
-        return WorldInfoBook(entries, name, description, JsonObject(extra), obj.keys.toList())
+        return importEntries(rows).copy(name = name, description = description, extra = JsonObject(extra), keyOrder = obj.keys.toList())
+    }
+
+    internal fun importEntries(rows: List<Pair<String?, WorldInfoEntry>>, cardIndices: List<Int>? = null): WorldInfoBook {
+        val reserved = rows.mapTo(HashSet()) { it.second.uid }
+        val seen = HashSet<Int>()
+        val origins = mutableMapOf<Int, WorldInfoBook.EntryOrigin>()
+        var nextUid = 0
+        val entries = rows.mapIndexed { index, (key, entry) ->
+            val uid = if (seen.add(entry.uid)) entry.uid else {
+                while (nextUid in reserved) nextUid++
+                nextUid++
+            }
+            if (cardIndices != null || uid != entry.uid || key != null && key != uid.toString()) {
+                origins[uid] = WorldInfoBook.EntryOrigin(entry.uid, key, cardIndices?.get(index))
+            }
+            if (uid == entry.uid) entry else entry.copy(uid = uid)
+        }
+        return WorldInfoBook(entries = entries, entryOrigins = origins)
     }
 
     fun encodeBook(book: WorldInfoBook): JsonObject {
-        val entriesObj = JsonObject(LinkedHashMap<String, JsonElement>().also { m ->
-            for (e in book.entries) m[e.uid.toString()] = encodeEntry(e)
-        })
+        val entries = LinkedHashMap<String, JsonElement>()
+        val reserved = book.entries.mapTo(HashSet()) { book.entryOrigins[it.uid]?.key ?: it.uid.toString() }
+        var nextKey = 0
+        for (entry in book.entries) {
+            val origin = book.entryOrigins[entry.uid]
+            var key = origin?.key ?: entry.uid.toString()
+            if (key in entries) {
+                while (nextKey.toString() in reserved) nextKey++
+                key = (nextKey++).toString()
+            }
+            entries[key] = encodeEntry(if (origin == null) entry else entry.copy(uid = origin.uid))
+        }
+        val entriesObj = JsonObject(entries)
         val out = LinkedHashMap<String, JsonElement>()
         val order = book.keyOrder
         if (order == null) {

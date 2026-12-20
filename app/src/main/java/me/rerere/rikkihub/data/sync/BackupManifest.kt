@@ -12,6 +12,16 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.zip.ZipFile
 
+internal fun isCharacterBookSource(path: String): Boolean {
+    if (!path.startsWith("${FileFolders.CHARACTERS}/")) return false
+    val parts = path.split('/')
+    if (parts.size != 3 || !parts[2].startsWith("book-") || !parts[2].endsWith(".json")) return false
+    return runCatching {
+        kotlin.uuid.Uuid.parse(parts[1])
+        kotlin.uuid.Uuid.parse(parts[2].removePrefix("book-").removeSuffix(".json"))
+    }.isSuccess
+}
+
 @Serializable
 data class BackupManifestIncludes(
     val settings: Boolean = true,
@@ -133,7 +143,7 @@ object BackupCompatibilityChecker {
                             headerDbVersion = zip.getInputStream(entry).use(::readSqliteUserVersion)
                             if (headerDbVersion == null) invalidDbHeader = true
                         }
-                        else -> if (BackupManager.isManagedAttachmentPath(entry.name)) {
+                        else -> if (BackupManager.isManagedAttachmentPath(entry.name) && !isCharacterBookSource(entry.name)) {
                             attachmentCount++
                         }
                     }

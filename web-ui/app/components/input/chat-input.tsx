@@ -37,6 +37,7 @@ import { McpPickerButton } from "~/components/input/mcp-picker";
 import { QuickMessageButton } from "~/components/input/quick-message-button";
 import { ExtensionPickerButton } from "~/components/input/extension-picker";
 import { WorkspacePickerButton, WorkspaceTerminalButton } from "~/components/input/workspace-picker";
+import { TavernButtons } from "@overlay/components/tavern/tavern-scripts";
 import { TavernPickerButton } from "~/components/input/tavern-picker";
 import { useChatInputStore, useSettingsStore } from "~/stores";
 import { Button } from "~/components/ui/button";
@@ -99,6 +100,7 @@ export interface ChatInputProps {
   onOpenCliSection?: (section: CliPanelSection) => void;
   onCliCompact?: (review: boolean, followUp: string, fileIds: number[]) => Promise<boolean>;
   draftKey?: string | null;
+  reserveScriptChat?: () => string;
   ready?: boolean;
   disabled?: boolean;
   isGenerating?: boolean;
@@ -383,6 +385,7 @@ function ChatInputInner({
   onOpenCliSection,
   onCliCompact,
   draftKey = null,
+  reserveScriptChat,
   ready = true,
   disabled = false,
   isGenerating = false,
@@ -418,6 +421,9 @@ function ChatInputInner({
     (state) => state.settings?.displaySetting.pasteLongTextThreshold ?? 1000,
   );
   const { currentAssistant, settings } = useCurrentAssistant();
+  const scriptOwner = conversation?.assistantId
+    ? settings?.assistants.find(item => item.id === conversation.assistantId)
+    : currentAssistant;
   const cliAgentId = conversation ? conversation.cliSession?.agentId : homeCliAgentId;
   const isCliSession = Boolean(cliAgentId);
   const { currentProvider } = useCurrentModel();
@@ -448,18 +454,20 @@ function ChatInputInner({
       return { draftPositions: { ...state.draftPositions, [draftKey]: { start, end, offset } } };
     });
   };
+  const draftPosition = useChatInputStore(state => draftKey ? state.draftPositions[draftKey] : undefined);
   React.useLayoutEffect(() => {
     const input = textareaRef.current;
-    const position = draftKey && useChatInputStore.getState().draftPositions[draftKey];
-    if (input && position) {
-      input.setSelectionRange(position.start, position.end);
-      input.scrollTop = position.offset;
-    }
-  }, [draftKey]);
+    if (!input || !draftPosition) return;
+    const { start, end, offset } = draftPosition;
+    if (input.selectionStart !== start || input.selectionEnd !== end) input.setSelectionRange(start, end);
+    if (input.scrollTop !== offset) input.scrollTop = offset;
+  }, [draftKey, draftPosition]);
   const [submitting, setSubmitting] = React.useState(false);
   const [removingPart, setRemovingPart] = React.useState<UIMessagePart | null>(null);
   const [uploading, setUploading] = React.useState(false);
   const [uploadMenuOpen, setUploadMenuOpen] = React.useState(false);
+  const [scriptManager,setScriptManager]=React.useState<string>();
+  const {t: tTavern}=useTranslation("tavern");
   const [fileManagerOpen, setFileManagerOpen] = React.useState(false);
   const [promptSwitchesOpen, setPromptSwitchesOpen] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
@@ -467,6 +475,22 @@ function ChatInputInner({
   const [dragActive, setDragActive] = React.useState(false);
   const dragDepthRef = React.useRef(0);
   const [composing, setComposing] = React.useState(false);
+  type SubmitIntent = "primary" | "only" | "companion";
+  const composition = React.useRef<{ intent?: SubmitIntent; ending?: boolean; cancelled?: boolean } | null>(null);
+  const committed = React.useRef<(intent: SubmitIntent) => void>(() => {});
+  React.useLayoutEffect(() => {
+    setComposing(false);
+    return () => { composition.current = null; };
+  }, [draftKey, conversation?.id, isEditing]);
+  const commitBeforeSend = React.useCallback((intent: SubmitIntent) => {
+    const current = composition.current;
+    if (!current) return false;
+    if (!current.intent && !current.cancelled) {
+      current.intent = intent;
+      if (!current.ending) textareaRef.current?.blur();
+    }
+    return true;
+  }, []);
   // 保活倒计时驱动时钟：仅在 scheduled 状态下 500ms 走一次表
   const [clockNow, setClockNow] = React.useState(() => Date.now());
   // 补全插入后要恢复的光标位置（在父组件 value 更新后的 layoutEffect 里应用）
@@ -798,6 +822,7 @@ function ChatInputInner({
     }
 
     if (canSend) {
+      if (commitBeforeSend("primary")) return;
       if (await handleWebCliInput()) {
         return;
       }
@@ -813,7 +838,7 @@ function ChatInputInner({
         setSubmitting(false);
       }
     }
-  }, [actionDisabled, canSend, canStop, handleWebCliInput, onSend, onStop, t]);
+  }, [actionDisabled, canSend, canStop, commitBeforeSend, handleWebCliInput, onSend, onStop, t]);
 
   const primaryPress = useStopPress(canStop ? stopTree?.key : undefined,
     () => void handlePrimaryAction(), canStop ? stopTree?.preview : undefined);
@@ -824,6 +849,7 @@ function ChatInputInner({
     if (secondaryDisabled || !onSendNoAnswer) {
       return;
     }
+    if (commitBeforeSend(direct ? "companion" : "only")) return;
 
     setSubmitting(true);
     setError(null);
@@ -837,7 +863,14 @@ function ChatInputInner({
     } finally {
       setSubmitting(false);
     }
-  }, [companion, onSendNoAnswer, secondaryDisabled, t]);
+  }, [companion, commitBeforeSend, onSendNoAnswer, secondaryDisabled, t]);
+  React.useLayoutEffect(() => {
+    committed.current = (intent) => {
+      if (intent === "primary") {
+        if (canSend && !canStop) void handlePrimaryAction();
+      } else void handleSecondaryAction(intent === "companion");
+    };
+  }, [canSend, canStop, handlePrimaryAction, handleSecondaryAction]);
 
   const handleTextChange = React.useCallback(
     (event: React.ChangeEvent<HTMLTextAreaElement>) => {
@@ -870,7 +903,8 @@ function ChatInputInner({
   const handleKeyDown = React.useCallback(
     (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
       // IME composition（中文输入等）期间不触发补全、不发送
-      if (event.nativeEvent.isComposing) return;
+      if (event.key === "Escape" && composition.current) composition.current.cancelled = true;
+      if (event.nativeEvent.isComposing || composition.current || event.nativeEvent.keyCode === 229) return;
 
       // 补全弹层优先消费 ↑↓ / Tab / Enter / Escape；候选就绪时 Enter 只插入选项不发送；
       // stopPropagation 防止 Escape 冒泡到外层 Drawer/Dialog 将其一起关掉
@@ -1206,6 +1240,34 @@ function ChatInputInner({
             </div>
           ) : null}
 
+          {scriptOwner && (scriptOwner.tavernMode || conversation?.id) && !isCliSession && (
+            <TavernButtons
+              tavernMode={scriptOwner.tavernMode === true}
+              key={scriptOwner.id+":"+(conversation?.id??draftKey??"new")}
+              history={conversation?.messages}
+              generation={conversation?.generation}
+              books={settings?.lorebooks}
+              assistantId={scriptOwner.id}
+              chat={conversation?.id}
+              reserveScriptChat={reserveScriptChat}
+              manage={scriptManager===scriptOwner.id}
+              onManage={open=>setScriptManager(open?scriptOwner.id:undefined)}
+              preset={(scriptOwner.promptPreset?.extensions?.tavern_helper as {scripts?:unknown}|undefined)?.scripts}
+              enabled={scriptOwner.tavernScriptsEnabled===true}
+              globalScripts={settings?.tavern?.globalScripts}
+              scriptSources={settings?.tavern?.scriptSources?.filter(key => conversation?.linkedTavernSources?.includes(key))}
+              isGenerating={isGenerating}
+              characterId={conversation?.characterId}
+              onInsert={text=>{
+                const input=textareaRef.current;
+                const draft=draftKey?useChatInputStore.getState().drafts[draftKey]?.text??value:value;
+                const start=input?.selectionStart??draft.length;
+                const end=input?.selectionEnd??start;
+                onValueChange(draft.slice(0,start)+text+draft.slice(end));
+                requestAnimationFrame(()=>input?.setSelectionRange(start+text.length,start+text.length));
+              }}
+            />
+          )}
           {isGenerating && onStop && !isEmpty && (
             <div className="flex min-h-8 items-center justify-between gap-2 px-1 text-xs">
               <span role="status">{t(stop.isPending ? "chat.stopping" : "chat.running")}</span>
@@ -1232,7 +1294,10 @@ function ChatInputInner({
             ref={textareaRef}
             value={value}
             readOnly={polishing || (isEditing && submitting)}
-            onChange={handleTextChange}
+            onChange={event => {
+              handleTextChange(event);
+              rememberPosition(event.currentTarget);
+            }}
             onKeyDown={handleKeyDown}
             onSelect={event => { rememberPosition(event.currentTarget); completion.refresh(); }}
             onScroll={event => rememberPosition(event.currentTarget)}
@@ -1250,10 +1315,24 @@ function ChatInputInner({
               }
               completion.refresh();
             }}
-            onCompositionStart={() => setComposing(true)}
-            onCompositionEnd={() => {
+            onCompositionStart={() => {
+              composition.current = {};
+              setComposing(true);
+            }}
+            onCompositionEnd={(event) => {
+              const current = composition.current;
+              if (!current) return;
+              current.ending = true;
+              if (event.data === "") current.cancelled = true;
               setComposing(false);
               completion.refresh();
+              // Browsers can commit the final input event after compositionend.
+              // Use the action and draft from this edit, never a later visit.
+              requestAnimationFrame(() => {
+                if (composition.current !== current) return;
+                composition.current = null;
+                if (current.intent && !current.cancelled) committed.current(current.intent);
+              });
             }}
             onBlur={() => completion.cancel()}
             onPaste={(event) => {
@@ -1372,6 +1451,13 @@ function ChatInputInner({
                         navigate(`/settings/assistants/${currentAssistant?.id}`);
                       }}
                     />
+                    {scriptOwner?.tavernMode&&!isCliSession&&(
+                      <MoreTile icon="tool/prompt" label={tTavern("scripts.title")} testId="chat-more-scripts"
+                        disabled={false} onClick={()=>{
+                          setUploadMenuOpen(false);
+                          setScriptManager(scriptOwner.id);
+                        }}/>
+                    )}
                     {onCompressConversation && (
                       <MoreTile
                         icon="tool/compress"

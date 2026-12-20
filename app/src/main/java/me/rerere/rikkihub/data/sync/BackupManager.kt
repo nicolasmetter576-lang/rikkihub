@@ -215,6 +215,18 @@ class BackupManager(
                 }
             }
 
+            if (includeDatabase) {
+                val cards = File(context.filesDir, FileFolders.CHARACTERS)
+                for (directory in cards.listFiles().orEmpty()) {
+                    for (source in directory.listFiles().orEmpty()) {
+                        val path = "${FileFolders.CHARACTERS}/${directory.name}/${source.name}"
+                        if (!source.isFile || !isCharacterBookSource(path)) continue
+                        currentCoroutineContext().ensureActive()
+                        PendingRestore.resolveInside(context.filesDir, path)
+                        addArchiveFile(zip, source, path, buffer)
+                    }
+                }
+            }
             if (includeFiles) {
                 attachmentFileCount += backupVault(context.filesDir, zip)
                 for (folder in ATTACHMENT_FOLDERS) {
@@ -237,6 +249,7 @@ class BackupManager(
                         val relative = if (folder in NESTED_ATTACHMENT_FOLDERS) {
                             file.relativeTo(directory).invariantSeparatorsPath
                         } else file.name
+                        if (folder == FileFolders.CHARACTERS && isCharacterBookSource("$folder/$relative")) continue
                         PendingRestore.resolveInside(directory, relative)
                         addArchiveFile(zip, file, "$folder/$relative", buffer)
                         attachmentFileCount++
@@ -302,9 +315,10 @@ class BackupManager(
                                 DatabaseBackup.ARCHIVE_DATABASE -> if (includeDatabase) stagedDatabase else null
                                 DatabaseBackup.WAL -> if (includeDatabase) stagedWal else null
                                 DatabaseBackup.SHM -> null // Rebuilt by SQLite; never restore shared-memory state.
-                                else -> if (includeFiles && isAttachment(entry.name)) {
-                                    PendingRestore.resolveInside(File(payload, "files"), entry.name)
-                                } else null
+                                else -> {
+                                    val include = if (isCharacterBookSource(entry.name)) includeDatabase else includeFiles && isAttachment(entry.name)
+                                    if (include) PendingRestore.resolveInside(File(payload, "files"), entry.name) else null
+                                }
                             } ?: continue
                             require(seen.add(entry.name)) { "Duplicate backup entry: ${entry.name}" }
                             check(target.parentFile!!.isDirectory || target.parentFile!!.mkdirs()) {

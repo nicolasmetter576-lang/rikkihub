@@ -85,6 +85,23 @@ class ChatInputState(@StringRes internal val agyHistoryLabel: Int? = null) {
         pendingMaterial = draft.pendingMaterial
     }
 
+    internal fun recoverWithdrawn(draft: Draft) {
+        if (draftValue() == null) {
+            textContent.edit {
+                replace(0, length, draft.text)
+                selection = TextRange(draft.selectionStart, draft.selectionEnd)
+            }
+        } else if (draft.text.isNotEmpty()) {
+            textContent.edit {
+                val original = selection
+                append(if (length > 0) "\n" + draft.text else draft.text)
+                selection = original
+            }
+        }
+        quoteInserted = quoteInserted || draft.quoted
+        attachments = attachments + draft.attachments.filterNot { it in attachments }
+    }
+
     /** 编辑中的消息允许改思考内容时不为 null，见 [setContents] */
     var editingReasoning by mutableStateOf<TextFieldState?>(null)
         private set

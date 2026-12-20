@@ -365,7 +365,7 @@ internal class FreehandBashExecutor private constructor(
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
-            "transcript.json 无法读取或结构无效，已保留上次工作记忆和本批执行结果。"
+            "transcript.json 无法读取或结构无效，已保留上次工作稿和本批执行结果。"
         } finally {
             staged = null
         }

@@ -3,16 +3,16 @@ package me.rerere.rikkihub.web.routes
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
-import io.ktor.server.request.receiveText
 import io.ktor.server.response.header
 import io.ktor.server.response.respond
-import io.ktor.server.response.respondText
+import io.ktor.server.response.respondOutputStream
+import kotlinx.serialization.json.encodeToStream
+import me.rerere.rikkihub.utils.JsonInstant
 import io.ktor.server.routing.Route
 import io.ktor.server.routing.get
 import io.ktor.server.routing.post
+import io.ktor.server.routing.delete
 import io.ktor.server.routing.route
-import kotlinx.serialization.SerializationException
-import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -20,13 +20,18 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import me.rerere.rikkihub.data.character.PresetFormatException
 import me.rerere.rikkihub.data.character.PresetImportReport
+import me.rerere.rikkihub.data.character.savePresetImport
+import me.rerere.rikkihub.data.character.undoPresetImport
+import me.rerere.rikkihub.data.repository.ConversationRepository
+import me.rerere.rikkihub.web.CodedApiException
+import me.rerere.rikkihub.data.ai.tavern.helperScripts
+import me.rerere.rikkihub.data.ai.tavern.scriptItems
+import kotlin.uuid.Uuid
 import me.rerere.rikkihub.data.character.PresetPorting
 import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.web.BadRequestException
 import me.rerere.rikkihub.web.NotFoundException
 import me.rerere.rikkihub.web.projectAssistantForWeb
-
-private const val MAX_PRESET_CHARS = 16 * 1024 * 1024
 
 /**
  * SillyTavern Chat Completion 预设与助手互转的网页接口：
@@ -34,34 +39,62 @@ private const val MAX_PRESET_CHARS = 16 * 1024 * 1024
  *   POST /assistants/import-preset?name=   body 是预设文件原文；预设成为一个新助手 → {assistant, report}
  *   GET  /assistants/{id}/export-preset    助手导出为预设 JSON 文件
  *
- * 预设里的连接类字段不导入，预设自带的正则脚本导入时是关着的（报告里都数出来）。
+ * 导入保留原有正则开关，连接设置不会改动当前供应商。
  */
-fun Route.assistantPresetRoutes(settingsStore: SettingsStore) {
+@OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+fun Route.assistantPresetRoutes(settingsStore: SettingsStore, conversations: ConversationRepository? = null) {
     route("/assistants") {
         post("/import-preset") {
-            val text = call.receiveText()
-            if (text.length > MAX_PRESET_CHARS) throw BadRequestException("Preset file is too large")
+            val json = call.receiveTavernJson()
             val fileName = call.request.queryParameters["name"]?.removeSuffix(".json")?.trim().orEmpty()
-            val json = try {
-                Json.parseToJsonElement(text) as? JsonObject ?: throw BadRequestException("A preset must be a JSON object")
-            } catch (e: SerializationException) {
-                throw BadRequestException("The file is not valid JSON")
-            } catch (e: IllegalArgumentException) {
-                throw BadRequestException("The file is not valid JSON")
-            }
             val imported = try {
                 PresetPorting.import(json, fileName)
             } catch (e: PresetFormatException) {
                 throw BadRequestException(e.message ?: "Unsupported preset file")
             }
-            settingsStore.update { settings -> settings.copy(assistants = settings.assistants + imported.assistant) }
-            call.respond(
-                HttpStatusCode.Created,
-                buildJsonObject {
-                    put("assistant", projectAssistantForWeb(imported.assistant))
-                    put("report", imported.report.webJson())
-                },
+            val operation = call.request.queryParameters["operation"]?.toUuid("operation") ?: Uuid.random()
+            val assistant = try {
+                settingsStore.savePresetImport(imported.assistant, operation)
+            } catch (e: IllegalStateException) {
+                if (operation !in settingsStore.settingsFlow.value.deletedAssistantIds) throw e
+                throw CodedApiException(HttpStatusCode.Conflict, "IMPORT_UNDONE", "This import was undone")
+            }
+            val scripts = assistant.promptPreset.helperScripts.scriptItems().filterNot { it.folder }
+            val receipt = buildJsonObject {
+                put("assistant", projectAssistantForWeb(assistant))
+                put("report", JsonObject(imported.report.webJson() + buildJsonObject {
+                    put("scriptCount", scripts.size)
+                    put("enabledScripts", if (assistant.tavernScriptsEnabled) scripts.count { it.enabled } else 0)
+                }))
+            }
+            call.respondOutputStream(ContentType.Application.Json, HttpStatusCode.Created) {
+                JsonInstant.encodeToStream(JsonObject.serializer(), receipt, this)
+            }
+        }
+
+        get("/import-preset/{id}") {
+            val id = call.parameters["id"].toUuid("assistantId")
+            val settings = settingsStore.settingsFlow.value
+            val saved = settings.assistants.find { it.id == id && it.presetImportReceipt != null }
+            call.respond(buildJsonObject {
+                put("undone", id in settings.deletedAssistantIds)
+                if (saved != null) {
+                    val scripts = saved.promptPreset.helperScripts.scriptItems().filterNot { it.folder }
+                    put("id", saved.id.toString())
+                    put("name", saved.name)
+                    put("count", scripts.size)
+                    put("active", if (saved.tavernScriptsEnabled) scripts.count { it.enabled } else 0)
+                    put("enabled", saved.tavernScriptsEnabled)
+                }
+            })
+        }
+
+        if (conversations != null) delete("/import-preset/{id}") {
+            val id = call.parameters["id"].toUuid("assistantId")
+            if (!settingsStore.undoPresetImport(id,conversations)) throw CodedApiException(
+                HttpStatusCode.Conflict, "IMPORT_IN_USE", "This assistant has been edited or used",
             )
+            call.respond(HttpStatusCode.OK,buildJsonObject { put("ok",true) })
         }
 
         get("/{id}/export-preset") {
@@ -70,7 +103,9 @@ fun Route.assistantPresetRoutes(settingsStore: SettingsStore) {
                 ?: throw NotFoundException("Assistant not found")
             val name = assistant.name.replace(Regex("[\\\\/:*?\"<>|\\p{Cntrl}]"), "_").trim().trim('.').ifEmpty { "preset" }.take(80) + ".json"
             call.response.header(HttpHeaders.ContentDisposition, attachmentHeader(name))
-            call.respondText(PresetPorting.export(assistant).toString(), ContentType.Application.Json)
+            call.respondOutputStream(ContentType.Application.Json) {
+                JsonInstant.encodeToStream(JsonObject.serializer(), PresetPorting.export(assistant), this)
+            }
         }
     }
 }

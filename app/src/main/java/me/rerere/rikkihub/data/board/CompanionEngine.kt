@@ -163,7 +163,11 @@ import me.rerere.rikkihub.service.ContextPolicy
 import me.rerere.rikkihub.service.ContextPreview
 import me.rerere.rikkihub.service.ContextRun
 import me.rerere.rikkihub.service.ContextSection
+import me.rerere.rikkihub.service.ContextSegment
+import me.rerere.rikkihub.service.buildRequestPromptParts
 import me.rerere.rikkihub.service.contextMeter
+import me.rerere.rikkihub.service.withEstimatedFallback
+import me.rerere.rikkihub.service.withSanitizedOrigins
 import me.rerere.rikkihub.service.DEFAULT_UNKNOWN_WINDOW_CHUNK_BUDGET
 import me.rerere.rikkihub.service.appendCarriedOriginals
 import me.rerere.rikkihub.service.applyCliChoices
@@ -3429,19 +3433,93 @@ class CompanionEngine(
         val steward = dao.getSteward(route.key)
         val checkpoint = projected.lastOrNull { it.kind == KIND_CHECKPOINT }
         val bySeq = projected.associateBy { it.seq }
-        val (available, providerTools) = tools.withAccess(model, preview = true) {
-            val native = if (currentCoroutineContext()[FreehandBashExecutor] == null && statusContext != null)
+        val (available, providerTools, freehandPrompt) = tools.withAccess(model, preview = true) {
+            val activeTools = tools.available()
+            val freehand = currentCoroutineContext()[FreehandBashExecutor]
+            val native = if (freehand == null && statusContext != null)
                 model?.providerToolPreview(statusContext) else null
-            tools.available() to native
+            val fp = if (!agy && freehand != null) {
+                val wireName = activeTools.singleOrNull {
+                    it.workspaceIdentity?.mode == me.rerere.ai.ui.WorkspaceToolMode.FREEHAND
+                }?.name
+                freehand.prompt(wireName, activeTools)
+            } else null
+            Triple(activeTools, native, fp)
         }
         val base = policy.instructions(systemPrompt(route, settings, agy, draft?.instructions))
-        val system = if (agy) route.agyWorkspaceInstructions(base, available) else base
+        val companionOrigin = route.specialist?.takeIf { s -> route.presets.any { it.id == s.id } }?.let { "subagent/${it.id}" }
+        val workspaceOrigin = route.assistant.workspaceId?.let { "workspace/$it" }
+        val systemSegments = mutableListOf(
+            ContextSegment(
+                kind = "role_prompt",
+                label = route.specialist?.name ?: route.mode.name,
+                text = base,
+                source = "companion",
+                origin = companionOrigin,
+            ),
+        )
+        val system = when {
+            agy -> {
+                val full = route.agyWorkspaceInstructions(base, available)
+                if (full != base) {
+                    val extra = full.removePrefix(base).trim()
+                    if (extra.isNotEmpty()) {
+                        val wsLabel = statusContext?.getString(R.string.ctx_seg_workspace_guide) ?: "Workspace instructions"
+                        systemSegments += ContextSegment(
+                            kind = "workspace_instructions",
+                            label = wsLabel,
+                            text = extra,
+                            source = "workspace",
+                            origin = workspaceOrigin,
+                        )
+                    }
+                }
+                full
+            }
+            freehandPrompt != null -> {
+                if (freehandPrompt.isNotBlank()) {
+                    systemSegments += ContextSegment(
+                        kind = "freehand_guide",
+                        text = freehandPrompt.trim(),
+                        source = "Freehand",
+                        origin = workspaceOrigin,
+                    )
+                }
+                "$base\n$freehandPrompt"
+            }
+            model != null -> {
+                val snapshot = me.rerere.rikkihub.data.ai.tools.ChatToolSnapshot(
+                    tools = available,
+                    bindings = available.associateBy { it.name },
+                    texts = settings.promptTexts(route.assistant),
+                    globalTexts = settings.promptTexts(null),
+                )
+                val (ownRaw, ownSegments) = buildRequestPromptParts(
+                    assistant = route.assistant,
+                    memories = emptyList(),
+                    settings = settings,
+                    snapshot = snapshot,
+                    model = model,
+                    messages = emptyList(),
+                    includeMemory = false,
+                )
+                systemSegments += ownSegments
+                base + ownRaw
+            }
+            else -> base
+        }
         val sections = buildList {
-            add(ContextSection("prompt", route.specialist?.name ?: route.mode.name, system, "companion"))
+            add(ContextSection(
+                "prompt", route.specialist?.name ?: route.mode.name, system, "companion",
+                tokens = me.rerere.tavern.token.TokenCounter.count(system),
+                origin = companionOrigin,
+                segments = systemSegments,
+            ))
             providerTools?.let { add(it) }
             if (policy.variables.isNotEmpty()) add(ContextSection("variables", "变量", policy.variables.toString(), "companion"))
             for (tool in available) {
-                add(ContextSection("tools", tool.name, "${tool.description}\n${schemaOf(tool)}", "companion"))
+                val content = "${tool.description}\n${schemaOf(tool)}"
+                add(ContextSection("tools", tool.name, content, "companion", tokens = me.rerere.tavern.token.TokenCounter.count(content)))
             }
             for (row in rows) {
                 val original = decode(row.message) ?: continue
@@ -3463,23 +3541,26 @@ class CompanionEngine(
                 addAll(original.toolSections(policy, omitted))
             }
             for (chunk in pendingFeed(route, model, steward).feed.chunks) {
-                add(ContextSection("history", "主会话增量", chunk, "feed"))
+                add(ContextSection("history", "主会话增量", chunk, "feed", tokens = me.rerere.tavern.token.TokenCounter.count(chunk)))
             }
             for (item in route.inbox(inboxPreviews(route.key), steward)) {
-                add(ContextSection("history", item.row.source, item.row.text, "inbox", omitted = if (item.ready) null else "pending"))
+                add(ContextSection("history", item.row.source, item.row.text, "inbox",
+                    tokens = me.rerere.tavern.token.TokenCounter.count(item.row.text),
+                    omitted = if (item.ready) null else "pending"))
             }
             if (draftParts.isNotEmpty()) {
                 val message = UIMessage(role = MessageRole.USER, parts = draftParts)
                 add(ContextSection("draft", "草稿", message.toText(), "companion", tokens = message.estimatedTokens()))
             }
             if (backend is StewardBackend.Unavailable) add(ContextSection("error", "协作", backend.reason))
-        }
+        }.map { it.withSanitizedOrigins() }
         val saved = steward?.let { BoardAgyHost.decodeSaved(it.cliSession) }
         val rebuild = agy && (saved == null || saved.access != tools.access || saved.hostKey != target?.hostKey ||
             saved.promptHash != BoardAgyHost.promptHash(system, saved.serverName, tools.bridge(available) { _, _ -> error("Preview only") }))
-        val meter = contextMeter(virtual, settings, route.assistant, model, "companion", agy)
+        val rawMeter = contextMeter(virtual, settings, route.assistant, model, "companion", agy)
+        val meter = (if (rebuild) rawMeter.copy(used = null) else rawMeter).withEstimatedFallback(sections, agy)
         ContextPreview(
-            "companion", if (rebuild) meter.copy(used = null) else meter, policy,
+            "companion", meter, policy,
             sections, (available.map { it.name } + policy.disabledTools).distinct(),
             cli = agy, rebuild = rebuild,
         )
@@ -3496,16 +3577,70 @@ class CompanionEngine(
         val assistant = appSettings.getAssistantById(conversation.assistantId) ?: error(collaborationStatus.assistantMissing)
         val route = route(conversation, appSettings) ?: error(collaborationStatus.directoryUnavailable)
         val backend = resolveBackend(route)
+        val agy = backend is StewardBackend.Agy
         val model = (backend as? StewardBackend.Api)?.model
-        val policy = ContextJournal.policy(conversationId, "companion")
+        val target = if (conversation.cliSession?.agentId == CliAgent.AGY) agyTarget(conversation) else null
+        val withdrawn = AtomicBoolean(false)
+        val draft = if (route.mode == CollaborationMode.FUSION && route.board?.locked == false) {
+            worker.prepareFusion(boardJob(route, "", target, withdrawn))
+        } else null
+        val texts = appSettings.promptTexts(assistant)
+        val tools = Tools(
+            route, 0L, withdrawn, target, appSettings.toolOverrides, texts, draft,
+            canReview = conversation.currentMessages.lastOrNull()?.role == MessageRole.ASSISTANT,
+        )
+        val policy = tools.policy
         val rows = projectRows(dao.getMessages(key), policy)
         val virtual = virtualConversation(conversationId, assistant.id, rows)
-        val texts = appSettings.promptTexts(assistant)
-        val system = policy.instructions(systemPrompt(route, appSettings))
+        val (stewardTools, freehandPrompt) = tools.withAccess(model, preview = true) {
+            val activeTools = tools.available()
+            val freehand = currentCoroutineContext()[FreehandBashExecutor]
+            val fp = if (!agy && freehand != null) {
+                val wireName = activeTools.singleOrNull {
+                    it.workspaceIdentity?.mode == me.rerere.ai.ui.WorkspaceToolMode.FREEHAND
+                }?.name
+                freehand.prompt(wireName, activeTools)
+            } else null
+            activeTools to fp
+        }
+        val baseSystem = policy.instructions(systemPrompt(route, appSettings, agy, draft?.instructions))
+        val system = when {
+            agy -> route.agyWorkspaceInstructions(baseSystem, stewardTools)
+            freehandPrompt != null -> "$baseSystem\n$freehandPrompt"
+            model != null -> {
+                val snapshot = me.rerere.rikkihub.data.ai.tools.ChatToolSnapshot(
+                    tools = stewardTools,
+                    bindings = stewardTools.associateBy { it.name },
+                    texts = texts,
+                    globalTexts = appSettings.promptTexts(null),
+                )
+                baseSystem + me.rerere.rikkihub.service.buildRequestPromptParts(
+                    assistant = assistant,
+                    memories = emptyList(),
+                    settings = appSettings,
+                    snapshot = snapshot,
+                    model = model,
+                    messages = emptyList(),
+                    includeMemory = false,
+                ).first
+            }
+            else -> baseSystem
+        }
         val systemPromptTokens = if (system.isNotBlank()) TokenCounter.count(system) + 4 else 0
-        val dummyTools = Tools(route, 0L, AtomicBoolean(false), null, appSettings.toolOverrides, texts)
-        val stewardTools = dummyTools.available()
-        val toolsLocalTokens = if (model != null) stewardTools.sumOf { estimateToolTokens(it, model, emptyList()) } else 0
+        var toolsLocalTokens = 0
+        var toolsWorkspaceTokens = 0
+        var toolsLocalCount = 0
+        var toolsWorkspaceCount = 0
+        for (tool in stewardTools) {
+            val tokens = if (model != null) estimateToolTokens(tool, model, emptyList()) else 0
+            if (tool.workspaceIdentity != null) {
+                toolsWorkspaceCount++
+                toolsWorkspaceTokens += tokens
+            } else {
+                toolsLocalCount++
+                toolsLocalTokens += tokens
+            }
+        }
 
         val activeMessages = virtual.currentMessages.let { msgs ->
             val cpIdx = msgs.indexOfLast { it.isContextCheckpoint }
@@ -3520,9 +3655,10 @@ class CompanionEngine(
         val historyCheckpointTokens = checkpointMessage?.historyBodyEstimatedTokens() ?: 0
         val historyMessagesTokens = regularMessages.sumOf { it.historyBodyEstimatedTokens() }
         val draftTokens = estimateDraftPartsTokens(draftParts) { "" }
-        val estimatedTotalTokens = systemPromptTokens + toolsLocalTokens + historyCheckpointTokens + historyMessagesTokens + draftTokens
+        val estimatedTotalTokens = systemPromptTokens + toolsLocalTokens + toolsWorkspaceTokens +
+            historyCheckpointTokens + historyMessagesTokens + draftTokens
         val meter = contextMeter(
-            virtual, appSettings, assistant, model, "companion", backend is StewardBackend.Agy,
+            virtual, appSettings, assistant, model, "companion", agy,
         )
         val reportedContextTokens = meter.used
         val totalExact = reportedContextTokens != null && draftTokens == 0
@@ -3544,15 +3680,15 @@ class CompanionEngine(
             toolsLocalTokens = toolsLocalTokens,
             toolsMcpTokens = 0,
             toolsSkillsTokens = 0,
-            toolsWorkspaceTokens = 0,
+            toolsWorkspaceTokens = toolsWorkspaceTokens,
             historyCheckpointTokens = historyCheckpointTokens,
             historyMessagesTokens = historyMessagesTokens,
             attachmentsTokens = 0,
             draftTokens = draftTokens,
-            toolsLocalCount = stewardTools.size,
+            toolsLocalCount = toolsLocalCount,
             toolsMcpCount = 0,
             toolsSkillsCount = 0,
-            toolsWorkspaceCount = 0,
+            toolsWorkspaceCount = toolsWorkspaceCount,
             historyMessageCount = regularMessages.size,
             hasActiveCheckpoint = checkpointMessage != null,
             attachmentCount = 0,

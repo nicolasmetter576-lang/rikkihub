@@ -102,11 +102,17 @@ internal data class ContextPolicy(
 
     fun filter(snapshot: ChatToolSnapshot): ChatToolSnapshot {
         if (disabledTools.isEmpty()) return snapshot
+        val tools = snapshot.tools.filterNot { it.name in disabledTools }
+        val kept = tools.mapTo(hashSetOf()) { it.name }
         return snapshot.copy(
-            tools = snapshot.tools.filterNot { it.name in disabledTools },
+            tools = tools,
             bindings = snapshot.bindings.filter { (name, tool) -> name !in disabledTools && tool.name !in disabledTools },
             toolCategories = snapshot.toolCategories - disabledTools,
             collaborationIdentities = snapshot.collaborationIdentities - disabledTools,
+            wirePolicy = snapshot.wirePolicy?.copy(
+                freehandCommandName = snapshot.wirePolicy.freehandCommandName?.takeIf { it in kept },
+                freehandToolNames = snapshot.wirePolicy.freehandToolNames?.filterTo(linkedSetOf()) { it in kept },
+            ),
             pseudoIo = snapshot.pseudoIo?.takeUnless { pair ->
                 snapshot.tools.any { it.name in disabledTools && (it.name == pair.read || it.name == pair.write) }
             },
@@ -126,6 +132,15 @@ internal data class ContextMeter(
 )
 
 @Serializable
+internal data class ContextSegment(
+    val kind: String,
+    val label: String = "",
+    val text: String,
+    val source: String = "",
+    val origin: String? = null,
+)
+
+@Serializable
 internal data class ContextSection(
     val kind: String,
     val title: String,
@@ -137,6 +152,7 @@ internal data class ContextSection(
     val delivery: String? = null,
     val origin: String? = null,
     val temporaryKey: String? = null,
+    val segments: List<ContextSegment> = emptyList(),
 )
 
 @Serializable
@@ -150,7 +166,14 @@ internal data class ContextPreview(
     val cli: Boolean = false,
     val rebuild: Boolean = false,
     val freehand: me.rerere.rikkihub.data.freehand.FreehandMemorySummary? = null,
-)
+    val scriptChanges: ScriptChanges? = null,
+) {
+    @Serializable
+    data class ScriptChanges(val added: Int, val removed: Int, val edited: Int, val history: List<HistoryEdit>)
+
+    @Serializable
+    data class HistoryEdit(val floor: Int, val before: Int, val after: Int?)
+}
 
 @Serializable
 internal data class ContextPreferences(

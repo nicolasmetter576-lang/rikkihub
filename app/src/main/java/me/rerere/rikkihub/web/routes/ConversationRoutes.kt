@@ -22,6 +22,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
@@ -497,6 +498,12 @@ fun Route.conversationRoutes(
         }
 
         // POST /api/conversations/{id}/messages - Send a message
+        get("/{id}/send-receipt/{operation}") {
+            val uuid = call.parameters["id"].toUuid("conversation id")
+            val operation = call.parameters["operation"].toUuid("send operation")
+            call.respond(mapOf("accepted" to chatService.receivedWebSend(uuid, operation)))
+        }
+
         post("/{id}/messages") {
             val uuid = call.parameters["id"].toUuid("conversation id")
             val body = call.receive<JsonObject>()
@@ -504,13 +511,19 @@ fun Route.conversationRoutes(
                 it.jsonPrimitive.booleanOrNull ?: throw BadRequestException("Invalid expectedFreehand")
             }
             val request = JsonObject(body - "expectedFreehand").decodeConversationMutation(SendMessageRequest.serializer())
+            val operation = request.webOperation?.toUuid("send operation")
+            if (operation != null && chatService.receivedWebSend(uuid, operation)) {
+                call.respond(HttpStatusCode.Accepted, mapOf("status" to "accepted"))
+                return@post
+            }
             if (request.previewToken != null) {
                 call.response.header(HttpHeaders.CacheControl, "no-store")
                 if (!conversationRepo.existsConversationById(uuid)) throw NotFoundException("Conversation not found")
                 if (!request.answer || request.previewToken.isBlank()) throw BadRequestException("Invalid preview")
                 val parts = filesManager.contextDraftParts(request.parts)
                 try {
-                    chatService.sendPreview(uuid, parts, request.previewToken, call.planPermit(uuid))
+                    chatService.sendPreview(uuid, parts, request.previewToken, call.planPermit(uuid),
+                        scriptVisit = request.scriptVisit?.toUuid("script visit"), webOperation = operation)
                 } catch (_: IllegalArgumentException) {
                     throw CodedApiException(HttpStatusCode.Conflict, "CONTEXT_CHANGED", "Refresh the preview")
                 }
@@ -554,6 +567,8 @@ fun Route.conversationRoutes(
                     expectedCliAgentId = request.expectedCliAgentId,
                     expectedFreehand = expectedFreehand,
                     expectedBranch = request.expectedBranch,
+                    scriptVisit = request.scriptVisit?.toUuid("script visit"),
+                    webOperation = operation,
                 )
             } catch (_: MutationConflictException) {
                 if (request.expectedBranch != null && request.expectedBranch != chatService.getConversationFlow(uuid).value.selectedBranch) {
@@ -605,8 +620,10 @@ fun Route.conversationRoutes(
                 throw NotFoundException("Conversation not found")
             }
 
-            chatService.removeQueuedMessage(uuid, messageId)
-            call.respond(HttpStatusCode.NoContent)
+            val recover = call.request.queryParameters["recover"] == "true"
+            val withdrawn = chatService.removeQueuedMessage(uuid, messageId, recover)
+            if (recover && withdrawn != null) call.respond(withdrawn.toDto())
+            else call.respond(HttpStatusCode.NoContent)
         }
 
         // POST /api/conversations/{id}/queue/{messageId}/begin-edit - Lock a queued message for editing
@@ -977,7 +994,7 @@ fun Route.conversationRoutes(
                     throw CodedApiException(HttpStatusCode.Conflict, "AGY_FILE_${missing.index}", missing.name)
                 }
             } else chatService.regenerateAtMessage(uuid, message, siwcPermit = call.planPermit(uuid),
-                operationId = operation, includeOnce = request.includeOnce)
+                operationId = operation, includeOnce = request.includeOnce, scriptVisit = request.scriptVisit?.toUuid("script visit"))
             call.respond(HttpStatusCode.Accepted, mapOf("status" to "accepted"))
         }
 
@@ -1464,6 +1481,10 @@ fun Route.conversationRoutes(
                         ConversationStreamPayload.Suggestion(suggestion)
                     }
 
+                    // Share the chat stream so two open tabs leave room for normal requests.
+                    val feedback = if (call.request.queryParameters["feedback"] == "true") {
+                        chatService.cliFeedbackEvents(uuid).map { (event, data) -> ConversationStreamPayload.Feedback(event, data) }
+                    } else emptyFlow()
                     emitConversationStream(
                         uuid = uuid,
                         displayProjector = displayProjector,
@@ -1477,6 +1498,7 @@ fun Route.conversationRoutes(
                             cacheWarmEvents,
                             compressEvents,
                             suggestionEvents,
+                            feedback,
                         ),
                         emitEvent = { event, data -> send(data = data, event = event) },
                     )
@@ -1532,6 +1554,8 @@ internal sealed interface ConversationStreamPayload {
     ) : ConversationStreamPayload
 
     data object FlushPendingConversation : ConversationStreamPayload
+
+    data class Feedback(val event: String, val data: String) : ConversationStreamPayload
 
     data class BatchErrors(val events: List<ErrorEvent>) : ConversationStreamPayload
 
@@ -1738,6 +1762,8 @@ internal suspend fun emitConversationStream(
                     val pending = pendingConversationPayload ?: return@collect
                     flushConversationPayload(pending)
                 }
+
+                is ConversationStreamPayload.Feedback -> emitEvent(payload.event, payload.data)
 
                 is ConversationStreamPayload.BatchErrors -> {
                     if (payload.events.isNotEmpty()) {

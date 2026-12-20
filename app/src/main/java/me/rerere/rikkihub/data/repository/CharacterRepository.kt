@@ -8,16 +8,20 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.encodeToStream
 import me.rerere.rikkihub.data.db.dao.CharacterDAO
 import me.rerere.rikkihub.data.db.dao.escapeLike
 import me.rerere.rikkihub.data.db.entity.CharacterEntity
 import me.rerere.rikkihub.data.db.entity.CharacterSummaryRow
+import me.rerere.rikkihub.data.export.readTavernJson
 import me.rerere.rikkihub.data.model.CharacterLocalSettings
 import me.rerere.rikkihub.data.model.CharacterRecord
 import me.rerere.rikkihub.data.model.CharacterSummary
 import me.rerere.rikkihub.utils.JsonInstant
 import me.rerere.tavern.card.CardCodec
+import me.rerere.tavern.card.CardFiles
 import me.rerere.tavern.card.CharacterCard
+import okio.Buffer
 import java.io.File
 import java.io.InputStream
 import java.time.Instant
@@ -49,10 +53,14 @@ class CharacterRepository(
         return dao.searchIds(escapeLike(q)).mapNotNullTo(HashSet()) { runCatching { Uuid.parse(it) }.getOrNull() }
     }
 
-    suspend fun get(id: Uuid): CharacterRecord? = dao.get(id.toString())?.let(::toRecord)
+    suspend fun get(id: Uuid): CharacterRecord? = withContext(Dispatchers.IO) {
+        dao.get(id.toString())?.let(::toRecord)
+    }
 
-    suspend fun getMany(ids: Collection<Uuid>): List<CharacterRecord> =
-        if (ids.isEmpty()) emptyList() else dao.getMany(ids.map { it.toString() }).mapNotNull { runCatching { toRecord(it) }.getOrNull() }
+    suspend fun getMany(ids: Collection<Uuid>): List<CharacterRecord> = withContext(Dispatchers.IO) {
+        if (ids.isEmpty()) return@withContext emptyList()
+        dao.getMany(ids.map { it.toString() }).mapNotNull { runCatching { toRecord(it) }.getOrNull() }
+    }
 
     /** 其他角色是否在 `local_settings` 中引用了 [bookId]（单列轻量投影，容错跳过坏 JSON）。 */
     suspend fun isBookUsedByOtherCharacters(excludedId: Uuid, bookId: Uuid): Boolean = withContext(Dispatchers.IO) {
@@ -78,8 +86,8 @@ class CharacterRepository(
             val avatarPath = if (avatar != null) writeAvatar(dir, avatar, avatarExt) else ""
             writeAssets(dir, assets)
             val time = now()
-            val record = CharacterRecord(id, card, avatarPath, sourceName, time, time, local, revision = 0)
-            dao.insert(toEntity(record))
+            val record = CharacterRecord(id, storeBookSource(dir, card, local), avatarPath, sourceName, time, time, local, revision = 0)
+            save(record, expectedRevision = null)
             record
         } catch (e: Throwable) {
             dir.deleteRecursively()
@@ -99,8 +107,8 @@ class CharacterRepository(
         try {
             val avatarPath = if (avatar != null) writeAvatar(dir, avatar, avatarExt) else ""
             val time = now()
-            val record = CharacterRecord(id, card, avatarPath, sourceName, time, time, local, revision = 0)
-            dao.insert(toEntity(record))
+            val record = CharacterRecord(id, storeBookSource(dir, card, local), avatarPath, sourceName, time, time, local, revision = 0)
+            save(record, expectedRevision = null)
             record
         } catch (e: Throwable) {
             dir.deleteRecursively()
@@ -120,13 +128,7 @@ class CharacterRepository(
                     throw CharacterConflictException("The character was changed elsewhere")
                 }
                 val next = transform(current).copy(id = current.id, createdAt = current.createdAt, updatedAt = now())
-                val entity = toEntity(next)
-                val rows = dao.updateCas(
-                    id = entity.id, expectedRevision = current.revision, name = entity.name, avatarPath = entity.avatarPath,
-                    cardJson = entity.cardJson, sourceName = entity.sourceName, fav = entity.fav, tags = entity.tags,
-                    searchText = entity.searchText, updatedAt = entity.updatedAt, localSettings = entity.localSettings,
-                )
-                if (rows > 0) return@withContext next.copy(revision = current.revision + 1)
+                if (save(next, current.revision)) return@withContext next.copy(revision = current.revision + 1)
             }
             throw CharacterConflictException("The character was changed elsewhere")
         }
@@ -169,6 +171,34 @@ class CharacterRepository(
 
     fun directory(id: Uuid): File = File(root, id.toString())
 
+    // The active book can omit shadowed rows. Keep its original beside this
+    // character's assets, outside the SQLite cursor and the exported asset list.
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    private fun storeBookSource(dir: File, card: CharacterCard, local: CharacterLocalSettings): CharacterCard {
+        val bookId = local.embeddedBookId ?: return card
+        val source = card.characterBook ?: return card
+        dir.mkdirs()
+        File(dir, "book-$bookId.json").outputStream().buffered().use {
+            JsonInstant.encodeToStream(JsonObject.serializer(), source, it)
+        }
+        return card.withData("character_book", null)
+    }
+
+    internal fun originalBook(record: CharacterRecord, onReadFailure: () -> Unit): JsonObject? {
+        val bookId = record.local.embeddedBookId ?: return null
+        val source = File(directory(record.id), "book-$bookId.json")
+        if (!source.exists()) return record.card.characterBook
+        return try {
+            source.inputStream().readTavernJson()
+        } catch (_: java.io.IOException) {
+            onReadFailure()
+            record.card.characterBook
+        } catch (_: IllegalArgumentException) {
+            onReadFailure()
+            record.card.characterBook
+        }
+    }
+
     // ---- 映射 ----
 
     private fun toSummary(row: CharacterSummaryRow) = CharacterSummary(
@@ -192,13 +222,16 @@ class CharacterRepository(
         (runCatching { JsonInstant.parseToJsonElement(raw) as? JsonObject }.getOrNull())
             ?.let(CharacterLocalSettings::fromJson) ?: CharacterLocalSettings()
 
-    private fun toEntity(r: CharacterRecord): CharacterEntity {
+    private suspend fun save(r: CharacterRecord, expectedRevision: Long?): Boolean {
         val card = r.card
-        return CharacterEntity(
+        val buffer = Buffer()
+        CardFiles.writeJson(card, buffer.outputStream())
+        val largeJson = if (buffer.size > 1024 * 1024) buffer.readByteArray() else null
+        val item = CharacterEntity(
             id = r.id.toString(),
             name = card.name,
             avatarPath = r.avatarPath,
-            cardJson = card.toJson().toString(),
+            cardJson = if (largeJson == null) buffer.readUtf8() else "",
             sourceName = r.sourceName,
             fav = card.fav,
             tags = JsonArray(card.tags.map { JsonPrimitive(it) }).toString(),
@@ -208,6 +241,7 @@ class CharacterRepository(
             localSettings = r.local.toJson().toString(),
             revision = r.revision,
         )
+        return dao.save(item, expectedRevision, largeJson)
     }
 
     private fun decodeStrings(raw: String): List<String> =

@@ -4,6 +4,12 @@ import android.app.Application
 import android.util.AtomicFile
 import android.util.Log
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.material3.TextButton
+import me.rerere.rikkihub.ui.components.ai.MediaFileInputRow
+import me.rerere.rikkihub.ui.components.ui.AlertDialog
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
@@ -52,6 +58,7 @@ import me.rerere.rikkihub.data.files.FilesManager
 import me.rerere.rikkihub.data.files.extractUploadRelativePath
 import me.rerere.rikkihub.data.model.CollaborationMode
 import me.rerere.rikkihub.data.model.Conversation
+import me.rerere.rikkihub.data.model.localFileUrls
 import me.rerere.rikkihub.data.repository.ConversationRepository
 import me.rerere.rikkihub.ui.hooks.ChatInputState
 import me.rerere.rikkihub.utils.JsonInstant
@@ -106,6 +113,7 @@ internal class ChatDraft(scope: CoroutineScope, owner: Owner) {
         val edit: Edit? = null,
         val anchors: Map<String, Pair<Int, Int>> = emptyMap(),
         val otherBranches: Map<String, BranchDraft> = emptyMap(),
+        val withdrawn: Map<Uuid, ChatInputState.Draft> = emptyMap(),
     )
 
     @Serializable
@@ -231,7 +239,9 @@ internal class ChatDraft(scope: CoroutineScope, owner: Owner) {
         branch.editor = edit
     }
 
-    fun attachmentUrls() = branches.values.flatMap {
+    val withdrawn = mutableStateMapOf<Uuid, ChatInputState.Draft>()
+
+    fun attachmentUrls() = withdrawn.values.flatMap { it.attachments.localFileUrls() } + branches.values.flatMap {
         it.main.draftAttachmentFileUrls() + it.ordinaryEdit.draftAttachmentFileUrls() + it.history?.input?.draftAttachmentFileUrls().orEmpty()
     } + companions.values.flatMap { it.draftAttachmentFileUrls() } + material.input.draftAttachmentFileUrls()
 
@@ -252,9 +262,9 @@ internal class ChatDraft(scope: CoroutineScope, owner: Owner) {
         val chats = companions.mapNotNull { (key, value) -> value.draftValue()?.let { key to it } }.toMap()
         val direct = material.input.draftValue()
         if (active == null && others.isEmpty() && chats.isEmpty() && direct == null &&
-            material.instructions.isBlank() && material.skipped.isEmpty()) return null
+            material.instructions.isBlank() && material.skipped.isEmpty() && withdrawn.isEmpty()) return null
         return Saved(owner, active?.input, blank, chats, direct, material.instructions, material.skipped,
-            material.destination, active?.edit, anchors.toMap(), others)
+            material.destination, active?.edit, anchors.toMap(), others, withdrawn.toMap())
     }
 
     fun restore(entry: Saved) {
@@ -267,14 +277,54 @@ internal class ChatDraft(scope: CoroutineScope, owner: Owner) {
         material.skipped = entry.skipped
         material.destination = entry.recipient
         anchors.putAll(entry.anchors)
+        withdrawn.putAll(entry.withdrawn)
     }
 
-    fun hasContent(): Boolean = branches.values.any { it.snapshot != null || it.main.savingSketch } ||
+    fun hasContent(): Boolean = withdrawn.isNotEmpty() || branches.values.any { it.snapshot != null || it.main.savingSketch } ||
         companions.values.any { it.draftValue() != null } || material.hasContent() || material.busy || material.pickingDocuments
 
     fun summary(): String = main.textContent.text.takeIf { it.isNotBlank() }?.take(64)?.toString()
         ?: companions.values.firstOrNull { it.textContent.text.isNotBlank() }?.textContent?.text?.take(64)?.toString()
+        ?: withdrawn.values.firstOrNull()?.text?.take(64)
         ?: material.instructions.take(64)
+}
+
+@Composable
+internal fun WithdrawnDrafts(draft: ChatDraft, save: () -> Unit) {
+    if (draft.withdrawn.isEmpty()) return
+    var open by remember(draft) { mutableStateOf(false) }
+    TextButton(onClick = { open = true }) {
+        Text(stringResource(R.string.tavern_recover_draft) + " · " + draft.withdrawn.size)
+    }
+    if (open) AlertDialog(
+        onDismissRequest = { open = false },
+        title = { Text(stringResource(R.string.tavern_recover_withdrawn)) },
+        text = {
+            LazyColumn(Modifier.fillMaxWidth().heightIn(max = 360.dp)) {
+                items(draft.withdrawn.entries.toList(), key = { it.key.toString() }) { (id, previous) ->
+                    Column(Modifier.padding(vertical = 6.dp)) {
+                        if (previous.text.isNotEmpty()) SelectionContainer { Text(previous.text) }
+                        if (previous.attachments.isNotEmpty()) {
+                            val preview = remember(previous) { ChatInputState().apply { restoreDraft(previous) } }
+                            MediaFileInputRow(preview, busy = true)
+                        }
+                        Row {
+                            TextButton(onClick = {
+                                draft.main.recoverWithdrawn(previous)
+                                draft.withdrawn.remove(id)
+                                save()
+                                open = false
+                            }) {
+                                Text(stringResource(if (draft.main.draftValue() == null) R.string.tavern_recover_insert else R.string.tavern_recover_merge))
+                            }
+                            TextButton(onClick = { draft.withdrawn.remove(id); save() }) { Text(stringResource(R.string.delete)) }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = { open = false }) { Text(stringResource(R.string.cancel)) } },
+    )
 }
 
 internal class ChatDraftStore(

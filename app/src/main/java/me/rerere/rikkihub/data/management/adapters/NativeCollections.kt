@@ -10,6 +10,7 @@ import me.rerere.rikkihub.data.model.regexScripts
 import me.rerere.rikkihub.data.model.withRegexScripts
 import me.rerere.tavern.prompt.PromptEntry
 import me.rerere.tavern.regex.RegexScript
+import me.rerere.rikkihub.data.model.nextEntryUid
 import me.rerere.tavern.worldinfo.WorldInfoEntry
 import kotlin.uuid.Uuid
 
@@ -139,8 +140,9 @@ internal object NativeCollections {
                 val built = NativeViews.bookFrom(view, n ?: Lorebook(id = id))
                 if (copyFrom == null) built else {
                     require(n == null || n.entries.isEmpty()) { "copyFrom only applies when the lorebook is created" }
-                    built.copy(entries = book(s, runCatching { Uuid.parse(copyFrom) }.getOrNull()
-                        ?: rejectInvalid("copyFrom '$copyFrom' is not a lorebook id")).entries)
+                    val source = book(s, runCatching { Uuid.parse(copyFrom) }.getOrNull()
+                        ?: rejectInvalid("copyFrom '$copyFrom' is not a lorebook id"))
+                    built.copy(entries = source.entries, entryOrigins = source.entryOrigins)
                 }
             })
         },
@@ -151,7 +153,7 @@ internal object NativeCollections {
         refPrefix = "entry:$bookId/",
         read = { s -> book(s, bookId).entries.map(NativeViews::entryJson) },
         create = { _, id -> NativeViews.entryJson(NativeViews.newEntry(id.toIntOrNull() ?: rejectInvalid("Entry ids are numbers"))) },
-        nextId = { s -> ((book(s, bookId).entries.maxOfOrNull { it.uid } ?: -1) + 1).toString() },
+        nextId = { s -> book(s, bookId).nextEntryUid().toString() },
         write = { s, new, old ->
             require(new.size <= MAX_ENTRIES_PER_BOOK) { "a lorebook holds at most $MAX_ENTRIES_PER_BOOK entries" }
             book(s, bookId)

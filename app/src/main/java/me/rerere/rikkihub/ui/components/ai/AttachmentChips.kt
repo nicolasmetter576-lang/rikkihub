@@ -154,6 +154,7 @@ internal fun MediaFileInputRow(
             initialPage = images.indexOf(start).coerceAtLeast(0),
             onDismissRequest = { previewing = null },
             actions = { page ->
+                if (busy) return@ImagePreviewDialog
                 val current = images.getOrNull(page)
                 if (current != null && (originalAllowed || current.originalDetail)) {
                     FilterChip(
@@ -238,7 +239,7 @@ internal fun MediaFileInputRow(
                                 )
                             }
                         },
-                        onRemove = { removePart(part, part.url) },
+                        onRemove = if (busy) null else ({ removePart(part, part.url) }),
                         onClick = { previewing = part },
                         destination = destination,
                     )
@@ -253,7 +254,7 @@ internal fun MediaFileInputRow(
                             displayNameByFileName = displayNameByFileName
                         ),
                         leading = { AttachmentLeadingIcon(icon = HugeIcons.Video01) },
-                        onRemove = { removePart(part, part.url) }
+                        onRemove = if (busy) null else ({ removePart(part, part.url) })
                     )
                 }
 
@@ -266,7 +267,7 @@ internal fun MediaFileInputRow(
                             displayNameByFileName = displayNameByFileName
                         ),
                         leading = { AttachmentLeadingIcon(icon = HugeIcons.MusicNote03) },
-                        onRemove = { removePart(part, part.url) }
+                        onRemove = if (busy) null else ({ removePart(part, part.url) })
                     )
                 }
 
@@ -280,7 +281,7 @@ internal fun MediaFileInputRow(
                         ),
                         leading = { AttachmentLeadingIcon(icon = HugeIcons.Files02) },
                         destination = destination,
-                        onRemove = { removePart(part, part.url) }
+                        onRemove = if (busy) null else ({ removePart(part, part.url) })
                     )
                 }
 
@@ -294,7 +295,7 @@ internal fun MediaFileInputRow(
 private fun AttachmentChip(
     title: String,
     leading: @Composable () -> Unit,
-    onRemove: () -> Unit,
+    onRemove: (() -> Unit)?,
     onClick: (() -> Unit)? = null,
     destination: (@Composable () -> Unit)? = null,
 ) {
@@ -324,7 +325,7 @@ private fun AttachmentChip(
                 modifier = Modifier.widthIn(min = 40.dp, max = 180.dp),
             )
             destination?.invoke()
-            Box(
+            if (onRemove != null) Box(
                 modifier = Modifier
                     .clip(CircleShape)
                     .size(26.dp)

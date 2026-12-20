@@ -225,6 +225,7 @@ internal fun mergeAssistant(
         allowConversationPromptInjection = if (update("allowConversationPromptInjection")) incoming.allowConversationPromptInjection else existing.allowConversationPromptInjection,
         // 旧版网页不带这个键，不能拿默认值（关）盖掉
         tavernMode = if (present("tavernMode")) incoming.tavernMode else existing.tavernMode,
+        tavernScriptsEnabled = if (present("tavernScriptsEnabled")) incoming.tavernScriptsEnabled else existing.tavernScriptsEnabled,
         enableMessageTitle = if (present("enableMessageTitle")) incoming.enableMessageTitle else existing.enableMessageTitle,
         mcpServers = if (removed == null) incoming.mcpServers
             else selection(existing.mcpServers, incoming.mcpServers, removed.mcpServers),

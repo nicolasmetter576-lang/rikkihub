@@ -44,10 +44,62 @@ class FreehandTranscriptTest {
         assertEquals(listOf("short", "current task"), outbound.take(2).map { it.toText() })
         assertSame(step, outbound.last())
         assertFalse(store().summary(original).active)
+        assertTrue(store().summary(original).pending)
+        assertEquals(1, store().summary(original).omittedTurnCount)
+        assertEquals(1, store().summary(original).customBlockCount)
         memory.accept()
         assertEquals(outbound, store().project(original + step))
+        assertTrue(store().summary(original).active)
+        assertFalse(store().summary(original).pending)
         assertEquals(1, store().summary(original).omittedTurnCount)
         assertEquals("old task", original.first().toText())
+    }
+
+    @Test fun pendingDraftOverCurrentSupportsUndoBackToCurrentAndRestoreClearsPending() {
+        val memory = store()
+        val firstNote = Json.parseToJsonElement("""{"id":"n1","role":"assistant","content":[{"type":"text","text":"v1"}]}""")
+        val secondNote = Json.parseToJsonElement("""{"id":"n2","role":"assistant","content":[{"type":"text","text":"v2"}]}""")
+        val thirdNote = Json.parseToJsonElement("""{"id":"n3","role":"assistant","content":[{"type":"text","text":"v3"}]}""")
+        // Pending without current: active=false, pending=true, canUndo=false, restore clears it
+        memory.propose(original, edit(listOf(firstNote)))
+        val pendingOnly = store().summary(original)
+        assertFalse(pendingOnly.active)
+        assertTrue(pendingOnly.pending)
+        assertFalse(pendingOnly.canUndo)
+        assertEquals(1, pendingOnly.omittedTurnCount)
+        assertEquals(1, pendingOnly.customBlockCount)
+        store().restore()
+        val afterRestore = store().summary(original)
+        assertFalse(afterRestore.active)
+        assertFalse(afterRestore.pending)
+        assertFalse(afterRestore.canUndo)
+        assertEquals(0, afterRestore.omittedTurnCount)
+
+        // Two accepted revisions + one pending on top: first undo drops pending to v2, second undo drops v2 to v1
+        memory.propose(original, edit(listOf(firstNote)))
+        memory.accept()
+        memory.propose(original, edit(listOf(secondNote)))
+        memory.accept()
+        memory.propose(original, edit(listOf(thirdNote)))
+        val withPending = store().summary(original)
+        assertTrue(withPending.active)
+        assertTrue(withPending.pending)
+        assertTrue(withPending.canUndo)
+        assertEquals("v3", store().project(original).first().toText())
+
+        store().undo(original)
+        val afterFirstUndo = store().summary(original)
+        assertTrue(afterFirstUndo.active)
+        assertFalse(afterFirstUndo.pending)
+        assertTrue(afterFirstUndo.canUndo)
+        assertEquals("v2", store().project(original).first().toText())
+
+        store().undo(original)
+        val afterSecondUndo = store().summary(original)
+        assertTrue(afterSecondUndo.active)
+        assertFalse(afterSecondUndo.pending)
+        assertFalse(afterSecondUndo.canUndo)
+        assertEquals("v1", store().project(original).first().toText())
     }
 
     @Test fun repeatedAndBlankProviderIdsKeepTheirOwnCallsAndResults() {

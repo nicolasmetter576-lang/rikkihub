@@ -8,7 +8,16 @@ data class TokenUsage(
     val completionTokens: Int = 0,
     val cachedTokens: Int = 0,
     val totalTokens: Int = 0,
-)
+) {
+    // Wire provenance is only needed for the live response. Keep the persisted
+    // counters and their existing equality and pricing semantics unchanged.
+    @kotlinx.serialization.Transient
+    var reportedCacheRead: Int? = cachedTokens
+        internal set
+    @kotlinx.serialization.Transient
+    var reportedCacheWrite: Int? = null
+        internal set
+}
 
 /**
  * One request's reported fields, not a delta to add. Null means unreported; zero is an explicit
@@ -23,10 +32,11 @@ data class UsageUpdate(
     val cachedTokens: Int? = null,
     val totalTokens: Int? = null,
     val partial: Boolean = false,
+    val cacheWriteTokens: Int? = null,
 ) {
     /** For callers that already have a fully materialized snapshot, not for wire decoders. */
     constructor(usage: TokenUsage, partial: Boolean = false) : this(
-        usage.promptTokens, usage.completionTokens, usage.cachedTokens, usage.totalTokens, partial,
+        usage.promptTokens, usage.completionTokens, usage.cachedTokens, usage.totalTokens, partial, usage.reportedCacheWrite,
     )
 }
 
@@ -35,12 +45,13 @@ class UsageAccumulator {
     private var promptTokens: Int? = null
     private var completionTokens: Int? = null
     private var cachedTokens: Int? = null
+    private var cacheWriteTokens: Int? = null
     private var totalTokens: Int? = null
     private var partial = false
 
     val snapshot: TokenUsage?
         get() {
-            if (promptTokens == null && completionTokens == null && cachedTokens == null && totalTokens == null) {
+            if (promptTokens == null && completionTokens == null && cachedTokens == null && cacheWriteTokens == null && totalTokens == null) {
                 return null
             }
             return TokenUsage(
@@ -48,7 +59,10 @@ class UsageAccumulator {
                 completionTokens = completionTokens ?: 0,
                 cachedTokens = cachedTokens ?: 0,
                 totalTokens = totalTokens ?: ((promptTokens ?: 0) + (completionTokens ?: 0)),
-            )
+            ).also {
+                it.reportedCacheRead = cachedTokens
+                it.reportedCacheWrite = cacheWriteTokens
+            }
         }
 
     /** Input/output were reported and cache is a consistent subset; total remains independent. */
@@ -61,6 +75,7 @@ class UsageAccumulator {
         update.promptTokens?.takeIf { it >= 0 }?.let { promptTokens = it; reported = true }
         update.completionTokens?.takeIf { it >= 0 }?.let { completionTokens = it; reported = true }
         update.cachedTokens?.takeIf { it >= 0 }?.let { cachedTokens = it; reported = true }
+        update.cacheWriteTokens?.takeIf { it >= 0 }?.let { cacheWriteTokens = it; reported = true }
         update.totalTokens?.takeIf { it >= 0 }?.let { totalTokens = it; reported = true }
         // A later complete folded snapshot may replace an earlier partial preview. Empty/invalid
         // reports are no-ops, except an explicit partial marker for a pass with no usage at all.
@@ -79,5 +94,10 @@ fun TokenUsage?.sum(other: TokenUsage?): TokenUsage? {
         completionTokens = completionTokens + other.completionTokens,
         cachedTokens = cachedTokens + other.cachedTokens,
         totalTokens = totalTokens + other.totalTokens,
-    )
+    ).also { sum ->
+        sum.reportedCacheRead = sum.cachedTokens.takeIf { reportedCacheRead != null || other.reportedCacheRead != null }
+        if (reportedCacheWrite != null || other.reportedCacheWrite != null) {
+            sum.reportedCacheWrite = (reportedCacheWrite ?: 0) + (other.reportedCacheWrite ?: 0)
+        }
+    }
 }

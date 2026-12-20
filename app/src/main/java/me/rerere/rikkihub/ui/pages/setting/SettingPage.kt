@@ -304,6 +304,7 @@ internal val settingBlocks = listOf(
         R.string.setting_page_tavern, listOf(
             SettingEntry(Glyph("settings/character_page_title", R.string.character_page_title, R.drawable.rk_object_user_round, R.drawable.rk_line_user_round), Screen.Characters),
             SettingEntry(Glyph("settings/persona_page_title", R.string.persona_page_title, R.drawable.rk_object_tags, R.drawable.rk_line_tags), Screen.Persona),
+            SettingEntry(Glyph("settings/tavern_global_scripts", R.string.tavern_global_scripts, R.drawable.rk_object_puzzle, R.drawable.rk_line_puzzle), Screen.GlobalTavernScripts),
             SettingEntry(Glyph("settings/regex_global_title", R.string.regex_global_title, R.drawable.rk_object_code_xml, R.drawable.rk_line_code_xml), Screen.SettingRegex),
         )
     ),

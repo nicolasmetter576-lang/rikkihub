@@ -25,6 +25,15 @@ function getDraft(drafts: Record<string, Draft>, conversationId: string): Draft 
   return drafts[conversationId] ?? EMPTY_DRAFT;
 }
 
+// Attachments in the original submission share object identity with that
+// editor, including after IndexedDB restores the structured clone.
+function separateUnsentParts(draft: Draft): Draft {
+  const attempt = draft.webAttempt;
+  if (!attempt?.cleared || !draft.text || !attempt.parts.length || attempt.handled) return draft;
+  const parts = draft.parts.filter(part => !attempt.parts.includes(part));
+  return parts.length === draft.parts.length ? draft : { ...draft, parts };
+}
+
 export const createChatInputSlice: StateCreator<AppStoreState, [], [], ChatInputSlice> = (
   set,
   get,
@@ -48,15 +57,17 @@ export const createChatInputSlice: StateCreator<AppStoreState, [], [], ChatInput
   setText: (conversationId, text) => {
     set((state) => {
       const draft = getDraft(state.drafts, conversationId);
-      return {
-        drafts: {
-          ...state.drafts,
-          [conversationId]: {
-            ...draft,
-            text,
-          },
-        },
-      };
+      const next = { ...draft, text };
+      const attempt = draft.webAttempt;
+      if (attempt && !attempt.handled) {
+        if (!text && draft.text && attempt.text) {
+          next.webAttempt = { ...attempt, replaced: true, cleared: true };
+        } else if (!attempt.replaced && !text.startsWith(attempt.text)) {
+          next.webAttempt = { ...attempt, replaced: true };
+        }
+      }
+      const recovery = attempt && state.drafts["previous:" + attempt.operation];
+      return { drafts: { ...state.drafts, [conversationId]: recovery ? separateUnsentParts(next) : next } };
     });
   },
   addParts: (conversationId, parts) => {
@@ -120,11 +131,27 @@ export const createChatInputSlice: StateCreator<AppStoreState, [], [], ChatInput
     set(state => {
       if (!state.drafts[source] || state.drafts[target] || state.editors[source] !== editor) return state;
       const drafts = { ...state.drafts, [target]: state.drafts[source] };
+      for (const [id, item] of Object.entries(drafts)) {
+        if (item.recovery?.owner === source) drafts[id] = { ...item, recovery: { ...item.recovery, owner: target } };
+      }
       delete drafts[source];
       const draftPositions = { ...state.draftPositions };
       if (draftPositions[source]) draftPositions[target] = draftPositions[source];
       delete draftPositions[source];
       return { drafts, draftPositions };
+    });
+  },
+  keepPrevious: (owner, id, previous, kind) => {
+    set(state => {
+      const key = "previous:" + id;
+      const position = previous.webAttempt?.position;
+      const drafts = { ...state.drafts, [key]: { text: previous.text, parts: previous.parts, recovery: { owner, kind } } };
+      const active = state.drafts[owner];
+      if (active?.webAttempt?.operation === id) drafts[owner] = separateUnsentParts(active);
+      return {
+        drafts,
+        ...(position && { draftPositions: { ...state.draftPositions, [key]: position } }),
+      };
     });
   },
   clearDraft: (conversationId) => {
@@ -144,14 +171,27 @@ export const createChatInputSlice: StateCreator<AppStoreState, [], [], ChatInput
 
       const drafts = { ...state.drafts };
       delete drafts[sourceKey];
+      if (sourceKey !== targetKey) {
+        for (const [id, item] of Object.entries(drafts)) {
+          if (item.recovery?.owner === sourceKey) drafts[id] = { ...item, recovery: { ...item.recovery, owner: targetKey } };
+        }
+      }
       // A new draft object means the user edited it, even if they typed the same text again.
       if (current !== submitted) {
         const parts = current.parts.filter((part) => !submitted.parts.includes(part));
-        const text = current.text !== submitted.text && current.text.startsWith(submitted.text)
+        const attempt = submitted.webAttempt && current.webAttempt?.operation === submitted.webAttempt.operation
+          ? current.webAttempt : undefined;
+        const trim = attempt ? !attempt.replaced : current.text !== submitted.text;
+        const text = trim && current.text.startsWith(submitted.text)
           ? current.text.slice(submitted.text.length) : current.text;
         if (text || parts.length) drafts[targetKey] = { text, parts };
       }
       const draftPositions = { ...state.draftPositions };
+      if (submitted.webAttempt) {
+        const previous = "previous:" + submitted.webAttempt.operation;
+        delete drafts[previous];
+        delete draftPositions[previous];
+      }
       const position = draftPositions[sourceKey];
       delete draftPositions[sourceKey];
       if (position && drafts[targetKey]) {

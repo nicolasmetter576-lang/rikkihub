@@ -1,5 +1,6 @@
 package me.rerere.tavern.worldinfo
 
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 
@@ -14,7 +15,12 @@ data class WorldInfoBook(
     val description: String? = null,
     val extra: JsonObject = JsonObject(emptyMap()),
     val keyOrder: List<String>? = null,
+    val entryOrigins: Map<Int, EntryOrigin> = emptyMap(),
 ) {
+    /** 编辑和计时用唯一的本地 uid。源文件的对象键可以与 uid 不同，也可能有多条同号记录。 */
+    @Serializable
+    data class EntryOrigin(val uid: Int, val key: String? = null, val cardIndex: Int? = null)
+
     fun toJson(): JsonObject = WorldInfoCodec.encodeBook(this)
 
     companion object {

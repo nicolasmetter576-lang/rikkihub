@@ -15,6 +15,7 @@ import me.rerere.tavern.worldinfo.WorldInfoPosition
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -65,7 +66,7 @@ class ExportSerializerTest {
 
     @Test fun lorebookRoundTripsInTheNewFormat() {
         val book = book()
-        val imported = LorebookSerializer.tryImportNative(LorebookSerializer.exportToJson(book))!!
+        val imported = LorebookSerializer.importObject(LorebookSerializer.exportToJson(book).byteInputStream().readTavernJson(), null)
         assertNotEquals(book.id, imported.id)
         assertEquals(book.entries.map { it.uid to it.key to it.content }, imported.entries.map { it.uid to it.key to it.content })
         assertEquals(listOf(40, 100), imported.entries.map { it.order })
@@ -76,7 +77,7 @@ class ExportSerializerTest {
         val old = """{"version":1,"type":"lorebook","data":{"id":"33333333-3333-3333-3333-333333333333","name":"Old","description":"d","enabled":true,
             "entries":[{"type":"regex","id":"44444444-4444-4444-4444-444444444444","name":"Dragon","priority":9,"position":"bottom_of_chat",
             "content":"hi {char}","injectDepth":4,"role":"assistant","keywords":["dr.gon"],"useRegex":true,"caseSensitive":false,"scanDepth":3,"constantActive":false}]}}"""
-        val imported = LorebookSerializer.tryImportNative(old)!!
+        val imported = LorebookSerializer.importObject(old.byteInputStream().readTavernJson(), null)
         val entry = imported.entries.single()
         assertEquals(listOf("/dr.gon/i"), entry.key)
         assertEquals("hi {{char}}", entry.content)
@@ -98,7 +99,7 @@ class ExportSerializerTest {
     }"""
 
     @Test fun sillyTavernWorldBookFilesImportWithAllFields() {
-        val imported = LorebookSerializer.tryImportSillyTavern(sillyTavernBook, "fallback")!!
+        val imported = LorebookSerializer.importObject(sillyTavernBook.byteInputStream().readTavernJson(), "fallback")
         assertEquals("From ST", imported.name)
         assertEquals(listOf(0, 5), imported.entries.map { it.uid })
         val first = imported.entries.first()
@@ -113,24 +114,24 @@ class ExportSerializerTest {
     }
 
     @Test fun sillyTavernExportIsAWorldBookFileThatReimportsLosslessly() {
-        val imported = LorebookSerializer.tryImportSillyTavern(sillyTavernBook, null)!!
+        val imported = LorebookSerializer.importObject(sillyTavernBook.byteInputStream().readTavernJson(), null)
         val file = LorebookSerializer.exportSillyTavern(imported)
         val parsed = WorldInfoBook.fromJson(file)
         assertEquals(imported.entries.map { it.uid }, parsed.entries.map { it.uid })
         assertEquals(imported.entries.first().extra, parsed.entries.first().extra)
         assertEquals("From ST", parsed.name)
-        val again = LorebookSerializer.tryImportSillyTavern(file, null)!!
+        val again = LorebookSerializer.importObject(file.byteInputStream().readTavernJson(), null)
         assertEquals(imported.entries.map { it.content }, again.entries.map { it.content })
     }
 
     @Test fun nameFallsBackToTheFileNameForNamelessWorldBooks() {
         val nameless = """{"entries":{"0":{"uid":0,"key":["a"],"content":"x"}}}"""
-        assertEquals("my-book", LorebookSerializer.tryImportSillyTavern(nameless, "my-book")!!.name)
+        assertEquals("my-book", LorebookSerializer.importObject(nameless.byteInputStream().readTavernJson(), "my-book").name)
     }
 
     @Test fun nonWorldBookJsonIsRejected() {
-        assertNull(LorebookSerializer.tryImportSillyTavern("""{"hello":"world"}""", "x"))
-        assertNotNull(LorebookSerializer.tryImportSillyTavern("""{"entries":{}}""", "x"))
+        assertThrows(IllegalArgumentException::class.java) { LorebookSerializer.importObject("""{"hello":"world"}""".byteInputStream().readTavernJson(), "x") }
+        assertNotNull(LorebookSerializer.importObject("""{"entries":{}}""".byteInputStream().readTavernJson(), "x"))
     }
 
     @Test fun exportedFilesCarryTheirTypeAndVersion() {

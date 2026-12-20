@@ -14,21 +14,43 @@ import java.util.zip.Deflater
  */
 object PngCards {
     private val SIGNATURE = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A)
-    private const val MAX_CARD_TEXT = 64 * 1024 * 1024
+    class Chunk internal constructor(
+        val type: String,
+        internal val source: ByteArray,
+        internal val offset: Int,
+        internal val length: Int,
+    ) {
+        val data get() = source.copyOfRange(offset + 8, offset + 8 + length)
+        val raw get() = source.copyOfRange(offset, offset + 12 + length)
 
-    class Chunk(val type: String, val data: ByteArray, val raw: ByteArray)
+        internal fun writeTo(output: ByteArrayOutputStream) {
+            output.write(source, offset, length + 12)
+        }
+    }
 
     fun isPng(bytes: ByteArray): Boolean = bytes.size >= 8 && SIGNATURE.indices.all { bytes[it] == SIGNATURE[it] }
 
     /** 读出卡 JSON 文本；没有卡数据抛 [CardFormatException]。 */
     fun read(png: ByteArray): String {
-        val texts = chunks(png).filter { it.type == "tEXt" || it.type == "iTXt" }.mapNotNull { textChunk(it) }
+        val texts = chunks(png).filter { it.type == "tEXt" || it.type == "iTXt" }
         if (texts.isEmpty()) throw CardFormatException("The PNG has no text metadata, so it holds no character card")
-        val pick = texts.firstOrNull { it.first.equals("ccv3", ignoreCase = true) }
-            ?: texts.firstOrNull { it.first.equals("chara", ignoreCase = true) }
+        val pick = texts.firstOrNull { keyword(it) == "ccv3" && textStart(it) != null }
+            ?: texts.firstOrNull { keyword(it) == "chara" && textStart(it) != null }
             ?: throw CardFormatException("The PNG has no character data (no chara or ccv3 block)")
+        val start = checkNotNull(textStart(pick))
+        val end = pick.offset + 8 + pick.length
         val decoded = try {
-            Base64.getDecoder().decode(pick.second.filterNot { it.isWhitespace() })
+            val raw = java.io.ByteArrayInputStream(png, start, end - start)
+            val data = object : java.io.FilterInputStream(raw) {
+                override fun read(): Int {
+                    var byte = super.read()
+                    while (byte >= 0 && byte.toChar().isWhitespace()) byte = super.read()
+                    return byte
+                }
+            }
+            Base64.getDecoder().wrap(data).use { it.readBytes() }
+        } catch (e: java.io.IOException) {
+            throw CardFormatException("The character data in the PNG is not valid base64", e)
         } catch (e: IllegalArgumentException) {
             throw CardFormatException("The character data in the PNG is not valid base64", e)
         }
@@ -47,26 +69,27 @@ object PngCards {
                 out.write(textChunk("ccv3", v3Json))
             }
             if (isCardChunk(c)) continue
-            out.write(c.raw)
+            c.writeTo(out)
         }
         return out.toByteArray()
     }
 
     /** 去掉卡数据，只剩图像（给“只要图片”的场景用）。 */
     fun stripCard(png: ByteArray): ByteArray {
-        val out = ByteArrayOutputStream(png.size)
+        val pieces = chunks(png)
+        val out = ByteArrayOutputStream(8 + pieces.sumOf { if (isCardChunk(it)) 0 else it.length + 12 })
         out.write(SIGNATURE)
-        for (c in chunks(png)) {
+        for (c in pieces) {
             if (isCardChunk(c)) continue
-            out.write(c.raw)
+            c.writeTo(out)
         }
         return out.toByteArray()
     }
 
     private fun isCardChunk(c: Chunk): Boolean {
         if (c.type != "tEXt" && c.type != "iTXt") return false
-        val key = textChunk(c)?.first?.lowercase() ?: return false
-        return key == "chara" || key == "ccv3"
+        val key = keyword(c)
+        return (key == "chara" || key == "ccv3") && textStart(c) != null
     }
 
     /** 逐块切开；块头长度越界、没有 IEND 都算坏文件。 */
@@ -75,14 +98,12 @@ object PngCards {
         val result = ArrayList<Chunk>()
         var pos = 8
         var sawEnd = false
-        while (pos + 12 <= png.size) {
+        while (pos <= png.size - 12) {
             val len = be32(png, pos).toLong() and 0xFFFFFFFFL
-            if (len > MAX_CARD_TEXT || pos + 12 + len > png.size) throw CardFormatException("The PNG is truncated or damaged")
+            if (len > png.size - pos - 12) throw CardFormatException("The PNG is truncated or damaged")
             val length = len.toInt()
             val type = String(png, pos + 4, 4, Charsets.ISO_8859_1)
-            val data = png.copyOfRange(pos + 8, pos + 8 + length)
-            val raw = png.copyOfRange(pos, pos + 12 + length)
-            result += Chunk(type, data, raw)
+            result += Chunk(type, png, pos, length)
             pos += 12 + length
             if (type == "IEND") { sawEnd = true; break }
         }
@@ -90,20 +111,25 @@ object PngCards {
         return result
     }
 
-    /** `tEXt`：关键字 NUL 文本（Latin-1）；`iTXt`（不压缩）：关键字 NUL 标志 方法 语言 NUL 译名 NUL UTF-8 文本。 */
-    private fun textChunk(c: Chunk): Pair<String, String>? {
-        val nul = c.data.indexOf(0.toByte())
-        if (nul <= 0) return null
-        val key = String(c.data, 0, nul, Charsets.ISO_8859_1)
-        if (c.type == "tEXt") return key to String(c.data, nul + 1, c.data.size - nul - 1, Charsets.ISO_8859_1)
-        if (c.data.size < nul + 3 || c.data[nul + 1].toInt() != 0) return null // 压缩的 iTXt 不读
-        var p = nul + 3
+    private fun keyword(chunk: Chunk): String? {
+        val start = chunk.offset + 8
+        val stop = (start until start + minOf(chunk.length, 80)).firstOrNull { chunk.source[it].toInt() == 0 }
+            ?: return null
+        return String(chunk.source, start, stop - start, Charsets.ISO_8859_1).lowercase()
+    }
+
+    private fun textStart(chunk: Chunk): Int? {
+        val start = chunk.offset + 8
+        val bytes = chunk.source
+        val end = start + chunk.length
+        var pos = (start until end).firstOrNull { bytes[it].toInt() == 0 }?.plus(1) ?: return null
+        if (chunk.type == "tEXt") return pos
+        if (end - pos < 2 || bytes[pos].toInt() != 0) return null
+        pos += 2
         repeat(2) {
-            val n = c.data.indexOfFrom(0.toByte(), p)
-            if (n < 0) return null
-            p = n + 1
+            pos = (pos until end).firstOrNull { bytes[it].toInt() == 0 }?.plus(1) ?: return null
         }
-        return key to String(c.data, p, c.data.size - p, Charsets.UTF_8)
+        return pos
     }
 
     private fun textChunk(keyword: String, jsonText: String): ByteArray {
@@ -162,9 +188,4 @@ object PngCards {
         (b[p].toInt() and 0xFF shl 24) or (b[p + 1].toInt() and 0xFF shl 16) or (b[p + 2].toInt() and 0xFF shl 8) or (b[p + 3].toInt() and 0xFF)
 
     private fun int32(v: Int): ByteArray = byteArrayOf((v ushr 24).toByte(), (v ushr 16).toByte(), (v ushr 8).toByte(), v.toByte())
-
-    private fun ByteArray.indexOfFrom(value: Byte, from: Int): Int {
-        for (i in from until size) if (this[i] == value) return i
-        return -1
-    }
 }

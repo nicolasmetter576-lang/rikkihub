@@ -23,6 +23,11 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonPrimitive
 import me.rerere.rikkihub.R
+import me.rerere.rikkihub.AppScope
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import me.rerere.rikkihub.data.board.BoardCharacterPackBridge
 import me.rerere.rikkihub.data.board.BoardPresetRegistry
 import me.rerere.rikkihub.data.board.BundledBoardInfo
@@ -52,7 +57,9 @@ class CharacterVM(
     private val settingsStore: SettingsStore,
     private val boardRepository: BoardRepository,
     private val boardPresetRegistry: BoardPresetRegistry,
+    private val appScope: AppScope,
 ) : ViewModel() {
+    private val cardEdits = Mutex()
     val settings: StateFlow<Settings> = settingsStore.settingsFlow.stateIn(viewModelScope, SharingStarted.Eagerly, Settings.dummy())
 
     val persistentBoards: StateFlow<List<BoardEntity>> = boardRepository.observePersistentBoards()
@@ -77,11 +84,18 @@ class CharacterVM(
 
     fun dismissReport() { lastImport = null }
 
-    /** 一个角色（含卡）；角色库有任何变化就重读，删了是 null。 */
-    fun observe(id: Uuid): StateFlow<CharacterRecord?> = repository.observeSummaries()
-        .map { repository.get(id) }
+    fun observe(id: Uuid): Flow<Result<CharacterRecord?>> = repository.observeSummaries()
+        .map { rows -> rows.firstOrNull { it.id == id }?.revision }
         .distinctUntilChanged()
-        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+        .map { revision ->
+            try {
+                Result.success(revision?.let { repository.get(id) })
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+        }
 
     fun import(uri: Uri) {
         viewModelScope.launch {
@@ -110,15 +124,7 @@ class CharacterVM(
         try {
             stream.use { input ->
                 temp.outputStream().buffered(64 * 1024).use { out ->
-                    val buf = ByteArray(64 * 1024)
-                    var total = 0L
-                    while (true) {
-                        val n = input.read(buf)
-                        if (n < 0) break
-                        total += n
-                        if (total > MAX_IMPORT_BYTES) throw CardFormatException("The file is too large")
-                        out.write(buf, 0, n)
-                    }
+                    input.copyTo(out, 64 * 1024)
                 }
             }
             return temp to name
@@ -143,8 +149,8 @@ class CharacterVM(
     }
 
     fun update(id: Uuid, transform: (CharacterRecord) -> CharacterRecord) {
-        viewModelScope.launch {
-            runCatching { repository.update(id, transform = transform) }
+        appScope.launch {
+            runCatching { cardEdits.withLock { repository.update(id, transform = transform) } }
                 .onFailure { _messages.tryEmit(it.message ?: it.javaClass.simpleName) }
         }
     }
@@ -205,19 +211,23 @@ class CharacterVM(
     ) {
         viewModelScope.launch {
             try {
+                var partialBook = false
                 withContext(Dispatchers.IO) {
                     context.contentResolver.openOutputStream(uri)?.use { out ->
-                        service.exportTo(
-                            id = id,
-                            format = format,
-                            output = out,
-                            boardExportOption = boardExportOption,
-                            boardRepository = boardRepository,
-                            boardPresetRegistry = boardPresetRegistry,
-                        )
+                        cardEdits.withLock {
+                            service.exportTo(
+                                id = id,
+                                format = format,
+                                output = out,
+                                boardExportOption = boardExportOption,
+                                boardRepository = boardRepository,
+                                boardPresetRegistry = boardPresetRegistry,
+                                onBookReadFailure = { partialBook = true },
+                            )
+                        }
                     } ?: error("Cannot write the file")
                 }
-                _messages.tryEmit(context.getString(R.string.character_export_done))
+                _messages.tryEmit(context.getString(if (partialBook) R.string.tavern_partial_book else R.string.character_export_done))
             } catch (e: Exception) {
                 _messages.tryEmit(e.message ?: e.javaClass.simpleName)
             }

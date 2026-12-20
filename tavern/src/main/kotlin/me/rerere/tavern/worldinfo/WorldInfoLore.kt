@@ -100,7 +100,8 @@ internal fun WorldInfoBooks.resolveScanEntries(strategy: Int): List<ScanEntry> {
     val chatName = chat?.name?.takeIf { it.isNotEmpty() }
     val personaName = persona?.name?.takeIf { it.isNotEmpty() }
 
-    fun entriesOf(ref: WorldInfoBookRef): List<Pair<String, WorldInfoEntry>> = ref.book.entries.map { ref.name to it }
+    fun entriesOf(ref: WorldInfoBookRef): List<Pair<String, WorldInfoEntry>> =
+        ref.book.entries.mapNotNull { if (it.scriptBinding == null) ref.name to it else null }
 
     // getGlobalLore
     val globalLore = global.flatMap { entriesOf(it) }
