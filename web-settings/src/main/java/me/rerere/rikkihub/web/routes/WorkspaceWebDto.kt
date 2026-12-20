@@ -91,10 +91,8 @@ data class CreateWorkspaceRequest(
     val name: String? = null,
     /** 显式模式须与同时开启的旧模式位一致。 */
     val mode: String? = null,
-    val harnessMinimal: Boolean = false,
     val bookMode: Boolean = false,
-    /** "zh" / "en"; null = Chinese. */
-    val bookPromptLanguage: String? = null,
+    val harnessMinimal: Boolean = false,
     val remote: WorkspaceRemoteUpsertRequest? = null,
     /** "off" | "hybrid" | "only"; null = off. */
     val codemodeMode: String? = null,
@@ -120,7 +118,6 @@ data class WorkspaceModeChangePreflightRequest(
 data class WorkspaceModeChangePreflightResponse(
     val hasActiveModelExecution: Boolean,
     val hasActiveCliGeneration: Boolean,
-    val hasBookLocks: Boolean,
     val requiresConfirmation: Boolean,
     val reasons: List<String> = emptyList(),
     val currentMode: String = WorkspaceMode.NORMAL.id,
@@ -147,7 +144,6 @@ data class WorkspaceDto(
     val lastAccessAt: Long? = null,
     val toolApprovals: Map<String, Boolean> = emptyMap(),
     val mode: String = WorkspaceMode.NORMAL.id,
-    val harnessMinimal: Boolean = false,
     val exposeUpload: Boolean = true,
     val exposeSkills: Boolean = true,
     val exposeToolOutputs: Boolean = true,
@@ -160,8 +156,6 @@ data class WorkspaceDto(
     // 存储 JSON 损坏时为 null 且 toolEnablementCorrupt=true (fail-closed, UI 显示受限)
     val toolEnablement: Map<String, Boolean>? = null,
     val toolEnablementCorrupt: Boolean = false,
-    val bookMode: Boolean = false,
-    val bookPromptLanguage: String = "zh",
     val remoteEnabled: Boolean = false,
     val remote: WorkspaceRemoteWebDto? = null,
     val codemodeMode: String = CodemodeMode.OFF.id,
@@ -172,7 +166,6 @@ data class WorkspaceDto(
     val isolatedLinuxBytes: Long? = null,
     val hasOrphanIsolatedDir: Boolean = false,
     val freehand: Boolean = false,
-    val modeConflict: Boolean = false,
 )
 
 @Serializable
@@ -408,9 +401,7 @@ fun WorkspaceEntity.toDto(
     lastAccessAt = lastAccessAt,
     toolApprovals = toolApprovalOverrides(),
     mode = mode.id,
-    harnessMinimal = harnessMinimal,
     freehand = freehand,
-    modeConflict = hasConflictingModeFlags,
     exposeUpload = exposeUpload,
     exposeSkills = exposeSkills,
     exposeToolOutputs = exposeToolOutputs,
@@ -421,8 +412,6 @@ fun WorkspaceEntity.toDto(
     firstMessageFileSnapshotDepth = firstMessageFileSnapshotDepth,
     toolEnablement = WorkspaceToolEnablement.tryParse(toolEnablement),
     toolEnablementCorrupt = WorkspaceToolEnablement.tryParse(toolEnablement) == null,
-    bookMode = bookMode,
-    bookPromptLanguage = bookPromptLanguage,
     remoteEnabled = remoteEnabled,
     remote = remoteStatus?.toRemoteDto(),
     codemodeMode = resolvedCodemodeMode.id,

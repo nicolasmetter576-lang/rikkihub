@@ -84,6 +84,16 @@
   ]
  },
  {
+  "key": "tool.workspace_list_files.description",
+  "group": "02-工作区工具",
+  "title": "workspace_list_files · 说明"
+ },
+ {
+  "key": "tool.workspace_search.description",
+  "group": "02-工作区工具",
+  "title": "workspace_search · 说明"
+ },
+ {
   "key": "tool.workspace_read_file.description",
   "group": "02-工作区工具",
   "title": "workspace_read_file · 说明"
@@ -109,12 +119,7 @@
  {
   "key": "tool.bash.description",
   "group": "02-工作区工具",
-  "title": "bash · 说明（DeepSeek Harness 工作区）"
- },
- {
-  "key": "tool.str_replace_editor.description",
-  "group": "02-工作区工具",
-  "title": "str_replace_editor · 说明（DeepSeek Harness 工作区）"
+  "title": "bash · 说明（Freehand 工作区）"
  },
  {
   "key": "tool.subagent.description",
@@ -144,32 +149,9 @@
   ]
  },
  {
-  "key": "tool.harness_minimal_reminder.system_prompt",
-  "group": "02-工作区工具",
-  "title": "工作区提示（DeepSeek Harness）",
-  "vars": [
-   "workspace_name",
-   "cwd_line",
-   "extra_mounts",
-   "available_tools",
-   "rootfs_environment"
-  ]
- },
- {
   "key": "prompt.workspace_reminder_light",
   "group": "02-工作区工具",
   "title": "工作区提示（标准 · 无 Linux 轻量模式）",
-  "vars": [
-   "workspace_name",
-   "cwd_line",
-   "extra_mounts",
-   "available_tools"
-  ]
- },
- {
-  "key": "prompt.harness_minimal_reminder_light",
-  "group": "02-工作区工具",
-  "title": "工作区提示（DeepSeek Harness · 无 Linux 轻量模式）",
   "vars": [
    "workspace_name",
    "cwd_line",
@@ -400,126 +382,6 @@
    "parallel_specialists",
    "tool_prefix"
   ]
- },
- {
-  "key": "tool.book_zh.workspace_reminder.system_prompt",
-  "group": "08-作品模式",
-  "title": "作品工作区系统提示（本地）",
-  "vars": [
-   "workspace_name",
-   "cwd_line",
-   "extra_mounts",
-   "available_tools",
-   "rootfs_environment"
-  ]
- },
- {
-  "key": "tool.book_zh.book_contents.description",
-  "group": "08-作品模式",
-  "title": "book_contents · 说明"
- },
- {
-  "key": "tool.book_zh.book_read.description",
-  "group": "08-作品模式",
-  "title": "book_read · 说明"
- },
- {
-  "key": "tool.book_zh.book_search.description",
-  "group": "08-作品模式",
-  "title": "book_search · 说明"
- },
- {
-  "key": "tool.book_zh.book_update.description",
-  "group": "08-作品模式",
-  "title": "book_update · 说明"
- },
- {
-  "key": "tool.book_zh.workspace_read_file.description",
-  "group": "08-作品模式",
-  "title": "workspace_read_file · 作品模式说明（本地）"
- },
- {
-  "key": "tool.book_zh.workspace_write_file.description",
-  "group": "08-作品模式",
-  "title": "workspace_write_file · 作品模式说明（本地）"
- },
- {
-  "key": "tool.book_zh.workspace_edit_file.description",
-  "group": "08-作品模式",
-  "title": "workspace_edit_file · 作品模式说明（本地）"
- },
- {
-  "key": "tool.book_zh.workspace_shell.description",
-  "group": "08-作品模式",
-  "title": "workspace_shell · 作品模式说明（本地）",
-  "vars": [
-   "cwd_clause"
-  ]
- },
- {
-  "key": "tool.book_zh.subagent.description",
-  "group": "08-作品模式",
-  "title": "subagent · 作品模式说明（本地）"
- },
- {
-  "key": "tool.book_en.workspace_reminder.system_prompt",
-  "group": "08-作品模式",
-  "title": "作品工作区系统提示（本地）",
-  "vars": [
-   "workspace_name",
-   "cwd_line",
-   "extra_mounts",
-   "available_tools",
-   "rootfs_environment"
-  ]
- },
- {
-  "key": "tool.book_en.book_contents.description",
-  "group": "08-作品模式",
-  "title": "book_contents · 说明"
- },
- {
-  "key": "tool.book_en.book_read.description",
-  "group": "08-作品模式",
-  "title": "book_read · 说明"
- },
- {
-  "key": "tool.book_en.book_search.description",
-  "group": "08-作品模式",
-  "title": "book_search · 说明"
- },
- {
-  "key": "tool.book_en.book_update.description",
-  "group": "08-作品模式",
-  "title": "book_update · 说明"
- },
- {
-  "key": "tool.book_en.workspace_read_file.description",
-  "group": "08-作品模式",
-  "title": "workspace_read_file · 作品模式说明（本地）"
- },
- {
-  "key": "tool.book_en.workspace_write_file.description",
-  "group": "08-作品模式",
-  "title": "workspace_write_file · 作品模式说明（本地）"
- },
- {
-  "key": "tool.book_en.workspace_edit_file.description",
-  "group": "08-作品模式",
-  "title": "workspace_edit_file · 作品模式说明（本地）"
- },
- {
-  "key": "tool.book_en.workspace_shell.description",
-  "group": "08-作品模式",
-  "title": "workspace_shell · 作品模式说明（本地）",
-  "vars": [
-   "cwd_clause"
-  ]
- },
- {
-  "key": "tool.book_en.subagent.description",
-  "group": "08-作品模式",
-  "title": "subagent · 作品模式说明（本地）"
  },
  {
   "key": "result.e01",

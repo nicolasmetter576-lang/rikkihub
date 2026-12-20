@@ -67,6 +67,49 @@ class SshWorkspaceBackendTest {
     )
 
     @Test
+    fun `browsing the remote root includes directories past the first 500`() {
+        val names = (1..501).map { "dir" + it.toString().padStart(3, '0') }
+        names.forEach { server.rootDir.resolve(it).mkdir() }
+        val target = passwordTarget()
+        val result = pool.probeAndBrowse(target.config, target.secret, acceptNewHostKey = false, browsePath = "/")
+        assertEquals(names.size, result.directories.size)
+        assertEquals(names, result.directories.map { it.name })
+    }
+
+    @Test
+    fun `listed names with significant edge spaces never open or save their neighbors`() {
+        currentTarget = passwordTarget()
+        val area = WorkspaceStorageArea.FILES
+        val files = linkedMapOf("卷一.md" to "normal", "卷一.md " to "trailing", " 卷一.md" to "leading")
+        for ((name, text) in files) server.rootDir.resolve(name).writeText(text)
+        val entries = sshBackend.listFiles("ws1", "", area)
+        assertEquals(files.keys, entries.map { it.path }.toSet())
+        for (entry in entries) {
+            val name = entry.path
+            val snapshot = sshBackend.readTextSnapshot("ws1", name, area)
+            assertEquals(name, files.getValue(name), snapshot.content)
+            val out = ByteArrayOutputStream()
+            sshBackend.exportFile("ws1", name, area, out)
+            assertEquals(name, snapshot.content, out.toString(Charsets.UTF_8.name()))
+            sshBackend.writeTextWithRevision("ws1", name, "saved " + snapshot.content, snapshot.revision, null)
+        }
+        for ((name, text) in files) assertEquals(name, "saved $text", server.rootDir.resolve(name).readText())
+        assertEquals("saved normal", sshBackend.readTextSnapshot("ws1", "   卷一.md   ", area).content)
+        sshBackend.writeRootfsText("ws1", "/workspace/卷一.md ", "from tool", true, WorkspaceMountSelection(), false)
+        assertEquals("from tool", server.rootDir.resolve("卷一.md ").readText())
+        assertEquals("saved normal", server.rootDir.resolve("卷一.md").readText())
+    }
+
+    @Test
+    fun `streaming grep preserves trailing empty matches and CRLF line numbers`() {
+        currentTarget = passwordTarget()
+        server.rootDir.resolve("empty.md").createNewFile()
+        server.rootDir.resolve("text.md").writeText("a\r\n\r\nb\rc\n")
+        val hits = sshBackend.grep("ws1", "^$", regex = true)
+        assertEquals(listOf("empty.md" to 1, "text.md" to 2, "text.md" to 5), hits.map { it.path to it.line })
+    }
+
+    @Test
     fun `probe and browse verifies TOFU and rejects changed host key`() {
         File(server.rootDir, "projects/alpha").mkdirs()
         File(server.rootDir, "projects/beta").mkdirs()

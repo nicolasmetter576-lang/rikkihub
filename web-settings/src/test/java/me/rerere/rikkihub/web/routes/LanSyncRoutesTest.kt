@@ -67,7 +67,7 @@ class LanSyncRoutesTest {
         val context = object : android.content.ContextWrapper(null) {
             override fun getNoBackupFilesDir(): File = File(tmp.root, "nobackup")
         }
-        lanSync = LanSyncManager(context, dao, rig.dao, rig.manager, rig.history, rig.scope)
+        lanSync = LanSyncManager(context, dao, rig.dao, rig.manager, rig.scope)
         rig.dao.insert(
             WorkspaceEntity(id = "l", name = "Notes", root = "l", createdAt = 1, updatedAt = 1, shellStatus = WorkspaceShellStatus.DISABLED.name),
         )

@@ -41,8 +41,6 @@ import java.io.OutputStream
 import android.webkit.MimeTypeMap
 import me.rerere.rikkihub.data.ai.tools.BuiltinToolIds
 import me.rerere.rikkihub.data.ai.tools.WorkspaceToolEnablement
-import me.rerere.rikkihub.data.ai.tools.BookPromptLanguage
-import me.rerere.rikkihub.data.book.BookStore
 import me.rerere.rikkihub.data.db.entity.WorkspaceEntity
 import me.rerere.rikkihub.data.db.entity.WorkspaceMode
 import me.rerere.rikkihub.data.files.FileFolders
@@ -67,16 +65,9 @@ class WorkspaceDetailVM(
     private val rootfsInstallService: WorkspaceRootfsInstallService,
     private val envSetupService: WorkspaceEnvSetupService,
     private val context: Context,
-    private val bookHistory: me.rerere.rikkihub.data.book.history.BookHistory,
     private val remoteService: me.rerere.rikkihub.data.workspace.WorkspaceRemoteService,
     private val localConversion: me.rerere.rikkihub.data.workspace.WorkspaceLocalConversion,
 ) : ViewModel() {
-    /** 这些路径（含文件夹里的）有几个文件带定稿锁（作品工作区的 FILES 区；删除、移出前提示用）。 */
-    suspend fun lockedCount(paths: List<String>, area: WorkspaceStorageArea = WorkspaceStorageArea.FILES): Int {
-        if (area != WorkspaceStorageArea.FILES || !bookHistory.isBook(id)) return 0
-        val locked = bookHistory.locks(id).filterValues { !it.isEmpty }.keys
-        return locked.count { file -> paths.any { file == it || file.startsWith("$it/") } }
-    }
 
     private val _state = MutableStateFlow(WorkspaceDetailState())
     val state = _state.asStateFlow()
@@ -350,7 +341,6 @@ class WorkspaceDetailVM(
                 val nextTopology = workspace?.let { ws ->
                     WorkspaceBrowserTopology(
                         remoteEnabled = ws.remoteEnabled,
-                        bookMode = ws.bookMode,
                         host = status?.config?.host,
                         port = status?.config?.port,
                         username = status?.config?.username,
@@ -480,10 +470,7 @@ class WorkspaceDetailVM(
             if (refreshSeq.get() != seq || currentTopology != expectedTopology) return
             _state.update { state ->
                 if (state.area != area || state.path != path) return@update state
-                val visibleEntries = if (area == WorkspaceStorageArea.FILES && path.isBlank() &&
-                    (bookHistory.isBook(id) || state.workspace?.bookMode == true)
-                ) entries.filterNot { it.name == BookStore.BOOK_DIR } else entries
-                state.copy(entries = visibleEntries, loading = false)
+                state.copy(entries = entries, loading = false)
             }
         }.onFailure { error ->
             if (error is CancellationException) throw error
@@ -511,7 +498,7 @@ class WorkspaceDetailVM(
             }.onSuccess {
                 refresh()
             }.onFailure { error ->
-                _state.update { it.copy(error = me.rerere.rikkihub.ui.pages.extensions.workspace.book.lockAwareMessage(context, error)) }
+                _state.update { it.copy(error = error.message ?: error.javaClass.simpleName) }
             }
         }
     }
@@ -525,7 +512,7 @@ class WorkspaceDetailVM(
             }.onSuccess {
                 refresh()
             }.onFailure { error ->
-                _state.update { it.copy(error = me.rerere.rikkihub.ui.pages.extensions.workspace.book.lockAwareMessage(context, error)) }
+                _state.update { it.copy(error = error.message ?: error.javaClass.simpleName) }
             }
         }
     }
@@ -605,8 +592,6 @@ class WorkspaceDetailVM(
         targetWorkspaceId: String,
         destinationDir: String,
         mode: WorkspaceTransferMode,
-        /** 已确认“移出作品后定稿锁会解除”：带移出许可移动。 */
-        moveOut: Boolean = false,
     ) {
         val sameWorkspace = targetWorkspaceId == id
         val paths = entries
@@ -631,10 +616,7 @@ class WorkspaceDetailVM(
         transferJob = viewModelScope.launch {
             var message: Pair<String?, String?> = null to null
             try {
-                val permit = me.rerere.rikkihub.data.book.history.BookHistory.lockElement(
-                    me.rerere.rikkihub.data.book.history.BookLockContext(moveOut = moveOut),
-                )
-                val result = withContext(permit) { repository.transferFiles(id, paths, targetWorkspaceId, destinationDir, mode) { progress ->
+                val result = repository.transferFiles(id, paths, targetWorkspaceId, destinationDir, mode) { progress ->
                     finished = progress.itemIndex
                     _state.update {
                         it.copy(
@@ -645,7 +627,7 @@ class WorkspaceDetailVM(
                             ),
                         )
                     }
-                } }
+                }
                 message = transferResultMessage(result, mode, destination)
             } catch (error: CancellationException) {
                 withContext(NonCancellable) {
@@ -1133,6 +1115,7 @@ class WorkspaceDetailVM(
             return
         }
         val selected = preset ?: WorkspaceSubagentPreset(
+            capabilities = WorkspaceSubagentPresets.newRoleSources,
             key = if (saved.none { it.key == "preset" }) "preset" else
                 workspaceSubagentPresetCopyKey("preset", saved.map { it.key }.toSet()),
         )
@@ -1283,7 +1266,6 @@ class WorkspaceDetailVM(
     internal suspend fun modeChange(workspace: WorkspaceEntity, target: WorkspaceMode) = WorkspaceModeChange(
         source = workspace,
         target = target,
-        bookProtection = workspace.bookMode && target != WorkspaceMode.BOOK && bookHistory.locks(id).isNotEmpty(),
         generating = hasActiveModelExecution() || repository.runtimeGate.hasActiveCliGeneration(id),
         unconfirmed = repository.hasUnconfirmedFreehandCommand(id),
     )
@@ -1292,7 +1274,6 @@ class WorkspaceDetailVM(
         patchWorkspace { current ->
             val latest = modeChange(current, change.target)
             check(current == change.source &&
-                (!latest.bookProtection || change.bookProtection) &&
                 (!latest.generating || change.generating) &&
                 (!latest.unconfirmed || change.unconfirmed)
             ) { context.getString(R.string.workspace_mode_recheck) }
@@ -1306,14 +1287,6 @@ class WorkspaceDetailVM(
 
     fun setCodemodeApproval(policy: me.rerere.rikkihub.data.db.entity.CodemodeApprovalPolicy) {
         patchWorkspace { it.copy(codemodeApproval = policy.id) }
-    }
-
-    fun setBookMode(enabled: Boolean) {
-        patchWorkspace { if (enabled) it.withMode(WorkspaceMode.BOOK) else it.copy(bookMode = false) }
-    }
-
-    fun setBookPromptLanguage(language: BookPromptLanguage) {
-        patchWorkspace { it.copy(bookPromptLanguage = language.id) }
     }
 
     fun setShellCompatibilityMode(enabled: Boolean) {
@@ -1332,8 +1305,8 @@ class WorkspaceDetailVM(
     fun setToolApproval(toolName: String, needsApproval: Boolean) {
         patchWorkspace { workspace ->
             workspace.copy(
-                toolApprovals = JsonInstant.encodeToString(
-                    workspace.toolApprovalOverrides() + workspace.toolSettingPatch(toolName, needsApproval)
+                toolApprovals = WorkspaceToolEnablement.mergedJson(
+                    workspace.toolApprovals, workspace.toolSettingPatch(toolName, needsApproval),
                 )
             )
         }
@@ -1355,9 +1328,9 @@ class WorkspaceDetailVM(
         }
     }
 
-    /** 损坏配置修复: 显式把 tool_enablement 重置为 "{}" (全部启用), 需 UI 确认 */
+    /** 用户确认后恢复工具的默认启用状态。 */
     fun resetToolEnablement() {
-        patchWorkspace { it.copy(toolEnablement = WorkspaceToolEnablement.validatedJson(emptyMap())) }
+        patchWorkspace { it.copy(toolEnablement = WorkspaceToolEnablement.validatedJson(emptyMap(), it.toolEnablement)) }
     }
 
     fun refreshEnvStatus() {
@@ -1558,11 +1531,10 @@ data class WorkspaceExtractionState(
 internal data class WorkspaceModeChange(
     val source: WorkspaceEntity,
     val target: WorkspaceMode,
-    val bookProtection: Boolean,
     val generating: Boolean,
     val unconfirmed: Boolean,
 ) {
-    val needsConfirmation get() = bookProtection || generating || unconfirmed
+    val needsConfirmation get() = generating || unconfirmed
 }
 
 internal fun WorkspaceEntity.toolSettingPatch(tool: String, enabled: Boolean): Map<String, Boolean> =
@@ -1586,7 +1558,6 @@ sealed interface WorkspaceTerminalEntry {
 
 internal data class WorkspaceBrowserTopology(
     val remoteEnabled: Boolean,
-    val bookMode: Boolean,
     val host: String? = null,
     val port: Int? = null,
     val username: String? = null,
@@ -1626,13 +1597,6 @@ internal fun resolveWorkspaceBrowserUpdate(
         (previousTopology.linuxRuntimeId != nextTopology.linuxRuntimeId || previousTopology.shellReady != nextTopology.shellReady)
     ) {
         return WorkspaceBrowserRefreshAction.RESET_TO_FILES_ROOT
-    }
-    if (previousTopology.bookMode != nextTopology.bookMode) {
-        return if (currentPath == BookStore.BOOK_DIR || currentPath.startsWith("${BookStore.BOOK_DIR}/")) {
-            WorkspaceBrowserRefreshAction.RESET_TO_FILES_ROOT
-        } else {
-            WorkspaceBrowserRefreshAction.REFRESH_IN_PLACE
-        }
     }
     if (nextTopology.remoteEnabled && previousTopology.configUpdatedAt != nextTopology.configUpdatedAt) {
         return WorkspaceBrowserRefreshAction.REFRESH_IN_PLACE

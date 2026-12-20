@@ -128,7 +128,9 @@ interface WorkspaceBackend {
 
     fun rootfsFileSize(root: String, path: String, mounts: WorkspaceMountSelection): Long
     fun exportRootfsFile(root: String, path: String, outputStream: OutputStream, mounts: WorkspaceMountSelection)
-    fun openRootfsFileBounded(root: String, path: String, maxBytes: Long, mounts: WorkspaceMountSelection): InputStream
+    fun <T> readRootfsFileBounded(
+        root: String, path: String, maxBytes: Long, mounts: WorkspaceMountSelection, read: (InputStream) -> T,
+    ): T
     fun rootfsStat(root: String, path: String, mounts: WorkspaceMountSelection): WorkspacePathInfo
     /** Host file behind a guest path, for backends whose files live on this device; null when there is none. */
     fun resolveRootfsFile(root: String, path: String, mounts: WorkspaceMountSelection): java.io.File? = null

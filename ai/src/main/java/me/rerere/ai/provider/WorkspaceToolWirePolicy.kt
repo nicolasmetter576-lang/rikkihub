@@ -4,6 +4,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import me.rerere.ai.provider.providers.devin.DevinTool
@@ -56,7 +57,8 @@ data class WorkspaceToolWirePolicy(
     val viewFingerprint: String? = null,
     /** Local request-build provenance for cache replay; never part of provider wire. */
     val toolOverridesFingerprint: String? = null,
-    val allowedSingleClientTool: String? = null,
+    val freehandCommandName: String? = null,
+    val freehandToolNames: Set<String>? = null,
 ) {
 
     // ============================ 通用收口 ============================
@@ -98,7 +100,7 @@ data class WorkspaceToolWirePolicy(
      * 定，这里只看名字）。
      */
     fun enforceChatCompletionsBody(body: JsonObject) {
-        enforceSingleTool(body, PROTOCOL_CHAT_COMPLETIONS)
+        enforceFreehandTools(body, PROTOCOL_CHAT_COMPLETIONS)
         val names = LinkedHashSet<String>()
         collectOpenAiToolEntryNames(body["tools"], names)
         collectOpenAiToolChoiceNames(body["tool_choice"], names)
@@ -117,7 +119,7 @@ data class WorkspaceToolWirePolicy(
      * image_generation 等 server 条目与其 allowed_tools 字符串列表不采集。
      */
     fun enforceResponsesApiBody(body: JsonObject) {
-        enforceSingleTool(body, PROTOCOL_RESPONSES_API)
+        enforceFreehandTools(body, PROTOCOL_RESPONSES_API)
         val names = LinkedHashSet<String>()
         collectOpenAiToolEntryNames(body["tools"], names)
         collectOpenAiToolChoiceNames(body["tool_choice"], names)
@@ -132,7 +134,7 @@ data class WorkspaceToolWirePolicy(
      * 覆盖被 disguise/自定义体加回的名字。
      */
     fun enforceClaudeMessagesBody(body: JsonObject) {
-        enforceSingleTool(body, PROTOCOL_CLAUDE_MESSAGES)
+        enforceFreehandTools(body, PROTOCOL_CLAUDE_MESSAGES)
         val names = LinkedHashSet<String>()
         (body["tools"] as? JsonArray)?.forEach { entry ->
             val obj = entry as? JsonObject ?: return@forEach
@@ -162,7 +164,7 @@ data class WorkspaceToolWirePolicy(
      * 一律不展开采集。
      */
     fun enforceGoogleGenerateContentBody(body: JsonObject) {
-        enforceSingleTool(body, PROTOCOL_GOOGLE_GENERATE_CONTENT)
+        enforceFreehandTools(body, PROTOCOL_GOOGLE_GENERATE_CONTENT)
         val names = LinkedHashSet<String>()
         (body["tools"] as? JsonArray)?.forEach { entry ->
             val obj = entry as? JsonObject ?: return@forEach
@@ -182,7 +184,7 @@ data class WorkspaceToolWirePolicy(
      * Only the named function selector is client identity; server/history/schema
      * literals (including generateContent's unrelated toolConfig) are not scanned. */
     fun enforceGoogleInteractionsBody(body: JsonObject) {
-        enforceSingleTool(body, "google_interactions")
+        enforceFreehandTools(body, "google_interactions")
         val names = LinkedHashSet<String>()
         (body["tools"] as? JsonArray)?.forEach { entry ->
             val tool = entry as? JsonObject ?: return@forEach
@@ -198,62 +200,90 @@ data class WorkspaceToolWirePolicy(
      * `DevinTool.name` 全部是本轮下发的客户端工具名，直接精确比对。
      */
     fun enforceDevinChatTools(tools: List<DevinTool>) {
-        allowedSingleClientTool?.let { expected ->
-            if (tools.singleOrNull()?.name != expected) conflict(PROTOCOL_DEVIN_GET_CHAT_MESSAGE, "tools")
+        val names = tools.map { it.name }
+        expectedFreehandTools()?.let { expected ->
+            if (names.size != expected.size || names.toSet() != expected) conflict(PROTOCOL_DEVIN_GET_CHAT_MESSAGE, "tools")
         }
-        enforceToolNames(tools.map { it.name }, PROTOCOL_DEVIN_GET_CHAT_MESSAGE)
+        enforceToolNames(names, PROTOCOL_DEVIN_GET_CHAT_MESSAGE)
     }
+
+    private fun expectedFreehandTools() = freehandToolNames ?: freehandCommandName?.let { setOf(it) }
 
     private fun conflict(protocol: String, field: String): Nothing =
         throw WorkspaceToolPolicyConflictException(
-            emptySet(), protocol, "Freehand [$protocol] 请求字段 $field 冲突，仅允许 $allowedSingleClientTool，且须允许直接回答。",
+            emptySet(), protocol, "Freehand [$protocol] 请求字段 $field 与本轮可用工具冲突，须允许直接回答。",
         )
 
-    private fun enforceSingleTool(body: JsonObject, protocol: String) {
-        val expected = allowedSingleClientTool ?: return
-        val entry = (body["tools"] as? JsonArray)?.singleOrNull() as? JsonObject ?: conflict(protocol, "tools")
-        val function = when (protocol) {
-            PROTOCOL_CHAT_COMPLETIONS -> (entry["function"] as? JsonObject)
-                ?.takeIf { entry.stringField("type") == "function" }
-            PROTOCOL_GOOGLE_GENERATE_CONTENT -> (entry["functionDeclarations"] as? JsonArray)
-                ?.takeIf { entry.size == 1 }?.singleOrNull() as? JsonObject
-            PROTOCOL_CLAUDE_MESSAGES -> entry.takeIf { it.stringField("type") in setOf(null, "custom") }
-            else -> entry.takeIf { it.stringField("type") == "function" }
+    private fun enforceFreehandTools(body: JsonObject, protocol: String) {
+        val expected = expectedFreehandTools() ?: return
+        val entries = when (val declared = body["tools"]) {
+            null, JsonNull -> emptyList()
+            is JsonArray -> declared
+            else -> conflict(protocol, "tools")
         }
-        if (function?.stringField("name") != expected) conflict(protocol, "tools")
-        val schema = (function["parameters"] ?: function["input_schema"] ?: function["parametersJsonSchema"]) as? JsonObject
-        if (schema != null) {
-            val properties = schema["properties"] as? JsonObject
-            val timeout = properties?.get("timeout_s") as? JsonObject
-            if (properties?.keys != setOf("command", "timeout_s") ||
-                (properties["command"] as? JsonObject)?.stringField("type")?.lowercase() != "string" ||
-                timeout?.stringField("type")?.lowercase() != "integer" ||
-                timeout["minimum"] != JsonPrimitive(1) || timeout["maximum"] != JsonPrimitive(86400) ||
-                schema["required"] != JsonArray(listOf(JsonPrimitive("command"))) ||
-                schema["additionalProperties"] == JsonPrimitive(true)
-            ) conflict(protocol, "tools.parameters")
+        val functions = entries.flatMap { element ->
+            val entry = element as? JsonObject ?: conflict(protocol, "tools")
+            when (protocol) {
+                PROTOCOL_CHAT_COMPLETIONS -> listOfNotNull((entry["function"] as? JsonObject)
+                    ?.takeIf { entry.stringField("type") == "function" })
+                PROTOCOL_GOOGLE_GENERATE_CONTENT -> {
+                    val declarations = entry["functionDeclarations"] ?: entry["function_declarations"]
+                    if (entry.keys.any { it in setOf("googleSearch", "google_search", "codeExecution", "code_execution", "urlContext", "url_context", "googleSearchRetrieval", "computerUse", "retrieval") }) conflict(protocol, "tools")
+                    (declarations as? JsonArray)?.map { it as? JsonObject ?: conflict(protocol, "tools") }.orEmpty()
+                }
+                PROTOCOL_CLAUDE_MESSAGES -> listOfNotNull(entry.takeIf { it.stringField("type") in setOf(null, "custom") })
+                else -> listOfNotNull(entry.takeIf { it.stringField("type") == "function" })
+            }.ifEmpty { conflict(protocol, "tools") }
         }
-        for (field in listOf("functions", "function_call", "mcp_servers", "web_search_options")) {
-            if (field in body) conflict(protocol, field)
+        if (functions.size != expected.size || functions.map { it.stringField("name") }.toSet() != expected) {
+            conflict(protocol, "tools")
+        }
+        val function = functions.firstOrNull { it.stringField("name") == freehandCommandName }
+        if (function != null) {
+            val schema = (function["parameters"] ?: function["input_schema"] ?: function["parametersJsonSchema"]) as? JsonObject
+            if (schema != null) {
+                val properties = schema["properties"] as? JsonObject
+                val timeout = properties?.get("timeout_s") as? JsonObject
+                if (properties?.keys != setOf("command", "timeout_s") ||
+                    (properties["command"] as? JsonObject)?.stringField("type")?.lowercase() != "string" ||
+                    timeout?.stringField("type")?.lowercase() != "integer" ||
+                    timeout["minimum"] != JsonPrimitive(1) || timeout["maximum"] != JsonPrimitive(86400) ||
+                    schema["required"] != JsonArray(listOf(JsonPrimitive("command"))) ||
+                    schema["additionalProperties"] == JsonPrimitive(true)
+                ) conflict(protocol, "tools.parameters")
+            }
         }
         fun checkChoice(value: JsonElement?, field: String) {
-            if (value == null) return
+            if (value == null || value is JsonNull) return
             val mode = when (value) {
                 is JsonPrimitive -> value.contentOrNull
                 is JsonObject -> value.stringField("type").takeUnless { "name" in value || "function" in value }
                 else -> null
             }
+            if (expected.isEmpty() && mode.equals("none", ignoreCase = true)) return
             if (!mode.equals("auto", ignoreCase = true)) conflict(protocol, field)
         }
-        checkChoice(body["tool_choice"], "tool_choice")
-        checkChoice((body["generation_config"] as? JsonObject)?.get("tool_choice"), "generation_config.tool_choice")
+        if (protocol == PROTOCOL_CHAT_COMPLETIONS) {
+            if ((body["functions"] as? JsonArray)?.isNotEmpty() == true) conflict(protocol, "functions")
+            checkChoice(body["function_call"], "function_call")
+            if (body["web_search_options"] is JsonObject) conflict(protocol, "web_search_options")
+        }
+        if (protocol == PROTOCOL_CLAUDE_MESSAGES && (body["mcp_servers"] as? JsonArray)?.isNotEmpty() == true) {
+            conflict(protocol, "mcp_servers")
+        }
+        if (protocol == "google_interactions") {
+            checkChoice((body["generation_config"] as? JsonObject)?.get("tool_choice"), "generation_config.tool_choice")
+        } else if (protocol != PROTOCOL_GOOGLE_GENERATE_CONTENT) {
+            checkChoice(body["tool_choice"], "tool_choice")
+        }
+        if (protocol != PROTOCOL_GOOGLE_GENERATE_CONTENT) return
         for (key in listOf("toolConfig", "tool_config")) {
             val config = body[key] as? JsonObject ?: continue
             for (field in listOf("functionCallingConfig", "function_calling_config")) {
                 val calling = config[field] as? JsonObject ?: continue
                 checkChoice(calling["mode"], "$key.$field.mode")
                 val names = calling["allowedFunctionNames"] ?: calling["allowed_function_names"]
-                if (names != null && names != JsonArray(listOf(JsonPrimitive(expected)))) {
+                if (names is JsonArray && names.any { (it as? JsonPrimitive)?.contentOrNull !in expected }) {
                     conflict(protocol, "$key.$field.allowedFunctionNames")
                 }
             }

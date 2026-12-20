@@ -31,6 +31,7 @@ import me.rerere.rikkihub.data.vault.VaultEntry
 import me.rerere.rikkihub.ui.pages.vault.statusLabel
 import me.rerere.rikkihub.utils.JsonInstant
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.Screen
@@ -67,7 +68,7 @@ internal fun Context.workChatTitle(title: String, createdAt: Instant): String =
     title.ifBlank { getString(R.string.favorite_page_untitled_conversation) + " · " + createdAt.toLocalDateTime() }
 
 private val WorkTask.needsAttention: Boolean
-    get() = awaitingApproval || questionId != null && status == WorkStatus.SLEEPING ||
+    get() = awaitingApproval || error == "WAITING_TOOL" || questionId != null ||
         status == WorkStatus.INTERRUPTED || status == WorkStatus.UNKNOWN
 
 @Composable
@@ -81,7 +82,9 @@ private fun hasPending(work: WorkCoordinator): Boolean {
         vault.state.map { it.attentionCount > 0 }.distinctUntilChanged()
     }.collectAsStateWithLifecycle(false)
     val active by remember(work) {
-        work.ledger.observeActive().map { rows -> rows.any { it.needsAttention } }.distinctUntilChanged()
+        combine(work.ledger.observeActive(), work.ledger.observeDeferred()) { rows, deferred ->
+            rows.any { it.needsAttention && it.id !in deferred }
+        }.distinctUntilChanged()
     }.collectAsStateWithLifecycle(false)
     return requests || transfers || active
 }

@@ -55,7 +55,6 @@ data class AgyGuardConfig(
     val blockWebSearchOverride: Boolean = false,
     val customAllowedTools: List<String> = emptyList(),
     val allowBoundaries: AgyGuardAllowBoundaries = AgyGuardAllowBoundaries(),
-    val enforceBookLocksInHook: Boolean = true,
     val enableSessionStartOverride: Boolean = true,
     val customPostOverrideText: String = "",
     val subagentWhitelistEnabled: Boolean = true,

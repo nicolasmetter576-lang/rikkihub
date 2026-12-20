@@ -61,6 +61,7 @@ import me.rerere.rikkihub.ui.context.LocalToaster
 import me.rerere.rikkihub.ui.pages.memory.MemoryEmptyState
 import me.rerere.rikkihub.ui.pages.memory.MemoryFileListContent
 import me.rerere.rikkihub.ui.pages.memory.MemoryMigrationDialog
+import me.rerere.rikkihub.ui.components.ai.WorkerSourceAccess
 import me.rerere.rikkihub.ui.theme.AppSpacing
 import org.koin.androidx.compose.koinViewModel
 import org.koin.core.parameter.parametersOf
@@ -504,6 +505,7 @@ private fun MemorySettingsTab(
             )
         }
 
+        WorkerSourceAccess(assistant.id) { it.startsWith("memory_") }
         CardGroup {
             switchItem(
                 checked = assistant.enableTimeReminder,

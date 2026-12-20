@@ -25,7 +25,7 @@ class BuiltinSkillsCapabilitiesTest {
     @get:Rule val temporary = TemporaryFolder()
     private val allToolsOff = "{\"workspace_read_file\":false,\"workspace_write_file\":false,\"workspace_edit_file\":false,\"workspace_shell\":false,\"bash\":false,\"str_replace_editor\":false,\"subagent\":false}"
 
-    @Test fun `repository paired mount table feeds parent and child snapshots in normal and minimal modes`() = runBlocking {
+    @Test fun `repository paired mount table feeds parent and child snapshots in standard mode`() = runBlocking {
         // Only the /skills switch varies; the WorkspaceManager bind table is fixed.
         var row = WorkspaceEntity("w", "test", "root", WorkspaceShellStatus.READY.name, 0, 0, toolEnablement = allToolsOff,
             exposeUpload = false, exposeToolOutputs = false)
@@ -42,8 +42,8 @@ class BuiltinSkillsCapabilitiesTest {
         val settings = unsafeType.getMethod("allocateInstance", Class::class.java)
             .invoke(unsafe, SettingsStore::class.java) as SettingsStore
         val repository = WorkspaceRepository(dao, LocalWorkspaceBackend(manager, RootfsInstaller(manager), java.io.File("/nonexistent-native"), null), settings, WorkspaceRuntimeGate())
-        for (minimal in listOf(false, true)) for (exposed in listOf(false, true)) {
-            row = row.copy(harnessMinimal = minimal, exposeSkills = exposed)
+        for (exposed in listOf(false, true)) {
+            row = row.copy(exposeSkills = exposed)
             val targets = repository.executionMountTargets(row.id)
             assertEquals(if (exposed) setOf("/skills", "/builtin_skills") else emptySet<String>(), targets)
             val parent = createWorkspaceToolSnapshot(
@@ -52,7 +52,7 @@ class BuiltinSkillsCapabilitiesTest {
             )
             val child = withWorkspaceSubagentTools(
                 row.id, repository, cwd = "/workspace/project", filesScope = null,
-                persistentBashSessionManager = null, bookStore = null, runner = null,
+                runner = null,
                 texts = PromptTexts.ORIGINAL_EN, preset = null, loadWorkspace = { row },
             ) { snapshot -> snapshot() }
             for (slice in listOf(parent, child)) {

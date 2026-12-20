@@ -17,6 +17,9 @@ import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.db.entity.WorkspaceEntity
 import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.data.model.Conversation
+import me.rerere.rikkihub.data.model.CollaborationConfig
+import me.rerere.rikkihub.data.model.CollaborationMode
+import me.rerere.rikkihub.data.model.resolveCollaboration
 import me.rerere.rikkihub.service.resolveInitialCliSession
 import me.rerere.rikkihub.ui.floating.resolveSendBlockedReason
 import org.junit.Assert.assertEquals
@@ -115,6 +118,62 @@ class AgyBatch2Test {
     }
 
     @Test
+    fun localRoleRequiringApprovalMovesToTheManagedPathWithoutRestoringExcludedTools() {
+        val id = Uuid.random()
+        val worker = WorkspaceSubagentPreset(key = "review", name = "Reviewer", description = "Check", systemPrompt = "Review")
+        val ws = WorkspaceEntity(id.toString(), "local", "root", createdAt = 1L, updatedAt = 1L,
+            toolApprovals = """{"workspace_read_file":true,"subagent":true}""",
+            toolEnablement = """{"workspace_write_file":false,"workspace_shell":false}""",
+            subagentPresets = WorkspaceSubagentPresets.encode(listOf(worker)))
+        val host = tempFolder.newFolder("agent-approval")
+        File(host, "source.md").writeText("original")
+        val store = AgyProfileStore(tempFolder.root)
+        val session = ConversationCliSession(agentId = CliAgent.AGY, profileMode = AgyProfileMode.NATIVE_ALIGNED)
+        val owner = Assistant(workspaceId = id)
+        fun plan(guard: AgyGuardConfig = AgyGuardConfig(), disabled: Set<String> = emptySet()) =
+            store.managedLocalRoles(ws, session, owner, host, null, null, guard, disabled, emptySet())
+        assertTrue(AgyProfileStore.projectWorkspaceSubagentPresets(ws, AgyProfileStore.ALL_AGY_BUILTIN_TOOLS).isEmpty())
+        val active = requireNotNull(plan())
+        assertTrue(active.confirmDispatch)
+        assertEquals(setOf(worker.id), active.roleIds)
+        assertEquals(setOf("workspace_read_file", "workspace_list_files", "workspace_search", "workspace_edit_file"), active.actions)
+        active.checkAction("workspace_read_file", buildJsonObject { put("path", "/workspace/source.md") })
+        assertTrue(runCatching { active.checkAction("workspace_write_file", buildJsonObject {}) }.isFailure)
+        assertTrue(runCatching { active.checkAction("workspace_read_file", buildJsonObject { put("path", "/.rikkihub-agy/profile") }) }.isFailure)
+        val excluded = requireNotNull(plan(disabled = setOf("read_file")))
+        assertEquals(setOf("workspace_edit_file"), excluded.actions)
+        assertNull(plan(disabled = setOf("invoke_subagent")))
+        assertNull(plan(AgyGuardConfig(enabled = false)))
+        assertNull(plan(AgyGuardConfig(subagentWhitelistEnabled = false)))
+        assertNull(plan(AgyGuardConfig(customAllowedSubagents = listOf("review"))))
+    }
+
+    @Test
+    fun nativeProjectionUsesEffectiveRecipientsAndIgnoresFollowPreferences() {
+        val worker = WorkspaceSubagentPreset(key = "editor", name = "Editor", description = "Review prose", systemPrompt = "Review.")
+        val workspaceId = Uuid.random()
+        val workspace = WorkspaceEntity(
+            workspaceId.toString(), "local", "local", createdAt = 1L, updatedAt = 1L,
+            subagentPresets = WorkspaceSubagentPresets.encode(listOf(worker)),
+        )
+        val owner = Assistant(workspaceId = workspaceId, collaboration = CollaborationConfig(mode = CollaborationMode.TRINE))
+        val chat = Conversation(
+            assistantId = owner.id, messageNodes = emptyList(),
+            collaborationOverride = CollaborationConfig(autoFollow = false, instructions = "Brief",
+                overrideFields = setOf("autoFollow", "instructions")),
+        )
+        fun projected(assistant: Assistant) = AgyProfileStore.nativeWorkspaceSubagents(
+            chat, assistant, workspace, AgyGuardConfig(), chat.resolveCollaboration(assistant, null),
+        )
+        assertTrue(projected(owner).isEmpty())
+        val solo = owner.copy(collaboration = CollaborationConfig(mode = CollaborationMode.SOLO))
+        assertEquals(listOf(worker.id), projected(solo).map { it.presetId })
+        val disabled = solo.copy(collaboration = CollaborationConfig(enabledSpecialistIds = emptySet()))
+        assertTrue(projected(disabled).isEmpty())
+        assertEquals(solo.collaboration!!.executionSettings(), chat.resolveCollaboration(solo, null).executionSettings())
+    }
+
+    @Test
     fun `projectWorkspaceSubagentPresets excludes invoke_subagent and respects workspace agent collisions`() {
         val presetsJson = WorkspaceSubagentPresets.encode(
             listOf(
@@ -148,8 +207,9 @@ class AgyBatch2Test {
                 WorkspaceSubagentPreset(
                     key = "controlled",
                     name = "Controlled",
-                    description = "Uses role-specific permissions",
-                    systemPrompt = "Do not inherit workspace tools.",
+                    description = "Needs a board",
+                    systemPrompt = "Update the assigned board.",
+                    capabilities = setOf(me.rerere.rikkihub.data.ai.tools.SpecialistCapability.BOARD),
                 ),
             ),
         )
@@ -159,7 +219,6 @@ class AgyBatch2Test {
             root = "ws-sub",
             createdAt = 1L,
             updatedAt = 1L,
-            bookMode = true,
             subagentPresets = presetsJson,
             toolEnablement = """{"workspace_write_file":false,"workspace_shell":false}""",
         )

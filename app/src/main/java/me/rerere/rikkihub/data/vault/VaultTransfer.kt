@@ -85,7 +85,8 @@ internal class VaultTransfer(private val vault: WorkVault) {
     private suspend fun identity(workspace: WorkspaceEntity): String {
         val endpoint = if (workspace.remoteEnabled) checkNotNull(ws.remoteSubagentTarget(workspace.id)) else null
         return digest(listOf(
-            workspace.id, workspace.root, workspace.createdAt, workspace.mode,
+            workspace.id, workspace.root, workspace.createdAt,
+            workspace.previousMode?.takeIf { workspace.mode == WorkspaceMode.NORMAL && it in setOf("BOOK", "HARNESS_MINIMAL") } ?: workspace.mode,
             endpoint?.host, endpoint?.port, endpoint?.username, endpoint?.remotePath, endpoint?.trustedFingerprint,
         ).joinToString("\u0000").toByteArray())
     }
@@ -126,7 +127,7 @@ internal class VaultTransfer(private val vault: WorkVault) {
             require(dir.canonicalFile == dir)
             local.list(root, path).filterNot { Files.isSymbolicLink(File(dir, it.name).toPath()) }
         }
-        files.filterNot { it.name.equals(".book", true) }
+        files
     }
 
     private suspend fun stat(id: String, path: String): WorkspaceFileEntry? {
@@ -142,7 +143,7 @@ internal class VaultTransfer(private val vault: WorkVault) {
 
     private suspend fun delete(w: WorkspaceEntity, path: String, hash: String) {
         validate(path)
-        if (!w.remoteEnabled || w.bookMode) {
+        if (!w.remoteEnabled) {
             ws.withFilesRoot(w.id) { root -> local.deleteMatchingFile(root, path, hash) }
         } else ssh.deleteMatchingFile(w.root, path, hash)
     }
@@ -165,7 +166,7 @@ internal class VaultTransfer(private val vault: WorkVault) {
             }
         }
         input.use {
-            if (!w.remoteEnabled || w.bookMode) {
+            if (!w.remoteEnabled) {
                 ws.withFilesRoot(w.id) { root ->
                     local.publishFile(root, path, input, expected, version.hash)
                 }
@@ -255,7 +256,7 @@ internal class VaultTransfer(private val vault: WorkVault) {
         workspace: String, path: String, entry: VaultEntry, version: VaultVersion, checkRights: () -> Unit,
     ) = access(workspace) { w ->
         validate(path)
-        require(w.mode != WorkspaceMode.HARNESS_MINIMAL && w.mode != WorkspaceMode.FREEHAND &&
+        require(w.mode != WorkspaceMode.FREEHAND &&
             w.isToolEnabled(BuiltinToolIds.WORKSPACE_WRITE_FILE))
         require(stat(w.id, path) == null) { "Target exists. Project from the library to resolve it." }
         checkRights()

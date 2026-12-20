@@ -33,13 +33,11 @@ class WorkspaceRequestCapabilitiesTest {
 
 
     private fun caps(
-        harnessMinimal: Boolean = false,
         tools: Map<String, String>,
         mounts: Set<String> = setOf("/skills", "/upload", "/tool_outputs", "/subagent_runs"),
     ) = WorkspaceRequestCapabilities(
         workspaceId = "w1",
         workspaceName = "ws",
-        harnessMinimal = harnessMinimal,
         availableToolNames = tools,
         exposedTargets = mounts,
         policyEpoch = 7L,
@@ -51,12 +49,6 @@ class WorkspaceRequestCapabilitiesTest {
         BuiltinToolIds.WORKSPACE_WRITE_FILE to "workspace_write_file",
         BuiltinToolIds.WORKSPACE_EDIT_FILE to "workspace_edit_file",
         BuiltinToolIds.WORKSPACE_SHELL to "workspace_shell",
-        BuiltinToolIds.SUBAGENT to "subagent",
-    )
-
-    private val minimalAllOn = mapOf(
-        BuiltinToolIds.BASH to "bash",
-        BuiltinToolIds.STR_REPLACE_EDITOR to "str_replace_editor",
         BuiltinToolIds.SUBAGENT to "subagent",
     )
 
@@ -74,7 +66,7 @@ class WorkspaceRequestCapabilitiesTest {
         assertFalse(block.contains("Prefer"))
 
         val prompt = workspaceReminderPrompt(
-            workspaceName = "ws", harnessMinimal = false,
+            workspaceName = "ws",
             exposedTargets = caps(tools = emptyMap()).exposedTargets,
             cwd = null, overrides = emptyMap(),
             capabilities = caps(tools = emptyMap()),
@@ -88,18 +80,6 @@ class WorkspaceRequestCapabilitiesTest {
         assertTrue(prompt.contains("`/upload`"))
     }
 
-    @Test
-    fun `all tools off in minimal mode keeps do-not-call line and lists nothing`() {
-        val prompt = workspaceReminderPrompt(
-            workspaceName = "ws", harnessMinimal = true,
-            exposedTargets = emptySet(), cwd = null, overrides = emptyMap(),
-            capabilities = caps(harnessMinimal = true, tools = emptyMap()),
-        )
-        assertTrue(prompt.contains("Do not call `workspace_read_file`"))
-        assertFalse(prompt.contains("`bash`"))
-        assertFalse(prompt.contains("`str_replace_editor`"))
-        assertTrue(prompt.contains("unavailable"))
-    }
 
     // ---------- partial enablement ----------
 
@@ -122,23 +102,12 @@ class WorkspaceRequestCapabilitiesTest {
         assertFalse(block.contains("workspace_edit_file"))
     }
 
-    @Test
-    fun `minimal partial enablement with editor only prefers editor`() {
-        val c = caps(
-            harnessMinimal = true,
-            tools = mapOf(BuiltinToolIds.STR_REPLACE_EDITOR to "my_editor"),
-        )
-        val block = availableWorkspaceToolsBlock(c)
-        assertTrue(block.contains("`my_editor`"))
-        assertFalse(block.contains("`bash`"))
-        assertTrue(block.contains("Prefer `my_editor`"))
-    }
 
     // ---------- caps==null legacy path ----------
 
     @Test
     fun `null capabilities reproduces the legacy fixed block verbatim`() {
-        val normal = availableWorkspaceToolsBlock(null, harnessMinimalFallback = false)
+        val normal = availableWorkspaceToolsBlock(null)
         assertTrue(normal.contains("`workspace_read_file`: read file contents."))
         assertTrue(normal.contains("`workspace_write_file` / `workspace_edit_file`"))
         assertTrue(normal.contains("`workspace_shell`: run shell commands"))
@@ -146,14 +115,9 @@ class WorkspaceRequestCapabilitiesTest {
         assertTrue(normal.contains("Prefer `workspace_shell`"))
         assertTrue(normal.contains("prefer `workspace_edit_file` for targeted edits"))
 
-        val minimal = availableWorkspaceToolsBlock(null, harnessMinimalFallback = true)
-        assertTrue(minimal.contains("`bash`: a persistent bash shell"))
-        assertTrue(minimal.contains("`str_replace_editor`: view, create"))
-        assertTrue(minimal.contains("prefer `str_replace_editor` with `str_replace`"))
-
         // 旧路径挂载文案逐字保留（无回读弱化措辞）
         val prompt = workspaceReminderPrompt(
-            workspaceName = "ws", harnessMinimal = false,
+            workspaceName = "ws",
             exposedTargets = setOf("/skills", "/upload", "/tool_outputs"),
             cwd = "/workspace", overrides = emptyMap(), capabilities = null,
         )
@@ -206,8 +170,6 @@ class WorkspaceRequestCapabilitiesTest {
         // shell 族优先于查看族
         val both = caps(tools = normalAllOn)
         assertEquals(BuiltinToolIds.WORKSPACE_SHELL, both.readbackStableId)
-        val minimalBoth = caps(harnessMinimal = true, tools = minimalAllOn)
-        assertEquals(BuiltinToolIds.BASH, minimalBoth.readbackStableId)
     }
 
     // ---------- truncation policy ----------
@@ -235,18 +197,6 @@ class WorkspaceRequestCapabilitiesTest {
         assertTrue(notice.endsWith("PREVIEW"))
     }
 
-    @Test
-    fun `caps with bash uses bash wording`() {
-        val plan = planToolOutputTruncation(
-            totalChars = 100_000, maxOutputChars = 32 * 1024,
-            capabilities = caps(harnessMinimal = true, tools = minimalAllOn),
-            fallbackCanSave = false,
-        )!!
-        assertEquals(BuiltinToolIds.BASH, plan.readbackStableId)
-        val notice = plan.renderNotice(fileName = "o.txt", preview = "p")
-        assertTrue(notice.contains("bash tool"))
-        assertTrue(notice.contains("head -n 200 \"/tool_outputs/o.txt\""))
-    }
 
     @Test
     fun `missing output file gets an unsaved notice without readback guidance`() {
@@ -317,15 +267,7 @@ class WorkspaceRequestCapabilitiesTest {
                 listOf("file read tool", "offset", "nextOffset"),
                 listOf("path=", "offset=0", "nextOffset"),
             ),
-            BuiltinToolIds.STR_REPLACE_EDITOR to Pair(
-                listOf("file editor tool", "command=\"view\"", "view_range"),
-                listOf("command=\"view\"", "view_range", "16,000"),
-            ),
             BuiltinToolIds.WORKSPACE_SHELL to Pair(
-                listOf("the shell", "head", "sed", "grep"),
-                listOf("head -n 200", "sed -n '1,200p'", "grep -n"),
-            ),
-            BuiltinToolIds.BASH to Pair(
                 listOf("the shell", "head", "sed", "grep"),
                 listOf("head -n 200", "sed -n '1,200p'", "grep -n"),
             ),
@@ -347,7 +289,7 @@ class WorkspaceRequestCapabilitiesTest {
             assertFalse(notice, notice.contains("cat "))
             families.keys.forEach { assertFalse(notice, notice.contains("`$it`")) }
 
-            if (toolId == BuiltinToolIds.WORKSPACE_READ_FILE || toolId == BuiltinToolIds.STR_REPLACE_EDITOR) {
+            if (toolId == BuiltinToolIds.WORKSPACE_READ_FILE) {
                 assertFalse(mountLine, mountLine.contains("the shell"))
                 assertFalse(notice, notice.contains("head -n"))
                 assertFalse(notice, notice.contains("grep -n"))
@@ -361,7 +303,7 @@ class WorkspaceRequestCapabilitiesTest {
     fun `user override template without available_tools placeholder is not projected`() {
         val custom = "CUSTOM workspace prompt for {{workspace_name}} and {{extra_mounts}}"
         val prompt = workspaceReminderPrompt(
-            workspaceName = "ws", harnessMinimal = false,
+            workspaceName = "ws",
             exposedTargets = setOf("/upload"), cwd = null,
             overrides = mapOf(
                 BuiltinToolIds.WORKSPACE_REMINDER to ToolOverride(systemPrompt = custom)
@@ -392,7 +334,7 @@ class WorkspaceRequestCapabilitiesTest {
         val env = rootfsEnvironmentPromptLines(me.rerere.workspace.RootfsEnvironment("/bin/sh", "Alpine Linux v3.24"))
         val capabilities = caps(tools = normalAllOn).copy(rootfsEnvironment = env)
         val prompt = workspaceReminderPrompt(
-            workspaceName = "ws", harnessMinimal = false,
+            workspaceName = "ws",
             exposedTargets = emptySet(), cwd = null,
             overrides = emptyMap(),
             capabilities = capabilities,
@@ -401,7 +343,7 @@ class WorkspaceRequestCapabilitiesTest {
         assertFalse(prompt.contains("{{rootfs_environment}}"))
         // 默认模板里环境行在工具清单前面，旧环境（没有 rootfs 信息）不留空行
         val bare = workspaceReminderPrompt(
-            workspaceName = "ws", harnessMinimal = false,
+            workspaceName = "ws",
             exposedTargets = emptySet(), cwd = null,
             overrides = emptyMap(),
             capabilities = caps(tools = normalAllOn),

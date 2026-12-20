@@ -264,11 +264,13 @@ class WorkspaceManager(
         filesScope: String? = null,
         /** When false (lightweight no-Linux workspace), paths outside /workspace, exposed mounts & /device are rejected. */
         allowSystemRootfs: Boolean = true,
+        exactName: Boolean = false,
     ): RootfsLocation {
         val normalizedRaw = path.replace('\\', '/')
         require('\u0000' !in normalizedRaw && normalizedRaw.trim().startsWith("/")) { "Invalid rootfs path" }
         require(normalizedRaw.split('/').none { it == ".." }) { "Path escapes workspace root: parent traversal is not allowed" }
-        val trimmed = "/" + normalizedRaw.trim().split('/').filter { it.isNotEmpty() && it != "." }.joinToString("/")
+        val normalized = if (exactName) normalizedRaw.trimStart() else normalizedRaw.trim()
+        val trimmed = "/" + normalized.split('/').filter { it.isNotEmpty() && it != "." }.joinToString("/")
 
         // Internal runtime/handoff directories are strictly for PRoot guest programs (xdg-open / bash HISTFILE),
         // never accessible via host file tools.
@@ -395,8 +397,8 @@ class WorkspaceManager(
         filesScope: String? = null,
         allowSystemRootfs: Boolean = true,
     ): WorkspacePathInfo {
-        val location = resolveRootfsPath(root, path, mounts, filesScope = filesScope, allowSystemRootfs = allowSystemRootfs)
-        val file = fileSystem.resolve(location.rootDir, location.relativePath)
+        val location = resolveRootfsPath(root, path, mounts, filesScope = filesScope, allowSystemRootfs = allowSystemRootfs, exactName = true)
+        val file = fileSystem.resolveStoredPath(location.rootDir.canonicalFile, location.relativePath)
         return WorkspacePathInfo(
             path = path,
             exists = file.exists(),
@@ -414,8 +416,8 @@ class WorkspaceManager(
         filesScope: String? = null,
         allowSystemRootfs: Boolean = true,
     ): List<WorkspaceFileEntry> {
-        val location = resolveRootfsPath(root, path, mounts, filesScope = filesScope, allowSystemRootfs = allowSystemRootfs)
-        val file = fileSystem.resolve(location.rootDir, location.relativePath)
+        val location = resolveRootfsPath(root, path, mounts, filesScope = filesScope, allowSystemRootfs = allowSystemRootfs, exactName = true)
+        val file = fileSystem.resolveStoredPath(location.rootDir.canonicalFile, location.relativePath)
         require(file.exists()) { "The path $path does not exist. Please provide a valid path." }
         require(file.isDirectory) { "Path is not a directory: $path" }
         val prefix = path.trimEnd('/').ifBlank { "" }
@@ -451,7 +453,7 @@ class WorkspaceManager(
             }
             workspaceCreationSegments(path.removePrefix("/"))
         }
-        val location = resolveRootfsPath(root, path, mounts, filesScope = filesScope, allowSystemRootfs = allowSystemRootfs)
+        val location = resolveRootfsPath(root, path, mounts, filesScope = filesScope, allowSystemRootfs = allowSystemRootfs, exactName = true)
         val relative = location.relativePath.ifBlank {
             error("Refusing to write workspace root: $path")
         }
@@ -486,8 +488,8 @@ class WorkspaceManager(
         filesScope: String? = null,
         allowSystemRootfs: Boolean = true,
     ): File {
-        val location = resolveRootfsPath(root, path, mounts, filesScope = filesScope, allowSystemRootfs = allowSystemRootfs)
-        return fileSystem.resolve(location.rootDir, location.relativePath)
+        val location = resolveRootfsPath(root, path, mounts, filesScope = filesScope, allowSystemRootfs = allowSystemRootfs, exactName = true)
+        return fileSystem.resolveStoredPath(location.rootDir.canonicalFile, location.relativePath)
     }
 
     private fun File.requireReadableFile(path: String) {
@@ -628,7 +630,8 @@ class WorkspaceManager(
         val roots = baseDir.listFiles()?.filter { it.isDirectory } ?: emptyList()
         for (dir in roots) {
             val root = dir.name
-            if (!root.matches(ROOT_NAME_REGEX) || root == "." || root == "..") continue
+            // Retired SSH mirrors live beside active workspaces. Their contents are no longer managed here.
+            if (root.endsWith(".remote") || !root.matches(ROOT_NAME_REGEX) || root == "." || root == "..") continue
             // PRoot & per-workspace guest temp files (shell_state/.bash_history is outside tmp/ and preserved)
             WorkspaceSafeDelete.deleteTreeNoFollow(tempDir(root))
             // Private rootfs /tmp and /var/tmp contents (keep mountpoint dirs & permissions intact)
@@ -739,7 +742,7 @@ data class RootfsLocation(
 class WorkspaceFileReadLimitExceededException(val bytesRead: Long) :
     IOException("File exceeds the read limit after $bytesRead bytes")
 
-private class BoundedRootfsInputStream(
+internal class BoundedRootfsInputStream(
     private val stream: InputStream,
     private val maxBytes: Long,
 ) : InputStream() {
@@ -754,7 +757,7 @@ private class BoundedRootfsInputStream(
 
     override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
         if (remaining < 0) throw WorkspaceFileReadLimitExceededException(maxBytes + 1)
-        val count = stream.read(buffer, offset, minOf(length.toLong(), remaining + 1).toInt())
+        val count = stream.read(buffer, offset, if (remaining < length) remaining.toInt() + 1 else length)
         if (count > 0) countBytes(count)
         return count
     }

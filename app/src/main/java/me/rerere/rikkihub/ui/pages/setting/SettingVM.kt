@@ -17,7 +17,6 @@ import kotlinx.coroutines.launch
 import me.rerere.rikkihub.AppScope
 import me.rerere.rikkihub.data.ai.CompressionConfig
 import me.rerere.rikkihub.data.ai.MemoryDreamConfig
-import me.rerere.rikkihub.data.ai.book.BookConfig
 import me.rerere.rikkihub.data.ai.mcp.McpManager
 import me.rerere.rikkihub.data.ai.polish.PromptPolishConfig
 import me.rerere.rikkihub.data.ai.qubagu.QubaguConfig
@@ -96,11 +95,6 @@ class SettingVM(
         }
     }
 
-    fun updateBook(transform: (BookConfig) -> BookConfig) {
-        appScope.launch {
-            settingsStore.update { latest -> latest.copy(book = transform(latest.book)) }
-        }
-    }
 
     fun updateQubagu(transform: (QubaguConfig) -> QubaguConfig) {
         appScope.launch {

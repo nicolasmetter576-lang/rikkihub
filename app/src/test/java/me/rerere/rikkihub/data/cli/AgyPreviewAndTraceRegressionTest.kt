@@ -6,7 +6,6 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
-import me.rerere.rikkihub.data.book.history.BookHistory
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.db.dao.WorkspaceDAO
@@ -369,7 +368,7 @@ class AgyPreviewAndTraceRegressionTest {
     }
 
     @Test
-    fun `peekCliLockNews and listSkillsReadOnly have zero side effects`() = runBlocking {
+    fun `listSkillsReadOnly has zero side effects`() = runBlocking {
         // 1. SkillManager.listSkillsReadOnly creates zero directories
         val freshRoot = tempFolder.newFolder("fresh-skills-root")
         var builtinsCalled = false
@@ -384,24 +383,6 @@ class AgyPreviewAndTraceRegressionTest {
         assertTrue(sm.listSkillsReadOnly().isEmpty())
         assertFalse("listSkillsReadOnly must not invoke ensureBuiltins", builtinsCalled)
         assertTrue("listSkillsReadOnly must not create any directory", freshRoot.listFiles().orEmpty().isEmpty())
-
-        // 2. BookHistory.peekCliLockNews does not consume cliDigests or mark notices delivered
-        val bookFiles = File(tempFolder.newFolder("book-ws"), "files").apply { mkdirs() }.canonicalFile
-        val chapterFile = File(bookFiles, "ch1.md").apply { writeText("第1段\n\n第2段\n") }
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-        val bh = BookHistory(scope, freeSpace = { Long.MAX_VALUE }) { 1_000_000L }
-        bh.setBooks(mapOf("ws1" to bookFiles))
-        bh.lockChapter("ws1", "ch1.md", chapterFile.readBytes(), web = false)
-
-        val peek1 = bh.peekCliLockNews("ws1", "conv1", fresh = false)
-        val peek2 = bh.peekCliLockNews("ws1", "conv1", fresh = false)
-        assertNotNull(peek1)
-        assertNotNull("Second peek must still see undelivered lock state", peek2)
-
-        val realSend1 = bh.cliLockNews("ws1", "conv1", fresh = false)
-        assertNotNull("Real send after peeks must still receive lock state", realSend1)
-        val realSend2 = bh.cliLockNews("ws1", "conv1", fresh = false)
-        assertNull("Second real send with unchanged lock state should be deduplicated", realSend2)
     }
 
     private fun detachedSettingsStore(): SettingsStore {
@@ -433,10 +414,7 @@ class AgyPreviewAndTraceRegressionTest {
         override suspend fun setShellCompatibilityMode(id: String, enabled: Boolean, updatedAt: Long): Int = 0
         override suspend fun setFirstMessageFileSnapshot(id: String, enabled: Boolean, updatedAt: Long): Int = 0
         override suspend fun setFirstMessageFileSnapshotDepth(id: String, depth: Int, updatedAt: Long): Int = 0
-        override suspend fun setBookMode(id: String, enabled: Boolean, updatedAt: Long): Int = 0
-        override suspend fun setBookPromptLanguage(id: String, language: String, updatedAt: Long): Int = 0
         override suspend fun setRemoteEnabled(id: String, enabled: Boolean, updatedAt: Long): Int = 0
-        override suspend fun setHarnessMinimal(id: String, enabled: Boolean, updatedAt: Long): Int = 0
         override suspend fun setFreehand(id: String, enabled: Boolean, updatedAt: Long): Int =
             if (rows.computeIfPresent(id) { _, row -> row.copy(freehand = enabled, updatedAt = updatedAt) } != null) 1 else 0
         override suspend fun setCodemodeMode(id: String, mode: String, updatedAt: Long): Int = 0

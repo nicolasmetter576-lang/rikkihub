@@ -8,14 +8,10 @@ import kotlinx.serialization.json.put
 import me.rerere.common.prompt.PromptRegistry
 import me.rerere.common.prompt.PromptTexts
 import me.rerere.rikkihub.data.ai.tools.BuiltinToolIds
-import me.rerere.rikkihub.data.ai.tools.StrReplaceEditorArgs
-import me.rerere.rikkihub.data.ai.tools.StrReplaceEditorCommand
 import me.rerere.rikkihub.data.ai.tools.buildWorkspaceTools
 import me.rerere.rikkihub.data.ai.tools.createWorkspaceToolSnapshot
 import me.rerere.rikkihub.data.ai.tools.declaredWorkspaceToolIds
-import me.rerere.rikkihub.data.ai.tools.executeStrReplaceEditor
 import me.rerere.rikkihub.data.ai.tools.hasToolBackend
-import me.rerere.rikkihub.data.ai.tools.maybeTruncateEditor
 import me.rerere.rikkihub.data.ai.tools.oversizedFileReadMessage
 import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.db.dao.WorkspaceDAO
@@ -69,10 +65,7 @@ class SharedLinuxRuntimeBatch2Test {
         override suspend fun setShellCompatibilityMode(id: String, enabled: Boolean, updatedAt: Long): Int = mutate(id) { it.copy(shellCompatibilityMode = enabled, updatedAt = updatedAt) }
         override suspend fun setFirstMessageFileSnapshot(id: String, enabled: Boolean, updatedAt: Long): Int = mutate(id) { it.copy(firstMessageFileSnapshot = enabled, updatedAt = updatedAt) }
         override suspend fun setFirstMessageFileSnapshotDepth(id: String, depth: Int, updatedAt: Long): Int = mutate(id) { it.copy(firstMessageFileSnapshotDepth = depth, updatedAt = updatedAt) }
-        override suspend fun setBookMode(id: String, enabled: Boolean, updatedAt: Long): Int = mutate(id) { it.copy(bookMode = enabled, updatedAt = updatedAt) }
-        override suspend fun setBookPromptLanguage(id: String, language: String, updatedAt: Long): Int = mutate(id) { it.copy(bookPromptLanguage = language, updatedAt = updatedAt) }
         override suspend fun setRemoteEnabled(id: String, enabled: Boolean, updatedAt: Long): Int = mutate(id) { it.copy(remoteEnabled = enabled, updatedAt = updatedAt) }
-        override suspend fun setHarnessMinimal(id: String, enabled: Boolean, updatedAt: Long): Int = mutate(id) { it.copy(harnessMinimal = enabled, updatedAt = updatedAt) }
         override suspend fun setFreehand(id: String, enabled: Boolean, updatedAt: Long): Int = mutate(id) { it.copy(freehand = enabled, updatedAt = updatedAt) }
         override suspend fun setCodemodeMode(id: String, mode: String, updatedAt: Long): Int = mutate(id) { it.copy(codemodeMode = mode, updatedAt = updatedAt) }
         override suspend fun setCodemodeApproval(id: String, approval: String, updatedAt: Long): Int = mutate(id) { it.copy(codemodeApproval = approval, updatedAt = updatedAt) }
@@ -176,21 +169,6 @@ class SharedLinuxRuntimeBatch2Test {
         assertTrue("Expected dangling symlink write to fail", symlinkWrite.isFailure)
         assertFalse("Host escape target must not be created", escapeTarget.exists())
 
-        // Harness minimal str_replace_editor works without Linux and omits grep -n on truncation
-        val createdMsg = executeStrReplaceEditor(
-            workspaceId = ws.id,
-            args = StrReplaceEditorArgs(
-                command = StrReplaceEditorCommand.CREATE,
-                path = "/workspace/hm/new.txt",
-                fileText = "line1\nline2",
-            ),
-            workspaceRepository = repo,
-            shellReady = false,
-        )
-        assertTrue(createdMsg.contains("New file created"))
-        val clipped = maybeTruncateEditor("a".repeat(200), maxOutputChars = 50, shellReady = false)
-        assertFalse(clipped.contains("grep -n"))
-        assertTrue(clipped.contains("view_range"))
     }
 
     @Test
@@ -230,11 +208,11 @@ class SharedLinuxRuntimeBatch2Test {
             createdAt = 1L,
             updatedAt = 1L,
         )
-        val lightHarness = lightNormal.copy(id = "w-lh", harnessMinimal = true)
 
         for (packId in listOf("original-en", "original-zh", "roleplay-en", "roleplay-zh")) {
             val texts = PromptTexts.of(data.builtins.getValue(packId), data, "Mika")
-            for (ws in listOf(lightNormal, lightHarness)) {
+            run {
+                val ws = lightNormal
                 val snap = createWorkspaceToolSnapshot(
                     workspace = ws,
                     workspaceRepository = null,

@@ -552,15 +552,6 @@ private fun GuardAndToolsTab(
             onUpdateConfig(config.copy(allowBoundaries = config.allowBoundaries.copy(builtinSkillPluginRead = !it)))
         },
     )
-    if (!usesSharedWorkspace && workspace?.bookMode == true) {
-        CompactSwitchRow(
-            title = stringResource(R.string.cli_agy_enforce_book_locks),
-            subtitle = stringResource(R.string.cli_agy_enforce_book_locks_desc),
-            checked = config.enforceBookLocksInHook,
-            onCheckedChange = { onUpdateConfig(config.copy(enforceBookLocksInHook = it)) },
-        )
-    }
-
     HorizontalDivider()
     AgySectionTitle(stringResource(R.string.cli_agy_post_override_title))
     CompactSwitchRow(
@@ -918,10 +909,7 @@ private fun PreSendSplicingView(
                 appendLine("${role.name} (${role.key}) · ${role.model}")
                 if (role.description.isNotBlank()) appendLine(role.description)
                 appendLine(stringResource(if (role.acceptsContext) R.string.specialist_context_on else R.string.specialist_context_off))
-                val viewOnly = stringResource(R.string.specialist_view)
-                appendLine(if (role.tools.isEmpty()) stringResource(R.string.specialist_text_only) else role.tools.joinToString { tool ->
-                    if (role.viewOnlyEditor && tool == BuiltinToolIds.STR_REPLACE_EDITOR) "$tool ($viewOnly)" else tool
-                })
+                appendLine(if (role.tools.isEmpty()) stringResource(R.string.specialist_text_only) else role.tools.joinToString())
                 appendLine()
             }
             if (preview.specialistUnavailable.isNotEmpty()) {

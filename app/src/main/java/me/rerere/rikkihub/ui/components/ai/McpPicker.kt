@@ -300,6 +300,7 @@ fun McpPicker(
         contentPadding = contentPadding,
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
+        if (assistant.mcpServers.isNotEmpty()) item { WorkerSourceAccess(assistant.id) { it.startsWith("mcp:") } }
         items(servers.fastFilter { it.commonOptions.enable }) { server ->
             val status by mcpManager.getStatus(server).collectAsStateWithLifecycle(McpStatus.Idle)
             Card {

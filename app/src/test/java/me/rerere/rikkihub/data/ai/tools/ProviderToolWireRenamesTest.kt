@@ -27,19 +27,17 @@ class ProviderToolWireRenamesTest {
         workspaceIdentity = WorkspaceToolIdentity(
             workspaceId = "ws-1",
             stableId = stableId,
-            mode = WorkspaceToolMode.HARNESS_MINIMAL,
+            mode = WorkspaceToolMode.FREEHAND,
         ),
         execute = { emptyList() },
     )
 
-    private fun harnessCaps(): WorkspaceRequestCapabilities {
+    private fun freehandCaps(): WorkspaceRequestCapabilities {
         val base = WorkspaceRequestCapabilities(
             workspaceId = "ws-1",
             workspaceName = "test",
-            harnessMinimal = true,
             availableToolNames = mapOf(
                 BuiltinToolIds.BASH to "bash",
-                BuiltinToolIds.STR_REPLACE_EDITOR to "str_replace_editor",
                 BuiltinToolIds.SUBAGENT to "subagent",
             ),
             exposedTargets = emptySet(),
@@ -47,7 +45,6 @@ class ProviderToolWireRenamesTest {
         return base.copy(
             reminderPrompt = workspaceReminderPrompt(
                 workspaceName = "test",
-                harnessMinimal = true,
                 exposedTargets = emptySet(),
                 cwd = null,
                 overrides = emptyMap(),
@@ -70,7 +67,7 @@ class ProviderToolWireRenamesTest {
             wsTool("str_replace_editor"),
             wsTool("subagent"),
         )
-        val snapshot = snapshotWith(tools, harnessCaps())
+        val snapshot = snapshotWith(tools, freehandCaps())
             .withProviderWireToolRenames(devin, emptyMap())
 
         // 声明面
@@ -92,7 +89,7 @@ class ProviderToolWireRenamesTest {
 
     @Test
     fun `non devin provider is untouched`() {
-        val snapshot = snapshotWith(listOf(wsTool("bash")), harnessCaps())
+        val snapshot = snapshotWith(listOf(wsTool("bash")), freehandCaps())
         assertSame(snapshot, snapshot.withProviderWireToolRenames(openAi, emptyMap()))
     }
 
@@ -100,7 +97,7 @@ class ProviderToolWireRenamesTest {
     fun `no reserved tool emits no renames`() {
         val snapshot = snapshotWith(
             listOf(wsTool("str_replace_editor"), wsTool("subagent")),
-            harnessCaps(),
+            freehandCaps(),
         )
         assertSame(snapshot, snapshot.withProviderWireToolRenames(devin, emptyMap()))
     }

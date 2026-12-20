@@ -37,7 +37,7 @@ function render(component: ReturnType<typeof createElement>, library: LibrarySub
   return renderToStaticMarkup(createElement(MemoryRouter, {}, createElement(QueryClientProvider, { client }, component)));
 }
 
-test("120 steps accepted; 121 rejected; role editor configures access independently of workspace assignment", () => {
+test("120 steps accepted; 121 rejected; role editor follows the workspace and exposes board access", () => {
   assert.equal(validateSubagentPresetDraft({ ...subagentPresetDraft(role), maxSteps: 120 }, []), null);
   assert.equal(validateSubagentPresetDraft({ ...subagentPresetDraft(role), maxSteps: 121 }, []), "steps_invalid");
   const html = renderToStaticMarkup(createElement(SubagentPresetEditor, {
@@ -45,8 +45,9 @@ test("120 steps accepted; 121 rejected; role editor configures access independen
     workspaceAllowsContext: true, onSave: () => {}, onCancel: () => {}, onChange: () => {},
   }));
   assert.ok(html.includes('max="120"'));
-  assert.ok(html.includes(en.library.workspace_access));
-  assert.ok(html.includes(en.library.capabilities.WORKSPACE_SHELL));
+  assert.ok(html.includes(en.library.follows_workspace));
+  assert.ok(!html.includes(en.library.capabilities.WORKSPACE_SHELL));
+  assert.ok(html.includes(en.library.capabilities.BOARD));
   assert.ok(!html.includes(en.library.workspace_title));
   assert.ok(html.includes("Save role"));
 });

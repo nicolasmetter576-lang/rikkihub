@@ -51,11 +51,10 @@ class WorkspaceRepositoryRemoteDeleteTest {
             createdAt = 1L,
             updatedAt = 1L,
             remoteEnabled = true,
-            bookMode = true,
         )
         val rows = ConcurrentHashMap<String, WorkspaceEntity>().apply { put(ws.id, ws) }
         val modeCache = ConcurrentHashMap<String, WorkspaceBackendKind>().apply {
-            put(ws.root, WorkspaceBackendKind.SSH_SYNCED_BOOK)
+            put(ws.root, WorkspaceBackendKind.SSH_DIRECT)
         }
         val listFlow = MutableStateFlow(rows.values.toList())
         val dao = object : WorkspaceDAO {
@@ -88,10 +87,7 @@ class WorkspaceRepositoryRemoteDeleteTest {
             override suspend fun setShellCompatibilityMode(id: String, enabled: Boolean, updatedAt: Long) = 0
             override suspend fun setFirstMessageFileSnapshot(id: String, enabled: Boolean, updatedAt: Long) = 0
             override suspend fun setFirstMessageFileSnapshotDepth(id: String, depth: Int, updatedAt: Long) = 0
-            override suspend fun setBookMode(id: String, enabled: Boolean, updatedAt: Long) = 0
-            override suspend fun setBookPromptLanguage(id: String, language: String, updatedAt: Long) = 0
             override suspend fun setRemoteEnabled(id: String, enabled: Boolean, updatedAt: Long) = 1
-            override suspend fun setHarnessMinimal(id: String, enabled: Boolean, updatedAt: Long) = 0
             override suspend fun setFreehand(id: String, enabled: Boolean, updatedAt: Long): Int =
                 if (rows.computeIfPresent(id) { _, row -> row.copy(freehand = enabled, updatedAt = updatedAt) } != null) 1 else 0
             override suspend fun setCodemodeMode(id: String, mode: String, updatedAt: Long) = 0
@@ -127,7 +123,6 @@ class WorkspaceRepositoryRemoteDeleteTest {
                     trustedFingerprint = hostFp,
                 ),
                 secret = me.rerere.workspace.ssh.SshSecret.Password("pw"),
-                isBookMode = true,
             )
         })
         hostFp = pool.probeAndBrowse(
@@ -143,7 +138,6 @@ class WorkspaceRepositoryRemoteDeleteTest {
         ).fingerprint
         try {
             val sshBackend = me.rerere.workspace.ssh.SshWorkspaceBackend(pool, localBackend, tmpDir)
-            val syncedBookBackend = me.rerere.workspace.ssh.SyncedBookSshBackend(pool, sshBackend, localBackend)
 
             // Establish a live pooled SSH connection for this remote workspace.
             sshBackend.listFiles(ws.root, "", me.rerere.workspace.WorkspaceStorageArea.FILES)
@@ -156,12 +150,10 @@ class WorkspaceRepositoryRemoteDeleteTest {
             val routing = RoutingWorkspaceBackend(
                 local = localBackend,
                 ssh = sshBackend,
-                syncedBook = syncedBookBackend,
                 selector = { root ->
                     modeCache[root] ?: rows.values.firstOrNull { it.root == root }?.let { entity ->
                         when {
                             !entity.remoteEnabled -> WorkspaceBackendKind.LOCAL
-                            entity.bookMode -> WorkspaceBackendKind.SSH_SYNCED_BOOK
                             else -> WorkspaceBackendKind.SSH_DIRECT
                         }
                     } ?: WorkspaceBackendKind.LOCAL
@@ -175,7 +167,6 @@ class WorkspaceRepositoryRemoteDeleteTest {
                 manager = routing,
                 settingsStore = settings,
                 runtimeGate = WorkspaceRuntimeGate(joinTimeoutMillis = 2_000L),
-                syncedBookBackend = syncedBookBackend,
             )
 
             assertTrue(repo.delete(ws.id))

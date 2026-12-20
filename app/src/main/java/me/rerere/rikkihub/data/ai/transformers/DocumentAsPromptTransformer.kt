@@ -110,10 +110,10 @@ object DocumentAsPromptTransformer : InputMessageTransformer {
     internal fun readDocumentContent(
         document: UIMessagePart.Document,
         maxChars: Int = Int.MAX_VALUE,
+        file: File? = runCatching { document.url.toUri().toFile() }.getOrNull(),
         onUnavailable: (String) -> Unit = {},
     ): String {
         val limit = maxChars.coerceAtLeast(0)
-        val file = runCatching { document.url.toUri().toFile() }.getOrNull()
         if (file == null || !file.isFile) {
             onUnavailable(document.fileName)
             return boundDocumentText("[ERROR, file not found: ${document.fileName}]", limit)
@@ -152,7 +152,8 @@ object DocumentAsPromptTransformer : InputMessageTransformer {
                     }
                     if (binary) null else prefix.toString()
                 }
-                else -> file.readBytes().decodeToString(throwOnInvalidSequence = true).takeUnless { '\u0000' in it }
+                else -> InputStreamReader(file.inputStream(), Charsets.UTF_8.newDecoder()).use { it.readText() }
+                    .takeUnless { '\u0000' in it }
             }
         } catch (e: CancellationException) {
             throw e
@@ -178,7 +179,7 @@ internal suspend fun readBoundedDocumentText(
     maxChars: Int = 32_000,
     onUnavailable: (String) -> Unit = {},
 ): String = withContext(Dispatchers.IO) {
-    DocumentAsPromptTransformer.readDocumentContent(document, maxChars, onUnavailable)
+    DocumentAsPromptTransformer.readDocumentContent(document, maxChars, onUnavailable = onUnavailable)
 }
 
 internal fun boundDocumentText(text: String, maxChars: Int = 32_000, totalChars: Long = text.length.toLong()): String {

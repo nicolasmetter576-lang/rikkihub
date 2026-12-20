@@ -188,31 +188,10 @@ class WorkspaceDaoUpdateTest {
                 publish()
                 1
             }
-        override suspend fun setBookMode(id: String, enabled: Boolean, updatedAt: Long): Int =
-            statement.withLock {
-                val row = rows[id] ?: return@withLock 0
-                rows[id] = row.copy(bookMode = enabled, updatedAt = updatedAt)
-                publish()
-                1
-            }
-        override suspend fun setBookPromptLanguage(id: String, language: String, updatedAt: Long): Int =
-            statement.withLock {
-                val row = rows[id] ?: return@withLock 0
-                rows[id] = row.copy(bookPromptLanguage = language, updatedAt = updatedAt)
-                publish()
-                1
-            }
         override suspend fun setRemoteEnabled(id: String, enabled: Boolean, updatedAt: Long): Int =
             statement.withLock {
                 val row = rows[id] ?: return@withLock 0
                 rows[id] = row.copy(remoteEnabled = enabled, updatedAt = updatedAt)
-                publish()
-                1
-            }
-        override suspend fun setHarnessMinimal(id: String, enabled: Boolean, updatedAt: Long): Int =
-            statement.withLock {
-                val row = rows[id] ?: return@withLock 0
-                rows[id] = row.copy(harnessMinimal = enabled, updatedAt = updatedAt)
                 publish()
                 1
             }
@@ -460,7 +439,7 @@ class WorkspaceDaoUpdateTest {
         dao.insert(newWorkspace("w1"))
         val keys = listOf(
             "workspace_read_file", "workspace_write_file", "workspace_edit_file",
-            "workspace_shell", "bash", "str_replace_editor", "subagent",
+            "workspace_shell", "bash", "subagent",
         )
         coroutineScope {
             keys.map { key ->
@@ -507,7 +486,7 @@ class WorkspaceDaoUpdateTest {
         dao.insert(newWorkspace("w1"))
         val keys = listOf(
             "workspace_read_file", "workspace_write_file", "workspace_edit_file",
-            "workspace_shell", "bash", "str_replace_editor", "subagent",
+            "workspace_shell", "bash", "subagent",
         )
         coroutineScope {
             keys.shuffled(Random(7)).map { key ->

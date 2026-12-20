@@ -12,6 +12,7 @@ import kotlinx.coroutines.launch
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.ai.tools.SubagentPresetConflictException
 import me.rerere.rikkihub.data.ai.tools.WorkspaceSubagentPreset
+import me.rerere.rikkihub.data.ai.tools.WorkspaceSubagentPresets
 import me.rerere.rikkihub.data.db.entity.WorkspaceEntity
 import me.rerere.rikkihub.data.repository.SubagentPresetRepository
 import me.rerere.rikkihub.data.repository.WorkspaceRepository
@@ -76,8 +77,11 @@ class SubagentLibraryVM(
         val presets = current.presets ?: return
         if ((preset == null || clone) && presets.size >= SUBAGENT_LIBRARY_UI_LIMIT) return
         val role = when {
-            preset == null -> WorkspaceSubagentPreset(key = if (presets.none { it.key == "preset" }) "preset" else
-                workspaceSubagentPresetCopyKey("preset", presets.map { it.key }.toSet()))
+            preset == null -> WorkspaceSubagentPreset(
+                key = if (presets.none { it.key == "preset" }) "preset" else
+                    workspaceSubagentPresetCopyKey("preset", presets.map { it.key }.toSet()),
+                capabilities = WorkspaceSubagentPresets.newRoleSources,
+            )
             clone -> workspaceSubagentPresetClone(preset, presets.map { it.key }.toSet())
             else -> preset
         }

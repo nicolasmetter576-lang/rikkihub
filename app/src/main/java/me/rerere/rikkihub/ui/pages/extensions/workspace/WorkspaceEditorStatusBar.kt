@@ -36,8 +36,6 @@ import kotlinx.coroutines.withContext
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.ui.components.ui.toast.ToastType
 import me.rerere.rikkihub.ui.context.LocalToaster
-import me.rerere.rikkihub.ui.pages.extensions.workspace.book.BookChapterNav
-import me.rerere.rikkihub.ui.pages.extensions.workspace.book.BookChapterNavButtons
 import java.text.NumberFormat
 
 private data class WorkspaceStatsSnapshot(val total: WorkspaceTextStats, val selection: WorkspaceTextStats?)
@@ -57,11 +55,6 @@ internal fun WorkspaceEditorStatusBar(
     state: TextFieldState?,
     modifier: Modifier = Modifier,
     withSelection: Boolean = true,
-    chapterNav: BookChapterNav? = null,
-    onChapter: (String) -> Unit = {},
-    /** Book chapters: the lock icon before the counts; [onLock] opens the chapter's lock panel. */
-    lock: (@Composable () -> Unit)? = null,
-    onLock: () -> Unit = {},
 ) {
     // While typing, only the toolbar sits above the keyboard.
     if (WindowInsets.isImeVisible) return
@@ -72,10 +65,8 @@ internal fun WorkspaceEditorStatusBar(
         // The stats are measured first and keep their width; the name takes what is left.
         Row(Modifier.padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
             // The tap area grows sideways only, so the bar keeps its height.
-            if (lock != null) Box(Modifier.clickable(onClick = onLock).padding(end = 8.dp)) { lock() }
-            if (state != null) WorkspaceEditorStats(state, withSelection, style, color, compact = lock != null)
+            if (state != null) WorkspaceEditorStats(state, withSelection, style, color, compact = false)
             Spacer(Modifier.weight(1f))
-            if (chapterNav != null) BookChapterNavButtons(chapterNav, onChapter)
             Text(
                 fileName,
                 style = style,

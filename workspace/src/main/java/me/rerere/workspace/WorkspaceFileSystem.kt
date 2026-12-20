@@ -1,6 +1,8 @@
 package me.rerere.workspace
 
 import java.io.File
+import java.io.IOException
+import java.io.FilterReader
 import java.io.InputStream
 import java.nio.charset.Charset
 import java.nio.charset.StandardCharsets
@@ -26,12 +28,13 @@ class WorkspaceFileSystem(
         val dir = resolveStoredPath(rootCanonical, path)
         require(dir.exists()) { "Path does not exist: $path" }
         require(dir.isDirectory) { "Path is not a directory: $path" }
-        return dir.listFiles()
-            .orEmpty()
+        return (dir.listFiles() ?: throw IOException("Cannot list directory: $path"))
+            .asSequence()
             .filter { !it.name.startsWith(".l2s.") }
-            .sortedWith(compareBy<File> { !it.isDirectory }.thenBy { it.name.lowercase() })
+            .sortedWith(compareBy<File> { !it.isDirectory }.thenBy { it.name.lowercase() }.thenBy { it.name })
             .take(config.maxListEntries)
             .map { it.toEntry(rootCanonical) }
+            .toList()
     }
 
     fun stat(root: File, path: String): WorkspacePathInfo {
@@ -337,7 +340,7 @@ class WorkspaceFileSystem(
             "Content is too large to write: ${bytes.size} bytes"
         }
         val rootCanonical = root.canonicalFile
-        val file = resolvePath(rootCanonical, path)
+        val file = resolveStoredPath(rootCanonical, path)
         val filePath = file.toPath()
         require(!Files.isSymbolicLink(filePath)) { "Refusing to write through symbolic link: $path" }
         require(!file.exists() || file.isFile) { "Path is not a file: $path" }
@@ -499,7 +502,7 @@ class WorkspaceFileSystem(
 
     private fun deleteUnlocked(root: File, path: String, recursive: Boolean): Boolean {
         require(path.isNotBlank() && path != ".") { "Refusing to delete workspace root" }
-        val file = resolvePath(root.canonicalFile, path)
+        val file = resolveStoredPath(root.canonicalFile, path)
         if (!file.exists()) return false
         require(recursive || !file.isDirectory) { "Directory delete requires recursive = true" }
         WorkspaceChanges.notify(WorkspaceChange.Delete(file))
@@ -629,19 +632,9 @@ class WorkspaceFileSystem(
                 ) {
                     continue
                 }
-                if (file.length() > config.maxReadBytes) continue
-                file.useLines(StandardCharsets.UTF_8) { lines ->
-                    lines.forEachIndexed { index, line ->
-                        if (results.size >= config.maxSearchResults) return@useLines
-                        if (matcher.containsMatchIn(line)) {
-                            results += WorkspaceSearchMatch(
-                                path = file.relativePath(rootCanonical),
-                                line = index + 1,
-                                text = line,
-                            )
-                        }
-                    }
-                }
+                results.collectTextMatches(
+                    file.relativePath(rootCanonical), file.inputStream(), matcher, config.maxSearchResults,
+                )
             }
         }
         return results
@@ -655,7 +648,7 @@ class WorkspaceFileSystem(
     private fun resolvePath(rootCanonical: File, path: String): File = resolveStoredPath(rootCanonical, path.trim())
 
     // Directory entries and editor revisions identify an exact file, including spaces at either end.
-    private fun resolveStoredPath(rootCanonical: File, path: String): File {
+    internal fun resolveStoredPath(rootCanonical: File, path: String): File {
         val normalized = path
             .replace('\\', '/')
             .trimStart('/')
@@ -683,6 +676,7 @@ class WorkspaceFileSystem(
         isDirectory = isDirectory,
         sizeBytes = if (isFile) length() else 0L,
         updatedAt = lastModified(),
+        symbolicLink = Files.isSymbolicLink(toPath()),
     )
 
     /**
@@ -699,6 +693,50 @@ class WorkspaceFileSystem(
 
     private fun Path.relativeToString(): String =
         joinToString("/") { it.name }
+}
+
+internal fun MutableList<WorkspaceSearchMatch>.collectTextMatches(
+    path: String,
+    input: InputStream,
+    matcher: Regex,
+    limit: Int,
+    includeTrailingEmptyLine: Boolean = false,
+) {
+    val first = size
+    // Check each block before readLine can accumulate a whole binary file without line breaks.
+    val source = object : FilterReader(input.reader(StandardCharsets.UTF_8)) {
+        var binary = false
+        var endsWithEmptyLine = true
+
+        override fun read(buffer: CharArray, offset: Int, length: Int): Int {
+            if (binary) return -1
+            val count = super.read(buffer, offset, length)
+            if (count > 0) {
+                for (i in offset until offset + count) {
+                    if (buffer[i] == '\u0000') {
+                        binary = true
+                        return -1
+                    }
+                }
+                val last = buffer[offset + count - 1]
+                endsWithEmptyLine = last == '\r' || last == '\n'
+            }
+            return count
+        }
+    }
+    var complete = false
+    try {
+        var number = 0
+        fun match(line: String) {
+            number++
+            if (size < limit && matcher.containsMatchIn(line)) add(WorkspaceSearchMatch(path, number, line))
+        }
+        source.buffered().useLines { lines -> lines.forEach(::match) }
+        if (includeTrailingEmptyLine && source.endsWithEmptyLine) match("")
+        complete = !source.binary
+    } finally {
+        if (!complete) subList(first, size).clear()
+    }
 }
 
 /**

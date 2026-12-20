@@ -41,7 +41,10 @@ data class QueuedMessage(
     val siwcPermit: SiwcPermit? = null,
     val postAction: AssistivePostAction = AssistivePostAction.NONE,
     val freehandBinding: FreehandBinding? = null,
+    val expectedBranch: String? = null,
 ) {
+    internal fun matchesBranch(chat: Conversation): Boolean = expectedBranch == null || expectedBranch == chat.selectedBranch
+
     data class FreehandBinding(
         val assistantId: Uuid,
         val workspaceId: String?,

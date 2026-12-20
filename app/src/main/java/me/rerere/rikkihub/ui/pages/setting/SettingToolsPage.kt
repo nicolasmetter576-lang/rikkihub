@@ -366,13 +366,6 @@ private fun ToolParallelSwitch(
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            if (ToolConcurrencyDefaults.argumentFilter(id) != null) {
-                Text(
-                    text = stringResource(R.string.setting_page_tools_tool_parallel_view_only),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
             if (!execution.parallel) {
                 Text(
                     text = stringResource(R.string.setting_page_tools_tool_parallel_off_globally),
@@ -405,12 +398,11 @@ private fun collaborationLabel(id: String): Int? = when (id) {
     else -> null
 }
 
-/** 作品模式的说明变体显示它所属工具的名字；系统提示没有名字，按条目显示。 */
 @Composable
 private fun toolTitle(spec: BuiltinToolSpec, overrides: Map<String, ToolOverride>): String {
     collaborationLabel(spec.id)?.let { return stringResource(it) }
-    val tool = if (spec.isTool) spec else spec.variantOf?.let { BuiltinToolCatalog[it] }?.takeIf { it.isTool }
-    return tool?.resolvedName(overrides) ?: when (spec.id) {
+    if (spec.isTool) return spec.resolvedName(overrides)
+    return when (spec.id) {
         BuiltinToolIds.BOARD_STEWARD_SYSTEM -> stringResource(R.string.setting_page_tools_board_steward_system)
         BuiltinToolIds.BOARD_WORKER_SYSTEM -> stringResource(R.string.setting_page_tools_board_worker_system)
         else -> stringResource(R.string.setting_page_tools_workspace_reminder)
@@ -421,8 +413,6 @@ private fun toolTitle(spec: BuiltinToolSpec, overrides: Map<String, ToolOverride
 private fun categoryTitle(category: BuiltinToolCategory): String = when (category) {
     BuiltinToolCategory.LOCAL -> stringResource(R.string.setting_page_tools_category_local)
     BuiltinToolCategory.WORKSPACE -> stringResource(R.string.setting_page_tools_category_workspace)
-    BuiltinToolCategory.BOOK_ZH -> stringResource(R.string.setting_page_tools_category_book_zh)
-    BuiltinToolCategory.BOOK_EN -> stringResource(R.string.setting_page_tools_category_book_en)
     BuiltinToolCategory.SEARCH -> stringResource(R.string.setting_page_tools_category_search)
     BuiltinToolCategory.MEMORY -> stringResource(R.string.setting_page_tools_category_memory)
     BuiltinToolCategory.CONVERSATION -> stringResource(R.string.setting_page_tools_category_conversation)

@@ -50,6 +50,43 @@ class FreehandTranscriptTest {
         assertEquals("old task", original.first().toText())
     }
 
+    @Test fun repeatedAndBlankProviderIdsKeepTheirOwnCallsAndResults() {
+        for (ids in listOf("1" to "1", "1" to "", "" to "")) {
+            val command = tool.copy(toolCallId = ids.first)
+            val question = tool.copy(toolCallId = ids.second, toolName = "coordinate",
+                input = """{"action":"ask","text":"Which chapter?"}""", output = listOf(UIMessagePart.Text("pending")))
+            val staged = FreehandTranscript(listOf(original.first(), step.copy(parts = listOf(signed, command, question)), task))
+            val edited = staged.bytes.decodeToString().replace("old task", "short")
+            val result = staged.parse(edited.toByteArray(), false) { error("unexpected image") }!!
+            assertEquals(ids.toString(), listOf(command, question), result.messages[1].getTools())
+            assertSame(signed, result.messages[1].parts.first())
+        }
+    }
+
+    @Test fun pendingEditSurvivesColdWakeAndLaterEditsDoNotDropTheDeliveredResult() {
+        val initial = listOf(task, step)
+        val memory = store()
+        memory.propose(initial, FreehandTranscript.Edit(listOf(task, UIMessage.assistant("notes")), 0, 1, 0))
+        val received = UIMessagePart.Text("chapter list", buildJsonObject { put("rikkihub.work.delivery", true) })
+        val resumed = listOf(task, step.copy(parts = listOf(signed, tool.copy(output = tool.output + received))))
+        val reopened = store()
+        val request = reopened.project(resumed)
+        assertEquals(listOf("current task", "notes", "chapter list"), request.map { it.toText() })
+        reopened.accept()
+        val staged = FreehandTranscript(request)
+        assertTrue("chapter list" in staged.bytes.decodeToString())
+        val edit = staged.parse(staged.bytes.decodeToString().replace("notes", "short").toByteArray(), false) {
+            error("unexpected image")
+        }!!
+        reopened.propose(resumed, edit)
+        val expected = listOf("current task", "short", "chapter list")
+        assertEquals(expected, reopened.project(resumed).map { it.toText() })
+        assertEquals(expected, store().project(resumed).map { it.toText() })
+        assertTrue(store().project(resumed).last().isSynthetic)
+        val changed = listOf(task.copy(parts = listOf(UIMessagePart.Text("different"))), resumed.last())
+        assertSame(changed, store().project(changed))
+    }
+
     @Test fun signedThinkingReattachedToRetainedStepOnly() {
         val old = messages[1].jsonObject
         val use = old.getValue("content").jsonArray.last()
@@ -129,17 +166,17 @@ class FreehandTranscriptTest {
         assertEquals(task, edited.messages.last())
     }
 
-    @Test fun repeatedAndExcessPicturesDoNotMultiplyPayloads() {
+    @Test fun repeatedPathsAreReadOnceAndTheNinthAndTenthPicturesSurvive() {
         val entries = (listOf(0) + (0..9)).map {
             Json.parseToJsonElement("""{"type":"image","path":"/workspace/$it.png"}""")
         }
         val edited = edit(entries, vision = true)
-        assertEquals(8, edited.attachedImageCount)
-        assertEquals(8, edited.messages.flatMap { it.parts }.filterIsInstance<UIMessagePart.Image>().size)
+        assertEquals(10, edited.attachedImageCount)
+        assertEquals(10, edited.messages.flatMap { it.parts }.filterIsInstance<UIMessagePart.Image>().size)
     }
 
     @Test fun laterCropCanReplaceAnInsertedImageWithoutRemovingTheRealTask() {
-        val photo = store().saveImage(byteArrayOf(1), "jpg")
+        val photo = store().saveImage { it.write(byteArrayOf(-1, -40, -1, 1)) }
         val projected = listOf(task.copy(parts = task.parts + photo), UIMessage(role = MessageRole.USER, parts = listOf(photo)))
         val staged = FreehandTranscript(projected, task.id)
         val edit = staged.parse("""{"version":1,"messages":[{"type":"image","path":"/workspace/crop.png"}]}""".toByteArray(), true) {
@@ -150,15 +187,16 @@ class FreehandTranscriptTest {
         assertEquals("crop", edit.messages.flatMap { it.parts }.filterIsInstance<UIMessagePart.Image>().single().url)
     }
 
-    @Test fun boundedImagesRejectTraversalLinksOversizeAndFakeMagic() {
+    @Test fun streamedImagesRejectTraversalLinksAndFakeMagic() {
         val dir = tmp.newFolder()
         val outside = tmp.newFile().apply { writeText("not an image") }
         Files.createSymbolicLink(File(dir, "out").toPath(), outside.toPath())
         for (bad in listOf("out", "../${outside.name}", "/proc/self/status", "/data/private")) {
-            assertThrows(IllegalArgumentException::class.java) { readFreehandFile(dir, bad, 128) }
+            assertThrows(IllegalArgumentException::class.java) { openFreehandFile(dir, bad).close() }
         }
         File(dir, "file").writeBytes(ByteArray(100))
-        assertThrows(IllegalArgumentException::class.java) { readFreehandFile(dir, "file", 99) }
+        assertEquals(100, openFreehandFile(dir, "file").use { it.readBytes().size })
+        assertThrows(IllegalStateException::class.java) { store().saveImage { it.write(outside.readBytes()) } }
         assertThrows(IllegalStateException::class.java) { freehandImageExtension(outside.readBytes()) }
         assertEquals("png", freehandImageExtension(byteArrayOf(-119, 80, 78, 71, 13, 10, 26, 10, 1)))
     }
@@ -185,5 +223,37 @@ class FreehandTranscriptTest {
         assertFalse(store().summary(original).active)
         assertFalse(memory.exchange.exists())
         assertTrue(user.exists())
+    }
+
+    @Test fun stoppingOneWorkerAndUndoingAnotherAfterReopenPreservesEachPhoto() {
+        fun open(task: String) = FreehandTranscriptStore(tmp.root, "workspace", "chat.task-$task", "phone", "policy")
+        fun stage(owner: FreehandTranscriptStore, label: String): UIMessagePart.Image {
+            val picture = owner.saveImage {
+                it.write(byteArrayOf(-119, 80, 78, 71, 13, 10, 26, 10))
+                it.write(label.encodeToByteArray())
+            }
+            val copy = UIMessage(role = MessageRole.USER, parts = listOf(picture, UIMessagePart.Text(label)))
+            owner.propose(original, FreehandTranscript.Edit(listOf(copy, task), 1, 1, 1))
+            return picture
+        }
+        val first = open("one")
+        val second = open("two")
+        val pending = stage(first, "pending")
+        val previous = stage(second, "previous")
+        second.accept()
+        val latest = stage(second, "latest")
+        second.accept()
+        first.pruneUnusedImages()
+        open("two").undo(original)
+        assertEquals(pending, open("one").project(original).first().parts.first())
+        assertEquals(previous, open("two").project(original).first().parts.first())
+        assertTrue(File(pending.url.removePrefix("file://")).exists())
+        assertTrue(File(previous.url.removePrefix("file://")).exists())
+        assertFalse(File(latest.url.removePrefix("file://")).exists())
+        open("one").restore()
+        assertFalse(File(pending.url.removePrefix("file://")).exists())
+        assertTrue(File(previous.url.removePrefix("file://")).exists())
+        FreehandTranscriptStore.clear(tmp.root, "chat")
+        assertFalse(File(previous.url.removePrefix("file://")).exists())
     }
 }

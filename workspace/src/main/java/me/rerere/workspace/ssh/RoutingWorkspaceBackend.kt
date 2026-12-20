@@ -42,22 +42,16 @@ import kotlin.coroutines.coroutineContext
 enum class WorkspaceBackendKind {
     LOCAL,
     SSH_DIRECT,
-    SSH_SYNCED_BOOK,
 }
 
-/**
- * Composite [WorkspaceBackend] routing each workspace `root` to [local], [ssh], or [syncedBook].
- */
 class RoutingWorkspaceBackend(
     private val local: LocalWorkspaceBackend,
     private val ssh: SshWorkspaceBackend,
-    private val syncedBook: SyncedBookSshBackend,
     private val selector: (root: String) -> WorkspaceBackendKind,
 ) : WorkspaceBackend {
     private fun backendFor(root: String): WorkspaceBackend = when (selector(root)) {
         WorkspaceBackendKind.LOCAL -> local
         WorkspaceBackendKind.SSH_DIRECT -> ssh
-        WorkspaceBackendKind.SSH_SYNCED_BOOK -> syncedBook
     }
 
     override fun ensureWorkspace(root: String) = backendFor(root).ensureWorkspace(root)
@@ -66,10 +60,7 @@ class RoutingWorkspaceBackend(
     override fun rootfsEnvironment(root: String): RootfsEnvironment? = backendFor(root).rootfsEnvironment(root)
     override fun workspaceExists(root: String): Boolean = backendFor(root).workspaceExists(root)
     override fun deleteWorkspace(root: String): Boolean {
-        // Unified cleanup regardless of async modeCache/DB state: always evict any pooled SSH session,
-        // drop any remote-book phone mirror, and remove the local workspace directory (never touches PC files).
         ssh.evictConnection(root)
-        syncedBook.deleteMirror(root)
         return local.deleteWorkspace(root)
     }
     override fun cleanupAllTempDirs() = local.cleanupAllTempDirs()
@@ -156,8 +147,9 @@ class RoutingWorkspaceBackend(
     override fun exportRootfsFile(root: String, path: String, outputStream: OutputStream, mounts: WorkspaceMountSelection) =
         backendFor(root).exportRootfsFile(root, path, outputStream, mounts)
 
-    override fun openRootfsFileBounded(root: String, path: String, maxBytes: Long, mounts: WorkspaceMountSelection): InputStream =
-        backendFor(root).openRootfsFileBounded(root, path, maxBytes, mounts)
+    override fun <T> readRootfsFileBounded(
+        root: String, path: String, maxBytes: Long, mounts: WorkspaceMountSelection, read: (InputStream) -> T,
+    ): T = backendFor(root).readRootfsFileBounded(root, path, maxBytes, mounts, read)
 
     override fun rootfsStat(root: String, path: String, mounts: WorkspaceMountSelection): WorkspacePathInfo =
         backendFor(root).rootfsStat(root, path, mounts)
@@ -212,11 +204,6 @@ class RoutingWorkspaceBackend(
         if (srcKind == WorkspaceBackendKind.SSH_DIRECT && dstKind == WorkspaceBackendKind.SSH_DIRECT) {
             return@withContext ssh.transferFiles(sourceRoot, paths, targetRoot, targetDir, mode, onProgress)
         }
-        if (srcKind == WorkspaceBackendKind.SSH_SYNCED_BOOK && dstKind == WorkspaceBackendKind.SSH_SYNCED_BOOK && sourceRoot == targetRoot) {
-            return@withContext syncedBook.transferFiles(sourceRoot, paths, targetRoot, targetDir, mode, onProgress)
-        }
-        // Across backends the source becomes a folder on this device (the phone files, the remote book's mirror, or a
-        // full download of each PC item; links skipped, no listing caps), imported into the target in one batch.
         val items = WorkspaceFileTransfer.dedupeSelection(paths).filter { it.isNotEmpty() }
         require(items.isNotEmpty()) { "Nothing selected" }
         val srcBackend = backendFor(sourceRoot)
@@ -225,10 +212,6 @@ class RoutingWorkspaceBackend(
             val downloadErrors = HashMap<Int, Throwable>()
             val (hostRoot, hostPaths) = when (srcKind) {
                 WorkspaceBackendKind.LOCAL -> local.filesDir(sourceRoot) to items
-                WorkspaceBackendKind.SSH_SYNCED_BOOK -> {
-                    syncedBook.pull(sourceRoot)
-                    syncedBook.filesDir(sourceRoot) to items
-                }
                 WorkspaceBackendKind.SSH_DIRECT -> stageDir to items.mapIndexed { index, rel ->
                     coroutineContext.ensureActive()
                     val staged = "$index/${rel.substringAfterLast('/')}"

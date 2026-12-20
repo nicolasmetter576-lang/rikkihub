@@ -11,7 +11,7 @@ import { markdownSemanticTheme, markdownSizeTheme, workspaceMarkdownStyles, mark
 import { useSettingsStore } from "~/stores/settings";
 import { Prec, type Extension, type SelectionRange, type Text } from "@codemirror/state";
 import { EditorView, keymap, type ViewUpdate } from "@codemirror/view";
-import { ChevronDown, FoldVertical, Indent, Lock, Space, UnfoldVertical } from "lucide-react";
+import { ChevronDown, FoldVertical, Indent, Space, UnfoldVertical } from "lucide-react";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuTrigger } from "~/components/ui/dropdown-menu";
 import { applyFormat, formatKindOf, type FormatCommand, type FormatKind } from "@overlay/lib/writing-format";
 import { writingFind } from "@overlay/lib/writing-find";
@@ -26,14 +26,6 @@ import { useTranslateShortcut } from "@overlay/components/workspace/workspace-ty
 import { zaizaoChange } from "@overlay/lib/zaizao";
 import { WEB_EDITOR_TYPOGRAPHY_DEFAULT, editorFocusMaxWidth, editorTypographyStyle, type EditorTypography } from "@overlay/lib/editor-typography";
 import { takeReveal } from "@overlay/lib/editor-reveal";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { WorkspaceBeatsPanel } from "@overlay/components/workspace/workspace-beats-panel";
-import { WorkspaceBookHistory } from "@overlay/components/workspace/workspace-book-history";
-import { useBookBranches } from "@overlay/components/workspace/workspace-book-branches";
-import { bookApi, bookLocksQueryKey, bookQueryKey, insertionChanges, isBranchPath, type BeatInsertion, type BookFileLocks } from "@overlay/lib/book";
-import { lockedPassages, setLockedRanges, touchesLocked } from "@overlay/lib/book-locks";
-import { reportSettingsError } from "@overlay/components/settings/settings-ui";
-import { workspaceApi, workspaceQueryKeys } from "@overlay/lib/workspace";
 import type { WorkspaceEditorSession } from "@overlay/lib/workspace-editor-session";
 
 
@@ -121,12 +113,6 @@ export function createEditorTheme(dark: boolean, typography: EditorTypography = 
   );
 }
 
-/** A file of a workspace's own files area, from the editor's key. */
-export function workspaceFileOf(key?: string): { workspaceId: string; path: string } | null {
-  const match = key ? /^([0-9a-f-]{36}):FILES:(.+)$/.exec(key) : null;
-  return match ? { workspaceId: match[1], path: match[2] } : null;
-}
-
 function isMarkdownFileName(fileName?: string): boolean {
   const name = fileName?.toLowerCase() ?? "";
   return name.endsWith(".md") || name.endsWith(".markdown");
@@ -138,7 +124,6 @@ type TranslationSelection = {
   range: SelectionRange;
   source: string;
   original: string;
-  locks?: BookFileLocks;
 };
 
 export function WorkspaceSourceEditor({
@@ -158,42 +143,7 @@ export function WorkspaceSourceEditor({
   const { t } = useTranslation("workspace");
   const viewRef = useRef<EditorView | null>(null);
   const dark = useDocumentDark();
-  // 节拍: chapters of a book workspace.
-  const workspaceFile = workspaceFileOf(tuiqiaoKey);
-  const bookWorkspaceId = workspaceFile?.workspaceId ?? "";
-  const workspace = useQuery({
-    queryKey: workspaceQueryKeys.detail(bookWorkspaceId),
-    queryFn: () => workspaceApi.get(bookWorkspaceId),
-    enabled: workspaceFile !== null,
-    retry: false,
-  });
-  const book = useQuery({
-    queryKey: bookQueryKey(bookWorkspaceId),
-    queryFn: () => bookApi.get(bookWorkspaceId),
-    enabled: workspaceFile !== null && workspace.data?.bookMode === true,
-    retry: false,
-  });
-  const inBook = workspaceFile !== null && workspace.data?.bookMode === true;
-  const branchMode = workspaceFile !== null && isBranchPath(workspaceFile.path);
-  const branches = useBookBranches(bookWorkspaceId, inBook && branchMode);
-  const chapterPath = branchMode
-    ? branches.data?.branches.find(branch => branch.path === workspaceFile.path)?.chapterPath
-    : workspaceFile?.path;
-  const chapter = chapterPath ? book.data?.items.find(item => item.type === "chapter" && item.path === chapterPath) : undefined;
-  // 定稿锁：整章锁定时只读；段落锁画竖条，挡住会改到它的推敲、再造、节拍换稿
-  const queryClient = useQueryClient();
-  const locksKey = ["workspaces", bookWorkspaceId, "book", "locks", workspaceFile?.path ?? ""] as const;
-  const fileLocks = useQuery({
-    queryKey: locksKey,
-    queryFn: () => bookApi.fileLocks(bookWorkspaceId, workspaceFile?.path ?? ""),
-    enabled: inBook && !branchMode,
-    retry: false,
-    // 位置对应读到的那一版稿子，之后随编辑映射；中途重取会对不上没保存的修改
-    staleTime: Infinity,
-    refetchOnWindowFocus: false,
-  });
-  const chapterLocked = !branchMode && fileLocks.data?.chapter === true;
-  const readOnly = readOnlyProp || chapterLocked;
+  const readOnly = readOnlyProp;
   const sizes = useSettingsStore(s => s.settings?.displaySetting?.workspaceMarkdownHeadingSizes === true);
   const degraded = markdownStylesDegraded(value);
   // 推敲: editable files whose type is enabled in the 推敲 settings. The floating button follows the selection's end.
@@ -266,17 +216,12 @@ export function WorkspaceSourceEditor({
     setZaizaoRequest({ fileKey: tuiqiaoKey ?? name, fileName: name,
       sourceVersion: JSON.stringify([tuiqiaoKey ?? name, workspaceSession?.revision]), getSource: () => view.state.doc.toString(), start: range.from, end: range.to });
   };
-  const translationBlock = ({ view, doc, range, source, locks }: TranslationSelection) => {
-    if (chapterLocked) return t("book.lock.file_locked");
+  const translationBlock = ({ view, doc, range, source }: TranslationSelection) => {
     if (!translateEnabled || !workspaceSession.canSave || workspaceSession.source !== source ||
       viewRef.current !== view || view.state.readOnly || source !== value ||
       view.state.doc !== doc || !view.state.selection.main.eq(range)) {
       return t("translate.changed");
     }
-    if (workspaceFile && !branchMode && (!workspace.isSuccess || (inBook && (!locks || !fileLocks.isSuccess)))) {
-      return t("translate.check_lock");
-    }
-    if (touchesLocked(view.state, range.from, range.to)) return t("book.lock.apply_blocked");
   };
   const currentTranslation = useRef({ request: translateRequest, check: translationBlock });
   currentTranslation.current = { request: translateRequest, check: translationBlock };
@@ -294,14 +239,14 @@ export function WorkspaceSourceEditor({
       view.focus();
       return;
     }
-    const request = { view, doc: view.state.doc, range, source: value, original, locks: inBook && !branchMode ? fileLocks.data : undefined };
+    const request = { view, doc: view.state.doc, range, source: value, original };
     const blocked = translationBlock(request);
     if (blocked) toast.info(blocked);
     else setTranslateRequest(request);
   };
   const applyTranslation = async (insert: string, signal: AbortSignal): Promise<string | undefined> => {
     if (!workspaceSession || !translateRequest) return t("translate.changed");
-    const { view, range: { from, to }, locks } = translateRequest;
+    const { view, range: { from, to } } = translateRequest;
     const check = () => {
       signal.throwIfAborted();
       const current = currentTranslation.current;
@@ -309,40 +254,6 @@ export function WorkspaceSourceEditor({
     };
     const blocked = check();
     if (blocked) return blocked;
-    if (locks && workspaceFile) {
-      const { path } = workspaceFile;
-      let latest: BookFileLocks;
-      let revision: string | undefined;
-      do {
-        revision = workspaceSession.revision;
-        latest = await bookApi.fileLocks(bookWorkspaceId, path, signal);
-        // Join only a pending save, then re-read if it overtook the lock request.
-        if (workspaceSession.status === "saving") await workspaceSession.save();
-        const changed = check();
-        if (changed) return changed;
-      } while (revision !== workspaceSession.revision && latest.revision !== workspaceSession.revision);
-      if (!latest.revision || latest.path !== path || workspaceSession.path !== path) return t("translate.check_lock");
-      const previous = new Map(locks.passages.map(item => [item.id, item]));
-      const locksChanged = previous.size !== latest.passages.length || latest.passages.some(item => {
-        const prior = previous.get(item.id);
-        return !prior || prior.paused !== item.paused ||
-          (locks.revision === latest.revision && (prior.start !== item.start || prior.end !== item.end));
-      });
-      if (latest.revision !== workspaceSession.revision || latest.chapter || locksChanged) {
-        // Reopening must fetch new locks without overwriting any open pane's mapped positions.
-        void queryClient.invalidateQueries({ queryKey: locksKey, exact: true, refetchType: "none" });
-        if (latest.chapter) return t("book.lock.file_locked");
-        if (latest.revision !== workspaceSession.revision) return t("translate.file_changed");
-        return t("translate.locks_changed");
-      }
-      // Server offsets belong to the saved text. Keep CodeMirror's mapped locks for unsaved edits.
-      for (const passage of latest.passages) {
-        if (passage.paused) continue;
-        if (passage.start == null || passage.end == null) return t("translate.check_lock");
-        if (!workspaceSession.dirty && passage.start < to && passage.end > from) return t("book.lock.apply_blocked");
-      }
-    }
-    keepVersion();
     view.dispatch({
       changes: { from, to, insert },
       selection: { anchor: from, head: from + insert.length },
@@ -360,11 +271,6 @@ export function WorkspaceSourceEditor({
       toast.error(t("tuiqiao.changed"));
       return false;
     }
-    if (touchesLocked(view.state, change.from, change.to)) {
-      toast.info(t("book.lock.apply_blocked"));
-      return false;
-    }
-    keepVersion();
     view.dispatch({ changes: change, selection: { anchor: change.from + change.insert.length }, userEvent: "input.zaizao", scrollIntoView: true });
     toast.success(t("tuiqiao.replaced"));
     return true;
@@ -376,12 +282,7 @@ export function WorkspaceSourceEditor({
       toast.error(t("tuiqiao.changed"));
       return false;
     }
-    if (touchesLocked(view.state, change.from, change.to)) {
-      toast.info(t("book.lock.apply_blocked"));
-      return false;
-    }
     // One transaction: one step in the editor history (Ctrl+Z / Undo button); the session autosaves it.
-    keepVersion();
     view.dispatch({ changes: change, selection: { anchor: change.from + change.insert.length }, userEvent: "input.tuiqiao", scrollIntoView: true });
     toast.success(t("tuiqiao.replaced"));
     return true;
@@ -422,7 +323,6 @@ export function WorkspaceSourceEditor({
   };
   const extensions = useMemo<Extension[]>(() => {
     const result: Extension[] = [EditorView.lineWrapping, createEditorTheme(dark, typography, centered), writingFind(dark), findKeys];
-    if (!branchMode) result.push(lockedPassages);
     if (autoPair && !readOnly) result.push(writingPairs(dark));
     if (semantic && !degraded && isMarkdownFileName(fileName)) {
       // GFM extensions are bundled locally (@lezer/markdown), no CDN or new parser.
@@ -430,7 +330,7 @@ export function WorkspaceSourceEditor({
       if (sizes) result.push(markdownSizeTheme);
     }
     return result;
-  }, [dark, fileName, semantic, sizes, degraded, typography, centered, findKeys, autoPair, readOnly, branchMode]);
+  }, [dark, fileName, semantic, sizes, degraded, typography, centered, findKeys, autoPair, readOnly]);
   // A web font that finishes loading changes glyph widths: let CodeMirror re-measure lines.
   useEffect(() => {
     const fonts = typeof document === "undefined" ? undefined : document.fonts;
@@ -449,47 +349,6 @@ export function WorkspaceSourceEditor({
   };
   useEffect(() => revealPassage(viewRef.current), [value, tuiqiaoKey]);
 
-  // 锁读到了（打开、加锁之后）或编辑器刚建好：把段落位置交给编辑器，之后随编辑映射
-  const applyLocks = (view: EditorView | null) => {
-    if (branchMode) return;
-    const passages = fileLocks.data?.passages ?? [];
-    view?.dispatch({
-      effects: setLockedRanges.of(
-        passages.flatMap((p) => (p.start != null && p.end != null ? [{ from: p.start, to: p.end }] : [])),
-      ),
-    });
-  };
-  useEffect(() => applyLocks(viewRef.current), [fileLocks.data]);
-  const refreshLocks = () => {
-    void queryClient.invalidateQueries({ queryKey: locksKey });
-    void queryClient.invalidateQueries({ queryKey: bookLocksQueryKey(bookWorkspaceId) });
-    void queryClient.invalidateQueries({ queryKey: bookQueryKey(bookWorkspaceId) });
-  };
-  // 网页端可以加锁（记“来自网页端”）；对着磁盘上的稿子，选中的文字还没保存时服务端拒绝
-  const lockMutation = useMutation({
-    mutationFn: async (kind: "chapter" | "passages" | "unlock" | string[]) => {
-      const path = workspaceFile?.path ?? "";
-      if (kind === "unlock" || Array.isArray(kind)) return bookApi.unlock(bookWorkspaceId, path, kind === "unlock" ? "chapter" : kind);
-      const current = await bookApi.fileLocks(bookWorkspaceId, path);
-      if (kind === "chapter") return bookApi.lockChapter(bookWorkspaceId, path, current.revision ?? "");
-      const view = viewRef.current;
-      const range = view?.state.selection.main;
-      if (!view || !range) throw new Error("No editor");
-      const line = view.state.doc.lineAt(range.from);
-      const from = range.empty ? line.from : range.from;
-      const to = range.empty ? line.to : range.to;
-      return bookApi.lockPassages(bookWorkspaceId, path, current.revision ?? "", from, to, view.state.doc.sliceString(from, to));
-    },
-    onSuccess: refreshLocks,
-    onError: (error) => {
-      const code = error && typeof error === "object" && "errorCode" in error ? (error as { errorCode?: string }).errorCode : undefined;
-      if (code === "LOCK_TEXT_CHANGED") toast.error(t("book.lock.save_first"));
-      else if (code === "LOCK_TOO_SHORT") toast.error(t("book.lock.too_short"));
-      else if (code === "LOCK_OVERLAP") toast.error(t("book.lock.overlap"));
-      else reportSettingsError(error, t("book.lock.failed"));
-    },
-  });
-
   const writingButtons = (
     <>
       {tuiqiaoEnabled && <button type="button" disabled={!!tuiqiaoRequest || !selectionKinds.tuiqiao} data-testid="tuiqiao-toolbar"
@@ -505,84 +364,11 @@ export function WorkspaceSourceEditor({
     </>
   );
 
-  /** 作品里的文件：应用写作工具的结果前存一版（不等它，失败也不挡）。 */
-  function keepVersion() {
-    const view = viewRef.current;
-    if (!view || !inBook || !workspaceFile) return;
-    bookApi.checkpoint(bookWorkspaceId, workspaceFile.path, view.state.doc.toString()).catch(() => undefined);
-  }
-  const [historyOpen, setHistoryOpen] = useState(false);
-  const [beatsOpen, setBeatsOpen] = useState(false);
-  const insertBeats = (insertions: BeatInsertion[]) => {
-    const view = viewRef.current;
-    if (!view) return;
-    const changes = insertionChanges(insertions, view.state.doc.length);
-    const last = insertions[insertions.length - 1];
-    keepVersion();
-    view.dispatch({ changes, selection: { anchor: last.offset + last.text.trimEnd().length }, userEvent: "input.beats", scrollIntoView: true });
-    toast.success(t("book.beats_inserted_done"));
-  };
-  const replaceBeat = (from: number, to: number, text: string) => {
-    const view = viewRef.current;
-    if (view && touchesLocked(view.state, from, to)) {
-      toast.info(t("book.lock.apply_blocked"));
-      return;
-    }
-    keepVersion();
-    viewRef.current?.dispatch({ changes: { from, to, insert: text }, selection: { anchor: from + text.length }, userEvent: "input.beats", scrollIntoView: true });
-    toast.success(t("tuiqiao.replaced"));
-  };
-
   const toolButton = "rounded px-1.5 py-1 text-xs hover:bg-muted disabled:opacity-40";
-  const historyButton = inBook ? (
-    <button type="button" data-testid="history-toolbar" className={toolButton} title={t("book.history_title")}
-      onMouseDown={event => event.preventDefault()} onClick={() => setHistoryOpen(true)}>{t("book.history_title")}</button>
-  ) : null;
-  const lockMenu = inBook && workspaceFile && !readOnlyProp && !branchMode ? (
-    <DropdownMenu>
-      <DropdownMenuTrigger asChild>
-        <button type="button" data-testid="lock-toolbar" className={cn(toolButton, "inline-flex items-center gap-0.5")}
-          onMouseDown={event => event.preventDefault()}>
-          <Lock className={cn("size-3", chapterLocked ? "text-primary" : "")} />{t("book.lock.menu")}<ChevronDown className="size-3" />
-        </button>
-      </DropdownMenuTrigger>
-      <DropdownMenuContent align="start" onCloseAutoFocus={event => { event.preventDefault(); viewRef.current?.focus(); }}>
-        {chapterLocked ? (
-          <DropdownMenuItem onSelect={() => lockMutation.mutate("unlock")}>{t("book.lock.unlock")}</DropdownMenuItem>
-        ) : (
-          <>
-            <DropdownMenuItem onSelect={() => lockMutation.mutate("chapter")}>{t("book.lock.lock_chapter")}</DropdownMenuItem>
-            <DropdownMenuItem onSelect={() => lockMutation.mutate("passages")}>
-              {t(viewRef.current?.state.selection.main.empty === false ? "book.lock.lock_selected" : "book.lock.lock_cursor")}
-            </DropdownMenuItem>
-            {(fileLocks.data?.passages.length ?? 0) > 0 ? (
-              <DropdownMenuLabel className="text-xs font-normal text-muted-foreground">
-                {t("book.lock.passages_here", { count: fileLocks.data?.passages.length ?? 0 })}
-              </DropdownMenuLabel>
-            ) : null}
-          </>
-        )}
-        {fileLocks.data?.passages.map((passage, index) => (
-          <DropdownMenuItem key={passage.id} onSelect={() => lockMutation.mutate([passage.id])}>
-            {t("book.lock.unlock_passage", { index: index + 1, text: passage.head })}
-          </DropdownMenuItem>
-        ))}
-        {fileLocks.data && fileLocks.data.passages.length > 1 ? (
-          <DropdownMenuItem onSelect={() => lockMutation.mutate(fileLocks.data.passages.map(p => p.id))}>
-            {t("book.lock.unlock_all")}
-          </DropdownMenuItem>
-        ) : null}
-      </DropdownMenuContent>
-    </DropdownMenu>
-  ) : null;
   const findButton = (
     <button type="button" data-testid="find-toolbar" className={toolButton} title={`${t("writing.find")} (Ctrl+F)`}
       onMouseDown={event => event.preventDefault()} onClick={() => openFind(false)}>{t("writing.find")}</button>
   );
-  const beatsButton = chapter ? (
-    <button type="button" data-testid="beats-toolbar" className={cn(toolButton, "font-medium text-primary")} title={t("book.beats_hint")}
-      onMouseDown={event => event.preventDefault()} onClick={() => setBeatsOpen(open => !open)}>{t("book.beats_title")}</button>
-  ) : null;
   const formatMenu = formatKind && !readOnly ? (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
@@ -621,20 +407,11 @@ export function WorkspaceSourceEditor({
         {findButton}
         {formatMenu}
         {writingButtons}
-        {beatsButton}
-        {historyButton}
-        {lockMenu}
       </div> : <div role="toolbar" aria-label={t("writing.find")} className={cn("flex shrink-0 flex-wrap gap-1 border-b px-2 py-1", translateEnabled && "pr-12")}>
         {findButton}
         {formatMenu}
         {writingButtons}
-        {beatsButton}
-        {historyButton}
-        {lockMenu}
       </div>}
-      {chapterLocked ? (
-        <p className="shrink-0 border-b px-3 py-1 text-xs text-muted-foreground" data-testid="chapter-locked-banner">{t("book.lock.read_only_banner")}</p>
-      ) : null}
       {findRequest ? (
         <WorkspaceFindPanel view={viewRef.current} doc={value} readOnly={readOnly} request={findRequest} onClose={() => setFindRequest(null)} />
       ) : null}
@@ -647,7 +424,7 @@ export function WorkspaceSourceEditor({
       editable={!readOnly}
       theme="none"
       className="h-full overflow-hidden"
-      onCreateEditor={view => { viewRef.current = view; trackSelection(view); revealPassage(view); applyLocks(view); }}
+      onCreateEditor={view => { viewRef.current = view; trackSelection(view); revealPassage(view); }}
       onUpdate={onEditorUpdate}
       height="100%"
       basicSetup={{
@@ -697,25 +474,6 @@ export function WorkspaceSourceEditor({
         }}
       />
     )}
-    {historyOpen && workspaceFile ? (
-      <WorkspaceBookHistory workspaceId={bookWorkspaceId} path={workspaceFile.path} onClose={() => setHistoryOpen(false)} onChanged={onFileReplaced} onOpenFile={onOpenFile} />
-    ) : null}
-    {beatsOpen && chapter ? (
-      <WorkspaceBeatsPanel
-        key={chapter.id}
-        workspaceId={bookWorkspaceId}
-        chapterId={chapter.id}
-        branchMode={branchMode}
-        fileName={fileName}
-        text={value}
-        getText={() => viewRef.current?.state.doc.toString() ?? ""}
-        getCursor={() => viewRef.current?.state.selection.main.head ?? 0}
-        readOnly={readOnly}
-        onInsert={insertBeats}
-        onReplace={replaceBeat}
-        onClose={() => setBeatsOpen(false)}
-      />
-    ) : null}
     </div>
   );
 }

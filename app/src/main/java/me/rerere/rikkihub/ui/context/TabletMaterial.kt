@@ -300,12 +300,6 @@ private fun TabletFiles(tablet: TabletState, folder: MaterialPage.Folder) {
         }
         Column(Modifier.fillMaxSize().navigationBarsPadding().imePadding()) {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                if (state.workspace?.bookMode == true) {
-                    val nav = LocalNavController.current
-                    TextButton(onClick = { nav.navigate(me.rerere.rikkihub.Screen.WorkspaceDetail(id)) }) {
-                        Text(stringResource(R.string.workspace_mode_book))
-                    }
-                }
                 IconButton(onClick = vm::refresh) {
                     Icon(HugeIcons.Refresh01, stringResource(R.string.workspace_editor_retry))
                 }

@@ -86,7 +86,7 @@ class WorkspaceSubagentPresetWireTest {
             val parts = withTimeout(10_000) {
                 runner.run(
                     parentAssistant = Assistant(promptPreset = AssistantPresets.withSystemPrompt("PARENT SECRET"), temperature = 1.9f, maxTokens = 99),
-                    parentModel = model, cwd = null, harnessMinimal = false, allowContext = false,
+                    parentModel = model, cwd = null, allowContext = false,
                     subagentModelId = null,
                     args = JsonInstant.parseToJsonElement("""{"agent":"reviewer","prompt":"Review the task","description":"Wire check"}"""),
                     childTools = emptyList(), preset = preset,

@@ -244,7 +244,7 @@ export default function WorkspacesIndexPage() {
                 <Switch checked={codemodeEnabled} onCheckedChange={setCodemodeEnabled} />
               </div>
             )}
-            {storageSource === "local" && mode !== "book" ? (
+            {storageSource === "local" ? (
               sharedReady ? (
                 <p className="rounded-lg border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
                   {t("shared_runtime.create_auto_shared_hint")}
@@ -281,10 +281,9 @@ export default function WorkspacesIndexPage() {
             const workspace = await workspaceApi.create(
               name.trim() || undefined,
               mode,
-              i18n.language.startsWith("zh") ? "zh" : "en",
               undefined,
               targetCodemode,
-              mode !== "book" && !sharedReady && setupSharedEnv
+              !sharedReady && setupSharedEnv
                 ? { setupSharedEnv: true, mirror: sharedRuntimeQuery.data?.mirror }
                 : undefined,
             );
@@ -315,7 +314,6 @@ export default function WorkspacesIndexPage() {
           const workspace = await workspaceApi.create(
             pendingRemoteCreate.name,
             pendingRemoteCreate.mode,
-            i18n.language.startsWith("zh") ? "zh" : "en",
             remotePayload,
             pendingRemoteCreate.codemodeMode,
           );

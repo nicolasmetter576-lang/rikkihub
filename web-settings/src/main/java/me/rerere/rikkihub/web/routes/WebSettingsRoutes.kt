@@ -3,7 +3,6 @@ package me.rerere.rikkihub.web.routes
 import io.ktor.server.routing.Route
 import me.rerere.ai.provider.ProviderManager
 import me.rerere.rikkihub.data.ai.TranslationHandler
-import me.rerere.rikkihub.data.ai.tools.WorkspacePersistentBashSessionManager
 import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.files.FilesManager
 import me.rerere.rikkihub.data.repository.ConversationRepository
@@ -19,7 +18,6 @@ fun Route.installWebSettingsRoutes(
     providerManager: ProviderManager,
     workspaceRepository: WorkspaceRepository? = null,
     terminalManager: WebWorkspaceTerminalManager? = null,
-    persistentBashSessionManager: WorkspacePersistentBashSessionManager? = null,
     chatService: ChatService? = null,
     translationHandler: TranslationHandler? = null,
     // 设备目录直连 (可选, 默认 null 保持旧调用点不破 / 不挂 device 路由)
@@ -37,7 +35,6 @@ fun Route.installWebSettingsRoutes(
     characterService: me.rerere.rikkihub.data.character.CharacterService? = null,
     usageStats: WebUsageStats? = null,
     fileManager: me.rerere.rikkihub.data.files.FileManagerService? = null,
-    book: me.rerere.rikkihub.web.routes.WebBookServices? = null,
     remoteService: me.rerere.rikkihub.data.workspace.WorkspaceRemoteService? = null,
     envSetupService: me.rerere.rikkihub.data.workspace.WorkspaceEnvSetupService? = null,
     localConversion: me.rerere.rikkihub.data.workspace.WorkspaceLocalConversion? = null,
@@ -69,7 +66,6 @@ fun Route.installWebSettingsRoutes(
     val recorder = usageStats?.recorder
     tuiqiaoRoutes(settingsStore, me.rerere.rikkihub.data.ai.tuiqiao.TuiqiaoHandler(providerManager, recorder))
     zaizaoRoutes(settingsStore, me.rerere.rikkihub.data.ai.zaizao.ZaizaoHandler(providerManager, recorder))
-    bookConfigRoutes(settingsStore)
     promptPolishRoutes(settingsStore, me.rerere.rikkihub.data.ai.polish.PromptPolishHandler(providerManager, recorder), conversationRepo)
     if (tavernRuntime != null) {
         qubaguRoutes(settingsStore, me.rerere.rikkihub.data.ai.qubagu.Qubagu(tavernRuntime.regexFactory), chatService, conversationRepo)
@@ -87,22 +83,19 @@ fun Route.installWebSettingsRoutes(
     if (translationHandler != null) {
         translatorRoutes(settingsStore, translationHandler, translationHistoryRepo)
     }
-    if (workspaceRepository != null && book != null) bookRoutes(workspaceRepository, book)
     if (workspaceRepository != null) {
         workspaceSubagentPresetRoutes(workspaceRepository, settingsStore)
         if (subagentPresetRepository != null) subagentPresetLibraryRoutes(subagentPresetRepository, workspaceRepository, settingsStore)
     }
-    if (workspaceRepository != null && terminalManager != null && persistentBashSessionManager != null) {
+    if (workspaceRepository != null && terminalManager != null) {
         workspaceRoutes(
             workspaceRepository,
             terminalManager,
-            persistentBashSessionManager,
             settingsStore,
             deviceService = deviceService,
             deviceStorage = deviceStorage,
             rootfsInstallService = rootfsInstallService,
             remoteService = remoteService,
-            bookHistory = book?.history,
             envSetupService = envSetupService,
             localConversion = localConversion,
         )

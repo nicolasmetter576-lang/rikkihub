@@ -59,7 +59,7 @@
     <string name="collab_material">資料を送る</string>
     <string name="collab_material_tag">資料</string>
     <string name="collab_contains_images">画像あり</string>
-    <string name="collab_material_hint">メインには送りません。テキストは 512 KB、画像は 8 枚で合計 20 MB まで。</string>
+    <string name="collab_material_hint">メインには送りません。受け取れる内容は相手のモデルのコンテキストと画像対応によって異なります。</string>
     <string name="collab_local">端末のファイル</string>
     <string name="collab_workspace">ワークスペース</string>
     <string name="collab_no_files">空のフォルダです</string>
@@ -81,4 +81,8 @@
     <string name="collab_inbox_collapse">折りたたむ</string>
     <string name="collab_remove_confirm">この依頼と添付ファイルのコピーを削除しますか？</string>
     <string name="collab_remove_continue">この原稿と添付ファイルのコピーを削除しますか？削除後は次の資料から順に処理を再開します。</string>
+    <string name="collab_edit_conflict">この設定は別の場所で変更されました。下書きは残っています。内容を確認してください。</string>
+    <string name="collab_use_latest">現在の値を使う</string>
+    <string name="collab_use_draft">下書きを保存</string>
+    <string name="collab_current_value">現在の値</string>
 </resources>

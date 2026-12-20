@@ -9,6 +9,7 @@ import me.rerere.rikkihub.data.board.WorkStatus
 import me.rerere.rikkihub.data.board.WorkTask
 import me.rerere.rikkihub.data.model.CollaborationConfig
 import me.rerere.rikkihub.data.model.CollaborationMode
+import me.rerere.rikkihub.data.model.mergeCollaborationEdit
 import me.rerere.rikkihub.utils.JsonInstant
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -94,6 +95,21 @@ class WorkRoutesTest {
 
     @Test(expected = IllegalArgumentException::class)
     fun `a partial legacy update cannot restore default permissions`() {
-        withWorkSettings(JsonObject(mapOf("mode" to JsonPrimitive("SOLO"))), CollaborationConfig(mainAware = false))
+        withWorkSettings(JsonObject(mapOf("mode" to JsonPrimitive("SOLO"))), CollaborationConfig(mainAware = false), preferenceEdit = true)
+    }
+
+    @Test fun `old preference-only clients keep the received baseline without pinning board mode or turning contacts off`() {
+        val shown = CollaborationConfig(mode = CollaborationMode.TRINE, allowRedispatch = false, companionSubagents = false)
+        val current = CollaborationConfig(instructions = "already saved", overrideFields = setOf("instructions"))
+        fun submit(key: String) = JsonInstant.decodeFromJsonElement(CollaborationConfig.serializer(),
+            withWorkSettings(JsonObject(mapOf(key to JsonPrimitive(false))), shown, preferenceEdit = true))
+        val now = current.over(shown)
+        val saved = checkNotNull(current.mergeCollaborationEdit(null, shown, submit("autoFollow"), now, false))
+        assertEquals("already saved", saved.instructions)
+        assertEquals(setOf("instructions", "autoFollow"), saved.overrideFields)
+        assertFalse(saved.autoFollow)
+        for (key in listOf("mainAware", "autoWake", "activeWake", "peerMessaging")) {
+            assertEquals(current, current.mergeCollaborationEdit(null, shown, submit(key), now, false))
+        }
     }
 }

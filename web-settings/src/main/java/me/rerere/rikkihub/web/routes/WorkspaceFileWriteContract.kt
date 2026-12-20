@@ -27,20 +27,19 @@ import java.nio.file.AccessDeniedException
 import java.nio.file.FileAlreadyExistsException
 import java.nio.file.NoSuchFileException
 
-internal const val MAX_FILE_WRITE_CONTENT_BYTES = 2 * 1024 * 1024
-// A valid JSON string may encode each byte as a six-byte escape. Bound the transport
-// as well as decoded content, rather than relying on Content-Length from the client.
-internal const val MAX_FILE_WRITE_BODY_BYTES = MAX_FILE_WRITE_CONTENT_BYTES * 6L + 1024
-
-internal suspend fun readWorkspaceFileWriteRequest(call: ApplicationCall): WriteWorkspaceFileRequest =
-    parseWorkspaceFileWriteRequest(
-        call.receiveChannel().readRemaining(MAX_FILE_WRITE_BODY_BYTES + 1).readByteArray()
-    )
-
-internal fun parseWorkspaceFileWriteRequest(bytes: ByteArray): WriteWorkspaceFileRequest {
-    if (bytes.size > MAX_FILE_WRITE_BODY_BYTES) throw fileRequestError(
+internal suspend fun readWorkspaceFileWriteRequest(
+    call: ApplicationCall,
+    maxContentBytes: Int? = null,
+): WriteWorkspaceFileRequest {
+    val maxBody = maxContentBytes?.let { it * 6L + 1024 } ?: Int.MAX_VALUE.toLong()
+    val bytes = call.receiveChannel().readRemaining(maxBody + 1).readByteArray()
+    if (bytes.size > maxBody) throw fileRequestError(
         "FILE_TOO_LARGE", HttpStatusCode.PayloadTooLarge, "File write request is too large"
     )
+    return parseWorkspaceFileWriteRequest(bytes, maxContentBytes)
+}
+
+internal fun parseWorkspaceFileWriteRequest(bytes: ByteArray, maxContentBytes: Int? = null): WriteWorkspaceFileRequest {
     val body = try {
         Json.parseToJsonElement(bytes.decodeToString(throwOnInvalidSequence = true)) as? JsonObject
     } catch (_: CharacterCodingException) {
@@ -53,7 +52,7 @@ internal fun parseWorkspaceFileWriteRequest(bytes: ByteArray): WriteWorkspaceFil
     }
     val content = (body["content"] as? JsonPrimitive)?.takeIf { it.isString }?.content
         ?: throw fileRequestError("FILE_INVALID_REQUEST", message = "content must be a string")
-    if (content.toByteArray(Charsets.UTF_8).size > MAX_FILE_WRITE_CONTENT_BYTES) {
+    if (maxContentBytes != null && content.toByteArray(Charsets.UTF_8).size > maxContentBytes) {
         throw fileRequestError("FILE_TOO_LARGE", HttpStatusCode.PayloadTooLarge, "File content is too large")
     }
     val overwrite = if ("overwrite" !in body) true else {

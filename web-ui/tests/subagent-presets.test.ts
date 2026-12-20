@@ -37,6 +37,10 @@ test("editable projection/clone never includes server-owned fields", () => {
   assert.equal(clone.key, "reviewer_2");
   assert.equal(clone.name, role.name);
   assert.ok(!("id" in clone));
+  assert.deepEqual(subagentPresetPayload(clone).copyFrom, { id: role.id, version: role.version });
+  const local = cloneSubagentPreset({ ...role, capabilities: ["WORKSPACE_READ", "BOARD"] }, [role], "local");
+  assert.deepEqual(subagentPresetPayload(local).copyFrom, { id: role.id, version: role.version, workspaceId: "local" });
+  assert.deepEqual(local.capabilities, ["BOARD"]);
   assert.notEqual(uniqueSubagentPresetKey("default", []), "default");
   assert.ok(uniqueSubagentPresetKey("a".repeat(32), [{ ...role, key: "a".repeat(32) }]).length <= 32);
 });
@@ -98,7 +102,7 @@ test("previews separate parent catalogue from private worker role prompt", () =>
   assert.ok(!preview.includes("disabled"));
   const worker = subagentPresetWorkerPreview(role);
   assert.ok(worker.startsWith("You are a workspace subagent"));
-  assert.ok(worker.includes("You cannot dispatch further subagents."));
+  assert.ok(worker.includes("Use the available communication tools"));
   assert.ok(worker.endsWith(role.systemPrompt));
 });
 

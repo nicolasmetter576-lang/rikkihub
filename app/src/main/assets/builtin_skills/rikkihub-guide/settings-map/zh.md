@@ -215,8 +215,6 @@ A path reads: 设置 › <page> › <item>. `##` headings are the groups on the 
   - 折叠块 [switch]
   - 碎句合并 [switch]
   - 自动精修 [switch]
-- 作品
-  - 推理等级
 
 ## 酒馆
 

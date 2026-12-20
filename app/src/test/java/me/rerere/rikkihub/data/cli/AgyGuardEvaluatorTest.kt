@@ -6,8 +6,6 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
-import me.rerere.rikkihub.data.ai.tools.BookPromptLanguage
-import me.rerere.rikkihub.data.book.history.BookHistoryStore
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -29,10 +27,6 @@ class AgyGuardEvaluatorTest {
         allowedSubagents: Set<String> = setOf("antiwriter-drafter"),
         filesScope: String? = null,
         usesSharedWorkspace: Boolean = false,
-        isBookWorkspace: Boolean = false,
-        lockedBookPaths: Set<String> = emptySet(),
-        bookHasActiveLock: ((String) -> Boolean)? = null,
-        bookLockPreviewer: ((String, String) -> me.rerere.rikkihub.data.book.history.BookLockedException?)? = null,
         onDenied: ((AgyGuardLogEntry) -> Unit)? = null,
     ) = AgyGuardEvalContext(
         workspaceId = "ws-1",
@@ -40,8 +34,6 @@ class AgyGuardEvaluatorTest {
         filesScope = filesScope,
         cwd = filesScope?.let { "/workspace/$it" } ?: "/workspace",
         usesSharedWorkspace = usesSharedWorkspace,
-        isBookWorkspace = isBookWorkspace,
-        bookPromptLanguage = BookPromptLanguage.ZH,
         turnKey = "conv-1:msg-1",
         config = config,
         allowedBuiltinTools = allowedTools,
@@ -49,9 +41,6 @@ class AgyGuardEvaluatorTest {
         allowedSubagents = allowedSubagents,
         exposedTargets = setOf("/upload", "/skills"),
         sessionStartMessage = "Keep replies aligned with system prompt.",
-        lockedBookPaths = lockedBookPaths,
-        bookHasActiveLock = bookHasActiveLock,
-        bookLockPreviewer = bookLockPreviewer,
         onDenied = onDenied,
     )
 
@@ -317,153 +306,17 @@ class AgyGuardEvaluatorTest {
         )
     }
 
-    @Test
-    fun `real BookHistoryStore chapter and passage locks block write edit symlink and shell without side effects`() {
-        val filesDir = tempFolder.newFolder("book-files")
-        val ch1 = File(filesDir, "chapter1.md")
-        val initialCh1 = "第一段是开放的普通正文内容，可以自由修改。\n\n这一段已经被作者彻底定稿锁定，任何模型和工具都不能修改它的字句。\n\n第三段也是开放的结尾内容。"
-        ch1.writeText(initialCh1)
-        val ch2 = File(filesDir, "chapter2.md")
-        val initialCh2 = "第二章全文已由作者定稿锁定，不允许任何覆盖或追加修改。"
-        ch2.writeText(initialCh2)
-
-        // Symlink inside workspace pointing to locked chapter2.md
-        val alias = File(filesDir, "alias.md").toPath()
-        Files.createSymbolicLink(alias, ch2.toPath())
-
-        val store = BookHistoryStore(filesDir.canonicalFile, clock = System::currentTimeMillis)
-        // Lock passage on line index 2 of chapter1.md
-        store.lockPassage(ch1.canonicalFile, initialCh1.toByteArray(), 2..2, web = false)
-        // Lock whole chapter2.md
-        store.lockChapter(ch2.canonicalFile, initialCh2.toByteArray(), web = false)
-
-        val ctx = baseContext(
-            hostFilesDir = filesDir,
-            isBookWorkspace = true,
-            lockedBookPaths = store.locks().keys,
-            bookHasActiveLock = { rel ->
-                val l = store.locksOf(rel)
-                l != null && (l.chapter != null || l.passages.any { it.dormantSince == null })
-            },
-            bookLockPreviewer = { rel, proposed -> store.previewWriteLock(rel, proposed) },
-        )
-
-        // 1. Whole-chapter lock blocks overwrite, append, and symlink alias write!
-        assertEquals(
-            "deny",
-            AgyGuardEvaluator.evaluate(
-                preTool("write_file", buildJsonObject { put("Path", "/workspace/chapter2.md"); put("Content", "new") }),
-                ctx,
-            ).str("decision"),
-        )
-        assertEquals(
-            "deny",
-            AgyGuardEvaluator.evaluate(
-                preTool("write_file", buildJsonObject { put("Path", "/workspace/chapter2.md"); put("Content", "\nextra"); put("Append", true) }),
-                ctx,
-            ).str("decision"),
-        )
-        assertEquals(
-            "deny",
-            AgyGuardEvaluator.evaluate(
-                preTool("write_file", buildJsonObject { put("Path", "/workspace/alias.md"); put("Content", "sneaky") }),
-                ctx,
-            ).str("decision"),
-        )
-
-        // 2. Passage lock: edit_file touching locked paragraph -> DENY with verbatim quote.
-        val editLockedResp = AgyGuardEvaluator.evaluate(
-            preTool("edit_file", buildJsonObject {
-                put("Path", "/workspace/chapter1.md")
-                put("Target", "任何模型和工具都不能修改它的字句")
-                put("Replacement", "我偏要改掉")
-            }),
-            ctx,
-        )
-        assertEquals("deny", editLockedResp.str("decision"))
-        assertTrue(editLockedResp.str("reason").orEmpty().contains("这一段已经被作者彻底定稿锁定"))
-
-        // 3. Passage lock: edit_file changing ONLY unlocked paragraph -> ALLOW.
-        val editUnlockedResp = AgyGuardEvaluator.evaluate(
-            preTool("edit_file", buildJsonObject {
-                put("Path", "/workspace/chapter1.md")
-                put("Target", "第一段是开放的普通正文内容，可以自由修改。")
-                put("Replacement", "第一段改写成新的开场描写。")
-            }),
-            ctx,
-        )
-        assertEquals("allow", editUnlockedResp.str("decision"))
-
-        // 4. Passage lock: batch Edits touching unlocked paragraphs -> ALLOW; touching locked -> DENY.
-        val batchAllow = AgyGuardEvaluator.evaluate(
-            preTool("edit_file", buildJsonObject {
-                put("Path", "/workspace/chapter1.md")
-                putJsonArray("Edits") {
-                    add(buildJsonObject { put("Target", "第一段是开放的普通正文内容，可以自由修改。"); put("Replacement", "改段一") })
-                    add(buildJsonObject { put("Target", "第三段也是开放的结尾内容。"); put("Replacement", "改段三") })
-                }
-            }),
-            ctx,
-        )
-        assertEquals("allow", batchAllow.str("decision"))
-
-        // 5. Batch Edits with empty target or overlapping targets on locked file -> fail-closed DENY.
-        val emptyTarget = AgyGuardEvaluator.evaluate(
-            preTool("edit_file", buildJsonObject {
-                put("Path", "/workspace/chapter1.md")
-                putJsonArray("Edits") {
-                    add(buildJsonObject { put("Target", ""); put("Replacement", "oops") })
-                }
-            }),
-            ctx,
-        )
-        assertEquals("deny", emptyTarget.str("decision"))
-
-        val overlapping = AgyGuardEvaluator.evaluate(
-            preTool("edit_file", buildJsonObject {
-                put("Path", "/workspace/chapter1.md")
-                putJsonArray("Edits") {
-                    add(buildJsonObject { put("Target", "第一段是开放的"); put("Replacement", "A") })
-                    add(buildJsonObject { put("Target", "开放的普通正文"); put("Replacement", "B") })
-                }
-            }),
-            ctx,
-        )
-        assertEquals("deny", overlapping.str("decision"))
-
-        // 6. Target not found in file -> ALLOW so agy returns its own normal mismatch error.
-        val noMatch = AgyGuardEvaluator.evaluate(
-            preTool("edit_file", buildJsonObject {
-                put("Path", "/workspace/chapter1.md")
-                put("Target", "这段文字根本不存在")
-                put("Replacement", "x")
-            }),
-            ctx,
-        )
-        assertEquals("allow", noMatch.str("decision"))
-
-        // 7. Shell mutation against locked chapter -> DENY.
-        assertEquals(
-            "deny",
-            AgyGuardEvaluator.evaluate(
-                preTool("run_command", buildJsonObject { put("CommandLine", "echo x > chapter2.md") }),
-                ctx,
-            ).str("decision"),
-        )
-
-        // Verify zero disk mutation and zero lock notices created during read-only preview.
-        assertEquals(initialCh1, ch1.readText())
-        assertEquals(initialCh2, ch2.readText())
-        assertTrue(store.notices().isEmpty())
-    }
 
     @Test
     fun `runSelfTest passes all probes and does not emit denial logs`() = runBlocking {
         val logged = mutableListOf<AgyGuardLogEntry>()
-        val ctx = baseContext(isBookWorkspace = true, onDenied = { logged += it })
+        val ctx = baseContext(onDenied = { logged += it })
         val report = AgyGuardEvaluator.runSelfTest(ctx)
         assertEquals(report.total, report.passed)
-        assertTrue(report.total >= 10)
+        assertEquals(setOf(
+            "normal_read", "artifact_deny", "outside_write_deny", "readonly_mounts_deny", "runtime_dir_deny",
+            "blocked_tool_deny", "subagent_deny", "protected_rm_deny", "protected_cp_allow",
+        ), report.items.map { it.id }.toSet())
         assertTrue(logged.isEmpty())
     }
 

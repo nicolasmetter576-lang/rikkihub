@@ -22,7 +22,6 @@ internal fun workspaceConfigChangeSpec(
     val newPresets = if (presetsChanged) WorkspaceSubagentPresets.parse(next.subagentPresets) else null
 
     if (current.root != next.root || current.mode != next.mode ||
-        current.hasConflictingModeFlags != next.hasConflictingModeFlags ||
         current.remoteEnabled != next.remoteEnabled ||
         current.shellStatus != next.shellStatus ||
         current.linuxRuntimeId != next.linuxRuntimeId ||
@@ -32,7 +31,7 @@ internal fun workspaceConfigChangeSpec(
 
     val old = WorkspaceToolEnablement.tryParse(current.toolEnablement)
     val new = WorkspaceToolEnablement.parse(next.toolEnablement)
-    val affected = WorkspaceToolEnablement.configurableIds.filterTo(linkedSetOf()) { id ->
+    val affected = WorkspaceToolEnablement.actionIds.filterTo(linkedSetOf()) { id ->
         // A damaged configuration has no available tools; explicit repair must invalidate old bindings.
         (old?.toolEnabled(id) ?: false) != new.toolEnabled(id)
     }
@@ -90,8 +89,7 @@ internal fun workspaceConfigChangeSpec(
         current.subagentAllowContext != next.subagentAllowContext ||
         current.firstMessageFileSnapshot != next.firstMessageFileSnapshot ||
         current.firstMessageFileSnapshotDepth != next.firstMessageFileSnapshotDepth ||
-        current.toolEnablement != next.toolEnablement || presetsChanged ||
-        current.bookPromptLanguage != next.bookPromptLanguage
+        current.toolEnablement != next.toolEnablement || presetsChanged
     ) return WorkspaceChangeSpec.toolPolicy(emptySet())
     return null
 }

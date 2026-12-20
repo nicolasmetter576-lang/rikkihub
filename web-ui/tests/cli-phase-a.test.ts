@@ -630,6 +630,7 @@ test("AGY history edits keep the draft across stale identity, upload and commit 
     "routes/conversations.tsx", "commitEditedMessage", {
       React: { useCallback: (fn: unknown) => fn },
       activeId: "c", editingSession: editor, isCliSession: true, canEditAgyHistory: true,
+      setEditingSession: () => assert.fail("ordinary editor used"),
       savingHistory,
       useChatInputStore: { getState: () => ({ drafts: { editing: draft } }) },
       detail: {
@@ -691,16 +692,17 @@ test("AGY without a native session edits local text only and rejects a session a
   let editor: unknown;
   await extractExecutable("routes/conversations.tsx", "handleStartEdit", {
     ...shared, retained: null, mayCheckAgyHistory: false, checkAgyHistory: () => assert.fail("local session probe"),
-    historyCheck: { current: 0 }, openHistoryDrafts: { current: new Set() },
+    historyCheck: { current: 0 },
     uuidv4: () => "local", useChatInputStore: { getState: () => ({
       setText: (key: string, text: string) => assert.deepEqual([key, text], ["edit-local", "body"]),
     }) },
-    setHistoryEditors: (update: (s: object) => { c: unknown }) => { editor = update({}).c; },
+    setEditingSession: (session: unknown) => { editor = session; },
   })(message);
   assert.ok(editor);
   assert.deepEqual(calls, []);
   const commit = (current: unknown) => extractExecutable("routes/conversations.tsx", "commitEditedMessage", {
     ...shared, detail: current, editingSession: editor, savingHistory: { current: new Set() },
+    setEditingSession: () => assert.fail("ordinary editor used"),
     useChatInputStore: { getState: () => ({ drafts: {} }) }, closeHistoryEditor: () => {},
   });
   const replacement = [{ type: "text", text: "/restart" }];
@@ -806,9 +808,9 @@ test("history support is checked only when editing an unresolved local session, 
       checkAgyHistory: extractExecutable("routes/conversations.tsx", "checkAgyHistory", shared),
       retained: null, canEditAgyHistory, mayCheckAgyHistory, agyEditableBody,
       t: (s: string) => s, toast: { error: (msg: string) => events.push(msg) },
-      uuidv4: () => "trial", openHistoryDrafts: { current: new Set() },
+      uuidv4: () => "trial",
       useChatInputStore: { getState: () => ({ setText: (key: string) => events.push(key) }) },
-      setHistoryEditors: () => {
+      setEditingSession: () => {
         assert.deepEqual(queryClient.getQueryData(runtimeKey), verified);
         events.push("edit");
       },

@@ -12,7 +12,8 @@ import { Button } from "~/components/ui/button";
 import { Checkbox } from "~/components/ui/checkbox";
 import { Input } from "~/components/ui/input";
 import { Switch } from "~/components/ui/switch";
-import { GenericSubagentSettings } from "~/components/subagent-access";
+import { GenericSubagentSettings, WorkerSourceAccess } from "~/components/subagent-access";
+import { useCollaboration, type CollaborationState } from "~/hooks/use-collaboration";
 import { CollaborationSettingsDialog } from "~/components/collaboration-settings";
 import {
   ConfirmDeleteDialog,
@@ -339,11 +340,13 @@ function AssistantEditor({ id }: { id?: string }) {
           checked={draft.enableMessageTitle === true}
           onCheckedChange={(checked) => updateDraft({ enableMessageTitle: checked })}
         />
+        <GenerationContinuation id={assistant.id} />
         <SettingsSwitchRow
           label={t("assistants.fields.enable_web_search")}
           checked={draft.enableWebSearch === true}
           onCheckedChange={(checked) => updateDraft({ enableWebSearch: checked })}
         />
+        <WorkerSourceAccess id={assistant.id} source="web" />
         <SettingsSwitchRow
           label={t("assistants.fields.allow_conversation_system_prompt")}
           checked={draft.allowConversationSystemPrompt === true}
@@ -364,6 +367,7 @@ function AssistantEditor({ id }: { id?: string }) {
           checked={draft.enableMemory === true}
           onCheckedChange={(checked) => updateDraft({ enableMemory: checked })}
         />
+        <WorkerSourceAccess id={assistant.id} source="memory" />
         <SettingsSwitchRow
           label={t("assistants.fields.use_global_memory")}
           checked={draft.useGlobalMemory === true}
@@ -468,6 +472,7 @@ function AssistantEditor({ id }: { id?: string }) {
           label: server.commonOptions.name || t("common.unnamed"),
         }))}
       />
+      <WorkerSourceAccess id={assistant.id} source="mcp" />
       <SettingsCheckboxGroup
         label={t("assistants.fields.mode_injections")}
         selected={draft.libraryEntryIds ?? []}
@@ -662,4 +667,23 @@ export function AssistantSkillsField({
       </div>
     </div>
   );
+}
+
+function GenerationContinuation({ id }: { id: string }) {
+  const { t } = useTranslation("page");
+  const query = useCollaboration("assistants", id);
+  const [sending, setSending] = React.useState(false);
+  if (!query.data) return null;
+  const current = query.data;
+  return <SettingsSwitchRow label={t("collaboration.autoContinue")} checked={current.effective.autoContinue}
+    onCheckedChange={(autoContinue) => {
+      if (sending) return;
+      setSending(true);
+      api.put<CollaborationState>(`assistants/${id}/collaboration`, {
+        config: { ...current.effective, autoContinue }, expected: current,
+      }, { retry: 0 }).catch(() => toast.error(t("collaboration.conflict"))).finally(async () => {
+        await query.refetch();
+        setSending(false);
+      });
+    }} />;
 }

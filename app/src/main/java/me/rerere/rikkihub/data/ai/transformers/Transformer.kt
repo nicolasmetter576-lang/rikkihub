@@ -19,7 +19,6 @@ class TransformerContext(
     val settings: Settings,
     val processingStatus: MutableStateFlow<String?> = MutableStateFlow(null),
     val workspaceCwd: String? = null,
-    val harnessMinimalWorkspace: Boolean = false,
     val exposeUpload: Boolean = true,
     /**
      * 本次请求的工作区能力快照：真实启用工具 stableId→wireName、挂载目标、
@@ -106,7 +105,6 @@ suspend fun List<UIMessage>.transforms(
     settings: Settings,
     processingStatus: MutableStateFlow<String?> = MutableStateFlow(null),
     workspaceCwd: String? = null,
-    harnessMinimalWorkspace: Boolean = false,
     exposeUpload: Boolean = true,
     workspaceCapabilities: WorkspaceRequestCapabilities? = null,
     turn: me.rerere.rikkihub.data.ai.tavern.PreparedTurn? = null,
@@ -118,7 +116,6 @@ suspend fun List<UIMessage>.transforms(
         settings = settings,
         processingStatus = processingStatus,
         workspaceCwd = workspaceCwd,
-        harnessMinimalWorkspace = harnessMinimalWorkspace,
         exposeUpload = exposeUpload,
         workspaceCapabilities = workspaceCapabilities,
         turn = turn,

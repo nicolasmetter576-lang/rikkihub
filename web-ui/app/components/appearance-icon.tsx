@@ -35,7 +35,6 @@ export const settingIcons = {
   tuiqiao_title: ["tuiqiao", "object_pen_line", PenLine],
   zaizao_title: ["zaizao", "object_rotate_ccw", RotateCcw],
   qubagu_title: ["qubagu", "object_highlighter", Highlighter],
-  book_settings_title: ["book", "object_book_text", BookText],
 } as const;
 
 export const actionIcons = {

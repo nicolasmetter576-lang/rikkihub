@@ -22,7 +22,7 @@ fun Settings.promptTemplateFor(assistant: Assistant?): PromptTemplate {
 
 /** 导入模板时，文字里写死这些工具名要提醒（应当写成 `{{tool:名字}}`）；太短、像普通单词的不算。 */
 val promptKnownToolNames: Set<String> by lazy {
-    BuiltinToolCatalog.all.filter { it.isTool && it.variantOf == null && '_' in it.id }.mapTo(HashSet()) { it.id }
+    BuiltinToolCatalog.all.filter { it.isTool && '_' in it.id }.mapTo(HashSet()) { it.id }
 }
 
 /** 全局选择和助手选择里还在引用的模板 id，包括已经删掉的。 */

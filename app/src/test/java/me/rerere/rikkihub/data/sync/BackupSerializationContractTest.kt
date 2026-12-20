@@ -134,8 +134,10 @@ class BackupSerializationContractTest {
 
     @Test
     fun `corrupt enablement in restored row fails closed not silently enabled`() {
-        // 备份里手工篡改过的值不能静默放行：严格解码抛错，isToolEnabled 全拒
-        for (bad in listOf("not-json", "[]", """{"bash":1}""", """{"search_web":false}""")) {
+        val mixed = entity("""{"bash":1,"search_web":false}""")
+        assertFalse(mixed.isToolEnabled(BuiltinToolIds.BASH))
+        assertTrue(mixed.isToolEnabled(BuiltinToolIds.SUBAGENT))
+        for (bad in listOf("not-json", "[]")) {
             assertNull(WorkspaceToolEnablement.tryParse(bad))
             val restored = entity(bad)
             assertFalse(restored.isToolEnabled(BuiltinToolIds.BASH))

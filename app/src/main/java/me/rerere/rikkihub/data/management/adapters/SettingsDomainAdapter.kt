@@ -127,9 +127,10 @@ class SettingsDomainAdapter(override val domain: ManagementDomain) : ManagementD
                 if (collection != "settings.assistants") rejectForbidden("Collaboration requires an ordinary assistant")
                 objectBaseline(action.id)
                 val owner = settings.assistants.first { it.id.toString() == action.id }
-                planCollaboration(ctx, settings, snapshot, owner.collaboration, action.config,
-                    "$collection[${action.id}].collaboration", acc.entries, acc.diff)
-                acc.operations += SettingsCollaborationOp(action.id, action.config)
+                val next = action.config?.patch(owner.collaboration, action.editFields)
+                planCollaboration(ctx, settings, snapshot, owner.collaboration, next,
+                    "$collection[${action.id}].collaboration", acc.entries, acc.diff, action.editFields)
+                acc.operations += SettingsCollaborationOp(action.id, next)
             }
             is SettingsAction.Create -> {
                 val id = SettingsCollectionInterpreter.nextObjectId(settings, collection) ?: ctx.hostIds.newObjectId()
@@ -472,19 +473,25 @@ internal suspend fun planCollaboration(
     path: String,
     entries: MutableList<ReadSetEntry>,
     diff: MutableList<DiffLine>,
+    editFields: Set<String>? = null,
 ) {
     if (previous == next) rejectInvalid("Collaboration configuration is unchanged")
     val json = SettingsCollectionInterpreter.strictJson
     fun fields(value: CollaborationConfig?) = value?.let { json.encodeToJsonElement(CollaborationConfig.serializer(), it).jsonObject }
-    diff += collaborationDiff(path, fields(previous), fields(next))
+    diff += collaborationDiff(path, fields(previous), fields(next)).filter {
+        editFields == null || it.path.substringAfterLast('.') in editFields || it.path == "$path.source"
+    }
     if (next == null) return
-    if (next.enabledSpecialistIds == null) {
+    val selectionEdited = editFields == null || "enabledSpecialistIds" in editFields
+    val fusionEdited = editFields == null || "fusionSpecialistId" in editFields ||
+        "mode" in editFields && next.mode == CollaborationMode.FUSION
+    if (selectionEdited && next.enabledSpecialistIds == null) {
         entries += ReadSetEntry.Collection(SubagentCollections.LIBRARY, ctx.read.collectionToken(SubagentCollections.LIBRARY))
     }
     val ids = buildSet {
-        addAll(next.enabledSpecialistIds.orEmpty())
-        next.fusionSpecialistId?.let(::add)
-        if (next.mode == CollaborationMode.FUSION) add(next.fusionSpecialistId ?: SubagentPresetRepository.archivistId)
+        if (selectionEdited) addAll(next.enabledSpecialistIds.orEmpty())
+        if (fusionEdited) next.fusionSpecialistId?.let(::add)
+        if (fusionEdited && next.mode == CollaborationMode.FUSION) add(next.fusionSpecialistId ?: SubagentPresetRepository.archivistId)
     }
     if (ids.size > SubagentPresetRepository.MAX_LIBRARY_PRESETS) rejectInvalid("Too many specialist IDs")
     for (id in ids) {
@@ -498,7 +505,7 @@ internal suspend fun planCollaboration(
         diff += DiffLine("$path.specialist[$id]", null, role["name"]?.jsonPrimitive?.content.orEmpty() +
             " " + role["capabilities"].toString())
     }
-    next.stewardModelId?.let { id ->
+    if (editFields == null || "stewardModelId" in editFields || "mode" in editFields && next.mode == CollaborationMode.TRINE) next.stewardModelId?.let { id ->
         val model = runCatching { Uuid.parse(id) }.getOrNull()?.let { settings.findModelById(it) }
             ?: rejectNotFound("Unknown collaboration model '$id'")
         if (!isToolCapableChatModel(model) || model.findProvider(settings.providers, checkOverwrite = false)?.enabled != true) {

@@ -1,5 +1,7 @@
 package me.rerere.rikkihub.data.mutation
 
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonObject
 import me.rerere.rikkihub.data.model.CollaborationConfig
@@ -18,8 +20,12 @@ import kotlin.uuid.Uuid
 @Serializable
 sealed interface ConversationMutationCommand {
 
+    @OptIn(ExperimentalSerializationApi::class)
     @Serializable
-    data class SetCollaboration(val config: CollaborationConfig?) : ConversationMutationCommand
+    data class SetCollaboration(
+        val config: CollaborationConfig?,
+        @EncodeDefault(EncodeDefault.Mode.NEVER) val editFields: Set<String>? = null,
+    ) : ConversationMutationCommand
 
     /** 元数据 patch；`null` 字段表示"不触碰"，显式 clearX 为 true 时才清除可空列。 */
     @Serializable

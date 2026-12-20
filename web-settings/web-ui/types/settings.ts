@@ -509,7 +509,6 @@ export interface Settings {
   ocrModelId?: string;
   ocrCliEffort?: string | null;
   memoryDream?: ModelChoice;
-  book?: ModelChoice;
   compression?: ModelChoice;
   assistantId: string;
   providers: ProviderProfile[];

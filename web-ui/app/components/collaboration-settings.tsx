@@ -46,7 +46,7 @@ function Editor({ scope, id, onOpenChange, onMaterials }: Props) {
   const library = useQuery({ queryKey: subagentPresetLibraryQueryKey, queryFn: subagentPresetLibraryApi.list });
   const providers = useSettingsStore((state) => state.settings?.providers);
   const chatModelId = useSettingsStore((state) => state.settings?.chatModelId);
-  const models = React.useMemo(() => subagentPresetModels(providers), [providers]);
+  const models = React.useMemo(() => subagentPresetModels(providers, false), [providers]);
   const [draft, setDraft] = React.useState<{ base: CollaborationState; value: CollaborationConfig } | null>(null);
   const [error, setError] = React.useState<string>();
   const [conflict, setConflict] = React.useState(false);
@@ -86,13 +86,13 @@ function Editor({ scope, id, onOpenChange, onMaterials }: Props) {
 
   // Switches use the server's resolved settings. Keep unsubmitted text and multi-select
   // edits local even when another switch is saved while the editor is open.
-  const save = async (next: CollaborationConfig | null, keepDraft = false) => {
-    if (!base || inFlight.current || generating || conflict) return;
+  const save = async (next: CollaborationConfig | null, keepDraft = false, chooseMode = false) => {
+    if (!base || inFlight.current || conflict) return;
     inFlight.current = true;
     setSaving(true);
     setError(undefined);
     try {
-      const saved = await api.put<CollaborationState>(`${scope}/${id}/collaboration`, { config: next, expected: base });
+      const saved = await api.put<CollaborationState>(`${scope}/${id}/collaboration`, { config: next, expected: base, chooseMode });
       await queries.cancelQueries({ queryKey: ["collaboration", scope, id] });
       queries.setQueryData(["collaboration", scope, id], saved);
       await dispatch.refetch();
@@ -122,7 +122,7 @@ function Editor({ scope, id, onOpenChange, onMaterials }: Props) {
     void queries.invalidateQueries({ queryKey: scopeIsAssistant ? ["companion"] : ["companion", id] });
   };
   const change = async (action: SubagentEdit) => {
-    if (!state || !base || inFlight.current || generating || conflict) return;
+    if (!state || !base || inFlight.current || conflict) return;
     inFlight.current = true;
     setSaving(true);
     setNotice(undefined);
@@ -143,13 +143,12 @@ function Editor({ scope, id, onOpenChange, onMaterials }: Props) {
     }
   };
   const apply = (patch: Partial<CollaborationConfig>) => {
-    if (base) void save({ ...base.effective, ...patch }, true);
+    if (base) void save({ ...base.effective, ...patch }, true, "mode" in patch);
   };
   const edit = (patch: Partial<Pick<CollaborationConfig, "enabledSpecialistIds" | "instructions">>) => {
     if (base && config) setDraft({ base, value: { ...config, ...patch } });
   };
-  function toggle(field: "mainAware" | "autoFollow" | "autoWake" | "activeWake" | "peerMessaging"
-    | "allowRedispatch" | "companionSubagents" | "autoContinue") {
+  function toggle(field: "autoFollow" | "allowRedispatch" | "companionSubagents") {
     return <label className="flex min-h-9 items-center justify-between gap-3 text-sm">
       <span>{t(`collaboration.${field}`)}</span>
       <Switch checked={config?.[field] ?? false} onCheckedChange={(value) => apply({ [field]: value })} />
@@ -162,7 +161,7 @@ function Editor({ scope, id, onOpenChange, onMaterials }: Props) {
   const fusion = config?.mode === "FUSION";
   const boardOff = !fusion && boardSpecialist?.enabled === false;
   const items = fusion ? preview?.tools ?? [] :
-    roles.filter((role) => preview?.available.includes(role.id)).map((role) => role.name);
+    roles.filter((role) => preview?.available.includes(role.id)).map((role) => roles.some(r => r.id !== role.id && r.name === role.name) ? `${role.name} · ${role.key}` : role.name);
   const followingModel = scopeIsAssistant
     ? models.find((model) => model.value === (owner?.chatModelId || chatModelId))?.label
     : preview?.defaultModel;
@@ -176,7 +175,7 @@ function Editor({ scope, id, onOpenChange, onMaterials }: Props) {
       {query.isPending ? <p role="status">{t("list.loading")}</p> : null}
       {query.isError ? <Button variant="outline" onClick={() => void query.refetch()}>{t("presets.retry")}</Button> : null}
       {generating && <p role="status" className="text-xs text-muted-foreground">{t("dispatch.generating")}</p>}
-      {base && config ? <fieldset disabled={saving || conflict || generating} className="min-h-0 min-w-0 space-y-2 overflow-y-auto px-1 pb-1">
+      {base && config ? <fieldset disabled={saving || conflict} className="min-h-0 min-w-0 space-y-2 overflow-y-auto px-1 pb-1">
         <div className="grid grid-cols-3 gap-1 rounded-lg bg-muted p-1">
           {(["SOLO", "FUSION", "TRINE"] as const).map((mode) => <Button type="button" size="sm"
             key={mode} aria-pressed={config.mode === mode} variant={config.mode === mode ? "default" : "ghost"}
@@ -227,7 +226,7 @@ function Editor({ scope, id, onOpenChange, onMaterials }: Props) {
         {config.mode !== "SOLO" ? <>
           <div ref={modelSelect} className="flex min-h-9 items-center justify-between gap-3 text-sm">{t("collaboration.model")}
             <ModelPicker choice={{ modelId: config.stewardModelId, cliEffort: config.stewardCliEffort }}
-              follow={[t("collaboration.model_chat"), followingModel].filter(Boolean).join(" · ")} need="tools"
+              follow={[t("collaboration.model_chat"), followingModel].filter(Boolean).join(" · ")}
               allow={m => models.some(o => o.value === m.id)}
               onChange={({ modelId, cliEffort }) => apply({ stewardModelId: modelId ?? null, stewardCliEffort: cliEffort })} />
           </div>
@@ -241,29 +240,15 @@ function Editor({ scope, id, onOpenChange, onMaterials }: Props) {
               <Button size="sm" variant="link" asChild><Link target="_blank" rel="noopener" to="/settings/providers">{t("dispatch.repair")}</Link></Button>}
           </div>}
           {toggle("autoFollow")}
-          {toggle("mainAware")}
-          {config.mainAware && preview?.problems.main && <p className="text-xs text-destructive">
+          {preview?.problems.main && <p className="text-xs text-destructive">
             {reason(preview.problems.main)}
             <Button asChild size="sm" variant="link"><Link target="_blank" rel="noopener" to={`/settings/assistants/${base.assistantId}`}>{t("dispatch.repair")}</Link></Button>
           </p>}
-          {!config.mainAware ? <p className="text-xs text-muted-foreground">{t("collaboration.hidden")}</p> : null}
-        </> : base.boardId ? <label className="flex items-center justify-between gap-4 text-sm">
-          <span>{t("collaboration.solo_access")}</span>
-          <Switch checked={config.mainAware} onCheckedChange={(mainAware) => apply({ mainAware })} />
-        </label> : null}
-        {state && <details className="border-t pt-2 text-sm">
+        </> : null}
+        {state && !legacy && (config.mode !== "SOLO" || dispatching) && <details className="border-t pt-2 text-sm">
           <summary className="cursor-pointer font-medium">{t("collaboration.controls")}</summary>
-          {toggle("autoWake")}
-          {toggle("activeWake")}
-          {!config.autoWake && <p className="text-xs text-muted-foreground">
-            {t(config.activeWake ? "collaboration.aiWake" : "collaboration.manualWake")}
-          </p>}
           {config.mode !== "SOLO" && toggle("companionSubagents")}
-          {toggle("peerMessaging")}
-          {config.peerMessaging && <p className="text-xs text-muted-foreground">{t("collaboration.independent")}</p>}
           {toggle("allowRedispatch")}
-          {toggle("autoContinue")}
-          <p className="text-xs text-muted-foreground">{t("collaboration.continueHint")}</p>
         </details>}
         {key && previewQuery.isPending ? <p role="status" className="text-xs text-muted-foreground">{t("collaboration.loading")}</p> : null}
         {key && previewQuery.isError ? <p role="status" className="text-xs text-muted-foreground">
@@ -339,6 +324,9 @@ function Editor({ scope, id, onOpenChange, onMaterials }: Props) {
                 <span>{role.name} {!role.enabled ? t("presets.disabled") : null}
                   <span className="block text-xs text-muted-foreground">{role.enabled && directory?.unavailable[role.id]
                     ? reason(directory.unavailable[role.id]) : role.description}</span>
+                  {directory?.roleTools?.[role.id] && <span className="block break-words text-xs text-muted-foreground">
+                    {directory.roleTools[role.id].join(" · ") || t("collaboration.no_tools")}
+                  </span>}
                 </span>
               </label>)}
             </fieldset> : null;
@@ -372,14 +360,14 @@ function Editor({ scope, id, onOpenChange, onMaterials }: Props) {
         }}>{t("presets.reload")}</Button> : null}
       </div> : null}
       <DialogFooter className="flex-wrap sm:justify-between">
-        {base?.config ? <Button disabled={saving || conflict || generating} variant="outline" onClick={() => {
+        {base?.config ? <Button disabled={saving || conflict} variant="outline" onClick={() => {
           if (mayDiscard()) void save(null);
         }}><RotateCcw />{t(scopeIsAssistant ? "collaboration.reset" : "collaboration.follow")}</Button> : null}
         <div className="ml-auto flex gap-2">
           <Button variant={draft ? "ghost" : "default"} disabled={saving} onClick={close}>
             {t(draft ? "presets.cancel" : "collaboration.done")}
           </Button>
-          {draft ? <Button disabled={saving || conflict || generating} onClick={() => void save(draft.value)}>{t("presets.save")}</Button> : null}
+          {draft ? <Button disabled={saving || conflict} onClick={() => void save(draft.value, false, legacy && draft.value.enabledSpecialistIds !== draft.base.effective.enabledSpecialistIds)}>{t("presets.save")}</Button> : null}
         </div>
       </DialogFooter>
     </DialogContent>

@@ -59,7 +59,7 @@
     <string name="collab_material">單獨傳資料</string>
     <string name="collab_material_tag">資料</string>
     <string name="collab_contains_images">含圖片</string>
-    <string name="collab_material_hint">不進入主對話。文字最多 512 KB，圖片最多 8 張，合計 20 MB。</string>
+    <string name="collab_material_hint">不進入主對話。可接收的內容取決於對方模型的上下文和圖片支援。</string>
     <string name="collab_local">手機檔案</string>
     <string name="collab_workspace">工作區</string>
     <string name="collab_no_files">資料夾是空的</string>
@@ -81,4 +81,8 @@
     <string name="collab_inbox_collapse">收合</string>
     <string name="collab_remove_confirm">移除此委託和附件副本？</string>
     <string name="collab_remove_continue">移除這份原稿和附件副本？移除後將依序繼續處理後續資料。</string>
+    <string name="collab_edit_conflict">這項設定已在別處更改。你的草稿仍在，請對照後再選擇。</string>
+    <string name="collab_use_latest">採用目前的值</string>
+    <string name="collab_use_draft">儲存我的草稿</string>
+    <string name="collab_current_value">目前的值</string>
 </resources>

@@ -28,7 +28,6 @@ import me.rerere.rikkihub.data.repository.ConversationRepository
 import me.rerere.rikkihub.data.repository.FavoriteRepository
 import me.rerere.rikkihub.data.repository.FolderRepository
 import me.rerere.rikkihub.data.repository.MemoryRepository
-import me.rerere.rikkihub.data.ai.tools.WorkspacePersistentBashSessionManager
 import me.rerere.rikkihub.data.repository.SubagentPresetRepository
 import me.rerere.rikkihub.data.repository.WorkspaceRepository
 import me.rerere.rikkihub.data.workspace.WorkspaceDeviceDirectoryService
@@ -73,7 +72,6 @@ fun Application.configureWebApi(
     providerManager: ProviderManager,
     workspaceRepository: WorkspaceRepository,
     terminalManager: WebWorkspaceTerminalManager,
-    persistentBashSessionManager: WorkspacePersistentBashSessionManager,
     favoriteRepo: FavoriteRepository,
     translationHandler: TranslationHandler,
     deviceService: WorkspaceDeviceDirectoryService? = null,
@@ -89,7 +87,6 @@ fun Application.configureWebApi(
     characterService: me.rerere.rikkihub.data.character.CharacterService? = null,
     usageStats: me.rerere.rikkihub.web.routes.WebUsageStats? = null,
     fileManager: me.rerere.rikkihub.data.files.FileManagerService? = null,
-    book: me.rerere.rikkihub.web.routes.WebBookServices? = null,
     remoteService: me.rerere.rikkihub.data.workspace.WorkspaceRemoteService? = null,
     // Optional injection point for DI (AppModule); null → per-server instance
     // under filesDir/web-auth (fail-closed default, no external wiring needed).
@@ -186,7 +183,6 @@ fun Application.configureWebApi(
                     providerManager = providerManager,
                     workspaceRepository = workspaceRepository,
                     terminalManager = terminalManager,
-                    persistentBashSessionManager = persistentBashSessionManager,
                     favoriteRepo = favoriteRepo,
                     translationHandler = translationHandler,
                     context = context,
@@ -203,7 +199,6 @@ fun Application.configureWebApi(
                     characterService = characterService,
                     usageStats = usageStats,
                     fileManager = fileManager,
-                    book = book,
                     remoteService = remoteService,
                     acpSessionManager = acpSessionManager,
                     envSetupService = envSetupService,
@@ -242,7 +237,6 @@ private fun Route.installApiRoutes(
     providerManager: ProviderManager,
     workspaceRepository: WorkspaceRepository,
     terminalManager: WebWorkspaceTerminalManager,
-    persistentBashSessionManager: WorkspacePersistentBashSessionManager,
     favoriteRepo: FavoriteRepository,
     translationHandler: TranslationHandler,
     context: Context,
@@ -259,7 +253,6 @@ private fun Route.installApiRoutes(
     characterService: me.rerere.rikkihub.data.character.CharacterService? = null,
     usageStats: me.rerere.rikkihub.web.routes.WebUsageStats? = null,
     fileManager: me.rerere.rikkihub.data.files.FileManagerService? = null,
-    book: me.rerere.rikkihub.web.routes.WebBookServices? = null,
     remoteService: me.rerere.rikkihub.data.workspace.WorkspaceRemoteService? = null,
     acpSessionManager: me.rerere.rikkihub.data.cli.AcpSessionManager? = null,
     envSetupService: me.rerere.rikkihub.data.workspace.WorkspaceEnvSetupService? = null,
@@ -306,7 +299,6 @@ private fun Route.installApiRoutes(
         providerManager,
         workspaceRepository,
         terminalManager,
-        persistentBashSessionManager,
         chatService,
         translationHandler,
         deviceService = deviceService,
@@ -323,7 +315,6 @@ private fun Route.installApiRoutes(
         characterService = characterService,
         usageStats = usageStats,
         fileManager = fileManager,
-        book = book,
         remoteService = remoteService,
         envSetupService = envSetupService,
         localConversion = localConversion,

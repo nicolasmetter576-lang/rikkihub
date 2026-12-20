@@ -298,7 +298,6 @@ private fun ConvertPreflightDialog(
                                 ),
                             )
                         }
-                        if (p.bookMode) Text(stringResource(R.string.workspace_convert_preflight_book))
                         if (p.resumable) Text(stringResource(R.string.workspace_convert_preflight_resume))
                     },
                 )

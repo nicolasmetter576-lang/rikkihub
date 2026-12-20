@@ -4,7 +4,6 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import me.rerere.ai.ui.UIMessagePart
-import me.rerere.rikkihub.data.ai.tools.persistentBashSessionKey
 import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.db.dao.WorkspaceDAO
 import me.rerere.rikkihub.data.db.entity.WorkspaceEntity
@@ -87,22 +86,15 @@ class WorkspaceCwdScopeTest {
     @Test
     fun `reminder names the confined directory`() {
         val caps = WorkspaceRequestCapabilities(
-            workspaceId = "w", workspaceName = "test", harnessMinimal = false,
+            workspaceId = "w", workspaceName = "test",
             availableToolNames = emptyMap(), exposedTargets = emptySet(), filesScope = "a/b",
         )
-        val prompt = workspaceReminderPrompt("test", false, emptySet(), "/workspace/a/b", emptyMap(), caps)
+        val prompt = workspaceReminderPrompt("test", emptySet(), "/workspace/a/b", emptyMap(), caps)
         assertTrue(prompt, prompt.contains("You are confined to `/workspace/a/b`"))
-        val unscoped = workspaceReminderPrompt("test", false, emptySet(), "/workspace/a/b", emptyMap(), caps.copy(filesScope = null))
+        val unscoped = workspaceReminderPrompt("test", emptySet(), "/workspace/a/b", emptyMap(), caps.copy(filesScope = null))
         assertFalse(unscoped.contains("confined"))
     }
 
-    @Test
-    fun `persistent bash sessions never share a shell across scopes`() {
-        assertEquals("w", persistentBashSessionKey("w", null))
-        assertNotEquals(persistentBashSessionKey("w", null, "a"), persistentBashSessionKey("w", null))
-        assertNotEquals(persistentBashSessionKey("w", null, "a"), persistentBashSessionKey("w", null, "b"))
-        assertNotEquals(persistentBashSessionKey("w", "o", "a"), persistentBashSessionKey("w", null, "a"))
-    }
 
     @Test
     fun `attachments are copied once and keep their metadata`() = runBlocking {

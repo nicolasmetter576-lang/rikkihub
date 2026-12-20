@@ -10,9 +10,6 @@ import kotlinx.coroutines.runBlocking
 import me.rerere.rikkihub.data.ai.tools.BuiltinToolIds
 import me.rerere.rikkihub.data.ai.tools.buildWorkspaceTools
 import me.rerere.rikkihub.data.ai.tools.resolveWorkspaceToolApproval
-import me.rerere.rikkihub.data.book.BookManifest
-import me.rerere.rikkihub.data.book.BookManifestException
-import me.rerere.rikkihub.data.book.BookStore
 import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.db.dao.WorkspaceConfigPatch
 import me.rerere.rikkihub.data.db.dao.WorkspaceDAO
@@ -227,14 +224,8 @@ class WorkspaceRemoteFeatureTest {
             override suspend fun setShellCompatibilityMode(id: String, enabled: Boolean, updatedAt: Long) = 0
             override suspend fun setFirstMessageFileSnapshot(id: String, enabled: Boolean, updatedAt: Long) = 0
             override suspend fun setFirstMessageFileSnapshotDepth(id: String, depth: Int, updatedAt: Long) = 0
-            override suspend fun setBookMode(id: String, enabled: Boolean, updatedAt: Long) = 0
-            override suspend fun setBookPromptLanguage(id: String, language: String, updatedAt: Long) = 0
             override suspend fun setRemoteEnabled(id: String, enabled: Boolean, updatedAt: Long): Int {
                 wsMap[id]?.let { wsMap[id] = it.copy(remoteEnabled = enabled, updatedAt = updatedAt) }
-                return 1
-            }
-            override suspend fun setHarnessMinimal(id: String, enabled: Boolean, updatedAt: Long): Int {
-                wsMap[id]?.let { wsMap[id] = it.copy(harnessMinimal = enabled, updatedAt = updatedAt) }
                 return 1
             }
             override suspend fun setFreehand(id: String, enabled: Boolean, updatedAt: Long): Int {
@@ -364,13 +355,13 @@ class WorkspaceRemoteFeatureTest {
             shellStatus = WorkspaceShellStatus.DISABLED.name,
             remoteEnabled = true,
         )
-        val remoteHarnessWs = remoteNormalWs.copy(harnessMinimal = true, exposeUpload = true, exposeSkills = true, exposeToolOutputs = true)
+        val allMounts = remoteNormalWs.copy(exposeUpload = true, exposeSkills = true, exposeToolOutputs = true)
 
         assertTrue(remoteNormalWs.filesReady)
         assertTrue(remoteNormalWs.shellReady)
-        assertTrue(remoteHarnessWs.filesReady)
-        assertTrue(remoteHarnessWs.shellReady)
-        assertEquals(setOf("/tool_outputs", "/subagent_runs"), remoteHarnessWs.exposedMountTargets())
+        assertTrue(allMounts.filesReady)
+        assertTrue(allMounts.shellReady)
+        assertEquals(setOf("/tool_outputs", "/subagent_runs"), allMounts.exposedMountTargets())
 
         assertFalse(resolveWorkspaceToolApproval(BuiltinToolIds.WORKSPACE_SHELL, emptyMap(), remoteEnabled = false))
         assertTrue(resolveWorkspaceToolApproval(BuiltinToolIds.WORKSPACE_SHELL, emptyMap(), remoteEnabled = true))
@@ -423,10 +414,7 @@ class WorkspaceRemoteFeatureTest {
             override suspend fun setShellCompatibilityMode(id: String, enabled: Boolean, updatedAt: Long) = 0
             override suspend fun setFirstMessageFileSnapshot(id: String, enabled: Boolean, updatedAt: Long) = 0
             override suspend fun setFirstMessageFileSnapshotDepth(id: String, depth: Int, updatedAt: Long) = 0
-            override suspend fun setBookMode(id: String, enabled: Boolean, updatedAt: Long) = 0
-            override suspend fun setBookPromptLanguage(id: String, language: String, updatedAt: Long) = 0
             override suspend fun setRemoteEnabled(id: String, enabled: Boolean, updatedAt: Long) = 1
-            override suspend fun setHarnessMinimal(id: String, enabled: Boolean, updatedAt: Long) = 0
             override suspend fun setFreehand(id: String, enabled: Boolean, updatedAt: Long): Int =
                 if (wsMap.computeIfPresent(id) { _, row -> row.copy(freehand = enabled, updatedAt = updatedAt) } != null) 1 else 0
             override suspend fun setCodemodeMode(id: String, mode: String, updatedAt: Long) = 0
@@ -521,86 +509,13 @@ class WorkspaceRemoteFeatureTest {
         assertEquals(WorkspaceChangeSpec.structural(), spec)
     }
 
-    @Test
-    fun `remote book workspace requires manual initialization and supports missing chapter completion`() = runBlocking {
-        val remoteRow = WorkspaceEntity(
-            id = "wr", name = "远程小说", root = "wr",
-            shellStatus = WorkspaceShellStatus.DISABLED.name,
-            createdAt = 1L, updatedAt = 1L, bookMode = true, remoteEnabled = true,
-        )
-        val localRow = WorkspaceEntity(
-            id = "wl", name = "本地小说", root = "wl",
-            shellStatus = WorkspaceShellStatus.DISABLED.name,
-            createdAt = 1L, updatedAt = 1L, bookMode = true, remoteEnabled = false,
-        )
-        val remoteFiles = File(base, "wr/files").apply { mkdirs() }
-        val localFiles = File(base, "wl/files").apply { mkdirs() }
-        File(remoteFiles, "第1章.md").writeText("第一章已有正文")
-
-        val dao = Proxy.newProxyInstance(WorkspaceDAO::class.java.classLoader, arrayOf(WorkspaceDAO::class.java)) { _, method, args ->
-            when (method.name) {
-                "getById" -> when (args[0]) {
-                    "wr" -> remoteRow
-                    "wl" -> localRow
-                    else -> null
-                }
-                else -> error("Unexpected DAO method: ${method.name}")
-            }
-        } as WorkspaceDAO
-
-        val dataStore = PreferenceDataStoreFactory.create(scope = scope, produceFile = { File(base, "settings.preferences_pb") })
-        val settings = SettingsStore.forTesting(dataStore, MutationRuntime(File(base, "mutation"), File(base, "restore")), scope)
-        val manager = WorkspaceManager(base)
-        val repository = WorkspaceRepository(
-            dao = dao,
-            manager = LocalWorkspaceBackend(manager, RootfsInstaller(manager), File("/nonexistent"), null),
-            settingsStore = settings,
-            runtimeGate = WorkspaceRuntimeGate(joinTimeoutMillis = 2_000L),
-        )
-        val store = BookStore(repository, File(base, "book-cache"))
-
-        // Remote book without .book/book.json must fail cleanly with UNINITIALIZED instead of auto-creating.
-        try {
-            store.open("wr")
-            fail("Expected BookManifestException(UNINITIALIZED)")
-        } catch (e: BookManifestException) {
-            assertEquals(BookManifestException.Reason.UNINITIALIZED, e.reason)
-        }
-        assertFalse(File(remoteFiles, ".book/book.json").exists())
-
-        // Manual initialize creates .book/book.json, .book/chapters, .book/branches and scans existing files.
-        val initialized = store.initialize("wr")
-        assertTrue(File(remoteFiles, ".book/book.json").isFile)
-        assertTrue(File(remoteFiles, ".book/chapters").isDirectory)
-        assertTrue(File(remoteFiles, ".book/branches").isDirectory)
-        assertEquals(listOf("第1章.md"), initialized.entries.map { it.path })
-
-        // Add a missing chapter reference in manifest and verify initializeMissingFiles only creates missing file.
-        store.edit("wr") { book ->
-            book.manifest.addChapters(
-                listOf(me.rerere.rikkihub.data.book.BookChapter(BookManifest.newId(), "sub/第2章.md", "第二章")),
-                afterId = book.entries.first().id,
-            )
-        }
-        assertTrue(store.open("wr").entries.first { it.path == "sub/第2章.md" }.missing)
-        val filled = store.initializeMissingFiles("wr")
-        assertEquals(listOf("sub/第2章.md"), filled.createdPaths)
-        assertTrue(File(remoteFiles, "sub/第2章.md").isFile)
-        assertEquals("", File(remoteFiles, "sub/第2章.md").readText())
-        assertEquals("第一章已有正文", File(remoteFiles, "第1章.md").readText())
-
-        // Local workspace preserves legacy automatic initialization.
-        val localBook = store.open("wl")
-        assertTrue(File(localFiles, ".book/book.json").isFile)
-        assertEquals(0, localBook.entries.size)
-    }
 
     @Test
-    fun `1A-8 disableRemote clears remote sync state while preserving remote history`() = runBlocking {
+    fun `1A-8 disableRemote preserves retired mirror state and history`() = runBlocking {
         val wsRow = WorkspaceEntity(
             id = "ws-sync-clear", name = "RemoteBook", root = "ws-sync-clear",
             shellStatus = WorkspaceShellStatus.DISABLED.name,
-            createdAt = 1L, updatedAt = 1L, remoteEnabled = true, bookMode = true,
+            createdAt = 1L, updatedAt = 1L, remoteEnabled = true, previousWorkspaceConfig = """{"mode":"BOOK"}""",
         )
         val wsMap = java.util.concurrent.ConcurrentHashMap<String, WorkspaceEntity>().apply { put(wsRow.id, wsRow) }
         val wsDao = object : WorkspaceDAO {
@@ -623,14 +538,8 @@ class WorkspaceRemoteFeatureTest {
             override suspend fun setShellCompatibilityMode(id: String, enabled: Boolean, updatedAt: Long) = 0
             override suspend fun setFirstMessageFileSnapshot(id: String, enabled: Boolean, updatedAt: Long) = 0
             override suspend fun setFirstMessageFileSnapshotDepth(id: String, depth: Int, updatedAt: Long) = 0
-            override suspend fun setBookMode(id: String, enabled: Boolean, updatedAt: Long) = 0
-            override suspend fun setBookPromptLanguage(id: String, language: String, updatedAt: Long) = 0
             override suspend fun setRemoteEnabled(id: String, enabled: Boolean, updatedAt: Long): Int {
                 wsMap[id]?.let { wsMap[id] = it.copy(remoteEnabled = enabled, updatedAt = updatedAt) }
-                return 1
-            }
-            override suspend fun setHarnessMinimal(id: String, enabled: Boolean, updatedAt: Long): Int {
-                wsMap[id]?.let { wsMap[id] = it.copy(harnessMinimal = enabled, updatedAt = updatedAt) }
                 return 1
             }
             override suspend fun setFreehand(id: String, enabled: Boolean, updatedAt: Long): Int {
@@ -676,18 +585,15 @@ class WorkspaceRemoteFeatureTest {
         val manager = WorkspaceManager(File(base, "ws-disable-base"))
         val localBackend = LocalWorkspaceBackend(manager, RootfsInstaller(manager), File(base, "tmp-disable"), null)
         val pool = me.rerere.workspace.ssh.SshConnectionPool(targetProvider = { null })
-        val sshBackend = me.rerere.workspace.ssh.SshWorkspaceBackend(pool, localBackend, File(base, "ssh-tmp-disable"))
-        val syncedBackend = me.rerere.workspace.ssh.SyncedBookSshBackend(pool, sshBackend, localBackend)
         val repository = WorkspaceRepository(
             dao = wsDao,
             manager = localBackend,
             settingsStore = settings,
             runtimeGate = WorkspaceRuntimeGate(joinTimeoutMillis = 2_000L),
-            syncedBookBackend = syncedBackend,
         )
         val service = WorkspaceRemoteService(wsDao, remoteDao, secretStore, pool, repository)
         try {
-            val mirrorParent = syncedBackend.filesDir(wsRow.root).parentFile!!
+            val mirrorParent = localBackend.filesDir(wsRow.root + ".remote").parentFile!!
             mirrorParent.mkdirs()
             val syncStateFile = File(mirrorParent, ".remote_sync_state.json").apply {
                 writeText("""{"remoteBase":"/novel","anchorMtimeSec":1,"entries":{}}""")
@@ -699,7 +605,7 @@ class WorkspaceRemoteFeatureTest {
 
             service.disableRemote(wsRow.id, clearCredentials = false)
 
-            assertFalse("disableRemote must clear .remote_sync_state.json", syncStateFile.exists())
+            assertEquals("""{"remoteBase":"/novel","anchorMtimeSec":1,"entries":{}}""", syncStateFile.readText())
             assertTrue("disableRemote must preserve remote book history", historyMarker.isFile)
         } finally {
             pool.closeAll()

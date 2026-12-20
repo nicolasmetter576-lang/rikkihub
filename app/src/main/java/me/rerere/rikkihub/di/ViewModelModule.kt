@@ -23,16 +23,6 @@ import me.rerere.rikkihub.ui.pages.extensions.skills.SkillDetailVM
 import me.rerere.rikkihub.ui.pages.extensions.skills.SkillsVM
 import me.rerere.rikkihub.ui.pages.extensions.workspace.WorkspaceDetailVM
 import me.rerere.rikkihub.ui.pages.extensions.workspace.WorkspaceVM
-import me.rerere.rikkihub.ui.pages.extensions.workspace.book.BookImportVM
-import me.rerere.rikkihub.ui.pages.extensions.workspace.book.BeatBoardVM
-import me.rerere.rikkihub.ui.pages.extensions.workspace.book.BookOutlineVM
-import me.rerere.rikkihub.ui.pages.extensions.workspace.book.BookBranchMergeVM
-import me.rerere.rikkihub.ui.pages.extensions.workspace.book.BookHistoryVM
-import me.rerere.rikkihub.ui.pages.extensions.workspace.book.BookReplaceVM
-import me.rerere.rikkihub.ui.pages.extensions.workspace.book.BookTrashVM
-import me.rerere.rikkihub.ui.pages.extensions.workspace.book.ChapterOutlineVM
-import me.rerere.rikkihub.ui.pages.extensions.workspace.book.BookVM
-import me.rerere.rikkihub.ui.pages.extensions.workspace.book.bookMentions
 import me.rerere.rikkihub.ui.pages.setting.SettingVM
 import me.rerere.rikkihub.ui.pages.setting.subagent.SubagentLibraryVM
 import me.rerere.rikkihub.ui.pages.share.handler.ShareHandlerVM
@@ -119,48 +109,6 @@ val viewModelModule = module {
     // viewModelOf 会对全部参数做 DI 解析并直接炸 NoDefinitionFoundException —— 显式构造
     viewModel { SkillDetailVM(skillManager = get()) }
     viewModelOf(::WorkspaceVM)
-    viewModel {
-        val settingsStore = get<SettingsStore>()
-        val characters = get<CharacterRepository>()
-        BookReplaceVM(
-            workspaceId = it.get(),
-            store = get(),
-            replacer = get(),
-            aliasFinder = get(),
-            settingsStore = settingsStore,
-            workspaceRepository = get(),
-            mentions = { words -> bookMentions(words, settingsStore.settingsFlow.value, characters) },
-            history = get(),
-        )
-    }
-    viewModel { BookImportVM(workspaceId = it.get(), context = get(), importer = get()) }
-    viewModel { BookOutlineVM(workspaceId = it.get(), store = get(), outliner = get()) }
-    viewModel { params -> ChapterOutlineVM(workspaceId = params[0], chapterId = params[1], store = get(), outliner = get()) }
-    viewModel { params -> BeatBoardVM(workspaceId = params[0], chapterId = params[1], store = get(), writer = get()) }
-    viewModel {
-        val conversations = get<me.rerere.rikkihub.data.db.dao.ConversationDAO>()
-        BookVM(
-            workspaceId = it.get(), store = get(), history = get(), actions = get(), branchActions = get(),
-            conversationTitle = { id -> conversations.getConversationById(id)?.title?.takeIf { title -> title.isNotBlank() } },
-        )
-    }
-    viewModel { params ->
-        val conversations = get<me.rerere.rikkihub.data.db.dao.ConversationDAO>()
-        BookHistoryVM(
-            workspaceId = params[0], path = params[1], noticeId = params.values.getOrNull(2) as String?, history = get(), actions = get(),
-            branchActions = get(),
-            conversationTitle = { id -> conversations.getConversationById(id)?.title?.takeIf { it.isNotBlank() } },
-        )
-    }
-    viewModel { BookTrashVM(workspaceId = it.get(), history = get(), actions = get()) }
-    viewModel { params -> BookBranchMergeVM(workspaceId = params[0], branchId = params[1], actions = get(), history = get()) }
-    viewModel { params ->
-        val conversations = get<me.rerere.rikkihub.data.db.dao.ConversationDAO>()
-        me.rerere.rikkihub.ui.pages.extensions.workspace.book.BookTurnReviewVM(
-            workspaceId = params[0], conversationId = params[1], messageId = params[2], actions = get(),
-            conversationTitle = { id -> conversations.getConversationById(id)?.title?.takeIf { it.isNotBlank() } },
-        )
-    }
     viewModel<WorkspaceDetailVM> {
         WorkspaceDetailVM(
             id = it.get(),
@@ -169,7 +117,6 @@ val viewModelModule = module {
             rootfsInstallService = get(),
             envSetupService = get(),
             context = get(),
-            bookHistory = get(),
             remoteService = get(),
             localConversion = get(),
         )

@@ -91,7 +91,6 @@ internal data class LanSyncFolderStatusDto(
 @Serializable
 internal data class LanSyncWorkspaceDto(
     val remote: Boolean,
-    val bookMode: Boolean,
     val folder: LanSyncFolderDto?,
     val status: LanSyncFolderStatusDto?,
     val conflicts: Int,
@@ -302,7 +301,6 @@ private suspend fun workspaceDto(manager: LanSyncManager, ws: WorkspaceEntity): 
     val status = folder?.let { state.engine.folders[it.folderId] }
     return LanSyncWorkspaceDto(
         remote = ws.remoteEnabled,
-        bookMode = ws.bookMode,
         folder = folder?.let {
             LanSyncFolderDto(it.folderId, it.label, it.type, manager.devicesOf(it), it.paused, it.syncMode, it.syncIntervalMinutes, it.lastSyncedAt)
         },

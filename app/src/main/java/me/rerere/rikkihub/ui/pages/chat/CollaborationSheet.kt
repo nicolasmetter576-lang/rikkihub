@@ -21,6 +21,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
@@ -82,6 +84,7 @@ import me.rerere.rikkihub.data.datastore.findProvider
 import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.data.model.CollaborationConfig
 import me.rerere.rikkihub.data.model.CollaborationMode
+import me.rerere.rikkihub.data.model.choosesMode
 import me.rerere.rikkihub.data.model.SubagentEdit
 import me.rerere.rikkihub.data.model.SubagentState
 import me.rerere.rikkihub.data.repository.SubagentPresetLibraryState
@@ -178,9 +181,9 @@ internal fun CollaborationSheet(
     onOpenBoard: (() -> Unit)? = null,
     onOpenCli: (() -> Unit)? = null,
     onDismiss: () -> Unit,
-    onSave: suspend (CollaborationConfig?) -> Unit,
+    onSave: suspend (CollaborationConfig?, CollaborationConfig, Boolean) -> Unit,
 ) {
-    val config = route?.config ?: assistant.collaboration ?: CollaborationConfig()
+    val config = route?.config ?: assistant.collaboration?.over(CollaborationConfig()) ?: CollaborationConfig()
     val explicit = if (route == null) assistant.collaboration else route.conversation.collaborationOverride
     val mode = config.mode
     val presets = library?.presets
@@ -242,12 +245,12 @@ internal fun CollaborationSheet(
         }
     }
     var failed by remember { mutableStateOf(false) }
-    val editable = !generating
+    val editable = !busy
     fun openEditor(target: Editor) {
-        if (!busy && !generating) editor = target
+        if (!busy) editor = target
     }
     fun submit(edit: suspend () -> Unit) {
-        if (busy || generating) return
+        if (busy) return
         busy = true
         failed = false
         scope.launch {
@@ -263,13 +266,13 @@ internal fun CollaborationSheet(
             }
         }
     }
-    fun save(value: CollaborationConfig?) {
-        if (value == explicit) {
+    fun save(value: CollaborationConfig?, chooseMode: Boolean = false, displayed: CollaborationConfig = config) {
+        if (!chooseMode && value != null && value.changesFrom(displayed).isEmpty()) {
             closeEditor()
             return
         }
         submit {
-            onSave(value)
+            onSave(value, displayed, chooseMode)
             closeEditor()
         }
     }
@@ -314,14 +317,13 @@ internal fun CollaborationSheet(
                 assistant.collaboration != null -> R.string.collab_inherits
                 else -> R.string.collab_auto_scope
             }))
-            if (generating) Hint(stringResource(R.string.collab_after_reply))
             if (failed) Hint(stringResource(R.string.collab_save_failed), warning = true)
             Column(
                 Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()).padding(bottom = AppSpacing.md),
                 verticalArrangement = Arrangement.spacedBy(AppSpacing.xxs),
             ) {
-                ModeChoices(if (route == null && explicit == null) null else mode, editable) {
-                    save(config.copy(mode = it))
+                ModeChoices(if (route == null && !explicit.choosesMode) null else mode, editable) {
+                    save(config.copy(mode = it), chooseMode = true)
                 }
                 Hint(stringResource(when {
                     legacy && enabled -> R.string.collab_preview_legacy
@@ -442,10 +444,10 @@ internal fun CollaborationSheet(
                 if (mode != CollaborationMode.SOLO) {
                     val fixed = config.stewardModelId
                     val model = fixed?.let(Uuid::parseOrNull)?.let { settings.findModelById(it) }
-                    SubagentModelRow(stringResource(R.string.collab_model), fixed, editable, true, config.stewardCliEffort) { id, effort ->
+                    SubagentModelRow(stringResource(R.string.collab_model), fixed, editable, false, config.stewardCliEffort) { id, effort ->
                         save(config.copy(stewardModelId = id, stewardCliEffort = effort))
                     }
-                    val invalid = fixed != null && (model == null || !isToolCapableChatModel(model) ||
+                    val invalid = fixed != null && (model == null || model.type != ModelType.CHAT ||
                         !model.findProvider(settings.providers, false).acceptsSavedSelection ||
                         !model.findProvider(settings.providers).acceptsSavedSelection)
                     val modelProblem = reasons["companion"] ?: reasons["agy"] ?: (backend as? CompanionEngine.StewardBackend.Unavailable)?.reason
@@ -459,40 +461,10 @@ internal fun CollaborationSheet(
                         save(config.copy(autoFollow = it))
                     }
                 }
-                if (mode != CollaborationMode.SOLO || route?.board != null) {
-                    FormSwitch(stringResource(if (mode == CollaborationMode.SOLO) R.string.collab_aware_solo else R.string.collab_aware), config.mainAware, editable) {
-                        save(config.copy(mainAware = it))
-                    }
-                }
                 if (mode != CollaborationMode.SOLO) {
                     ActionRow(stringResource(R.string.collab_instructions), config.instructions, editable) {
                         openEditor(Editor.INSTRUCTIONS)
                     }
-                }
-                if (mode != CollaborationMode.SOLO) {
-                    FormSwitch(
-                        stringResource(R.string.work_delegate, stringResource(
-                            if (mode == CollaborationMode.TRINE) R.string.board_steward_title else R.string.collab_assistant,
-                        )), config.companionSubagents, editable,
-                    ) { save(config.copy(companionSubagents = it)) }
-                }
-                if (mode != CollaborationMode.SOLO || enabled) {
-                    FormSwitch(stringResource(R.string.work_auto_wake), config.autoWake, editable) {
-                        save(config.copy(autoWake = it))
-                    }
-                    FormSwitch(stringResource(R.string.work_active_wake), config.activeWake, editable) {
-                        save(config.copy(activeWake = it))
-                    }
-                    if (!config.autoWake && !config.activeWake) Hint(stringResource(R.string.work_manual_only))
-                    FormSwitch(stringResource(R.string.work_peer), config.peerMessaging, editable) {
-                        save(config.copy(peerMessaging = it))
-                    }
-                    FormSwitch(stringResource(R.string.work_redispatch), config.allowRedispatch, editable) {
-                        save(config.copy(allowRedispatch = it))
-                    }
-                }
-                FormSwitch(stringResource(R.string.work_continue), config.autoContinue, editable) {
-                    save(config.copy(autoContinue = it))
                 }
                 if (explicit != null) {
                     TextButton(onClick = { save(null) }, enabled = editable) {
@@ -506,8 +478,26 @@ internal fun CollaborationSheet(
         }
     }
     editor?.let { page ->
-        var instructions by remember(page) { mutableStateOf(config.instructions) }
-        var pool by remember(page) { mutableStateOf(selected) }
+        var displayed by remember(page, assistant.id, conversationId) { mutableStateOf(config) }
+        var instructions by remember(page, assistant.id, conversationId) { mutableStateOf(displayed.instructions) }
+        var pool by remember(page, assistant.id, conversationId) { mutableStateOf(displayed.enabledSpecialistIds) }
+        LaunchedEffect(page, config.instructions, selected) {
+            when {
+                page == Editor.INSTRUCTIONS && instructions == displayed.instructions -> {
+                    instructions = config.instructions
+                    displayed = config
+                }
+                page == Editor.POOL && pool == displayed.enabledSpecialistIds -> {
+                    pool = selected
+                    displayed = config
+                }
+            }
+        }
+        val conflict = when (page) {
+            Editor.INSTRUCTIONS -> config.instructions != displayed.instructions && instructions != config.instructions
+            Editor.POOL -> config.enabledSpecialistIds != displayed.enabledSpecialistIds && pool != config.enabledSpecialistIds
+            Editor.SPECIALIST -> false
+        }
         ModalBottomSheet(
             onDismissRequest = { if (!busy) closeEditor() },
             modifier = Modifier.windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top)),
@@ -524,9 +514,20 @@ internal fun CollaborationSheet(
                     Editor.INSTRUCTIONS -> R.string.collab_instructions
                 }), style = MaterialTheme.typography.compactSheetTitle)
                 if (failed) Hint(stringResource(R.string.collab_save_failed), true)
-                if (instructionsOnly && generating) Hint(stringResource(R.string.collab_after_reply))
                 if (page != Editor.INSTRUCTIONS && presets == null) Hint(stringResource(R.string.collab_corrupt), true)
                 Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())) {
+                    if (conflict) {
+                        Hint(stringResource(R.string.collab_edit_conflict), true)
+                        val latest = if (page == Editor.INSTRUCTIONS) config.instructions else selected?.joinToString(" · ") { id ->
+                            poolOptions.find { it.id == id }?.let { "${it.name} · ${it.key}" } ?: id
+                        } ?: stringResource(R.string.collab_library_default)
+                        Text(stringResource(R.string.collab_current_value) + "\n" + latest.ifBlank { "—" })
+                        TextButton(onClick = {
+                            if (page == Editor.INSTRUCTIONS) instructions = config.instructions else pool = selected
+                            displayed = config
+                            failed = false
+                        }) { Text(stringResource(R.string.collab_use_latest)) }
+                    }
                     if (page == Editor.INSTRUCTIONS) {
                         OutlinedTextField(
                             instructions,
@@ -537,6 +538,16 @@ internal fun CollaborationSheet(
                         )
                     } else {
                         if (page == Editor.POOL) {
+                            if (mode != CollaborationMode.SOLO) {
+                                FormSwitch(stringResource(R.string.work_delegate, stringResource(
+                                    if (mode == CollaborationMode.TRINE) R.string.board_steward_title else R.string.collab_assistant,
+                                )), config.companionSubagents, editable) {
+                                    submit { onSave(config.copy(companionSubagents = it), config, false) }
+                                }
+                            }
+                            FormSwitch(stringResource(R.string.work_redispatch), config.allowRedispatch, editable) {
+                                submit { onSave(config.copy(allowRedispatch = it), config, false) }
+                            }
                             FormSwitch(stringResource(R.string.collab_library_default), pool == null, editable) {
                                 pool = if (it) null else poolOptions.filter { p -> p.enabled }.map { p -> p.id }.toSet()
                             }
@@ -553,7 +564,7 @@ internal fun CollaborationSheet(
                             val engine: CompanionEngine = koinInject()
                             remember(route.identity, route.board, route.presets, settings) {
                                 poolOptions.filter { it.enabled }.mapNotNull { role ->
-                                    val candidate = route.conversation.copy(collaborationOverride = config.copy(fusionSpecialistId = role.id))
+                                    val candidate = route.conversation.copy(collaborationOverride = config.copy(fusionSpecialistId = role.id, overrideFields = null))
                                     val target = engine.resolveBackend(candidate, route.board, settings, route.presets)
                                     (target as? CompanionEngine.StewardBackend.Unavailable)?.let { role.id to it.reason }
                                 }.toMap()
@@ -587,7 +598,7 @@ internal fun CollaborationSheet(
                             ) {
                                 if (single) RadioButton(checked, null, enabled = enabled) else Checkbox(checked, null, enabled = enabled)
                                 Column(Modifier.padding(AppSpacing.xs)) {
-                                    Text(entry.name, style = MaterialTheme.typography.formLabel)
+                                    Text(if (poolOptions.count { it.name == entry.name } > 1) "${entry.name} · ${entry.key}" else entry.name, style = MaterialTheme.typography.formLabel)
                                     val issue = when {
                                         !entry.enabled -> stringResource(R.string.collab_status_role_disabled)
                                         single -> modelIssues[entry.id]?.takeUnless { it == commonModelIssue }
@@ -595,6 +606,9 @@ internal fun CollaborationSheet(
                                     }
                                     if (issue != null) Hint(issue, warning = checked)
                                     else Hint(entry.description)
+                                    directory?.getOrNull()?.roleTools?.get(entry.id)?.let { available ->
+                                        Hint(available.joinToString(" · ").ifBlank { stringResource(R.string.collab_preview_no_tools) })
+                                    }
                                 }
                             }
                         }
@@ -609,9 +623,15 @@ internal fun CollaborationSheet(
                     TextButton(enabled = !busy, onClick = ::closeEditor) { Text(stringResource(R.string.cancel)) }
                     if (page != Editor.SPECIALIST) {
                         Button(enabled = editable && (page == Editor.INSTRUCTIONS || presets != null), onClick = {
-                            save(if (page == Editor.INSTRUCTIONS) config.copy(instructions = instructions)
-                                else config.copy(enabledSpecialistIds = pool))
-                        }) { Text(stringResource(if (legacy && page == Editor.POOL) R.string.collab_preview_activate else R.string.collab_save)) }
+                            val base = if (conflict) config else displayed
+                            save(if (page == Editor.INSTRUCTIONS) base.copy(instructions = instructions)
+                                else base.copy(enabledSpecialistIds = pool), chooseMode = legacy && page == Editor.POOL,
+                                displayed = base)
+                        }) { Text(stringResource(when {
+                            conflict -> R.string.collab_use_draft
+                            legacy && page == Editor.POOL -> R.string.collab_preview_activate
+                            else -> R.string.collab_save
+                        })) }
                     }
                 }
             }
@@ -730,6 +750,31 @@ internal fun CompanionRoute.InboxItem.materialStatus(): String? = when {
 }
 
 @Composable
+internal fun CompanionOriginal(text: String, modifier: Modifier = Modifier) {
+    val state = rememberLazyListState()
+    val width = 2048
+    val last = (text.length - 1).coerceAtLeast(0) / width
+    fun boundary(offset: Int) = if (text.getOrNull(offset)?.isLowSurrogate() == true) offset - 1 else offset
+    Column(modifier) {
+        LazyColumn(state = state, modifier = Modifier.heightIn(max = 360.dp)) {
+            items(last + 1) { page ->
+                val start = page * width
+                val end = start + minOf(width, text.length - start)
+                SelectionContainer {
+                    Text(text.substring(boundary(start), boundary(end)), style = MaterialTheme.typography.bodySmall)
+                }
+            }
+        }
+        if (last > 0) Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("${state.firstVisibleItemIndex + 1} / ${last + 1}", style = MaterialTheme.typography.labelSmall)
+            TextButton(onClick = { state.requestScrollToItem(last + 1) }) {
+                Text(stringResource(R.string.chat_page_scroll_to_bottom))
+            }
+        }
+    }
+}
+
+@Composable
 private fun InboxPanel(route: CompanionRoute, focusInboxItem: String?) {
     val engine: CompanionEngine = koinInject()
     val items by remember(route) { engine.observeInbox(route) }.collectAsStateWithLifecycle(emptyList())
@@ -813,11 +858,33 @@ private fun InboxPanel(route: CompanionRoute, focusInboxItem: String?) {
                 if (reason != null) Hint(stringResource(R.string.collab_paused, reason), true)
                 entry.materialStatus()?.let { Hint(it, entry.blocking) }
                 if (item.images != null) Hint(stringResource(R.string.collab_contains_images))
-                var expanded by remember { mutableStateOf(false) }
-                if (item.text.isNotBlank()) SelectionContainer {
+                var original by remember(entry.revision) { mutableStateOf<String?>(null) }
+                val hasText = item.text.isNotEmpty() || entry.needsOriginal
+                fun readOriginal(consume: (String) -> Unit) {
+                    val loaded = original
+                    if (loaded != null) return consume(loaded)
+                    if (busy) return
+                    busy = true
+                    failure = null
+                    scope.launch {
+                        try {
+                            val text = engine.inboxOriginal(route.conversation.id, item.id)
+                            if (text == null) failure = R.string.work_error else consume(text)
+                        } catch (cancel: CancellationException) {
+                            throw cancel
+                        } catch (_: Exception) {
+                            failure = R.string.work_error
+                        } finally {
+                            busy = false
+                        }
+                    }
+                }
+                val expanded = original
+                if (expanded != null) CompanionOriginal(expanded)
+                else if (hasText) SelectionContainer {
                     Text(
                         item.text, style = MaterialTheme.typography.bodySmall,
-                        maxLines = if (expanded) Int.MAX_VALUE else 3, overflow = TextOverflow.Ellipsis,
+                        maxLines = 3, overflow = TextOverflow.Ellipsis,
                     )
                 }
                 FlowRow {
@@ -829,13 +896,18 @@ private fun InboxPanel(route: CompanionRoute, focusInboxItem: String?) {
                     } else TextButton(enabled = !busy && entry.canRetry, onClick = { submit(entry, InboxAction.RETRY) }) {
                         Text(stringResource(R.string.collab_retry_here))
                     }
-                    if (item.text.isNotBlank()) {
-                        TextButton(onClick = { expanded = !expanded }) {
-                            Text(stringResource(if (expanded) R.string.collab_inbox_collapse else R.string.collab_inbox_expand))
+                    if (hasText) {
+                        TextButton(enabled = !busy, onClick = {
+                            if (original != null) original = null else readOriginal { original = it }
+                        }) {
+                            Text(stringResource(if (original != null) R.string.collab_inbox_collapse else R.string.collab_inbox_expand))
                         }
-                        TextButton(onClick = {
-                            context.writeClipboardText(item.text)
-                            toaster.show(context.getString(R.string.copied), type = ToastType.Success)
+                        TextButton(enabled = !busy, onClick = {
+                            readOriginal {
+                                if (context.writeClipboardText(it)) {
+                                    toaster.show(context.getString(R.string.copied), type = ToastType.Success)
+                                }
+                            }
                         }) { Text(stringResource(R.string.copy)) }
                     }
                     TextButton(enabled = !busy, onClick = { removing = entry }) { Text(stringResource(R.string.delete)) }

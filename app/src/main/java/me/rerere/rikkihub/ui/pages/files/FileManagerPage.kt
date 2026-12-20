@@ -14,7 +14,6 @@ import androidx.compose.ui.semantics.Role
 import me.rerere.rikkihub.ui.components.ui.Checkbox
 import me.rerere.rikkihub.ui.theme.LocalFinishes
 import androidx.compose.material3.LocalContentColor
-import me.rerere.rikkihub.data.book.history.BookHistory
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.foundation.lazy.itemsIndexed
 import me.rerere.rikkihub.ui.components.ui.cardGroupItemShape
@@ -1050,7 +1049,6 @@ private fun openExternally(context: Context, file: File): Boolean {
 @Composable
 fun FileManagerEditorPage(root: FileManagerRoot, path: String) {
     val service = koinInject<FileManagerService>()
-    val history = koinInject<BookHistory>()
     val nav = LocalNavController.current
     val libraryName = stringResource(R.string.file_manager_library)
     val document = remember(root, path) {
@@ -1060,14 +1058,7 @@ fun FileManagerEditorPage(root: FileManagerRoot, path: String) {
             displayPath = if (root is FileManagerRoot.Library) "$libraryName/$path" else service.file(root, path).path,
             editable = true,
             read = { _, _ -> service.readText(root, path) to null },
-            // 编辑器保存是你自己写的：段落锁跟着走（整章锁仍然挡住）
-            write = { text, revision, _, _ ->
-                kotlinx.coroutines.withContext(BookHistory.sourceElement(me.rerere.rikkihub.data.book.history.HistorySource.Manual)) {
-                    service.writeText(root, path, text, revision).revision to null
-                }
-            },
-            keepVersion = { text -> history.checkpoint(service.file(root, path), text) },
-            lockTarget = runCatching { history.bookFileOf(service.file(root, path)) }.getOrNull(),
+            write = { text, revision, _, _ -> service.writeText(root, path, text, revision).revision to null },
         )
     }
     WorkspaceFileEditorPane(

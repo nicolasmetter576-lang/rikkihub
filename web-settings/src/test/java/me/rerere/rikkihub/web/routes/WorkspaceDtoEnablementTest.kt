@@ -45,17 +45,17 @@ class WorkspaceDtoEnablementTest {
     }
 
     @Test
-    fun unknownKeyJsonIsMarkedCorrupt() {
+    fun unknownKeyDoesNotDisableTheWorkspace() {
         val dto = entity("""{"not_a_tool":false}""").toDto()
-        assertNull(dto.toolEnablement)
-        assertTrue(dto.toolEnablementCorrupt)
+        assertEquals(emptyMap<String, Boolean>(), dto.toolEnablement)
+        assertFalse(dto.toolEnablementCorrupt)
     }
 
     @Test
-    fun nonBooleanValueIsMarkedCorrupt() {
-        val dto = entity("""{"bash":"false"}""").toDto()
-        assertNull(dto.toolEnablement)
-        assertTrue(dto.toolEnablementCorrupt)
+    fun invalidValueDisablesOnlyThatTool() {
+        val dto = entity("""{"bash":"false","subagent":true}""").toDto()
+        assertEquals(mapOf("bash" to false, "subagent" to true), dto.toolEnablement)
+        assertFalse(dto.toolEnablementCorrupt)
     }
 
     @Test

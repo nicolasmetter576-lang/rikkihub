@@ -147,7 +147,6 @@
     "export_conversation_with_reasoning": "导出会话为 Markdown（含推理过程）",
     "unsupported_file_skipped": "{{count}} 个文件因格式不支持已被跳过",
     "unreadable_file_skipped": "无法识别 {{files}}，已跳过。请检查文件后重试。",
-    "oversized_file_skipped": "{{files}} 超过单个文件 20 MiB 的限制，已跳过。",
     "legacy_office_unsupported": "不支持 {{files}} 的文件格式，已跳过。",
     "legacy_office_invalid": "无法识别 {{files}} 的文档结构，已跳过。请检查文件或另存后重试。",
     "legacy_office_encrypted": "{{files}} 已加密，已跳过。请另存为未加密的副本后重试。",

@@ -51,8 +51,6 @@ import me.rerere.rikkihub.data.ai.mcp.McpManager
 import me.rerere.rikkihub.data.ai.mcp.McpTool
 import me.rerere.rikkihub.data.ai.tools.BuiltinToolCatalog
 import me.rerere.rikkihub.data.ai.tools.BuiltinToolIds
-import me.rerere.rikkihub.data.book.history.BookHistory
-import me.rerere.rikkihub.data.book.history.HistorySource
 import me.rerere.rikkihub.data.model.Assistant
 import kotlinx.serialization.json.intOrNull
 import java.io.ByteArrayOutputStream
@@ -106,8 +104,7 @@ data class ActiveTurnContext(
     val exposedTools: Map<String, BridgeTool> = emptyMap(),
     /** Guard evaluation context used by `POST /hook`. */
     val guardContext: AgyGuardEvalContext? = null,
-    /** Explicit [HistorySource] restored inside Ktor CIO coroutines (Codemode Contract C). */
-    val historySource: HistorySource? = null,
+    val messageId: String? = null,
     val owner: Job? = null,
     val onPreToolUse: ((String, JsonObject) -> Unit)? = null,
     val nativeCall: ((String, JsonObject) -> ToolExecutionContext?)? = null,
@@ -159,6 +156,12 @@ class AcpLocalBridge(
         @Volatile var earlyStart: String? = null
         val handoff = AgyHandoff()
         val issued = ConcurrentHashMap<String, Pair<String, JsonObject>>()
+
+        fun position(session: String?, invocation: String): String = CliPrompts.hash(buildJsonArray {
+            add(JsonPrimitive(session))
+            add(JsonPrimitive(context.messageId ?: "turn:$epoch"))
+            add(JsonPrimitive(invocation))
+        }.toString())
 
         suspend fun finish(result: AcpPromptResult): AcpPromptResult =
             handoff.finish(result, calls.isEmpty() && job.isActive)
@@ -502,6 +505,13 @@ class AcpLocalBridge(
             } else JsonObject(emptyMap()))
             return
         }
+        if (source.context.recordContext[WorkRun]?.receivingParts == true) {
+            call.respondJson(if (event == "PreToolUse") buildJsonObject {
+                put("decision", "deny")
+                put("reason", "正在接收资料，请等待最后一段再操作。")
+            } else JsonObject(emptyMap()))
+            return
+        }
         if (event == "PreToolUse" && source.context.recordContext[WorkRun]?.continuingText == true) {
             call.respondJson(buildJsonObject { put("decision", "deny"); put("reason", "自动续写期间仅可接续正文。") })
             return
@@ -556,9 +566,9 @@ class AcpLocalBridge(
             val id = tool?.str("id")
             val input = tool?.obj("args") ?: payload.obj("toolInput") ?: payload.obj("tool_input")
             val native = tool?.str("name")
-            if (ctx?.freehand == true) {
+            if (ctx?.freehand == true && native == "run_command") {
                 val authorize = source.context.beforeCommand
-                val approved = active && native == "run_command" && !id.isNullOrBlank() && input != null &&
+                val approved = active && !id.isNullOrBlank() && input != null &&
                     authorize != null && source.scope.async {
                         withTimeoutOrNull(300_000L) { authorize(id, input) } == true
                     }.await()
@@ -572,7 +582,8 @@ class AcpLocalBridge(
             }
             val work = source.context.recordContext[WorkRun]
             if (active && work != null && native != null && native in nativeEffects) {
-                val recorded = id != null && input != null && work.beginNative(id, native, input)
+                val recorded = !id.isNullOrBlank() && input != null &&
+                    work.beginNative(id, native, input, source.position(sessionId, id))
                 if (!recorded || !matchesTurn()) {
                     call.respondJson(buildJsonObject { put("decision", "deny"); put("reason", "本次操作已失效或缺少可核对的标识。") })
                     return
@@ -714,6 +725,7 @@ class AcpLocalBridge(
         turn.prompt?.noteAction()
         val ctx = turn.context
         if (!ctx.allowExecution) return toolError(id, "The session is not accepting tool calls.")
+        if (ctx.recordContext[WorkRun]?.receivingParts == true) return toolError(id, "Wait for the final part of this delivery.")
         if (ctx.recordContext[WorkRun]?.awaitingOriginal == true) return toolError(id, "Read the forwarded document in full first.")
         if (ctx.recordContext[WorkRun]?.continuingText == true) return toolError(id, "Text continuation cannot call tools.")
         val requestedName = params.str("name") ?: return jsonRpcError(id, -32602, "Missing tool name")
@@ -735,23 +747,21 @@ class AcpLocalBridge(
             ctx.guardContext?.isProjectionCurrent?.invoke() != false &&
             (requestedName != "rk__tool_info" || ctx.exposedTools[args.str("name")]?.current() == true)
         val task = turn.scope.async(start = CoroutineStart.LAZY) {
-            val ai = ctx.historySource as? HistorySource.Ai
             val execution = ctx.nativeCall?.invoke(requestedName, args) ?: ToolExecutionContext(
                 toolCallId = (id as? JsonPrimitive)?.content ?: id.toString(),
-                messageId = ai?.messageId,
+                messageId = ctx.messageId,
                 publishMetadataCallback = {},
             )
-            val source = ai?.copy(toolCallId = execution.toolCallId) ?: ctx.historySource
-            val history = source?.let { BookHistory.sourceElement(it) } ?: EmptyCoroutineContext
-            val operation = stamp ?: metadata?.str("progressToken") ?: id.toString()
-            val call = McpCall(execution, "${turn.epoch}:$operation", turn.handoff)
-            withContext(ctx.recordContext + history + call) {
+            val operation = stamp ?: "${execution.partIndex}:$id:${metadata?.str("progressToken").orEmpty()}"
+            val call = McpCall(execution, "agy:${turn.position(claimed, operation)}", turn.handoff)
+            withContext(ctx.recordContext + call) {
                 check(authorized()) {
                     "The tool or its permissions changed."
                 }
                 val work = currentCoroutineContext()[WorkRun]
                 if (work == null) target.execute(args)
-                else work.operation(call.operationId, requestedName, args) { target.execute(args) }
+                else work.operation("${work.task.attempt}:${call.operationId}", requestedName, args,
+                    (target as? BridgeTool.Native)?.rawName) { target.execute(args) }
             }
         }
         if (turn.calls.putIfAbsent(id, task) != null) {

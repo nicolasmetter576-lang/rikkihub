@@ -386,7 +386,7 @@ fun ChatFloatingPanel(
     onOpenConversation: () -> Unit,
     onOpenContext: () -> Unit,
     onOpenFullText: () -> Unit,
-    onToolApproval: (toolCallId: String, approved: Boolean) -> Unit,
+    onToolApproval: (toolCallId: String, approved: Boolean, messageId: Uuid?, partIndex: Int?) -> Unit,
     onReviewCodemode: ((PendingToolRef) -> Unit)? = null,
     onStop: () -> Unit,
     onSend: (String) -> Boolean,
@@ -431,24 +431,28 @@ fun ChatFloatingPanel(
                 modifier = Modifier
                     .fillMaxWidth()
                     .heightIn(max = 110.dp)
+                    .testTag("floating_pending_tools")
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 val refs = state.pendingToolRefs
                 if (refs.isNotEmpty()) {
                     refs.forEach { ref ->
-                        PendingToolCard(
-                            tool = ref.tool,
-                            onApproval = { approved -> onToolApproval(ref.tool.toolCallId, approved) },
-                            onOpenConversation = onOpenConversation,
-                            onReviewCodemode = onReviewCodemode?.let { cb -> { cb(ref) } },
-                        )
+                        key(ref.messageId, ref.partIndex, ref.tool.toolCallId) {
+                            PendingToolCard(
+                                tool = ref.tool,
+                                target = ref,
+                                onToolApproval = onToolApproval,
+                                onOpenConversation = onOpenConversation,
+                                onReviewCodemode = onReviewCodemode?.let { cb -> { cb(ref) } },
+                            )
+                        }
                     }
                 } else {
                     state.pendingTools.forEach { tool ->
                         PendingToolCard(
                             tool = tool,
-                            onApproval = { approved -> onToolApproval(tool.toolCallId, approved) },
+                            onToolApproval = onToolApproval,
                             onOpenConversation = onOpenConversation,
                         )
                     }
@@ -1209,10 +1213,12 @@ internal fun CompactHeaderAction(
 @Composable
 private fun PendingToolCard(
     tool: UIMessagePart.Tool,
-    onApproval: (approved: Boolean) -> Unit,
+    target: PendingToolRef? = null,
+    onToolApproval: (toolCallId: String, approved: Boolean, messageId: Uuid?, partIndex: Int?) -> Unit,
     onOpenConversation: () -> Unit,
     onReviewCodemode: (() -> Unit)? = null,
 ) {
+    fun onApproval(approved: Boolean) = onToolApproval(tool.toolCallId, approved, target?.messageId, target?.partIndex)
     val isAskUser = tool.isAskUserTool()
     val cmMeta = remember(tool.metadata) { tool.metadataAs<CodemodeMetadata>() }
     val isCodemode = cmMeta != null || tool.toolName == BuiltinToolIds.CODEMODE
@@ -1312,7 +1318,7 @@ private fun PendingToolCard(
                             onClick = { onApproval(true) },
                             shape = MaterialTheme.shapes.small,
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                            modifier = Modifier.heightIn(min = 32.dp),
+                            modifier = Modifier.heightIn(min = 32.dp).testTag("floating_pending_tool_approve_${target?.partIndex}"),
                         ) { Text(stringResource(R.string.chat_message_tool_approve)) }
                     }
                 }

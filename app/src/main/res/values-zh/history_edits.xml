@@ -23,4 +23,5 @@
     <string name="work_join_point">将光标放在要保留的第一个字前，下方可预览衔接处。续写只请求新文字。</string>
     <string name="work_join_continue">接回并续写</string>
     <string name="work_anchor">接续的问题</string>
+    <string name="history_queue_branch_changed">这条消息写给了另一条分支。请切回原版本后继续队列。</string>
 </resources>

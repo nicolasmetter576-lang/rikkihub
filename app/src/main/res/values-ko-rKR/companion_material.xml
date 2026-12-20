@@ -2,7 +2,6 @@
 <resources>
     <string name="material_unsupported">지원하지 않는 형식입니다. 이미지, 텍스트, PDF, DOCX, PPTX 또는 EPUB를 선택하세요.</string>
     <string name="material_empty">빈 파일입니다. 다른 파일을 선택하세요.</string>
-    <string name="material_document_limit">문서 한 개는 최대 20MB입니다. 나누어 다시 선택하세요.</string>
     <string name="material_missing">파일을 열 수 없습니다. 읽기 권한을 확인하고 다시 선택하세요.</string>
     <string name="material_no_text">텍스트를 추출할 수 없습니다. 본문을 붙여넣거나 이미지로 보내세요.</string>
     <string name="material_discard_title">이 초안을 삭제할까요?</string>
@@ -14,4 +13,9 @@
     <string name="material_change_to">%1$s(으)로 변경</string>
     <string name="material_finish_first">메시지를 수정하기 전에 별도 전송할 첨부 파일을 보내거나 제거하세요.</string>
     <string name="material_saving">편집한 이미지를 저장하고 있습니다. 저장 후 보내세요.</string>
+    <string name="material_reselect">다시 선택</string>
+    <string name="material_remove">삭제</string>
+    <string name="material_send_valid">사용 가능한 항목만 보내기</string>
+    <string name="material_add_count">추가 (%1$d)</string>
+    <string name="material_reading_part">%1$d번째 부분 읽는 중</string>
 </resources>

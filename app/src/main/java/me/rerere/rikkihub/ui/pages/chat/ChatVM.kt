@@ -36,6 +36,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.mapLatest
 import kotlinx.coroutines.flow.stateIn
@@ -46,6 +47,8 @@ import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.UIMessage
 import me.rerere.rikkihub.data.board.CompanionRevision
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.ai.ui.CodemodeMetadata
+import me.rerere.ai.ui.metadataAs
 import me.rerere.ai.ui.isEmptyInputMessage
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.datastore.withAssistantModel
@@ -58,6 +61,7 @@ import me.rerere.rikkihub.data.files.FilesManager
 import me.rerere.rikkihub.data.files.saveUploadFromUri
 import me.rerere.rikkihub.service.MissingAgyFile
 import me.rerere.rikkihub.data.model.Assistant
+import me.rerere.rikkihub.data.model.PendingToolRef
 import me.rerere.rikkihub.data.model.Avatar
 import me.rerere.rikkihub.data.model.CollaborationConfig
 import me.rerere.rikkihub.data.model.Conversation
@@ -210,17 +214,26 @@ class ChatVM internal constructor(
             }
             chatService.prepareChat(_conversationId, characterId, requested?.second, unsent)
             conversation.map { it.draftOwner }.distinctUntilChanged().collectLatest {
+                val prior = currentDraft
+                val editing = prior?.activeInput
+                if (editing?.savingHistoryEdit == true) snapshotFlow { editing.savingHistoryEdit }.first { !it }
                 val chat = conversation.value
-                currentDraft?.let { prior ->
+                if (prior != null) {
+                    openingHistory?.cancel()
                     promptPolisher.cancel()
                     voiceSession.stop()
-                    drafts.release(chat, prior, showingCompanion)
                 }
-                val next = drafts.acquire(chat)
-                showingCompanion = drafts.showingCompanion(chat)
+                val next = if (prior != null && prior.owner.chat == chat.draftOwner.chat) {
+                    drafts.select(chat, prior)
+                    drafts.save(chat, prior)
+                    prior
+                } else {
+                    if (prior != null) drafts.release(chat, prior, showingCompanion)
+                    drafts.acquire(chat).also { showingCompanion = drafts.showingCompanion(chat) }
+                }
                 promptPolisher = polisherFor(next.main)
                 currentDraft = next
-                snapshotFlow { next.main.draftValue() }.collectLatest { value ->
+                snapshotFlow { next.snapshot(null) }.collectLatest { value ->
                     if (value != null) delay(250)
                     drafts.save(conversation.value, next)
                 }
@@ -376,11 +389,19 @@ class ChatVM internal constructor(
      */
     fun handleMessageSend(content: List<UIMessagePart>, answer: Boolean = true, fromBoard: Boolean = false): Boolean {
         if (content.isEmptyInputMessage()) return false
+        val owner = if (fromBoard) null else currentDraft?.owner ?: return false
+        if (owner != null && owner != conversation.value.draftOwner) return false
         analytics.logEvent("ai_send_message", null)
 
         val permit = if (fromBoard) null else chatService.chatPlanPermit(currentChatModel.value)
         try {
-            chatService.sendMessage(_conversationId, content, answer, permit, containsQuote = !fromBoard && inputState.containsQuote)
+            chatService.sendMessage(
+                _conversationId, content, answer, permit, containsQuote = !fromBoard && inputState.containsQuote,
+                expectedBranch = owner?.branch,
+            )
+        } catch (e: me.rerere.rikkihub.data.mutation.MutationConflictException) {
+            reportMessageChangeFailure(e)
+            return false
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -411,13 +432,13 @@ class ChatVM internal constructor(
         val source = conversation.value
         val owner = currentDraft ?: return
         if (source.draftOwner != owner.owner) return
-        if (owner.historyEdit != null) {
+        if (owner.activeInput.isEditing()) {
             reportMessageChangeFailure(IllegalStateException(context.getString(R.string.history_edit_finish_first)))
             return
         }
         fun editNormally() {
-            owner.main.editingMessage = message.id
-            owner.main.setContents(message.parts)
+            owner.ordinaryEdit.editingMessage = message.id
+            owner.ordinaryEdit.setContents(message.parts)
         }
         val cli = source.cliSession
         if (cli?.agentId != CliAgent.AGY) {
@@ -444,11 +465,12 @@ class ChatVM internal constructor(
                     reportMessageChangeFailure(IllegalStateException(context.getString(R.string.history_edit_text_only)))
                     return@launch
                 }
-                if (currentDraft !== owner) return@launch
+                if (currentDraft !== owner || current.draftOwner != owner.owner) return@launch
                 if (!chatService.canEditAgyHistory(current)) {
                     reportMessageChangeFailure(IllegalStateException(context.getString(R.string.agy_revision_unavailable)))
                     return@launch
                 }
+                if (currentDraft !== owner || source.draftOwner != owner.owner || conversation.value.draftOwner != owner.owner) return@launch
                 owner.editHistory(ChatDraft.HistoryEdit(node.id, sid, message.id, text,
                     fragments = if (message.isContextCheckpoint) emptyList() else message.agyBodyParts(),
                     originalSummary = text.takeIf { message.isContextCheckpoint }))
@@ -472,7 +494,6 @@ class ChatVM internal constructor(
         if (input.savingHistoryEdit || input.editingMessage != messageId) return
         val source = conversation.value
         val edit = owner.historyEdit
-        val agy = source.cliSession?.agentId == CliAgent.AGY
         if (source.draftOwner != owner.owner || edit != null &&
             !chatService.usesAgyRevision(source)
         ) {
@@ -492,16 +513,21 @@ class ChatVM internal constructor(
             }
         }
         if (parts.isEmptyInputMessage()) return
-        if (agy) input.savingHistoryEdit = true else input.clearInput()
+        input.savingHistoryEdit = true
         analytics.logEvent("ai_edit_message", null)
         viewModelScope.launch {
             try {
                 chatService.editMessage(
                     _conversationId, messageId, parts, revokeAffectedCheckpoints,
-                    failIfMissing = agy, expectedNodeId = edit?.nodeId, expectedAgySessionId = edit?.sessionId,
+                    failIfMissing = true, expectedNodeId = edit?.nodeId, expectedAgySessionId = edit?.sessionId,
                     expectedAffectedCheckpoints = confirmedCheckpoints, expectedSummary = edit?.originalSummary,
+                    expectedBranch = source.selectedBranch,
                 )
-                if (agy && input.editingMessage == messageId && input.getContents() == parts) input.clearInput()
+                if (input.editingMessage == messageId && input.getContents() == parts) {
+                    owner.followEdit(source, conversation.value, messageId)
+                    input.clearInput()
+                    drafts.save(conversation.value, owner)
+                }
             } catch (e: AgyHistoryRewriter.CoveredBySummary) {
                 if (currentDraft === owner && input.editingMessage == messageId && input.getContents() == parts) {
                     onNativeSummary?.invoke() ?: reportMessageChangeFailure(e)
@@ -511,7 +537,7 @@ class ChatVM internal constructor(
             } catch (e: Exception) {
                 reportMessageChangeFailure(e)
             } finally {
-                if (agy) input.savingHistoryEdit = false
+                input.savingHistoryEdit = false
             }
         }
     }
@@ -524,7 +550,7 @@ class ChatVM internal constructor(
         onReviewCheckpoints: ((List<Uuid>) -> Unit)? = null,
     ) {
         if (original.selectIndex != updated.selectIndex) {
-            if (currentDraft?.historyEdit != null) {
+            if (currentDraft?.activeInput?.savingHistoryEdit == true) {
                 reportMessageChangeFailure(IllegalStateException(context.getString(R.string.history_edit_finish_first)))
                 return
             }
@@ -614,9 +640,11 @@ class ChatVM internal constructor(
         viewModelScope.launch { chatService.updateConversationCompression(_conversationId, override) }
     }
 
-    suspend fun updateConversationCollaboration(conversationId: Uuid, config: CollaborationConfig?) {
-        require(conversationId == _conversationId)
-        chatService.updateConversationCollaboration(conversationId, config)
+    suspend fun updateConversationCollaboration(
+        source: Conversation, config: CollaborationConfig?, displayed: CollaborationConfig, chooseMode: Boolean,
+    ) {
+        require(source.id == _conversationId)
+        chatService.updateConversationCollaboration(source.id, config, source, displayed, chooseMode)
     }
 
     fun cancelCompression() {
@@ -802,20 +830,21 @@ class ChatVM internal constructor(
     }
 
     fun handleToolApproval(
-        toolCallId: String,
+        target: PendingToolRef,
         approved: Boolean,
-        reason: String = ""
+        reason: String = "",
+        answer: String? = null,
     ) {
-        analytics.logEvent("ai_tool_approval", null)
-        runUnlessCompressing { chatService.handleToolApproval(_conversationId, toolCallId, approved, reason, siwcPermit = chatService.chatPlanPermit(currentChatModel.value)) }
-    }
-
-    fun handleToolAnswer(
-        toolCallId: String,
-        answer: String,
-    ) {
-        analytics.logEvent("ai_tool_answer", null)
-        runUnlessCompressing { chatService.handleToolApproval(_conversationId, toolCallId, approved = true, answer = answer, siwcPermit = chatService.chatPlanPermit(currentChatModel.value)) }
+        analytics.logEvent(if (answer == null) "ai_tool_approval" else "ai_tool_answer", null)
+        runUnlessCompressing {
+            val script = target.tool.metadataAs<CodemodeMetadata>()
+            chatService.handleToolApproval(
+                _conversationId, target.tool.toolCallId, approved, reason, answer,
+                messageId = target.messageId, partIndex = target.partIndex,
+                expectedScriptSha256 = script?.pendingSnapshot?.scriptSha256 ?: script?.scriptSha256,
+                siwcPermit = chatService.chatPlanPermit(currentChatModel.value),
+            )
+        }
     }
 
     fun stopGeneration() {
@@ -859,8 +888,7 @@ class ChatVM internal constructor(
                 throw IllegalStateException(context.getString(R.string.chat_page_compress_conversation_changed))
             }
             if (!asSummary) {
-                handleMessageSend(if (noHistory) taskParts else draft)
-                return true
+                return handleMessageSend(if (noHistory) taskParts else draft)
             }
             taskParts
         }

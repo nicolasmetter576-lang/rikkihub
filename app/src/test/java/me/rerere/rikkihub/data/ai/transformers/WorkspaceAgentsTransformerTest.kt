@@ -20,7 +20,7 @@ class WorkspaceAgentsTransformerTest {
     private val id = Uuid.random()
     private val workspace = WorkspaceEntity(id.toString(), "test", "test-root", WorkspaceShellStatus.READY.name, 0, 0)
     private fun caps(eligible: Boolean = true, cwd: String? = null) = WorkspaceRequestCapabilities(
-        workspaceId = id.toString(), workspaceName = "test", harnessMinimal = false,
+        workspaceId = id.toString(), workspaceName = "test",
         availableToolNames = emptyMap(), exposedTargets = emptySet(), reminderPrompt = "FROZEN override reminder",
         instructionsCwd = cwd, instructionsEligible = eligible,
     )

@@ -49,7 +49,7 @@ import java.nio.file.Files
 import java.security.MessageDigest
 
 internal const val SKILL_UPLOAD_MAX_BYTES = 16 * 1024 * 1024
-internal const val SKILL_TEXT_MAX_BYTES = MAX_FILE_WRITE_CONTENT_BYTES
+internal const val SKILL_TEXT_MAX_BYTES = 2 * 1024 * 1024
 private const val SKILL_NAME_MAX_CHARS = 128
 private const val SKILL_DESCRIPTION_MAX_CHARS = 1024
 
@@ -244,7 +244,7 @@ fun Route.skillRoutes(skillManager: SkillManager, assistants: () -> List<Assista
                 val skill = requireSkill(skillManager, call.parameters["name"])
                 requireWritable(skillManager, skill)
                 val path = normalizeSkillPath(call.request.queryParameters["path"])
-                val request = readWorkspaceFileWriteRequest(call)
+                val request = readWorkspaceFileWriteRequest(call, SKILL_TEXT_MAX_BYTES)
                 if (path == "SKILL.md") validateSkillMarkdown(request.content, skill.displayName)
                 val revision = writeLock.withLock {
                     withContext(Dispatchers.IO) {

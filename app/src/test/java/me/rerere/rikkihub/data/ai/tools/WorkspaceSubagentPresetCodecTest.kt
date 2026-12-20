@@ -68,9 +68,10 @@ class WorkspaceSubagentPresetCodecTest {
         assertFalse(WorkspaceSubagentPresets.validPrompt(valid.withSections(valid.promptSections +
             PromptSection("disabled", "x".repeat(SUBAGENT_MAX_FIELD_CHARS), false))))
         val encoded = WorkspaceSubagentPresets.encode(listOf(valid))
-        assertThrows(IllegalArgumentException::class.java) {
-            WorkspaceSubagentPresets.parse(encoded.replace("\"title\":", "\"unknown\":"))
-        }
+        val incompatible = encoded.replace("\"title\":", "\"unknown\":")
+        val retained = WorkspaceSubagentPresets.parse(incompatible)
+        assertFalse(retained.single().enabled)
+        assertEquals(incompatible, WorkspaceSubagentPresets.encode(retained))
     }
 
     @Test
@@ -92,11 +93,6 @@ class WorkspaceSubagentPresetCodecTest {
         listOf(
             "", "null", "{}", "[{}]", "not-json",
             "[${JsonObject(obj - "id")}]",
-            "[${JsonObject(obj + ("enabled" to JsonPrimitive("true")))}]",
-            "[${JsonObject(obj + ("version" to JsonPrimitive("1")))}]",
-            "[${JsonObject(obj + ("toolPermissions" to JsonPrimitive("read_only")))}]",
-            "[${JsonObject(obj + ("generationConfig" to JsonObject(mapOf("temperature" to JsonPrimitive("0.2")))))}]",
-            "[${JsonObject(obj + ("generationConfig" to JsonObject(mapOf("futureBudget" to JsonPrimitive(100)))))}]",
         ).forEach { json ->
             assertThrows("accepted corrupt JSON: $json", IllegalArgumentException::class.java) {
                 WorkspaceSubagentPresets.parse(json)
@@ -104,6 +100,28 @@ class WorkspaceSubagentPresetCodecTest {
             assertNull(WorkspaceSubagentPresets.tryParse(json))
         }
         assertEquals("invalid", WorkspaceSubagentPresets.executionFingerprint(null))
+    }
+
+    @Test
+    fun aMalformedRecordStaysDisabledAndIntactWhileAnotherRoleIsEdited() {
+        val first = preset().copy(key = "first", enabled = false)
+        val other = preset().copy(key = "other")
+        val good = JsonInstant.encodeToJsonElement(WorkspaceSubagentPreset.serializer(), other)
+        for (field in listOf(
+            """"enabled":42""", """"version":"1"""", """"category":"FUTURE"""",
+            """"generationConfig":{"maxTokens":0}""", """"generationConfig":{"temperature":"0.2"}""",
+            """"capabilities":["BOARD","BOARD"]""", """"modelSelection":"fixed","modelId":"old-unknown"""",
+        )) {
+            val old = JsonInstant.encodeToJsonElement(WorkspaceSubagentPreset.serializer(), first) as JsonObject
+            val bad = JsonObject(old + (JsonInstant.parseToJsonElement("{$field}") as JsonObject))
+            val parsed = requireNotNull(WorkspaceSubagentPresets.tryParse("[$bad,$good]"))
+            assertFalse(field, parsed.first().enabled)
+            assertTrue(field, parsed.last().enabled)
+            val changed = WorkspaceSubagentPresets.encode(listOf(parsed.first(), parsed.last().copy(name = "edited")))
+            val raw = JsonInstant.parseToJsonElement(changed) as kotlinx.serialization.json.JsonArray
+            assertEquals(field, bad, raw.first())
+            assertEquals(field, "edited", WorkspaceSubagentPresets.parse(changed).last().name)
+        }
     }
 
     @Test

@@ -215,8 +215,6 @@ A path reads: 설정 › <page> › <item>. `##` headings are the groups on the 
   - 접힌 블록 [switch]
   - 뚝뚝 끊긴 줄 잇기 [switch]
   - 자동으로 다듬기 [switch]
-- 작품
-  - 추론 수준
 
 ## 주점
 

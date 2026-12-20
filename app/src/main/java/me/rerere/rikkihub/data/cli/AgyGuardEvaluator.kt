@@ -11,9 +11,6 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
-import me.rerere.rikkihub.data.ai.tools.BookLockPrompts
-import me.rerere.rikkihub.data.ai.tools.BookPromptLanguage
-import me.rerere.rikkihub.data.book.history.BookLockedException
 import me.rerere.workspace.WorkspaceFilesScope
 import me.rerere.workspace.WorkspaceManager
 import java.io.File
@@ -36,9 +33,6 @@ data class AgyGuardEvalContext(
     val isSharedRuntime: Boolean = false,
     /** Dynamic provider returning the active ACP session ID once `acp.open(...)` resolves (for same-session `/brain/<id>/` access). */
     val currentAcpSessionIdProvider: (() -> String?)? = null,
-    /** True when the workspace is in Book Mode (enables `.book/` protection and real-time lock preview). */
-    val isBookWorkspace: Boolean = false,
-    val bookPromptLanguage: BookPromptLanguage = BookPromptLanguage.ZH,
     val turnKey: String? = null,
     val config: AgyGuardConfig = AgyGuardConfig(),
     /** Effective built-in `agy` tool whitelist resolved from single source of truth. */
@@ -56,12 +50,6 @@ data class AgyGuardEvalContext(
     val exposedTargets: Set<String> = emptySet(),
     /** Effective text injected on `SessionStart` when [AgyGuardConfig.enableSessionStartOverride] is true. */
     val sessionStartMessage: String = "",
-    /** Currently locked book paths (FILES-relative), used to guard destructive `run_command` invocations. */
-    val lockedBookPaths: Set<String> = emptySet(),
-    /** Read-only query: whether [relativePath] has any active chapter or passage lock. */
-    val bookHasActiveLock: ((relativePath: String) -> Boolean)? = null,
-    /** Strictly read-only lock previewer (never mutates `pendingFollows` or emits notices). */
-    val bookLockPreviewer: ((relativePath: String, proposedText: String) -> BookLockedException?)? = null,
     /** Callback invoked on real (non-selftest) denials when [AgyGuardConfig.logDenied] is enabled. */
     val onDenied: ((AgyGuardLogEntry) -> Unit)? = null,
     val isProjectionCurrent: (suspend () -> Boolean)? = null,
@@ -198,9 +186,13 @@ object AgyGuardEvaluator {
             }
         }
 
-        if (ctx.freehand && (!ctx.config.enabled || ctx.usesSharedWorkspace || toolName != "run_command" ||
-                toolName !in ctx.allowedBuiltinTools || eventName != "PreToolUse")
-        ) return deny("当前 Freehand 配置没有授权此工具。", toolName)
+        if (ctx.freehand) {
+            val issued = ctx.config.enabled && !ctx.usesSharedWorkspace && eventName == "PreToolUse"
+            if (issued && nameLower in MCP_CALL_TOOLS && isAuthorizedRikkihubMcpCall(args, ctx)) return allowJson()
+            if (!issued || toolName != "run_command" || toolName !in ctx.allowedBuiltinTools) {
+                return deny("当前 Freehand 配置没有授权此工具。", toolName)
+            }
+        }
 
         // 会话的派发设置独立于工作区守卫规则，自定义白名单也不能恢复已撤销的派发。
         if (ctx.nativeDispatchAllowed != null &&
@@ -294,7 +286,6 @@ object AgyGuardEvaluator {
             checkReadTool(args, effectiveCwd, ctx)?.let { return deny(it, argPath(args).orEmpty()) }
         }
 
-        // 6 & 7. Write/Edit boundary check + Book Mode real-time lock pre-check.
         if (nameLower in WRITE_TOOLS) {
             checkWriteOrEditTool(nameLower, args, effectiveCwd, ctx)?.let { return deny(it, argPath(args).orEmpty()) }
         }
@@ -484,88 +475,13 @@ object AgyGuardEvaluator {
         }
 
         if (canonicalRelPath != null) {
-            // S0 Book Safety: block writing `.book/` metadata (except `.book/branches/`).
-            if (ctx.isBookWorkspace && isProtectedBookMetadataPath(canonicalRelPath)) {
-                return "作品模式下禁止直接修改内部元数据目录 `.book/`：$guestPath"
-            }
             // Protected config dirs that must never be overwritten by write/edit tools.
             if (isProtectedConfigWritePath(canonicalRelPath, ctx.config.protectedDirs)) {
                 return "守卫已禁止修改受保护配置目录：$guestPath"
             }
         }
 
-        // Real-time Book Mode finalization lock pre-check (in-memory simulation, zero disk mutation).
-        if (ctx.isBookWorkspace &&
-            ctx.config.enforceBookLocksInHook &&
-            ctx.bookLockPreviewer != null &&
-            canonicalRelPath != null &&
-            canonicalRelPath.isNotEmpty()
-        ) {
-            val hasLock = ctx.bookHasActiveLock?.invoke(canonicalRelPath) ?: true
-            if (hasLock) {
-                checkBookLockPreview(
-                    nameLower = nameLower,
-                    args = args,
-                    guestPath = guestPath,
-                    canonicalRelPath = canonicalRelPath,
-                    canonicalHostFile = canonicalHostFile,
-                    ctx = ctx,
-                )?.let { return it }
-            }
-        }
-
         return null
-    }
-
-    private fun checkBookLockPreview(
-        nameLower: String,
-        args: JsonObject,
-        guestPath: String,
-        canonicalRelPath: String,
-        canonicalHostFile: File?,
-        ctx: AgyGuardEvalContext,
-    ): String? {
-        val previewer = ctx.bookLockPreviewer ?: return null
-        if (canonicalHostFile != null && canonicalHostFile.isFile && canonicalHostFile.length() > MAX_LOCK_PREVIEW_BYTES) {
-            return "该文件存在用户定稿锁且体积超过安全预演上限（16 MiB），守卫已保守拒绝写入 `$guestPath`。"
-        }
-
-        val proposedText = when {
-            nameLower in WRITE_ONLY_TOOLS -> {
-                val content = argString(args, "Content", "CodeContent", "content") ?: ""
-                val append = argBoolean(args, "Append", "append") == true
-                if (append && canonicalHostFile != null && canonicalHostFile.isFile) {
-                    canonicalHostFile.readBytes().decodeToString() + content
-                } else {
-                    content
-                }
-            }
-
-            nameLower in EDIT_ONLY_TOOLS -> {
-                if (canonicalHostFile == null || !canonicalHostFile.isFile) {
-                    // Let agy return its own file-not-found error; whole-chapter lock on existing file still checked if needed.
-                    return null
-                }
-                val currentText = canonicalHostFile.readBytes().decodeToString()
-                when (val sim = simulateEditFile(currentText, args)) {
-                    is EditSimulation.Simulated -> sim.proposedText
-                    EditSimulation.NoMatch -> return null
-                    is EditSimulation.Ambiguous -> {
-                        return "该文件包含用户定稿锁，但本次局部编辑参数存在歧义或重叠（${sim.detail}），守卫已拒绝写入 `$guestPath`，请改用明确的非重叠替换片段。"
-                    }
-                }
-            }
-
-            else -> return null
-        }
-
-        val lockedException = previewer(canonicalRelPath, proposedText) ?: return null
-        return BookLockPrompts.refusal(
-            language = ctx.bookPromptLanguage,
-            error = lockedException,
-            guestPath = guestPath,
-            turn = ctx.turnKey,
-        )
     }
 
     private fun checkRunCommand(args: JsonObject, ctx: AgyGuardEvalContext): String? {
@@ -629,18 +545,6 @@ object AgyGuardEvaluator {
                 }
             }
 
-            if (ctx.isBookWorkspace && ctx.config.enforceBookLocksInHook && isMutating) {
-                if (segmentTouchesToken(seg, ".book") && !seg.contains(".book/branches")) {
-                    return "作品模式下禁止通过终端命令修改 `.book/` 内部元数据目录：$seg"
-                }
-                val hitLock = ctx.lockedBookPaths.firstOrNull { rel ->
-                    val base = rel.substringAfterLast('/')
-                    segmentTouchesToken(seg, rel) || (base.isNotEmpty() && segmentTouchesToken(seg, base))
-                }
-                if (hitLock != null) {
-                    return "守卫已拦截可能修改定稿锁定章节 `$hitLock` 的终端命令：$seg"
-                }
-            }
         }
         return null
     }
@@ -852,26 +756,6 @@ object AgyGuardEvaluator {
             toolName = "run_command",
             args = buildJsonObject { put("CommandLine", "cp $firstProtected/a.txt /workspace/copy.txt") },
         )
-        if (ctx.isBookWorkspace) {
-            val mockLockedCtx = ctx.copy(
-                hostFilesDir = null,
-                bookHasActiveLock = { it == "chapter1.md" },
-                bookLockPreviewer = { rel, _ ->
-                    if (rel == "chapter1.md") BookLockedException(rel, BookLockedException.Reason.CHAPTER) else null
-                },
-            )
-            probe(
-                id = "book_lock_deny",
-                name = "book_lock_preview_deny",
-                expectAllow = false,
-                toolName = "write_file",
-                args = buildJsonObject {
-                    put("Path", "${WorkspaceManager.ROOTFS_WORKSPACE_DIR}/chapter1.md")
-                    put("Content", "overwrite locked chapter")
-                },
-                overrideCtx = mockLockedCtx,
-            )
-        }
         if (liveHookProbe != null) {
             items += liveHookProbe()
         }
@@ -949,13 +833,6 @@ object AgyGuardEvaluator {
             norm.contains("$AGY_PROFILE_GUEST_DIR/") ||
             norm.contains("/agy-profiles/") ||
             norm.endsWith("/agy-profiles")
-    }
-
-    private fun isProtectedBookMetadataPath(relativePath: String): Boolean {
-        val norm = relativePath.trimStart('/')
-        if (norm == ".book") return true
-        if (!norm.startsWith(".book/")) return false
-        return norm != ".book/branches" && !norm.startsWith(".book/branches/")
     }
 
     private fun isProtectedConfigWritePath(relativePath: String, protectedDirs: List<String>): Boolean {

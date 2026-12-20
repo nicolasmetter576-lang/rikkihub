@@ -2,14 +2,12 @@ import * as React from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
-import { v4 as uuidv4 } from "uuid";
+import { v4 as uuidv4, v5 as uuidv5 } from "uuid";
 import { useCollaboration, type CollaborationMode } from "~/hooks/use-collaboration";
 import api, { ApiError } from "~/services/api";
 import { useChatInputStore } from "~/stores";
 import type { CompressStateDto, UploadFilesResponseDto } from "~/types";
 
-export const companionTextLimit = 512 * 1024;
-export const companionImageLimit = 20 * 1024 * 1024;
 
 export interface CompanionReport {
   id: string;
@@ -31,6 +29,10 @@ export interface CompanionReport {
 
 export interface CompanionSnapshot {
   identity: string;
+  draftOwner?: string;
+  branch?: string;
+  workspaceId?: string | null;
+  workspaceRoot?: string;
   automatic: boolean;
   mode: CollaborationMode;
   specialist: string | null;
@@ -43,6 +45,7 @@ export interface CompanionSnapshot {
   running: boolean;
   approvals?: {
     id: string;
+    taskId?: string | null;
     name: string;
     operation: string;
     creating: boolean;
@@ -77,7 +80,11 @@ export interface CompanionSnapshot {
     source?: string | null;
     name?: string | null;
     toolCount?: number;
+    contacts?: { position: number; action: string; text: string | null; event: string | null; error: string | null }[];
     text: string;
+    hasFullText?: boolean;
+    turnSeq?: number | null;
+    continued?: boolean;
     images: number;
     createdAt: number;
     tasks: { name: string; status: string | null; summary: string | null; runId: string | null }[];
@@ -87,6 +94,7 @@ export interface CompanionSnapshot {
   inbox: {
     id: string;
     text: string;
+    hasFullText?: boolean;
     source: string;
     images: number;
     paused: boolean;
@@ -99,6 +107,77 @@ export interface CompanionSnapshot {
   reports: CompanionReport[];
 }
 
+// Keep all sequence numbers in the paging state. The final part owns the images
+// and can still open the original if older parts lie outside the current page.
+export function companionHistoryRows(rows: CompanionSnapshot["messages"]) {
+  const visible: CompanionSnapshot["messages"] = [];
+  let previous = -1;
+  for (const row of rows) {
+    if (row.kind === "USER") {
+      const first = visible[previous];
+      if (row.continued && row.turnSeq != null && first?.turnSeq === row.turnSeq && first.source === row.source) {
+        visible[previous] = { ...row, text: first.text, hasFullText: true };
+        continue;
+      }
+      previous = visible.length;
+    }
+    visible.push(row);
+  }
+  return visible;
+}
+
+interface UploadBlock {
+  id: string;
+  bytes: number;
+  sha256: string;
+}
+
+interface Transfer {
+  recipient: string;
+  done: number;
+  total: number;
+  controller: AbortController;
+}
+
+export async function stageCompanionUpload(path: string, operation: string, inputs: Blob[],
+  transfer: Transfer, show: (transfer: Transfer) => void) {
+  const url = `${path}/incoming/${operation}`;
+  const options = { headers: { "X-Recipient": transfer.recipient }, signal: transfer.controller.signal, retry: 0 };
+  const state = await api.get<{ received: boolean; blocks: UploadBlock[] }>(url, { ...options, cache: "no-store" });
+  if (state.received) return null;
+  const known = new Map(state.blocks.map(block => [block.id, block]));
+  const items: UploadBlock[][] = [];
+  let done = 0;
+  const width = 256 * 1024;
+  for (const file of inputs) {
+    const item: UploadBlock[] = [];
+    for (let offset = 0; offset < file.size; offset += width) {
+      options.signal.throwIfAborted();
+      const part = file.slice(offset, offset + width);
+      const bytes = await part.arrayBuffer();
+      const id = uuidv5(new Uint8Array(bytes), operation);
+      let block = known.get(id);
+      if (!block || block.bytes !== part.size) {
+        block = await api.putBinary<UploadBlock>(`${url}/${id}`, part, options);
+        known.set(id, block);
+      }
+      if (block.id !== id || block.bytes !== part.size) throw new Error("Incomplete upload");
+      if (globalThis.crypto?.subtle) {
+        const digest = await crypto.subtle.digest("SHA-256", bytes);
+        if (Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, "0")).join("") !== block.sha256) {
+          throw new Error("Mismatched upload block");
+        }
+      }
+      item.push(block);
+      done += part.size;
+      show({ ...transfer, done });
+    }
+    items.push(item);
+  }
+  const [text, ...images] = items;
+  return { text, images };
+}
+
 interface CompanionCommand {
   action: "message" | "material" | "stop" | "retry" | "hold" | "continue" | "dismiss" | "compress" | "clear" |
     "revoke" | "revise" | "reference" | "ignore" | "board" | "createBoard";
@@ -108,6 +187,8 @@ interface CompanionCommand {
   followBoard?: boolean;
   text?: string;
   imageIds?: number[];
+  documentIds?: number[];
+  operationId?: string;
   selected?: number[];
   startedAt?: number;
   anchor?: string;
@@ -116,7 +197,7 @@ interface CompanionCommand {
   seq?: number;
 }
 
-export function useCompanion(id: string | undefined, anchor?: string, generating = false) {
+export function useCompanion(id: string | undefined, anchor?: string, generating = false, mainKey = id) {
   const { t } = useTranslation("page");
   const cache = useQueryClient();
   const collaboration = useCollaboration("conversations", id);
@@ -126,7 +207,7 @@ export function useCompanion(id: string | undefined, anchor?: string, generating
   const path = `conversations/${id}/companion`;
   const query = useQuery({
     queryKey: ["companion", id, collaboration.data?.effective, collaboration.data?.boardId, open],
-    queryFn: ({ signal }) => api.get<CompanionSnapshot>(open ? path : `${path}?summary=true`, { signal }),
+    queryFn: ({ signal }) => api.get<CompanionSnapshot>(open ? `${path}?previews=true` : `${path}?summary=true`, { signal }),
     gcTime: open ? 0 : undefined,
     enabled: !!id && !!collaboration.data,
     refetchInterval: ({ state }) => {
@@ -168,6 +249,7 @@ export function useCompanion(id: string | undefined, anchor?: string, generating
   const compactAttempt = React.useRef<{ key: string; operationId: string } | null>(null);
   const [pending, setPending] = React.useState<Set<string>>(() => new Set());
   const busy = !!id && pending.has(id);
+  const [transfer, showTransfer] = React.useState<Transfer>();
   const [inboxFocus, setInboxFocus] = React.useState<{ chat: string; item: string }>();
   const locateInboxItem = (item: string) => {
     if (id && sameRecipient()) setInboxFocus({ chat: id, item });
@@ -184,23 +266,33 @@ export function useCompanion(id: string | undefined, anchor?: string, generating
         toast.error(t("companion.changed"));
         return false;
       }
-      if (command.text && new TextEncoder().encode(command.text).length > companionTextLimit) {
-        toast.error(t("companion.textLimit"));
-        return false;
-      }
     }
     inFlight.current.add(id);
     setPending(new Set(inFlight.current));
+    let uploading: Transfer | undefined;
     try {
       const count = files.length + (command.imageIds?.length ?? 0);
-      if (count && (!data.acceptsImages || count > 8 ||
-        files.some((file) => !file.type.startsWith("image/") || !file.size) ||
-        files.reduce((sum, file) => sum + file.size, 0) > companionImageLimit)) {
+      if (count && (!data.acceptsImages || files.some((file) => !file.type.startsWith("image/") || !file.size))) {
         toast.error(t("companion.imagesUnavailable"));
         return false;
       }
+      const outgoing = command.action === "material" || command.action === "message";
+      const operation = outgoing ? command.operationId ?? uuidv4() : undefined;
+      const body = new Blob([command.text ?? ""]);
+      const total = files.reduce((sum, file) => sum + file.size, body.size);
+      let staged: Awaited<ReturnType<typeof stageCompanionUpload>> | undefined;
       let imageIds = command.imageIds;
-      if (files.length) {
+      if (operation && total > 512 * 1024) {
+        uploading = { recipient: data.identity, total, done: 0, controller: new AbortController() };
+        showTransfer(uploading);
+        staged = await stageCompanionUpload(path, operation, [body, ...files], uploading, showTransfer);
+        uploading.controller.signal.throwIfAborted();
+        showTransfer(undefined);
+        if (!sameRecipient()) {
+          toast.error(t("companion.changed"));
+          return false;
+        }
+      } else if (files.length) {
         const upload = new FormData();
         files.forEach((file) => upload.append("files", file, file.name));
         const result = await api.postMultipart<UploadFilesResponseDto>("files/upload", upload);
@@ -231,8 +323,9 @@ export function useCompanion(id: string | undefined, anchor?: string, generating
         }
         compactAttempt.current = null;
         toast.success(t("conversations.compress.succeeded"));
-      } else {
-        await api.post(path, { ...command, imageIds, identity: data.identity }, { retry: 0, timeout: false });
+      } else if (staged !== null) {
+        await api.post(path, { ...command, ...(operation && { operationId: operation }), imageIds,
+          ...(staged && { upload: staged, text: "" }), identity: data.identity, branch: data.branch }, { retry: 0, timeout: false });
       }
       if (command.action === "material") toast.success(t("companion.delivered", { role }));
       if (command.action === "retry") toast.success(t("companion.queued"));
@@ -241,7 +334,9 @@ export function useCompanion(id: string | undefined, anchor?: string, generating
       if (command.action === "revise") toast.success(t("companion.revising"));
       return true;
     } catch (error) {
-      if (command.action === "compress" && error instanceof ApiError) {
+      if (uploading?.controller.signal.aborted) {
+        toast.info(t("companion.uploadPaused"));
+      } else if (command.action === "compress" && error instanceof ApiError) {
         if (error.errorCode === "CLI_COMPACT_CANCELLED") toast.info(t("conversations.compress.cancelled"));
         else toast.error(error.message);
         if (error.code < 500) compactAttempt.current = null;
@@ -271,6 +366,7 @@ export function useCompanion(id: string | undefined, anchor?: string, generating
       }
       return false;
     } finally {
+      if (uploading) showTransfer(current => current?.controller === uploading?.controller ? undefined : current);
       inFlight.current.delete(id);
       setPending(new Set(inFlight.current));
       void cache.invalidateQueries({ queryKey: ["companion", id] });
@@ -294,30 +390,48 @@ export function useCompanion(id: string | undefined, anchor?: string, generating
   };
 
   const sendDraft = async () => {
-    if (!id || !data || data.mode === "SOLO") return;
+    if (!id || !mainKey || !data || data.mode === "SOLO") return;
     const store = useChatInputStore.getState();
-    const draft = store.drafts[id];
+    const draft = store.drafts[mainKey];
     if (!draft || (!draft.text.trim() && !draft.parts.length)) return;
     const imageIds: number[] = [];
+    const documentIds: number[] = [];
+    const sent = new Set<typeof draft.parts[number]>();
     for (const part of draft.parts) {
       const image = part.metadata?.fileId;
-      if (part.type !== "image" || typeof image !== "number" || !Number.isSafeInteger(image)) {
-        toast.error(t("companion.mainFiles"));
-        return;
-      }
-      imageIds.push(image);
+      if (typeof image !== "number" || !Number.isSafeInteger(image)) continue;
+      if (part.type === "image" && data.acceptsImages) imageIds.push(image);
+      else if (part.type === "document") documentIds.push(image);
+      else continue;
+      sent.add(part);
     }
-    if (!await submit({ action: "material", text: draft.text, imageIds })) return;
+    if (!draft.text.trim() && !sent.size) {
+      toast.error(t("companion.mainFiles"));
+      return;
+    }
+    if (sent.size !== draft.parts.length && !window.confirm(t("companion.partialConfirm"))) return;
+    const key = uuidv5(JSON.stringify([data.draftOwner ?? data.identity, draft.text, imageIds, documentIds]), id);
+    const operationId = draft.materialAttempt?.key === key ? draft.materialAttempt.operation : uuidv4();
+    useChatInputStore.setState(({ drafts }) => ({
+      drafts: { ...drafts, [mainKey]: { ...draft, materialAttempt: { key, operation: operationId } } },
+    }));
+    if (!await submit({ action: "material", text: draft.text, imageIds, documentIds, operationId })) return;
     const current = useChatInputStore.getState();
-    // Keep edits made during a request, including the main chat's prompt selections.
-    if (current.drafts[id] === draft) {
-      current.setText(id, "");
-      for (let i = draft.parts.length - 1; i >= 0; i--) current.removePartAt(id, i);
+    const latest = current.drafts[mainKey];
+    if (latest) {
+      if (latest.materialAttempt?.operation === operationId) {
+        useChatInputStore.setState(({ drafts }) => ({
+          drafts: { ...drafts, [mainKey]: { ...latest, materialAttempt: undefined } },
+        }));
+      }
+      if (latest.text.startsWith(draft.text)) current.setText(mainKey, latest.text.slice(draft.text.length));
+      for (let i = latest.parts.length - 1; i >= 0; i--) if (sent.has(latest.parts[i])) current.removePartAt(mainKey, i);
     }
     if (sameRecipient()) setOpen(true);
   };
 
   return { id, path, data, reportsByAnchor, open, setOpen, role, submit, sendDraft, busy, reviewCompact, updatedAt: query.dataUpdatedAt,
+    transfer: transfer?.recipient === data?.identity ? transfer : undefined,
     inboxFocus, locateInboxItem, setInboxFocus,
     materialTarget, setMaterialTarget, openMaterials: () => {
       if (!sameRecipient() || !data || data.mode === "SOLO") return;

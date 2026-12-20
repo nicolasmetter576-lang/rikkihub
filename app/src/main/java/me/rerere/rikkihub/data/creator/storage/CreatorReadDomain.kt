@@ -479,7 +479,8 @@ class CreatorReadDomain(
         val format = SettingsCollectionInterpreter.strictJson
         return buildJsonObject {
             put("collaboration", explicit?.let { format.encodeToJsonElement(CollaborationConfig.serializer(), it) } ?: JsonNull)
-            put("effectiveCollaboration", format.encodeToJsonElement(CollaborationConfig.serializer(), effective))
+            val actual = format.encodeToJsonElement(CollaborationConfig.serializer(), effective).jsonObject
+            put("effectiveCollaboration", JsonObject(actual - setOf("mainAware", "activeWake", "autoWake", "peerMessaging", "overrideFields")))
             put("subagentsEnabled", JsonPrimitive(scope.specialistDispatch(owner)))
             put("genericSubagentEnabled", JsonPrimitive(scope.allowsGenericSubagent(owner)))
         }
@@ -657,7 +658,6 @@ class CreatorReadDomain(
                 "boundWorkspaceNames" to names(bound.map { it.second }),
                 "version" to JsonPrimitive(preset.version),
                 "builtinKind" to (preset.builtinKind?.let { JsonPrimitive(it.name) } ?: JsonNull),
-                "legacyWorkspaceAccess" to JsonPrimitive(preset.legacyWorkspaceAccess),
             )), hint = if (preset.builtinKind != null) {
                 "Use PatchLibraryPreset to adjust the board maintainer's prompt, model or enabled state. Workspace binding is unavailable."
             } else {
@@ -672,7 +672,6 @@ class CreatorReadDomain(
             "workspaceId" to JsonPrimitive(local.first.first),
             "workspaceName" to JsonPrimitive(local.first.second),
             "version" to JsonPrimitive(local.second.version),
-            "legacyWorkspaceAccess" to JsonPrimitive(local.second.legacyWorkspaceAccess),
         )), hint = "Workspace-local preset: change with PatchLocalPreset {targetId:\"$id\", params:{patch:{...}}} " +
             "(workspaceId is filled in for you). key cannot change.")
     }

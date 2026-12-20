@@ -74,6 +74,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
@@ -278,6 +279,7 @@ internal fun ChatInput(
     materialBusy: Boolean = false,
     onInputFocusChanged: (Boolean) -> Unit = {},
     mainStopVisible: Boolean = false,
+    stopTarget: Any? = null,
     commandRunning: Boolean = false,
 ) {
     val toaster = LocalToaster.current
@@ -399,6 +401,7 @@ internal fun ChatInput(
         collaborationButton = collaborationButton,
         readOnly = polishing || state.savingHistoryEdit,
         commandRunning = commandRunning,
+        stopTarget = stopTarget,
         stopCurrentTurn = if (loading && !mainStopVisible && (!state.isEmpty() || asrState.isRecording || polishing)) {
             onCancelClick
         } else null,
@@ -515,13 +518,15 @@ internal fun ChatInput(
                 exit = fadeOut() + scaleOut(),
             ) {
                 val empty = state.isEmpty()
-                ChatSendButton(
-                    showStop = loading && empty,
-                    enabled = !polishing && (loading || !empty),
-                    tag = "chat_send_button",
-                    onClick = { sendMessage() },
-                    onLongClick = { sendMessageWithoutAnswer() },
-                )
+                key(loading && empty, stopTarget.takeIf { loading && empty }) {
+                    ChatSendButton(
+                        showStop = loading && empty,
+                        enabled = !polishing && (loading || !empty),
+                        tag = "chat_send_button",
+                        onClick = { sendMessage() },
+                        onLongClick = { sendMessageWithoutAnswer() },
+                    )
+                }
             }
         },
     )
@@ -555,6 +560,7 @@ internal fun ChatInputPanel(
     beforePanel: (@Composable () -> Unit)? = null,
     assistant: Assistant? = null,
     stopCurrentTurn: (() -> Unit)? = null,
+    stopTarget: Any? = null,
     commandRunning: Boolean = false,
 ) {
     var isFullScreen by remember(state) { mutableStateOf(false) }
@@ -595,10 +601,12 @@ internal fun ChatInputPanel(
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
-                            TextButton(
-                                onClick = stopCurrentTurn,
-                                modifier = Modifier.heightIn(min = 48.dp).testTag("chat_stop_current_turn"),
-                            ) { Text(stringResource(R.string.chat_stop_current_turn), color = MaterialTheme.colorScheme.error) }
+                            key(stopTarget) {
+                                TextButton(
+                                    onClick = stopCurrentTurn,
+                                    modifier = Modifier.heightIn(min = 48.dp).testTag("chat_stop_current_turn"),
+                                ) { Text(stringResource(R.string.chat_stop_current_turn), color = MaterialTheme.colorScheme.error) }
+                            }
                         }
                     }
                     Surface(

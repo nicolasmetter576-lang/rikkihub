@@ -4,7 +4,6 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
-import me.rerere.rikkihub.data.ai.tools.WorkspacePersistentBashSessionManager
 import me.rerere.rikkihub.data.repository.WorkspaceRepository
 import me.rerere.rikkihub.data.workspace.defaultRootfsUrl
 import me.rerere.workspace.WorkspaceBackend
@@ -31,7 +30,6 @@ class WorkspaceFilesScopeInstrumentedTest {
     private val args get() = InstrumentationRegistry.getArguments()
     private val backend get() = GlobalContext.get().get<WorkspaceBackend>()
     private val repo get() = GlobalContext.get().get<WorkspaceRepository>()
-    private val bash get() = GlobalContext.get().get<WorkspacePersistentBashSessionManager>()
 
     private val root = "itest-shell" // shared with WorkspaceRuntimeInstrumentedTest
     private val scoped = WorkspaceMountSelection(exposedTargets = emptySet(), filesScope = "a/b")
@@ -102,7 +100,7 @@ class WorkspaceFilesScopeInstrumentedTest {
     }
 
     @Test(timeout = 15 * 60_000)
-    fun confinedInteractiveAndPersistentShells() = runBlocking {
+    fun confinedInteractiveAndModelShells() = runBlocking {
         assumeTrue(args.getString("rootfs") != "false")
         prepare()
         val pty = backend.openShell(root, WorkspaceShellRequest(rows = 24, columns = 80, mounts = scoped))
@@ -124,7 +122,7 @@ class WorkspaceFilesScopeInstrumentedTest {
             pty.close()
         }
 
-        // Model bash through the repository: one shell per scope, starting inside it.
+        // Model commands start in their own scope.
         val workspace = repo.create("itest-scope-${System.currentTimeMillis()}")
         try {
             assertTrue(repo.installRootfs(workspace.id, defaultRootfsUrl()))
@@ -132,12 +130,11 @@ class WorkspaceFilesScopeInstrumentedTest {
             File(files, "p/q").mkdirs()
             File(files, "x").mkdirs()
             fun String.last() = trim().lines().last().trim()
-            assertEquals("/workspace/p/q", bash.execute(workspace.id, "pwd", filesScope = "p/q").last())
-            assertEquals("p", bash.execute(workspace.id, "ls -A --color=never /workspace", filesScope = "p/q").last())
-            assertEquals("/workspace", bash.execute(workspace.id, "pwd").last())
+            assertEquals("/workspace/p/q", repo.executeCommand(workspace.id, "pwd", filesScope = "p/q").stdout.last())
+            assertEquals("p", repo.executeCommand(workspace.id, "ls -A --color=never /workspace", filesScope = "p/q").stdout.last())
+            assertEquals("/workspace", repo.executeCommand(workspace.id, "pwd").stdout.last())
             assertEquals(emptySet<String>(), repo.executionMountTargets(workspace.id, "p/q") - "/tool_outputs")
         } finally {
-            bash.closeWorkspace(workspace.id)
             repo.delete(workspace.id)
         }
     }

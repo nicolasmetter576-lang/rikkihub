@@ -80,7 +80,7 @@ test("workspaceApi create/preflight/conflict helpers and stable browser key", as
     workspaceFileBrowserKey(base),
     workspaceFileBrowserKey({ ...base, harnessMinimal: true, codemodeMode: "only" } as typeof base),
   );
-  assert.equal(workspaceApiMode("minimal"), "harness_minimal");
+  assert.equal(workspaceApiMode("normal"), "normal");
   assert.equal(workspaceCodemodeMode({}), "off");
   assert.equal(workspaceCodemodeMode({ codemodeMode: "hybrid" }), "hybrid");
   assert.equal(workspaceCodemodeApproval({}), "follow_tools");
@@ -90,7 +90,6 @@ test("workspaceApi create/preflight/conflict helpers and stable browser key", as
     preflight: {
       hasActiveModelExecution: true,
       hasActiveCliGeneration: false,
-      hasBookLocks: false,
       requiresConfirmation: true,
       reasons: ["active_model_execution"],
     },
@@ -106,13 +105,13 @@ test("workspaceApi create/preflight/conflict helpers and stable browser key", as
     return {};
   };
   try {
-    await workspaceApi.create("Demo", "minimal", undefined, undefined, "hybrid");
+    await workspaceApi.create("Demo", "normal", undefined, "hybrid");
     await workspaceApi.modeChangePreflight("ws-1", { mode: "book" });
   } finally {
     (api as unknown as Record<string, unknown>).post = realPost;
   }
   assert.equal(calls[0]?.url, "workspaces");
-  assert.equal((calls[0]?.body as Record<string, unknown>).mode, "harness_minimal");
+  assert.equal((calls[0]?.body as Record<string, unknown>).mode, "normal");
   assert.equal((calls[0]?.body as Record<string, unknown>).codemodeMode, "hybrid");
   assert.equal(calls[1]?.url, "workspaces/ws-1/mode-change-preflight");
 });

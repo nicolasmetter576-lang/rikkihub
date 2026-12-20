@@ -108,6 +108,12 @@ class FreehandSshExecutionTest {
         assertArrayEquals(bytes, remote.download("${remote.directory}/transcript.json", 128))
         assertThrows(Exception::class.java) { remote.download("${remote.directory}/transcript.json", 2) }
         assertThrows(Exception::class.java) { remote.download("/etc/passwd", 512) }
+        val full = "正文🌕".repeat(850_000).encodeToByteArray()
+        remote.upload("transcript.json", full.inputStream(), full.size.toLong())
+        val copy = File(local, "readback.json")
+        copy.outputStream().use { remote.download("${remote.directory}/transcript.json", it) }
+        assertArrayEquals(full, copy.readBytes())
+        assertThrows(Exception::class.java) { copy.outputStream().use { remote.download("/etc/passwd", it) } }
         val changed = backend.FreehandRemote("id", target.config.copy(username = "other"), null, null, token)
         assertThrows(Exception::class.java) { changed.cleanup() }
         remote.cleanup()

@@ -13,7 +13,6 @@ import me.rerere.rikkihub.data.fonts.FontDownloadService
 import me.rerere.rikkihub.data.fonts.okHttpFontFetcher
 import java.io.File
 import me.rerere.rikkihub.claudelife.ClaudeLifeManager
-import me.rerere.rikkihub.data.ai.tools.WorkspacePersistentBashSessionManager
 import me.rerere.rikkihub.data.cli.AcpSessionManager
 import me.rerere.rikkihub.data.ai.tools.local.LocalTools
 import me.rerere.rikkihub.data.ai.tools.ChatToolFactory
@@ -111,10 +110,6 @@ val appModule = module {
     }
 
     single {
-        WorkspacePersistentBashSessionManager(get(), get(), get())
-    }
-
-    single {
         AcpSessionManager(get(), get(), get(), get(), get(), get())
     }
 
@@ -125,7 +120,6 @@ val appModule = module {
     single {
         val context: Context = get()
         val appTerminals = get<WorkspaceTerminalSessionManager>()
-        val persistentBash = get<WorkspacePersistentBashSessionManager>()
         val webTerminals = get<WebWorkspaceTerminalManager>()
         val cliSessions = get<AcpSessionManager>()
         val runtimeTopologyCache: java.util.concurrent.ConcurrentHashMap<String, Pair<Long, String?>> =
@@ -150,7 +144,6 @@ val appModule = module {
                 koin.get<WorkspaceEnvSetupService>().cancelRunningAndAwait(runtimeKey)
                 for ((wsId, root) in participants) {
                     appTerminals.closeWorkspace(root)
-                    persistentBash.closeWorkspaceAndAwait(wsId)
                     webTerminals.closeWorkspace(wsId)
                     cliSessions.closeWorkspace(wsId)
                     if (root != wsId) {
@@ -167,7 +160,6 @@ val appModule = module {
     // Rootfs 安装改为服务级任务（App 工作区页与 Web 共用，离开页面不中断）
     single {
         val appTerminals = get<WorkspaceTerminalSessionManager>()
-        val persistentBash = get<WorkspacePersistentBashSessionManager>()
         val webTerminals = get<WebWorkspaceTerminalManager>()
         val cliSessions = get<AcpSessionManager>()
         val koin = this
@@ -177,7 +169,6 @@ val appModule = module {
             closeSessions = { workspaceId, root ->
                 koin.get<WorkspaceEnvSetupService>().cancelRunningAndAwait(workspaceId)
                 appTerminals.closeWorkspace(root)
-                persistentBash.closeWorkspaceAndAwait(workspaceId)
                 webTerminals.closeWorkspace(workspaceId)
                 cliSessions.closeWorkspace(workspaceId)
             },
@@ -197,8 +188,6 @@ val appModule = module {
             pool = get(),
             transfer = get(),
             manager = get(),
-            syncedBook = get(),
-            bookHistory = get(),
             scope = get<AppScope>(),
             asideName = { name -> context.getString(me.rerere.rikkihub.R.string.workspace_convert_aside_name, name) },
             keepAlive = workspaceTransferKeepAlive(context),
@@ -317,10 +306,8 @@ val appModule = module {
             context = get(),
             settingsStore = get(),
             generationLoop = get(),
-            persistentBashSessionManager = get(),
             qubagu = Qubagu(get<TavernRuntime>().regexFactory),
             creatorSkill = get(),
-            bookStore = get(),
             filesManager = get(),
             agyHost = get(),
             subagentPresetRepository = get(),
@@ -482,10 +469,10 @@ val appModule = module {
             appScope = get(),
             library = get(),
             chatTools = get(),
-            bookHistory = get(),
             materialize = { id -> get<ChatService>().materializeConversation(id) },
             pendingChats = { get<me.rerere.rikkihub.data.db.dao.ConversationDAO>().getConversationsWithCompanionInbox() },
             submitWork = { row -> get<ChatService>().work?.submitInbox(row) == true },
+            workLedger = get(),
             statusContext = get<Context>(),
             // Resolved at call time: ChatService itself depends on the companion.
             mainChat = { id -> get<ChatService>().boardStewardView(id) },
@@ -529,7 +516,6 @@ val appModule = module {
             filesManager = get(),
             workspaceRepository = get(),
             folderRepository = get(),
-            persistentBashSessionManager = get(),
             claudeLifeManager = get(),
             workspaceDeviceUsage = get(),
             tavernRuntime = get(),
@@ -538,7 +524,6 @@ val appModule = module {
             fileManager = get(),
             acpSessionManager = get(),
             skillManager = get(),
-            bookHistory = get(),
             noteRepository = get(),
             boardRepository = get(),
             boardSteward = get(),
@@ -574,7 +559,6 @@ val appModule = module {
             providerManager = get(),
             workspaceRepository = get(),
             terminalManager = get(),
-            persistentBashSessionManager = get(),
             favoriteRepo = get(),
             translationHandler = get(),
             deviceService = get(),
@@ -598,12 +582,6 @@ val appModule = module {
                 messageNodeDao = get(),
             ),
             fileManager = get(),
-            book = me.rerere.rikkihub.web.routes.WebBookServices(
-                store = get(), replacer = get(), importer = get(), outliner = get(), writer = get(),
-                tempDir = get<android.content.Context>().cacheDir,
-                history = get(), historyActions = get(), turnActions = get(), branchActions = get(),
-                conversationTitle = { id -> get<me.rerere.rikkihub.data.db.dao.ConversationDAO>().getConversationById(id)?.title?.takeIf { it.isNotBlank() } },
-            ),
             remoteService = get(),
             acpSessionManager = get(),
             envSetupService = get(),

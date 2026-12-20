@@ -1,16 +1,16 @@
 import type { ProviderProfile } from "../types/settings";
-import type { SpecialistPromptSection, SubagentPresetDraft, WorkspaceSubagentPreset } from "../types/subagent-preset";
+import { otherCapabilities, type SpecialistPromptSection, type SubagentPresetDraft, type WorkspaceSubagentPreset } from "../types/subagent-preset";
 
 export const SUBAGENT_WORKER_PREAMBLE = [
   "You are a workspace subagent executing a delegated task for a parent assistant.",
   "Finish the task using the available workspace tools, then stop with a concise report of what you did and which files you changed.",
-  "Do not ask the user questions. You cannot dispatch further subagents.",
+  "Use the available communication tools when you need a decision. Report work left incomplete.",
 ].join("\n");
 
 export function newSubagentPresetDraft(): SubagentPresetDraft {
   return {
     key: "", name: "", description: "", systemPrompt: "", enabled: true,
-    category: "CUSTOM", capabilities: ["WORKSPACE_READ"],
+    category: "CUSTOM", capabilities: ["MEMORY_READ", "MEMORY_WRITE", "WEB_AND_EXTERNAL"],
     modelSelection: "workspace_default", modelId: null,
     generationConfig: { temperature: null, topP: null, maxTokens: null, reasoningLevel: "auto" },
     acceptContext: true, maxSteps: 24,
@@ -22,7 +22,8 @@ export function subagentPresetDraft(preset: SubagentPresetDraft): SubagentPreset
   return {
     key: preset.key, name: preset.name, description: preset.description, systemPrompt: preset.systemPrompt,
     ...(preset.promptSections && { promptSections: preset.promptSections.map(({ title, content, enabled }) => ({ title, content, enabled })) }),
-    category: preset.category, capabilities: [...preset.capabilities],
+    category: preset.category, capabilities: otherCapabilities.filter((item) => preset.capabilities.includes(item)),
+    ...(preset.copyFrom && { copyFrom: preset.copyFrom }),
     enabled: preset.enabled, modelSelection: preset.modelSelection, modelId: preset.modelId,
     ...(preset.cliEffort !== undefined && { cliEffort: preset.cliEffort }),
     generationConfig: {
@@ -90,11 +91,11 @@ export function uniqueSubagentPresetKey(key: string, presets: readonly Workspace
   }
 }
 
-export function cloneSubagentPreset(preset: WorkspaceSubagentPreset, presets: readonly WorkspaceSubagentPreset[]): SubagentPresetDraft {
+export function cloneSubagentPreset(preset: WorkspaceSubagentPreset, presets: readonly WorkspaceSubagentPreset[], workspaceId?: string): SubagentPresetDraft {
   return {
     ...subagentPresetDraft(preset), key: uniqueSubagentPresetKey(preset.key, presets), category: "CUSTOM",
-    capabilities: preset.builtinKind ? preset.capabilities.filter((item) => item !== "BOARD")
-      : preset.legacyWorkspaceAccess ? ["WORKSPACE_READ"] : [...preset.capabilities],
+    capabilities: otherCapabilities.filter((item) => preset.capabilities.includes(item) && (!preset.builtinKind || item !== "BOARD")),
+    copyFrom: { id: preset.id, version: preset.version, ...(workspaceId && { workspaceId }) },
   };
 }
 

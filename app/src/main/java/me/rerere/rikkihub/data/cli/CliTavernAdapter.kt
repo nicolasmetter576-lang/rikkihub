@@ -8,9 +8,11 @@ import me.rerere.tavern.prompt.PromptMarkers
 import me.rerere.tavern.worldinfo.WorldInfoPosition
 import java.security.MessageDigest
 
+private const val AGY_FREEHAND_COMMANDS = "你可以通过 `run_command` 在工作区执行命令。每条命令在新的进程中运行，工作区里的文件会保留。超过等待时间的命令会转到后台，结束时由 Antigravity 通知你。"
+
 internal const val AGY_FREEHAND_RUNTIME_PROMPT = """你运行在 Antigravity 的工作区中。如何着手处理任务、如何使用上下文，都由你自己掌握。你的目标是尽你所能，高效、准确地完成任务。
 
-你可以通过 `run_command` 在工作区执行命令。每条命令在新的进程中运行，工作区里的文件会保留。超过等待时间的命令会转到后台，结束时由 Antigravity 通知你。
+$AGY_FREEHAND_COMMANDS
 
 Antigravity 管理当前对话的上下文。清除无关信息能让你更加专注，把工作做得更好。
 
@@ -37,6 +39,11 @@ data class CliDynamicTavernInjection(
  *    never invalidating `agentProfileHash` or Gemini prefix cache.
  */
 object CliTavernAdapter {
+
+    fun freehandPrompt(commands: Boolean): String =
+        if (commands) AGY_FREEHAND_RUNTIME_PROMPT else AGY_FREEHAND_RUNTIME_PROMPT.replace(
+            AGY_FREEHAND_COMMANDS, "当前会话未提供工作区命令。请按收到的资料和本轮可用工具处理。",
+        )
 
     fun buildFreehandStablePromptDetailed(
         turn: PreparedTurn,

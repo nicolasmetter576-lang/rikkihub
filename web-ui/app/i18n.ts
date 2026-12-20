@@ -11,7 +11,6 @@ import enUSMarkdown from "./locales/en-US/markdown.json";
 import enUSMessage from "./locales/en-US/message.json";
 import enUSPage from "./locales/en-US/page.json";
 import enUSReading from "./locales/en-US/reading.json";
-import enUSBookBranches from "./locales/en-US/workspace-book-branches.json";
 import enUSFileManager from "./overlay/locales/en-US/fileManager.json";
 import enUSSettings from "./overlay/locales/en-US/settings.json";
 import enUSStorage from "./overlay/locales/en-US/storage.json";
@@ -26,7 +25,6 @@ import zhCNMarkdown from "./locales/zh-CN/markdown.json";
 import zhCNMessage from "./locales/zh-CN/message.json";
 import zhCNPage from "./locales/zh-CN/page.json";
 import zhCNReading from "./locales/zh-CN/reading.json";
-import zhCNBookBranches from "./locales/zh-CN/workspace-book-branches.json";
 import zhCNFileManager from "./overlay/locales/zh-CN/fileManager.json";
 import zhCNSettings from "./overlay/locales/zh-CN/settings.json";
 import zhCNStorage from "./overlay/locales/zh-CN/storage.json";
@@ -71,7 +69,7 @@ void i18n.use(initReactI18next).init({
       storage: zhCNStorage,
       tavern: zhCNTavern,
       translator: zhCNTranslator,
-      workspace: { ...zhCNWorkspace, book: { ...zhCNWorkspace.book, branch: zhCNBookBranches } },
+      workspace: zhCNWorkspace,
     },
     "en-US": {
       cli: enUSCli,
@@ -88,7 +86,7 @@ void i18n.use(initReactI18next).init({
       storage: enUSStorage,
       tavern: enUSTavern,
       translator: enUSTranslator,
-      workspace: { ...enUSWorkspace, book: { ...enUSWorkspace.book, branch: enUSBookBranches } },
+      workspace: enUSWorkspace,
     },
   },
   lng: getInitialLanguage(),

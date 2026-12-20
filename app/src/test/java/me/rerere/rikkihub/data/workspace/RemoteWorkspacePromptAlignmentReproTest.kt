@@ -10,9 +10,6 @@ import me.rerere.ai.provider.Model
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkihub.data.ai.FakeContext
-import me.rerere.rikkihub.data.ai.tools.BookLockPrompts
-import me.rerere.rikkihub.data.ai.tools.BookPromptLanguage
-import me.rerere.rikkihub.data.ai.tools.BookToolPrompts
 import me.rerere.rikkihub.data.ai.tools.BuiltinToolIds
 import me.rerere.rikkihub.data.ai.tools.ToolOverride
 import me.rerere.rikkihub.data.ai.tools.applyBuiltinOverride
@@ -20,12 +17,8 @@ import me.rerere.rikkihub.data.ai.tools.builtinToolPlaceholders
 import me.rerere.rikkihub.data.ai.tools.createSkillTools
 import me.rerere.rikkihub.data.ai.tools.createWorkspaceToolSnapshot
 import me.rerere.rikkihub.data.ai.tools.withProviderWireToolRenames
-import me.rerere.rikkihub.data.ai.tools.WorkspacePersistentBashSessionManager
 import me.rerere.rikkihub.data.ai.transformers.TransformerContext
 import me.rerere.rikkihub.data.ai.transformers.WorkspaceReminderTransformer
-import me.rerere.rikkihub.data.book.history.BookLockedException
-import me.rerere.rikkihub.data.book.history.BookLocks
-import me.rerere.rikkihub.data.book.history.PassageLock
 import me.rerere.rikkihub.data.creator.runtime.CreatorSchemaCatalog
 import me.rerere.rikkihub.data.creator.session.CreatorObjectKind
 import me.rerere.rikkihub.data.datastore.Settings
@@ -49,9 +42,6 @@ import kotlin.uuid.Uuid
 class RemoteWorkspacePromptAlignmentReproTest {
     private fun remoteWorkspace(
         id: String = "ws-remote-1",
-        harnessMinimal: Boolean = false,
-        bookMode: Boolean = false,
-        bookPromptLanguage: String = "zh",
     ) = WorkspaceEntity(
         id = id,
         name = "MyPC",
@@ -59,9 +49,6 @@ class RemoteWorkspacePromptAlignmentReproTest {
         shellStatus = WorkspaceShellStatus.DISABLED.name,
         createdAt = 1L,
         updatedAt = 1L,
-        harnessMinimal = harnessMinimal,
-        bookMode = bookMode,
-        bookPromptLanguage = bookPromptLanguage,
         remoteEnabled = true,
     )
 
@@ -101,58 +88,7 @@ class RemoteWorkspacePromptAlignmentReproTest {
         assertFalse("workspace_edit_file path param must not say Rootfs", paramDescription(editTool.parameters(), "path").contains("Rootfs", ignoreCase = true))
     }
 
-    @Test
-    fun `remote harness minimal prompt and bash tool do not claim offline apt pip or proot rootfs`() {
-        val ws = remoteWorkspace(harnessMinimal = true)
-        val unsafe = Class.forName("sun.misc.Unsafe")
-        val instance = unsafe.getDeclaredField("theUnsafe").apply { isAccessible = true }.get(null)
-        val dummyBashMgr = unsafe.getMethod("allocateInstance", Class::class.java)
-            .invoke(instance, WorkspacePersistentBashSessionManager::class.java) as WorkspacePersistentBashSessionManager
 
-        val snap = createWorkspaceToolSnapshot(
-            workspace = ws,
-            workspaceRepository = null,
-            persistentBashSessionManager = dummyBashMgr,
-            loadWorkspace = { ws },
-            exposedTargets = setOf("/tool_outputs"),
-        )
-        val reminder = snap.capabilities.reminderPrompt!!
-        assertFalse("Remote harness reminder must not mention proot:\n$reminder", reminder.contains("proot", ignoreCase = true))
-        assertFalse("Remote harness reminder must not mention Rootfs:\n$reminder", reminder.contains("Rootfs", ignoreCase = true))
-        assertFalse("Remote harness reminder must not say mounted at /workspace:\n$reminder", reminder.contains("mounted at /workspace"))
-
-        val byId = snap.tools.associateBy { it.workspaceIdentity!!.stableId }
-        val bashTool = byId[BuiltinToolIds.BASH]!!
-        assertFalse("Remote bash must not claim no internet:\n${bashTool.description}", bashTool.description.contains("don't have access to the internet", ignoreCase = true))
-        assertFalse("Remote bash must not claim apt and pip mirror:\n${bashTool.description}", bashTool.description.contains("apt and pip", ignoreCase = true))
-        assertFalse(
-            "Remote bash.command param must not hardcode bash:\n${paramDescription(bashTool.parameters(), "command")}",
-            paramDescription(bashTool.parameters(), "command").contains("The bash command"),
-        )
-    }
-
-    @Test
-    fun `remote book workspace prompt and shell tool reflect SSH sync instead of mounted Linux`() {
-        for (lang in listOf("zh", "en")) {
-            val ws = remoteWorkspace(bookMode = true, bookPromptLanguage = lang)
-            val snap = createWorkspaceToolSnapshot(
-                workspace = ws,
-                workspaceRepository = null,
-                loadWorkspace = { ws },
-                exposedTargets = setOf("/tool_outputs"),
-            )
-            val reminder = snap.capabilities.reminderPrompt!!
-            if (lang == "zh") {
-                assertFalse("ZH remote book reminder must not claim 挂载在 `/workspace`:\n$reminder", reminder.contains("书稿文件夹挂载在 `/workspace`"))
-                assertFalse("ZH remote book reminder must not say 在 Linux 里跑命令:\n$reminder", reminder.contains("在 Linux 里跑命令"))
-            } else {
-                assertFalse("EN remote book reminder must not claim mounted at `/workspace`:\n$reminder", reminder.contains("folder is mounted at `/workspace`"))
-                assertFalse("EN remote book reminder must not say run Linux commands:\n$reminder", reminder.contains("run Linux commands"))
-            }
-            val shellTool = snap.tools.first { it.workspaceIdentity!!.stableId == BuiltinToolIds.WORKSPACE_SHELL }
-            assertFalse("Remote book shell ($lang) must not mention Linux:\n${shellTool.description}", shellTool.description.contains("Linux"))
-        }
-    }
 
     @Test
     fun `legacy transformer without capabilities still emits remote prompt and skips root agents md`() = runBlocking {
@@ -210,24 +146,6 @@ class RemoteWorkspacePromptAlignmentReproTest {
         }
     }
 
-    @Test
-    fun `book lock refusal and creator catalog do not hardcode tool names or sandbox-only wording`() {
-        val bigText = "A".repeat(1500)
-        val issues = listOf(
-            BookLocks.Issue(PassageLock("p1", 1L, "s1", listOf(bigText), listOf(bigText)), BookLocks.IssueKind.CHANGED),
-            BookLocks.Issue(PassageLock("p2", 1L, "s2", listOf(bigText), listOf(bigText)), BookLocks.IssueKind.CHANGED),
-        )
-        val err = BookLockedException("ch1.md", BookLockedException.Reason.PASSAGES, issues)
-        val zhRefusal = BookLockPrompts.refusal(BookPromptLanguage.ZH, err, "/workspace/ch1.md", null)
-        assertFalse("ZH lock refusal must not hardcode book_read:\n$zhRefusal", zhRefusal.contains("book_read"))
-        assertFalse("ZH lock refusal must not hardcode workspace_edit_file:\n$zhRefusal", zhRefusal.contains("workspace_edit_file"))
-
-        val wsDoc = CreatorSchemaCatalog.describe(CreatorObjectKind.WORKSPACE)["summary"]?.jsonPrimitive?.content.orEmpty()
-        assertTrue(
-            "Creator workspace summary should reflect both local and remote SSH workspaces:\n$wsDoc",
-            wsDoc.contains("SSH", ignoreCase = true) || wsDoc.contains("remote", ignoreCase = true),
-        )
-    }
 
     @Test
     fun `remote prompt reflects Windows style, hides path in scoped mode, and avoids real path on namespace conflict`() {
@@ -384,41 +302,4 @@ class RemoteWorkspacePromptAlignmentReproTest {
         assertFalse("Scoped remote snapshot must omit remote_path attribute", scopedSnap.contains("remote_path="))
     }
 
-    @Test
-    fun `provider wire rename respects effectiveReminderOverrides without leaking parent overrides into child`() {
-        val ws = remoteWorkspace(harnessMinimal = true)
-        val unsafe = Class.forName("sun.misc.Unsafe")
-        val instance = unsafe.getDeclaredField("theUnsafe").apply { isAccessible = true }.get(null)
-        val dummyBashMgr = unsafe.getMethod("allocateInstance", Class::class.java)
-            .invoke(instance, WorkspacePersistentBashSessionManager::class.java) as WorkspacePersistentBashSessionManager
-
-        // Child snapshot built with emptyMap() overrides
-        val childSlice = createWorkspaceToolSnapshot(
-            workspace = ws,
-            workspaceRepository = null,
-            persistentBashSessionManager = dummyBashMgr,
-            loadWorkspace = { ws },
-            overrides = emptyMap(),
-            placeholders = builtinToolPlaceholders(cwd = "/workspace/sub", workspaceName = ws.name),
-            exposedTargets = setOf("/tool_outputs"),
-            remotePath = "/home/alice/proj",
-            useSkillWireName = null,
-        )
-        val childChatSnap = me.rerere.rikkihub.data.ai.tools.ChatToolSnapshot(
-            tools = childSlice.tools,
-            bindings = me.rerere.rikkihub.data.ai.tools.buildToolBindings(childSlice.tools),
-            workspaceCapabilities = childSlice.capabilities,
-        )
-        val parentOverrides = mapOf(
-            BuiltinToolIds.HARNESS_MINIMAL_REMINDER to ToolOverride(systemPrompt = "PARENT_LEAK_MARKER"),
-        )
-        val renamed = childChatSnap.withProviderWireToolRenames(
-            provider = me.rerere.ai.provider.ProviderSetting.Devin(),
-            overrides = parentOverrides,
-        )
-        val reminder = renamed.workspaceCapabilities!!.reminderPrompt!!
-        assertTrue("Devin must rename bash to rikki_bash in child reminder:\n$reminder", reminder.contains("`rikki_bash`"))
-        assertFalse("Parent override must NOT leak into child reminder during provider rename:\n$reminder", reminder.contains("PARENT_LEAK_MARKER"))
-        assertFalse("Child tool description must not leak literal {{cwd_clause}}", renamed.tools.any { it.description.contains("{{cwd_clause}}") })
-    }
 }

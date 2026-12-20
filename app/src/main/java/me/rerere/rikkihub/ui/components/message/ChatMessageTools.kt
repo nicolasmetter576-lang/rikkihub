@@ -1,6 +1,18 @@
 package me.rerere.rikkihub.ui.components.message
 
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.layout.heightIn
+import me.rerere.rikkihub.data.board.WorkContact
+import me.rerere.rikkihub.data.board.WorkDelivery
+import me.rerere.rikkihub.data.board.WorkKind
+import me.rerere.rikkihub.data.board.WorkTask
+import me.rerere.rikkihub.data.board.WorkStatus
+import me.rerere.rikkihub.data.board.workContact
+import me.rerere.rikkihub.ui.pages.chat.WorkPanel
+import me.rerere.rikkihub.ui.pages.chat.name
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -34,6 +46,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -115,8 +128,8 @@ fun ChainOfThoughtScope.ChatMessageServerToolStep(
 fun ChainOfThoughtScope.ChatMessageToolStep(
     tool: UIMessagePart.Tool,
     loading: Boolean = false,
-    onToolApproval: ((toolCallId: String, approved: Boolean, reason: String) -> Unit)? = null,
-    onToolAnswer: ((toolCallId: String, answer: String) -> Unit)? = null,
+    onToolApproval: ((approved: Boolean, reason: String) -> Unit)? = null,
+    onToolAnswer: ((answer: String) -> Unit)? = null,
     memoryId: String? = null,
     conversationId: Uuid? = null,
     workspaceCwd: String? = null,
@@ -154,9 +167,7 @@ fun ChainOfThoughtScope.ChatMessageToolStep(
             content = outputJson,
             loading = loading,
             memoryId = memoryId,
-            onToolApproval = onToolApproval?.let { cb ->
-                { approved, reason -> cb(tool.toolCallId, approved, reason) }
-            },
+            onToolApproval = onToolApproval,
             onOpenPreview = { showResult = true },
             workspaceCwd = workspaceCwd,
         )
@@ -173,7 +184,19 @@ fun ChainOfThoughtScope.ChatMessageToolStep(
     val duration = if (waiting || renderer.rendersOwnDuration) null else rememberToolDuration(tool, loading)
 
     // 摘要由注册的渲染器决定; 图片输出与拒绝原因为所有工具通用
-    val hasExtraContent = renderer.hasSummary(context) || isDenied || images.isNotEmpty()
+    val contact = remember(tool) { tool.workContact() }
+    val label = when (contact?.action) {
+        "ask" -> R.string.work_contact_ask
+        "reply" -> R.string.work_contact_reply
+        "wait" -> R.string.work_contact_wait
+        "status" -> R.string.work_contact_status
+        "wake" -> R.string.work_contact_wake
+        "message" -> R.string.work_contact_message
+        else -> null
+    }
+    var selectedWork by remember { mutableStateOf<WorkTask?>(null) }
+    val hasExtraContent = renderer.hasSummary(context) || contact?.text != null || contact?.error != null ||
+        isDenied || images.isNotEmpty()
 
     ControlledChainOfThoughtStep(
         expanded = expanded,
@@ -195,7 +218,7 @@ fun ChainOfThoughtScope.ChatMessageToolStep(
         label = {
             if (waiting && conversationId != null) CompanionCallProgress(conversationId, tool)
             else Text(
-                text = renderer.title(context),
+                text = if (label != null) stringResource(label) else renderer.title(context),
                 style = MaterialTheme.typography.titleSmall,
                 color = if (command == R.string.freehand_command_unknown) MaterialTheme.colorScheme.error
                     else MaterialTheme.colorScheme.secondary,
@@ -221,8 +244,8 @@ fun ChainOfThoughtScope.ChatMessageToolStep(
                         )
                     }
                     FilledTonalIconButton(
-                        onClick = { onToolApproval(tool.toolCallId, true, "") },
-                        modifier = Modifier.size(28.dp),
+                        onClick = { onToolApproval(true, "") },
+                        modifier = Modifier.size(28.dp).testTag("pending_tool_approve"),
                     ) {
                         Icon(
                             imageVector = HugeIcons.Tick01,
@@ -248,7 +271,8 @@ fun ChainOfThoughtScope.ChatMessageToolStep(
         content = if (hasExtraContent) {
             {
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    renderer.Summary(context)
+                    if (contact == null) renderer.Summary(context)
+                    else ContactSummary(contact, conversationId, detail = false) { selectedWork = it }
                     if (images.isNotEmpty()) {
                         LazyRow(
                             horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -286,12 +310,19 @@ fun ChainOfThoughtScope.ChatMessageToolStep(
             onDismiss = { showDenyDialog = false },
             onConfirm = { reason ->
                 showDenyDialog = false
-                onToolApproval(tool.toolCallId, false, reason)
+                onToolApproval(false, reason)
             }
         )
     }
 
+    selectedWork?.let { member ->
+        koinInject<ChatService>().work?.let {
+            WorkPanel(it, member.conversationId, global = false, onInspect = null, initialTask = member,
+                onDismiss = { selectedWork = null })
+        }
+    }
     if (showResult) {
+        var raw by remember { mutableStateOf(false) }
         ModalBottomSheet(
             sheetState = rememberBottomSheetState(
                 initialValue = SheetValue.Hidden,
@@ -299,12 +330,59 @@ fun ChainOfThoughtScope.ChatMessageToolStep(
             ),
             onDismissRequest = { showResult = false },
             content = {
-                renderer.Preview(
+                if (contact != null && label != null && !raw) {
+                    Column(Modifier.fillMaxWidth().heightIn(max = 420.dp).verticalScroll(rememberScrollState())
+                        .padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(stringResource(label), style = MaterialTheme.typography.titleMedium)
+                        ContactSummary(contact, conversationId, detail = true) {
+                            showResult = false
+                            selectedWork = it
+                        }
+                        TextButton(onClick = { raw = true }) { Text(stringResource(R.string.work_contact_raw)) }
+                    }
+                } else renderer.Preview(
                     context = context,
                     onDismissRequest = { showResult = false },
                 )
             },
         )
+    }
+}
+
+@Composable
+private fun ContactSummary(
+    contact: WorkContact, conversationId: Uuid?, detail: Boolean, open: (WorkTask) -> Unit,
+) {
+    val eventId = contact.eventId
+    val work = if (eventId != null && conversationId != null) koinInject<ChatService>().work else null
+    val event by produceState<WorkDelivery?>(null, eventId, work) {
+        if (work != null && eventId != null) value = work.ledger.delivery(eventId)
+    }
+    val tasks by remember(work, conversationId, eventId) {
+        work?.ledger?.observe(conversationId.toString()) ?: kotlinx.coroutines.flow.flowOf(emptyList())
+    }.collectAsStateWithLifecycle(emptyList())
+    val asker = tasks.firstOrNull { it.id == event?.senderId }
+    val recipient = tasks.firstOrNull { it.id == event?.targetId }
+    if (contact.text != null) SelectionContainer {
+        Text(contact.text, maxLines = if (detail) Int.MAX_VALUE else 3, overflow = TextOverflow.Ellipsis,
+            style = if (detail) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.bodySmall)
+    }
+    if (contact.error != null) SelectionContainer {
+        Text(contact.error, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+    }
+    if (asker != null && eventId != null && asker.questionId == eventId) {
+        val state = if (recipient == null || recipient.status.terminal || recipient.status == WorkStatus.STOPPING)
+            stringResource(R.string.work_review_missing) else stringResource(R.string.work_waiting_for, recipient.name())
+        TextButton(onClick = { open(asker) }) {
+            Text(state + " · " + stringResource(R.string.work_review_question))
+        }
+    } else if (recipient != null && contact.action == "ask") {
+        val answered by produceState(false, eventId, asker?.questionId) {
+            value = work?.ledger?.deliveries(recipient.id)?.any {
+                it.kind == WorkKind.REPLY && it.questionId == eventId
+            } == true
+        }
+        if (answered) Text(stringResource(R.string.work_contact_answered), style = MaterialTheme.typography.labelMedium)
     }
 }
 
@@ -391,7 +469,7 @@ private fun rememberToolDuration(tool: UIMessagePart.Tool, loading: Boolean): Du
 private fun ChainOfThoughtScope.AskUserToolStep(
     tool: UIMessagePart.Tool,
     loading: Boolean,
-    onToolAnswer: ((toolCallId: String, answer: String) -> Unit)?,
+    onToolAnswer: ((answer: String) -> Unit)?,
 ) {
     val isPending = tool.isPending
     val isAnswered = tool.approvalState is ToolApprovalState.Answered
@@ -501,7 +579,7 @@ private fun ChainOfThoughtScope.AskUserToolStep(
                             OutlinedTextField(
                                 value = answers[q.id] ?: "",
                                 onValueChange = { answers[q.id] = it },
-                                modifier = Modifier.fillMaxWidth(),
+                                modifier = Modifier.fillMaxWidth().testTag("pending_tool_answer"),
                                 textStyle = MaterialTheme.typography.bodySmall,
                                 singleLine = false,
                                 minLines = 1,
@@ -543,7 +621,7 @@ private fun ChainOfThoughtScope.AskUserToolStep(
                                     }
                                 })
                             }
-                            onToolAnswer(tool.toolCallId, answerPayload.toString())
+                            onToolAnswer(answerPayload.toString())
                         },
                         enabled = questions.all { q ->
                             when (q.selectionType) {
@@ -551,7 +629,7 @@ private fun ChainOfThoughtScope.AskUserToolStep(
                                 else -> !answers[q.id].isNullOrBlank()
                             }
                         },
-                        modifier = Modifier.align(Alignment.End)
+                        modifier = Modifier.align(Alignment.End).testTag("pending_tool_submit")
                     ) {
                         Icon(
                             imageVector = HugeIcons.Tick01,

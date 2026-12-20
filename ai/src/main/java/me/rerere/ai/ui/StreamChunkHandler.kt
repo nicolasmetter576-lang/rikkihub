@@ -329,9 +329,9 @@ class StreamChunkHandler(private val model: Model? = null) {
                 if (chunk.toolCallId != null) {
                     // ---- 双 ID 路径（strict）：chunk.id 是内部 streamKey ----
                     // 只按 streamKey→partIndex 精确路由，绝不用外部 toolCallId
-                    // 回扫历史 part。外部 id 必须显式非空白（双 ID 的判定键）；
+                    // 回扫历史 part。仅有明确位置的调用可保留网关显式传来的空号。
                     // 身份/名字冲突、End 后重开一律 typed 协议错误，不默默新开 part。
-                    if (chunk.toolCallId.isBlank()) {
+                    if (chunk.toolCallId.isBlank() && ((chunk.wireIndex ?: -1) < 0 || chunk.id.isBlank())) {
                         throw ToolStreamProtocolException(
                             code = "tool_call_start_blank_external_id",
                             message = "tool call start on the dual-id path must " +
@@ -824,7 +824,8 @@ fun List<UIMessage>.handleTextGenerationResult(
     return if (last().role != incoming.role) {
         this + incoming
     } else {
-        dropLast(1) + last().appendMessage(incoming, mergeTextAndReasoning = !newStep).copy(
+        dropLast(1) + last().appendMessage(incoming, mergeTextAndReasoning = !newStep,
+            preservePositions = newStep && result.preserveIndexedIds).copy(
             modelId = model?.id ?: last().modelId,
             usage = result.usage,
             finishedAt = incoming.finishedAt,
@@ -832,7 +833,7 @@ fun List<UIMessage>.handleTextGenerationResult(
     }
 }
 
-private fun UIMessage.appendMessage(delta: UIMessage, mergeTextAndReasoning: Boolean = true): UIMessage {
+private fun UIMessage.appendMessage(delta: UIMessage, mergeTextAndReasoning: Boolean, preservePositions: Boolean): UIMessage {
     var newParts = delta.parts.fold(parts) { acc, deltaPart ->
         when (deltaPart) {
             is UIMessagePart.Text -> {
@@ -869,7 +870,7 @@ private fun UIMessage.appendMessage(delta: UIMessage, mergeTextAndReasoning: Boo
                 //   当前合并消息内最后一个未执行同 id part 上（findLast）。
                 // - 命中的是已执行 call，或同 id 快照互不兼容（provider 复用了旧 id
                 //   发全新调用），追加为新 part，绝不动旧 call 字段。
-                if (deltaPart.toolCallId.isBlank()) {
+                if (preservePositions || deltaPart.toolCallId.isBlank()) {
                     acc + deltaPart.copy()
                 } else {
                     val existingPart = acc.findLast {

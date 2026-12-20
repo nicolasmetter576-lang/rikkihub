@@ -204,7 +204,7 @@ class SubagentPresetRepository internal constructor(
             val old = current.firstOrNull { it.id == presetId }
                 ?: throw NoSuchElementException("Shared subagent preset not found")
             requireVersion(old, expectedVersion)
-            val normalized = WorkspaceSubagentPresets.normalize(edit(old))
+            val normalized = WorkspaceSubagentPresets.normalize(edit(old).keepExtensions(old))
             WorkspaceSubagentPresets.validateEdit(old, normalized)
             val next = normalized.copy(
                 sortOrder = old.sortOrder,
@@ -398,7 +398,10 @@ class SubagentPresetRepository internal constructor(
             require(entries.none { it.libraryPresetId != sourceId && it.key == definition.key }) {
                 "Workspace '${row.name}' already has preset key '${definition.key}'; keep it independent, or clone it under another key and remove the conflicting local role before enabling this shared role"
             }
-            val base = definition.copy(
+            require(old?.unsupportedRecord == null && definition.unsupportedRecord == null) {
+                "This saved role cannot be projected by this version"
+            }
+            val base = (if (old == null) definition else definition.keepExtensions(old)).copy(
                 id = old?.id ?: newId,
                 libraryPresetId = sourceId,
                 sortOrder = old?.sortOrder ?: entries.maxOfOrNull { it.sortOrder }?.let { Math.addExact(it, 1) } ?: 0,

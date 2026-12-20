@@ -21,6 +21,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkihub.data.ai.transformers.DocumentAsPromptTransformer
 import me.rerere.common.android.Logging
 import me.rerere.rikkihub.AppScope
 import me.rerere.rikkihub.data.db.entity.ManagedFileEntity
@@ -81,6 +82,8 @@ class FilesManager(
 
     /** filesDir 根（canonical 校验用，不暴露具体业务目录）。 */
     fun filesDir(): File = context.filesDir
+
+    internal val pendingMaterials get() = context.cacheDir.resolve("companion-incoming")
 
     /** UPLOAD 目录（canonical 校验用）。 */
     fun uploadDir(): File = context.filesDir.resolve(FileFolders.UPLOAD)
@@ -198,6 +201,21 @@ class FilesManager(
             displayName = resolvedName,
             mimeType = resolvedMime,
         ).also { trackUploadLeaseIfNeeded(folder, it.relativePath) }
+    }
+
+    internal suspend fun saveManagedUpload(
+        displayName: String,
+        mimeType: String,
+        write: suspend (java.io.OutputStream) -> Unit,
+    ): ManagedFileEntity = withContext(Dispatchers.IO) {
+        val target = createTargetFile(FileFolders.UPLOAD, displayName, mimeType)
+        try {
+            target.outputStream().use { write(it) }
+            createManagedFileEntity(FileFolders.UPLOAD, target, displayName, mimeType)
+        } catch (failure: Throwable) {
+            target.delete()
+            throw failure
+        }.also { trackUploadLeaseIfNeeded(FileFolders.UPLOAD, it.relativePath) }
     }
 
     suspend fun saveManagedFromBytes(
@@ -344,7 +362,7 @@ class FilesManager(
      * Chat attachments from files the app can read directly (file manager). Each file is copied
      * into `upload`, so renaming or deleting the original later never touches the chat.
      * Types follow the share-to-chat rules: image / video / audio by MIME, other files as
-     * documents when [isAllowedFileType] accepts them.
+     * documents if their type is known or the document reader can decode their contents.
      */
     suspend fun createChatPartsFromLocalFiles(files: List<File>): LocalAttachments = withContext(Dispatchers.IO) {
         val dir = uploadDir().apply { mkdirs() }
@@ -357,10 +375,19 @@ class FilesManager(
                 mime.startsWith("image/") && mime != "image/svg+xml" -> { url -> UIMessagePart.Image(url) }
                 mime.startsWith("video/") -> { url -> UIMessagePart.Video(url) }
                 mime.startsWith("audio/") -> { url -> UIMessagePart.Audio(url) }
-                isAllowedFileType(source.name, mime) -> { url -> UIMessagePart.Document(url = url, fileName = source.name, mime = mime) }
                 else -> {
-                    unsupported += source.name
-                    continue
+                    val original = UIMessagePart.Document(source.toUri().toString(), source.name, mime)
+                    if (!isAllowedFileType(source.name, mime)) {
+                        var decoded = true
+                        // The reader validates the whole stream. No preview is needed during import.
+                        DocumentAsPromptTransformer.readDocumentContent(original, maxChars = 0, file = source) { decoded = false }
+                        if (!decoded || source.length() == 0L) {
+                            unsupported += source.name
+                            continue
+                        }
+                    }
+                    val document: (String) -> UIMessagePart = { url -> original.copy(url = url) }
+                    document
                 }
             }
             val file = dir.resolve(buildUuidFileName(displayName = source.name, mimeType = mime))

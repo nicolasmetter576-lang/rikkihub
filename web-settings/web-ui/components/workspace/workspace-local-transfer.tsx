@@ -362,7 +362,6 @@ function ConvertPreflightDialog({
                 })}
               </p>
             ) : null}
-            {preflight.bookMode ? <p>{t("local_transfer.preflight_book")}</p> : null}
             {preflight.resumable ? <p>{t("local_transfer.preflight_resume")}</p> : null}
           </div>
         ) : (

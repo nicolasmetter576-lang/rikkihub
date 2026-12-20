@@ -38,7 +38,7 @@ data class SubagentPresetDraft(
     val acceptContext: Boolean = true,
     val maxSteps: Int = 24,
     val category: SpecialistCategory = SpecialistCategory.CUSTOM,
-    val capabilities: Set<SpecialistCapability> = setOf(SpecialistCapability.WORKSPACE_READ),
+    val capabilities: Set<SpecialistCapability> = emptySet(),
 )
 
 /**
@@ -73,7 +73,7 @@ sealed interface SubagentPresetCommand : ManagementCommand {
         override val domain = ManagementDomain.SUBAGENT_PRESET
         override fun affectedRefs() = (workspaceIds.map { ObjectRef(domain, "workspace:$it") } +
             listOf(ObjectRef(domain, "library:\$new0")))
-        override fun risk() = if (draft.capabilities.any { it != SpecialistCapability.WORKSPACE_READ })
+        override fun risk() = if (draft.capabilities.isNotEmpty())
             RiskLevel.HIGH else RiskLevel.MEDIUM
     }
 
@@ -142,7 +142,7 @@ sealed interface SubagentPresetCommand : ManagementCommand {
     ) : SubagentPresetCommand {
         override val domain = ManagementDomain.SUBAGENT_PRESET
         override fun affectedRefs() = listOf(ObjectRef(domain, "workspace:$workspaceId"))
-        override fun risk() = if (draft.capabilities.any { it != SpecialistCapability.WORKSPACE_READ })
+        override fun risk() = if (draft.capabilities.isNotEmpty())
             RiskLevel.HIGH else RiskLevel.MEDIUM
     }
 

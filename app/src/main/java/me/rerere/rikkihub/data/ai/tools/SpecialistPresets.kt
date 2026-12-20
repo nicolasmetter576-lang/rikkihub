@@ -26,7 +26,7 @@ internal object SpecialistPresets {
         WorkspaceSubagentPreset(
             id = archivistId, key = "archivist", name = "资料整理员",
             category = SpecialistCategory.WRITING,
-            capabilities = setOf(WORKSPACE_READ, WORKSPACE_WRITE, MEMORY_READ, MEMORY_WRITE),
+            capabilities = setOf(MEMORY_READ, MEMORY_WRITE),
             description = "整理资料、大纲和人物小传，按需摘录原句并标明出处。",
             systemPrompt = """
                 按照本次任务的用途整理材料。保留人名、时间、原文引句和来源，区分已确认的信息、推测和互相矛盾的记录。
@@ -47,7 +47,7 @@ internal object SpecialistPresets {
         WorkspaceSubagentPreset(
             id = stableId("lore_checker"), key = "lore_checker", name = "设定与一致性核查",
             category = SpecialistCategory.WRITING,
-            capabilities = setOf(WORKSPACE_READ, MEMORY_READ),
+            capabilities = setOf(MEMORY_READ),
             description = "交叉核对人物、物品去向、地点与时间线，标出矛盾和待确认之处。",
             systemPrompt = """
                 根据可用的章节、设定和记忆核对人物关系、时间顺序、地点、物品归属与伏笔。
@@ -79,7 +79,7 @@ internal object SpecialistPresets {
         WorkspaceSubagentPreset(
             id = stableId("story_keeper"), key = "story_keeper", name = "剧情与线索整理员",
             category = SpecialistCategory.ROLEPLAY_BOARD,
-            capabilities = setOf(WORKSPACE_READ, MEMORY_READ, MEMORY_WRITE),
+            capabilities = setOf(MEMORY_READ, MEMORY_WRITE),
             description = "整理事件时间轴、人物关系、已知线索和未回收的伏笔。",
             systemPrompt = """
                 按时间顺序整理已发生的事件、人物关系的变化和还未解决的线索。注明线索由谁发现、何时出现以及当前进展。
@@ -90,7 +90,7 @@ internal object SpecialistPresets {
         WorkspaceSubagentPreset(
             id = stableId("researcher"), key = "researcher", name = "通用资料研究员",
             category = SpecialistCategory.ENGINEERING_RESEARCH,
-            capabilities = setOf(WORKSPACE_READ, MEMORY_READ, WEB_AND_EXTERNAL),
+            capabilities = setOf(MEMORY_READ, WEB_AND_EXTERNAL),
             description = "对照文档、记忆和获准访问的网页，提供附出处的研究摘要。",
             systemPrompt = """
                 围绕委托的问题核对可用材料，优先采用能直接支持结论的原始来源，比较不同来源的日期、适用范围和分歧。
@@ -117,8 +117,8 @@ internal object SpecialistPresets {
         )
         return preset.copy(
             category = template?.category ?: SpecialistCategory.CUSTOM,
-            capabilities = if (unchanged) template.capabilities else fullWorkspace,
-            legacyWorkspaceAccess = !unchanged,
+            capabilities = if (unchanged) template.capabilities else emptySet(),
+            legacyWorkspaceAccess = false,
         )
     }
 }

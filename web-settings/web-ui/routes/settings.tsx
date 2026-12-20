@@ -47,7 +47,6 @@ const NAV_GROUPS = [
       { to: "/settings/tuiqiao", slot: "tuiqiao_title" },
       { to: "/settings/zaizao", slot: "zaizao_title" },
       { to: "/settings/qubagu", slot: "qubagu_title" },
-      { to: "/settings/book", slot: "book_settings_title" },
     ],
   },
 ] as const;

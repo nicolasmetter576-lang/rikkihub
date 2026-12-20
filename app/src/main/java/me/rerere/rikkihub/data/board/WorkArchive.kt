@@ -2,6 +2,7 @@ package me.rerere.rikkihub.data.board
 
 import androidx.room.withTransaction
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import me.rerere.rikkihub.data.db.AppDatabase
 import java.io.OutputStream
@@ -12,14 +13,30 @@ import kotlin.uuid.Uuid
 internal class WorkArchive(private val db: AppDatabase) {
     private val dao = db.workDao()
 
-    suspend fun fingerprint(text: String): Pair<String, Long> = withContext(Dispatchers.Default) {
-        val digest = MessageDigest.getInstance("SHA-256")
-        var size = 0L
-        encode(text) { _, bytes ->
-            digest.update(bytes)
-            size += bytes.size
+    companion object {
+        // A different writer may have staged new work in this process before startup recovery runs.
+        private val openedAt = System.currentTimeMillis()
+        suspend fun fingerprint(text: String): Pair<String, Long> = withContext(Dispatchers.Default) {
+            val digest = MessageDigest.getInstance("SHA-256")
+            var size = 0L
+            encode(text) { _, bytes ->
+                digest.update(bytes)
+                size += bytes.size
+            }
+            digest.digest().toHexString() to size
         }
-        digest.digest().toHexString() to size
+
+        /** Bound individual SQLite rows and keep code points intact for incremental rendering. */
+        private inline fun encode(text: String, consume: (Int, ByteArray) -> Unit) {
+            var start = 0
+            var index = 0
+            while (start < text.length) {
+                var end = start + minOf(32 * 1024, text.length - start)
+                if (end < text.length && text[end - 1].isHighSurrogate()) end--
+                consume(index++, text.encodeToByteArray(start, end, throwOnInvalidSequence = true))
+                start = end
+            }
+        }
     }
 
     suspend fun stage(
@@ -37,21 +54,28 @@ internal class WorkArchive(private val db: AppDatabase) {
             kind = "STAGING", sha256 = hash, bytes = size,
         )
         dao.insert(staged)
-        encode(text) { position, bytes -> dao.insert(WorkBlock(staged.sha256, position, bytes)) }
-        read(staged) {}
+        try {
+            encode(text) { position, bytes -> dao.insert(WorkBlock(staged.sha256, position, bytes)) }
+            read(staged) {}
+        } catch (error: Throwable) {
+            abandon(staged, error)
+            throw error
+        }
         staged
     }
 
-    /** Bound individual SQLite rows and keep code points intact for incremental rendering. */
-    private inline fun encode(text: String, consume: (Int, ByteArray) -> Unit) {
-        var start = 0
-        var index = 0
-        while (start < text.length) {
-            var end = start + minOf(32 * 1024, text.length - start)
-            if (end < text.length && text[end - 1].isHighSurrogate()) end--
-            consume(index++, text.encodeToByteArray(start, end, throwOnInvalidSequence = true))
-            start = end
+    suspend fun abandon(staged: WorkVersion, cause: Throwable) = withContext(NonCancellable) {
+        try {
+            db.withTransaction {
+                if (dao.version(staged.id) == null) discard(staged)
+            }
+        } catch (cleanup: Exception) {
+            cause.addSuppressed(cleanup)
         }
+    }
+
+    suspend fun discardAbandoned() {
+        for (version in dao.unpublishedBefore(openedAt)) discard(version)
     }
 
     suspend fun publish(staged: WorkVersion, kind: String, previousId: String? = null): WorkVersion {

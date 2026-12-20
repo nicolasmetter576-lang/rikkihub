@@ -27,7 +27,6 @@ class ChatToolSnapshotTest {
     private fun workspace(
         toolEnablement: String = "{}",
         shellStatus: String = WorkspaceShellStatus.READY.name,
-        harnessMinimal: Boolean = false,
     ) = WorkspaceEntity(
         id = "w1",
         name = "w1",
@@ -36,7 +35,6 @@ class ChatToolSnapshotTest {
         createdAt = 1L,
         updatedAt = 1L,
         toolEnablement = toolEnablement,
-        harnessMinimal = harnessMinimal,
     )
 
     // ---------- buildToolBindings ----------
@@ -76,14 +74,12 @@ class ChatToolSnapshotTest {
     @Test
     fun forbiddenNamesCoverDisabledAndInactiveMode() {
         // normal 模式、workspace_shell 被禁：禁用别名 = workspace_shell；
-        // 非本模式（harness_minimal）的 bash/str_replace_editor 也一律进禁用面
         val forbidden = forbiddenWorkspaceToolNames(
             workspace(toolEnablement = """{"workspace_shell":false}"""),
             emptyMap(),
         )
         assertEquals(BuiltinToolIds.WORKSPACE_SHELL, forbidden[BuiltinToolIds.WORKSPACE_SHELL])
         assertEquals(BuiltinToolIds.BASH, forbidden[BuiltinToolIds.BASH])
-        assertEquals(BuiltinToolIds.STR_REPLACE_EDITOR, forbidden[BuiltinToolIds.STR_REPLACE_EDITOR])
         // 启用的工具不在禁用面
         assertTrue(BuiltinToolIds.WORKSPACE_READ_FILE !in forbidden.keys)
         // subagent 默认启用，不进禁用面
@@ -152,22 +148,6 @@ class ChatToolSnapshotTest {
         )
     }
 
-    @Test
-    fun minimalModeForbidsNormalTools() {
-        val forbidden = forbiddenWorkspaceToolNames(
-            workspace(harnessMinimal = true),
-            emptyMap(),
-        )
-        for (id in WorkspaceToolEnablement.normalIds) {
-            // subagent 在两个模式都可配置且默认启用，不是「模式外」禁用名
-            if (id == BuiltinToolIds.SUBAGENT) continue
-            assertTrue("$id must be forbidden in minimal mode", id in forbidden.keys)
-        }
-        // minimal 模式启用的不在禁用面
-        assertTrue(BuiltinToolIds.BASH !in forbidden.keys)
-        assertTrue(BuiltinToolIds.STR_REPLACE_EDITOR !in forbidden.keys)
-        assertTrue(BuiltinToolIds.SUBAGENT !in forbidden.keys)
-    }
 
     @Test
     fun nonReadyOrCorruptConfigForbidsEverything() {
@@ -175,13 +155,13 @@ class ChatToolSnapshotTest {
             workspace(shellStatus = WorkspaceShellStatus.BROKEN.name),
             emptyMap(),
         )
-        assertEquals(WorkspaceToolEnablement.configurableIds - WorkspaceToolEnablement.bookToolIds.toSet(), nonReady.values.toSet())
+        assertEquals(WorkspaceToolEnablement.actionIds, nonReady.values.toSet())
 
         val corrupt = forbiddenWorkspaceToolNames(
             workspace(toolEnablement = "{broken"),
             emptyMap(),
         )
-        assertEquals("损坏配置 fail-closed：全部 ID 进禁用面", WorkspaceToolEnablement.configurableIds - WorkspaceToolEnablement.bookToolIds.toSet(), corrupt.values.toSet())
+        assertEquals("损坏配置 fail-closed：全部 ID 进禁用面", WorkspaceToolEnablement.actionIds, corrupt.values.toSet())
     }
 
     // ---------- checkForbiddenNameConflicts ----------
@@ -267,15 +247,6 @@ class ChatToolSnapshotTest {
         }
     }
 
-    @Test
-    fun minimalIdentityCarriesHarnessMode() {
-        val id = workspaceToolIdentity(
-            workspace(harnessMinimal = true),
-            BuiltinToolIds.BASH,
-        )
-        assertEquals(WorkspaceToolMode.HARNESS_MINIMAL, id.mode)
-        assertEquals("root:w1:mode:harness_minimal", id.viewFingerprint)
-    }
 
     @Test
     fun applyBuiltinOverrideKeepsWorkspaceIdentity() {

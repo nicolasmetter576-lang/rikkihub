@@ -145,7 +145,6 @@ internal fun settingsObjects(settings: Settings): Map<String, Any?> = buildMap {
     put("setting:ocrCliEffort", settings.ocrCliEffort)
     put("setting:tuiqiao", settings.tuiqiao)
     put("setting:zaizao", settings.zaizao)
-    put("setting:book", settings.book)
     put("setting:compression", settings.compression)
     put("setting:promptPolish", settings.promptPolish)
     put("setting:qubagu", settings.qubagu)

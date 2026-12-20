@@ -64,9 +64,9 @@ object SshRemotePaths {
      * Normalizes an external guest path for file tools. Rejects NUL, `..`, and (when [allowWindowsDrive])
      * bare/drive-relative Windows paths (`C:`, `/C:`, `C:foo`). Preserves trailing `/` on drive roots (`/C:/`).
      */
-    fun normalizeExternalGuestPath(raw: String, allowWindowsDrive: Boolean = true): String {
+    fun normalizeExternalGuestPath(raw: String, allowWindowsDrive: Boolean = true, exactName: Boolean = false): String {
         require('\u0000' !in raw) { "Invalid path" }
-        val unified = raw.replace('\\', '/').trim()
+        val unified = raw.replace('\\', '/').let { if (exactName) it.trimStart() else it.trim() }
         require(unified.isNotEmpty()) { "Path must be a non-empty string" }
         require(unified.split('/').none { it == ".." }) { "Path escapes workspace root: parent traversal is not allowed" }
         if (allowWindowsDrive && isWindowsDriveRelativePath(unified)) {
@@ -81,18 +81,6 @@ object SshRemotePaths {
         require(unified.startsWith("/")) { "Invalid path: $raw" }
         val segments = unified.split('/').filter { it.isNotEmpty() && it != "." }
         return "/" + segments.joinToString("/")
-    }
-
-    /**
-     * Case-insensitive `.book` metadata protection shared by `:workspace` and `:app`.
-     * Protects `.book`, `.book/book.json`, and `.book/branches` itself; exempts only files under `.book/branches/<subpath>`.
-     */
-    fun isProtectedBookStructureRelative(relativePath: String): Boolean {
-        val segments = relativePath.replace('\\', '/').trim().split('/').filter { it.isNotEmpty() && it != "." }
-        if (segments.isEmpty()) return false
-        if (!segments[0].equals(".book", ignoreCase = true)) return false
-        if (segments.size >= 3 && segments[1].equals("branches", ignoreCase = true)) return false
-        return true
     }
 
     /** Strips only an exact `/workspace` or `/workspace/` virtual prefix without corrupting `/workspace-project`. */
@@ -142,7 +130,7 @@ object SshRemotePaths {
     /** Normalizes a workspace-relative path (`""` for root). Rejects `\u0000` and `..` traversal. */
     fun normalizeRelative(path: String): String {
         require('\u0000' !in path) { "Path contains invalid character" }
-        val cleaned = path.replace('\\', '/').trim().trim('/')
+        val cleaned = path.replace('\\', '/').trim('/')
         if (cleaned.isEmpty() || cleaned == ".") return ""
         val segments = cleaned.split('/')
         val out = ArrayList<String>(segments.size)
@@ -265,8 +253,9 @@ object SshRemotePaths {
         guestPath: String,
         mounts: me.rerere.workspace.WorkspaceMountSelection,
         hasBoundLocalMount: (cleanGuestPath: String, mounts: me.rerere.workspace.WorkspaceMountSelection, allowedTargets: Set<String>) -> Boolean,
+        exactName: Boolean = false,
     ): LocalMountClassification {
-        val cleanGuest = normalizeExternalGuestPath(guestPath, allowWindowsDrive = true)
+        val cleanGuest = normalizeExternalGuestPath(guestPath, allowWindowsDrive = true, exactName = exactName)
         if (cleanGuest == "/device" || cleanGuest.startsWith("/device/")) {
             return LocalMountClassification.Rejected("Device directories are not available on remote workspaces: $guestPath")
         }

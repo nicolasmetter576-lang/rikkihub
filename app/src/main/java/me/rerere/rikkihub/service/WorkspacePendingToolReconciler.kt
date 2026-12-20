@@ -2,6 +2,7 @@ package me.rerere.rikkihub.service
 
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.put
 import me.rerere.ai.ui.CodemodeMetadata
 import me.rerere.ai.ui.UIMessagePart
@@ -200,6 +201,38 @@ internal fun Conversation.patchWorkspacePendingToolCalls(
     )
 }
 
+internal fun retiredWorkspaceToolNames(overrides: Map<String, ToolOverride>): Map<String, Set<String>> {
+    val names = mutableMapOf<String, MutableSet<String>>()
+    for (id in listOf("str_replace_editor", "book_contents", "book_read", "book_search", "book_update")) {
+        names.getOrPut(id) { mutableSetOf() } += id
+        overrides[id]?.name?.trim()?.takeIf { it.isNotEmpty() }?.let { alias ->
+            names.getOrPut(alias) { mutableSetOf() } += id
+        }
+    }
+    return names
+}
+
+/** Older calls have no identity. Accept a reused name only when the input identifies a current reader. */
+internal fun UIMessagePart.Tool.isRetiredWorkspaceCall(
+    retiredNames: Map<String, Set<String>>,
+    currentId: String?,
+): Boolean {
+    val previous = retiredNames[toolName] ?: return false
+    if (issuedWorkspaceIdentity != null) return false
+    val args = inputAsJson() as? JsonObject ?: return true
+    fun text(key: String) = (args[key] as? JsonPrimitive)?.let { it.isString && it.content.isNotBlank() } == true
+    return when (currentId) {
+        BuiltinToolIds.WORKSPACE_READ_FILE ->
+            !text("path") || args.keys.any { it !in setOf("path", "offset", "max_chars", "cursor") }
+        BuiltinToolIds.WORKSPACE_LIST_FILES ->
+            args.keys.any { it !in setOf("path", "recursive", "cursor") } || args.isEmpty() && "book_contents" in previous
+        BuiltinToolIds.WORKSPACE_SEARCH ->
+            !text("query") || args.keys.any { it !in setOf("query", "path", "recursive", "cursor") } ||
+                "book_search" in previous && args.size == 1
+        else -> true
+    }
+}
+
 /**
  * 构建一次清理的判定器（同一轮复用快照表，不逐 part 查 DB）。
  *
@@ -237,14 +270,15 @@ internal fun buildWorkspacePendingToolJudge(
 
     // 兜底别名表：会话无工作区时仍能把「工作区形状的 pending part」挑出来关闭，
     // 而不是留在 pending 卡队列。
+    val retiredNames = retiredWorkspaceToolNames(toolOverrides)
     val globalAliasStableIds: Map<String, String> =
-        WorkspaceToolEnablement.configurableIds.associate { stableId ->
+        WorkspaceToolEnablement.actionIds.associate { stableId ->
             BuiltinToolCatalog.require(stableId).resolvedName(toolOverrides) to stableId
         }
 
     val codemodeWireName = BuiltinToolCatalog.require(BuiltinToolIds.CODEMODE).resolvedName(toolOverrides)
     val codemodeEnabled = sessionWorkspace != null &&
-        !sessionWorkspace.hasConflictingModeFlags && sessionWorkspace.filesReady &&
+        sessionWorkspace.filesReady &&
         sessionWorkspace.effectiveCodemodeMode != CodemodeMode.OFF
     val codemodeOnly = codemodeEnabled && sessionWorkspace?.effectiveCodemodeMode == CodemodeMode.ONLY
     val dispatchName = BuiltinToolCatalog.require(BuiltinToolIds.SUBAGENT).resolvedName(toolOverrides)
@@ -255,6 +289,11 @@ internal fun buildWorkspacePendingToolJudge(
 
     return WorkspacePendingToolJudge { part, _ ->
         val issued = part.issuedWorkspaceIdentity
+        if (part.isRetiredWorkspaceCall(retiredNames, globalAliasStableIds[part.toolName])) {
+            return@WorkspacePendingToolJudge WorkspacePendingToolResolution(
+                WorkspacePendingToolStatus.UNAVAILABLE, "TOOL_RETIRED",
+            )
+        }
         if (WORKSPACE_TOOL_IDENTITY in part.metadata.orEmpty()) {
             if (issued == null || sessionWorkspace == null || issued.workspaceId != sessionWorkspace.id ||
                 issued.mode != sessionWorkspace.mode.wireName() ||

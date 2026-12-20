@@ -2,9 +2,27 @@ package me.rerere.rikkihub.utils
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class DiffUtilsTest {
+    @Test
+    fun `large workspace edit shows the real line numbers and surrounding text`() {
+        val prefix = "行\r\n".repeat(100_000)
+        val diff = workspaceEditDiff(prefix + "原文\n后", prefix + "改文\n后", "文稿.md")!!
+        assertTrue(diff.contains("@@ -99998,5 +99998,5 @@"))
+        assertTrue(diff.endsWith(" 行\n-原文\n+改文\n 后"))
+    }
+
+    @Test
+    fun `very long line keeps both sides of the edit and does not split emoji`() {
+        val padding = "🎯".repeat(200_000)
+        val diff = workspaceEditDiff(padding + "a旧b" + padding, padding + "a新b" + padding, "line")!!
+        assertTrue(diff.length < 20_000)
+        assertTrue(diff.contains("a旧b") && diff.contains("a新b") && diff.contains("…"))
+        assertEquals(diff, diff.encodeToByteArray().decodeToString())
+    }
+
 
     @Test
     fun `returns null when texts are identical`() {

@@ -1,7 +1,6 @@
 package me.rerere.rikkihub.ui.pages.chat
 
 import android.content.Context
-import android.provider.OpenableColumns
 import android.webkit.MimeTypeMap
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -17,6 +16,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import me.rerere.rikkihub.ui.components.ui.AlertDialog
@@ -36,10 +36,16 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.testTagsAsResourceId
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -53,6 +59,9 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.ai.transformers.DocumentAsPromptTransformer
@@ -69,7 +78,6 @@ import me.rerere.rikkihub.ui.hooks.ChatInputState
 import me.rerere.rikkihub.ui.pages.notes.NoteList
 import me.rerere.rikkihub.ui.pages.notes.NotePaste
 import me.rerere.rikkihub.ui.theme.AppSpacing
-import me.rerere.rikkihub.utils.isAllowedFileType
 import me.rerere.workspace.WorkspaceFileEntry
 import me.rerere.workspace.WorkspaceManager
 import org.koin.compose.koinInject
@@ -80,7 +88,8 @@ internal class MaterialLimit(@androidx.annotation.StringRes val reason: Int, pri
             .joinToString(" · ")
 }
 
-internal data class MaterialRecipient(val identity: String, val key: String, val title: String)
+@kotlinx.serialization.Serializable
+internal data class MaterialRecipient(val identity: String, val key: String, val title: String, val acceptsImages: Boolean = true, val branch: String? = null)
 
 internal class CompanionMaterialDraft(val scope: CoroutineScope) {
     sealed class Addition(val recipient: MaterialRecipient?)
@@ -93,13 +102,14 @@ internal class CompanionMaterialDraft(val scope: CoroutineScope) {
     var destination by mutableStateOf<MaterialRecipient?>(null)
     var busy by mutableStateOf(false)
     var problem by mutableStateOf<String?>(null)
+    var skipped by mutableStateOf(emptyList<String>())
     var prepared: CompanionMaterial? = null
     var addition by mutableStateOf<Addition?>(null)
-    class DocumentRequest(val destination: String?, val recipient: String?)
+    class DocumentRequest(val destination: String?, val recipient: String?, val replacement: UIMessagePart? = null)
     var documentRequest by mutableStateOf<DocumentRequest?>(null)
     val pickingDocuments get() = documentRequest != null
 
-    fun hasContent() = !input.isEmpty() || instructions.isNotBlank()
+    fun hasContent() = !input.isEmpty() || instructions.isNotBlank() || skipped.isNotEmpty()
 
     fun open(request: Addition) {
         if (busy || input.savingSketch || pickingDocuments || addition != null) return
@@ -136,6 +146,7 @@ internal class CompanionMaterialDraft(val scope: CoroutineScope) {
         instructions = ""
         destination = null
         problem = null
+        skipped = emptyList()
         prepared = null
         addition = null
         if (urls.isNotEmpty()) scope.launch(Dispatchers.IO) { files.deleteChatFiles(urls.map { it.toUri() }) }
@@ -146,6 +157,7 @@ internal data class CompanionMaterial(
     val documents: String,
     val images: List<UIMessagePart.Image>,
     val sources: List<Triple<UIMessagePart, Long, Long>>,
+    val rejected: List<Pair<UIMessagePart, MaterialLimit>> = emptyList(),
 ) {
     fun textWith(instructions: String, pasted: String) =
         listOf(instructions, pasted, documents).filter { it.isNotBlank() }.joinToString("\n\n")
@@ -161,84 +173,71 @@ private val formattedDocuments = mapOf(
 private fun documentMime(name: String, mime: String): String {
     val extension = name.substringAfterLast('.', "").lowercase()
     if (mime in formattedDocuments.values) return mime
-    formattedDocuments[extension]?.let { return it }
-    if (extension in setOf("doc", "ppt", "xls", "xlsx") || !isAllowedFileType(name, mime)) {
-        throw MaterialLimit(R.string.material_unsupported, name)
-    }
-    return mime
+    return formattedDocuments[extension] ?: mime
 }
 
-private fun checkSize(name: String, mime: String, bytes: Long) {
-    if (bytes <= 0) throw MaterialLimit(R.string.material_empty, name)
-    if (mime.startsWith("image/") && mime != "image/svg+xml") {
-        if (bytes > CompanionEngine.MAX_MATERIAL_IMAGE_BYTES) throw MaterialLimit(R.string.collab_status_image_limit, name)
-    } else if (documentMime(name, mime) in formattedDocuments.values) {
-        if (bytes > CompanionEngine.MAX_MATERIAL_IMAGE_BYTES) throw MaterialLimit(R.string.material_document_limit, name)
-    } else if (bytes > CompanionEngine.MAX_REQUEST_BYTES) throw MaterialLimit(R.string.collab_status_text_limit, name)
-}
-
-/** Validate every source and the aggregate image budget before extracting any document. */
 internal suspend fun FilesManager.prepareMaterial(
     parts: List<UIMessagePart>,
     cached: CompanionMaterial? = null,
+    acceptsImages: Boolean = true,
+    allowPartial: Boolean = false,
 ): CompanionMaterial = withContext(Dispatchers.IO) {
     val root = uploadDir().canonicalFile
     val images = mutableListOf<UIMessagePart.Image>()
-    var imageBytes = 0L
-    val sources = parts.map { part ->
-        val url = when (part) {
-            is UIMessagePart.Document -> part.url
-            is UIMessagePart.Image -> part.url
-            else -> throw MaterialLimit(R.string.material_unsupported)
-        }
-        val name = (part as? UIMessagePart.Document)?.fileName
-        val file = runCatching { url.toUri().toFile().canonicalFile }.getOrNull()
-        if (file == null || file.parentFile != root || !file.isFile) {
-            throw MaterialLimit(if (name == null) R.string.collab_status_image_missing else R.string.material_missing, name)
-        }
-        val size = file.length()
-        if (part is UIMessagePart.Document) checkSize(part.fileName, part.mime, size)
-        if (part is UIMessagePart.Image) {
-            if (size <= 0) throw MaterialLimit(R.string.collab_status_image_read)
-            imageBytes += size
-            if (images.size >= CompanionEngine.MAX_MATERIAL_IMAGES) throw MaterialLimit(R.string.collab_status_image_count)
-            if (imageBytes > CompanionEngine.MAX_MATERIAL_IMAGE_BYTES) throw MaterialLimit(R.string.collab_status_image_limit)
-            images += part
-        }
-        Triple(part, size, file.lastModified())
-    }
-    if (cached != null && cached.sources == sources) return@withContext cached
+    val sources = mutableListOf<Triple<UIMessagePart, Long, Long>>()
+    val rejected = mutableListOf<Pair<UIMessagePart, MaterialLimit>>()
     val documents = StringBuilder()
-    var textBytes = 0L
-    for (part in parts.filterIsInstance<UIMessagePart.Document>()) {
+    for (part in parts) {
         currentCoroutineContext().ensureActive()
-        val text = DocumentAsPromptTransformer.readDocumentContent(part.copy(mime = documentMime(part.fileName, part.mime)))
-        if (text.isBlank() || text.startsWith("[ERROR,") || '\u0000' in text || '\uFFFD' in text) {
-            throw MaterialLimit(R.string.material_no_text, part.fileName)
+        try {
+            val url = when (part) {
+                is UIMessagePart.Document -> part.url
+                is UIMessagePart.Image -> part.url
+                else -> throw MaterialLimit(R.string.material_unsupported)
+            }
+            val location = (part.metadata?.get("workspaceMaterial") as? JsonPrimitive)?.content
+            val name = location ?: (part as? UIMessagePart.Document)?.fileName ?: url.substringAfterLast('/')
+            val file = runCatching { url.toUri().toFile().canonicalFile }.getOrNull()
+            if (file == null || file.parentFile != root || !file.isFile) {
+                throw MaterialLimit(R.string.material_missing, name)
+            }
+            if (file.length() == 0L) throw MaterialLimit(R.string.material_empty, name)
+            if (part is UIMessagePart.Image) {
+                if (!acceptsImages) throw MaterialLimit(R.string.collab_status_image_unsupported, name)
+                val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                android.graphics.BitmapFactory.decodeFile(file.path, bounds)
+                if (bounds.outWidth <= 0 || bounds.outHeight <= 0) throw MaterialLimit(R.string.collab_status_image_read, name)
+                images += part
+            } else if (part is UIMessagePart.Document) {
+                val text = DocumentAsPromptTransformer.readDocumentContent(
+                    part.copy(mime = documentMime(name, part.mime)),
+                    onUnavailable = { throw MaterialLimit(R.string.material_no_text, name) },
+                )
+                if (text.isBlank()) throw MaterialLimit(R.string.material_no_text, name)
+                if (documents.isNotEmpty()) documents.append("\n\n")
+                documents.append(location ?: name.substringAfterLast('/').substringAfterLast('\\')).append('\n').append(text)
+            }
+            sources += Triple(part, file.length(), file.lastModified())
+        } catch (failure: MaterialLimit) {
+            if (!allowPartial) throw failure
+            rejected += part to failure
         }
-        val name = part.fileName.substringAfterLast('/').substringAfterLast('\\')
-        if (documents.isNotEmpty()) {
-            documents.append("\n\n")
-            textBytes += 2
-        }
-        if (text.length > CompanionEngine.MAX_REQUEST_BYTES) throw MaterialLimit(R.string.collab_status_text_limit, name)
-        textBytes += name.toByteArray().size + 1L + text.toByteArray().size
-        if (textBytes > CompanionEngine.MAX_REQUEST_BYTES) throw MaterialLimit(R.string.collab_status_text_limit, name)
-        documents.append(name).append('\n').append(text)
     }
-    CompanionMaterial(documents.toString(), images, sources)
+    if (rejected.isEmpty() && cached?.rejected?.isEmpty() == true && cached.sources == sources) return@withContext cached
+    CompanionMaterial(documents.toString(), images, sources, rejected)
 }
 
 private fun materialPart(name: String, mime: String, url: String): UIMessagePart =
     if (mime.startsWith("image/") && mime != "image/svg+xml") UIMessagePart.Image(url)
-    else UIMessagePart.Document(url, name, documentMime(name, mime))
+    else UIMessagePart.Document(url, name, mime)
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalComposeUiApi::class)
 @Composable
 internal fun MaterialSheet(
     route: CompanionRoute,
     recipient: MaterialRecipient?,
     draft: CompanionMaterialDraft,
+    saveDraft: suspend () -> Unit,
     onDismiss: () -> Unit,
     onSent: () -> Unit,
 ) {
@@ -248,7 +247,7 @@ internal fun MaterialSheet(
     val input = draft.input
     val latestRecipient by rememberUpdatedState(recipient)
     val selected = draft.destination
-    val canSend = recipient != null && recipient.key == selected?.key
+    val canSend = recipient != null && recipient.key == selected?.key && selected.branch?.let(route::acceptsDestination) != false
     val addition = draft.addition
     val adding = addition != null && addition.recipient?.key == selected?.key
     val busy = draft.busy || input.savingSketch || draft.pickingDocuments || adding
@@ -261,9 +260,9 @@ internal fun MaterialSheet(
     val parts = input.messageContent
     var preview by remember(parts) { mutableStateOf<CompanionMaterial?>(null) }
     var previewIssue by remember(parts) { mutableStateOf<String?>(null) }
-    LaunchedEffect(parts) {
+    LaunchedEffect(parts, recipient?.acceptsImages) {
         try {
-            val material = files.prepareMaterial(parts, draft.prepared)
+            val material = files.prepareMaterial(parts, draft.prepared, recipient?.acceptsImages != false, allowPartial = true)
             if (input.messageContent != parts) return@LaunchedEffect
             draft.prepared = material
             preview = material
@@ -278,15 +277,35 @@ internal fun MaterialSheet(
         }
     }
 
-    fun attach(load: suspend () -> List<UIMessagePart>) {
+    fun <T> attach(items: List<T>, name: (T) -> String, replacing: UIMessagePart? = null, load: suspend (T) -> UIMessagePart) {
         if (draft.busy) return
         draft.busy = true
         draft.problem = null
         draft.scope.launch {
             try {
-                val added = withContext(Dispatchers.IO) { load() }
+                val missed = mutableListOf<String>()
+                val added = withContext(Dispatchers.IO) {
+                    items.mapNotNull { source ->
+                        try {
+                            load(source)
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (failure: Exception) {
+                            missed += (failure as? MaterialLimit)?.describe(context)
+                                ?: (name(source) + " · " + context.getString(R.string.material_missing))
+                            null
+                        }
+                    }
+                }
                 if (draft.destination?.key == selected?.key && latestRecipient?.key == recipient?.key) {
-                    input.messageContent += added
+                    val position = input.messageContent.indexOfFirst { it === replacing }
+                    if (position >= 0 && added.isNotEmpty()) {
+                        input.messageContent = input.messageContent.toMutableList().apply {
+                            removeAt(position)
+                            addAll(position, added)
+                        }
+                    } else input.messageContent += added
+                    draft.skipped += missed
                 } else {
                     files.deleteChatFiles(added.localFileUrls().map { it.toUri() })
                     draft.problem = context.getString(R.string.tablet_picker_changed)
@@ -309,39 +328,19 @@ internal fun MaterialSheet(
             draft.problem = context.getString(R.string.tablet_picker_changed)
             return@rememberLauncherForActivityResult
         }
-        if (uris.isNotEmpty()) attach {
-            val images = parts.filterIsInstance<UIMessagePart.Image>()
-            var count = images.size
-            var total = images.sumOf { it.url.toUri().toFile().length() }
-            val names = uris.map { source ->
-                val name = files.getFileNameFromUri(source) ?: "file"
-                val mime = files.getFileMimeType(source)?.takeUnless { it == "application/octet-stream" }
-                    ?: MimeTypeMap.getSingleton().getMimeTypeFromExtension(name.substringAfterLast('.', "").lowercase())
-                    ?: "application/octet-stream"
-                val size = runCatching {
-                    context.contentResolver.query(source, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { cursor ->
-                        if (cursor.moveToFirst() && !cursor.isNull(0)) cursor.getLong(0) else null
-                    }
-                }.getOrNull()?.takeIf { it >= 0 }
-                if (size != null) checkSize(name, mime, size)
-                if (mime.startsWith("image/") && mime != "image/svg+xml") {
-                    total += size ?: 0L
-                    if (++count > CompanionEngine.MAX_MATERIAL_IMAGES) throw MaterialLimit(R.string.collab_status_image_count)
-                    if (total > CompanionEngine.MAX_MATERIAL_IMAGE_BYTES) throw MaterialLimit(R.string.collab_status_image_limit)
-                } else documentMime(name, mime)
-                name to mime
-            }
-            val copied = files.createChatFilesByContents(uris)
-            if (copied.size != names.size) {
-                files.deleteChatFiles(copied)
-                throw MaterialLimit(R.string.material_missing)
-            }
-            names.mapIndexed { index, (name, mime) -> materialPart(name, mime, copied[index].toString()) }
+        if (uris.isNotEmpty()) attach(uris, { it.lastPathSegment.orEmpty() }, request.replacement) { source ->
+            val name = files.getFileNameFromUri(source) ?: "file"
+            val mime = files.getFileMimeType(source)?.takeUnless { it == "application/octet-stream" }
+                ?: MimeTypeMap.getSingleton().getMimeTypeFromExtension(name.substringAfterLast('.', "").lowercase())
+                ?: "application/octet-stream"
+            val copied = files.createChatFilesByContents(listOf(source)).singleOrNull()
+                ?: throw MaterialLimit(R.string.material_missing, name)
+            materialPart(name, mime, copied.toString())
         }
     }
-    fun pickDocuments(mime: String) {
+    fun pickDocuments(mime: String, replacing: UIMessagePart? = null) {
         if (draft.pickingDocuments || draft.busy || input.savingSketch) return
-        draft.documentRequest = CompanionMaterialDraft.DocumentRequest(selected?.key, recipient?.key)
+        draft.documentRequest = CompanionMaterialDraft.DocumentRequest(selected?.key, recipient?.key, replacing)
         try {
             openDocuments.launch(arrayOf(mime))
         } catch (e: Exception) {
@@ -378,8 +377,9 @@ internal fun MaterialSheet(
         )
     }
     ModalBottomSheet(
-        onDismissRequest = { if (!busy) dismiss() },
-        sheetGesturesEnabled = !busy,
+        onDismissRequest = ::dismiss,
+        modifier = Modifier.semantics { testTagsAsResourceId = true },
+        sheetGesturesEnabled = true,
         sheetState = rememberBottomSheetState(
             initialValue = SheetValue.Hidden,
             enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
@@ -391,7 +391,7 @@ internal fun MaterialSheet(
         ) {
             Text(
                 if (selected == null) stringResource(R.string.collab_material)
-                else stringResource(R.string.collab_send_to, selected.title),
+                else stringResource(R.string.collab_send_to, if (canSend) recipient!!.title else selected.title),
                 style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis,
             )
             if (!canSend) {
@@ -433,6 +433,23 @@ internal fun MaterialSheet(
                     }
                 }
                 if (parts.isNotEmpty()) MediaFileInputRow(state = input, busy = busy)
+                preview?.rejected?.forEach { (bad, issue) ->
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(issue.describe(context), Modifier.weight(1f), color = MaterialTheme.colorScheme.error)
+                        TextButton(enabled = !busy, onClick = {
+                            pickDocuments(if (bad is UIMessagePart.Image) "image/*" else "*/*", bad)
+                        }) { Text(stringResource(R.string.material_reselect)) }
+                        TextButton(enabled = !busy, onClick = {
+                            input.messageContent = input.messageContent - bad
+                        }) { Text(stringResource(R.string.material_remove)) }
+                    }
+                }
+                draft.skipped.forEach { issue ->
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(issue, Modifier.weight(1f), color = MaterialTheme.colorScheme.error)
+                        TextButton(onClick = { draft.skipped -= issue }) { Text(stringResource(R.string.material_remove)) }
+                    }
+                }
                 preview?.documents?.takeIf { it.isNotEmpty() }?.let { content ->
                     Text(
                         stringResource(R.string.collab_preview, content.length),
@@ -454,31 +471,46 @@ internal fun MaterialSheet(
                 if (draft.hasContent()) TextButton(enabled = !busy, onClick = { discarding = true }) {
                     Text(stringResource(R.string.material_discard), color = MaterialTheme.colorScheme.error)
                 }
-                TextButton(enabled = !busy, onClick = ::dismiss) { Text(stringResource(R.string.material_close)) }
+                TextButton(onClick = ::dismiss) { Text(stringResource(R.string.material_close)) }
+                val partial = preview?.rejected?.isNotEmpty() == true || draft.skipped.isNotEmpty()
                 Button(
-                    enabled = !busy && canSend && preview != null && draft.hasContent(),
+                    modifier = Modifier.testTag(if (partial) "material_send_valid" else "material_send"),
+                    enabled = !busy && canSend && preview != null && (preview?.sources?.isNotEmpty() == true || draft.instructions.isNotBlank() || input.textContent.text.isNotBlank()),
                     onClick = {
                         val material = preview ?: return@Button
                         val destination = draft.destination ?: return@Button
-                        if (draft.busy || draft.pickingDocuments || input.savingSketch || destination.key != latestRecipient?.key ||
+                        val recipientAtSend = latestRecipient ?: return@Button
+                        if (draft.busy || draft.pickingDocuments || input.savingSketch || destination.key != recipientAtSend.key ||
                             input.messageContent != parts
                         ) return@Button
                         val text = material.textWith(draft.instructions, input.textContent.text.toString())
+                        val submission = input.materialSubmission("${destination.key}:$text:${material.images.map { it.url }}")
                         draft.busy = true
                         draft.problem = null
                         draft.scope.launch {
                             try {
-                                engine.submitMaterial(route.conversation.id, text, material.images, destination.identity)
+                                saveDraft()
+                                engine.submitMaterial(route.conversation.id, text, material.images, recipientAtSend.identity, submission, route.pathFingerprint)
                                     .onSuccess {
-                                        draft.clear(files)
-                                        onSent()
+                                        input.receivedMaterial(submission)
+                                        if (material.rejected.isEmpty() && draft.skipped.isEmpty()) {
+                                            draft.clear(files)
+                                            onSent()
+                                        } else {
+                                            input.messageContent = material.rejected.map { it.first }
+                                            input.setMessageText("")
+                                            draft.instructions = ""
+                                            draft.problem = context.getString(R.string.collab_sent, destination.title)
+                                            files.deleteChatFiles(material.sources.map { it.first }.localFileUrls().map { it.toUri() })
+                                        }
+                                        saveDraft()
                                     }.onFailure { draft.problem = it.message ?: context.getString(R.string.collab_retry_failed) }
                             } finally {
                                 draft.busy = false
                             }
                         }
                     },
-                ) { Text(stringResource(R.string.send)) }
+                ) { Text(stringResource(if (partial) R.string.material_send_valid else R.string.send)) }
             }
         }
     }
@@ -506,17 +538,19 @@ internal fun MaterialSheet(
         }
     }
     if (browsing && workspace != null) {
-        MaterialWorkspacePicker(workspace, onDismiss = { browsing = false }) { entry, repository ->
+        MaterialWorkspacePicker(workspace, onDismiss = { browsing = false }) { selectedFiles, repository ->
             browsing = false
-            attach {
+            attach(selectedFiles, { it.path }) { entry ->
                 val extension = entry.name.substringAfterLast('.', "").lowercase()
                 val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension) ?: "application/octet-stream"
-                if (entry.sizeBytes >= 0) checkSize(entry.name, mime, entry.sizeBytes)
-                val bytes = repository.readRootfsBytesBounded(
-                    workspace.workspaceId, entry.path, CompanionEngine.MAX_MATERIAL_IMAGE_BYTES.toLong(), workspace.filesScope,
-                )
-                val local = files.createChatFilesByByteArrays(listOf(bytes), entry.name, mime).single()
-                listOf(materialPart(entry.name, mime, local.toString()))
+                val stored = files.saveManagedUpload(entry.name, mime) { out ->
+                    repository.exportRootfsFile(workspace.workspaceId, entry.path, out, workspace.filesScope)
+                }
+                val local = checkNotNull(files.resolveUploadFile(stored)).toUri()
+                val location = entry.path.removePrefix("${WorkspaceManager.ROOTFS_WORKSPACE_DIR}/")
+                val origin = buildJsonObject { put("workspaceMaterial", location) }
+                if (mime.startsWith("image/") && mime != "image/svg+xml") UIMessagePart.Image(local.toString(), origin)
+                else UIMessagePart.Document(local.toString(), location, mime, origin)
             }
         }
     }
@@ -527,14 +561,17 @@ internal fun MaterialSheet(
 private fun MaterialWorkspacePicker(
     workspace: WorkspaceImageContext,
     onDismiss: () -> Unit,
-    onPick: (WorkspaceFileEntry, WorkspaceRepository) -> Unit,
+    onPick: (List<WorkspaceFileEntry>, WorkspaceRepository) -> Unit,
 ) {
     val repository: WorkspaceRepository = koinInject()
     val root = if (workspace.filesScope == null) WorkspaceManager.ROOTFS_WORKSPACE_DIR else workspace.cwd
-    var path by remember(workspace) { mutableStateOf(workspace.cwd) }
-    var files by remember(path) { mutableStateOf<List<WorkspaceFileEntry>?>(null) }
-    var failed by remember(path) { mutableStateOf(false) }
-    LaunchedEffect(workspace, path) {
+    var selected by remember(workspace) { mutableStateOf<Map<String, WorkspaceFileEntry>>(emptyMap()) }
+    var path by rememberSaveable(workspace) { mutableStateOf(workspace.cwd) }
+    val folders = rememberSaveableStateHolder()
+    var reload by remember { mutableStateOf(0) }
+    var files by remember(workspace, path, reload) { mutableStateOf<List<WorkspaceFileEntry>?>(null) }
+    var failed by remember(workspace, path, reload) { mutableStateOf(false) }
+    LaunchedEffect(workspace, path, reload) {
         try {
             files = repository.listRootfs(workspace.workspaceId, path, workspace.filesScope)
         } catch (e: CancellationException) {
@@ -543,25 +580,51 @@ private fun MaterialWorkspacePicker(
             failed = true
         }
     }
-    ModalBottomSheet(onDismissRequest = onDismiss) {
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = rememberBottomSheetState(
+            initialValue = SheetValue.Hidden,
+            enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
+        ),
+    ) {
         Row(Modifier.fillMaxWidth().padding(horizontal = AppSpacing.sm), verticalAlignment = Alignment.CenterVertically) {
+            if (path != root) TextButton(onClick = { path = path.substringBeforeLast('/').ifBlank { root } }) { Text("↑  ..") }
             Text(path, Modifier.weight(1f), maxLines = 2, overflow = TextOverflow.Ellipsis)
+        }
+        folders.SaveableStateProvider(path) {
+            var filter by rememberSaveable { mutableStateOf("") }
+            OutlinedTextField(
+                value = filter, onValueChange = { filter = it }, singleLine = true,
+                label = { Text(stringResource(R.string.file_manager_search)) },
+                modifier = Modifier.fillMaxWidth().padding(horizontal = AppSpacing.sm),
+            )
+            val visible = remember(files, filter) { files.orEmpty().filter { it.name.contains(filter, ignoreCase = true) } }
+            when {
+                failed -> Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(stringResource(R.string.collab_unreadable), Modifier.weight(1f).padding(AppSpacing.sm))
+                    TextButton(onClick = { reload++ }) { Text(stringResource(R.string.collab_retry)) }
+                }
+                files == null -> CircularProgressIndicator(Modifier.size(24.dp))
+                visible.isEmpty() -> Text(stringResource(R.string.collab_no_files), Modifier.padding(AppSpacing.sm))
+                else -> androidx.compose.runtime.key(filter) {
+                    LazyColumn(Modifier.weight(1f, fill = false), state = rememberLazyListState()) {
+                        items(visible, key = { it.path }) { entry ->
+                            Text(
+                                (if (entry.path in selected) "✓  " else "") + entry.name + if (entry.isDirectory) "  ›" else "",
+                                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable {
+                                    if (entry.isDirectory) path = entry.path
+                                    else selected = if (entry.path in selected) selected - entry.path else selected + (entry.path to entry)
+                                }.padding(AppSpacing.sm),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        Row(Modifier.fillMaxWidth().imePadding().padding(AppSpacing.sm), horizontalArrangement = Arrangement.End) {
             TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) }
-        }
-        if (path != root) TextButton(onClick = { path = path.substringBeforeLast('/').ifBlank { root } }) { Text("↑  ..") }
-        when {
-            failed -> Text(stringResource(R.string.collab_unreadable), Modifier.padding(AppSpacing.sm))
-            files == null -> CircularProgressIndicator(Modifier.size(24.dp))
-            files.isNullOrEmpty() -> Text(stringResource(R.string.collab_no_files), Modifier.padding(AppSpacing.sm))
-        }
-        LazyColumn {
-            items(files.orEmpty(), key = { it.path }) { entry ->
-                Text(
-                    entry.name + if (entry.isDirectory) "  ›" else "",
-                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable {
-                        if (entry.isDirectory) path = entry.path else onPick(entry, repository)
-                    }.padding(AppSpacing.sm),
-                )
+            Button(enabled = selected.isNotEmpty(), onClick = { onPick(selected.values.toList(), repository) }) {
+                Text(stringResource(R.string.material_add_count, selected.size))
             }
         }
     }

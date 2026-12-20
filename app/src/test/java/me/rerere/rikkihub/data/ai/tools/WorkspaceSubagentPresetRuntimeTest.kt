@@ -88,6 +88,52 @@ class WorkspaceSubagentPresetRuntimeTest {
             loadWorkspace = { latest() }, overrides = overrides, toolRunner = runner)
     }
 
+    @Test fun `worker preview follows aliases and approvals across direct hybrid and scripts only`() {
+        val ws = workspace().copy(toolApprovals = """{"workspace_read_file":true}""")
+        val aliases = mapOf(
+            BuiltinToolIds.WORKSPACE_READ_FILE to ToolOverride(name = "open_chapter"),
+            BuiltinToolIds.CODEMODE to ToolOverride(name = "batch"),
+        )
+        val ids = specialistReadIds + BuiltinToolIds.WORKSPACE_WRITE_FILE
+        val direct = WorkerWorkspaceTools(ws, ids, aliases, emptySet())
+        assertEquals(setOf("open_chapter", "workspace_list_files", "workspace_search", "workspace_write_file"), direct.exposed.values.toSet())
+        assertEquals("workspace_search · ask", direct.labels("ask")["workspace_search"])
+        val hybrid = WorkerWorkspaceTools(ws.copy(codemodeMode = "hybrid"), ids, aliases, emptySet())
+        assertEquals(direct.exposed + (BuiltinToolIds.CODEMODE to "batch"), hybrid.exposed)
+        val only = WorkerWorkspaceTools(ws.copy(codemodeMode = "only"), ids, aliases, emptySet())
+        assertEquals(mapOf(BuiltinToolIds.CODEMODE to "batch"), only.exposed)
+        assertEquals(direct.exposed, only.actions)
+        val approval = only.labels("ask").getValue("batch")
+        assertTrue(approval, "ask" in approval && "open_chapter" in approval && "workspace_search" in approval)
+        assertFalse(approval, "workspace_write_file" in approval)
+        val never = WorkerWorkspaceTools(ws.copy(codemodeMode = "only", codemodeApproval = "never"), ids, aliases, emptySet())
+        assertEquals("batch", never.labels("ask")["batch"])
+        val always = WorkerWorkspaceTools(ws.copy(codemodeMode = "only", codemodeApproval = "always"),
+            setOf(BuiltinToolIds.WORKSPACE_WRITE_FILE), aliases, emptySet())
+        assertEquals("batch · ask", always.labels("ask")["batch"])
+    }
+
+    @Test fun `excluding a script never restores direct tools and excluding a reader removes nested discovery`() {
+        val ws = workspace().copy(codemodeMode = "only")
+        val aliases = mapOf(
+            BuiltinToolIds.WORKSPACE_READ_FILE to ToolOverride(name = "open_chapter"),
+            BuiltinToolIds.CODEMODE to ToolOverride(name = "batch"),
+        )
+        for (wire in listOf("batch", "codemode", "rk__batch", "open_chapter", "workspace_read_file")) {
+            val surface = WorkerWorkspaceTools(ws, specialistReadIds, aliases, setOf(wire))
+            assertTrue(wire, surface.exposed.isEmpty() && surface.actions.isEmpty())
+        }
+        val hybrid = ws.copy(codemodeMode = "hybrid")
+        val reduced = WorkerWorkspaceTools(hybrid, specialistReadIds + BuiltinToolIds.WORKSPACE_EDIT_FILE, aliases, setOf("open_chapter"))
+        assertEquals(setOf(BuiltinToolIds.WORKSPACE_EDIT_FILE), reduced.actions.keys)
+        assertEquals(setOf(BuiltinToolIds.WORKSPACE_EDIT_FILE, BuiltinToolIds.CODEMODE), reduced.exposed.keys)
+        val noScript = WorkerWorkspaceTools(hybrid, specialistReadIds, aliases, setOf("batch"))
+        assertEquals(specialistReadIds, noScript.exposed.keys)
+        val nativeGrant = WorkerWorkspaceTools(hybrid, specialistReadIds, aliases, emptySet(), scriptAvailable = false)
+        assertEquals(noScript.exposed, nativeGrant.exposed)
+        assertTrue(WorkerWorkspaceTools(ws, emptySet(), aliases, emptySet()).exposed.isEmpty())
+    }
+
     @Test fun `schema default remains optional and only enabled available roles share the directory`() {
         val h = HostHarness()
         val ws = workspace(listOf(role(), role().copy(key = "hidden", enabled = false),
@@ -304,8 +350,8 @@ class WorkspaceSubagentPresetRuntimeTest {
         val runner = WorkspaceSubagentRunner(loop, { settings }, reminder, context, progressFlushIntervalMs = 0)
         val metadata = mutableListOf<SubagentMetadata>()
         val parts = runner.run(Assistant(temperature = 1.9f, contextMessageLimit = 1), model, null,
-            false, true, null, json("""{"prompt":"task","agent":"reviewer","description":"Task title"}"""),
-            listOf(echoTool().copy(workspaceIdentity = testWorkspaceIdentity())), ToolExecutionContext("parent") {
+            true, null, json("""{"prompt":"task","agent":"reviewer","description":"Task title"}"""),
+            listOf(echoTool().copy(workspaceIdentity = testWorkspaceIdentity())), toolContext = ToolExecutionContext("parent") {
                 metadata += JsonInstant.decodeFromJsonElement<SubagentMetadata>(it)
             }, preset = preset)
         assertEquals(2, seen.size)
@@ -332,9 +378,9 @@ class WorkspaceSubagentPresetRuntimeTest {
         val provider = ScriptedProvider(ArrayDeque(listOf(textStepScript("unused"))))
         val runner = WorkspaceSubagentRunner(testGenerationLoop(provider, context), { testSettings(model) }, reminder, context)
         var progress = 0
-        val parts = runner.run(Assistant(), model, null, false, true, null,
+        val parts = runner.run(Assistant(), model, null, true, null,
             json("""{"prompt":"task","agent":"reviewer"}"""), emptyList(),
-            ToolExecutionContext("c") { progress++ }, preset = role())
+            toolContext = ToolExecutionContext("c") { progress++ }, preset = role())
         assertEquals("config_invalid", result(parts)["status"]!!.jsonPrimitive.content)
         assertTrue(result(parts)["error"]!!.jsonPrimitive.content.contains("overrides the preset worker role"))
         assertEquals(0, progress)
@@ -348,7 +394,7 @@ class WorkspaceSubagentPresetRuntimeTest {
         val provider = ScriptedProvider(ArrayDeque(listOf(toolStepScript("c", "echo_tool"), textStepScript("unused"))))
         val runner = WorkspaceSubagentRunner(testGenerationLoop(provider, context), { testSettings(model) }, reminder,
             context, maxSteps = 24)
-        val parts = runner.run(Assistant(), model, null, false, true, null,
+        val parts = runner.run(Assistant(), model, null, true, null,
             json("""{"prompt":"task","agent":"reviewer"}"""), listOf(echoTool().copy(workspaceIdentity = testWorkspaceIdentity())), preset = role().copy(maxSteps = 1))
         assertEquals("step_limit", result(parts)["status"]!!.jsonPrimitive.content)
         assertEquals("1", result(parts)["step_count"]!!.jsonPrimitive.content)
@@ -363,7 +409,7 @@ class WorkspaceSubagentPresetRuntimeTest {
         ))
         val runner = WorkspaceSubagentRunner(testGenerationLoop(provider, context), { testSettings(model) }, reminder,
             context, progressFlushIntervalMs = 0)
-        val parts = runner.run(Assistant(), model, null, false, true, null,
+        val parts = runner.run(Assistant(), model, null, true, null,
             json("""{"prompt":"task","agent":"reviewer"}"""), listOf(echoTool().copy(workspaceIdentity = testWorkspaceIdentity())), preset = role().copy(maxSteps = 120))
         assertEquals("step_limit", result(parts)["status"]!!.jsonPrimitive.content)
         assertEquals("120", result(parts)["step_count"]!!.jsonPrimitive.content)

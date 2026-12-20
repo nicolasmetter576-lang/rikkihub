@@ -1,5 +1,7 @@
 package me.rerere.rikkihub.data.management.adapters
 
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonElement
 import me.rerere.rikkihub.data.management.common.*
@@ -22,7 +24,13 @@ sealed interface SettingsAction {
     @Serializable data class SetField(val fieldId: String, val value: JsonElement) : SettingsAction
     @Serializable data class BindAssistant(val assistantId: String, val targetId: String, val enabled: Boolean) : SettingsAction
     @Serializable data class ResetPrompt(val slot: String) : SettingsAction
-    @Serializable data class SetCollaboration(val id: String, val config: CollaborationConfig?) : SettingsAction
+    @OptIn(ExperimentalSerializationApi::class)
+    @Serializable
+    data class SetCollaboration(
+        val id: String,
+        val config: CollaborationConfig?,
+        @EncodeDefault(EncodeDefault.Mode.NEVER) val editFields: Set<String>? = null,
+    ) : SettingsAction
 }
 
 @Serializable

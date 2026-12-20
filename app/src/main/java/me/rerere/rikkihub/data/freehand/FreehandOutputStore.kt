@@ -57,14 +57,15 @@ internal class FreehandOutputStore(
                     ) file.delete()
                     val length = file.length()
                     total += length
-                    if (folder.name == conversation) chat += length
+                    if (folder.name.substringBefore(".task-") == conversation) chat += length
                 }
             }
         }
         return total to chat
     }
 
-    private fun remaining(conversation: String): Long {
+    private fun remaining(owner: String): Long {
+        val conversation = owner.substringBefore(".task-")
         val (total, chat) = usage(outputs, conversation)
         val (copies, local) = usage(exchange, conversation)
         return minOf(appLimit - total - copies - reservations.values.sum(),
@@ -107,12 +108,13 @@ internal class FreehandOutputStore(
         workspace: String, conversation: String, execution: String, stdout: InputStream, stderr: InputStream,
     ): Pair<Stream, Stream> = coroutineScope {
         val dir = File(outputs, "$workspace/$conversation")
+        val chat = conversation.substringBefore(".task-")
         val out = File(dir, "$execution.stdout")
         val err = File(dir, "$execution.stderr")
         val quota = synchronized(active) {
             val reserve = minOf(commandLimit, remaining(conversation))
             active.addAll(listOf(out, err))
-            reservations[conversation] = (reservations[conversation] ?: 0) + reserve
+            reservations[chat] = (reservations[chat] ?: 0) + reserve
             reserve
         }
         val left = java.util.concurrent.atomic.AtomicLong(quota)
@@ -123,8 +125,8 @@ internal class FreehandOutputStore(
         } finally {
             synchronized(active) {
                 active.removeAll(listOf(out, err))
-                val rest = reservations.getValue(conversation) - quota
-                if (rest == 0L) reservations.remove(conversation) else reservations[conversation] = rest
+                val rest = reservations.getValue(chat) - quota
+                if (rest == 0L) reservations.remove(chat) else reservations[chat] = rest
             }
         }
     }

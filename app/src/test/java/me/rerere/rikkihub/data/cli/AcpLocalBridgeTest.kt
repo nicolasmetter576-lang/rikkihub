@@ -17,8 +17,6 @@ import me.rerere.ai.core.InputSchema
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkihub.data.ai.mcp.McpTool
-import me.rerere.rikkihub.data.book.history.BookHistory
-import me.rerere.rikkihub.data.book.history.HistorySource
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -120,53 +118,6 @@ class AcpLocalBridgeTest {
         }
     }
 
-    @Test
-    fun `mcp tools call propagates HistorySource across Ktor coroutine and survives multiple turns`() = runBlocking {
-        var observedSource: HistorySource? = null
-        val nativeTool = BridgeTool.Native(
-            rawName = "probe",
-            description = "Probe history source",
-            inputSchema = InputSchema.Obj(JsonObject(emptyMap())),
-            needsApproval = false,
-            execute = {
-                observedSource = BookHistory.currentSource()
-                listOf(UIMessagePart.Text("source=${observedSource}"))
-            },
-        )
-        val exposed = AcpLocalBridge.buildExposedTools(nativeTools = listOf(nativeTool))
-        val bridge = AcpLocalBridge().start()
-        try {
-            val mcpAuth = bridge.toAcpMcpServerJson()["headers"]!!.jsonArray.first().jsonObject.str("value")!!
-            fun callBody(id: Int) = buildJsonObject {
-                put("jsonrpc", "2.0")
-                put("id", id)
-                put("method", "tools/call")
-                putJsonObject("params") {
-                    put("name", "rk__probe")
-                    putJsonObject("arguments") {}
-                }
-            }.toString()
-
-            // Turn 1
-            val turn1Source = HistorySource.Ai("conv-A", "msg-1")
-            bridge.updateTurnContext(ActiveTurnContext(exposedTools = exposed, historySource = turn1Source))
-            val (s1, r1) = post(bridge.mcpEndpointUrl, callBody(7), mcpAuth)
-            assertEquals(200, s1)
-            assertEquals(turn1Source.copy(toolCallId = "7"), observedSource)
-            assertTrue(r1.contains("msg-1"))
-
-            // Turn 2 on SAME bridge & port after clearActiveTurn + new context
-            bridge.clearActiveTurn()
-            val turn2Source = HistorySource.Ai("conv-A", "msg-2")
-            bridge.updateTurnContext(ActiveTurnContext(exposedTools = exposed, historySource = turn2Source))
-            val (s2, r2) = post(bridge.mcpEndpointUrl, callBody(8), mcpAuth)
-            assertEquals(200, s2)
-            assertEquals(turn2Source.copy(toolCallId = "8"), observedSource)
-            assertTrue(r2.contains("msg-2"))
-        } finally {
-            bridge.close()
-        }
-    }
 
     @Test
     fun `mcp accepts notifications with 202`() = runBlocking {

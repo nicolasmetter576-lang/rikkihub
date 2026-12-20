@@ -40,31 +40,25 @@ class FreehandUiTest {
 
     @Test
     fun modeOrderAndBadgeDoNotFollowStorageOrder() {
-        assertEquals(listOf(WorkspaceMode.NORMAL, WorkspaceMode.BOOK, WorkspaceMode.HARNESS_MINIMAL,
-            WorkspaceMode.FREEHAND), workspaceModeLabels.map { it.first })
+        assertEquals(listOf(WorkspaceMode.NORMAL, WorkspaceMode.FREEHAND), workspaceModeLabels.map { it.first })
         assertEquals(R.string.workspace_mode_short_freehand, workspace.mode.badge())
     }
 
     @Test
-    fun rowUsesMeasuredLabelWidthsAndAllThreeGaps() {
-        val widths = listOf(48, 48, 48, 84)
-        assertEquals(4, workspaceModeColumns(234, widths, 2))
-        assertEquals(2, workspaceModeColumns(233, widths, 2))
-        assertEquals(2, workspaceModeColumns(300, listOf(98, 56, 86, 107), 2))
+    fun narrowRowsStackTheTwoModeLabels() {
+        val widths = listOf(48, 84)
+        assertEquals(2, workspaceModeColumns(134, widths, 2))
+        assertEquals(1, workspaceModeColumns(133, widths, 2))
     }
 
     @Test
-    fun allTwelveTransitionsHaveOneCombinedDecision() {
+    fun bothTransitionsHaveOneCombinedDecision() {
         for (source in WorkspaceMode.entries) for (target in WorkspaceMode.entries - source) {
-            val change = WorkspaceModeChange(workspace.withMode(source), target, false, false, false)
+            val change = WorkspaceModeChange(workspace.withMode(source), target, false, false)
             val label = "$source -> $target"
             assertFalse(label, change.needsConfirmation)
             assertTrue(label, change.copy(generating = true).needsConfirmation)
             assertTrue(label, change.copy(unconfirmed = true).needsConfirmation)
-            if (source == WorkspaceMode.BOOK) {
-                assertTrue(label, change.copy(bookProtection = true).needsConfirmation)
-                assertTrue(label, change.copy(bookProtection = true, generating = true).needsConfirmation)
-            }
         }
     }
 

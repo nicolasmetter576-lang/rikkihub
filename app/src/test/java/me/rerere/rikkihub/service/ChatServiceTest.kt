@@ -27,6 +27,9 @@ import me.rerere.rikkihub.data.model.CollaborationConfig
 import me.rerere.rikkihub.data.model.CollaborationMode
 import me.rerere.rikkihub.data.model.Conversation
 import me.rerere.rikkihub.data.model.MessageNode
+import me.rerere.rikkihub.data.model.automaticCollaboration
+import me.rerere.rikkihub.data.model.mergeCollaborationEdit
+import me.rerere.rikkihub.data.mutation.MutationConflictException
 import me.rerere.rikkihub.data.model.resolveCollaboration
 import me.rerere.rikkihub.data.model.toMessageNode
 import org.junit.Assert.assertEquals
@@ -56,7 +59,7 @@ class ChatServiceTest {
         val board = BoardSettings(mainAware = false, stewardModelId = "s", instructions = "check facts")
         assertEquals(CollaborationConfig(), chat.resolveCollaboration(assistant, null))
         assertEquals(
-            CollaborationConfig(mode = CollaborationMode.TRINE, mainAware = false, stewardModelId = "s", instructions = "check facts"),
+            CollaborationConfig(mode = CollaborationMode.TRINE, mainAware = false, stewardModelId = "s", instructions = "check facts", allowRedispatch = false, companionSubagents = false),
             chat.resolveCollaboration(assistant, board),
         )
         val fusion = CollaborationConfig(mode = CollaborationMode.FUSION, fusionSpecialistId = "specialist")
@@ -67,6 +70,52 @@ class ChatServiceTest {
         assertEquals(solo, explicit.resolveCollaboration(configured, board))
         assertEquals(solo, explicit.resolveCollaboration(assistant, null))
         assertEquals(fusion, explicit.copy(collaborationOverride = null).resolveCollaboration(configured, board))
+    }
+
+    @Test
+    fun `changing follow time keeps board-only routing and inherits subsequent assistant choices`() {
+        val owner = Assistant()
+        val chat = Conversation(assistantId = owner.id, messageNodes = emptyList())
+        val board = BoardSettings(mainAware = false)
+        val original = chat.resolveCollaboration(owner, board)
+        val local = chat.copy(collaborationOverride = original.copy(autoFollow = false).edited(original, null))
+        val automatic = local.resolveCollaboration(owner, board)
+        assertFalse(automatic.autoFollow)
+        assertFalse(automatic.companionSubagents)
+        assertFalse(automatic.mainAware)
+        val assigned = owner.copy(collaboration = CollaborationConfig(mode = CollaborationMode.FUSION, mainAware = false, activeWake = false))
+        val changed = local.resolveCollaboration(assigned, board)
+        assertEquals(CollaborationMode.FUSION, changed.mode)
+        assertTrue(changed.mainAware && changed.activeWake)
+        assertFalse(changed.autoFollow)
+    }
+
+    @Test fun `board preferences merge into the latest chat and only explicit activation enables dispatch`() {
+        val owner = Assistant()
+        val board = BoardSettings(mainAware = false, instructions = "board")
+        val original = Conversation(assistantId = owner.id, messageNodes = emptyList())
+        val seen = original.resolveCollaboration(owner, board)
+        fun save(chat: Conversation, target: CollaborationConfig, choose: Boolean = false): Conversation {
+            val effective = chat.resolveCollaboration(owner, board)
+            return chat.copy(collaborationOverride = chat.collaborationOverride.mergeCollaborationEdit(
+                original.collaborationOverride, seen, target, effective, choose,
+            ))
+        }
+        val follow = save(original, seen.copy(autoFollow = false))
+        val text = save(follow, seen.copy(instructions = "check chapter 3"))
+        val generation = save(text, seen.copy(autoContinue = true))
+        val merged = generation.resolveCollaboration(owner, board)
+        assertTrue(generation.automaticCollaboration(owner))
+        assertEquals(CollaborationMode.TRINE, merged.mode)
+        assertFalse(merged.autoFollow || merged.allowRedispatch || merged.companionSubagents || merged.mainAware)
+        assertTrue(merged.autoContinue)
+        assertEquals("check chapter 3", merged.instructions)
+        assertTrue(runCatching { save(generation, seen.copy(instructions = "older draft")) }
+            .exceptionOrNull() is MutationConflictException)
+        val active = save(generation, seen, choose = true)
+        assertFalse(active.automaticCollaboration(owner))
+        assertEquals(CollaborationMode.TRINE, active.resolveCollaboration(owner, board).mode)
+        assertTrue(active.resolveCollaboration(owner, board).allowRedispatch)
     }
 
     @Test

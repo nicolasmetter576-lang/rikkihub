@@ -328,9 +328,9 @@ class CodemodePhase1BTest {
     fun imageVault_commitsOnlyReturnedImages_andRejectsInvalidMagicBytes() = runBlocking {
         val cacheDir = tmp.newFolder("img-cache")
         val committed = ArrayList<Int>()
-        val vault = CodemodeImageVault("run_img", cacheDir) { list ->
-            committed += list.size
-            list.indices.map { "file:///chat/img_$it.png" }
+        val vault = CodemodeImageVault("run_img", cacheDir) { file ->
+            committed += file.length().toInt()
+            "file:///chat/${file.name}"
         }
         val pngBytes = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3)
         val h1 = vault.stageBytes(pngBytes, "image/png")
@@ -346,7 +346,7 @@ class CodemodePhase1BTest {
 
         val parts = vault.commitAndCleanup()
         assertEquals(2, parts.size)
-        assertEquals(listOf(2), committed)
+        assertEquals(listOf(pngBytes.size, pngBytes.size), committed)
         assertTrue(parts.all { it.url.startsWith("file://") })
         assertFalse("Temp staging dir must be wiped after commit", File(File(cacheDir, "codemode_tmp"), "run_img").exists())
     }
@@ -398,18 +398,16 @@ class CodemodePhase1BTest {
         val offCaps = WorkspaceRequestCapabilities(
             workspaceId = "w1",
             workspaceName = "Demo",
-            harnessMinimal = false,
             availableToolNames = mapOf(BuiltinToolIds.WORKSPACE_READ_FILE to "workspace_read_file"),
             exposedTargets = setOf("/tool_outputs"),
             codemodeMode = CodemodeMode.OFF,
         )
-        val offPrompt = workspaceReminderPrompt("Demo", false, setOf("/tool_outputs"), null, emptyMap(), offCaps)
+        val offPrompt = workspaceReminderPrompt("Demo", setOf("/tool_outputs"), null, emptyMap(), offCaps)
         assertFalse(offPrompt.contains("Codemode"))
 
         val onlyCaps = WorkspaceRequestCapabilities(
             workspaceId = "w1",
             workspaceName = "Demo",
-            harnessMinimal = false,
             availableToolNames = mapOf(BuiltinToolIds.CODEMODE to "codemode"),
             exposedTargets = setOf("/tool_outputs"),
             codemodeMode = CodemodeMode.ONLY,

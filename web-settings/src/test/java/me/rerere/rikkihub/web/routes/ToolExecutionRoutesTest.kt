@@ -60,7 +60,7 @@ class ToolExecutionRoutesTest {
         val read = dto.builtinTools.single { it.id == BuiltinToolIds.WORKSPACE_READ_FILE }
         assertEquals("read", read.name)
         assertTrue(read.defaultParallel && read.parallel && !read.overridden)
-        assertTrue(dto.builtinTools.single { it.id == BuiltinToolIds.STR_REPLACE_EDITOR }.argumentLimited)
+        assertTrue(dto.builtinTools.none { it.id == BuiltinToolIds.STR_REPLACE_EDITOR })
         assertFalse(dto.builtinTools.single { it.id == BuiltinToolIds.BASH }.parallel)
         // 只是系统提示的条目不出现
         assertTrue(dto.builtinTools.none { it.id == BuiltinToolIds.WORKSPACE_REMINDER })

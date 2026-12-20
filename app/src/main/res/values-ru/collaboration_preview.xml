@@ -39,6 +39,6 @@
     <string name="dispatch_steward">Координатор назначает экспертов</string>
     <string name="generic_web_search">Поиск в интернете</string>
     <string name="generic_web_read">Чтение веб-страниц</string>
-    <string name="generic_external_read">Внешние инструменты без подтверждения, кроме помеченных для записи</string>
+    <string name="generic_external_read">Выберите участников в настройках поиска в интернете, памяти и MCP для этого помощника.</string>
     <string name="generic_inherit">Доступны только инструменты ассистента. Текстовые модели получают только текстовые задачи. Настройки общие для всех режимов.</string>
 </resources>

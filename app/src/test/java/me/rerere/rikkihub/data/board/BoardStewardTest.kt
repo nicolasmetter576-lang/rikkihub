@@ -43,6 +43,8 @@ import me.rerere.rikkihub.data.db.entity.BoardStewardEntity
 import me.rerere.rikkihub.data.db.entity.BoardStewardMailEntity
 import me.rerere.rikkihub.data.db.entity.BoardStewardMessageEntity
 import me.rerere.rikkihub.data.model.Assistant
+import me.rerere.rikkihub.data.model.CollaborationConfig
+import me.rerere.rikkihub.data.mutation.MutationConflictException
 import me.rerere.rikkihub.data.model.Conversation
 import me.rerere.rikkihub.data.model.toMessageNode
 import me.rerere.rikkihub.data.repository.BoardRepository
@@ -65,6 +67,7 @@ class BoardStewardTest {
 
     private val model = testChatModel()
     private val assistant = Assistant(chatModelId = model.id)
+    private var collaboration: CollaborationConfig? = null
     private val conversationId = Uuid.random()
     private val key = conversationId.toString()
     private var path = listOf(UIMessage.user("我推开门"), UIMessage.assistant("门后是一座大厅"))
@@ -102,7 +105,8 @@ class BoardStewardTest {
             templates = templates,
             appScope = AppScope(),
             mainChat = { id ->
-                Conversation(id = id, assistantId = assistant.id, messageNodes = path.map { it.toMessageNode() })
+                Conversation(id = id, assistantId = assistant.id, messageNodes = path.map { it.toMessageNode() },
+                    collaborationOverride = collaboration)
             },
         )
     }
@@ -207,7 +211,7 @@ class BoardStewardTest {
         steward.settle()
         assertEquals("把守卫画上去", decode(rows(CompanionEngine.KIND_USER).single()).toText())
         val sent = provider.streamMessages.first().last { it.role == MessageRole.USER }.toText()
-        assertTrue("the model is told who asked", sent.endsWith("[主会话的 AI 请求]\n把守卫画上去"))
+        assertTrue("the model is told who asked", sent.endsWith("[主会话的后台委托，可独立处理]\n把守卫画上去"))
         assertTrue("claimed requests leave the inbox", dao.inbox.isEmpty())
     }
 
@@ -238,9 +242,8 @@ class BoardStewardTest {
         assertTrue(dao.inbox.isEmpty())
     }
 
-    @Test fun stoppingSavesTheTurnAsStoppedAndKeepsUnclaimedRequests() = runBlocking {
-        val started = CompletableDeferred<Unit>()
-        val hanging = object : Provider<ProviderSetting> {
+    private fun holdingProvider(started: CompletableDeferred<Unit>) =
+        object : Provider<ProviderSetting> {
             override suspend fun listModels(providerSetting: ProviderSetting): List<Model> = emptyList()
             override suspend fun generateText(providerSetting: ProviderSetting, messages: List<UIMessage>, params: TextGenerationParams): TextGenerationResult =
                 error("unused")
@@ -251,7 +254,38 @@ class BoardStewardTest {
             override suspend fun generateEmbedding(providerSetting: ProviderSetting, params: EmbeddingGenerationParams): EmbeddingGenerationResult =
                 error("unused")
         }
-        val steward = steward(hanging)
+
+    @Test fun failedSaveAndPreferenceChangesKeepTheLiveTurnAndItsQueue() = runBlocking {
+        val started = CompletableDeferred<Unit>()
+        val engine = steward(holdingProvider(started))
+        try {
+            engine.request(conversationId, CompanionEngine.Source.STEWARD_VIEW, "active")
+            withTimeout(10_000) { started.await() }
+            engine.request(conversationId, CompanionEngine.Source.STEWARD_VIEW, "queued")
+            val failure = runCatching {
+                withTimeout(5_000) {
+                    engine.changeConfiguration(conversationId) { throw MutationConflictException("stale selection") }
+                }
+            }.exceptionOrNull()
+            assertTrue(failure is MutationConflictException)
+            assertTrue(key in engine.running.value)
+            withTimeout(5_000) {
+                engine.changeConfiguration(conversationId) {
+                    collaboration = CollaborationConfig(autoFollow = false, instructions = "next turn", autoContinue = true,
+                        overrideFields = setOf("autoFollow", "instructions", "autoContinue"))
+                }
+            }
+            assertTrue(key in engine.running.value)
+            assertEquals(listOf("queued"), dao.inbox.values.map { it.text })
+            assertEquals(1, rows(CompanionEngine.KIND_STEWARD).size)
+        } finally {
+            engine.stop(conversationId)
+        }
+    }
+
+    @Test fun stoppingSavesTheTurnAsStoppedAndKeepsUnclaimedRequests() = runBlocking {
+        val started = CompletableDeferred<Unit>()
+        val steward = steward(holdingProvider(started))
         steward.request(conversationId, CompanionEngine.Source.STEWARD_VIEW, "开始")
         withTimeout(10_000) { started.await() }
         steward.request(conversationId, CompanionEngine.Source.STEWARD_VIEW, "排队中")

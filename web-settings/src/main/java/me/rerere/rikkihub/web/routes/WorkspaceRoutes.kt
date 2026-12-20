@@ -1,8 +1,6 @@
 package me.rerere.rikkihub.web.routes
 
 import kotlinx.coroutines.withContext
-import me.rerere.rikkihub.data.book.history.HistorySource
-import me.rerere.rikkihub.data.book.history.BookHistory
 import io.ktor.http.ContentDisposition
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
@@ -45,15 +43,11 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import me.rerere.ai.provider.ModelAbility
 import me.rerere.ai.provider.ModelType
-import me.rerere.rikkihub.data.ai.tools.BookPromptLanguage
 import me.rerere.rikkihub.data.db.entity.CodemodeApprovalPolicy
 import me.rerere.rikkihub.data.db.entity.CodemodeMode
 import me.rerere.rikkihub.data.db.entity.WorkspaceEntity
 import me.rerere.rikkihub.data.db.entity.WorkspaceMode
-import me.rerere.rikkihub.data.ai.tools.WorkspacePersistentBashSessionManager
-import me.rerere.rikkihub.data.ai.tools.WorkspaceToolDefaultApprovals
 import me.rerere.rikkihub.data.ai.tools.WorkspaceToolEnablement
-import me.rerere.rikkihub.data.book.BookStore
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.datastore.findModelById
@@ -129,7 +123,6 @@ private val IMAGE_EXTENSIONS = setOf(
 fun Route.workspaceRoutes(
     workspaceRepository: WorkspaceRepository,
     terminalManager: WebWorkspaceTerminalManager,
-    persistentBashSessionManager: WorkspacePersistentBashSessionManager,
     settingsStore: SettingsStore,
     // 归档临时文件目录, 默认 JVM java.io.tmpdir (Android 上 = 应用 cacheDir)
     archiveTempDir: java.io.File = defaultWorkspaceArchiveTempDir(),
@@ -140,7 +133,6 @@ fun Route.workspaceRoutes(
     // Web 安装 Rootfs（App/Web 共用的服务级任务）；null 时不挂 rootfs 路由
     rootfsInstallService: me.rerere.rikkihub.data.workspace.WorkspaceRootfsInstallService? = null,
     remoteService: WorkspaceRemoteService? = null,
-    bookHistory: BookHistory? = null,
     envSetupService: me.rerere.rikkihub.data.workspace.WorkspaceEnvSetupService? = null,
     // 转为本地 / 同步回电脑 / 重新连接（App/Web 共用的服务级任务）；null 时不挂这些路由
     localConversion: me.rerere.rikkihub.data.workspace.WorkspaceLocalConversion? = null,
@@ -449,7 +441,6 @@ fun Route.workspaceRoutes(
             val codemodeMode = request.codemodeMode?.let { parseCodemodeModeStrict(it) } ?: CodemodeMode.OFF
             val codemodeApproval = request.codemodeApproval?.let { parseCodemodeApprovalStrict(it) }
                 ?: CodemodeApprovalPolicy.FOLLOW_TOOLS
-            val bookPromptLanguage = BookPromptLanguage.of(request.bookPromptLanguage.orEmpty())
             val workspace = try {
                 val remoteReq = request.remote
                 if (remoteReq != null) {
@@ -461,7 +452,6 @@ fun Route.workspaceRoutes(
                         mode = mode,
                         draft = draft,
                         secret = requiredSecret,
-                        bookPromptLanguage = bookPromptLanguage,
                         codemodeMode = codemodeMode,
                         codemodeApproval = codemodeApproval,
                     )
@@ -469,7 +459,6 @@ fun Route.workspaceRoutes(
                     workspaceRepository.create(
                         name = request.name.orEmpty(),
                         mode = mode,
-                        bookPromptLanguage = bookPromptLanguage,
                         codemodeMode = codemodeMode,
                         codemodeApproval = codemodeApproval,
                     )
@@ -517,7 +506,6 @@ fun Route.workspaceRoutes(
                 targetMode = nextMode,
                 targetCodemodeMode = nextCodemode,
                 runtimeGate = workspaceRepository.runtimeGate,
-                bookHistory = bookHistory,
             )
             call.respond(preflight)
         }
@@ -558,7 +546,6 @@ fun Route.workspaceRoutes(
                             targetMode = nextMode,
                             targetCodemodeMode = nextCodemodeMode,
                             runtimeGate = workspaceRepository.runtimeGate,
-                            bookHistory = bookHistory,
                         )
                         if (leavingFreehand && (patch.expectedMode == null || patch.expectedUpdatedAt == null) ||
                             patch.expectedMode != null && patch.expectedMode != workspace.mode ||
@@ -570,6 +557,24 @@ fun Route.workspaceRoutes(
                         if (checkImpact && preflight.requiresConfirmation && patch.confirmModeChange != true) {
                             throw ModeChangeConfirmationRequiredException(preflight)
                         }
+                    }
+                    fun mergeTools(field: String, saved: String, edits: Map<String, Boolean>, approval: Boolean): String {
+                        val submitted = body[field] as? JsonObject ?: return saved
+                        if ("str_replace_editor" !in submitted) return WorkspaceToolEnablement.mergedJson(saved, edits)
+                        val current = WorkspaceToolEnablement.parse(saved, invalidValue = approval)
+                        val inherited = if (workspace.previousMode == "HARNESS_MINIMAL") {
+                            val old = JsonInstant.parseToJsonElement(checkNotNull(workspace.previousWorkspaceConfig)).jsonObject
+                            val raw = old[if (approval) "approvals" else "enablement"]?.jsonPrimitive?.contentOrNull
+                            runCatching { JsonInstant.parseToJsonElement(requireNotNull(raw)).jsonObject }.getOrNull()
+                        } else null
+                        val patch = edits.filter { (id, setting) ->
+                            val fromEditor = id !in submitted && id in setOf("workspace_read_file", "workspace_write_file", "workspace_edit_file")
+                            val fromOriginalSwitch = inherited != null &&
+                                (id !in inherited || inherited[id] == JsonPrimitive(!approval)) &&
+                                inherited["str_replace_editor"] == JsonPrimitive(approval)
+                            !fromEditor || setting == approval || current[id] != approval || fromOriginalSwitch
+                        }
+                        return WorkspaceToolEnablement.mergedJson(saved, patch)
                     }
                     workspace.withMode(nextMode).copy(
                         name = if (patch.hasName) {
@@ -598,21 +603,15 @@ fun Route.workspaceRoutes(
                         exposeSkills = patch.exposedMounts["/skills"] ?: workspace.exposeSkills,
                         exposeToolOutputs = patch.exposedMounts["/tool_outputs"]
                             ?: workspace.exposeToolOutputs,
-                        toolApprovals = if (patch.toolApprovals.isNotEmpty()) {
-                            JsonInstant.encodeToString(
-                                workspace.toolApprovalOverrides() + patch.toolApprovals
-                            )
-                        } else {
-                            workspace.toolApprovals
-                        },
+                        toolApprovals = if (patch.toolApprovals.isEmpty()) workspace.toolApprovals
+                            else mergeTools("toolApprovals", workspace.toolApprovals, patch.toolApprovals, approval = true),
                         toolEnablement = when {
-                            patch.resetToolEnablement -> WorkspaceToolEnablement.validatedJson(emptyMap())
-                            patch.hasToolEnablement -> WorkspaceToolEnablement.mergedJson(
-                                workspace.toolEnablement, patch.toolEnablement
+                            patch.resetToolEnablement -> WorkspaceToolEnablement.validatedJson(emptyMap(), workspace.toolEnablement)
+                            patch.hasToolEnablement -> mergeTools(
+                                "toolEnablement", workspace.toolEnablement, patch.toolEnablement, approval = false,
                             )
                             else -> workspace.toolEnablement
                         },
-                        bookPromptLanguage = patch.bookPromptLanguage?.id ?: workspace.bookPromptLanguage,
                         codemodeMode = nextCodemodeMode.id,
                         codemodeApproval = nextCodemodeApproval.id,
                     ).also { next ->
@@ -645,7 +644,6 @@ fun Route.workspaceRoutes(
         delete("/{id}") {
             val id = call.parameters["id"] ?: throw BadRequestException("Missing workspace id")
             terminalManager.closeWorkspace(id)
-            persistentBashSessionManager.closeWorkspace(id)
             val deleted = workspaceRepository.delete(id)
             if (!deleted) throw NotFoundException("Workspace not found")
             call.respond(HttpStatusCode.NoContent)
@@ -892,14 +890,11 @@ fun Route.workspaceRoutes(
             val entries = workspaceFileApiOperation {
                 workspaceRepository.listFiles(id, area, path)
             }
-            val visibleEntries = if (workspace.bookMode && area == WorkspaceStorageArea.FILES && path.isBlank()) {
-                entries.filterNot { it.name == BookStore.BOOK_DIR }
-            } else entries
             call.respond(
                 WorkspaceFileListResponse(
                     area = area.name,
                     path = path,
-                    entries = visibleEntries.map { it.toDto() },
+                    entries = entries.map { it.toDto() },
                 )
             )
         }
@@ -953,12 +948,9 @@ fun Route.workspaceRoutes(
             val request = readWorkspaceFileWriteRequest(call)
             val entry = workspaceFileApiOperation {
                 if (request.expectedRevision != null) {
-                    // 带版本号的保存是用户在网页编辑器里写的：段落锁跟着走（整章锁仍然挡住）
-                    val saved = withContext(BookHistory.sourceElement(HistorySource.Manual)) {
-                        workspaceRepository.writeTextWithRevision(
-                            id, path, request.content, request.expectedRevision, area, call.request.queryParameters["runtimeKey"],
-                        )
-                    }
+                    val saved = workspaceRepository.writeTextWithRevision(
+                        id, path, request.content, request.expectedRevision, area, call.request.queryParameters["runtimeKey"],
+                    )
                     saved.entry.toDto().copy(revision = saved.revision)
                 } else {
                     if (area == WorkspaceStorageArea.LINUX) throw BadRequestException("Missing file revision")
@@ -973,7 +965,7 @@ fun Route.workspaceRoutes(
             val id = call.parameters["id"] ?: throw BadRequestException("Missing workspace id")
             requireWorkspace(workspaceRepository, id)
             val area = parseArea(call.request.queryParameters["area"])
-            val path = call.request.queryParameters["path"]?.trim().orEmpty()
+            val path = call.request.queryParameters["path"].orEmpty()
             if (path.isBlank()) throw BadRequestException("Missing file path")
             // 先校验存在且为文件再写响应头, 否则错误只会在 body 输出流里才暴露
             workspaceFileApiOperation {
@@ -1370,7 +1362,7 @@ fun Route.workspaceRoutes(
             val id = call.parameters["id"] ?: throw BadRequestException("Missing workspace id")
             requireWorkspace(workspaceRepository, id)
             val request = call.receive<ExtractWorkspaceArchiveRequest>()
-            val path = request.path.trim()
+            val path = request.path
             if (path.isBlank()) throw BadRequestException("Missing path")
             val result = workspaceFileApiOperation {
                 workspaceRepository.extractArchive(
@@ -1390,14 +1382,13 @@ fun Route.workspaceRoutes(
             if (area == WorkspaceStorageArea.LINUX && !workspace.shellReady) {
                 throw BadRequestException("Linux environment is not installed")
             }
-            val path = call.request.queryParameters["path"]?.trim().orEmpty()
+            val path = call.request.queryParameters["path"].orEmpty()
             if (path.isBlank()) throw BadRequestException("Missing file path")
             val recursive = call.request.queryParameters["recursive"]?.toBooleanStrictOrNull() ?: false
             val lockKey = if (area == WorkspaceStorageArea.LINUX) workspaceRepository.runtimeKeyOf(workspace) else id
             val deleted = fileOpLocks.withLock(lockKey, area.name) {
                 try {
-                    // 网页端删了锁定的章节：连锁进回收站，并在 App 里留一条提醒
-                    withContext(foreignDelete) { workspaceRepository.deleteFile(id, area, path, recursive) }
+                    workspaceRepository.deleteFile(id, area, path, recursive)
                 } catch (error: CancellationException) {
                     throw error
                 } catch (error: Throwable) {
@@ -1431,7 +1422,7 @@ fun Route.workspaceRoutes(
                 try {
                     // 模块层先把全部选中项验完 (存在/越界/根/符号链接) 再动手,
                     // 任一无效则一项都不删, 直接 400
-                    withContext(foreignDelete) { workspaceRepository.deleteFiles(id, area, paths) }
+                    workspaceRepository.deleteFiles(id, area, paths)
                 } catch (error: CancellationException) {
                     throw error
                 } catch (error: IllegalArgumentException) {
@@ -1727,9 +1718,11 @@ private class ModeChangeConfirmationRequiredException(
     val stale: Boolean = false,
 ) : RuntimeException("Mode change requires confirmation")
 
-internal fun parseWorkspaceModeStrict(raw: String): WorkspaceMode =
-    WorkspaceMode.entries.firstOrNull { it.id == raw }
-        ?: throw BadRequestException("mode must be normal, book, harness_minimal, or freehand")
+internal fun parseWorkspaceModeStrict(raw: String): WorkspaceMode = when (raw) {
+    "normal", "book", "harness_minimal", "minimal" -> WorkspaceMode.NORMAL
+    "freehand" -> WorkspaceMode.FREEHAND
+    else -> throw BadRequestException("mode must be normal or freehand")
+}
 
 internal fun parseCodemodeModeStrict(raw: String): CodemodeMode =
     CodemodeMode.entries.firstOrNull { it.id == raw }
@@ -1753,23 +1746,16 @@ private fun explicitWorkspaceMode(
     harnessMinimal: Boolean?,
     freehand: Boolean?,
 ): WorkspaceMode? {
-    if (bookMode == true && harnessMinimal == true) {
-        throw BadRequestException("A harness workspace cannot be a book workspace")
-    }
-    if (freehand == true && (bookMode == true || harnessMinimal == true)) {
-        throw BadRequestException("Freehand cannot be combined with book or harness_minimal")
-    }
-    if (mode != null) {
-        if (bookMode != null && bookMode != (mode == WorkspaceMode.BOOK) ||
-            harnessMinimal != null && harnessMinimal != (mode == WorkspaceMode.HARNESS_MINIMAL) ||
-            freehand != null && freehand != (mode == WorkspaceMode.FREEHAND)
-        ) throw BadRequestException("Conflicting workspace mode fields")
-        return mode
-    }
+    val retired = bookMode == true || harnessMinimal == true
+    if (freehand == true && retired || mode != null && (
+        freehand != null && freehand != (mode == WorkspaceMode.FREEHAND) ||
+            retired && mode == WorkspaceMode.FREEHAND
+        )
+    ) throw BadRequestException("Conflicting workspace mode fields")
     return when {
-        bookMode == true -> WorkspaceMode.BOOK
-        harnessMinimal == true -> WorkspaceMode.HARNESS_MINIMAL
+        mode != null -> mode
         freehand == true -> WorkspaceMode.FREEHAND
+        retired -> WorkspaceMode.NORMAL
         else -> null
     }
 }
@@ -1782,15 +1768,7 @@ internal fun resolveTargetWorkspaceMode(
     freehand: Boolean? = null,
 ): WorkspaceMode {
     explicitWorkspaceMode(mode, bookMode, harnessMinimal, freehand)?.let { return it }
-    if (current.hasConflictingModeFlags) throw BadRequestException("Choose one workspace mode to repair conflicting flags")
-    // A legacy editor can only clear the mode it knows about.
-    val cleared = when (current.mode) {
-        WorkspaceMode.BOOK -> bookMode == false
-        WorkspaceMode.HARNESS_MINIMAL -> harnessMinimal == false
-        WorkspaceMode.FREEHAND -> freehand == false
-        WorkspaceMode.NORMAL -> false
-    }
-    return if (cleared) WorkspaceMode.NORMAL else current.mode
+    return if (freehand == false) WorkspaceMode.NORMAL else current.mode
 }
 
 internal suspend fun evaluateModeChangePreflight(
@@ -1799,27 +1777,19 @@ internal suspend fun evaluateModeChangePreflight(
     targetMode: WorkspaceMode,
     targetCodemodeMode: CodemodeMode,
     runtimeGate: WorkspaceRuntimeGate,
-    bookHistory: BookHistory?,
 ): WorkspaceModeChangePreflightResponse {
-    val isStructuralModeChange = targetMode != current.mode || current.hasConflictingModeFlags
+    val isStructuralModeChange = targetMode != current.mode
     val isCodemodeDisabling = current.effectiveCodemodeMode != CodemodeMode.OFF && targetCodemodeMode == CodemodeMode.OFF
-    val isLeavingBook = current.bookMode && targetMode != WorkspaceMode.BOOK
     val hasActiveModel = (isStructuralModeChange || isCodemodeDisabling) &&
         runtimeGate.hasActiveModelExecution(workspaceId)
     val hasActiveCli = isStructuralModeChange && runtimeGate.hasActiveCliGeneration(workspaceId)
-    val hasBookLocks = isLeavingBook &&
-        bookHistory != null &&
-        bookHistory.isBook(workspaceId) &&
-        (bookHistory.locks(workspaceId).isNotEmpty() || bookHistory.notices(workspaceId).isNotEmpty())
     val reasons = buildList {
         if (hasActiveModel) add("active_model_execution")
         if (hasActiveCli) add("active_cli_generation")
-        if (hasBookLocks) add("book_locks")
     }
     return WorkspaceModeChangePreflightResponse(
         hasActiveModelExecution = hasActiveModel,
         hasActiveCliGeneration = hasActiveCli,
-        hasBookLocks = hasBookLocks,
         requiresConfirmation = reasons.isNotEmpty(),
         reasons = reasons,
         currentMode = current.mode.id,
@@ -1859,7 +1829,6 @@ internal data class WorkspaceUpdatePatch(
     val expectedUpdatedAt: Long? = null,
     val expectedPolicyEpoch: Long? = null,
     // null = 不变
-    val bookPromptLanguage: BookPromptLanguage? = null,
     // null = 不变
     val codemodeMode: CodemodeMode? = null,
     // null = 不变
@@ -1952,55 +1921,39 @@ internal fun parseWorkspaceUpdate(body: JsonObject): WorkspaceUpdatePatch {
     val exposedMounts = EXPOSED_MOUNT_FIELD_TARGETS.mapNotNull { (field, target) ->
         parseRequiredBoolean(body, field)?.let { target to it }
     }.toMap()
-    val toolApprovals = mutableMapOf<String, Boolean>()
-    if ("toolApprovals" in body) {
-        val raw = body["toolApprovals"] as? JsonObject
-            ?: throw BadRequestException("toolApprovals must be an object")
-        raw.forEach { (toolName, value) ->
-            if (toolName !in WorkspaceToolDefaultApprovals) {
-                throw BadRequestException("Unknown workspace tool: $toolName")
-            }
-            val needsApproval = (value as? JsonPrimitive)?.booleanOrNull
-                ?: throw BadRequestException("toolApprovals.$toolName must be a boolean")
-            toolApprovals[toolName] = needsApproval
+    val commandMode = (body["mode"] ?: body["expectedMode"]) as? JsonPrimitive
+    val legacyCommand = commandMode?.content in setOf("minimal", "harness_minimal") ||
+        body["harnessMinimal"] == JsonPrimitive(true)
+    fun toolPatch(field: String): Map<String, Boolean> {
+        val input = body[field] ?: return emptyMap()
+        val raw = input as? JsonObject ?: throw BadRequestException("$field must be an object")
+        val supported = raw.filterKeys { it in WorkspaceToolEnablement.configurableIds || it == "str_replace_editor" }
+        if (raw.isNotEmpty() && supported.isEmpty() && raw.keys.none { it in setOf("book_read", "book_update", "book_contents", "book_search") }) {
+            throw BadRequestException("Unknown workspace tool")
         }
+        val result = supported.mapValuesTo(mutableMapOf()) { (key, value) ->
+            (value as? JsonPrimitive)?.takeUnless { it.isString }?.booleanOrNull
+                ?: throw BadRequestException("$field.$key must be a boolean")
+        }
+        // A legacy editor switch fills missing actions. The caller's specific choices take precedence.
+        result.remove("str_replace_editor")?.let { editor ->
+            for (id in listOf("workspace_read_file", "workspace_write_file", "workspace_edit_file")) {
+                result.putIfAbsent(id, editor)
+            }
+        }
+        if (legacyCommand) result.remove("bash")?.let { result.putIfAbsent("workspace_shell", it) }
+        return result
     }
+    val toolApprovals = toolPatch("toolApprovals")
     val hasToolEnablement = "toolEnablement" in body
-    val toolEnablement = mutableMapOf<String, Boolean>()
-    if (hasToolEnablement) {
-        val raw = body["toolEnablement"] as? JsonObject
-            ?: throw BadRequestException("toolEnablement must be an object")
-        raw.forEach { (toolId, value) ->
-            if (toolId !in WorkspaceToolEnablement.configurableIds) {
-                throw BadRequestException("Unknown workspace tool id: $toolId")
-            }
-            // 严格字面 boolean: 不接受字符串 "true"/数字 1/null/嵌套对象
-            val prim = value as? JsonPrimitive
-                ?: throw BadRequestException("toolEnablement.$toolId must be a boolean")
-            if (prim.isString) {
-                throw BadRequestException("toolEnablement.$toolId must be a boolean")
-            }
-            toolEnablement[toolId] = when (prim.content) {
-                "true" -> true
-                "false" -> false
-                else -> throw BadRequestException("toolEnablement.$toolId must be a boolean")
-            }
-        }
-    }
+    val toolEnablement = toolPatch("toolEnablement")
     val resetToolEnablement = parseRequiredBoolean(body, "resetToolEnablement") ?: false
     if (resetToolEnablement && hasToolEnablement) {
         throw BadRequestException("resetToolEnablement cannot be combined with toolEnablement")
     }
-    val bookPromptLanguage = if ("bookPromptLanguage" in body) {
-        val raw = (body["bookPromptLanguage"] as? JsonPrimitive)?.contentOrNull
-        BookPromptLanguage.entries.firstOrNull { it.id == raw }
-            ?: throw BadRequestException("bookPromptLanguage must be zh or en")
-    } else {
-        null
-    }
     val mode = if ("mode" in body) {
         val raw = (body["mode"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
-            ?: throw BadRequestException("mode must be normal, book, harness_minimal, or freehand")
+            ?: throw BadRequestException("mode must be normal or freehand")
         parseWorkspaceModeStrict(raw)
     } else {
         null
@@ -2059,7 +2012,6 @@ internal fun parseWorkspaceUpdate(body: JsonObject): WorkspaceUpdatePatch {
         expectedMode = expectedMode,
         expectedUpdatedAt = expectedLong("expectedUpdatedAt"),
         expectedPolicyEpoch = expectedLong("expectedPolicyEpoch"),
-        bookPromptLanguage = bookPromptLanguage,
         codemodeMode = codemodeMode,
         codemodeApproval = codemodeApproval,
         confirmModeChange = confirmModeChange,
@@ -2122,7 +2074,6 @@ internal fun validateTransferPaths(paths: List<String>): List<String> {
 }
 
 /** 网页端的删除：锁定的章节连锁进回收站，并留一条“网页端删除了锁定的章节”提醒。 */
-private val foreignDelete get() = BookHistory.lockElement(me.rerere.rikkihub.data.book.history.BookLockContext(foreign = true))
 
 private fun parseRemoteUpsert(request: WorkspaceRemoteUpsertRequest): Pair<WorkspaceRemoteDraft, SshSecret?> {
     val authType = SshAuthType.parse(request.authType)

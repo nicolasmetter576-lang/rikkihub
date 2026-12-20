@@ -90,25 +90,21 @@ fun builtinToolPlaceholders(
     )
 }
 
-/** [promptLanguage]: book workspaces take description and system prompt from that language's variant; the name is shared. */
 fun Tool.applyBuiltinOverride(
     overrides: Map<String, ToolOverride>,
     placeholders: Map<String, String> = emptyMap(),
-    promptLanguage: BookPromptLanguage? = null,
     defaultDescriptionOverride: ((String) -> String?)? = null,
     remoteEnabled: Boolean = false,
     allowRealAbsolutePath: Boolean = false,
     texts: PromptTexts = PromptTexts.ORIGINAL_EN,
 ): Tool {
     val base = BuiltinToolCatalog[name] ?: return this
-    val spec = promptLanguage?.let { BookToolPrompts.variant(it, base.id) } ?: base
+    val spec = base
     val override = overrides[spec.id]
     val resolvedName = base.resolvedName(overrides)
     // 用户覆写和远程说明钩子的文字照旧走 interpolateToolText；默认文字来自当前模板，一遍渲染完。
     val customDescription = override?.description?.takeIf { it.isNotBlank() } ?: defaultDescriptionOverride?.invoke(base.id)
-    // 作品模式按工作区语言取 book_zh / book_en 前缀的键；英文作品工具用基础规格，没有变体规格，但同样有 book_en 键。
-    val textId = if (promptLanguage != null && base.category != BuiltinToolCategory.COLLABORATION)
-        BookToolPrompts.variantId(promptLanguage, base.id) else spec.id
+    val textId = spec.id
     val descriptionKey = "tool.$textId.description"
     val resolvedDescription = when {
         customDescription != null -> interpolateToolText(customDescription, placeholders)
@@ -120,23 +116,11 @@ fun Tool.applyBuiltinOverride(
     val originalSystemPrompt = systemPrompt
     val customPrompt = override?.systemPrompt
     val systemPromptKey = "tool.$textId.system_prompt"
-    val originalParameters = parameters
     return copy(
         name = resolvedName,
         description = if (specialistDirectory && description.isNotBlank() && description != spec.defaultDescription) {
             "$resolvedDescription\n$description"
         } else resolvedDescription,
-        parameters = if (promptLanguage == null || base.category == BuiltinToolCategory.COLLABORATION) originalParameters else {
-            {
-                BookToolPrompts.describeParameters(
-                    language = promptLanguage,
-                    toolId = base.id,
-                    schema = originalParameters(),
-                    remoteEnabled = remoteEnabled,
-                    allowRealAbsolutePath = allowRealAbsolutePath,
-                )
-            }
-        },
         systemPrompt = { model, messages ->
             // 工具自己给出了系统提示（默认文字）才换成模板里的；工具自己不给的（例如 subagent）保持不发。
             val own = originalSystemPrompt(model, messages)
@@ -185,7 +169,6 @@ internal fun collaborationSystemPrompt(
 fun Iterable<Tool>.applyBuiltinOverrides(
     overrides: Map<String, ToolOverride>,
     placeholders: Map<String, String> = emptyMap(),
-    promptLanguage: BookPromptLanguage? = null,
     defaultDescriptionOverride: ((String) -> String?)? = null,
     remoteEnabled: Boolean = false,
     allowRealAbsolutePath: Boolean = false,
@@ -195,7 +178,6 @@ fun Iterable<Tool>.applyBuiltinOverrides(
         overrides = overrides,
         placeholders = placeholders,
         texts = texts,
-        promptLanguage = promptLanguage,
         defaultDescriptionOverride = defaultDescriptionOverride,
         remoteEnabled = remoteEnabled,
         allowRealAbsolutePath = allowRealAbsolutePath,
@@ -207,6 +189,7 @@ fun resolveBuiltinToolId(
     overrides: Map<String, ToolOverride> = emptyMap(),
 ): String {
     if (overrides.isEmpty() || BuiltinToolCatalog[name]?.resolvedName(overrides) == name) return name
+    WorkspaceToolEnablement.discoveryIds.firstOrNull { BuiltinToolCatalog.require(it).resolvedName(overrides) == name }?.let { return it }
     return overrides.entries.firstOrNull { (key, value) ->
         val alias = value.name?.trim() ?: return@firstOrNull false
         (alias == name || CreatorToolNamespace.isCreatorWireName(alias)) && BuiltinToolCatalog[key]?.resolvedName(overrides) == name

@@ -1,7 +1,7 @@
 import type { StateCreator } from "zustand";
 
 import type { AppStoreState, ChatInputSlice, Draft } from "~/stores/slices/types";
-import type { UIMessagePart } from "~/types";
+import type { ConversationDto, UIMessagePart } from "~/types";
 
 const EMPTY_DRAFT: Draft = {
   text: "",
@@ -10,6 +10,16 @@ const EMPTY_DRAFT: Draft = {
   lorebookIds: [],
   diceIds: [],
 };
+
+// A new reply extends the active path. Only choosing another message changes this key.
+export function selectedBranch(conversation: ConversationDto) {
+  return conversation.messages.map(node => node.selectIndex > 0
+    ? `${node.id}/${node.messages[node.selectIndex].id};` : "").join("");
+}
+
+export function conversationDraftKey(conversation: ConversationDto, branch = selectedBranch(conversation)) {
+  return [conversation.id, conversation.assistantId, conversation.generation ?? 0, branch].join("/");
+}
 
 function getDraft(drafts: Record<string, Draft>, conversationId: string): Draft {
   return drafts[conversationId] ?? EMPTY_DRAFT;
@@ -20,6 +30,9 @@ export const createChatInputSlice: StateCreator<AppStoreState, [], [], ChatInput
   get,
 ) => ({
   drafts: {},
+  draftsReady: typeof indexedDB === "undefined",
+  editors: {},
+  draftPositions: {},
   homeDraftKeys: {},
   firstSends: {},
   chatPath: "/",
@@ -103,12 +116,25 @@ export const createChatInputSlice: StateCreator<AppStoreState, [], [], ChatInput
       diceIds: draft?.diceIds ?? [],
     };
   },
+  moveDraft: (source, target, editor) => {
+    set(state => {
+      if (!state.drafts[source] || state.drafts[target] || state.editors[source] !== editor) return state;
+      const drafts = { ...state.drafts, [target]: state.drafts[source] };
+      delete drafts[source];
+      const draftPositions = { ...state.draftPositions };
+      if (draftPositions[source]) draftPositions[target] = draftPositions[source];
+      delete draftPositions[source];
+      return { drafts, draftPositions };
+    });
+  },
   clearDraft: (conversationId) => {
     set((state) => {
       if (!(conversationId in state.drafts)) return state;
       const nextDrafts = { ...state.drafts };
       delete nextDrafts[conversationId];
-      return { drafts: nextDrafts };
+      const draftPositions = { ...state.draftPositions };
+      delete draftPositions[conversationId];
+      return { drafts: nextDrafts, draftPositions };
     });
   },
   finishDraftSubmission: (sourceKey, targetKey, submitted) => {
@@ -121,9 +147,18 @@ export const createChatInputSlice: StateCreator<AppStoreState, [], [], ChatInput
       // A new draft object means the user edited it, even if they typed the same text again.
       if (current !== submitted) {
         const parts = current.parts.filter((part) => !submitted.parts.includes(part));
-        if (current.text || parts.length) drafts[targetKey] = { text: current.text, parts };
+        const text = current.text !== submitted.text && current.text.startsWith(submitted.text)
+          ? current.text.slice(submitted.text.length) : current.text;
+        if (text || parts.length) drafts[targetKey] = { text, parts };
       }
-      return { drafts };
+      const draftPositions = { ...state.draftPositions };
+      const position = draftPositions[sourceKey];
+      delete draftPositions[sourceKey];
+      if (position && drafts[targetKey]) {
+        const removed = current.text.length - drafts[targetKey].text.length;
+        draftPositions[targetKey] = { ...position, start: Math.max(0, position.start - removed), end: Math.max(0, position.end - removed) };
+      }
+      return { drafts, draftPositions };
     });
   },
   isEmpty: (conversationId) => {

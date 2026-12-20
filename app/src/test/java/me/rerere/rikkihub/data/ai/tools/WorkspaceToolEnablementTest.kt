@@ -2,6 +2,7 @@ package me.rerere.rikkihub.data.ai.tools
 
 import me.rerere.rikkihub.data.db.entity.WorkspaceEntity
 import me.rerere.rikkihub.data.db.entity.WorkspaceMode
+import me.rerere.rikkihub.data.db.migrations.migrateWorkspaceTools
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -10,7 +11,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * tool_enablement 纯模型测试: 缺省启用 / 七稳定 ID / 损坏 fail-closed / 增量 merge.
+ * tool_enablement 纯模型测试: 缺省启用 / 稳定 ID / 损坏 fail-closed / 增量 merge.
  */
 class WorkspaceToolEnablementTest {
 
@@ -32,21 +33,9 @@ class WorkspaceToolEnablementTest {
             ),
             WorkspaceToolEnablement.normalIds.toSet(),
         )
-        assertEquals(
-            setOf("bash", "str_replace_editor", "subagent"),
-            WorkspaceToolEnablement.minimalIds.toSet(),
-        )
-        assertEquals(
-            setOf("book_contents", "book_read", "book_search", "book_update"),
-            WorkspaceToolEnablement.bookToolIds.toSet(),
-        )
-        assertEquals(11, WorkspaceToolEnablement.configurableIds.size)
+        assertEquals(listOf("bash"), WorkspaceToolEnablement.idsFor(WorkspaceMode.FREEHAND))
+        assertEquals(6, WorkspaceToolEnablement.configurableIds.size)
         assertEquals(WorkspaceToolEnablement.normalIds, WorkspaceToolEnablement.idsFor(WorkspaceMode.NORMAL))
-        assertEquals(WorkspaceToolEnablement.minimalIds, WorkspaceToolEnablement.idsFor(WorkspaceMode.HARNESS_MINIMAL))
-        assertEquals(
-            WorkspaceToolEnablement.bookToolIds + WorkspaceToolEnablement.normalIds,
-            WorkspaceToolEnablement.idsFor(WorkspaceMode.BOOK),
-        )
     }
 
     @Test
@@ -105,19 +94,51 @@ class WorkspaceToolEnablementTest {
         assertNull(WorkspaceToolEnablement.tryParse("true"))
         assertNull(WorkspaceToolEnablement.tryParse("[]"))
         assertFalse(entity("[true]").isToolEnabled("bash"))
-        // 未知键 (含范围外工具如 search_web/memory_tool)
-        assertNull(WorkspaceToolEnablement.tryParse("""{"search_web":false}"""))
-        assertFalse(entity("""{"search_web":false}""").isToolEnabled("bash"))
-        assertFalse(entity("""{"search_web":false}""").isToolEnabled("subagent"))
-        // 非 boolean 值
-        assertNull(WorkspaceToolEnablement.tryParse("""{"bash":1}"""))
-        assertNull(WorkspaceToolEnablement.tryParse("""{"bash":"false"}"""))
-        assertNull(WorkspaceToolEnablement.tryParse("""{"bash":null}"""))
-        assertFalse(entity("""{"bash":null}""").isToolEnabled("bash"))
-        // 严格解析路径对损坏输入抛错而不是静默放行
-        assertThrows(IllegalArgumentException::class.java) {
-            entity("""{"bash":null}""").toolEnablementOverrides()
+    }
+
+    @Test
+    fun foreignAndMalformedValuesDoNotInvalidateNeighbors() {
+        val raw = """{"search_web":{"extra":1},"bash":"true","workspace_write_file":true,"subagent":false}"""
+        val updated = WorkspaceToolEnablement.mergedJson(raw, mapOf("workspace_shell" to false))
+        assertTrue(updated.contains(""""search_web":{"extra":1}"""))
+        val stored = entity(updated).copy(toolApprovals = raw)
+        assertFalse(stored.isToolEnabled("bash"))
+        assertTrue(stored.isToolEnabled("workspace_write_file"))
+        assertFalse(stored.isToolEnabled("subagent"))
+        assertFalse(stored.isToolEnabled("workspace_shell"))
+        assertFalse(stored.isToolEnabled("search_web"))
+        assertEquals(true, stored.toolApprovalOverrides()["bash"])
+        assertEquals(false, stored.toolApprovalOverrides()["subagent"])
+        for (value in listOf("1", "null", "[]", "{}")) {
+            assertEquals(mapOf("bash" to false), WorkspaceToolEnablement.parse("""{"bash":$value}"""))
         }
+    }
+
+    @Test
+    fun retiredEditorAndCommandMergeOnlyForTheirOriginalMode() {
+        val overrides = """{"str_replace_editor":true,"workspace_write_file":false,"bash":false,"workspace_shell":true,"book_update":true,"extra":[1]}"""
+        fun migrate(raw: String, approvals: Boolean = false) =
+            migrateWorkspaceTools(raw, minimal = true, approval = approvals)
+        val enabled = migrate(overrides)
+        assertEquals(
+            mapOf("workspace_read_file" to true, "workspace_write_file" to false,
+                "workspace_edit_file" to true, "workspace_shell" to false),
+            WorkspaceToolEnablement.parse(enabled),
+        )
+        assertTrue(enabled.contains(""""extra":[1]"""))
+        assertFalse(enabled.contains("book_update"))
+        assertEquals(enabled, migrate(enabled))
+        assertTrue(WorkspaceToolEnablement.parse(migrate(overrides, approvals = true)).values.all { it })
+        val malformed = """{"str_replace_editor":"false","bash":true,"workspace_shell":0}"""
+        assertTrue(WorkspaceToolEnablement.parse(migrate(malformed)).values.none { it })
+        assertTrue(WorkspaceToolEnablement.parse(migrate(malformed, approvals = true)).values.all { it })
+        val freehand = """{"bash":false,"workspace_shell":true}"""
+        assertEquals(freehand, migrateWorkspaceTools(freehand, minimal = false, approval = false))
+        assertEquals("{}", migrate("{}"))
+        assertEquals("{broken", migrate("{broken"))
+        assertEquals("{broken", migrateWorkspaceTools("{broken", minimal = true, approval = true, conflict = true))
+        val disabled = migrateWorkspaceTools("{broken", minimal = true, approval = false, conflict = true)
+        assertEquals(WorkspaceToolEnablement.configurableIds.associateWith { false }, WorkspaceToolEnablement.parse(disabled))
     }
 
     @Test
@@ -144,6 +165,13 @@ class WorkspaceToolEnablementTest {
         assertThrows(IllegalArgumentException::class.java) {
             WorkspaceToolEnablement.mergedJson("{broken", mapOf("bash" to false))
         }
+    }
+
+    @Test
+    fun resetOnlyReplacesTheRecognizedSwitches() {
+        val raw = """{"workspace_read_file":false,"extra":{"theme":"blue"},"bash":"bad"}"""
+        assertEquals("""{"extra":{"theme":"blue"}}""", WorkspaceToolEnablement.validatedJson(emptyMap(), raw))
+        assertEquals("{}", WorkspaceToolEnablement.validatedJson(emptyMap(), "{broken"))
     }
 
     @Test

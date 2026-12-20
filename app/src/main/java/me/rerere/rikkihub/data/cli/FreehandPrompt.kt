@@ -59,13 +59,14 @@ internal class FreehandPrompt(
 
     private fun valid(id: String?) = !stopped && owner.isActive && sessionId == id && active?.invoke() == true
 
-    suspend fun write(id: String?, send: () -> Unit) {
+    suspend fun write(id: String?, beforeOutput: (suspend () -> Unit)? = null, send: () -> Unit) {
         synchronized(this) {
             check(valid(id) && !claimed) { FREEHAND_CHECK_FAILED }
             claimed = true
         }
         try {
             check(current()) { FREEHAND_CHECK_FAILED }
+            beforeOutput?.invoke()
             synchronized(this) {
                 check(valid(id)) { FREEHAND_CHECK_FAILED }
                 sent = true
@@ -75,6 +76,14 @@ internal class FreehandPrompt(
             revoke()
             throw failure
         }
+    }
+
+    @Synchronized
+    fun nextPart(id: String) {
+        check(valid(id) && claimed && sent && invoked) { FREEHAND_CHECK_FAILED }
+        claimed = false
+        sent = false
+        invoked = false
     }
 
     @Synchronized

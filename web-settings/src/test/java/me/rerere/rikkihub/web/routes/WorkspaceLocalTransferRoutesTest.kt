@@ -25,7 +25,6 @@ import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
-import me.rerere.rikkihub.data.ai.tools.WorkspacePersistentBashSessionManager
 import me.rerere.rikkihub.data.workspace.LocalConversionRig
 import me.rerere.rikkihub.data.workspace.WorkspaceTransferState
 import me.rerere.rikkihub.utils.JsonInstant
@@ -76,7 +75,6 @@ class WorkspaceLocalTransferRoutesTest {
                     workspaceRoutes(
                         rig.repository,
                         WebWorkspaceTerminalManager(testContext, rig.repository),
-                        WorkspacePersistentBashSessionManager(testContext, rig.repository, rig.backend),
                         rig.settingsStore,
                         localConversion = rig.conversion,
                     )

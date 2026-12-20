@@ -38,6 +38,9 @@ export interface WorkTask {
   resultId: string | null;
   draftId: string | null;
   actions: WorkAction[];
+  deferred?: boolean;
+  questionTarget?: string | null;
+  recoveryEvidence?: string | null;
 }
 
 export interface WorkVersion {
@@ -80,7 +83,26 @@ export function retryLabel(task: WorkTask, diagnosis?: WorkDiagnosis | null) {
   }
 }
 
+export type Resolution = "HOLD" | "SKIP" | "ALREADY_DONE" | "REPEAT";
+
+export interface WorkReview {
+  key: string;
+  issues: { id: string; attempt: number; name: string; code: string | null; at: number; contact: boolean;
+    target: string | null; preview: string | null; canRepeat: boolean; received?: boolean;
+    stableId?: string | null; missingRequest?: boolean; kind?: WorkDetail["deliveries"][number]["kind"] | null }[];
+  request?: string | null;
+  excerpts?: Record<string, string>;
+  draftBytes?: number | null;
+  reason?: "CHAT" | "BRANCH" | "ROLE" | "DIRECTORY" | "MODEL" | "GRANT" | "HISTORY" | "LEGACY" | null;
+  saved: WorkVersion[];
+  newTask: boolean;
+  recordOnly?: boolean;
+  requireVersion?: boolean;
+  recipients: Record<string, string>;
+}
+
 export interface WorkDetail {
+  review?: WorkReview | null;
   diagnosis: WorkDiagnosis | null;
   files: WorkVersion[];
   attempts: {
@@ -102,7 +124,7 @@ export interface WorkDetail {
   }[];
 }
 
-export type WorkTab = "current" | "active" | "recovery" | "documents";
+export type WorkTab = "current" | "active" | "recovery" | "documents" | "questions";
 
 export function failedStage(event: Pick<WorkDetail["deliveries"][number], "stage" | "awakenedAt" | "receivedAt" | "sentAt">) {
   if (event.stage === "UNKNOWN") return "uncertain";
@@ -134,7 +156,7 @@ export function taskRows(tasks: WorkTask[]) {
 }
 
 export function recoveryKey(task: WorkTask) {
-  return [task.id, task.attempt, task.revision].join("/");
+  return [task.id, task.attempt, task.revision, task.recoveryEvidence].join("/");
 }
 
 export function currentMain(tasks: WorkTask[], id?: string) {
@@ -167,22 +189,47 @@ export async function readWorkVersion(id: string, signal: AbortSignal) {
 // Bind a hold to the task shown at pointer-down. A new reply may replace it before release.
 export function useStopPress(key: string | undefined, click: () => void, tree?: () => void) {
   const press = React.useRef<ReturnType<typeof createLongPress> | undefined>(undefined);
-  React.useEffect(() => () => press.current?.cancel(), [key]);
+  const leaf = React.useRef<{ key: string; x: number; y: number; click: () => void } | null>(null);
+  React.useLayoutEffect(() => () => {
+    press.current?.cancel();
+    leaf.current = null;
+  }, [key]);
   return {
     onPointerDown(event: React.PointerEvent<HTMLButtonElement>) {
       press.current?.cancel();
       press.current = undefined;
-      if (!tree || !key) return;
+      leaf.current = null;
+      if (!key || event.button !== 0) return;
       event.currentTarget.setPointerCapture(event.pointerId);
+      if (!tree) {
+        leaf.current = { key, x: event.clientX, y: event.clientY, click };
+        return;
+      }
       press.current = createLongPress(() => ({ onClick: click, onLongPress: tree }));
       press.current.down(event);
     },
-    onPointerMove: (event: React.PointerEvent) => press.current?.move(event),
-    onPointerUp: () => press.current?.up(),
-    onPointerCancel: () => press.current?.cancel(),
-    onLostPointerCapture: () => press.current?.cancel(),
+    onPointerMove(event: React.PointerEvent) {
+      if (!key || !leaf.current && !press.current) return;
+      const box = event.currentTarget.getBoundingClientRect();
+      if (event.clientX < box.left || event.clientX > box.right || event.clientY < box.top || event.clientY > box.bottom) {
+        press.current?.cancel();
+        leaf.current = null;
+        return;
+      }
+      press.current?.move(event);
+      const active = leaf.current;
+      if (active && Math.hypot(event.clientX - active.x, event.clientY - active.y) > 8) leaf.current = null;
+    },
+    onPointerUp() {
+      const active = leaf.current;
+      leaf.current = null;
+      if (active && active.key === key) active.click();
+      else press.current?.up();
+    },
+    onPointerCancel() { leaf.current = null; press.current?.cancel(); },
+    onLostPointerCapture() { leaf.current = null; press.current?.cancel(); },
     onClick(event: React.MouseEvent) {
-      if (!press.current || event.detail === 0) click();
+      if (!key || event.detail === 0) click();
     },
     onContextMenu(event: React.MouseEvent) {
       if (!tree || !key) return;
@@ -202,7 +249,7 @@ export function useWork(conversationId?: string) {
   const [pending, setPending] = React.useState(false);
   const inFlight = React.useRef(false);
   const [deferred, setDeferred] = React.useState(() => new Set<string>());
-  const instruction = React.useRef<{ task: string; text: string; id: string } | null>(null);
+  const observed = React.useRef(new Map<string, string>());
   const [selection, setChosen] = React.useState<WorkTask[]>([]);
   const refresh = React.useCallback(() => {
     void cache.invalidateQueries({ queryKey: ["work"] });
@@ -229,7 +276,7 @@ export function useWork(conversationId?: string) {
   const recovery = live.filter(task => task.status === "INTERRUPTED" || task.status === "UNKNOWN");
   const chosen = selection.filter(item => recovery.some(task =>
     task.actions.includes("RESUME") && recoveryKey(task) === recoveryKey(item)));
-  const here = live.filter(task => task.conversationId === conversationId);
+  const here = live.filter(task => task.conversationId === conversationId && !task.deferred);
   const main = currentMain(here, conversationId);
 
   const open = (view?: WorkTab) => {
@@ -238,13 +285,36 @@ export function useWork(conversationId?: string) {
     setPreview(undefined);
   };
 
+  const inspect = (task: WorkTask) => {
+    open(task.conversationId === conversationId ? "current" : "active");
+    setSelected(task);
+  };
+
   React.useEffect(() => {
-    if (!tab && recovery.some(task => task.resumeStatus !== "STOPPING" && !deferred.has(recoveryKey(task)))) setTab("recovery");
+    if (!tab && recovery.some(task => !task.deferred && task.resumeStatus !== "STOPPING" && !deferred.has(recoveryKey(task)))) setTab("recovery");
   }, [tab, recovery, deferred]);
 
   const close = () => {
     setChosen([]);
-    setDeferred(previous => new Set([...previous, ...recovery.map(recoveryKey)]));
+    if (tab === "recovery") {
+      const outstanding = recovery.filter(row => !row.deferred && row.resumeStatus !== "STOPPING");
+      setDeferred(previous => new Set([...previous, ...outstanding.map(recoveryKey)]));
+      for (const task of outstanding) {
+        const evidence = observed.current.get(task.id) ?? task.recoveryEvidence;
+        if (!evidence) continue;
+        void api.post("work/tasks/" + task.id + "/defer", {
+          attempt: task.attempt, revision: task.revision, evidence,
+        }, { retry: 0 }).then(() => cache.invalidateQueries({ queryKey: ["work"] }), () => {
+          toast.error(t("failed"));
+        }).finally(() => {
+          setDeferred(previous => {
+            const next = new Set(previous);
+            next.delete(recoveryKey(task));
+            return next;
+          });
+        });
+      }
+    }
     open();
   };
 
@@ -293,6 +363,7 @@ export function useWork(conversationId?: string) {
     const accepted = await execute(async () => {
       await api.post(`work/tasks/${task.id}/control`, {
         ...controlRequest(task, action, uuid(), tree),
+        ...(action === "RESUME" && task.recoveryEvidence && { evidence: task.recoveryEvidence }),
         ...(action === "RETRY" && diagnosis?.next === "REDIRECT" && { redirect: true }),
       },
         { retry: 0, timeout: false });
@@ -308,22 +379,30 @@ export function useWork(conversationId?: string) {
     for (const task of chosen) await control(task, "RESUME");
   };
 
-  const instruct = async (task: WorkTask, text: string) => execute(async () => {
-    if (instruction.current?.task !== task.id || instruction.current.text !== text) {
-      instruction.current = { task: task.id, text, id: uuid() };
-    }
-    await api.post(`work/tasks/${task.id}/instruct`, {
-      attempt: task.attempt, revision: task.revision, operationId: instruction.current.id, text,
+  const instruct = async (task: WorkTask, text: string, question: string | null, operationId: string) => execute(async () => {
+    await api.post("work/tasks/" + task.id + "/instruct", {
+      attempt: task.attempt, revision: task.revision, operationId, text,
+      action: question ? "REPLY" : "INSTRUCTION", question,
     }, { retry: 0, timeout: false });
-    instruction.current = null;
     toast.success(t("queued"));
   });
 
+  const resolve = (task: WorkTask, review: WorkReview, choices: Record<string, Resolution>,
+    operationId: string, version?: string, recipient?: string) => execute(async () => {
+    await api.post("work/tasks/" + task.id + "/resolve", {
+      attempt: task.attempt, revision: task.revision,
+      decision: { key: review.key, operationId, choices, newTask: review.newTask, version, recipient },
+    }, { retry: 0, timeout: false });
+    toast.success(t(review.recordOnly ? "resolved" : "queued"));
+  });
+
   return {
-    tab, open, close, selected, setSelected, focused, conversationId, tasks, main, here, live, recovery,
+    tab, open, close, inspect, resolve, observed, selected, setSelected, focused, conversationId, tasks, main, here, live, recovery,
     chosen, setChosen, resumeSelected, preview, setPreview, inspectTree, control, execute, pending, instruct, allowed, refresh,
     loading: history.isFetching, error: history.isError,
   };
 }
 
 export type WorkController = ReturnType<typeof useWork>;
+
+export const WorkContactContext = React.createContext<Pick<WorkController, "live" | "inspect" | "conversationId"> | null>(null);

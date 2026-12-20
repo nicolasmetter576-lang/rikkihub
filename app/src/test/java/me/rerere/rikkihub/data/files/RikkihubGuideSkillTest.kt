@@ -32,8 +32,8 @@ class RikkihubGuideSkillTest {
         "ko" to "values-ko-rKR", "ru" to "values-ru", "de" to "values-de",
     )
 
-    private fun strings(resDir: String): Map<String, String> {
-        val doc = DocumentBuilderFactory.newInstance().newDocumentBuilder().parse(File(root, "app/src/main/res/$resDir/strings.xml"))
+    private fun strings(resDir: String, file: String = "strings.xml"): Map<String, String> {
+        val doc = DocumentBuilderFactory.newInstance().newDocumentBuilder().parse(File(root, "app/src/main/res/$resDir/$file"))
         val nodes = doc.getElementsByTagName("string")
         return (0 until nodes.length).associate { i ->
             val element = nodes.item(i) as Element
@@ -130,6 +130,28 @@ class RikkihubGuideSkillTest {
             Regex("`Web › ([^`]+)`").findAll(text).forEach { match ->
                 match.groupValues[1].split(" › ").filterNot { it in web }
                     .forEach { failures += "${rel(file)}: `Web › ${match.groupValues[1]}` — “$it” is not in the web UI" }
+            }
+        }
+        assertEquals(emptyList<String>(), failures)
+    }
+
+    @Test
+    fun `recovery actions and collaborator access match the published labels in every language`() {
+        val labels = File(skillDir, "guide/collaboration-labels.md").readText()
+        val guide = File(skillDir, "guide/collaboration.md").readText()
+        val failures = mutableListOf<String>()
+        for ((language, directory) in locales) {
+            val local = strings(directory, "work.xml") + strings(directory, "specialist.xml") + strings(directory, "collaboration.xml")
+            for (key in listOf("work_review_open", "work_review_result", "work_review_skip",
+                "work_review_done", "work_review_hold", "work_review_wake", "work_recover_selected", "work_later",
+                "work_review_options", "work_review_save", "work_resume_main", "work_resume_request", "work_details_copy",
+                "collab_current_value", "collab_use_latest", "collab_use_draft",
+                "collab_inbox_expand", "collab_inbox_hold",
+                "external_access", "external_restore", "external_declared_read_only", "external_may_modify",
+                "external_undeclared", "external_asks", "external_without_prompt")) {
+                val label = local.getValue(key)
+                if ("| $label |" !in labels) failures += "$language: missing $key ($label)"
+                if (language == "zh" && label !in guide) failures += "collaboration.md: missing $label"
             }
         }
         assertEquals(emptyList<String>(), failures)

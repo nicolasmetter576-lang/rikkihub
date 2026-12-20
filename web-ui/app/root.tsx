@@ -8,6 +8,8 @@ import {
 } from "react-router";
 
 import { useEffect } from "react";
+import { toast } from "sonner";
+import { connectDraftStorage } from "~/stores/app-store";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { Route } from "./+types/root";
 import { collectLocalAttachmentUrls } from "@overlay/lib/draft-attachments";
@@ -62,6 +64,7 @@ function AppContent() {
     document.documentElement.lang = i18n.resolvedLanguage ?? i18n.language;
   }, [i18n.resolvedLanguage, i18n.language]);
   useSettingsSubscription();
+  useEffect(() => connectDraftStorage(() => toast.error(i18n.t("page:companion.storageFailed"))), [i18n]);
   return (
     <ThemeProvider defaultTheme="system">
       <DraftLeases />

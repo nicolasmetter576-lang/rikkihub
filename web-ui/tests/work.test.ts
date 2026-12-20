@@ -145,6 +145,27 @@ test("observing a waiting task leaves it untouched and shows only available acti
   assert.ok(!waiting.includes(en.work.actions.STOP_TREE));
   client.setQueryData(["work", "active"], [{ ...main, conversationId: "B", status: "SLEEPING" }]);
   assert.ok(!render().includes(en.work.actions.STOP));
+  client.setQueryData(["work", "active"], [
+    { ...main, status: "SLEEPING", waitIds: ["reader"], actions: ["STOP", "WAKE"] },
+    { ...main, id: "reader", label: "Reader", role: "companion", parentId: "parent", questionId: "q",
+      status: "SLEEPING", actions: ["PAUSE", "STOP"] },
+  ]);
+  const asking = render();
+  assert.ok(asking.includes("Reader") && asking.includes("Writer"));
+  assert.ok(!asking.includes(en.work.actions.WAKE));
+  client.setQueryData(["work", "active"], [
+    { ...main, status: "RUNNING", questionId: "q-main", actions: ["STOP"] },
+    { ...main, status: "SLEEPING", role: "companion", id: "reader", questionId: "q-reader", actions: ["STOP"] },
+  ]);
+  const several = render();
+  assert.ok(several.includes(en.work.openQuestions.replace("{{count}}", "2")));
+  assert.ok(!several.includes(en.work.actions.WAKE));
+  client.setQueryData(["work", "active"], [{ ...main, error: "WAITING_TOOL", actions: ["STOP", "PAUSE"] }]);
+  assert.ok(render().includes(en.work.awaitingApproval));
+  client.setQueryData(["work", "active"], [{ ...main, status: "UNKNOWN", deferred: true }]);
+  const deferred = render();
+  assert.ok(!deferred.includes(en.work.actions.STOP));
+  assert.ok(!deferred.includes("rounded-full bg-primary"));
   client.setQueryData(["work", "active"], []);
   assert.ok(!render().includes(en.work.actions.WAKE));
   assert.equal(post.mock.callCount(), 0);
@@ -154,6 +175,7 @@ test("observing a waiting task leaves it untouched and shows only available acti
 test("a decision to defer only applies to the observed interruption", () => {
   const deferred = recoveryKey(main);
   assert.equal(recoveryKey({ ...main, draftId: "progress" }), deferred);
+  assert.notEqual(recoveryKey({ ...main, recoveryEvidence: "new-result" }), deferred);
   assert.notEqual(recoveryKey({ ...main, revision: main.revision + 1 }), deferred);
   assert.notEqual(recoveryKey({ ...main, attempt: main.attempt + 1 }), deferred);
 });

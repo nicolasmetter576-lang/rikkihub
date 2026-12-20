@@ -1209,9 +1209,6 @@ internal fun Settings.withCliSlot(slot: String, id: String?, body: JsonObject, r
         "promptPolish" -> change(promptPolish.modelId, promptPolish.cliEffort) { model, effort ->
             copy(promptPolish = promptPolish.copy(modelId = model, cliEffort = effort))
         }
-        "book" -> change(book.modelId, book.cliEffort) { model, effort ->
-            copy(book = book.copy(modelId = model, cliEffort = effort))
-        }
         "memoryDream" -> change(memoryDream.modelId, memoryDream.cliEffort) { model, effort ->
             copy(memoryDream = memoryDream.copy(modelId = model, cliEffort = effort))
         }

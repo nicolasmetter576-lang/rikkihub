@@ -36,7 +36,7 @@ class WorkspaceAgentsSnapshotTest {
     }
 
     @Test fun manualCapabilitiesHaveConservativeDefaults() {
-        val caps = WorkspaceRequestCapabilities("w", "test", false, emptyMap(), emptySet())
+        val caps = WorkspaceRequestCapabilities("w", "test", emptyMap(), emptySet())
         assertFalse(caps.instructionsEligible)
         assertNull(caps.instructionsCwd)
     }

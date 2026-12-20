@@ -48,7 +48,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.chrisbanes.haze.HazeState
 import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.contentOrNull
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
@@ -57,20 +56,20 @@ import me.rerere.hugeicons.stroke.Alert01
 import coil3.compose.AsyncImage
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.ui.components.ui.ImagePreviewDialog
-import me.rerere.rikkihub.data.book.history.TurnRecord
-import me.rerere.rikkihub.ui.pages.extensions.workspace.book.TurnCard
-import me.rerere.rikkihub.ui.pages.extensions.workspace.book.TurnSmallLine
 import me.rerere.rikkihub.data.board.CompanionEngine
 import me.rerere.rikkihub.data.board.CompanionRoute
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.db.entity.BoardStewardMessageEntity
 import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.ui.components.message.ChatMessageContextCheckpoint
+import me.rerere.rikkihub.ui.pages.chat.ChatVolumePaging
+import me.rerere.rikkihub.ui.pages.chat.CompanionOriginal
+import me.rerere.rikkihub.ui.pages.chat.FollowChatTail
+import me.rerere.rikkihub.ui.pages.chat.chatViewport
 import me.rerere.rikkihub.ui.components.message.MessagePartsBlock
 import me.rerere.rikkihub.ui.hooks.ChatInputState
 import me.rerere.rikkihub.ui.pages.chat.materialStatus
 import me.rerere.rikkihub.ui.theme.AppSpacing
-import me.rerere.rikkihub.utils.plus
 import kotlin.uuid.Uuid
 import me.rerere.rikkihub.service.CompressState
 import me.rerere.rikkihub.ui.components.ai.ChatComposerField
@@ -91,9 +90,32 @@ internal sealed interface StewardDisplayItem {
         override val nodeId: Uuid get() = message.id
     }
 
-    data class UserRequest(val seq: Long, val message: UIMessage, val source: String?) : StewardDisplayItem {
+    class UserRequest(row: BoardStewardMessageEntity, message: UIMessage) : StewardDisplayItem {
+        private val turn = row.turnSeq
+        private val parts = mutableListOf(message)
+        val source = CompanionEngine.requestSource(message)
+        val seq = row.seq
         override val key: String get() = "user:$seq"
-        override val nodeId: Uuid get() = message.id
+        override val nodeId: Uuid get() = parts.first().id
+        fun contains(id: Uuid) = parts.any { it.id == id }
+        fun append(row: BoardStewardMessageEntity, message: UIMessage): Boolean {
+            if (turn == null || row.turnSeq != turn || !CompanionEngine.continuedRequest(message) ||
+                CompanionEngine.requestSource(message) != source) return false
+            parts += message
+            return true
+        }
+
+        val images get() = parts.flatMap { it.parts.filterIsInstance<UIMessagePart.Image>() }.map { it.url }
+        val original get() = parts.joinToString("") { message ->
+            message.parts.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text }
+        }
+        val excerpt: String?
+            get() {
+                if (source != CompanionEngine.Source.DIRECT_ROUTE.name && source != CompanionEngine.Source.STEWARD_VIEW.name) return null
+                val first = (parts.first().parts.firstOrNull() as? UIMessagePart.Text)?.text ?: return null
+                if (parts.size == 1 && first.length <= CompanionRoute.INBOX_PREVIEW_CHARS) return null
+                return first.take(CompanionRoute.INBOX_PREVIEW_CHARS).dropLastWhile { it.isHighSurrogate() } + "…"
+            }
     }
 
     data class Reply(val seq: Long, val status: String?, val message: UIMessage) : StewardDisplayItem {
@@ -121,13 +143,14 @@ internal sealed interface StewardDisplayItem {
 internal class StewardHistory(rows: List<BoardStewardMessageEntity>) {
     val lastRow = rows.lastOrNull()
     private val items = ArrayList<StewardDisplayItem>(rows.size)
+    private var request: StewardDisplayItem.UserRequest? = null
     val nodes = CompanionEngine.historyNodes(rows) { row, message ->
         when (row.kind) {
             CompanionEngine.KIND_FEED -> items += StewardDisplayItem.Feed(row.seq, message)
             CompanionEngine.KIND_USER -> {
-                val first = message.parts.firstOrNull() as? UIMessagePart.Text
-                val source = (first?.metadata?.get(CompanionEngine.SOURCE_KEY) as? JsonPrimitive)?.contentOrNull
-                items += StewardDisplayItem.UserRequest(row.seq, message, source)
+                if (request?.append(row, message) != true) {
+                    request = StewardDisplayItem.UserRequest(row, message).also { items += it }
+                }
             }
             CompanionEngine.KIND_STEWARD -> items += StewardDisplayItem.Reply(row.seq, row.status, message)
             CompanionEngine.KIND_CHECKPOINT -> items += StewardDisplayItem.Checkpoint(row.seq, message)
@@ -157,20 +180,22 @@ internal fun StewardPane(
     onOpenBoardSettings: () -> Unit,
     onRevokeCheckpoint: (Uuid) -> Unit,
     onCopy: (String) -> Unit,
+    onCopyOriginal: (String) -> Unit,
     modifier: Modifier = Modifier,
     companionTitle: String = stringResource(R.string.board_steward_title),
     legacyBoard: Boolean = true,
     onOpenInbox: (String) -> Unit = {},
-    reviewCards: Map<String, TurnCard> = emptyMap(),
-    onReview: (TurnRecord) -> Unit = {},
+    conversationId: Uuid? = null,
     onContinue: (() -> Unit)? = null,
 ) {
     val isAgy = backend is CompanionEngine.StewardBackend.Agy
     val apiModel = (backend as? CompanionEngine.StewardBackend.Api)?.model
+    if (conversationId != null) ChatVolumePaging(listState, settings, conversationId)
+    if (settings.displaySetting.enableAutoScroll) FollowChatTail(listState, stewardRunning)
     LazyColumn(
         state = listState,
-        modifier = modifier.fillMaxSize().testTag("steward_pane_list"),
-        contentPadding = innerPadding + PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+        modifier = modifier.fillMaxSize().chatViewport(innerPadding).testTag("steward_pane_list"),
+        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         if (problem != null) {
@@ -227,18 +252,22 @@ internal fun StewardPane(
                                 ?.get(CompanionEngine.ROLE_CHANGE_KEY) == JsonPrimitive(true),
                         )
                     }
-                    is StewardDisplayItem.UserRequest -> StewardUserRow(
-                        text = item.message.toText(),
-                        source = item.source,
-                        images = item.message.parts.filterIsInstance<UIMessagePart.Image>().map { it.url },
-                        onCopy = onCopy,
-                    )
+                    is StewardDisplayItem.UserRequest -> {
+                        val excerpt = item.excerpt
+                        StewardUserRow(
+                            text = excerpt ?: item.original,
+                            source = item.source,
+                            images = item.images,
+                            original = if (excerpt != null) ({ item.original }) else null,
+                            onCopy = onCopy,
+                        )
+                    }
                     is StewardDisplayItem.PendingInbox -> StewardUserRow(
-                        text = item.item.row.text,
+                        text = if (item.item.needsOriginal) item.item.row.text + "…" else item.item.row.text,
                         source = item.item.row.source,
                         inboxItem = item.item,
                         onOpenInbox = { onOpenInbox(item.item.blockedBy ?: item.item.row.id) },
-                        onCopy = onCopy,
+                        onCopy = { if (item.item.needsOriginal) onCopyOriginal(item.item.row.id) else onCopy(it) },
                     )
                     is StewardDisplayItem.Checkpoint -> ChatMessageContextCheckpoint(
                         message = item.message,
@@ -250,6 +279,7 @@ internal fun StewardPane(
                         val reply = item.withLiveReply(liveReply)
                         StewardReplyRow(
                             item = reply,
+                            conversationId = conversationId,
                             assistant = assistant,
                             settings = settings,
                             model = apiModel,
@@ -259,9 +289,6 @@ internal fun StewardPane(
                             onCopy = onCopy,
                             onContinue = if (item === items.lastOrNull { it !is StewardDisplayItem.PendingInbox }) onContinue else null,
                         )
-                        reviewCards[reply.message.id.toString()]?.let { card ->
-                            TurnSmallLine(card) { onReview(card.record) }
-                        }
                     }
                 }
             }
@@ -417,12 +444,14 @@ private fun StewardUserRow(
     source: String?,
     onCopy: (String) -> Unit,
     images: List<String> = emptyList(),
+    original: (() -> String)? = null,
     inboxItem: CompanionRoute.InboxItem? = null,
     onOpenInbox: () -> Unit = {},
 ) {
     val pending = inboxItem != null
     val button = source == CompanionEngine.Source.BUTTON.name && !pending
     var reveal by rememberSaveable(text) { mutableStateOf(false) }
+    val expanded = if (original != null && reveal) remember(original) { original() } else null
     val status = inboxItem?.materialStatus()
     val sourceLabel = when (source) {
         CompanionEngine.Source.DIRECT_ROUTE.name -> stringResource(R.string.collab_material_tag)
@@ -467,7 +496,9 @@ private fun StewardUserRow(
                 },
                 modifier = Modifier.widthIn(max = 310.dp),
             ) {
-                SelectionContainer {
+                if (expanded != null) {
+                    CompanionOriginal(expanded, Modifier.padding(horizontal = 12.dp, vertical = 8.dp))
+                } else SelectionContainer {
                     Text(
                         text = if (!button || reveal) text else stringResource(
                             if (text.contains("设计看板")) R.string.board_request_design else R.string.board_request_update
@@ -502,8 +533,11 @@ private fun StewardUserRow(
             }
             preview?.let { ImagePreviewDialog(images = images, initialPage = it, onDismissRequest = { preview = null }) }
         }
+        if (original != null) TextButton(onClick = { reveal = !reveal }) {
+            Text(stringResource(if (reveal) R.string.collab_inbox_collapse else R.string.collab_inbox_expand))
+        }
         if (text.isNotBlank()) {
-            IconButton(onClick = { onCopy(text) }, modifier = Modifier.size(26.dp)) {
+            IconButton(onClick = { onCopy(expanded ?: original?.invoke() ?: text) }, modifier = Modifier.size(26.dp)) {
                 GlyphIcon(
                     icon = Glyphs.Copy,
                     contentDescription = stringResource(R.string.copy),
@@ -517,6 +551,7 @@ private fun StewardUserRow(
 
 @Composable
 private fun StewardReplyRow(
+    conversationId: Uuid?,
     item: StewardDisplayItem.Reply,
     assistant: Assistant,
     settings: Settings,
@@ -587,6 +622,7 @@ private fun StewardReplyRow(
                 annotations = item.message.annotations,
                 loading = loading,
                 isCliSession = isAgy,
+                conversationId = conversationId,
             )
         }
         val problem = errors.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text }
@@ -659,6 +695,7 @@ internal fun StewardInputBar(
     onSendClick: () -> Unit,
     onStopClick: () -> Unit,
     onLongStopClick: (() -> Unit)? = null,
+    stopTarget: Any? = null,
     tools: ChatInputTools,
     hazeState: HazeState,
     modifier: Modifier = Modifier,
@@ -700,7 +737,7 @@ internal fun StewardInputBar(
             )
         },
         actions = {
-            if (running) {
+            if (running) androidx.compose.runtime.key(stopTarget) {
                 ChatSendButton(
                     showStop = true,
                     enabled = true,

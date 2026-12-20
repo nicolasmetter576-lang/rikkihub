@@ -6,7 +6,6 @@ import me.rerere.common.prompt.PromptRegistry
 import me.rerere.common.prompt.PromptTemplate
 import me.rerere.common.prompt.PromptTexts
 import me.rerere.rikkihub.data.ai.tools.BuiltinToolCatalog
-import me.rerere.rikkihub.data.ai.tools.BookPromptLanguage
 import me.rerere.rikkihub.data.ai.tools.BuiltinToolIds
 import me.rerere.rikkihub.data.ai.tools.ToolOverride
 import me.rerere.rikkihub.data.ai.tools.applyBuiltinOverride
@@ -33,7 +32,7 @@ class ToolTemplateTextsTest {
     fun `original-en reproduces every catalog default exactly`() {
         val problems = ArrayList<String>()
         for (spec in BuiltinToolCatalog.all) {
-            val id = if (spec.id in setOf("book_contents", "book_read", "book_search", "book_update")) "book_en.${spec.id}" else spec.id
+            val id = spec.id
             original["tool.$id.description"]?.let { if (it != spec.defaultDescription) problems += "${spec.id} description differs" }
             original["tool.${spec.id}.system_prompt"]?.let { if (it != spec.defaultSystemPrompt) problems += "${spec.id} system prompt differs" }
         }
@@ -45,8 +44,8 @@ class ToolTemplateTextsTest {
         val missing = ArrayList<String>()
         for (spec in BuiltinToolCatalog.all) {
             // A system prompt that is not a tool (the reminders, the board's sessions) only shows its description in settings.
-            val helpOnly = (spec.variantOf ?: spec.id).endsWith("reminder") || (!spec.isTool && spec.variantOf == null)
-            val id = if (spec.id in setOf("book_contents", "book_read", "book_search", "book_update")) "book_en.${spec.id}" else spec.id
+            val helpOnly = !spec.isTool
+            val id = spec.id
             if (!helpOnly && "tool.$id.description" !in original) missing += "${spec.id}.description"
             if (!spec.defaultSystemPrompt.isNullOrEmpty() && "tool.${spec.id}.system_prompt" !in original) missing += "${spec.id}.system_prompt"
         }
@@ -61,8 +60,7 @@ class ToolTemplateTextsTest {
             for ((key, text) in data.builtins.getValue(id).entries) {
                 if (key.startsWith("tool.")) {
                     val spec = key.removePrefix("tool.").substringBeforeLast('.')
-                    // 英文作品工具用基础规格，没有 book_en 变体规格，但有 book_en 键
-                    val known = BuiltinToolCatalog[spec] ?: BuiltinToolCatalog[spec.removePrefix("book_en.")]
+                    val known = BuiltinToolCatalog[spec]
                     if (known == null) problems += "$id/$key has no spec"
                 }
                 toolRef.findAll(text).forEach { m ->
@@ -136,15 +134,6 @@ class ToolTemplateTextsTest {
         assertEquals("", silent.systemPrompt(Model(), emptyList()))
     }
 
-    @Test
-    fun `book variants read their own keys`() {
-        val roleplay = texts(PromptRegistry.ROLEPLAY_ZH)
-        val out = tool(BuiltinToolIds.BOOK_READ).applyBuiltinOverride(emptyMap(), promptLanguage = BookPromptLanguage.ZH, texts = roleplay)
-        assertEquals(roleplay.text("tool.book_zh.book_read.description"), out.description)
-        val english = tool(BuiltinToolIds.BOOK_READ).applyBuiltinOverride(emptyMap(), promptLanguage = BookPromptLanguage.EN, texts = roleplay)
-        assertEquals(roleplay.text("tool.book_en.book_read.description"), english.description)
-        assertTrue(english.description, english.description.startsWith("I can"))
-    }
 
     @Test
     fun `a custom template overrides single entries and falls back for the rest`() {

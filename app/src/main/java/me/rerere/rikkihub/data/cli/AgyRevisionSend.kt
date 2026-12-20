@@ -75,6 +75,11 @@ internal class AgyRevisionSend(
         sessionId = id
     }
 
+    fun nextDeliveryPart(id: String) {
+        check(attempted && id == sessionId)
+        continuation = true
+    }
+
     suspend fun continueText(id: String, anchor: String) {
         check(attempted && id == sessionId)
         saveContinuation?.invoke(anchor)

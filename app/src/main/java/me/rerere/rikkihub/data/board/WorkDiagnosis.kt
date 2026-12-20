@@ -43,6 +43,7 @@ internal fun String?.workErrorCode(): String? {
         "已受理下游任务，但未核实本轮停止信号。请核对原会话与任务进度，勿重复派发。" -> "HANDOFF_UNCONFIRMED"
         "AGY 返回结束信号，但没有可交付的答复。" -> "EMPTY_REPLY"
         "PROCESS_INTERRUPTED", "FOREGROUND_SERVICE_TIMEOUT", "USER_STOPPED", "CANCEL_UNCONFIRMED", "CHAT_DELETED",
+        "WAITING_TOOL", "APPROVAL_EXPIRED", "CONTACT_NOT_SENT", "RECIPIENT_STOPPED", "CONTINUED_ELSEWHERE", "USER_SKIPPED", "USER_MARKED_DONE",
         "DETACHED", "AWAITING_APPROVAL", "DELIVERY_NOT_SENT", "DELIVERY_UNCONFIRMED",
         "STEP_LIMIT", "MAX_TOKENS", "MAX_OUTPUT_TOKENS", "CONTEXT_LENGTH", "REFUSAL", "CONTENT_FILTER",
         "max_tokens", "max_turn_requests", "length", "refusal", "cancelled", "no response",
@@ -56,9 +57,7 @@ internal fun WorkTask.diagnose(
     deliveries: List<WorkDelivery>,
     operations: List<WorkOperation>,
 ): WorkDiagnosis? {
-    val unresolved = operations.lastOrNull {
-        it.taskId == id && it.attempt == attempt && (it.stage == WorkStage.UNKNOWN || it.stage == WorkStage.SENT)
-    }
+    val unresolved = unresolvedOperations(operations).lastOrNull()
     if (status != WorkStatus.FAILED && status != WorkStatus.UNKNOWN && status != WorkStatus.INTERRUPTED &&
         !(status == WorkStatus.STOPPED && unresolved != null)
     ) return null

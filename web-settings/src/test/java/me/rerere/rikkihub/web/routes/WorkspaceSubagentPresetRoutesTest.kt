@@ -5,6 +5,8 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.*
 import me.rerere.ai.core.ReasoningLevel
 import me.rerere.rikkihub.data.ai.tools.*
+import me.rerere.rikkihub.data.datastore.Settings
+import me.rerere.rikkihub.utils.JsonInstant
 import me.rerere.rikkihub.web.ApiException
 import me.rerere.rikkihub.web.BadRequestException
 import org.junit.Assert.*
@@ -35,6 +37,33 @@ class WorkspaceSubagentPresetRoutesTest {
         assertEquals("three", legacy.promptSections.last().content)
         rejected("""{"promptSections":[{"title":"one","content":"x","enabled":"false"}]}""")
         rejected("""{"systemPrompt":"override","promptSections":[{"title":"one","content":"x","enabled":true}]}""")
+    }
+
+    @Test fun copiedRolesKeepStoredExtensionsAndIgnoreRetiredWorkspaceLevels() = runBlocking {
+        val source = WorkspaceSubagentPresets.parseSnapshot("""{"id":"${role.id}","key":"first","name":"研究员",
+            "description":"甲","systemPrompt":"原文","plugin_state":{"variant":"blue"},
+            "capabilities":["WORKSPACE_READ","BOARD"],"version":3,
+            "generationConfig":{"customSampler":3},
+            "promptSections":[{"title":"1","enabled":true,"content":"原文","accent":"蓝"}]}""")
+        val body = json("""{"key":"second","name":"研究员","description":"复制","systemPrompt":"复制的原文",
+            "promptSections":[{"title":"2","enabled":true,"content":"复制的原文"}],
+            "capabilities":["WORKSPACE_SHELL","BOARD"],"copyFrom":{"id":"${role.id}","version":3,"workspaceId":"src"}}""")
+        val copy = createWebSpecialist(body, Settings()) { id ->
+            assertEquals("src", id)
+            listOf(source)
+        }
+        assertNotEquals(source.id, copy.id)
+        assertEquals(setOf(SpecialistCapability.BOARD), copy.capabilities)
+        val saved = JsonInstant.encodeToJsonElement(copy).jsonObject
+        assertTrue("plugin_state" in saved)
+        assertTrue("customSampler" in saved.getValue("generationConfig").jsonObject)
+        assertTrue("accent" in saved.getValue("promptSections").jsonArray.single().jsonObject)
+        val legacy = mergeWebSpecialist(json("""{"capabilities":["WORKSPACE_READ"]}"""), copy, Settings())
+        assertEquals(setOf(SpecialistCapability.BOARD), legacy.capabilities)
+        val cleared = mergeWebSpecialist(json("""{"capabilities":[]}"""), copy, Settings())
+        assertTrue(cleared.capabilities.isEmpty())
+        val stale = runCatching { createWebSpecialist(body, Settings()) { listOf(source.copy(version = 4)) } }
+        assertTrue(stale.exceptionOrNull() is SubagentPresetConflictException)
     }
 
     @Test fun patchKeepsPrivateAndOmittedFields() {

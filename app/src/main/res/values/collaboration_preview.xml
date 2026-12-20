@@ -39,6 +39,6 @@
     <string name="dispatch_steward">Steward assigns specialists</string>
     <string name="generic_web_search">Web search</string>
     <string name="generic_web_read">Read web pages</string>
-    <string name="generic_external_read">External tools without approval, excluding tools marked writable</string>
+    <string name="generic_external_read">Choose collaborators in the web search, memory and MCP settings for this assistant.</string>
     <string name="generic_inherit">Only tools enabled by the assistant are available. Text-only models receive text tasks only. These settings apply across all modes.</string>
 </resources>

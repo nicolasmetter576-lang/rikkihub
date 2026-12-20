@@ -63,10 +63,7 @@ class SharedLinuxRuntimeBatch1Test {
         override suspend fun setShellCompatibilityMode(id: String, enabled: Boolean, updatedAt: Long): Int = mutate(id) { it.copy(shellCompatibilityMode = enabled, updatedAt = updatedAt) }
         override suspend fun setFirstMessageFileSnapshot(id: String, enabled: Boolean, updatedAt: Long): Int = mutate(id) { it.copy(firstMessageFileSnapshot = enabled, updatedAt = updatedAt) }
         override suspend fun setFirstMessageFileSnapshotDepth(id: String, depth: Int, updatedAt: Long): Int = mutate(id) { it.copy(firstMessageFileSnapshotDepth = depth, updatedAt = updatedAt) }
-        override suspend fun setBookMode(id: String, enabled: Boolean, updatedAt: Long): Int = mutate(id) { it.copy(bookMode = enabled, updatedAt = updatedAt) }
-        override suspend fun setBookPromptLanguage(id: String, language: String, updatedAt: Long): Int = mutate(id) { it.copy(bookPromptLanguage = language, updatedAt = updatedAt) }
         override suspend fun setRemoteEnabled(id: String, enabled: Boolean, updatedAt: Long): Int = mutate(id) { it.copy(remoteEnabled = enabled, updatedAt = updatedAt) }
-        override suspend fun setHarnessMinimal(id: String, enabled: Boolean, updatedAt: Long): Int = mutate(id) { it.copy(harnessMinimal = enabled, updatedAt = updatedAt) }
         override suspend fun setFreehand(id: String, enabled: Boolean, updatedAt: Long): Int = mutate(id) { it.copy(freehand = enabled, updatedAt = updatedAt) }
         override suspend fun setCodemodeMode(id: String, mode: String, updatedAt: Long): Int = mutate(id) { it.copy(codemodeMode = mode, updatedAt = updatedAt) }
         override suspend fun setCodemodeApproval(id: String, approval: String, updatedAt: Long): Int = mutate(id) { it.copy(codemodeApproval = approval, updatedAt = updatedAt) }
@@ -215,7 +212,7 @@ class SharedLinuxRuntimeBatch1Test {
         val bookLegacy = WorkspaceEntity(
             id = "w-book", name = "Book", root = "w-book",
             shellStatus = WorkspaceShellStatus.DISABLED.name, createdAt = now, updatedAt = now,
-            bookMode = true, linuxRuntimeId = WorkspaceRuntimeIds.LEGACY_UNMIGRATED,
+            linuxRuntimeId = null,
         )
         val explicitFreshIsolated = WorkspaceEntity(
             id = "w-fresh-iso", name = "FreshIso", root = "w-fresh-iso",
@@ -311,8 +308,6 @@ class SharedLinuxRuntimeBatch1Test {
         }
 
         // 5. Book workspace defaults to isolated (null) so it never inherits global coding /root/.agents/AGENTS.md
-        val wBook = h.repo.create("Novel", mode = WorkspaceMode.BOOK)
-        assertNull(wBook.linuxRuntimeId)
 
         // 6. Changing linuxRuntimeId on READY workspace produces structural WorkspaceChangeSpec
         val spec = workspaceConfigChangeSpec(

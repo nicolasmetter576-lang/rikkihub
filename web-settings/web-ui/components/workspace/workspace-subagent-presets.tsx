@@ -15,19 +15,17 @@ import {
   subagentPresetWorkerPreview, validateSubagentPresetDraft, withPromptSections, withWholePrompt,
 } from "@overlay/lib/subagent-presets";
 import type { SpecialistPromptSection, SubagentPresetDraft, SubagentPresetModelSelection, SubagentPresetReasoningLevel, WorkspaceSubagentPreset } from "@overlay/types/subagent-preset";
-import { otherCapabilities, specialistCategories, workspaceLevels, type SpecialistCategory } from "@overlay/types/subagent-preset";
+import { otherCapabilities, specialistCategories, type SpecialistCategory } from "@overlay/types/subagent-preset";
 
 const selectClass = "h-9 w-full rounded-md border bg-background px-3 text-sm";
 
 export function SpecialistScope({ preset }: { preset: WorkspaceSubagentPreset }) {
   const { t } = useTranslation("workspace");
-  const level = workspaceLevels.filter((capability) => preset.capabilities.includes(capability)).at(-1);
   const labels = [
     t(`library.categories.${preset.category}`),
-    level ? t(`library.capabilities.${level}`) : null,
-    ...otherCapabilities.filter((item) => preset.capabilities.includes(item)).map((item) => t(`library.capabilities.${item}`)),
-    !preset.capabilities.length ? t("library.text_only") : null,
-    preset.legacyWorkspaceAccess ? t("library.legacy") : null,
+    ...otherCapabilities.filter((item) => preset.capabilities.includes(item)).map((item) => item === "BOARD"
+      ? t("library.capabilities.BOARD") : t("dispatch.sourceOriginal") + " · " + t(`library.capabilities.${item}`)),
+    t("library.follows_workspace"),
     t(`presets.model_modes.${preset.modelSelection}`),
   ];
   return <div className="flex flex-wrap gap-1.5 text-xs">
@@ -40,7 +38,6 @@ function SpecialistAccess({ draft, onChange }: {
   onChange: (draft: SubagentPresetDraft) => void;
 }) {
   const { t } = useTranslation("workspace");
-  const level = workspaceLevels.filter((item) => draft.capabilities.includes(item)).length;
   return <fieldset className="min-w-0 space-y-3 rounded-lg border p-3 text-sm">
     <legend className="px-1 font-medium">{t("library.access")}</legend>
     <div className="grid gap-3 sm:grid-cols-2">
@@ -50,25 +47,18 @@ function SpecialistAccess({ draft, onChange }: {
           {specialistCategories.map((item) => <option key={item} value={item}>{t(`library.categories.${item}`)}</option>)}
         </select>
       </label>
-      <label className="grid gap-1">{t("library.workspace_access")}
-        <select className={selectClass} value={level} onChange={(event) => onChange({ ...draft, capabilities: [
-          ...workspaceLevels.slice(0, Number(event.target.value)),
-          ...otherCapabilities.filter((item) => draft.capabilities.includes(item)),
-        ] })}>
-          <option value={0}>{t("library.none")}</option>
-          {workspaceLevels.map((item, index) => <option key={item} value={index + 1}>{t(`library.capabilities.${item}`)}</option>)}
-        </select>
-      </label>
+      <p className="self-center text-xs text-muted-foreground">{t("library.follows_workspace")}</p>
     </div>
     <div className="grid gap-2 sm:grid-cols-2">
-      {otherCapabilities.map((item) => <label className="flex items-center gap-2" key={item}>
+      {otherCapabilities.filter((item) => item === "BOARD").map((item) => <label className="flex items-center gap-2" key={item}>
         <input type="checkbox" checked={draft.capabilities.includes(item)}
           onChange={(event) => onChange({ ...draft, capabilities: event.target.checked
             ? [...draft.capabilities, item] : draft.capabilities.filter((entry) => entry !== item) })} />
         {t(`library.capabilities.${item}`)}
       </label>)}
     </div>
-    <p className="text-xs text-muted-foreground">{t(draft.capabilities.length ? "library.access_hint" : "library.text_only_hint")}</p>
+    <p className="text-xs text-muted-foreground">{t("library.access_hint")}</p>
+    <p className="text-xs text-muted-foreground">{t("dispatch.externalRead")}</p>
     <p className="text-xs text-muted-foreground">{t("library.board_access_hint")}</p>
     {draft.capabilities.includes("MEMORY_WRITE") && (
       <p className="text-xs text-muted-foreground">{t("library.memory_access_hint")}</p>
@@ -168,7 +158,6 @@ export function SubagentPresetEditor({ draft, immutableKey, models, onChange, on
       <div className="grid gap-3 sm:grid-cols-2">{field("key", 32)}{field("name", 48)}</div>
       <p className="text-xs text-muted-foreground">{t("presets.key_help")}</p>
       {field("description", 240)}
-      {original?.legacyWorkspaceAccess ? <p className="text-sm font-medium">{t("library.legacy_hint")}</p> : null}
       <SpecialistAccess draft={draft} onChange={onChange} />
       </>}
       <PromptEditor key={original?.id} draft={draft} onChange={onChange} />
@@ -182,7 +171,7 @@ export function SubagentPresetEditor({ draft, immutableKey, models, onChange, on
         </select>
       </label>
       {draft.modelSelection === "fixed" && <ModelField label={t("presets.model")} choice={draft}
-        need={systemRole || draft.capabilities.length > 0 ? "tools" : undefined}
+        need={systemRole ? "tools" : undefined}
         allow={m => models.some(o => o.value === m.id)}
         onChange={({ modelId, cliEffort }) => onChange({ ...draft, modelId: modelId ?? null, cliEffort })} />}
       {invalidModel ? <p role="alert" className="text-xs text-destructive">{t("presets.unavailable_model")} · {t("presets.invalid_model_help")}</p> : null}
@@ -346,8 +335,8 @@ export function WorkspaceSubagentPresets({ workspaceId, workspaceAllowsContext, 
                 {subagentPresetModelConfigConflict(preset, providers, workspaceModelId) ? <p role="alert" className="text-xs text-destructive">{t("presets.model_config_conflict")}</p> : null}
                 <div className="flex flex-wrap gap-2">
                   <Button size="sm" variant="outline" disabled={busy} onClick={() => replaceEditor(subagentPresetDraft(preset), preset)}>{t("presets.edit")}</Button>
-                  <Button size="sm" variant="outline" disabled={busy || allPresets.length >= 16} onClick={() => replaceEditor(cloneSubagentPreset(preset, allPresets))}>{t("presets.clone")}</Button>
-                  <Button size="sm" variant="outline" disabled={busy} onClick={() => replaceEditor(cloneSubagentPreset(preset, allPresets), undefined, true)}>{t("presets.copy")}</Button>
+                  <Button size="sm" variant="outline" disabled={busy || allPresets.length >= 16} onClick={() => replaceEditor(cloneSubagentPreset(preset, allPresets, workspaceId))}>{t("presets.clone")}</Button>
+                  <Button size="sm" variant="outline" disabled={busy} onClick={() => replaceEditor(cloneSubagentPreset(preset, allPresets, workspaceId), undefined, true)}>{t("presets.copy")}</Button>
                   <Button size="sm" variant="outline" disabled={busy || allPresets.length !== presets.length || index === 0} aria-label={t("presets.move_up")} onClick={() => void execute(() => workspaceSubagentPresetsApi.reorder(workspaceId, subagentPresetOrderRequest(allPresets, preset.id, -1)))}>↑</Button>
                   <Button size="sm" variant="outline" disabled={busy || allPresets.length !== presets.length || index === presets.length - 1} aria-label={t("presets.move_down")} onClick={() => void execute(() => workspaceSubagentPresetsApi.reorder(workspaceId, subagentPresetOrderRequest(allPresets, preset.id, 1)))}>↓</Button>
                   <Button size="sm" variant="destructive" disabled={busy} onClick={() => {

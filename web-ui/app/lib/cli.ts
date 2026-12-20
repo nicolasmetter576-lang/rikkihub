@@ -340,7 +340,6 @@ export interface AgyContextPreviewDto {
     model: string;
     tools: string[];
     acceptsContext: boolean;
-    viewOnlyEditor: boolean;
   }[];
   specialistUnavailable?: Record<string, string>;
   agentProfileHash: string;
@@ -433,7 +432,6 @@ export interface AgyGuardConfigDto {
     outsideWorkspaceWrite: boolean;
     builtinSkillPluginRead: boolean;
   };
-  enforceBookLocksInHook: boolean;
   enableSessionStartOverride: boolean;
   customPostOverrideText: string;
   subagentWhitelistEnabled: boolean;

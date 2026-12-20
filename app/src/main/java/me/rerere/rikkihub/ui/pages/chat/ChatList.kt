@@ -45,7 +45,8 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyListItemInfo
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -85,7 +86,6 @@ import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalScrollCaptureInProgress
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
@@ -101,9 +101,7 @@ import dev.chrisbanes.haze.hazeSource
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.debounce
-import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import me.rerere.ai.provider.Model
 import me.rerere.ai.ui.UIMessage
@@ -111,6 +109,7 @@ import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.cli.displayModelOrNull
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.model.Assistant
+import me.rerere.rikkihub.data.model.PendingToolRef
 import me.rerere.rikkihub.data.model.Conversation
 import me.rerere.rikkihub.data.model.MessageNode
 import me.rerere.rikkihub.service.ChatError
@@ -127,7 +126,6 @@ import me.rerere.rikkihub.ui.components.ui.ListSelectableItem
 import me.rerere.rikkihub.ui.components.ui.RabbitLoadingIndicator
 import me.rerere.rikkihub.ui.theme.ChatFontProvider
 import me.rerere.rikkihub.utils.plus
-import kotlin.math.roundToInt
 import kotlin.uuid.Uuid
 import androidx.compose.runtime.CompositionLocalProvider
 import me.rerere.rikkihub.data.workspace.workspaceImageContext
@@ -138,6 +136,59 @@ import me.rerere.rikkihub.ui.theme.ReadingTheme
 private const val TAG = "ChatList"
 private const val LoadingIndicatorKey = "LoadingIndicator"
 private const val ScrollBottomKey = "ScrollBottomKey"
+
+// A scrollable trailing spacer alone leaves earlier messages drawing beneath the composer.
+internal fun Modifier.chatViewport(padding: PaddingValues): Modifier =
+    padding(top = padding.calculateTopPadding(), bottom = padding.calculateBottomPadding()).clipToBounds()
+
+@Composable
+internal fun ChatVolumePaging(state: LazyListState, settings: Settings, id: Uuid) {
+    val display by rememberUpdatedState(settings.displaySetting)
+    val activity = LocalContext.current as? me.rerere.rikkihub.RouteActivity
+    val window = LocalTablet.current
+    val scope = rememberCoroutineScope()
+    DisposableEffect(activity, window, id, state) {
+        val listener: (Boolean) -> Boolean = { up ->
+            if (display.enableVolumeKeyScroll && (window == null ||
+                    window.chatVisible && !window.rightBack && window.activeChatId == id)) {
+                val distance = state.layoutInfo.viewportSize.height * display.volumeKeyScrollRatio
+                scope.launch { state.scrollBy(if (up) -distance else distance) }
+                true
+            } else false
+        }
+        activity?.volumeKeyListeners?.add(listener)
+        onDispose { activity?.volumeKeyListeners?.remove(listener) }
+    }
+}
+
+@Composable
+internal fun FollowChatTail(
+    state: LazyListState,
+    streaming: Boolean,
+    allowed: () -> Boolean = { true },
+) {
+    val loading by rememberUpdatedState(streaming)
+    val canFollow by rememberUpdatedState(allowed)
+    LaunchedEffect(state) {
+        var pinned = false
+        var height = 0
+        snapshotFlow {
+            val layout = state.layoutInfo
+            val last = layout.visibleItemsInfo.lastOrNull()
+            val atEnd = last != null && (!state.canScrollForward ||
+                last.index == layout.totalItemsCount - 1 && last.offset + last.size <= layout.viewportEndOffset)
+            Triple(atEnd, state.isScrollInProgress, layout.viewportSize.height)
+        }.collect { (atEnd, scrolling, viewport) ->
+            val follow = pinned && (height != viewport || loading)
+            height = viewport
+            pinned = !scrolling && (atEnd || follow && canFollow())
+            if (!atEnd && pinned && !state.isScrollInProgress) {
+                val count = state.layoutInfo.totalItemsCount
+                if (count > 0) state.requestScrollToItem(count - 1)
+            }
+        }
+    }
+}
 
 @Composable
 fun ChatList(
@@ -165,8 +216,8 @@ fun ChatList(
     onTranslate: ((UIMessage, java.util.Locale) -> Unit)? = null,
     onClearTranslation: (UIMessage) -> Unit = {},
     onJumpToMessage: (Int) -> Unit = {},
-    onToolApproval: ((toolCallId: String, approved: Boolean, reason: String) -> Unit)? = null,
-    onToolAnswer: ((toolCallId: String, answer: String) -> Unit)? = null,
+    onToolApproval: ((target: PendingToolRef, approved: Boolean, reason: String) -> Unit)? = null,
+    onToolAnswer: ((target: PendingToolRef, answer: String) -> Unit)? = null,
     onToggleFavorite: ((MessageNode) -> Unit)? = null,
     onConversationSystemPromptChange: ((String?) -> Unit)? = null,
     onPreviewWorkspaceFile: ((String) -> Unit)? = null,
@@ -314,8 +365,8 @@ private fun ChatListNormal(
     onTranslate: ((UIMessage, java.util.Locale) -> Unit)?,
     onClearTranslation: (UIMessage) -> Unit,
     animatedVisibilityScope: AnimatedVisibilityScope,
-    onToolApproval: ((toolCallId: String, approved: Boolean, reason: String) -> Unit)? = null,
-    onToolAnswer: ((toolCallId: String, answer: String) -> Unit)? = null,
+    onToolApproval: ((target: PendingToolRef, approved: Boolean, reason: String) -> Unit)? = null,
+    onToolAnswer: ((target: PendingToolRef, answer: String) -> Unit)? = null,
     onToggleFavorite: ((MessageNode) -> Unit)? = null,
     onConversationSystemPromptChange: ((String?) -> Unit)? = null,
     onPreviewWorkspaceFile: ((String) -> Unit)? = null,
@@ -331,7 +382,6 @@ private fun ChatListNormal(
 ) {
     val scope = rememberCoroutineScope()
     val progress = LocalQubaguActions.current?.progress
-    val loadingState by rememberUpdatedState(loading && progress?.active != true)
     // Keep the reader's latest position when the final edit changes the height of the reply.
     val refiningId = progress?.takeIf { it.active }?.messageId
     DisposableEffect(state, refiningId) {
@@ -357,42 +407,7 @@ private fun ChatListNormal(
     }
     var isRecentScroll by remember { mutableStateOf(false) }
     val conversationUpdated by rememberUpdatedState(conversation)
-    val settingsState by rememberUpdatedState(settings)
-    val innerPaddingState by rememberUpdatedState(innerPadding)
-    val density = LocalDensity.current
-    val activity = LocalContext.current as? me.rerere.rikkihub.RouteActivity
-
-    val window = LocalTablet.current
-    DisposableEffect(Unit) {
-        val listener: (Boolean) -> Boolean = { isVolumeUp ->
-            val latestSettings = settingsState
-            val latestInnerPadding = innerPaddingState
-            if (latestSettings.displaySetting.enableVolumeKeyScroll && (window == null ||
-                    window.chatVisible && !window.rightBack && window.activeChatId == conversationUpdated.id)) {
-                val bottomPaddingPx = with(density) {
-                    (32.dp + latestInnerPadding.calculateBottomPadding()).toPx()
-                }
-                val scrollAmount = (state.layoutInfo.viewportSize.height - bottomPaddingPx) *
-                    latestSettings.displaySetting.volumeKeyScrollRatio
-                scope.launch { state.scrollBy(if (isVolumeUp) -scrollAmount else scrollAmount) }
-                true
-            } else false
-        }
-        activity?.volumeKeyListeners?.add(listener)
-        onDispose {
-            activity?.volumeKeyListeners?.remove(listener)
-        }
-    }
-
-    fun List<LazyListItemInfo>.isAtBottom(): Boolean {
-        val lastItem = lastOrNull() ?: return false
-        if (lastItem.index < conversationUpdated.messageNodes.lastIndex) return false
-        val inputBarHeight = with(density) { innerPadding.calculateBottomPadding().toPx() }
-        val lastPos = lastItem.offset + lastItem.size
-        val inputPos = (state.layoutInfo.viewportEndOffset - inputBarHeight.roundToInt())
-        // println("lastPos = $lastPos, inputPos = $inputPos  | ${lastPos <= inputPos - 8}")
-        return lastPos <= inputPos - 8
-    }
+    ChatVolumePaging(state, settings, conversation.id)
 
     // 聊天选择
     val selectedItems = remember(conversation.id) { mutableStateListOf<Uuid>() }
@@ -417,31 +432,7 @@ private fun ChatListNormal(
         )
     }
 
-    // 定稿锁：这个对话的回复动了锁定内容时，在那条回复下面显示一张卡片
-    val bookHistory = org.koin.compose.koinInject<me.rerere.rikkihub.data.book.history.BookHistory>()
     val navController = me.rerere.rikkihub.ui.context.LocalNavController.current
-    val lockWorkspace = assistant?.workspaceId?.toString()
-    val lockNotices by remember(lockWorkspace, conversation.id) {
-        lockWorkspace?.let { bookHistory.conversationNotices(it, conversation.id.toString()) } ?: kotlinx.coroutines.flow.flowOf(emptyMap())
-    }.collectAsStateWithLifecycle(emptyMap())
-    // 逐处审阅：回复下面的审阅行（与锁提醒合成一张卡）
-    val turnRecords by remember(lockWorkspace, conversation.id) {
-        lockWorkspace?.let { bookHistory.conversationTurns(it, conversation.id.toString()) } ?: kotlinx.coroutines.flow.flowOf(emptyMap())
-    }.collectAsStateWithLifecycle(emptyMap())
-    val turnMuted by remember(lockWorkspace) {
-        lockWorkspace?.let { bookHistory.mutedFlow(it) } ?: kotlinx.coroutines.flow.flowOf(emptySet())
-    }.collectAsStateWithLifecycle(emptySet())
-    val turnCards = remember(turnRecords, turnMuted, conversation.messageNodes) {
-        if (turnRecords.isEmpty()) {
-            emptyMap()
-        } else {
-            me.rerere.rikkihub.ui.pages.extensions.workspace.book.turnCards(
-                turnRecords,
-                conversation.id.toString() in turnMuted,
-                conversation.messageNodes,
-            )
-        }
-    }
     val companion = org.koin.compose.koinInject<me.rerere.rikkihub.data.board.CompanionEngine>()
     val companionActivity by companion.activity.collectAsStateWithLifecycle()
     val reviews by remember(conversation.id) {
@@ -502,28 +493,10 @@ private fun ChatListNormal(
         modifier = Modifier
             .fillMaxSize(),
     ) {
-        // 自动滚动到底部
         if (settings.displaySetting.enableAutoScroll) {
-            LaunchedEffect(state) {
-                snapshotFlow {
-                    state.layoutInfo.visibleItemsInfo to conversationUpdated.messageNodes.size
-                }
-                    .conflate()
-                    .distinctUntilChanged { old, new ->
-                        old.first.isAtBottom() == new.first.isAtBottom() && old.second == new.second
-                    }
-                    .collect { (visibleItemsInfo, _) ->
-                        // println("is bottom = ${visibleItemsInfo.isAtBottom()}, scroll = ${state.isScrollInProgress}, can_scroll = ${state.canScrollForward}, loading = $loading")
-                        val activeReply = replyMessageIdState
-                        val tailTarget = activeReply == null ||
-                            conversationUpdated.messageNodes.lastOrNull()?.currentMessage?.id == activeReply
-                        if (!state.isScrollInProgress && loadingState && findQueryState == null && tailTarget) {
-                            if (visibleItemsInfo.isAtBottom()) {
-                                state.requestScrollToItem(conversationUpdated.messageNodes.lastIndex + 10)
-                                // Log.i(TAG, "ChatList: scroll to ${conversationUpdated.messageNodes.lastIndex}")
-                            }
-                        }
-                    }
+            FollowChatTail(state, loading && progress?.active != true) {
+                val reply = replyMessageIdState
+                findQueryState == null && (reply == null || conversationUpdated.messageNodes.lastOrNull()?.currentMessage?.id == reply)
             }
         }
 
@@ -542,7 +515,7 @@ private fun ChatListNormal(
         ChatFontProvider(displaySetting = settings.displaySetting) {
             LazyColumn(
                 state = state,
-                contentPadding = PaddingValues(horizontal = AppSpacing.sm, vertical = AppSpacing.md) + PaddingValues(bottom = 32.dp + innerPadding.calculateBottomPadding()),
+                contentPadding = PaddingValues(horizontal = AppSpacing.sm, vertical = AppSpacing.md) + PaddingValues(bottom = 32.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(12.dp),
                 modifier = Modifier
@@ -554,7 +527,7 @@ private fun ChatListNormal(
                             Modifier
                         }
                     )
-                    .padding(top = innerPadding.calculateTopPadding()),
+                    .chatViewport(innerPadding),
             ) {
             itemsIndexed(
                 items = conversation.messageNodes,
@@ -707,35 +680,6 @@ private fun ChatListNormal(
                                     isMessageNodeLoading(loading, replyMessageId, node)
                             },
                         )
-                    }
-                    val notices = lockNotices[node.currentMessage.id.toString()].orEmpty()
-                    val turnCard = turnCards[node.currentMessage.id.toString()]
-                    if (lockWorkspace != null && !selecting) {
-                        val review = { record: me.rerere.rikkihub.data.book.history.TurnRecord ->
-                            navController.navigate(me.rerere.rikkihub.Screen.BookTurnReview(lockWorkspace, record.conversationId, record.messageId))
-                        }
-                        if (notices.isNotEmpty() || turnCard?.full == true) {
-                            me.rerere.rikkihub.ui.pages.extensions.workspace.book.ConversationLockCard(
-                                lockWorkspace,
-                                notices,
-                                onView = { notice -> navController.navigate(me.rerere.rikkihub.Screen.BookHistory(lockWorkspace, notice.path, notice.id)) },
-                                review = turnCard?.takeIf { it.full }?.let { card ->
-                                    {
-                                        me.rerere.rikkihub.ui.pages.extensions.workspace.book.TurnReviewRow(
-                                            card,
-                                            onReview = { review(card.record) },
-                                            onMute = { turnScope.launch { bookHistory.mute(lockWorkspace, conversationIdStr, true) } },
-                                        )
-                                    }
-                                },
-                            )
-                        }
-                        if (turnCard != null && !turnCard.full) {
-                            me.rerere.rikkihub.ui.pages.extensions.workspace.book.TurnSmallLine(turnCard) { review(turnCard.record) }
-                        }
-                        turnCard?.sibling?.let { sibling ->
-                            me.rerere.rikkihub.ui.pages.extensions.workspace.book.TurnSiblingLine { review(sibling) }
-                        }
                     }
                 }
                 }
@@ -988,6 +932,8 @@ private fun ChatListPreview(
     animatedVisibilityScope: AnimatedVisibilityScope,
     onJumpToMessage: (index: Int, query: String) -> Unit
 ) {
+    val previewState = rememberLazyListState()
+    ChatVolumePaging(previewState, settings, conversation.id)
     var searchQuery by remember(conversation.id) { mutableStateOf("") }
     val debouncedQuery by produceState(initialValue = "", key1 = conversation.id, key2 = searchQuery) {
         snapshotFlow { searchQuery }
@@ -1011,7 +957,7 @@ private fun ChatListPreview(
 
     Column(
         modifier = Modifier
-            .padding(top = innerPadding.calculateTopPadding())
+            .chatViewport(innerPadding)
             .fillMaxSize()
             .then(
                 if (settings.displaySetting.enableBlurEffect) {
@@ -1066,7 +1012,8 @@ private fun ChatListPreview(
 
         // 消息预览
         LazyColumn(
-            contentPadding = PaddingValues(horizontal = AppSpacing.sm, vertical = AppSpacing.md) + PaddingValues(bottom = 32.dp + innerPadding.calculateBottomPadding()),
+            state = previewState,
+            contentPadding = PaddingValues(horizontal = AppSpacing.sm, vertical = AppSpacing.md) + PaddingValues(bottom = 32.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
             modifier = Modifier
                 .fillMaxWidth()

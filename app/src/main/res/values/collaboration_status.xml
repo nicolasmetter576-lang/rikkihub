@@ -10,9 +10,6 @@
     <string name="collab_status_model_conflict">Custom model parameters conflict with specialist settings.</string>
     <string name="collab_status_directory_unavailable">Cannot load specialists. Check the library and model.</string>
     <string name="collab_status_no_material">Select material first.</string>
-    <string name="collab_status_text_limit">Send up to 512 KB of text at a time.</string>
-    <string name="collab_status_image_count">Send up to 8 images at a time.</string>
-    <string name="collab_status_image_limit">Images must total 20 MB or less.</string>
     <string name="collab_status_image_missing">Image no longer available. Select it again.</string>
     <string name="collab_status_image_read">Cannot read this image. Select another.</string>
     <string name="collab_status_image_unsupported">This model cannot accept images. Choose a model with image input.</string>

@@ -65,6 +65,7 @@ data class TextGenerationResult(
     /** Provider-reported input/output completeness, not message lifecycle completion. */
     val hasCompleteUsage: Boolean? = null,
     val conversationTitle: String? = null,
+    @kotlinx.serialization.Transient val preserveIndexedIds: Boolean = false,
 )
 
 @Serializable
@@ -125,6 +126,8 @@ data class TextGenerationParams(
     @kotlinx.serialization.Transient val sensitiveContent: Boolean = false,
     @kotlinx.serialization.Transient val requestConversationTitle: Boolean = false,
     @kotlinx.serialization.Transient val requestCapture: TextRequestCapture? = null,
+    /** Actual coordination tools issued by the task runtime, before provider-specific body merging. */
+    @kotlinx.serialization.Transient val coordinationToolNames: Set<String> = emptySet(),
 ) {
     /**
      * The default identity is a copy/codec-stable provenance marker, not a second

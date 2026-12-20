@@ -21,19 +21,15 @@ package me.rerere.ai.provider.stream
  * 2. 无 index 有非空 id：别名表命中路由到唯一调用；未知 id 仅在整响应
  *    尚无调用时创建单槽，或整响应恰有一个未绑定真实 id 的未结束调用时
  *    作为迟到 id 就地绑定；其余一律拒绝猜测。
- *    （同一真实 id 被一个**已有不同 index**的调用占用时，无论该调用进行
- *    中还是已 End，一律 `tool_call_id_reused_across_index` 拒绝：不同
- *    index 指向的逻辑调用不得因 wire id 相同而合并——否则两个调用的
- *    名称/参数会拼进同一个 part，如 search_web+read_file。只有 index 为
- *    null 的无 index 调用才允许被首个显式 index 收编，那是同一调用的
- *    身份补全而非跨调用合并。）
+ *    默认拒绝跨 index 复用同一个真实 id。按位置核对回执的调用方可在
+ *    两边都始终有明确 index 时保留同号，分别路由，后续仅凭 id 不再可定位。
  * 3. 无 index 且无可靠 id：整响应尚无调用且当前包只有这一个无身份块时
  *    创建单槽；账本只有一个未结束调用时可续接；否则拒绝（缺 index 的
  *    并行流不存在通用无损恢复法，绝不回退到 index0）。
  * 4. `id:null`/空白一律按缺失语义处理（不计入别名表、不覆盖既有绑定）。
  *    已结束的调用不复活：落到它的任何路由都是协议错误。
  */
-internal class ToolCallLedger {
+internal class ToolCallLedger(private val preserveIndexedIds: Boolean = false) {
     /**
      * 一个逻辑调用的身份状态。[streamKey] 与 [syntheticId] 创建时固定；
      * [syntheticId] 只是绑定真实 wire id 前的临时显示身份（须稳定非空），
@@ -41,13 +37,15 @@ internal class ToolCallLedger {
      * 「已有真实 id」参与冲突判定。
      */
     class Call internal constructor(
-        /** 创建该调用时 wire 上的 index；无 index 创建的调用为 null。 */
+        /** Some gateways number fragments of one initially unindexed call. Keep the original identity. */
         val index: Int?,
         /** 本响应内稳定的内部路由键，StreamChunk.id 承载它。 */
         val streamKey: String,
         /** wire id 缺失时的稳定非空临时显示 id（Start.toolCallId 的兜底值）。 */
         val syntheticId: String,
     ) {
+        internal var alwaysIndexed = (index ?: -1) >= 0
+
         /** 已确认的真实 wire call id；null = 尚未见过非空 id。 */
         var wireCallId: String? = null
             internal set
@@ -73,7 +71,7 @@ internal class ToolCallLedger {
 
     private val calls = LinkedHashMap<String, Call>()
     private val byIndex = HashMap<Int, Call>()
-    private val byWireId = HashMap<String, Call>()
+    private val byWireId = HashMap<String, MutableList<Call>>()
     private var sequence = 0
     private var closed = false
 
@@ -125,10 +123,18 @@ internal class ToolCallLedger {
 
         // 规则 2：无 index（或 index 未见）但有非空 id
         if (wireCallId != null) {
-            byWireId[wireCallId]?.let { call ->
+            byWireId[wireCallId]?.let { owners ->
+                if (index == null && owners.size != 1) {
+                    throw ToolStreamProtocolException(
+                        code = CODE_AMBIGUOUS_IDENTITY,
+                        message = "repeated tool call id needs an explicit index",
+                    )
+                }
+                val call = owners.first()
                 if (index != null && call.index != null && call.index != index) {
-                    // 真实 id 已被另一个 index 的调用占用（进行中或已 End 都算）：
-                    // 收编会把两个逻辑调用的名称/参数拼进同一 part，必须拒绝。
+                    if (preserveIndexedIds && index >= 0 && owners.all { it.alwaysIndexed && !it.ended }) {
+                        return create(index, wireCallId, syntheticId)
+                    }
                     throw ToolStreamProtocolException(
                         code = CODE_ID_REUSED_ACROSS_INDEX,
                         message = "tool call id '$wireCallId' already bound to " +
@@ -143,9 +149,10 @@ internal class ToolCallLedger {
                     )
                 }
                 if (index != null) {
-                    // 该调用本身无 index：首个显式 index 是身份补全，收编后
-                    // index/id 双通（不是跨调用合并）。
+                    // 兼容首段无下标、后续按片段编号的网关。下标只是该调用的另一种查找方式。
                     byIndex[index] = call
+                } else {
+                    call.alwaysIndexed = false
                 }
                 return RouteResult(call, created = false, assignedId = null)
             }
@@ -169,6 +176,7 @@ internal class ToolCallLedger {
         // 调用时才可能唯一归属；否则（多候选/该 id 是新调用无从判断）拒绝。
         val unboundOpen = calls.values.filter { !it.ended && it.wireCallId == null }
         if (unboundOpen.size == 1) {
+            unboundOpen.single().alwaysIndexed = false
             return bind(unboundOpen.single(), wireCallId, created = false, via = "late-id")
         }
         throw ToolStreamProtocolException(
@@ -199,6 +207,7 @@ internal class ToolCallLedger {
         }
         val open = calls.values.filter { !it.ended }
         if (open.size == 1) {
+            open.single().alwaysIndexed = false
             return RouteResult(open.single(), created = false, assignedId = null)
         }
         // 账本已有多个调用（或只剩已结束的）：即使本包只剩一个元素也不得
@@ -232,16 +241,16 @@ internal class ToolCallLedger {
             }
             return RouteResult(call, created, assignedId = null) // 同 id 重发 no-op
         }
-        val owner = byWireId[wireCallId]
-        if (owner != null && owner !== call) {
+        val owners = byWireId[wireCallId]
+        if (owners != null && !(preserveIndexedIds && call.alwaysIndexed && owners.all { it.alwaysIndexed && !it.ended })) {
             throw ToolStreamProtocolException(
                 code = CODE_ID_CONFLICT,
                 message = "tool call id is used by two calls " +
-                    "('${owner.streamKey}' and '${call.streamKey}')",
+                    "('${owners.first().streamKey}' and '${call.streamKey}')",
             )
         }
         call.wireCallId = wireCallId
-        byWireId[wireCallId] = call
+        byWireId.getOrPut(wireCallId) { mutableListOf() }.add(call)
         return RouteResult(call, created, assignedId = wireCallId)
     }
 
@@ -253,7 +262,10 @@ internal class ToolCallLedger {
         )
         calls[call.streamKey] = call
         index?.let { byIndex[it] = call }
-        wireCallId?.let { call.wireCallId = it; byWireId[it] = call }
+        wireCallId?.let {
+            call.wireCallId = it
+            byWireId.getOrPut(it) { mutableListOf() }.add(call)
+        }
         return RouteResult(call, created = true, assignedId = null)
     }
 

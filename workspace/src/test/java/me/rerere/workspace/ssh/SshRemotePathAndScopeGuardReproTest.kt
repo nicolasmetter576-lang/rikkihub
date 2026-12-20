@@ -5,7 +5,6 @@ import me.rerere.workspace.LocalWorkspaceBackend
 import me.rerere.workspace.RootfsInstaller
 import me.rerere.workspace.WorkspaceManager
 import me.rerere.workspace.WorkspaceMountSelection
-import me.rerere.workspace.WorkspaceStorageArea
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -32,7 +31,6 @@ class SshRemotePathAndScopeGuardReproTest {
     private var currentTarget: SshTarget? = null
     private lateinit var pool: SshConnectionPool
     private lateinit var sshBackend: SshWorkspaceBackend
-    private lateinit var syncedBackend: SyncedBookSshBackend
 
     @Before
     fun setUp() {
@@ -40,9 +38,8 @@ class SshRemotePathAndScopeGuardReproTest {
         tempRoot = Files.createTempDirectory("ssh-repro-temp-").toFile()
         manager = WorkspaceManager(localBase)
         localBackend = LocalWorkspaceBackend(manager, RootfsInstaller(manager), tempRoot, null)
-        pool = SshConnectionPool({ root -> if (root == "ws1" || root == "book1") currentTarget else null })
+        pool = SshConnectionPool({ root -> if (root == "ws1") currentTarget else null })
         sshBackend = SshWorkspaceBackend(pool, localBackend, tempRoot)
-        syncedBackend = SyncedBookSshBackend(pool, sshBackend, localBackend)
     }
 
     @After
@@ -52,7 +49,7 @@ class SshRemotePathAndScopeGuardReproTest {
         tempRoot.deleteRecursively()
     }
 
-    private fun targetFor(remotePath: String, book: Boolean = false): SshTarget = SshTarget(
+    private fun targetFor(remotePath: String): SshTarget = SshTarget(
         config = SshEndpointConfig(
             host = "127.0.0.1",
             port = server.port,
@@ -62,7 +59,6 @@ class SshRemotePathAndScopeGuardReproTest {
             trustedFingerprint = server.fingerprint,
         ),
         secret = SshSecret.Password("secret123"),
-        isBookMode = book,
     )
 
     @Test
@@ -126,7 +122,7 @@ class SshRemotePathAndScopeGuardReproTest {
 
         // Scoped read must reject symlink target
         try {
-            sshBackend.openRootfsFileBounded("ws1", "/workspace/sub/escape.txt", 4096L, scopedMounts)
+            sshBackend.readRootfsFileBounded("ws1", "/workspace/sub/escape.txt", 4096L, scopedMounts) { it.readBytes() }
             fail("Expected scoped read of symlink escaping scope to be rejected")
         } catch (_: IllegalArgumentException) {
             // expected
@@ -135,75 +131,7 @@ class SshRemotePathAndScopeGuardReproTest {
         }
     }
 
-    @Test
-    fun `synced book rejects out-of-bounds writeRootfsText and case-insensitive dot-book structure`() = runBlocking {
-        val novel = File(server.rootDir, "novel").apply { mkdirs() }
-        File(novel, ".book").mkdirs()
-        File(novel, ".book/book.json").writeText("{\"format\":\"rikkihub-book\",\"version\":1,\"items\":[]}")
-        File(novel, "ch1.md").writeText("chapter 1")
 
-        currentTarget = targetFor("/novel", book = true)
-        manager.ensureWorkspace("book1")
-
-        try {
-            syncedBackend.writeRootfsText("book1", "/tmp/escape.txt", "bad", overwrite = true, WorkspaceMountSelection())
-            fail("Expected out-of-bounds book write to be rejected")
-        } catch (_: IllegalArgumentException) {
-            // expected
-        } catch (_: me.rerere.workspace.WorkspaceFileOperationException) {
-            // expected
-        }
-        assertFalse(
-            "Book out-of-bounds write must never write to phone linuxDir",
-            File(manager.linuxDir("book1"), "tmp/escape.txt").exists(),
-        )
-
-        // Case-insensitive .BOOK/book.json must be rejected
-        try {
-            syncedBackend.writeRootfsText("book1", "/workspace/.BOOK/book.json", "corrupt", overwrite = true, WorkspaceMountSelection())
-            fail("Expected case-insensitive .BOOK/book.json write to be rejected")
-        } catch (_: IllegalArgumentException) {
-            // expected
-        } catch (_: me.rerere.workspace.WorkspaceFileOperationException) {
-            // expected
-        }
-    }
-
-    @Test
-    fun `synced book rejects remote symlink write even without filesScope and rolls back mirror`() = runBlocking {
-        val outside = File(server.rootDir, "outside").apply { mkdirs() }
-        val outsideFile = File(outside, "victim.txt").apply { writeText("ORIGINAL") }
-        val novel = File(server.rootDir, "novel").apply { mkdirs() }
-        File(novel, ".book").mkdirs()
-        File(novel, ".book/book.json").writeText("{\"format\":\"rikkihub-book\",\"version\":1,\"items\":[]}")
-        File(novel, "ch1.md").writeText("ch1")
-        Files.createSymbolicLink(File(novel, "linked").toPath(), outside.toPath())
-
-        currentTarget = targetFor("/novel", book = true)
-        // Initial pull to populate mirror
-        assertEquals("ch1", syncedBackend.readTextSnapshot("book1", "ch1.md", WorkspaceStorageArea.FILES).content)
-
-        try {
-            syncedBackend.writeRootfsText(
-                "book1",
-                "/workspace/linked/victim.txt",
-                "OVERWRITTEN",
-                overwrite = true,
-                WorkspaceMountSelection(),
-            )
-            fail("Expected write through remote symlink dir to be rejected")
-        } catch (_: IllegalArgumentException) {
-            // expected
-        } catch (_: me.rerere.workspace.WorkspaceFileOperationException) {
-            // expected
-        }
-
-        assertEquals("Outside PC file must stay untouched", "ORIGINAL", outsideFile.readText())
-        assertFalse(
-            "Rejected content must not remain in local mirror",
-            File(syncedBackend.filesDir("book1"), "linked/victim.txt").exists(),
-        )
-    }
 
     @Test
     fun `SshRemotePaths rejects slash-drive-relative paths and supports strict Windows guest paths`() {
@@ -279,33 +207,4 @@ class SshRemotePathAndScopeGuardReproTest {
         assertEquals("sub", SshRemotePaths.resolveRemoteCommandCwd("/proj", "", "sub"))
     }
 
-    @Test
-    fun `synced book protects dot-book-branches node itself while allowing branch files and validates resolveRootfsFile state`() = runBlocking {
-        val novel = File(server.rootDir, "novel").apply { mkdirs() }
-        File(novel, ".book/branches").mkdirs()
-        File(novel, ".book/book.json").writeText("{\"format\":\"rikkihub-book\",\"version\":1,\"items\":[]}")
-        File(novel, "ch1.md").writeText("ch1")
-
-        // Before first sync (no matching state), resolveRootfsFile must return null
-        currentTarget = targetFor("/novel", book = true)
-        assertEquals(null, syncedBackend.resolveRootfsFile("book1", "/workspace/ch1.md", WorkspaceMountSelection()))
-
-        // .book/branches itself is protected; .book/branches/alt.md is allowed
-        assertTrue(SshRemotePaths.isProtectedBookStructureRelative(".book"))
-        assertTrue(SshRemotePaths.isProtectedBookStructureRelative(".BOOK/book.json"))
-        assertTrue(SshRemotePaths.isProtectedBookStructureRelative(".book/branches"))
-        assertTrue(SshRemotePaths.isProtectedBookStructureRelative(".BOOK/BRANCHES"))
-        assertFalse(SshRemotePaths.isProtectedBookStructureRelative(".book/branches/alt.md"))
-        assertFalse(SshRemotePaths.isProtectedBookStructureRelative(".BOOK/Branches/alt.md"))
-
-        // Writing a parallel branch file succeeds and syncs to PC
-        syncedBackend.writeRootfsText("book1", "/workspace/.book/branches/alt.md", "branch text", overwrite = true, WorkspaceMountSelection())
-        assertEquals("branch text", File(novel, ".book/branches/alt.md").readText())
-
-        // After sync, resolveRootfsFile resolves matching endpoint, and returns null after endpoint change
-        assertTrue(syncedBackend.resolveRootfsFile("book1", "/workspace/ch1.md", WorkspaceMountSelection()) != null)
-        File(server.rootDir, "novel2").mkdirs()
-        currentTarget = targetFor("/novel2", book = true)
-        assertEquals(null, syncedBackend.resolveRootfsFile("book1", "/workspace/ch1.md", WorkspaceMountSelection()))
-    }
 }

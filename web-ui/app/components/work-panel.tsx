@@ -5,6 +5,8 @@ import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { v4 as uuid } from "uuid";
 import { ContextManager } from "~/components/context-manager";
+import { SpecialistMemoryReviews } from "~/components/specialist-memory-reviews";
+import type { CompanionController } from "~/hooks/use-companion";
 import { SubagentToolCall } from "~/components/message/parts/tool-part";
 import { Button } from "~/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "~/components/ui/dialog";
@@ -12,7 +14,7 @@ import { Input } from "~/components/ui/input";
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "~/components/ui/sheet";
 import { ReadingSurface } from "~/components/reading-surface";
 import { Textarea } from "~/components/ui/textarea";
-import { failedStage, readWorkVersion, retryLabel, taskRows, useStopPress, type WorkController, type WorkDetail, type WorkTab, type WorkTask, type WorkVersion } from "~/hooks/use-work";
+import { failedStage, readWorkVersion, retryLabel, taskRows, useStopPress, type WorkController, type WorkDetail, type WorkTab, type WorkTask, type WorkVersion, type WorkReview, type Resolution } from "~/hooks/use-work";
 import { copyTextToClipboard } from "~/lib/clipboard";
 import { cn } from "~/lib/utils";
 import { attemptRecords, readWorkContext, readWorkEntry, readWorkLog } from "~/lib/work-records";
@@ -23,7 +25,7 @@ type Chat = { id: string; title: string };
 type RecipientChat = Chat & { recipient: { assistantId: string; generation: number; revision: number } };
 const recipientKey = ({ id, recipient }: RecipientChat) =>
   [id, recipient.assistantId, recipient.generation, recipient.revision].join("/");
-type PanelProps = { work: WorkController; chats: Chat[] };
+type PanelProps = { work: WorkController; chats: Chat[]; companion?: CompanionController };
 const selectClass = "h-8 min-w-0 max-w-full truncate rounded-md border bg-background px-2 text-sm";
 const date = (time: number) => new Date(time).toLocaleString();
 const short = (id: string) => id.slice(0, 8);
@@ -44,7 +46,7 @@ function TaskStatus({ task }: { task: WorkTask }) {
   const { t } = useTranslation("page", { keyPrefix: "work" });
   const problem = ["UNKNOWN", "FAILED", "INTERRUPTED"].includes(task.status);
   return <span className={cn("shrink-0 text-xs", problem ? "text-destructive" : "text-muted-foreground")}>
-    {task.status === "PAUSED" && task.error === "AWAITING_APPROVAL"
+    {task.error === "WAITING_TOOL" || task.status === "PAUSED" && task.error === "AWAITING_APPROVAL"
       ? t("awaitingApproval") : task.pauseRequested ? t("pausing") : t(`status.${task.status}`)}
   </span>;
 }
@@ -56,7 +58,7 @@ export function WorkToggle({ work }: { work: WorkController }) {
     title={t("title")} aria-label={t("title")} aria-expanded={!!work.tab}
     onClick={() => work.open(work.conversationId ? "current" : work.live.length ? "active" : "documents")}>
     <ListTree className="size-4" />
-    {!!work.live.length && <span className="absolute top-0 right-0 size-2 rounded-full bg-primary" />}
+    {work.live.some(task => !task.deferred) && <span className="absolute top-0 right-0 size-2 rounded-full bg-primary" />}
   </Button>;
 }
 
@@ -64,31 +66,63 @@ function StopButton({ task, work }: { task: WorkTask; work: WorkController }) {
   const { t } = useTranslation("page", { keyPrefix: "work" });
   const press = useStopPress(`${task.id}/${task.attempt}`, () => void work.control(task, "STOP"),
     task.actions.includes("STOP_TREE") ? () => void work.inspectTree(task) : undefined);
+  const target = task.label || (task.role === "main" ? t("main") : t("companion"));
   return <Button type="button" size="sm" variant="ghost" disabled={work.pending} {...press}
-    className="text-destructive"><Square className="size-3" />{t("actions.STOP")}</Button>;
+    aria-label={t("actions.STOP") + " · " + target} className="max-w-[42%] text-destructive">
+    <Square className="size-3" /><span className="truncate">{t("stopNamed", { name: target })}</span>
+  </Button>;
 }
 
 export function WorkProgress({ work, composerStop }: { work: WorkController; composerStop?: boolean }) {
   const { label, t } = useLabels(work.here);
-  const items = work.here.filter(task => task.role !== "main" || task.status !== "RUNNING" || task.pauseRequested);
+  const items = work.here.filter(task => task.role !== "main" || task.status !== "RUNNING" ||
+    task.pauseRequested || task.error === "WAITING_TOOL" || task.questionId);
   if (!items.length) return null;
-  const task = items.find(item => item.status === "SLEEPING") ?? items[0];
-  return <div className="mx-auto flex w-full max-w-3xl items-center gap-2 px-2 pb-1 text-xs">
-    <button type="button" className="flex min-h-8 min-w-0 flex-1 items-center gap-2 text-left"
-      onClick={() => work.open("current")}>
+  const questions = items.filter(item => item.questionId);
+  const task = questions[0] ?? items.find(item => item.error === "WAITING_TOOL" || item.error === "AWAITING_APPROVAL")
+    ?? items.find(item => item.role === "main" && item.status === "SLEEPING") ?? items[0];
+  const recipient = work.live.find(other => other.id === (task.questionTarget ?? task.parentId) && other.status !== "STOPPING");
+  return <div className="mx-auto flex w-full max-w-3xl shrink-0 flex-wrap items-center gap-1 bg-background px-2 pb-1 text-xs">
+    <button type="button" className="flex min-h-8 min-w-[min(11rem,100%)] flex-1 items-center gap-1 text-left"
+      onClick={() => { if (questions.length > 1) work.open("questions"); else work.inspect(task); }}>
       <ListTree className="size-4 shrink-0" />
-      <span className="min-w-0 truncate">{label(task)}</span><TaskStatus task={task} />
-      {items.length > 1 && <span>{t("count", { count: items.length })}</span>}
+      {questions.length > 0 ? <span className="line-clamp-2">
+        {questions.length > 1 ? t("openQuestions", { count: questions.length }) :
+          label(task) + " · " + (recipient ? t("waitingOn", { name: label(recipient) }) : t("parentStopped"))}
+      </span> : <><span className="min-w-0 truncate">{label(task)}</span><TaskStatus task={task} /></>}
+      {work.here.length > 1 && <span className="shrink-0">{t("count", { count: work.here.length })}</span>}
       <ChevronRight className="size-3 shrink-0" />
     </button>
-    {task.status === "SLEEPING" && <Button size="xs" variant="outline" disabled={work.pending}
+    {task.actions.includes("WAKE") && !task.questionId && <Button size="xs" variant="outline" disabled={work.pending}
       onClick={() => void work.control(task, "WAKE")}>{t("actions.WAKE")}</Button>}
-    {task.actions.includes("STOP") && !(composerStop && task === work.main) && <StopButton work={work} task={task} />}
+    {task.actions.includes("STOP") && !(composerStop && task === work.main) && <StopButton key={task.id} work={work} task={task} />}
   </div>;
 }
 
+function TaskBrief({ task, work }: { task: WorkTask; work: WorkController }) {
+  const { t } = useTranslation("page", { keyPrefix: "work" });
+  const { data } = useQuery({
+    queryKey: ["work", "brief", task.id, task.revision, task.questionId, task.recoveryEvidence],
+    queryFn: ({ signal }) => api.get<{
+      evidence?: string; request?: string; question?: string; saved: string[]; issues: number; draftBytes?: number;
+    }>("work/tasks/" + task.id + "/brief", { signal, cache: "no-store" }),
+    retry: false, gcTime: 0, refetchOnWindowFocus: false,
+  });
+  React.useLayoutEffect(() => {
+    if (data?.evidence) work.observed.current.set(task.id, data.evidence);
+  }, [task.id, work.observed, data?.evidence]);
+  if (!data) return null;
+  return <>
+    {(data.question || data.request) && <span className="line-clamp-2 break-words text-sm">{data.question || data.request}</span>}
+    {data.draftBytes != null && <span className="block text-xs">{t("draft")}</span>}
+    {data.issues > 0 && <span className="block text-xs">{t("reviewPending", { count: data.issues })}</span>}
+    {data.saved.map((label, index) => <span key={index} className="block truncate text-xs text-primary">{t("saved")} · {label}</span>)}
+  </>;
+}
+
 function TaskList({ work, chats }: PanelProps) {
-  const rows = work.tab === "recovery" ? work.recovery : work.tab === "active" ? work.live : work.tasks;
+  const rows = work.tab === "questions" ? work.here.filter(task => task.questionId)
+    : work.tab === "recovery" ? work.recovery : work.tab === "active" ? work.live : work.tasks;
   const { label, name, t } = useLabels(rows);
   const [role, setRole] = React.useState("");
   const roles = new Map(rows.map(task => [task.role, label(task)]));
@@ -111,19 +145,21 @@ function TaskList({ work, chats }: PanelProps) {
             <TaskStatus task={task} />
             <ChevronRight className="size-3 shrink-0" />
           </span>
-          <span className="block truncate text-xs text-muted-foreground">
+          {!recovery && !task.questionId && <span className="block truncate text-xs text-muted-foreground">
             {task.parentId ? name(task.parentId) + " → " : ""}{short(task.id)} · {date(task.updatedAt)}
-          </span>
-          {task.conversationId !== work.conversationId && <span className="block truncate text-xs">
-            {chats.find(chat => chat.id === task.conversationId)?.title || short(task.conversationId)}
           </span>}
+          {recovery && <time className="block text-xs text-muted-foreground">{date(task.updatedAt)}</time>}
+          {task.conversationId !== work.conversationId && chats.find(chat => chat.id === task.conversationId)?.title && (
+            <span className="block truncate text-xs">{chats.find(chat => chat.id === task.conversationId)?.title}</span>
+          )}
           {!!task.waitIds.length && <span className="block break-words text-xs">
             {t(task.waitAny ? "waitAny" : "waitAll")} · {task.waitIds.map(name).join(", ")}
           </span>}
           {task.questionId && <span className="block text-xs">{t("answerNeeded")}</span>}
+          {(recovery || task.questionId) && <TaskBrief task={task} work={work} />}
           {task.resultId && <span className="block text-xs text-primary">{t("saved")}</span>}
-          {task.draftId && <span className="block text-xs">{t("draft")}</span>}
-          {task.error && task.error !== "AWAITING_APPROVAL" && <span className="line-clamp-2 break-words text-xs text-destructive">{task.error}</span>}
+          {task.draftId && !recovery && !task.questionId && <span className="block text-xs">{t("draft")}</span>}
+          {!recovery && task.error && !["AWAITING_APPROVAL", "WAITING_TOOL"].includes(task.error) && <span className="line-clamp-2 break-words text-xs text-destructive">{task.error}</span>}
         </button>
         {recovery && task.actions.includes("RESUME") && <label className="flex shrink-0 items-center gap-2 py-2 text-xs">
           <input type="checkbox" disabled={work.pending} checked={work.chosen.some(item => item.id === task.id)}
@@ -138,8 +174,9 @@ function TaskList({ work, chats }: PanelProps) {
     </div>
     {recovery && <div className="sticky bottom-0 flex flex-wrap gap-2 bg-background py-2">
       <Button variant="outline" size="sm" disabled={work.pending} onClick={work.close}>{t("later")}</Button>
-      <Button size="sm" disabled={work.pending || !work.chosen.length}
-        onClick={() => void work.resumeSelected()}>{t("resumeSelected", { n: work.chosen.length })}</Button>
+      {visible.some(({ task }) => task.actions.includes("RESUME")) &&
+        <Button size="sm" disabled={work.pending || !work.chosen.length}
+          onClick={() => void work.resumeSelected()}>{t("resumeSelected", { n: work.chosen.length })}</Button>}
     </div>}
   </div>;
 }
@@ -222,11 +259,180 @@ function AttemptHistory({ task, attempt, all }: {
   </>;
 }
 
+function ReviewSteps({ task, work, review, view }: {
+  task: WorkTask; work: WorkController; review: WorkReview; view: (id: string) => void;
+}) {
+  const { t, label } = useLabels(work.tasks);
+  const targets = Object.entries(review.recipients);
+  const onlyMain = review.newTask && task.role === "main" && targets.length === 1 && targets[0][0].startsWith("main/")
+    ? targets[0][0] : undefined;
+  const [choices, setChoices] = React.useState<Record<string, Resolution>>({});
+  const [version, setVersion] = React.useState(onlyMain && review.saved.length === 1 ? review.saved[0].id : undefined);
+  const [picked, setRecipient] = React.useState<string>();
+  const recipient = onlyMain ?? (picked && picked in review.recipients ? picked : undefined);
+  const id = React.useRef(uuid());
+  const canResolve = review.recordOnly || !task.questionId && task.resumeStatus !== "PAUSED" && task.resumeStatus !== "STOPPING" &&
+    (task.status === "UNKNOWN" || !!review.saved.length || review.newTask || !!review.issues.length);
+  const change = () => { id.current = uuid(); };
+  const summaries = review.issues.map(issue => {
+    const sender = issue.target || t("user");
+    if (issue.kind === "RESULT") return t(issue.received ? "reconnect.resultProcessing" : "reconnect.resultPending",
+      { sender, recipient: label(task) });
+    if (issue.kind) return sender + " → " + label(task) + " · " + t("kind." + issue.kind);
+    const contact = issue.contact && ["ask", "reply", "wake", "wait", "message", "status"].includes(issue.name);
+    const action = issue.stableId && (["workspace_edit_file", "edit_file"].includes(issue.stableId)
+      ? t("reconnect.edit") : ["workspace_write_file", "write_file"].includes(issue.stableId)
+      ? t("reconnect.write") : ["workspace_shell", "bash", "run_command"].includes(issue.stableId)
+      ? t("reconnect.command") : null);
+    return [action, issue.target, contact ? t("contact." + issue.name) : null,
+      issue.contact ? t("contactUnknown") : t("diagnosis.factText.UNCONFIRMED")].filter(Boolean).join(" · ");
+  });
+  return <section className="space-y-2 text-sm">
+    {!review.recordOnly && <button type="button" className="w-full py-1 text-left" onClick={() => view(task.inputId)}>
+      <strong className="text-xs text-primary">{t("input")}</strong>
+      <span className="line-clamp-3 whitespace-pre-wrap">{review.request}</span>
+    </button>}
+    {review.saved.map(item => <div key={item.id} className="flex min-w-0 items-center gap-2">
+      <button type="button" className="min-w-0 flex-1 py-1 text-left" onClick={() => view(item.id)}>
+        <strong className="text-xs text-primary">{t("reconnect.resultBy", { sender: item.label })}</strong>
+        <span className="line-clamp-3 whitespace-pre-wrap">{review.excerpts?.[item.id]}</span>
+      </button>
+      {canResolve && <Button size="sm" variant={version === item.id ? "default" : "outline"}
+        aria-pressed={version === item.id} onClick={() => { change(); setVersion(version === item.id ? undefined : item.id); }}>
+        {t("useResult")}
+      </Button>}
+    </div>)}
+    {review.recordOnly && <p>{t("contact.hold_notice")}</p>}
+    {summaries.length > 0 && <p>{summaries[0]}</p>}
+    {summaries.length > 1 && <p className="text-xs text-muted-foreground">{t("reviewPending", { count: summaries.length })}</p>}
+    {review.reason && <p>{t("reconnect.reason." + review.reason)}</p>}
+    {canResolve && <>
+      {review.newTask && !onlyMain && !!targets.length && <label className="block space-y-1">
+        <span className="block">{t("continueNew")}</span>
+        <select className={selectClass} value={recipient ?? ""} onChange={event => {
+          change(); setRecipient(event.target.value);
+        }}>
+          <option value="" disabled>{t("chooseRecipient")}</option>
+          {targets.map(([key, name]) => {
+            const role = key.startsWith("main/") ? t("main") : t("companion");
+            return <option key={key} value={key}>{role === name ? name : role + " · " + name}</option>;
+          })}
+        </select>
+      </label>}
+      {!!review.issues.length && <details open={review.recordOnly || undefined} className="space-y-2">
+        <summary className="cursor-pointer text-primary">{t("reconnect.options")}</summary>
+        {review.issues.map((issue, index) => <label key={issue.id} className="flex flex-wrap items-center gap-2">
+          <span className="min-w-0 flex-1">{summaries[index]}
+            {issue.preview && <span className="block whitespace-pre-wrap">{issue.preview}</span>}
+            {issue.missingRequest && <span className="block text-xs text-destructive">{t("requestMissing")}</span>}
+          </span>
+          <select className={selectClass} value={choices[issue.id] ?? "HOLD"} onChange={event => {
+            change(); setChoices({ ...choices, [issue.id]: event.target.value as Resolution });
+          }}>
+            <option value="HOLD">{t("holdStep")}</option>
+            <option value="SKIP">{t("skipStep")}</option>
+            <option value="ALREADY_DONE">{t("markStep")}</option>
+            {issue.canRepeat && <option value="REPEAT">{t("repeatStep")}</option>}
+          </select>
+        </label>)}
+      </details>}
+      {onlyMain && review.recipients[onlyMain] !== t("main") && <p className="text-xs">{t("main")} · {review.recipients[onlyMain]}</p>}
+      {(!review.newTask || !!recipient) && (!review.requireVersion || !!version) &&
+        <Button key={recipient} size="sm" className="h-auto max-w-full whitespace-normal" disabled={work.pending ||
+          (review.recordOnly && !Object.values(choices).some(choice => choice !== "HOLD"))}
+          onClick={() => void work.resolve(task, review, choices, id.current, version, recipient)}>
+          {t(review.recordOnly ? "recordReview" : onlyMain ? (version ? "reconnect.sendResult" : "reconnect.sendRequest") :
+            version ? "continueResult" : "continueReviewed")}
+        </Button>}
+    </>}
+  </section>;
+}
+
+interface ReplyDraft { text: string; question: string | null; id: string; start: number; end: number }
+
+function ReplyForm({ work, task, data, possible }: {
+  work: WorkController; task: WorkTask; data?: WorkDetail; possible: boolean;
+}) {
+  const { t, name } = useLabels(work.tasks);
+  const key = "rikkihub/work/reply/" + task.id;
+  const [draft, setDraft] = React.useState<ReplyDraft | null>(() => {
+    try { return JSON.parse(localStorage.getItem(key) ?? "null"); } catch { return null; }
+  });
+  const field = React.useRef<HTMLTextAreaElement>(null);
+  const restored = React.useRef(false);
+  const original = draft ? draft.question : task.questionId;
+  const question = data?.deliveries.find(event => event.id === original);
+  const obsolete = !!draft && draft.question !== task.questionId;
+  const body = useQuery({
+    queryKey: ["work-question", question?.versionId], enabled: !!question?.versionId,
+    queryFn: ({ signal }) => readWorkVersion(question!.versionId!, signal), retry: false, gcTime: 0, staleTime: Infinity,
+  });
+  const latest = useQuery({
+    queryKey: ["work", "next-question", task.id, task.questionId],
+    enabled: obsolete && !!task.questionId,
+    queryFn: ({ signal }) => api.get<{ question: string }>("work/tasks/" + task.id + "/brief", { signal, cache: "no-store" }),
+    retry: false, gcTime: 0,
+  });
+  React.useEffect(() => {
+    try {
+      if (draft) localStorage.setItem(key, JSON.stringify(draft));
+      else localStorage.removeItem(key);
+    } catch { toast.error(t("draftUnsaved")); }
+    if (!restored.current && field.current) {
+      restored.current = true;
+      if (draft) field.current.setSelectionRange(draft.start, draft.end);
+    }
+  }, [draft, key, t]);
+  const waiting = work.tasks.filter(item => data?.deliveries.some(event =>
+    event.id === item.questionId && event.targetId === task.id));
+  if (!possible && !draft && !question && !waiting.length) return null;
+  return <form className="space-y-1" onSubmit={async e => {
+    e.preventDefault();
+    if (!draft || !possible || obsolete || !draft.text.trim()) return;
+    if (await work.instruct(task, draft.text, draft.question, draft.id)) {
+      setDraft(current => current?.id === draft.id ? null : current);
+    }
+  }}>
+    {waiting.map(source => <Button type="button" key={source.id} variant="outline" size="sm" onClick={() => work.inspect(source)}>
+      {name(source.id)} · {t("answerNeeded")}
+    </Button>)}
+    {question && <div className="max-h-[28dvh] overflow-y-auto whitespace-pre-wrap text-sm">
+      <div className="text-xs text-muted-foreground">
+        {name(question.targetId)} · {t(`stage.${question.stage}`)}
+      </div>
+      {body.data?.text ?? t(body.isError ? "readFailed" : "loading")}
+    </div>}
+    {obsolete && <p className="text-xs text-destructive">{t("draftStale")}</p>}
+    {(possible || draft) && <div className="flex items-center gap-1">
+      <Textarea ref={field} aria-label={t(original ? "answer" : "instruction")} className="min-h-14 max-h-28 min-w-0 flex-1"
+      value={draft?.text ?? ""}
+      placeholder={t("instructionHint")} onChange={e => {
+        const el = e.currentTarget;
+        setDraft(el.value ? { text: el.value, question: draft ? draft.question : task.questionId,
+          id: uuid(), start: el.selectionStart, end: el.selectionEnd } : null);
+      }}
+      onSelect={e => {
+        const { selectionStart: start, selectionEnd: end } = e.currentTarget;
+        setDraft(current => current && (current.start !== start || current.end !== end) ? { ...current, start, end } : current);
+      }} />
+      {possible && !obsolete && <Button size="sm" className="h-auto max-w-[42%] whitespace-normal"
+        disabled={work.pending || !draft?.text.trim()}>
+        {t(task.questionId ? "answer" : "instruction")}
+      </Button>}
+    </div>}
+    {obsolete && latest.data?.question && <p className="line-clamp-3 break-words text-xs">{latest.data.question}</p>}
+    {obsolete && draft && possible && <Button type="button" variant="outline" size="sm"
+      disabled={!!task.questionId && !latest.data?.question}
+      onClick={() => setDraft({ ...draft, question: task.questionId, id: uuid() })}>
+      {t(task.questionId ? "useForQuestion" : "useForNote")}
+    </Button>}
+  </form>;
+}
+
 function TaskDetail({ work, task, view }: {
   work: WorkController; task: WorkTask; view: (id: string) => void;
 }) {
   const { t, name, label } = useLabels(work.tasks);
-  const [text, setText] = React.useState("");
   const [context, setContext] = React.useState(false);
   const detail = useQuery({
     queryKey: ["work", "detail", task.id],
@@ -234,7 +440,7 @@ function TaskDetail({ work, task, view }: {
     retry: false, gcTime: 0,
   });
   const data = detail.isSuccess ? detail.data : undefined;
-  const possible = task.actions.includes("STOP") && !["INTERRUPTED", "UNKNOWN"].includes(task.status);
+  const possible = task.actions.includes("STOP") && (!!task.questionId || !["INTERRUPTED", "UNKNOWN"].includes(task.status));
   const role = task.role === "main" || task.role === "companion" || task.role.startsWith("expert:") ? task.role : null;
   const diagnosis = data?.diagnosis?.attempt === task.attempt && data.diagnosis.revision === task.revision
     ? data.diagnosis : undefined;
@@ -242,7 +448,7 @@ function TaskDetail({ work, task, view }: {
   const [redirect, setRedirect] = React.useState<WorkTask>();
   const [joining, setJoining] = React.useState(false);
   const [offset, setOffset] = React.useState(0);
-  const continuation = data?.operations.filter(item => item.name === "CONTINUATION").at(-1);
+  const continuation = data?.operations.filter(item => item.name === "CONTINUATION" && item.scope).at(-1);
   const fragmentId = continuation ? (continuation.attempt === task.attempt ? continuation.scope : undefined)
     : data?.files.filter(file => file.label === "未合并的续写片段").at(-1)?.id;
   const draftId = task.draftId;
@@ -262,16 +468,30 @@ function TaskDetail({ work, task, view }: {
       onClick={() => work.setSelected(member)}>{name(id)}</Button>;
   };
   return <div className="space-y-3 break-words text-sm">
-    <div className="space-y-1">
-      <div className="flex items-center gap-2"><strong className="min-w-0 flex-1">{label(task)}</strong><TaskStatus task={task} /></div>
-      <div className="break-all text-xs text-muted-foreground">{task.role} · {task.id}</div>
+    <div className="flex items-center gap-2"><strong className="min-w-0 flex-1">{label(task)}</strong><TaskStatus task={task} /></div>
+    <ReplyForm key={task.id} work={work} task={task} data={data} possible={possible} />
+    {data?.review && <ReviewSteps key={data.review.key + Object.keys(data.review.recipients).join()} task={task}
+      work={work} review={data.review} view={view} />}
+    <details className="space-y-1">
+      <summary className="cursor-pointer text-xs text-muted-foreground">{t("reconnect.details")}</summary>
+      <div className="select-text break-all text-xs text-muted-foreground">{task.role} · {task.id}</div>
+      {data?.review?.draftBytes != null && <p className="select-text break-all text-xs">
+        {t("draft")} · {data.review.draftBytes} B · {task.draftId}
+      </p>}
+      {data?.review?.issues.map(issue => <p key={issue.id} className="select-text break-all text-xs">
+        #{issue.attempt} · {issue.name} · {issue.id} · {date(issue.at)} {issue.code}
+        {issue.preview && <span className="block whitespace-pre-wrap">{issue.preview}</span>}
+      </p>)}
+      {data?.review?.saved.map(item => <p key={item.id} className="select-text break-all text-xs">
+        {item.label} · v{item.version} · {item.bytes} B · {item.id}
+      </p>)}
       <div className="break-all text-xs">{backend?.displayName || backend?.modelId || task.backend || t("unknown")} · {t("attempt", { n: task.attempt })}</div>
       <div className="text-xs text-muted-foreground">{date(task.createdAt)} → {date(task.updatedAt)}</div>
       {task.parentId && <p>{t("from")} {related(task.parentId)}
         {!task.controlParentId && <span className="text-xs">{t("detached")}</span>}</p>}
       {task.independent && <p>{t("independent")}</p>}
       {task.waitIds.length > 0 && <div>{t(task.waitAny ? "waitAny" : "waitAll")} {task.waitIds.map(related)}</div>}
-      {task.questionId && <p>{t("answerNeeded")} · {short(task.questionId)}</p>}
+      {task.questionId && <p>{t("answerNeeded")}</p>}
       {!task.autoWake && <p className="text-xs">{t("manualWake")}</p>}
       {diagnosis && <details className="space-y-1 text-xs">
         <summary className="cursor-pointer text-destructive">
@@ -285,9 +505,9 @@ function TaskDetail({ work, task, view }: {
         <strong>{t("diagnosis.next")}</strong>
         <p>{t(`diagnosis.nextText.${diagnosis.next}`)}</p>
       </details>}
-    </div>
+    </details>
     <div className="flex flex-wrap gap-1.5">
-      <Button size="sm" variant="secondary" onClick={() => view(task.inputId)}>{t("input")}</Button>
+      {(!data?.review || data.review.recordOnly) && <Button size="sm" variant="secondary" onClick={() => view(task.inputId)}>{t("input")}</Button>}
       {canJoin && <Button size="sm" variant="outline" onClick={() => setJoining(true)}>{t("joinFragment")}</Button>}
       {canJoin && joining && <Dialog open onOpenChange={setJoining}>
         <DialogContent className="max-h-[85dvh] overflow-y-auto">
@@ -331,17 +551,10 @@ function TaskDetail({ work, task, view }: {
       </div>
       {task.actions.includes("PAUSE") && <p className="text-xs text-muted-foreground">{t("safePause")}</p>}
     </div>}
-    {possible && <form className="space-y-1" onSubmit={async e => {
-      e.preventDefault();
-      if (text.trim() && await work.instruct(task, text)) setText("");
-    }}>
-      <Textarea aria-label={t("instruction")} className="min-h-16" value={text} disabled={work.pending}
-        placeholder={t("instructionHint")} onChange={e => setText(e.target.value)} />
-      <Button size="sm" disabled={work.pending || !text.trim()}>{t(task.questionId ? "answer" : "instruction")}</Button>
-    </form>}
     {detail.isError && <p role="alert">{t("readFailed")}</p>}
     {detail.isPending && <p role="status">{t("loading")}</p>}
-    {data && <div className="space-y-3 text-xs">
+    {data && <details open={data.review ? undefined : true} className="space-y-3 text-xs select-text">
+      <summary className="cursor-pointer font-medium">{t("communication")} · {t("timeline")}</summary>
       {!!data.files?.length && <section className="space-y-1">
         <strong>{t("fileVersions")}</strong>
         <p className="text-muted-foreground">{t("fileHint")}</p>
@@ -390,7 +603,7 @@ function TaskDetail({ work, task, view }: {
         </div>)}
         {!data.attempts.length && <p className="text-muted-foreground">{t("noOperations")}</p>}
       </section>
-    </div>}
+    </details>}
     {context && role && <ContextManager conversationId={task.conversationId} target={{ tab: "records", anchor: task.anchor, role }}
       draft={[]} busy={work.live.some(other => other.conversationId === task.conversationId && other.status === "RUNNING")}
       close={() => setContext(false)} />}
@@ -571,17 +784,33 @@ function VersionDialog({ id, work, view, redirect }: { work: WorkController; id:
   </Dialog>;
 }
 
-export function WorkPanel({ work, chats }: PanelProps) {
+export function WorkPanel({ work, chats, companion }: PanelProps) {
   const { label, t } = useLabels(work.tasks);
   const [version, view] = React.useState<string>();
+  const [viewport, setViewport] = React.useState<React.CSSProperties>();
+  React.useLayoutEffect(() => {
+    const visual = window.visualViewport;
+    if (!visual || !work.tab) return;
+    const resize = () => {
+      setViewport({ height: visual.height, top: visual.offsetTop });
+    };
+    resize();
+    visual.addEventListener("resize", resize);
+    visual.addEventListener("scroll", resize);
+    return () => {
+      visual.removeEventListener("resize", resize);
+      visual.removeEventListener("scroll", resize);
+    };
+  }, [work.tab]);
   if (!work.allowed) return null;
   const tabs: WorkTab[] = work.conversationId ? ["current", "active", "documents"] : ["active", "documents"];
   if (work.recovery.length || work.tab === "recovery") tabs.push("recovery");
+  if (work.here.some(task => task.questionId) || work.tab === "questions") tabs.push("questions");
   const tree = work.preview;
   const affected = tree?.filter(task => task.actions.includes("STOP")) ?? [];
   return <>
     <Sheet open={!!work.tab} onOpenChange={open => { if (!open) work.close(); }}>
-      <SheetContent aria-describedby={undefined} className="w-full gap-0 sm:max-w-lg">
+      <SheetContent aria-describedby={undefined} style={viewport} className="w-full gap-0 sm:max-w-lg">
         <SheetHeader className="gap-2 pb-2">
           <SheetTitle className="flex h-7 items-center gap-2 pr-7">
             {work.selected && <Button aria-label={t("back")} size="icon-sm" variant="ghost"
@@ -598,7 +827,10 @@ export function WorkPanel({ work, chats }: PanelProps) {
         </SheetHeader>
         <div key={work.selected?.id ?? work.tab} className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 pb-6">
           {work.selected ? (work.focused
-            ? <TaskDetail task={work.focused} work={work} view={view} />
+            ? <>
+              {companion?.id === work.focused.conversationId && <SpecialistMemoryReviews c={companion} taskId={work.focused.id} />}
+              <TaskDetail task={work.focused} work={work} view={view} />
+            </>
             : <p role="status">{t(work.loading ? "loading" : "readFailed")}</p>)
             : work.tab === "documents" ? <DocumentList work={work} view={view} />
               : <TaskList work={work} chats={chats} />}

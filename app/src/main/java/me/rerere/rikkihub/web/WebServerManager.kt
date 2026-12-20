@@ -20,7 +20,6 @@ import kotlinx.coroutines.withContext
 import me.rerere.ai.provider.ProviderManager
 import me.rerere.rikkihub.AppScope
 import me.rerere.rikkihub.data.ai.TranslationHandler
-import me.rerere.rikkihub.data.ai.tools.WorkspacePersistentBashSessionManager
 import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.files.FilesManager
 import me.rerere.rikkihub.data.repository.ConversationRepository
@@ -289,7 +288,6 @@ class WebServerManager(
     private val providerManager: ProviderManager,
     private val workspaceRepository: WorkspaceRepository,
     private val terminalManager: WebWorkspaceTerminalManager,
-    private val persistentBashSessionManager: WorkspacePersistentBashSessionManager,
     private val favoriteRepo: FavoriteRepository,
     private val translationHandler: TranslationHandler,
     private val deviceService: me.rerere.rikkihub.data.workspace.WorkspaceDeviceDirectoryService? = null,
@@ -305,7 +303,6 @@ class WebServerManager(
     private val characterService: me.rerere.rikkihub.data.character.CharacterService? = null,
     private val usageStats: me.rerere.rikkihub.web.routes.WebUsageStats? = null,
     private val fileManager: me.rerere.rikkihub.data.files.FileManagerService? = null,
-    private val book: me.rerere.rikkihub.web.routes.WebBookServices? = null,
     private val remoteService: me.rerere.rikkihub.data.workspace.WorkspaceRemoteService? = null,
     private val acpSessionManager: me.rerere.rikkihub.data.cli.AcpSessionManager? = null,
     private val envSetupService: me.rerere.rikkihub.data.workspace.WorkspaceEnvSetupService? = null,
@@ -368,7 +365,6 @@ class WebServerManager(
                                 providerManager,
                                 workspaceRepository,
                                 terminalManager,
-                                persistentBashSessionManager,
                                 favoriteRepo,
                                 translationHandler,
                                 deviceService = deviceService,
@@ -384,7 +380,6 @@ class WebServerManager(
                                 characterService = characterService,
                                 usageStats = usageStats,
                                 fileManager = fileManager,
-                                book = book,
                                 remoteService = remoteService,
                                 acpSessionManager = acpSessionManager,
                                 envSetupService = envSetupService,

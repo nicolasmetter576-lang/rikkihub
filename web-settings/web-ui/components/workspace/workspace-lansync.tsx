@@ -100,7 +100,6 @@ export function WorkspaceLanSync({ workspaceId, ref }: { workspaceId: string; re
   const folder = wsQuery.data?.folder ?? null;
   const status = wsQuery.data?.status ?? null;
   const conflictsCount = wsQuery.data?.conflicts ?? 0;
-  const bookMode = wsQuery.data?.bookMode === true;
   const devices = stateQuery.data?.devices ?? [];
 
   const refresh = React.useCallback(async () => {
@@ -383,7 +382,6 @@ export function WorkspaceLanSync({ workspaceId, ref }: { workspaceId: string; re
             >
               {t("lansync.ignore_rules")}
             </Button>
-            {!bookMode ? (
               <Button
                 type="button"
                 size="sm"
@@ -393,7 +391,6 @@ export function WorkspaceLanSync({ workspaceId, ref }: { workspaceId: string; re
               >
                 {t("lansync.versions")}
               </Button>
-            ) : null}
             <Button
               type="button"
               size="sm"

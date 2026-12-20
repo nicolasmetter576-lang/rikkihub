@@ -136,9 +136,9 @@ import me.rerere.rikkihub.data.board.BoardCharacterPackBridge
 import me.rerere.rikkihub.data.board.BoardPresetRegistry
 import me.rerere.rikkihub.data.board.CompanionEngine
 import me.rerere.rikkihub.data.board.CompanionRoute
-import me.rerere.rikkihub.data.book.history.BookHistory
-import me.rerere.rikkihub.ui.pages.extensions.workspace.book.turnCards
 import me.rerere.rikkihub.data.model.CollaborationMode
+import me.rerere.rikkihub.data.model.automaticCollaboration
+import me.rerere.rikkihub.data.model.resolveCollaboration
 import me.rerere.rikkihub.data.board.BundledBoardInfo
 import me.rerere.rikkihub.data.cli.CliAgent
 import me.rerere.rikkihub.ui.components.richtext.LocalChatWorkspaceId
@@ -152,6 +152,7 @@ import me.rerere.rikkihub.data.datastore.getCurrentAssistant
 import me.rerere.rikkihub.data.datastore.getSelectedASRProvider
 import me.rerere.rikkihub.data.files.FilesManager
 import me.rerere.rikkihub.data.model.Assistant
+import me.rerere.rikkihub.data.model.PendingToolRef
 import me.rerere.rikkihub.data.model.Conversation
 import me.rerere.rikkihub.data.model.MessageNode
 import me.rerere.rikkihub.data.repository.CharacterRepository
@@ -426,8 +427,9 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, ch
     }
 
     val chatListState = rememberLazyListState()
+    val mainAnchor = "main/${conversation.selectedBranch}"
     val jump = draftHost?.session?.jump?.takeIf { it.chat == id }
-    LaunchedEffect(jump, nodeId, conversation.messageNodes.size) {
+    LaunchedEffect(jump, nodeId, conversation.messageNodes.size, mainAnchor) {
         val nodes = conversation.messageNodes
         if (jump != null) {
             val index = nodes.indexOfFirst {
@@ -442,6 +444,19 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, ch
             if (index >= 0) chatListState.scrollToItem(index, if (nodeId == null) location?.second ?: 0 else 0)
             else if (nodeId == null) chatListState.requestScrollToItem(nodes.size + 5)
             vm.chatListInitialized = true
+        }
+    }
+    LifecycleResumeEffect(draft, mainAnchor, chatListState) {
+        val anchor = draft.anchors[mainAnchor]
+        if (jump == null && nodeId == null && anchor != null && conversation.messageNodes.isNotEmpty()) {
+            chatListState.requestScrollToItem(anchor.first.coerceAtMost(conversation.messageNodes.lastIndex), anchor.second)
+            vm.chatListInitialized = true
+        }
+        onPauseOrDispose {
+            if (chatListState.layoutInfo.visibleItemsInfo.isNotEmpty()) {
+                draft.anchors[mainAnchor] = chatListState.firstVisibleItemIndex to chatListState.firstVisibleItemScrollOffset
+                drafts.save(vm.conversation.value, draft)
+            }
         }
     }
     DisposableEffect(id, chatListState) {
@@ -636,7 +651,8 @@ private fun ChatPageContent(
     var showCollaboration by remember(conversation.id) { mutableStateOf(false) }
     var focusInboxItem by remember(conversation.id) { mutableStateOf<String?>(null) }
     val recipient = if (showCompanion && library != null) route.identity else null
-    val materialDraft = vm.materialDraft
+    val draft = vm.draft
+    val materialDraft = draft.material
     var stewardViewActive by rememberSaveable(conversation.id.toString(), inputState) { mutableStateOf(vm.showingCompanion) }
     SideEffect { vm.showingCompanion = stewardViewActive }
     LaunchedEffect(board.viewLoaded, showCompanion) {
@@ -669,12 +685,15 @@ private fun ChatPageContent(
         stewardHistory?.displayItems(stewardInbox).orEmpty()
     }
     val stewardInputState = vm.draft.companion(route.mode, route.specialistId)
-    val stewardListState = remember(inputState) { LazyListState(vm.draft.stewardIndex, vm.draft.stewardOffset) }
+    val companionKey = "${route.mode}/${route.specialistId}"
+    val stewardListState = remember(stewardInputState) {
+        val anchor = vm.draft.anchors[companionKey]
+        LazyListState(anchor?.first ?: 0, anchor?.second ?: 0)
+    }
     DisposableEffect(stewardListState) {
         val owner = vm.draft
         onDispose {
-            owner.stewardIndex = stewardListState.firstVisibleItemIndex
-            owner.stewardOffset = stewardListState.firstVisibleItemScrollOffset
+            owner.anchors[companionKey] = stewardListState.firstVisibleItemIndex to stewardListState.firstVisibleItemScrollOffset
         }
     }
     var sendingToCompanion by remember(conversation.id) { mutableStateOf(false) }
@@ -740,6 +759,10 @@ private fun ChatPageContent(
     val tasks by remember(work, conversation.id) {
         work?.ledger?.observe(conversation.id.toString()) ?: kotlinx.coroutines.flow.flowOf(emptyList())
     }.collectAsStateWithLifecycle(initialValue = emptyList())
+    val deferredTasks by remember(work) {
+        work?.ledger?.observeDeferred() ?: kotlinx.coroutines.flow.flowOf(emptySet())
+    }.collectAsStateWithLifecycle(initialValue = emptySet())
+    val visibleTasks = if (deferredTasks.isEmpty()) tasks else tasks.filterNot { it.id in deferredTasks }
     val companionActivity = boardSteward.activity.collectAsStateWithLifecycle().value[stewardKey]
     val activeBoardRequest = companionActivity?.takeIf { activity ->
         activity.boardTarget?.let(route::acceptsDestination) == true
@@ -1249,11 +1272,23 @@ private fun ChatPageContent(
             is CompanionEngine.StewardBackend.Agy -> stewardSubtitle
             is CompanionEngine.StewardBackend.Unavailable -> return@let null
         }
-        val runtimeId = if (stewardBackend is CompanionEngine.StewardBackend.Agy) cliRuntime?.currentModelId ?: conversation.cliSession?.modelId else null
-        MaterialRecipient(identity, "$identity:$runtimeId:$companionTitle", "$companionTitle · $label")
+        MaterialRecipient(identity, "${route.key}:${route.conversation.generation}:${route.assistant.id}:$companionKey", "$companionTitle · $label",
+            stewardBackend !is CompanionEngine.StewardBackend.Api || me.rerere.ai.provider.Modality.IMAGE in stewardBackend.model.inputModalities,
+            route.encodeDestination())
     }
     val latestMaterialKey by rememberUpdatedState(materialRecipient?.key)
     var routing by remember(conversation.id) { mutableStateOf(false) }
+    var partialDelivery by remember(conversation.id) {
+        mutableStateOf<Pair<String, kotlinx.coroutines.CompletableDeferred<Boolean>>?>(null)
+    }
+    partialDelivery?.let { (issues, decision) ->
+        AlertDialog(
+            onDismissRequest = { decision.complete(false) },
+            text = { Text(issues, Modifier.verticalScroll(rememberScrollState())) },
+            confirmButton = { TextButton(onClick = { decision.complete(true) }) { Text(stringResource(R.string.material_send_valid)) } },
+            dismissButton = { TextButton(onClick = { decision.complete(false) }) { Text(stringResource(R.string.cancel)) } },
+        )
+    }
     fun sendRoutedAttachments(answer: Boolean): Boolean {
         if (routing) return true
         if (inputState.agyHistoryEditor) return false
@@ -1289,33 +1324,55 @@ private fun ChatPageContent(
         routing = true
         scope.launch {
             try {
-                val payload = filesManager.prepareMaterial(direct)
-                if (latestConversation.id != target || inputState.directAttachments != direct) return@launch
-                if (latestMaterialKey != materialRecipient.key || direct.any { inputState.materialTarget(it) != materialRecipient.key }) {
+                val payload = filesManager.prepareMaterial(direct, acceptsImages = materialRecipient.acceptsImages, allowPartial = true)
+                if (payload.rejected.isNotEmpty()) {
+                    val issues = payload.rejected.joinToString("\n") { it.second.describe(context) }
+                    if (main.isEmpty() && payload.sources.isEmpty()) {
+                        toaster.show(issues, type = ToastType.Error)
+                        return@launch
+                    }
+                    val decision = kotlinx.coroutines.CompletableDeferred<Boolean>()
+                    partialDelivery = issues to decision
+                    try {
+                        if (!decision.await()) return@launch
+                    } finally {
+                        partialDelivery = null
+                    }
+                }
+                if (latestConversation.id != target || latestMaterialKey != materialRecipient.key ||
+                    vm.conversation.value.draftOwner != conversation.draftOwner || draft.activeInput !== inputState ||
+                    direct.any { inputState.materialTarget(it) != materialRecipient.key }
+                ) {
                     toaster.show(context.getString(R.string.collab_reselect_hint), type = ToastType.Error)
                     return@launch
                 }
-                val result = boardSteward.submitMaterial(target, payload.documents, payload.images, materialRecipient.identity)
-                if (latestConversation.id != target) return@launch
-                if (result.isFailure) {
-                    toaster.show(result.exceptionOrNull()?.message ?: context.getString(R.string.collab_retry_failed), type = ToastType.Error)
-                    return@launch
-                }
-                if (inputState.messageContent == originalParts && inputState.textContent.text.toString() == originalText &&
-                    !inputState.isEditing() && vm.conversation.value.id == target && latestMaterialKey == materialRecipient.key
-                ) {
-                    if (main.isNotEmpty()) {
-                        if (!vm.handleMessageSend(main, answer)) {
-                            inputState.messageContent = originalParts.filterNot { part -> direct.any { it === part } }
-                            return@launch
-                        }
-                        chatListState.requestScrollToItem(conversation.messageNodes.size + 5)
+                val submitted = payload.sources.map { it.first }
+                if (submitted.isNotEmpty()) {
+                    val operation = inputState.materialSubmission("${materialRecipient.key}:${payload.sources}")
+                    vm.drafts.save(conversation, draft)?.join()
+                    val result = boardSteward.submitMaterial(target, payload.documents, payload.images,
+                        materialRecipient.identity, operation, route.pathFingerprint)
+                    if (result.isFailure) {
+                        toaster.show(result.exceptionOrNull()?.message ?: context.getString(R.string.collab_retry_failed), type = ToastType.Error)
+                        return@launch
                     }
-                    inputState.clearInput()
-                } else {
-                    inputState.messageContent = inputState.messageContent.filterNot { part -> direct.any { it === part } }
+                    inputState.receivedMaterial(operation)
+                    inputState.messageContent = inputState.messageContent.filterNot { part -> submitted.any { it === part } }
+                    vm.drafts.save(conversation, draft)
+                    toaster.show(context.getString(R.string.collab_sent, companionTitle), type = ToastType.Success)
                 }
-                toaster.show(context.getString(R.string.collab_sent, companionTitle), type = ToastType.Success)
+                if (main.isNotEmpty() && vm.conversation.value.draftOwner == conversation.draftOwner) {
+                    if (!vm.handleMessageSend(main, answer)) return@launch
+                    val sent = originalParts.filterNot { part -> direct.any { it === part } }
+                    inputState.messageContent = inputState.messageContent.filterNot { part -> sent.any { it === part } }
+                    if (inputState.textContent.text.toString() == originalText && inputState.messageContent.isEmpty()) {
+                        inputState.clearInput()
+                    } else if (originalText.isNotEmpty() && inputState.textContent.text.startsWith(originalText)) {
+                        inputState.textContent.edit { replace(0, originalText.length, "") }
+                    }
+                    vm.drafts.save(vm.conversation.value, draft)
+                    chatListState.requestScrollToItem(conversation.messageNodes.size + 5)
+                }
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (limit: MaterialLimit) {
@@ -1396,16 +1453,7 @@ private fun ChatPageContent(
             dismissButton = { TextButton(onClick = { pendingRegeneration = null }) { Text(stringResource(R.string.cancel)) } },
         )
     }
-    val handleEdit = remember(vm, inputState, context, toaster) {
-        { msg: UIMessage ->
-            if (inputState.directAttachments.isNotEmpty()) {
-                toaster.show(context.getString(R.string.material_finish_first), type = ToastType.Error)
-            } else {
-                vm.startMessageEdit(msg)
-            }
-            Unit
-        }
-    }
+    val handleEdit = remember(vm) { { msg: UIMessage -> vm.startMessageEdit(msg); Unit } }
     val handleForkMessage = remember(scope, vm, navController) {
         { msg: UIMessage ->
             scope.launch {
@@ -1485,13 +1533,13 @@ private fun ChatPageContent(
         }
     }
     val handleToolApproval = remember(vm) {
-        { toolCallId: String, approved: Boolean, reason: String ->
-            vm.handleToolApproval(toolCallId, approved, reason)
+        { target: PendingToolRef, approved: Boolean, reason: String ->
+            vm.handleToolApproval(target, approved, reason)
         }
     }
     val handleToolAnswer = remember(vm) {
-        { toolCallId: String, answer: String ->
-            vm.handleToolAnswer(toolCallId, answer)
+        { target: PendingToolRef, answer: String ->
+            vm.handleToolApproval(target, approved = true, answer = answer)
         }
     }
     val handleToggleFavorite = remember(vm) {
@@ -1645,14 +1693,16 @@ private fun ChatPageContent(
                 current.messageNodes[i].currentMessage.id == conversation.messageNodes[i].currentMessage.id
             }
         val settingsNow = vm.settings.value
-        val sameRole = !boardToCompanion ||
-            settingsNow.getAssistantById(current.assistantId)?.let { it.collaboration == assistant.collaboration } == true
+        val sameRole = settingsNow.getAssistantById(current.assistantId)?.let { actor ->
+            current.automaticCollaboration(actor) == conversation.automaticCollaboration(assistant) &&
+                current.resolveCollaboration(actor, null).executionSettings() ==
+                conversation.resolveCollaboration(assistant, null).executionSettings()
+        } == true
         if (boardToCompanion != stewardViewActive || !sameRole || boardInputBusy || activeInput.isEditing() ||
             materialDraft.visible || routing || (boardToCompanion && sendingToCompanion) ||
             inputHost != null && (inputHost.activeChatId != conversation.id || inputHost.leaving || inputHost.chatBusy) ||
             current.id != conversation.id || current.assistantId != conversation.assistantId ||
             current.generation != conversation.generation || current.deletedAt != null || !samePath ||
-            current.collaborationOverride != conversation.collaborationOverride ||
             vm.conversationJob.value !== loadingJob || loadingJob?.isCancelled == true ||
             sending && (vm.currentChatModel.value != currentChatModel || settingsNow != setting)
         ) {
@@ -1689,8 +1739,9 @@ private fun ChatPageContent(
     val boardSend: (String) -> Unit = { deliverBoardText(it, true) }
     val boardCopy = remember(context) {
         { text: String ->
-            context.writeClipboardText(text)
-            toaster.show(context.getString(R.string.copied), type = ToastType.Success)
+            if (context.writeClipboardText(text)) {
+                toaster.show(context.getString(R.string.copied), type = ToastType.Success)
+            }
         }
     }
 
@@ -1846,7 +1897,9 @@ private fun ChatPageContent(
                         onBoundsChange = onBoardDockBoundsChange,
                     )
                     WorkStrip(
-                        tasks, conversation.id.toString(), onOpen = { showWork = true },
+                        visibleTasks, conversation.id.toString(), work?.ledger, onOpen = { item ->
+                            if (item == null) showWork = true else board.selectedWork = item
+                        },
                         onStop = ::stopWork, onTree = { treeRoot = it },
                         onPost = { navController.navigate(Screen.Work("projects", target = "post", id = it)) },
                     )
@@ -1877,6 +1930,8 @@ private fun ChatPageContent(
                             running = board.updating || stewardCompressing,
                             isAgy = stewardBackend is CompanionEngine.StewardBackend.Agy,
                             onMoreClick = { showFilesSheet = true },
+                            stopTarget = companionTask?.let { it.id to it.attempt }
+                                ?: activity?.startedAt ?: stewardActiveCompressState?.startedAt,
                             onLongStopClick = companionTask?.let { task -> { treeRoot = task } },
                             onStopClick = {
                                 if (companionTask != null) stopWork(companionTask)
@@ -1957,7 +2012,8 @@ private fun ChatPageContent(
                                 ?.currentMessage?.parts?.any { part ->
                                     part is UIMessagePart.Tool && part.isRunningCommand
                                 } == true,
-                            mainStopVisible = workStripFocus(tasks)?.let {
+                            stopTarget = loadingJob,
+                            mainStopVisible = workStripFocus(visibleTasks)?.let {
                                 it.role == "main" && it.status != WorkStatus.STOPPING
                             } == true,
                             settings = setting,
@@ -1976,6 +2032,7 @@ private fun ChatPageContent(
                             },
                             assistant = conversationAssistant,
                             onSendClick = rememberSendAction {
+                                if (vm.conversation.value.draftOwner != conversation.draftOwner || draft.activeInput !== inputState) return@rememberSendAction
                                 if (sendRoutedAttachments(answer = true)) return@rememberSendAction
                                 if (conversation.cliSession == null && currentChatModel == null) {
                                     toaster.show(context.getString(R.string.media_creation_page_select_model_first), type = ToastType.Error)
@@ -2049,7 +2106,7 @@ private fun ChatPageContent(
                                         )
                                     }
                                 } else {
-                                    vm.handleMessageSend(inputState.getContents())
+                                    if (!vm.handleMessageSend(inputState.getContents())) return@rememberSendAction
                                     scope.launch {
                                         delay(100.milliseconds)
                                         chatListState.requestScrollToItem(conversation.messageNodes.size + 5)
@@ -2058,6 +2115,7 @@ private fun ChatPageContent(
                                 }
                             },
                             onLongSendClick = rememberSendAction {
+                                if (vm.conversation.value.draftOwner != conversation.draftOwner || draft.activeInput !== inputState) return@rememberSendAction
                                 if (sendRoutedAttachments(answer = false)) return@rememberSendAction
                                 if (inputState.isEditing()) {
                                     if (!board.canLeaveEditor()) return@rememberSendAction
@@ -2160,15 +2218,6 @@ private fun ChatPageContent(
                 ) {
                     BoardBackgroundLayer(board, Modifier.padding(innerPadding)) {
                     if (stewardViewActive) {
-                        val bookHistory: BookHistory = koinInject()
-                        val bookWorkspace = assistant.workspaceId?.toString()
-                        val turnRecords by remember(bookWorkspace, conversation.id) {
-                            bookWorkspace?.let { bookHistory.conversationTurns(it, conversation.id.toString()) }
-                                ?: kotlinx.coroutines.flow.flowOf(emptyMap())
-                        }.collectAsStateWithLifecycle(emptyMap())
-                        val reviewCards = remember(turnRecords, activeContextConversation.messageNodes) {
-                            turnCards(turnRecords, muted = true, nodes = activeContextConversation.messageNodes)
-                        }
                         // A newer checkpoint can render above this reply. Use insertion order for eligibility.
                         val resumable = stewardHistory?.lastRow?.takeIf { row ->
                             row.conversationId == stewardKey && row.kind == CompanionEngine.KIND_STEWARD &&
@@ -2218,13 +2267,8 @@ private fun ChatPageContent(
                             )
                         }
                         if (stewardHistory != null) StewardPane(
+                            conversationId = conversation.id,
                             onContinue = if (resumable != null) ({ confirming = true }) else null,
-                            reviewCards = reviewCards,
-                            onReview = { record ->
-                                if (bookWorkspace != null) {
-                                    navController.navigate(Screen.BookTurnReview(bookWorkspace, record.conversationId, record.messageId))
-                                }
-                            },
                             innerPadding = innerPadding,
                             listState = stewardListState,
                             assistant = assistant,
@@ -2253,6 +2297,16 @@ private fun ChatPageContent(
                                 }
                             },
                             onCopy = boardCopy,
+                            onCopyOriginal = { id ->
+                                val chat = conversation.id
+                                scope.launch {
+                                    val body = boardSteward.inboxOriginal(chat, id)
+                                    if (latestConversation.id == chat) {
+                                        if (body == null) toaster.show(context.getString(R.string.work_error), type = ToastType.Error)
+                                        else boardCopy(body)
+                                    }
+                                }
+                            },
                         )
                     } else {
                         ChatList(
@@ -2358,7 +2412,9 @@ private fun ChatPageContent(
                     showPromptSheet = false
                     focusInboxItem = null
                 },
-                onSave = { vm.updateConversationCollaboration(conversation.id, it) },
+                onSave = { value, displayed, chooseMode ->
+                    vm.updateConversationCollaboration(conversation, value, displayed, chooseMode)
+                },
             )
         }
         if (materialDraft.visible) {
@@ -2366,6 +2422,7 @@ private fun ChatPageContent(
                 route = route,
                 recipient = materialRecipient,
                 draft = materialDraft,
+                saveDraft = { vm.drafts.save(conversation, draft)?.join() },
                 onDismiss = { materialDraft.visible = false },
                 onSent = {
                     materialDraft.visible = false
@@ -2566,7 +2623,9 @@ private fun ChatPageContent(
                     if (stewardViewActive) {
                         val headerCount = (if (stewardProblem != null) 1 else 0) +
                             (if (stewardModelWarnings[stewardKey] != null) 1 else 0)
-                        val idx = stewardDisplayItems.indexOfFirst { it.nodeId == targetNodeId }
+                        val idx = stewardDisplayItems.indexOfFirst {
+                            it.nodeId == targetNodeId || it is StewardDisplayItem.UserRequest && it.contains(targetNodeId)
+                        }
                         if (idx >= 0) {
                             scope.launch { stewardListState.requestScrollToItem(headerCount + idx) }
                         }
@@ -2904,6 +2963,7 @@ private fun ChatPageContent(
         }
         if (showSearchSheet) {
             SearchPickerSheet(
+                assistantId = assistant.id,
                 enableSearch = effectiveSearch,
                 onRestoreDefault = if (codexSessions != null && codexDialog?.search != null) ({
                     scope.launch { codexSessions.edit(conversation.id.toString()) { it.copy(search = null) } }

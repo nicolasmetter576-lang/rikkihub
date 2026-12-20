@@ -190,6 +190,7 @@ export interface SendMessageRequest {
   expectedAssistantId?: string;
   /** Empty string selects ordinary chat. Omitted by clients that do not check the route. */
   expectedCliAgentId?: string;
+  expectedBranch?: string;
   folderId?: string;
   previewToken?: string;
   parts: UIMessagePart[];

@@ -41,6 +41,17 @@ internal data class ConfigurationDelta private constructor(
     }
 
     private fun restoreValue(current: JsonElement): JsonElement = when {
+        created is JsonObject && !added && created["overrideFields"] is JsonArray -> {
+            val now = (current as? JsonObject)?.get("overrideFields") as? JsonArray
+            val installed = created.getValue("overrideFields") as JsonArray
+            val remaining = now.orEmpty() - installed.toSet()
+            when {
+                current !is JsonObject -> JsonNull
+                now == null -> current
+                remaining.isEmpty() -> JsonNull
+                else -> JsonObject(current + ("overrideFields" to JsonArray(remaining)))
+            }
+        }
         fields != null -> {
             val restored = (current as? JsonObject ?: previous as? JsonObject).orEmpty().toMutableMap()
             for ((key, delta) in fields) {
@@ -161,9 +172,12 @@ internal data class ConfigurationDelta private constructor(
         }
 
         fun between(before: JsonElement, after: JsonElement, field: String = ""): ConfigurationDelta {
+            val collaboration = field.endsWith(".collaboration") || field == "collaboration" || field == "collaborationOverride"
+            if (collaboration && before is JsonNull && after is JsonObject && after["overrideFields"] is JsonArray) {
+                return ConfigurationDelta(created = after)
+            }
             if (before is JsonObject && after is JsonObject) {
-                val nullable = field.endsWith(".collaboration") || field == "collaboration" ||
-                    field == "collaborationOverride" || field == "characterFilter" || field == "pricing"
+                val nullable = collaboration || field == "characterFilter" || field == "pricing"
                 return ConfigurationDelta(
                     fields = changed(before, after),
                     previous = if (nullable) before else JsonNull,

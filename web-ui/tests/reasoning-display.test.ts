@@ -154,3 +154,26 @@ test("placeholder scrubbing, compact detection, live title fallback, and markdow
   assert.ok(md.includes("> Exploring a premise"));
   assert.ok(!md.includes("<!-- -->"));
 });
+
+test("approval positions survive merged reasoning, repeated provider IDs and questions with empty IDs", () => {
+  const parts: UIMessagePart[] = [
+    { type: "reasoning", reasoning: "reading", createdAt: "2026-12-15T05:00:00Z" },
+    { type: "reasoning", reasoning: "checking", createdAt: "2026-12-15T05:00:01Z" },
+  ];
+  for (const id of ["same", ""]) {
+    for (const label of ["first", "second"]) {
+      parts.push({
+        type: "tool", toolCallId: id, toolName: id ? "offline_action" : "ask_user",
+        input: JSON.stringify({ questions: [{ id: "item", question: label }] }),
+        output: [], approvalState: { type: "pending" },
+      });
+    }
+  }
+  const [group] = groupMessageParts(parts);
+  assert.equal(group.type, "thinking");
+  if (group.type !== "thinking") throw new Error("missing tool group");
+  assert.deepEqual(group.steps.filter(step => step.type === "tool").map(step =>
+    [step.tool.toolCallId, step.partIndex, JSON.parse(step.tool.input).questions[0].question]), [
+    ["same", 2, "first"], ["same", 3, "second"], ["", 4, "first"], ["", 5, "second"],
+  ]);
+});

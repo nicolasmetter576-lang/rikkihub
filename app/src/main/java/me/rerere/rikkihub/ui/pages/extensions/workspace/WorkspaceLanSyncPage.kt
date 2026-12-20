@@ -87,7 +87,7 @@ fun WorkspaceLanSyncPage(workspaceId: String) {
     var versions by remember { mutableStateOf(emptyList<LanSyncVersions.Version>()) }
     LaunchedEffect(workspaceId, folder?.folderId, status?.state, refresh) {
         conflicts = manager.conflicts(workspaceId)
-        versions = if (workspace?.bookMode == true) emptyList() else manager.versions(workspaceId)
+        versions = manager.versions(workspaceId)
     }
     var showConflicts by remember { mutableStateOf(false) }
     var showVersions by remember { mutableStateOf(false) }
@@ -319,14 +319,12 @@ fun WorkspaceLanSyncPage(workspaceId: String) {
                         supportingContent = { Text(stringResource(R.string.lan_sync_ignore_rules_desc)) },
                         trailingContent = { Icon(HugeIcons.ArrowRight01, contentDescription = null) },
                     )
-                    if (workspace?.bookMode != true) {
                         item(
                             onClick = { showVersions = true },
                             headlineContent = { Text(stringResource(R.string.lan_sync_versions)) },
                             supportingContent = { Text(stringResource(R.string.lan_sync_versions_desc)) },
                             trailingContent = { Icon(HugeIcons.ArrowRight01, contentDescription = null) },
                         )
-                    }
                 }
             }
 

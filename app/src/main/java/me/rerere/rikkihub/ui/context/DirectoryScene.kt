@@ -52,7 +52,7 @@ internal val Screen.directory: Screen?
         Screen.SettingMessageDisplay, Screen.SettingPreferencesNetwork, Screen.SettingLanSync,
         Screen.SettingPreferencesWorkspace, Screen.SettingCCDisguise, Screen.SettingCacheKeepAlive, Screen.SettingTools,
         is Screen.SettingSubagentPresets, Screen.SettingProvider, Screen.SettingModels, Screen.SettingTranslate,
-        Screen.SettingAbout, Screen.SettingTuiqiao, Screen.SettingZaizao, Screen.SettingBook, Screen.SettingQubagu,
+        Screen.SettingAbout, Screen.SettingTuiqiao, Screen.SettingZaizao, Screen.SettingQubagu,
         Screen.SettingPromptTemplates, Screen.SettingPromptPolish, Screen.SettingMemoryDream,
         Screen.SettingCompression, Screen.SettingSearch, Screen.SettingSpeech, Screen.SettingMedia, Screen.SettingMcp,
         Screen.SettingCli, Screen.SettingFiles, Screen.SettingWeb, Screen.SettingWorldInfo, Screen.SettingRegex,
@@ -65,7 +65,6 @@ internal fun directoryIndex(stack: List<NavKey>, detail: Screen): Int {
     val last = stack.lastOrNull()
     if (last is Screen.Prompts && (detail is Screen.Lorebook || detail is Screen.Dice)) return stack.lastIndex
     if (detail is Screen.MemoryFile && (last == Screen.GlobalMemory || last is Screen.AssistantMemory)) return stack.lastIndex
-    if (detail is Screen.ChapterOutline && last is Screen.BookOutline && last.workspaceId == detail.workspaceId) return stack.lastIndex
     val parent = detail.directory ?: return -1
     if (parent == last) return stack.lastIndex
     if (parent == Screen.Assistant && last is Screen.AssistantDetail && detail !is Screen.AssistantDetail &&
@@ -79,7 +78,7 @@ internal object DirectoryStrategy : SceneStrategy<NavKey> {
         val screens = entries.map { it.metadata[DESTINATION] as? Screen ?: return null }
         val top = screens.last()
         val index = directoryIndex(screens.dropLast(1), top)
-        if (index < 0 && top !is Screen.MemoryFile && top !is Screen.BookImport && top !is Screen.BookTrash &&
+        if (index < 0 && top !is Screen.MemoryFile &&
             top !is Screen.BoardLibrary && top !is Screen.Dice && top !is Screen.Lorebook && top !is Screen.Prompts &&
             top !is Screen.WorkspaceDeviceDirectory && top !is Screen.WorkspaceLanSync && top.directory == null && top !in setOf(
                 Screen.Setting, Screen.Assistant, Screen.Backup, Screen.Stats, Screen.Workspaces,
@@ -105,7 +104,7 @@ internal object DirectoryStrategy : SceneStrategy<NavKey> {
                     }
                     Box(Modifier.weight(1f).fillMaxHeight(), contentAlignment = Alignment.TopCenter) {
                         val maximum = when {
-                            top is Screen.Chat || top is Screen.WorkspaceDetail || top is Screen.ChapterOutline ||
+                            top is Screen.Chat || top is Screen.WorkspaceDetail ||
                                 top is Screen.AssistantPrompt -> Modifier
                             top is Screen.MemoryFile -> Modifier.widthIn(max = 760.dp)
                             isForm || top.results -> Modifier.widthIn(max = 680.dp)

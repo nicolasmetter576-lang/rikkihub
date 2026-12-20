@@ -41,10 +41,11 @@ data class RootfsInstallProgress(
 )
 
 data class WorkspaceConfig(
-    val maxReadBytes: Long = 512 * 1024,
-    val maxWriteBytes: Long = 2 * 1024 * 1024,
-    val maxListEntries: Int = 500,
-    val maxSearchResults: Int = 100,
+    // Whole-file reads and snapshots use byte arrays. Streaming search is independent of this limit.
+    val maxReadBytes: Long = Int.MAX_VALUE.toLong(),
+    val maxWriteBytes: Long = Int.MAX_VALUE.toLong(),
+    val maxListEntries: Int = Int.MAX_VALUE,
+    val maxSearchResults: Int = Int.MAX_VALUE,
 )
 
 @kotlinx.serialization.Serializable
@@ -54,6 +55,7 @@ data class WorkspaceFileEntry(
     val isDirectory: Boolean,
     val sizeBytes: Long,
     val updatedAt: Long,
+    val symbolicLink: Boolean = false,
 )
 
 @kotlinx.serialization.Serializable

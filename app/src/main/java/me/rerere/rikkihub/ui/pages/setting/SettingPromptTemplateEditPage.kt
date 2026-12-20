@@ -191,7 +191,6 @@ private fun promptGroupLabel(group: String): Int? = when (group.substringBefore(
     "03" -> R.string.prompt_tpl_group_files
     "04" -> R.string.prompt_tpl_group_local
     "05" -> R.string.prompt_tpl_group_memory
-    "08" -> R.string.prompt_tpl_group_book
     "09" -> R.string.creator_skill_title
     "10" -> R.string.prompt_tpl_group_search
     "13" -> R.string.prompt_tpl_group_board_collaboration

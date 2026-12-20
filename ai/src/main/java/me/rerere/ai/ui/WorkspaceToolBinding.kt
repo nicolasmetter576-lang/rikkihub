@@ -20,7 +20,7 @@ data class WorkspaceToolIdentity(
      */
     val stableId: String,
     /**
-     * 区分同一 [stableId] 在不同模式下的实现，例如极简与 Freehand 的 Bash。
+     * 区分同一 [stableId] 的历史实现与当前实现，避免重放旧审批。
      */
     val implementationId: String = stableId,
     /**
@@ -54,7 +54,5 @@ data class WorkspaceToolIdentity(
 
 object WorkspaceToolMode {
     const val NORMAL = "normal"
-    const val HARNESS_MINIMAL = "harness_minimal"
-    const val BOOK = "book"
     const val FREEHAND = "freehand"
 }

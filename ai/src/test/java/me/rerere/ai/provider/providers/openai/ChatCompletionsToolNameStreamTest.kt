@@ -3,6 +3,9 @@ package me.rerere.ai.provider.providers.openai
 import kotlinx.serialization.json.addJsonObject
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.core.TokenUsage
@@ -15,6 +18,7 @@ import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.handleTextGenerationResult
 import me.rerere.ai.provider.stream.ToolStreamProtocolException
+import okhttp3.OkHttpClient
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
@@ -32,7 +36,7 @@ class ChatCompletionsToolNameStreamTest {
     private val model = Model(modelId = "test-model")
 
     private fun toolCallEvent(
-        index: Int,
+        index: Int?,
         id: String? = null,
         name: String? = null,
         arguments: String? = null,
@@ -44,7 +48,7 @@ class ChatCompletionsToolNameStreamTest {
                     put("delta", buildJsonObject {
                         put("tool_calls", buildJsonArray {
                             addJsonObject {
-                                put("index", index)
+                                if (index != null) put("index", index)
                                 if (emitIdField) put("id", id ?: "")
                                 put("type", "function")
                                 put("function", buildJsonObject {
@@ -73,8 +77,9 @@ class ChatCompletionsToolNameStreamTest {
     private fun decode(
         events: List<SseEvent>,
         knownToolNames: Set<String> = emptySet(),
+        preserveIndexedIds: Boolean = false,
     ): UIMessage {
-        val decoder = ChatCompletionsStreamDecoder(knownToolNames)
+        val decoder = ChatCompletionsStreamDecoder(knownToolNames, preserveIndexedIds)
         val handler = StreamChunkHandler(model)
         var messages = listOf(UIMessage.user("go"))
         events.forEach { event ->
@@ -100,6 +105,50 @@ class ChatCompletionsToolNameStreamTest {
     }
 
     private fun UIMessage.tools() = parts.filterIsInstance<UIMessagePart.Tool>()
+
+    @Test
+    fun `unindexed first fragment keeps one wire call when later argument fragments change index`() {
+        val events = listOf(
+            toolCallEvent(null, "one", "lookup", """{"q":"""),
+            toolCallEvent(0, "one", arguments = "\"chap"),
+            toolCallEvent(1, "one", arguments = "ter\"}"),
+            finishEvent(),
+        )
+        for (indexed in listOf(false, true)) {
+            val tool = decode(events, setOf("lookup"), preserveIndexedIds = indexed).tools().single()
+            assertEquals("one", tool.toolCallId)
+            assertEquals("lookup", tool.toolName)
+            assertEquals("""{"q":"chapter"}""", tool.input)
+        }
+    }
+
+    @Test
+    fun `Freehand routes mixed indexed calls by position and echoes the original ids on requests and results`() {
+        val api = ChatCompletionsAPI(OkHttpClient())
+        for (ids in listOf(listOf("1", "1"), listOf("1", ""), listOf("", ""))) {
+            val message = decode(
+                listOf(
+                    toolCallEvent(0, ids[0], "bash", """{"command":"""),
+                    toolCallEvent(1, ids[1], "invoke_specialist", """{"agent":"""),
+                    toolCallEvent(1, arguments = """"researcher"}"""),
+                    toolCallEvent(0, arguments = """"pwd"}"""),
+                    finishEvent(),
+                ),
+                setOf("bash", "invoke_specialist"), preserveIndexedIds = true,
+            )
+            val parts = message.tools()
+            assertEquals(ids, parts.map { it.toolCallId })
+            assertEquals(listOf("bash", "invoke_specialist"), parts.map { it.toolName })
+            assertEquals(listOf("""{"command":"pwd"}""", """{"agent":"researcher"}"""), parts.map { it.input })
+            val replied = message.copy(parts = parts.mapIndexed { n, call ->
+                call.copy(output = listOf(UIMessagePart.Text("reply-$n")))
+            })
+            val replay = api.buildMessages(listOf(replied))
+            assertEquals(ids, replay.first().jsonObject.getValue("tool_calls").jsonArray.map { it.jsonObject.getValue("id").jsonPrimitive.content })
+            assertEquals(ids, replay.drop(1).map { it.jsonObject.getValue("tool_call_id").jsonPrimitive.content })
+            assertEquals(listOf("reply-0", "reply-1"), replay.drop(1).map { it.jsonObject.getValue("content").jsonPrimitive.content })
+        }
+    }
 
     @Test
     fun `resent full name must collapse to single name`() {

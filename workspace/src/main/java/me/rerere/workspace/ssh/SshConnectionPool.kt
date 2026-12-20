@@ -288,7 +288,6 @@ class SshConnectionPool(
                         attrs.isDir || (attrs.isLink && isRemoteDir(sftp, joinPosixOrWindows(targetPath, entry.filename)))
                     }
                     .sortedBy { it.filename.lowercase() }
-                    .take(MAX_BROWSE_DIRS)
                     .map { entry ->
                         SshDirectoryEntry(
                             name = entry.filename,
@@ -919,7 +918,6 @@ class SshConnectionPool(
         const val DEFAULT_CONNECT_TIMEOUT_MS = 10_000
         private const val SERVER_ALIVE_INTERVAL_MS = 15_000
         private const val MAX_IDLE_SFTP_CHANNELS = 2
-        private const val MAX_BROWSE_DIRS = 500
         private const val SHELL_PROBE_TIMEOUT_MS = 5_000
         private const val MAX_SHELL_PROBE_BYTES = 4_096
         private const val SHELL_PROBE_COMMAND = "echo RIKKI_CMD:%COMSPEC% RIKKI_PS:\$PSVersionTable"

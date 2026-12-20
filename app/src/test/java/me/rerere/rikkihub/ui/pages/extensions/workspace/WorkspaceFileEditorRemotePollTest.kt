@@ -21,7 +21,6 @@ class WorkspaceFileEditorRemotePollTest {
         loadError: Boolean = false,
         saving: Boolean = false,
         editable: Boolean = true,
-        chapterLocked: Boolean = false,
         loadedFileMatches: Boolean = true,
         validBaseline: Boolean = true,
         dirty: Boolean = false,
@@ -33,7 +32,6 @@ class WorkspaceFileEditorRemotePollTest {
         loadError = loadError,
         saving = saving,
         editable = editable,
-        chapterLocked = chapterLocked,
         loadedFileMatches = loadedFileMatches,
         validBaseline = validBaseline,
         dirty = dirty,
@@ -105,10 +103,9 @@ class WorkspaceFileEditorRemotePollTest {
     }
 
     @Test
-    fun `1B-6 pollRemoteEditorOnce skips conflict when saving or chapterLocked or read-only`() = runBlocking {
+    fun `1B-6 pollRemoteEditorOnce skips conflict when saving or read-only`() = runBlocking {
         val blockedStates = listOf(
             state(dirty = true, saving = true),
-            state(dirty = true, chapterLocked = true),
             state(dirty = true, editable = false),
             state(dirty = true, autoSavePaused = true),
         )
@@ -128,12 +125,12 @@ class WorkspaceFileEditorRemotePollTest {
         assertEquals(0, checkCalls)
         assertEquals(0, conflicts)
 
-        // Also verify lock arriving mid-poll blocks conflict.
+        // Also verify editability changing mid-poll blocks conflict.
         var midPollState = state(dirty = true)
         pollRemoteEditorOnce(
             snapshotState = { midPollState },
             checkChanged = {
-                midPollState = midPollState.copy(chapterLocked = true)
+                midPollState = midPollState.copy(editable = false)
                 WorkspaceTextSnapshot("pc edit", rev2)
             },
             onAdoptClean = { fail("Should not adopt when dirty") },

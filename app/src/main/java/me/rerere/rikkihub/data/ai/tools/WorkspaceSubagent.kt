@@ -46,6 +46,11 @@ const val SUBAGENT_MAX_FIELD_CHARS = 32_768
 const val SUBAGENT_WORKER_PREAMBLE = "You are a workspace worker assigned to this task."
 internal const val SPECIALIST_WORKER_PREAMBLE =
     "You are working on a delegated task. Only the supplied conversation material is available."
+internal const val INDEPENDENT_COMMAND_REVIEW = """
+Review the original material independently. Do not consult other workers' drafts, reports or messages.
+Use the workspace command tool to find and read the originals. Leave them unchanged and return your conclusions directly.
+When reviewers need the same version, compare checksums of the source paths before and after reading them and include the paths and checksums in your report. If an original changed, say which one and do not combine different versions.
+"""
 
 data class WorkspaceSubagentHost(
     val generationHandler: GenerationLoop,
@@ -56,13 +61,14 @@ data class WorkspaceSubagentHost(
     val parentAssistant: Assistant,
     val parentModel: Model,
     val cwd: String?,
-    /** 父生成的提示词模板：子代理继承它（工具名按子代理自己的默认名）。 */
+    /** 继承父生成的提示词模板，并按子代理本次工具名解析。 */
     val texts: PromptTexts = PromptTexts.ORIGINAL_EN,
     val allowGeneric: Boolean = true,
     val allowNamed: Boolean = true,
     val allowedPresetIds: Set<String>? = null,
     val workerTools: (suspend (Model) -> List<Tool>)? = null,
-    val genericTools: ((GenericSubagentDefaults) -> Map<SpecialistCapability, List<Tool>>)? = null,
+    val approveWorkspace: (suspend (String, String, JsonElement) -> Boolean)? = null,
+    val externalTools: ((GenericSubagentDefaults, WorkspaceSubagentPreset?) -> Map<SpecialistCapability, List<Tool>>)? = null,
     val conversationId: Uuid? = null,
     val dispatchCurrent: () -> Boolean = { true },
 )
@@ -198,20 +204,8 @@ fun parseSubagentArgs(element: JsonElement, allowContext: Boolean): SubagentPars
     if (prompt.isBlank()) {
         return SubagentParseResult.Fail("error", "prompt is required")
     }
-    if (prompt.length > SUBAGENT_MAX_FIELD_CHARS) {
-        return SubagentParseResult.Fail(
-            "prompt_too_long",
-            "prompt exceeds $SUBAGENT_MAX_FIELD_CHARS characters (${prompt.length})",
-        )
-    }
     val description = obj.subagentString("description")?.trim()?.takeIf { it.isNotEmpty() }
     val context = if (allowContext) obj.subagentString("context")?.takeIf { it.isNotBlank() } else null
-    if (context != null && context.length > SUBAGENT_MAX_FIELD_CHARS) {
-        return SubagentParseResult.Fail(
-            "context_too_long",
-            "context exceeds $SUBAGENT_MAX_FIELD_CHARS characters (${context.length})",
-        )
-    }
     return SubagentParseResult.Ok(
         SubagentArgs(
             prompt = prompt,
@@ -298,9 +292,13 @@ fun collectSubagentStats(
     return toolsUsed.toList() to editedPaths.toList()
 }
 
-fun lastAssistantText(messages: List<UIMessage>): String =
-    messages.lastOrNull { it.role == MessageRole.ASSISTANT }
-        ?.parts?.filterIsInstance<UIMessagePart.Text>()?.joinToString("") { it.text }.orEmpty()
+fun lastAssistantText(messages: List<UIMessage>): String {
+    val parts = messages.lastOrNull { it.role == MessageRole.ASSISTANT }?.parts ?: return ""
+    val endOfWork = parts.indexOfLast { it is UIMessagePart.Tool && it.isExecuted }
+    // Providers merge steps into one message. Earlier updates stay in history, outside the delivered answer.
+    val final = parts.drop(endOfWork + 1).filterIsInstance<UIMessagePart.Text>().joinToString("") { it.text }
+    return final.ifBlank { parts.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text } }
+}
 
 /**
  * 子代理运行期间新生成的 assistant turn。
@@ -435,36 +433,26 @@ internal data class SubagentCatalogSnapshot(
     val implementationId: String get() = WorkspaceSubagentPresets.implementationId(rawJson, workspaceModelId, allowContext)
 }
 
-internal fun WorkspaceSubagentPreset?.allowsWorkspaceTool(stableId: String): Boolean {
-    val read = this == null || SpecialistCapability.WORKSPACE_READ in capabilities
-    val write = read && (this == null || SpecialistCapability.WORKSPACE_WRITE in capabilities)
-    return when (stableId) {
-        BuiltinToolIds.WORKSPACE_READ_FILE, BuiltinToolIds.BOOK_CONTENTS, BuiltinToolIds.BOOK_READ,
-        BuiltinToolIds.BOOK_SEARCH, BuiltinToolIds.STR_REPLACE_EDITOR -> read
-        BuiltinToolIds.WORKSPACE_WRITE_FILE, BuiltinToolIds.WORKSPACE_EDIT_FILE, BuiltinToolIds.BOOK_UPDATE -> write
-        BuiltinToolIds.BASH, BuiltinToolIds.WORKSPACE_SHELL ->
-            write && (this == null || SpecialistCapability.WORKSPACE_SHELL in capabilities)
-        else -> false
-    }
-}
+internal fun WorkspaceSubagentPreset?.allowsWorkspaceTool(stableId: String): Boolean =
+    this?.enabled != false && this?.builtinKind == null &&
+        (stableId in WorkspaceToolEnablement.actionIds || stableId == BuiltinToolIds.CODEMODE) &&
+        stableId != BuiltinToolIds.SUBAGENT
 
 internal fun captureSubagentCatalog(
     workspace: WorkspaceEntity,
     host: WorkspaceSubagentHost,
-    includeBookTools: Boolean,
 ): SubagentCatalogSnapshot {
     val settings = host.settingsStore.settingsFlow.value
     val presets = WorkspaceSubagentPresets.tryParse(workspace.subagentPresets)
     val policy = host.parentAssistant.subagents.takeIf { it.legacyWorkspaceId == workspace.id }
         ?: SubagentPolicy(legacyWorkspaceId = workspace.id)
-    val childIds = declaredWorkspaceToolIds(workspace).filter { includeBookTools || it !in WorkspaceToolEnablement.bookToolIds }
     return SubagentCatalogSnapshot(workspace.subagentPresets, workspace.subagentModelId,
         workspace.subagentAllowContext, presets,
         presets.orEmpty().filter { preset ->
             host.allowNamed && (host.allowedPresetIds == null || (preset.libraryPresetId ?: preset.id) in host.allowedPresetIds) &&
                 preset.enabled && preset.builtinKind == null && availableSubagentPresetModel(
                 settings, host.parentModel, workspace.subagentModelId, preset,
-                requiresTools = childIds.any(preset::allowsWorkspaceTool),
+                requiresTools = false,
             ) != null
         }.sortedWith(compareBy({ it.sortOrder }, { it.key })),
         settings.providers, host.allowGeneric, policy.genericDefaultsFor(workspace))

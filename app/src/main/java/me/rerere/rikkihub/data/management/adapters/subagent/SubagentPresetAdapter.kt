@@ -484,7 +484,7 @@ class SubagentPresetAdapter : ManagementDomainAdapter {
             acceptContext = patch.acceptContext ?: old.acceptContext,
             maxSteps = patch.maxSteps ?: old.maxSteps,
             category = patch.category ?: old.category,
-            capabilities = patch.capabilities ?: old.capabilities,
+            capabilities = WorkspaceSubagentPresets.editedCapabilities(old, patch.capabilities),
         )
         val normalized = WorkspaceSubagentPresets.normalize(merged)
         require(normalized.key == old.key) { "preset key is immutable" }
@@ -520,8 +520,7 @@ class SubagentPresetAdapter : ManagementDomainAdapter {
     private fun summarize(ctx: PlanContext, p: WorkspaceSubagentPreset): String =
         if (ctx.skillReview) JsonInstant.encodeToString(p) else
         "key='${p.key}' name='${p.name}' enabled=${p.enabled} steps=${p.maxSteps} " +
-            "category=${p.category} capabilities=${p.capabilities} acceptContext=${p.acceptContext}" +
-            if (p.legacyWorkspaceAccess) " legacyWorkspaceAccess=true" else ""
+            "category=${p.category} capabilities=${p.capabilities} acceptContext=${p.acceptContext}"
 }
 
 internal fun WorkspaceSubagentPreset.toPresetPatch() = SubagentPresetPatch(

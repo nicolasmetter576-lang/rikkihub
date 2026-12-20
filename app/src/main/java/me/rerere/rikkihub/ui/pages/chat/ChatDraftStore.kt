@@ -15,6 +15,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -30,6 +31,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
@@ -80,17 +82,45 @@ internal suspend fun FilesManager.maintainDraftLeases(attachments: () -> List<St
     }
 }
 
-internal val Conversation.draftOwner get() = ChatDraft.Owner(id, assistantId, generation)
+internal val Conversation.draftOwner get() = ChatDraft.Owner(id, assistantId, generation, selectedBranch)
 
-internal class ChatDraft(scope: CoroutineScope, val owner: Owner) {
+internal class ChatDraft(scope: CoroutineScope, owner: Owner) {
     @Serializable
-    data class Owner(val id: Uuid, val assistant: Uuid, val generation: Long)
+    data class Owner(val id: Uuid, val assistant: Uuid, val generation: Long, val branch: String? = null) {
+        val chat get() = if (branch == null) this else copy(branch = null)
+    }
+
     @Serializable
-    data class Saved(val owner: Owner, val input: ChatInputState.Draft, val blank: Conversation?)
+    data class BranchDraft(val input: ChatInputState.Draft?, val edit: Edit?)
+
+    @Serializable
+    data class Saved(
+        val owner: Owner,
+        val input: ChatInputState.Draft?,
+        val blank: Conversation?,
+        val companions: Map<String, ChatInputState.Draft> = emptyMap(),
+        val material: ChatInputState.Draft? = null,
+        val instructions: String = "",
+        val skipped: List<String> = emptyList(),
+        val recipient: MaterialRecipient? = null,
+        val edit: Edit? = null,
+        val anchors: Map<String, Pair<Int, Int>> = emptyMap(),
+        val otherBranches: Map<String, BranchDraft> = emptyMap(),
+    )
+
+    @Serializable
+    data class Edit(
+        val message: Uuid, val parts: List<UIMessagePart>,
+        val node: Uuid? = null, val session: String? = null, val summary: String? = null,
+        val selections: List<Pair<Int, Int>> = emptyList(), val field: Int = 0,
+        val reasoningSelection: Pair<Int, Int>? = null,
+    )
 
     var saved: Saved? = null
+    var saving: Job? = null
     var deleted = false
-    val main = ChatInputState()
+    var owner by mutableStateOf(owner)
+        private set
 
     class HistoryEdit(
         val nodeId: Uuid, val sessionId: String?, messageId: Uuid, text: String,
@@ -107,35 +137,146 @@ internal class ChatDraft(scope: CoroutineScope, val owner: Owner) {
         }
     }
 
-    private var editor by mutableStateOf<HistoryEdit?>(null)
-    val historyEdit get() = editor?.takeIf { it.input.isEditing() }
-    val activeInput get() = historyEdit?.input ?: main
+    private class Branch {
+        val main = ChatInputState()
+        val ordinaryEdit = ChatInputState()
+        var editor by mutableStateOf<HistoryEdit?>(null)
+        val history get() = editor?.takeIf { it.input.isEditing() }
+        val active get() = history?.input ?: ordinaryEdit.takeIf { it.isEditing() } ?: main
+
+        val snapshot by derivedStateOf {
+            val editing = active
+            val history = history
+            val edit = editing.editingMessage?.let {
+                Edit(it, editing.getContents(), history?.nodeId, history?.sessionId, history?.originalSummary,
+                    editing.historyFields.map { field -> field.selection.run { start to end } }, editing.historyIndex,
+                    editing.editingReasoning?.selection?.run { start to end })
+            }
+            val input = main.draftValue()
+            if (input == null && edit == null) null else BranchDraft(input, edit)
+        }
+
+        fun restore(value: BranchDraft) {
+            value.input?.let(main::restoreDraft)
+            val edit = value.edit ?: return
+            if (edit.node == null) {
+                ordinaryEdit.editingMessage = edit.message
+                ordinaryEdit.setContents(edit.parts)
+            } else {
+                val fragments = edit.parts.filterIsInstance<UIMessagePart.Text>().map { it.text }
+                editor = HistoryEdit(edit.node, edit.session, edit.message, fragments.firstOrNull().orEmpty(), fragments, edit.summary)
+            }
+            active.historyFields.zip(edit.selections).forEach { (field, range) ->
+                field.edit { selection = androidx.compose.ui.text.TextRange(range.first.coerceIn(0, length), range.second.coerceIn(0, length)) }
+            }
+            active.historyIndex = edit.field.coerceIn(active.historyFields.indices)
+            edit.reasoningSelection?.let { range ->
+                active.editingReasoning?.edit {
+                    selection = androidx.compose.ui.text.TextRange(range.first.coerceIn(0, length), range.second.coerceIn(0, length))
+                }
+            }
+        }
+    }
+
+    private val branches = mutableStateMapOf(owner.branch.orEmpty() to Branch())
+    private val branch get() = branches.getValue(owner.branch.orEmpty())
+    val main get() = branch.main
+    val ordinaryEdit get() = branch.ordinaryEdit
+    val historyEdit get() = branch.history
+    val activeInput get() = branch.active
+
+    fun select(chat: Conversation) {
+        val next = chat.draftOwner
+        if (next == owner) return
+        // Earlier versions stored one unbound draft. Adopt it once on the restored
+        // selection, or on the recorded message version when an edit identifies it.
+        if (owner.branch == null) {
+            val legacy = branch
+            val message = legacy.active.editingMessage
+            val edited = message?.let(chat::getMessageNodeByMessageId)
+            val key = if (edited != null && edited.currentMessage.id != message) {
+                chat.copy(messageNodes = chat.messageNodes.map { node ->
+                    if (node.id == edited.id) node.copy(selectIndex = node.messages.indexOfFirst { it.id == message }) else node
+                }).selectedBranch
+            } else chat.selectedBranch
+            if (key.isNotEmpty()) {
+                branches.remove("")
+                branches[key] = legacy
+            }
+        }
+        branches.getOrPut(chat.selectedBranch) { Branch() }
+        owner = next
+    }
+
+    // A successful local edit appends one version and selects it. This is the one
+    // branch change that should return the unsent main draft to the composer.
+    fun followEdit(before: Conversation, after: Conversation, message: Uuid) {
+        if (before.draftOwner != owner || after.draftOwner.chat != owner.chat ||
+            before.selectedBranch == after.selectedBranch || branches[after.selectedBranch]?.snapshot != null
+        ) return
+        val node = before.getMessageNodeByMessageId(message) ?: return
+        val updated = after.getMessageNodeByMessageId(message) ?: return
+        if (node.currentMessage.id != message || updated.id != node.id || updated.selectIndex != node.messages.size ||
+            updated.messages.size != node.messages.size + 1 ||
+            updated.messages.dropLast(1).map { it.id } != node.messages.map { it.id }
+        ) return
+        val expected = before.copy(messageNodes = before.messageNodes.map { if (it.id == node.id) updated else it })
+        if (expected.selectedBranch != after.selectedBranch) return
+        branches[after.selectedBranch] = branches.remove(before.selectedBranch)!!
+        owner = after.draftOwner
+    }
 
     fun editHistory(edit: HistoryEdit) {
         check(historyEdit == null)
-        editor = edit
+        branch.editor = edit
     }
 
+    fun attachmentUrls() = branches.values.flatMap {
+        it.main.draftAttachmentFileUrls() + it.ordinaryEdit.draftAttachmentFileUrls() + it.history?.input?.draftAttachmentFileUrls().orEmpty()
+    } + companions.values.flatMap { it.draftAttachmentFileUrls() } + material.input.draftAttachmentFileUrls()
+
     val material = CompanionMaterialDraft(scope)
-    private val companions = mutableMapOf<Pair<CollaborationMode, String?>, ChatInputState>()
-    var stewardIndex = 0
-    var stewardOffset = 0
+    private val companions = mutableStateMapOf<String, ChatInputState>()
+    val anchors = mutableStateMapOf<String, Pair<Int, Int>>()
     var owners = 0
     var blank: Conversation? = null
 
     fun companion(mode: CollaborationMode, specialistId: String?) =
-        companions.getOrPut(mode to specialistId) { ChatInputState() }
+        companions.getOrPut("$mode/$specialistId") { ChatInputState() }
 
-    fun hasContent(): Boolean = historyEdit != null || main.isEditing() || main.textContent.text.isNotEmpty() ||
-        main.messageContent.isNotEmpty() || companions.values.any { it.textContent.text.isNotEmpty() } ||
-        material.hasContent() || material.busy || material.pickingDocuments
+    fun snapshot(blank: Conversation?): Saved? {
+        val active = branch.snapshot
+        val others = branches.mapNotNull { (key, state) ->
+            if (key == owner.branch.orEmpty()) null else state.snapshot?.let { key to it }
+        }.toMap()
+        val chats = companions.mapNotNull { (key, value) -> value.draftValue()?.let { key to it } }.toMap()
+        val direct = material.input.draftValue()
+        if (active == null && others.isEmpty() && chats.isEmpty() && direct == null &&
+            material.instructions.isBlank() && material.skipped.isEmpty()) return null
+        return Saved(owner, active?.input, blank, chats, direct, material.instructions, material.skipped,
+            material.destination, active?.edit, anchors.toMap(), others)
+    }
+
+    fun restore(entry: Saved) {
+        owner = entry.owner
+        entry.otherBranches.forEach { (key, state) -> branches[key] = Branch().apply { restore(state) } }
+        branches.getOrPut(owner.branch.orEmpty()) { Branch() }.restore(BranchDraft(entry.input, entry.edit))
+        entry.companions.forEach { (key, input) -> companions[key] = ChatInputState().apply { restoreDraft(input) } }
+        entry.material?.let(material.input::restoreDraft)
+        material.instructions = entry.instructions
+        material.skipped = entry.skipped
+        material.destination = entry.recipient
+        anchors.putAll(entry.anchors)
+    }
+
+    fun hasContent(): Boolean = branches.values.any { it.snapshot != null || it.main.savingSketch } ||
+        companions.values.any { it.draftValue() != null } || material.hasContent() || material.busy || material.pickingDocuments
 
     fun summary(): String = main.textContent.text.takeIf { it.isNotBlank() }?.take(64)?.toString()
         ?: companions.values.firstOrNull { it.textContent.text.isNotBlank() }?.textContent?.text?.take(64)?.toString()
         ?: material.instructions.take(64)
 }
 
-// In-memory editors and companion drafts remain scoped to their Activity.
 internal class ChatDraftStore(
     private val files: FilesManager,
     repository: ConversationRepository,
@@ -174,13 +315,13 @@ internal class ChatDraftStore(
         if (saved.isEmpty()) return@async
         val rows = repository.getActiveConversationSummaries(saved.map { it.owner.id.toString() })
         for (entry in saved) {
-            val key = entry.owner
+            val key = entry.owner.chat
             val row = rows[key.id.toString()]
             if (row == null && (entry.blank == null || repository.isSoftDeleted(key.id))) continue
             if (row != null && row.generation != key.generation) continue
             if (key in open || key in kept) continue
             kept[key] = ChatDraft(viewModelScope, key).apply {
-                main.restoreDraft(entry.input)
+                restore(entry)
                 if (row == null) blank = entry.blank?.copy(newConversation = true, generation = key.generation)
                 this.saved = entry
             }
@@ -198,10 +339,7 @@ internal class ChatDraftStore(
         }
         viewModelScope.launch {
             files.maintainDraftLeases {
-                (open.values + kept.values).flatMap { draft ->
-                    draft.main.draftAttachmentFileUrls() + draft.historyEdit?.input?.draftAttachmentFileUrls().orEmpty() +
-                        draft.material.input.draftAttachmentFileUrls()
-                }.distinct()
+                (open.values + kept.values).flatMap(ChatDraft::attachmentUrls).distinct()
             }
         }
     }
@@ -214,45 +352,44 @@ internal class ChatDraftStore(
     fun unsent(id: Uuid): Conversation? = kept.values.firstNotNullOfOrNull { it.blank?.takeIf { chat -> chat.id == id } }
 
     fun acquire(chat: Conversation): ChatDraft {
-        val key = chat.draftOwner
-        return open.getOrPut(key) { kept.remove(key) ?: ChatDraft(viewModelScope, key) }.also { draft ->
+        val key = chat.draftOwner.chat
+        return open.getOrPut(key) { kept.remove(key) ?: ChatDraft(viewModelScope, chat.draftOwner) }.also { draft ->
             draft.owners++
             draft.blank = null
-            draft.main.onDraftCleared = { persist(draft, null) }
+            select(chat, draft)
         }
     }
 
+    fun select(chat: Conversation, draft: ChatDraft) {
+        draft.select(chat)
+        draft.main.onDraftCleared = { save(chat, draft) }
+    }
+
     fun release(chat: Conversation, draft: ChatDraft, companion: Boolean) {
-        val key = draft.owner
+        val key = draft.owner.chat
         if (--draft.owners > 0) return
         open.remove(key)
         if (draft.deleted || key.generation != chat.generation) return
         save(chat, draft)
         if (companion) role.add(key) else role.remove(key)
         if (!draft.hasContent()) return
-        draft.blank = chat.takeIf { it.newConversation && it.revision == 0L && it.draftOwner == key }
+        draft.blank = chat.takeIf { it.newConversation && it.revision == 0L && it.draftOwner.chat == key }
         draft.material.documentRequest = null
         draft.material.addition = null
         draft.material.prepared = null
         kept[key] = draft
     }
 
-    fun save(chat: Conversation, draft: ChatDraft) {
-        if (draft.main.isEditing() || draft.owner.generation != chat.generation || chat.deletedAt != null) return
+    fun save(chat: Conversation, draft: ChatDraft): Job? {
+        if (draft.main.isEditing() || draft.owner.generation != chat.generation || chat.deletedAt != null || draft.deleted) return null
         val owner = draft.owner
-        val next = draft.main.draftValue()?.let { input ->
-            val blank = chat.takeIf { it.newConversation && it.revision == 0L && it.draftOwner == owner }
-            ChatDraft.Saved(owner, input, blank)
-        }
-        persist(draft, next)
-    }
-
-    private fun persist(draft: ChatDraft, next: ChatDraft.Saved?) {
-        if (draft.deleted || draft.saved == next) return
+        val blank = chat.takeIf { it.newConversation && it.revision == 0L && it.draftOwner == owner }
+        val next = draft.snapshot(blank)
+        if (draft.saved == next) return draft.saving
         val previous = draft.saved
         draft.saved = next
-        appScope.launch(disk) {
-            val target = AtomicFile(file(draft.owner))
+        return appScope.launch(disk) {
+            val target = AtomicFile(file(owner))
             try {
                 if (next == null) {
                     target.delete()
@@ -274,10 +411,10 @@ internal class ChatDraftStore(
                 }
                 Log.w("ChatDraft", "Could not save a draft: ${e.javaClass.simpleName}")
             }
-        }
+        }.also { draft.saving = it }
     }
 
-    fun showingCompanion(chat: Conversation) = chat.draftOwner in role
+    fun showingCompanion(chat: Conversation) = chat.draftOwner.chat in role
 
     fun unsentFor(assistantId: Uuid): List<Pair<Uuid, String>> = kept.mapNotNull { (key, draft) ->
         if (key.assistant != assistantId || draft.blank == null) null else key.id to draft.summary()
@@ -328,17 +465,15 @@ internal fun BindChatDraft(
     val busy = sending || material.busy || material.pickingDocuments || material.input.savingSketch || vm.inputState.savingSketch ||
         recording || voice || polish is PromptPolishState.Running
     val blocked by rememberUpdatedState(busy)
-    val assistant = conversation.assistantId
-    val generation = conversation.generation
     val ready = vm.inputState.importedArguments != null && (!companion || recipient != null)
-    val role = remember(active, activeInput, assistant, generation, recipient?.key, ready) { Any() }
+    val role = remember(active, activeInput, conversation.draftOwner, recipient?.key, ready) { Any() }
     val mounted = remember(role) { mutableStateOf(true) }
     DisposableEffect(role) { onDispose { mounted.value = false } }
     val inMaterial = material.visible
     val destination = material.destination?.key
     fun available(): Boolean = mounted.value && active && ready && !blocked &&
         (host == null || host.activeChatId == id && !host.leaving) &&
-        vm.conversation.value.let { it.assistantId == assistant && it.generation == generation && it.deletedAt == null }
+        vm.conversation.value.let { it.draftOwner == conversation.draftOwner && it.deletedAt == null }
     val receiver: ChatNoteReceiver = remember(role, inMaterial, destination) {
         receive@{ paste, current ->
             if (!available() || !current() || material.visible != inMaterial || material.pickingDocuments) {

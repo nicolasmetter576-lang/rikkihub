@@ -36,8 +36,6 @@ import me.rerere.rikkihub.data.repository.WorkspaceRepository
 import me.rerere.rikkihub.data.repository.MediaCreationRepository
 import me.rerere.rikkihub.data.db.entity.WorkspaceMode
 import me.rerere.rikkihub.data.character.CharacterService
-import me.rerere.rikkihub.data.book.BookStore
-import me.rerere.rikkihub.data.book.history.BookBranchActions
 import me.rerere.rikkihub.data.files.FileManagerRoot
 import me.rerere.rikkihub.data.model.Dice
 import me.rerere.rikkihub.data.model.Lorebook
@@ -347,10 +345,9 @@ class TabletRouteInstrumentedTest {
         assumeTrue(android.os.Build.HARDWARE in setOf("ranchu", "goldfish"))
         val person = first.id.toString()
         val repositories = koin.get<WorkspaceRepository>()
-        val books = koin.get<BookStore>()
         val mediaSessions = koin.get<MediaCreationRepository>()
         val characters = koin.get<CharacterService>()
-        val workspace = runBlocking { repositories.create("Harbour-${Uuid.random()}", mode = WorkspaceMode.BOOK) }
+        val workspace = runBlocking { repositories.create("Harbour-${Uuid.random()}", mode = WorkspaceMode.NORMAL) }
         val id = workspace.id
         val path = "ferry.md"
         val media = runBlocking { mediaSessions.newSession() }
@@ -359,11 +356,9 @@ class TabletRouteInstrumentedTest {
         val dice = Dice(name = "Ticket")
         val lore = Lorebook(name = "Ferry")
         try {
-            val chapter = runBlocking {
-                books.initialize(id)
-                books.createChapter(id, path, "The boat departed.", null).entryByPath(path)!!.id
-            }
-            val branch = runBlocking { koin.get<BookBranchActions>().createFromCurrent(id, path, "Draft").id }
+            runBlocking { repositories.writeText(id, path, "The boat departed.", overwrite = false) }
+            val chapter = "retired-chapter"
+            val branch = "retired-branch"
             val search = runBlocking {
                 settings.update {
                     it.copy(lorebooks = it.lorebooks + lore, dice = it.dice + dice,

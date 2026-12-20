@@ -1,12 +1,30 @@
 import type { Settings, UIMessagePart } from "~/types";
 
 export interface Draft {
+  materialAttempt?: { key: string; operation: string };
   title?: string;
   text: string;
   parts: UIMessagePart[];
   modeInjectionIds?: string[];
   lorebookIds?: string[];
   diceIds?: string[];
+}
+
+export interface EditingSession {
+  branch?: string;
+  history?: {
+    nodeId: string;
+    assistantId: string;
+    generation: number;
+    sessionId: string | null;
+    fragmentKeys?: string[];
+    originalSummary?: string;
+  };
+  conversationId: string;
+  key: string;
+  messageId: string;
+  sourceParts: UIMessagePart[];
+  textPartIndex: number | null;
 }
 
 export interface SettingsSlice {
@@ -16,6 +34,9 @@ export interface SettingsSlice {
 
 export interface ChatInputSlice {
   drafts: Record<string, Draft>;
+  draftsReady: boolean;
+  editors: Record<string, EditingSession>;
+  draftPositions: Record<string, { start: number; end: number; offset: number }>;
   homeDraftKeys: Record<string, string>;
   firstSends: Record<string, { assistantId: string; draft: Draft }>;
   chatPath: string;
@@ -42,6 +63,7 @@ export interface ChatInputSlice {
     diceIds: string[];
   };
   clearDraft: (conversationId: string) => void;
+  moveDraft: (source: string, target: string, editor?: EditingSession) => void;
   finishDraftSubmission: (sourceKey: string, targetKey: string, submitted: Draft) => void;
   isEmpty: (conversationId: string) => boolean;
   getSubmitParts: (conversationId: string) => UIMessagePart[];

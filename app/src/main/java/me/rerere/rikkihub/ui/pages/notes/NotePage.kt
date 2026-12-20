@@ -104,7 +104,6 @@ import me.rerere.rikkihub.ui.pages.extensions.workspace.WorkspaceEditorPosition
 import me.rerere.rikkihub.ui.pages.extensions.workspace.workspaceEditorDraftFingerprint
 import me.rerere.rikkihub.ui.pages.extensions.workspace.WorkspaceFormatKind
 import me.rerere.rikkihub.ui.pages.extensions.workspace.WorkspaceMarkdownEditor
-import me.rerere.rikkihub.ui.pages.extensions.workspace.book.lockAwareMessage
 import me.rerere.rikkihub.ui.theme.amoledOutline
 import me.rerere.rikkihub.utils.base64Encode
 import me.rerere.rikkihub.utils.navigateToChatPage
@@ -918,7 +917,7 @@ private fun NoteAppendPicker(
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
-            error = lockAwareMessage(context, failure)
+            error = failure.message ?: failure.javaClass.simpleName
         }
     }
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -1011,10 +1010,10 @@ private fun NoteAppendPicker(
                                     WorkspaceFileOperationException.INVALID_PATH -> context.getString(R.string.workspace_new_file_invalid_path)
                                     WorkspaceFileOperationException.INVALID_FILE_NAME -> context.getString(R.string.workspace_new_file_invalid_name)
                                     WorkspaceFileOperationException.FILE_ALREADY_EXISTS -> context.getString(R.string.workspace_new_file_exists)
-                                    else -> lockAwareMessage(context, failure)
+                                    else -> failure.message ?: failure.javaClass.simpleName
                                 }
                             } catch (failure: Exception) {
-                                error = lockAwareMessage(context, failure)
+                                error = failure.message ?: failure.javaClass.simpleName
                             } finally {
                                 busy = false
                             }

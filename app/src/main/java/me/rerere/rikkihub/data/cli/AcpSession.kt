@@ -599,6 +599,23 @@ class AcpSession(
             onPermission: suspend (AcpPermissionRequest) -> AcpPermissionOutcome,
         ): AcpPromptResult {
             val work = currentCoroutineContext()[WorkRun]
+            if (work != null && work.deliveryParts.isNotEmpty() &&
+                blocks.any { it.obj("resource")?.str("uri") == work.resourceUri }
+            ) {
+                work.receivingParts = true
+                try {
+                    for (part in work.deliveryParts) {
+                        val result = promptTurn(listOf(part), {}, onCancel) { AcpPermissionOutcome.Cancelled }
+                        check(result.hasExplicitStopReason && result.stopReason == "end_turn") {
+                            "资料尚未全部送达，原稿已保留。"
+                        }
+                        currentCoroutineContext()[FreehandPrompt]?.nextPart(sessionId)
+                        currentCoroutineContext()[AgyRevisionSend]?.nextDeliveryPart(sessionId)
+                    }
+                } finally {
+                    work.receivingParts = false
+                }
+            }
             if (work == null || !work.config.autoContinue || !agent.embeddedContext) {
                 return promptTurn(blocks, onUpdate, onCancel, onPermission = onPermission)
             }
@@ -652,6 +669,7 @@ class AcpSession(
                 val next = try {
                     work.continuingText = true
                     currentCoroutineContext()[AgyRevisionSend]?.continueText(sessionId, boundary.anchor)
+                    currentCoroutineContext()[FreehandPrompt]?.nextPart(sessionId)
                     promptTurn(listOf(resource), { collect(it, candidate) }, onCancel) {
                         unsafe.set(true)
                         AcpPermissionOutcome.Cancelled
@@ -746,6 +764,9 @@ class AcpSession(
                         result?.obj("usage")?.let { put("usage", it) }
                     }.toString(), "session/prompt")
                     val prompt = AcpPromptResult(reason ?: "end_turn", result?.obj("usage"), hasExplicitStopReason = reason != null)
+                    if (delivering && work?.deliveryParts?.isNotEmpty() == true) {
+                        check(!current.internalError) { "本段资料未确认送达，原稿已保留。" }
+                    }
                     if (delivering && reason == "end_turn" && !current.internalError) work?.acknowledgeAgy(prompt)
                     work?.usage(prompt.tokenUsage()?.totalTokens)
                     return prompt

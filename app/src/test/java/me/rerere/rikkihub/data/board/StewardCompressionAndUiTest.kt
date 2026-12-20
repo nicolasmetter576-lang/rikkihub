@@ -133,6 +133,45 @@ class StewardCompressionAndUiTest {
     private suspend fun CompanionEngine.settle() = withTimeout(10_000) { running.first { key !in it } }
 
     @Test
+    fun historyAndOriginalJoinOnlyMarkedPartsOfOneRequestEvenAcrossCliRepliesAndPages() = runBlocking {
+        val first = "  首段🌊 " + "上一行\n下一行".repeat(100) + "🪶末段  "
+        val last = "独立问题🎯" + "文".repeat(250)
+        val rows = mutableListOf<BoardStewardMessageEntity>()
+        fun add(source: CompanionEngine.Source, body: String, turn: Long) {
+            val request = CompanionEngine.StewardRow.Request(source, body, listOf(UIMessagePart.Image("local/image")))
+            request.parts(83).forEachIndexed { index, part ->
+                if (index > 0) {
+                    rows += row(rows.size + 1L, CompanionEngine.KIND_STEWARD, UIMessage.assistant("收到")).copy(turnSeq = turn)
+                }
+                rows += part.entity(key, rows.size + 1L, turn, turn)
+            }
+        }
+        add(CompanionEngine.Source.DIRECT_ROUTE, first, 1L)
+        val split = rows.last().seq
+        add(CompanionEngine.Source.STEWARD_VIEW, last, split + 1)
+        val second = rows.last().seq
+        add(CompanionEngine.Source.STEWARD_VIEW, "另一份独立原文", split + 1)
+        dao.insertMessages(rows)
+        val engine = steward()
+        val history = StewardHistory(rows)
+        assertEquals(rows.size, history.nodes.size)
+        val shown = history.displayItems(emptyList())
+        assertEquals(rows.count { it.kind == CompanionEngine.KIND_STEWARD }, shown.count { it is StewardDisplayItem.Reply })
+        val requests = shown.filterIsInstance<StewardDisplayItem.UserRequest>()
+        assertEquals(listOf(first, last, "另一份独立原文"), requests.map { it.original })
+        assertEquals(listOf("local/image"), requests.first().images)
+        for (seq in listOf(1L, 3L, split, second, rows.last().seq)) {
+            val page = engine.historyPage(conversationId, seq + 1, 1)
+            val message = JsonInstant.decodeFromString(UIMessage.serializer(), page.first.last().message)
+            val request = requests.single { it.contains(message.id) }
+            assertEquals(request.original, engine.historyOriginal(conversationId, seq, message.id.toString()))
+            assertNull(engine.historyOriginal(Uuid.random(), seq, message.id.toString()))
+            assertNull(engine.historyOriginal(conversationId, seq, Uuid.random().toString()))
+        }
+        assertNull(engine.historyOriginal(conversationId, 2, history.nodes[1].id.toString()))
+    }
+
+    @Test
     fun manualCompressClearAndRevokeWorkAndInvalidateAgySession() = runBlocking {
         val m1 = UIMessage.user("更新一")
         val m2 = UIMessage.assistant("回复一")

@@ -2,7 +2,6 @@
 <resources>
     <string name="material_unsupported">この形式には対応していません。画像、テキスト、PDF、DOCX、PPTX、EPUB を選んでください。</string>
     <string name="material_empty">空のファイルです。別のファイルを選んでください。</string>
-    <string name="material_document_limit">文書は 1 件 20 MB までです。分割して選び直してください。</string>
     <string name="material_missing">ファイルを開けません。読み取り権限を確認して選び直してください。</string>
     <string name="material_no_text">文字を抽出できません。本文を貼り付けるか、画像を送ってください。</string>
     <string name="material_discard_title">この下書きを破棄しますか？</string>
@@ -14,4 +13,9 @@
     <string name="material_change_to">%1$s に変更</string>
     <string name="material_finish_first">メッセージの編集前に、個別送信の添付ファイルを送信または削除してください。</string>
     <string name="material_saving">編集した画像を保存中です。保存後に送信してください。</string>
+    <string name="material_reselect">再選択</string>
+    <string name="material_remove">削除</string>
+    <string name="material_send_valid">有効な内容だけ送信</string>
+    <string name="material_add_count">追加（%1$d）</string>
+    <string name="material_reading_part">第%1$d部分を読んでいます</string>
 </resources>

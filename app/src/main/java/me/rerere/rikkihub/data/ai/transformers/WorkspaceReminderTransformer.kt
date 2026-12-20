@@ -58,10 +58,9 @@ class WorkspaceReminderTransformer internal constructor(
             instructionsEligible = caps.instructionsEligible
             instructionsCwd = caps.instructionsCwd
             effectiveFilesScope = caps.filesScope
-            includeRootAgents = !caps.remoteEnabled && caps.shellReady && caps.promptLanguage == null
+            includeRootAgents = !caps.remoteEnabled && caps.shellReady
             reminder = caps.reminderPrompt ?: workspaceReminderPrompt(
                 workspaceName = caps.workspaceName,
-                harnessMinimal = caps.harnessMinimal,
                 exposedTargets = caps.exposedTargets,
                 cwd = if (caps.instructionsEligible) caps.instructionsCwd else ctx.workspaceCwd,
                 overrides = caps.effectiveReminderOverrides ?: ctx.settings.toolOverrides,
@@ -73,7 +72,7 @@ class WorkspaceReminderTransformer internal constructor(
             val workspace = loadWorkspace(workspaceId) ?: return messages
             if (!workspace.filesReady) return messages
             instructionsCwd = ctx.workspaceCwd
-            includeRootAgents = !workspace.remoteEnabled && workspace.shellReady && !workspace.bookMode
+            includeRootAgents = !workspace.remoteEnabled && workspace.shellReady
             if (workspace.remoteEnabled) {
                 val remotePath = readRemotePath(workspaceId)
                 val hideRemotePath: Boolean
@@ -108,7 +107,6 @@ class WorkspaceReminderTransformer internal constructor(
                 }
                 reminder = workspaceReminderPrompt(
                     workspaceName = workspace.name,
-                    harnessMinimal = workspace.harnessMinimal,
                     exposedTargets = workspace.exposedMountTargets(),
                     cwd = ctx.workspaceCwd,
                     overrides = ctx.settings.toolOverrides,
@@ -124,7 +122,6 @@ class WorkspaceReminderTransformer internal constructor(
                 instructionsEligible = true
                 reminder = workspaceReminderPrompt(
                     workspaceName = workspace.name,
-                    harnessMinimal = workspace.harnessMinimal,
                     exposedTargets = workspace.exposedMountTargets(),
                     cwd = ctx.workspaceCwd,
                     overrides = ctx.settings.toolOverrides,

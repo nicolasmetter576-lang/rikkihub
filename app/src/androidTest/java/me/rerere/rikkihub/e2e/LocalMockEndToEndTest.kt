@@ -211,7 +211,6 @@ class LocalMockEndToEndTest {
         val upload = java.io.File(context.filesDir, "upload/${Uuid.random()}/itest-note.txt")
         withTestCleanup(
             { upload.delete(); upload.parentFile!!.delete() },
-            { koin.get<me.rerere.rikkihub.data.ai.tools.WorkspacePersistentBashSessionManager>().closeWorkspace(workspace.id) },
             { workspaces.delete(workspace.id) },
         ) {
             assertTrue(workspaces.installRootfs(workspace.id,

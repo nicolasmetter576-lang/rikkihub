@@ -24,7 +24,6 @@ import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
-import me.rerere.rikkihub.data.ai.tools.WorkspacePersistentBashSessionManager
 import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.db.dao.WorkspaceDaoUpdateTest.FakeWorkspaceDAO
 import me.rerere.rikkihub.data.db.entity.CodemodeMode
@@ -59,6 +58,8 @@ class FreehandWorkspaceRoutesTest {
         return type.getMethod("allocateInstance", Class::class.java).invoke(unsafe, T::class.java) as T
     }
 
+    private val dao = FakeWorkspaceDAO()
+
     private fun withApi(block: suspend HttpClient.(WorkspaceRepository) -> Unit) = testApplication {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         try {
@@ -69,7 +70,7 @@ class FreehandWorkspaceRoutesTest {
                 MutationRuntime(File(base, "mutation"), File(base, "restore.marker")), scope,
             )
             val repo = WorkspaceRepository(
-                FakeWorkspaceDAO(), LocalWorkspaceBackend(manager, RootfsInstaller(manager), File(base, "native"), null),
+                dao, LocalWorkspaceBackend(manager, RootfsInstaller(manager), File(base, "native"), null),
                 settings,
             )
             application {
@@ -79,7 +80,7 @@ class FreehandWorkspaceRoutesTest {
                 routing {
                     workspaceRoutes(
                         repo, unusedService<WebWorkspaceTerminalManager>(),
-                        unusedService<WorkspacePersistentBashSessionManager>(), settings,
+                        settings,
                     )
                 }
             }
@@ -109,8 +110,8 @@ class FreehandWorkspaceRoutesTest {
     fun `new and legacy clients can create all modes while conflicts are rejected`() = withApi { repo ->
         val cases = listOf(
             """{"bookMode":false,"harnessMinimal":false}""" to "normal",
-            """{"bookMode":true}""" to "book",
-            """{"harnessMinimal":true}""" to "harness_minimal",
+            """{"bookMode":true}""" to "normal",
+            """{"harnessMinimal":true}""" to "normal",
             """{"mode":"freehand","bookMode":false,"harnessMinimal":false}""" to "freehand",
             """{"freehand":true}""" to "freehand",
         )
@@ -122,14 +123,10 @@ class FreehandWorkspaceRoutesTest {
             }.read<WorkspaceDto>(HttpStatusCode.Created)
             assertEquals(fields, mode, row.mode)
             assertEquals(mode == "freehand", row.freehand)
-            assertEquals(mode == "book", row.bookMode)
-            assertEquals(mode == "harness_minimal", row.harnessMinimal)
-            assertFalse(row.modeConflict)
         }
         val id = repo.list().first().id
         val before = repo.list()
         for (fields in listOf(
-            """{"bookMode":true,"harnessMinimal":true}""",
             """{"bookMode":true,"freehand":true}""",
             """{"freehand":true,"harnessMinimal":true}""",
             """{"mode":"freehand","bookMode":true}""",
@@ -147,6 +144,59 @@ class FreehandWorkspaceRoutesTest {
     }
 
     @Test
+    fun legacyEditorReleasesOnlyRestrictionsInheritedFromTheCombinedSwitch() = withApi { repo ->
+        val id = repo.create("old").id
+        val settings = """{"workspace_write_file":true,"workspace_edit_file":false,"str_replace_editor":false}"""
+        val approvals = """{"workspace_write_file":false,"workspace_edit_file":true,"str_replace_editor":true}"""
+        val saved = JsonInstant.encodeToString(mapOf("mode" to "HARNESS_MINIMAL", "enablement" to settings, "approvals" to approvals))
+        val original = requireNotNull(repo.getById(id))
+        val migrated = original.copy(
+            previousWorkspaceConfig = saved,
+            toolEnablement = """{"workspace_read_file":false,"workspace_write_file":false,"workspace_edit_file":false}""",
+            toolApprovals = """{"workspace_read_file":true,"workspace_write_file":true,"workspace_edit_file":true}""",
+        )
+        dao.deleteById(id)
+        dao.insert(migrated)
+        val updated = update(id, """{"expectedMode":"harness_minimal","toolEnablement":{"str_replace_editor":true},
+            "toolApprovals":{"str_replace_editor":false}}""").read<WorkspaceDto>()
+        val enabled = requireNotNull(updated.toolEnablement)
+        for (key in listOf("workspace_read_file", "workspace_write_file")) {
+            assertEquals(true, enabled[key])
+            assertEquals(false, updated.toolApprovals[key])
+        }
+        assertEquals(false, enabled["workspace_edit_file"])
+        assertEquals(true, updated.toolApprovals["workspace_edit_file"])
+    }
+
+    @Test
+    fun legacySingleSwitchPutsUseExpectedModeAndKeepIndividualRestrictions() = withApi { repo ->
+        val id = repo.create("old").id
+        repo.applyConfigPatch(id) { it.copy(
+            toolEnablement = """{"workspace_shell":true,"workspace_write_file":false,"workspace_edit_file":false,"plugin":{"sys":33}}""",
+            toolApprovals = """{"workspace_shell":false,"workspace_write_file":true,"workspace_edit_file":true}""",
+        ) }
+        suspend fun put(field: String, key: String, value: Boolean, mode: String = "harness_minimal"): WorkspaceDto {
+            val current = requireNotNull(repo.getById(id))
+            return update(id, """{"$field":{"$key":$value},"expectedMode":"$mode","expectedUpdatedAt":${current.updatedAt}}""")
+                .read<WorkspaceDto>()
+        }
+        assertEquals(false, put("toolEnablement", "bash", false).toolEnablement?.get("workspace_shell"))
+        assertEquals(true, put("toolApprovals", "bash", true).toolApprovals["workspace_shell"])
+        val enabled = requireNotNull(put("toolEnablement", "str_replace_editor", true).toolEnablement)
+        val approvals = put("toolApprovals", "str_replace_editor", false).toolApprovals
+        for (key in listOf("workspace_write_file", "workspace_edit_file")) {
+            assertEquals(false, enabled[key])
+            assertEquals(true, approvals[key])
+        }
+        assertFalse("bash" in enabled || "bash" in approvals)
+        assertEquals(true, enabled["workspace_read_file"])
+        assertEquals(false, approvals["workspace_read_file"])
+        assertEquals(true, put("toolEnablement", "workspace_edit_file", true, "normal").toolEnablement?.get("workspace_edit_file"))
+        assertEquals(false, put("toolApprovals", "workspace_write_file", false, "normal").toolApprovals["workspace_write_file"])
+        assertTrue(requireNotNull(repo.getById(id)).toolEnablement.contains(""""plugin":{"sys":33}"""))
+    }
+
+    @Test
     fun `rename and legacy double false retain Freehand and saved Codemode`() = withApi { repo ->
         val id = repo.create("Draft", codemodeMode = CodemodeMode.ONLY).id
         val entered = update(id, """{"mode":"freehand","bookMode":false,"harnessMinimal":false}""").read<WorkspaceDto>()
@@ -157,7 +207,6 @@ class FreehandWorkspaceRoutesTest {
         assertEquals("Renamed", row.name)
         assertEquals("freehand", row.mode)
         assertTrue(row.freehand)
-        assertFalse(row.bookMode || row.harnessMinimal)
         assertEquals("only", row.codemodeMode)
         assertEquals(CodemodeMode.OFF, repo.getById(id)!!.effectiveCodemodeMode)
     }
@@ -193,9 +242,9 @@ class FreehandWorkspaceRoutesTest {
     fun `confirmed exits via old and new fields honor the version returned by preflight`() = withApi { repo ->
         val id = repo.create("Switch", WorkspaceMode.FREEHAND).id
         for ((target, mode) in listOf(
-            """"mode":"normal"""" to "normal", """"mode":"book"""" to "book",
-            """"mode":"harness_minimal"""" to "harness_minimal", """"freehand":false""" to "normal",
-            """"bookMode":true""" to "book", """"harnessMinimal":true""" to "harness_minimal",
+            """"mode":"normal"""" to "normal", """"mode":"book"""" to "normal",
+            """"mode":"harness_minimal"""" to "normal", """"freehand":false""" to "normal",
+            """"bookMode":true""" to "normal", """"harnessMinimal":true""" to "normal",
         )) {
             val check = preflight(id, "{$target}").read<WorkspaceModeChangePreflightResponse>()
             assertEquals("freehand", check.currentMode)
@@ -217,7 +266,7 @@ class FreehandWorkspaceRoutesTest {
         val updated = repo.getById(id)!!
         for (target in listOf("book", "freehand")) {
             for (expected in listOf(
-                """"expectedMode":"book"""", """"expectedUpdatedAt":${row.updatedAt}""", """"expectedPolicyEpoch":0""",
+                """"expectedMode":"freehand"""", """"expectedUpdatedAt":${row.updatedAt}""", """"expectedPolicyEpoch":0""",
             )) {
                 val result = update(id, """{"mode":"$target","name":"Lost",$expected}""")
                     .read<WorkspaceModeChangeConflictDto>(HttpStatusCode.Conflict)
@@ -231,8 +280,8 @@ class FreehandWorkspaceRoutesTest {
             """"mode":"freehand","freehand":false""", """"freehand":"true"""",
         )) assertEquals(invalid, HttpStatusCode.BadRequest, update(id, """{"name":"Bad",$invalid}""").status)
         assertEquals(updated, repo.getById(id))
-        assertTrue(update(id, """{"bookMode":true}""").read<WorkspaceDto>().bookMode)
-        assertTrue(update(id, """{"harnessMinimal":true}""").read<WorkspaceDto>().harnessMinimal)
+        assertEquals("normal", update(id, """{"bookMode":true}""").read<WorkspaceDto>().mode)
+        assertEquals("normal", update(id, """{"harnessMinimal":true}""").read<WorkspaceDto>().mode)
     }
 
     @Test

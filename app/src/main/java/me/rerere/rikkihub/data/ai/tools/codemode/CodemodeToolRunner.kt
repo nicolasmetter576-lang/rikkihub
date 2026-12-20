@@ -49,7 +49,6 @@ import me.rerere.rikkihub.data.ai.tools.resolveWorkspaceToolApproval
 import me.rerere.rikkihub.data.ai.tools.subagentString
 import me.rerere.rikkihub.data.ai.tools.toolEnabled
 import me.rerere.rikkihub.data.ai.tools.workspaceToolWritesFiles
-import me.rerere.rikkihub.data.book.history.BookHistory
 import me.rerere.rikkihub.data.db.entity.CodemodeApprovalPolicy
 import me.rerere.rikkihub.data.db.entity.CodemodeMode
 import me.rerere.rikkihub.data.db.entity.WorkspaceEntity
@@ -151,9 +150,8 @@ object CodemodeBranchStoreReplay {
 object CodemodeToolClassifier {
     private val READ_ONLY_BUILTIN_IDS = setOf(
         BuiltinToolIds.WORKSPACE_READ_FILE,
-        BuiltinToolIds.BOOK_CONTENTS,
-        BuiltinToolIds.BOOK_READ,
-        BuiltinToolIds.BOOK_SEARCH,
+        BuiltinToolIds.WORKSPACE_LIST_FILES,
+        BuiltinToolIds.WORKSPACE_SEARCH,
         BuiltinToolIds.MEMORY_READ,
         BuiltinToolIds.MEMORY_LIST,
         BuiltinToolIds.SEARCH_WEB,
@@ -180,14 +178,11 @@ object CodemodeToolClassifier {
         BuiltinToolIds.MEMORY_DELETE,
     )
 
-    fun isReadOnlyEditorView(stableId: String, args: JsonElement): Boolean =
-        stableId == BuiltinToolIds.STR_REPLACE_EDITOR && isWorkspaceEditorView(args)
 
     fun isSideEffecting(entry: CodemodeCallableEntry, args: JsonElement): Boolean {
         if (entry.mcp != null) return true
         if (entry.isSubagent) return true // Paid model call + potential child edits
         if (entry.stableId in READ_ONLY_BUILTIN_IDS) return false
-        if (isReadOnlyEditorView(entry.stableId, args)) return false
         return true
     }
 
@@ -195,7 +190,6 @@ object CodemodeToolClassifier {
         if (entry.mcp != null) return entry.mcp.tool.readOnlyHint != true
         if (entry.isSubagent) return subagentWritable
         if (entry.stableId in READ_ONLY_BUILTIN_IDS) return false
-        if (isReadOnlyEditorView(entry.stableId, args)) return false
         return true
     }
 
@@ -213,7 +207,7 @@ object CodemodeToolClassifier {
  * - Static reachability analysis & frozen pending approval snapshot (`CodemodePendingSnapshot`)
  * - Pre-JS synchronous checkpoint persistence (`startedAt` + `runId`, fail-stop on DB failure)
  * - Live exhaustive approval & capability digest verification (`CodemodeApprovalGrant`)
- * - Acyclic lock ordering (`CodemodeRwBarrier` -> `WorkspaceWriteMutex` -> `BookStore.locks` -> `withOperation`)
+ * - Acyclic lock ordering (`CodemodeRwBarrier` -> `WorkspaceWriteMutex` -> `withOperation`)
  * - Nested `subagent` metadata folding + dual-path child tool filtering (`CodemodeSubagentGrantElement`)
  * - Staged image vault (`CodemodeImageVault`) & persistent run log (`CodemodeRunLogStore`)
  */
@@ -236,6 +230,7 @@ class CodemodeToolRunner(
     private val exposesToolOutputs: Boolean = false,
     private val hasReadbackTool: Boolean = false,
     private val isLowRamDevice: Boolean = false,
+    private val workerApproval: (suspend (JsonElement) -> Boolean)? = null,
 ) {
     companion object {
         private val sharedSandbox = CodemodeQuickJsSandbox(maxConcurrentVms = 2)
@@ -321,7 +316,7 @@ class CodemodeToolRunner(
             return live != issued || issued.needsApproval
         }
         if (entry.isSubagent && entry.tool.needsApproval(JsonObject(emptyMap()))) return true
-        if (!entry.textOnlySubagent && entry.stableId in WorkspaceToolEnablement.configurableIds) {
+        if (!entry.textOnlySubagent && entry.stableId in WorkspaceToolEnablement.actionIds) {
             return resolveWorkspaceToolApproval(entry.stableId, entity.toolApprovalOverrides(), entity.remoteEnabled)
         }
         return runCatching { entry.tool.needsApproval(JsonObject(emptyMap())) }.getOrDefault(false)
@@ -331,7 +326,7 @@ class CodemodeToolRunner(
         if (entries.none { it.isSubagent && !it.textOnlySubagent }) return emptyList()
         val parsed = WorkspaceToolEnablement.tryParse(entity.toolEnablement) ?: return emptyList()
         val overrides = entity.toolApprovalOverrides()
-        return WorkspaceToolEnablement.idsFor(entity.mode)
+        return WorkspaceToolEnablement.actionsFor(entity.mode)
             .filter { it != BuiltinToolIds.SUBAGENT && parsed.toolEnabled(it) && entity.hasToolBackend(it) }
             .filter { resolveWorkspaceToolApproval(it, overrides, entity.remoteEnabled) }
             .sorted()
@@ -408,7 +403,7 @@ class CodemodeToolRunner(
                     required = listOf("code"),
                 )
             },
-            needsApproval = { args -> analyzeApproval(args).needsApproval },
+            needsApproval = { args -> workerApproval == null && analyzeApproval(args).needsApproval },
             prepareApprovalMetadata = { args ->
                 val analysis = analyzeApproval(args)
                 CodemodeMetadata(
@@ -440,6 +435,24 @@ class CodemodeToolRunner(
             return listOf(UIMessagePart.Text(errorJson(e.message ?: "Invalid codemode script.")))
         }
 
+        val workerGrant = workerApproval?.let { approve ->
+            val analysis = analyzeApproval(args)
+            if (!analysis.needsApproval) return@let null
+            if (!approve(args)) return listOf(UIMessagePart.Text(errorJson("Script declined. No tools were called.")))
+            val snap = analysis.pendingSnapshot
+            CodemodeApprovalGrant(
+                conversationId = conversationId?.toString(),
+                messageId = ctx.messageId,
+                partIndex = ctx.partIndex.takeIf { it >= 0 },
+                scriptSha256 = snap.scriptSha256,
+                workspaceId = snap.workspaceId,
+                filesScope = snap.filesScope,
+                approvedStableIds = snap.displayedGatedStableIds,
+                dynamicApprovedCapabilityDigest = snap.displayedCapabilityDigest,
+                dynamicAccessApproved = snap.displayedDynamicAccess,
+                approvalPolicyAtGrant = snap.approvalPolicy,
+            )
+        }
         val runId = "cm_${UUID.randomUUID().toString().replace("-", "").take(16)}"
         val logPath = CodemodeRunLogStore.relativePathForRun(runId)
         CodemodeRunLogStore.activeRunIds.add(runId)
@@ -458,7 +471,7 @@ class CodemodeToolRunner(
 
         val currentPartSnapshot = readCurrentToolPart?.invoke(ctx.messageId, ctx.partIndex)
         val initialMeta = currentPartSnapshot?.metadataAs<CodemodeMetadata>()
-        val approvalGrant = initialMeta?.approvalGrant
+        val approvalGrant = workerGrant ?: initialMeta?.approvalGrant
 
         fun buildCurrentMetadata(
             status: String,
@@ -537,14 +550,13 @@ class CodemodeToolRunner(
             val activeVault = if (filesManager != null) {
                 CodemodeImageVault(runId = runId, cacheDir = cacheDir, filesManager = filesManager)
             } else {
-                CodemodeImageVault(runId = runId, cacheDir = cacheDir, commitToFilesManager = { emptyList() })
+                CodemodeImageVault(runId = runId, cacheDir = cacheDir, commitToFilesManager = { null })
             }
             vault = activeVault
             val rwBarrier = CodemodeRwBarrier()
 
             val parentOpContext = workspaceRuntimeGate.captureOperationContext(currentCoroutineContext())
-            val parentBookHistoryElement = BookHistory.currentSource()?.let(BookHistory::sourceElement) ?: EmptyCoroutineContext
-            val businessContext = parentOpContext + parentBookHistoryElement + CodemodeImageVaultElement(activeVault) + CodemodeExecutionElement
+            val businessContext = parentOpContext + CodemodeImageVaultElement(activeVault) + CodemodeExecutionElement
 
             val effectiveSandbox = if (isLowRamDevice && sandbox === sharedSandbox) {
                 sharedLowRamSandbox
@@ -645,7 +657,7 @@ class CodemodeToolRunner(
                     }
 
                     // 2. Execute under strict acyclic lock ordering:
-                    //    CodemodeRwBarrier -> WorkspaceWriteMutex -> BookStore.locks -> withOperation
+                    //    CodemodeRwBarrier -> WorkspaceWriteMutex -> withOperation
                     val nestedResult = executeNestedEntry(
                         callId = callId,
                         entry = entry,
@@ -942,7 +954,6 @@ class CodemodeToolRunner(
         }
         val obj = parsedJson as? JsonObject
         if (obj != null) {
-            // Detect Book final-lock refusal
             if (obj["locked"]?.jsonPrimitive?.booleanOrNull == true) {
                 val msg = obj["error"]?.jsonPrimitive?.contentOrNull ?: "File or chapter is locked as final."
                 return NestedCallOutcome(
@@ -1088,7 +1099,7 @@ class CodemodeToolRunner(
         val policy = latestWs.resolvedCodemodeApproval
         if (policy == CodemodeApprovalPolicy.NEVER) return null
         val parsed = WorkspaceToolEnablement.tryParse(latestWs.toolEnablement) ?: return emptySet()
-        val enabledIds = WorkspaceToolEnablement.idsFor(latestWs.mode)
+        val enabledIds = WorkspaceToolEnablement.actionsFor(latestWs.mode)
             .filterTo(LinkedHashSet()) { it != BuiltinToolIds.SUBAGENT && parsed.toolEnabled(it) && latestWs.hasToolBackend(it) }
         val overrides = latestWs.toolApprovalOverrides()
         val ungated = enabledIds.filterTo(LinkedHashSet()) { !resolveWorkspaceToolApproval(it, overrides, latestWs.remoteEnabled) }
@@ -1113,9 +1124,8 @@ class CodemodeToolRunner(
             WorkspaceSubagentPresets.tryParse(latestWs.subagentPresets)?.firstOrNull { it.enabled && it.key == agent }
                 ?: return false
         }
-        if (preset != null && SpecialistCapability.WORKSPACE_WRITE !in preset.capabilities) return false
         val allowed = computeSubagentAllowedStableIds(latestWs, grant)
-            ?: WorkspaceToolEnablement.idsFor(latestWs.mode)
+            ?: WorkspaceToolEnablement.actionsFor(latestWs.mode)
                 .filterTo(LinkedHashSet()) { it != BuiltinToolIds.SUBAGENT && latestWs.hasToolBackend(it) }
         return allowed.any { id ->
             preset.allowsWorkspaceTool(id) && (id == BuiltinToolIds.WORKSPACE_SHELL ||

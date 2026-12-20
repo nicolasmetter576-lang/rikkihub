@@ -5,7 +5,6 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
-import me.rerere.rikkihub.data.ai.tools.BookPromptLanguage
 import me.rerere.rikkihub.data.db.dao.WorkspaceDAO
 import me.rerere.rikkihub.data.db.dao.WorkspaceRemoteConfigDAO
 import me.rerere.rikkihub.data.db.entity.CodemodeApprovalPolicy
@@ -131,7 +130,6 @@ class WorkspaceRemoteService(
         mode: WorkspaceMode,
         draft: WorkspaceRemoteDraft,
         secret: SshSecret,
-        bookPromptLanguage: BookPromptLanguage = BookPromptLanguage.ZH,
         codemodeMode: CodemodeMode = CodemodeMode.OFF,
         codemodeApproval: CodemodeApprovalPolicy = CodemodeApprovalPolicy.FOLLOW_TOOLS,
     ): WorkspaceEntity = withContext(Dispatchers.IO) {
@@ -139,7 +137,6 @@ class WorkspaceRemoteService(
         val workspace = repository.create(
             name = name,
             mode = mode,
-            bookPromptLanguage = bookPromptLanguage,
             remoteEnabled = true,
             codemodeMode = codemodeMode,
             codemodeApproval = codemodeApproval,

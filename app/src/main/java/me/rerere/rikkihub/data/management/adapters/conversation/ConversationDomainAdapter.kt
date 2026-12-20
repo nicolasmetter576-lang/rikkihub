@@ -158,8 +158,9 @@ class ConversationDomainAdapter : ManagementDomainAdapter {
                 val previous = view["collaborationOverride"]?.takeUnless { it is JsonNull }?.let {
                     json.decodeFromJsonElement(CollaborationConfig.serializer(), it)
                 }
-                planCollaboration(ctx, settings.settings, settings, previous, cmd.config,
-                    "conversation[$id].collaborationOverride", entries, diff)
+                val next = cmd.config?.patch(previous, cmd.editFields)
+                planCollaboration(ctx, settings.settings, settings, previous, next,
+                    "conversation[$id].collaborationOverride", entries, diff, cmd.editFields)
                 inverse = command.copy(command = ConversationMutationCommand.SetCollaboration(previous))
             }
             is ConversationMutationCommand.PatchMetadata -> {

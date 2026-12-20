@@ -197,7 +197,7 @@ class BackupManagerTest {
         }
         assertTrue(pendingDb.isFile)
 
-        val applied = BackupManager.applyPendingRestore(context, JsonInstant)
+        val applied = BackupManager.applyPendingRestore(context, JsonInstant) { check(it.readText() == "restored-db") }
         assertTrue(applied)
         assertFalse("Device mount activation should be cleared", activationFile.exists())
         assertFalse("Remote SSH secret must be cleared on database restore", remoteSecretFile.exists())

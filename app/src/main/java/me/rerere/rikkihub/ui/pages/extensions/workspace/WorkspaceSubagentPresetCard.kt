@@ -80,8 +80,6 @@ import me.rerere.rikkihub.data.ai.tools.SPECIALIST_WORKER_PREAMBLE
 import me.rerere.rikkihub.data.ai.tools.SpecialistCapability
 import me.rerere.rikkihub.data.ai.tools.SpecialistCategory
 import me.rerere.rikkihub.data.ai.tools.SubagentPresetGenerationConfig
-import me.rerere.rikkihub.data.ai.tools.allowsWorkspaceTool
-import me.rerere.rikkihub.data.ai.tools.declaredWorkspaceToolIds
 import me.rerere.rikkihub.data.ai.tools.SubagentPresetModelSelection
 import me.rerere.rikkihub.data.ai.tools.WorkspaceSubagentPreset
 import me.rerere.rikkihub.data.ai.tools.WorkspaceSubagentPresets
@@ -463,7 +461,7 @@ internal fun WorkspaceSubagentPresetEditor(
                         },
                     ))
                     Text(stringResource(R.string.workspace_subagent_preset_worker_preview), style = MaterialTheme.typography.titleSmall)
-                    val preamble = if (workspace != null && SpecialistCapability.WORKSPACE_READ in preset.capabilities)
+                    val preamble = if (workspace != null)
                         SUBAGENT_WORKER_PREAMBLE else SPECIALIST_WORKER_PREAMBLE
                     Text(if (systemRole) preset.systemPrompt else preamble + "\n\n" + preset.systemPrompt)
                     Text(modelPreview)
@@ -796,8 +794,7 @@ internal fun workspaceSubagentPresetKnownModelUnavailable(
         SubagentPresetModelSelection.FIXED -> preset.modelId ?: return true
     }
     val model = settings.findModelById(runCatching { Uuid.parse(reference) }.getOrNull()) ?: return true
-    val requiresTools = preset.builtinKind != null || workspace?.let { declaredWorkspaceToolIds(it).any(preset::allowsWorkspaceTool) } == true
-    return model.type != ModelType.CHAT || requiresTools && !isToolCapableChatModel(model) ||
+    return model.type != ModelType.CHAT || preset.builtinKind != null && !isToolCapableChatModel(model) ||
         !model.findProvider(settings.providers, checkOverwrite = false).acceptsSavedSelection ||
         !model.findProvider(settings.providers).acceptsSavedSelection ||
         presetModelConfigConflict(model, preset) != null

@@ -59,7 +59,7 @@
     <string name="collab_material">Отправить материалы</string>
     <string name="collab_material_tag">Материалы</string>
     <string name="collab_contains_images">С изображениями</string>
-    <string name="collab_material_hint">Отдельно от основного чата. До 512 КБ текста и 8 изображений (всего 20 МБ).</string>
+    <string name="collab_material_hint">Не попадает в основной чат. Объём контекста и поддержка изображений зависят от модели получателя.</string>
     <string name="collab_local">Файлы устройства</string>
     <string name="collab_workspace">Рабочая область</string>
     <string name="collab_no_files">Папка пуста</string>
@@ -81,4 +81,8 @@
     <string name="collab_inbox_collapse">Свернуть</string>
     <string name="collab_remove_confirm">Удалить этот запрос и копии вложений?</string>
     <string name="collab_remove_continue">Удалить оригинал и копии вложений? Обработка продолжится со следующего доступного материала.</string>
+    <string name="collab_edit_conflict">Эта настройка изменена в другом месте. Ваш черновик сохранён для сравнения.</string>
+    <string name="collab_use_latest">Текущее значение</string>
+    <string name="collab_use_draft">Сохранить мой черновик</string>
+    <string name="collab_current_value">Текущее значение</string>
 </resources>

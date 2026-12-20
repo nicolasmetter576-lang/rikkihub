@@ -67,6 +67,7 @@ import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.stripMessageTitle
 import me.rerere.ai.ui.toMetadata
 import me.rerere.rikkihub.AppScope
+import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.ai.AutoCompressMode
 import me.rerere.rikkihub.data.ai.CompressionConfig
 import me.rerere.rikkihub.data.ai.CompressionRunResult
@@ -81,6 +82,8 @@ import me.rerere.rikkihub.data.ai.prompts.promptTexts
 import me.rerere.rikkihub.data.ai.transformers.messageRecord
 import me.rerere.rikkihub.data.ai.transformers.withMessageRecord
 import me.rerere.rikkihub.data.ai.tools.ChatToolFactory
+import me.rerere.rikkihub.data.ai.tools.providerToolPreview
+import me.rerere.rikkihub.data.freehand.FreehandBashExecutor
 import me.rerere.rikkihub.data.ai.tools.BuiltinToolCatalog
 import me.rerere.rikkihub.data.ai.tools.BuiltinToolIds
 import me.rerere.rikkihub.data.ai.tools.SpecialistCapability
@@ -98,7 +101,6 @@ import me.rerere.rikkihub.data.ai.tools.isToolCapableChatModel
 import me.rerere.rikkihub.data.ai.tools.stripWorkerAssistant
 import me.rerere.rikkihub.data.ai.tools.toSubagentMetadata
 import me.rerere.rikkihub.data.ai.tools.writeSubagentLogFile
-import me.rerere.rikkihub.data.book.history.BookHistory
 import me.rerere.rikkihub.data.board.CompanionReport.ReferenceResult
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.datastore.SettingsStore
@@ -219,11 +221,11 @@ class CompanionEngine(
     private val library: SubagentPresetRepository? = null,
     private val chatTools: ChatToolFactory? = null,
     private val materialize: suspend (Uuid) -> Unit = {},
-    private val bookHistory: BookHistory? = null,
     private val pendingChats: suspend () -> List<String> = { emptyList() },
     private val submitWork: suspend (BoardStewardInboxEntity) -> Boolean = { false },
     private val statusContext: android.content.Context? = null,
     private val mainProblem: suspend (Conversation, Assistant, Model?) -> StewardBackend.Unavailable? = { _, _, _ -> null },
+    private val workLedger: WorkLedger? = null,
 ) {
     enum class Source { MAIN_TOOL, BUTTON, STEWARD_VIEW, DIRECT_ROUTE, MAIN_SYNC }
 
@@ -300,7 +302,7 @@ class CompanionEngine(
 
     private val reservedInbox = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     private val recovered = appScope.async(Dispatchers.IO) {
-        val rows = pendingChats().flatMap { dao.getInbox(it) }.filterNot { CompanionRoute.materialBudget(it)?.held == true }
+        val rows = pendingChats().flatMap { inboxPreviews(it) }.filterNot { CompanionRoute.materialBudget(it)?.held == true }
         reservedInbox.addAll(rows.map { it.id })
         recoverInterrupted()
         rows
@@ -318,10 +320,25 @@ class CompanionEngine(
     fun observeInbox(conversationId: Uuid): Flow<List<BoardStewardInboxEntity>> =
         dao.observeInbox(conversationId.toString())
 
+    private suspend fun inboxPreviews(key: String) =
+        dao.observeInboxPreviews(key, CompanionRoute.INBOX_PREVIEW_CHARS + 1).first()
+
     internal fun observeInbox(route: CompanionRoute): Flow<List<CompanionRoute.InboxItem>> =
-        combine(dao.observeInbox(route.key), dao.observeSteward(route.key)) { rows, cursor ->
+        combine(dao.observeInboxPreviews(route.key, CompanionRoute.INBOX_PREVIEW_CHARS + 1), dao.observeSteward(route.key)) { rows, cursor ->
             route.inbox(rows, cursor)
         }.distinctUntilChanged().flowOn(Dispatchers.Default)
+
+    internal suspend fun inboxOriginal(conversationId: Uuid, id: String): String? {
+        return try {
+            val row = dao.getInbox(conversationId.toString(), id).singleOrNull() ?: return null
+            if (CompanionRoute.materialInput(row) == null) row.text else checkNotNull(workLedger).materialText(row)
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (error: Exception) {
+            Log.w(TAG, "Cannot verify private material $id: ${error.javaClass.simpleName}")
+            null
+        }
+    }
 
     fun observeSteward(conversationId: Uuid): Flow<BoardStewardEntity?> =
         dao.observeSteward(conversationId.toString())
@@ -372,7 +389,6 @@ class CompanionEngine(
         ) {
             return StewardBackend.Unavailable(collaborationStatus.providerDisabled(model.displayName), "provider")
         }
-        if (!isToolCapableChatModel(model)) return StewardBackend.Unavailable(collaborationStatus.modelTools(model.displayName), "tools")
         route.specialist?.let { preset ->
             presetModelConfigConflict(model, preset)?.let { reason ->
                 return StewardBackend.Unavailable("${collaborationStatus.modelConflict} $reason", "conflict")
@@ -389,6 +405,7 @@ class CompanionEngine(
         val solo = route.mode == CollaborationMode.SOLO
         val runtime = checkNotNull(chatTools).specialists
         var names = emptyList<String>()
+        var roleTools = emptyMap<String, List<String>>()
         var tools = emptyList<String>()
         try {
             val mainModel = if (chat.cliSession == null) settings.findModelById(route.assistant.chatModelId ?: settings.chatModelId) else null
@@ -422,6 +439,7 @@ class CompanionEngine(
                     val model = if (solo) mainModel else (backend as? StewardBackend.Api)?.model
                     val directory = runtime.directory(route, model, target, dispatch = !solo) { false }
                     names = directory.names
+                    roleTools = directory.roleTools
                     issues.putAll(directory.unavailable)
                     codes.putAll(directory.codes)
                 }
@@ -431,7 +449,7 @@ class CompanionEngine(
         } catch (_: Exception) {
             issues["*"] = collaborationStatus.directoryUnavailable
         }
-        CompanionPreview(names, issues, tools, codes)
+        CompanionPreview(names, issues, tools, codes, roleTools)
     }
 
     internal class MainTool(
@@ -463,13 +481,13 @@ class CompanionEngine(
         }
     }
 
-    internal suspend fun mainTools(conversation: Conversation, model: Model? = null, cli: Boolean = false, preview: Boolean = false, generic: Boolean = false): List<MainTool> {
+    internal suspend fun mainTools(conversation: Conversation, model: Model? = null, cli: Boolean = false, preview: Boolean = false, generic: Boolean = false, freehand: Boolean = false): List<MainTool> {
         val settings = settingsStore.settingsFlow.value
         val route = route(conversation, settings) ?: return emptyList()
         val id = conversation.id
         val entries = mutableListOf<MainTool>()
         val texts = settings.promptTexts(route.assistant)
-        suspend fun fromMain(message: String): Boolean = message.isNotBlank() && message.toByteArray().size <= MAX_REQUEST_BYTES &&
+        suspend fun fromMain(message: String): Boolean = message.isNotBlank() &&
             enqueueRequest(id, Source.MAIN_TOOL, message, emptyList(), route.identity, route.pathFingerprint)
         if ((route.mode != CollaborationMode.TRINE || route.legacyBoard) && route.board != null && route.canRequestBoard && (route.maintenanceAllowed || route.mode == CollaborationMode.FUSION) &&
             (!route.board.locked || route.legacyBoard)
@@ -514,7 +532,7 @@ class CompanionEngine(
                     val segment = currentCoroutineContext()[WorkRun]
                     val message = args.stringArg("request")
                     val mode = args.stringArg("mode")
-                    require(message.isNotBlank() && message.toByteArray().size <= MAX_DISPATCH_BYTES)
+                    require(message.isNotBlank())
                     require(mode in setOf("", "sync", "async"))
                     if (segment != null) {
                         val latest = checkNotNull(currentRoute(id))
@@ -542,7 +560,7 @@ class CompanionEngine(
                 "companion:${route.identity}:${route.pathFingerprint}"
             }
         }
-        if (route.mode != CollaborationMode.TRINE && (route.mode == CollaborationMode.SOLO || cli) && chatTools != null) {
+        if (route.mode != CollaborationMode.TRINE && (route.mode == CollaborationMode.SOLO || cli || freehand) && chatTools != null) {
             val unavailable = mutableMapOf<String, String>()
             try {
                 val target = if (cli) agyTarget(conversation) else null
@@ -588,22 +606,29 @@ class CompanionEngine(
         text: String,
         expectedIdentity: String? = null,
         expectedBranch: String? = null,
+        operationId: String? = null,
         onEnqueued: (BoardStewardInboxEntity) -> Unit = {},
     ): Boolean {
-        if (text.isBlank() || text.toByteArray().size > MAX_REQUEST_BYTES) return false
-        return enqueueRequest(conversationId, source, text, emptyList(), expectedIdentity, expectedBranch, onEnqueued)
+        if (text.isBlank()) return false
+        return enqueueRequest(conversationId, source, text, emptyList(), expectedIdentity, expectedBranch, onEnqueued, operationId)
     }
+
+    private fun submissionId(conversationId: Uuid, operationId: String) =
+        UUID.nameUUIDFromBytes("$conversationId/material/${Uuid.parse(operationId)}".encodeToByteArray()).toString()
+
+    internal suspend fun receivedSubmission(conversationId: Uuid, operationId: String) =
+        dao.receivedMaterial(conversationId.toString(), submissionId(conversationId, operationId))
 
     suspend fun submitMaterial(
         conversationId: Uuid,
         text: String,
         images: List<UIMessagePart.Image>,
         expectedIdentity: String,
+        operationId: String? = null,
+        expectedBranch: String? = null,
     ): Result<Unit> = try {
         require(text.isNotBlank() || images.isNotEmpty()) { collaborationStatus.noMaterial }
-        require(text.toByteArray().size <= MAX_REQUEST_BYTES) { collaborationStatus.textLimit }
-        require(images.size <= MAX_MATERIAL_IMAGES) { collaborationStatus.imageCount }
-        check(enqueueRequest(conversationId, Source.DIRECT_ROUTE, text, images, expectedIdentity)) {
+        check(enqueueRequest(conversationId, Source.DIRECT_ROUTE, text, images, expectedIdentity, expectedBranch, operationId = operationId)) {
             collaborationStatus.targetChanged
         }
         Result.success(Unit)
@@ -621,10 +646,13 @@ class CompanionEngine(
         expectedIdentity: String?,
         expectedBranch: String? = null,
         onEnqueued: (BoardStewardInboxEntity) -> Unit = {},
+        operationId: String? = null,
     ): Boolean {
         recovered.await()
         val lane = laneOf(conversationId)
         return lane.admission.withLock {
+            val submission = operationId?.let { submissionId(conversationId, it) }
+            if (submission != null && dao.receivedMaterial(conversationId.toString(), submission)) return@withLock true
             if (source != Source.MAIN_TOOL) materialize(conversationId)
             val route = currentRoute(conversationId) ?: return@withLock false
             if ((expectedIdentity != null || source == Source.DIRECT_ROUTE) && route.identity != expectedIdentity) return@withLock false
@@ -642,7 +670,7 @@ class CompanionEngine(
             if (route.board?.locked == true && (source == Source.BUTTON || route.mode == CollaborationMode.SOLO)) return@withLock false
             if (images.isNotEmpty()) requireImageSupport(resolveBackend(route))
             val item = BoardStewardInboxEntity(
-                id = Uuid.random().toString(),
+                id = submission ?: Uuid.random().toString(),
                 conversationId = route.key,
                 source = source.name,
                 text = text,
@@ -664,14 +692,18 @@ class CompanionEngine(
                     }
                     val incoming = item.copy(images = names)
                     reservedInbox.add(incoming.id)
-                    dao.insertInbox(incoming)
+                    // Managed requests publish the queued row and the input in one transaction.
+                    if (!submitWork(incoming)) {
+                        dao.insertInbox(incoming)
+                        reservedInbox.remove(incoming.id)
+                    }
                     stored = true
-                    if (!submitWork(incoming)) reservedInbox.remove(incoming.id)
                 }
             } catch (e: SQLiteConstraintException) {
                 Log.w(TAG, "Companion request lost its conversation", e)
                 return@withLock false
             } finally {
+                if (!stored) reservedInbox.remove(item.id)
                 if (!stored && images.isNotEmpty()) withContext(NonCancellable + Dispatchers.IO) {
                     materials.directory(route.key).resolve(item.id).deleteRecursively()
                 }
@@ -702,7 +734,7 @@ class CompanionEngine(
             val route = currentRoute(conversationId) ?: return@withLock InboxResult.Unavailable
             if (expectedIdentity != route.identity) return@withLock InboxResult.Unavailable
             lane.inboxChanges.withLock {
-                val inbox = route.inbox(dao.getInbox(route.key), dao.getSteward(route.key))
+                val inbox = route.inbox(dao.getInbox(route.key, id), dao.getSteward(route.key))
                 val item = inbox.firstOrNull { it.row.id == id } ?: return InboxResult.Unavailable
                 if (revision != null && revision != item.revision || revision == null && item.held) return InboxResult.Unavailable
                 val target = when (action) {
@@ -717,11 +749,9 @@ class CompanionEngine(
                                 is StewardBackend.Agy -> Unit
                             }
                         }
-                        for (earlier in inbox) {
-                            if (earlier === item) break
-                            if (earlier.ready && earlier.budget != null) return InboxResult.Blocked(earlier.row.id)
-                        }
-                        route.encodeDestination()
+                        val destination = route.encodeDestination()
+                        CompanionRoute.materialInput(item.row)?.let { CompanionRoute.withMaterialInput(destination, it) }
+                            ?: destination
                     }
                     InboxAction.HOLD -> {
                         if (!item.blocking) return InboxResult.Unavailable
@@ -732,7 +762,9 @@ class CompanionEngine(
                 withContext(NonCancellable) {
                     if (!dao.updateInboxIfCurrent(item.row, target)) return@withContext InboxResult.Unavailable
                     reservedInbox.remove(item.row.id)
-                    if (action == InboxAction.RETRY || item.blocking && inbox.any { it !== item && it.ready }) {
+                    if (action == InboxAction.RETRY || item.blocking &&
+                        route.inbox(inboxPreviews(route.key), dao.getSteward(route.key)).any { it.row.id != id && it.ready }
+                    ) {
                         enqueueLocked(conversationId, lane)
                     }
                     if (action == InboxAction.DISMISS && item.row.images != null) withContext(Dispatchers.IO) {
@@ -752,7 +784,7 @@ class CompanionEngine(
             lane.opLock.withLock resume@{
                 val route = currentRoute(conversationId) ?: return@resume false
                 if (route.mode == CollaborationMode.SOLO || expectedIdentity != null && route.identity != expectedIdentity ||
-                    dao.getInbox(route.key).any { CompanionRoute.materialBudget(it)?.held != true }
+                    inboxPreviews(route.key).any { CompanionRoute.materialBudget(it)?.held != true }
                 ) return@resume false
                 val state = dao.getSteward(route.key)?.takeUnless { it.turnComplete } ?: return@resume false
                 val target = runCatching { JsonInstant.decodeFromString(StewardFeed.Flags.serializer(), state.fedFlags) }
@@ -822,11 +854,11 @@ class CompanionEngine(
                     if (follow != null) {
                         turn(id, withdrawn, follow, branch = branch, continuation = continuation)
                     } else {
-                        var remaining = dao.getInbox(id.toString())
+                        var remaining = inboxPreviews(id.toString())
                         while (remaining.isNotEmpty()) {
                             turn(id, withdrawn, follow = null)
                             currentCoroutineContext().ensureActive()
-                            val next = dao.getInbox(id.toString())
+                            val next = inboxPreviews(id.toString())
                             if (next.size >= remaining.size) break
                             remaining = next
                         }
@@ -932,7 +964,7 @@ class CompanionEngine(
         lane.admission.withLock { register(id, lane, self, withdrawn) }
         return try {
             lane.opLock.withLock {
-                val row = dao.getInbox(route.key).singleOrNull { it.id == itemId }
+                val row = dao.getInbox(route.key, itemId).singleOrNull()
                 val result = if (row != null) {
                     check(route.accepts(row, dao.getSteward(route.key))) { collaborationStatus.targetChanged }
                     turn(id, withdrawn, follow = null)
@@ -946,12 +978,12 @@ class CompanionEngine(
             }
         } finally {
             withdrawn.set(true)
-            if (dao.getInbox(route.key).none { it.id == itemId }) reservedInbox.remove(itemId)
+            if (inboxPreviews(route.key).none { it.id == itemId }) reservedInbox.remove(itemId)
         }
     }
 
     internal suspend fun ask(id: Uuid, identity: String, text: String, branch: String? = null): String {
-        require(text.isNotBlank() && text.toByteArray().size <= MAX_DISPATCH_BYTES) { "问题为空或过长" }
+        require(text.isNotBlank()) { "问题为空" }
         val lane = laneOf(id)
         val withdrawn = AtomicBoolean()
         return try {
@@ -1054,21 +1086,27 @@ class CompanionEngine(
     internal suspend fun changeConfiguration(conversationId: Uuid, save: suspend () -> Unit) {
         val lane = laneOf(conversationId)
         lane.admission.withLock {
-            cancelLocked(lane)
-            lane.opLock.withLock {
-                save()
-                _problems.update { it - conversationId.toString() }
+            val before = currentRoute(conversationId)?.identity
+            // A refused write must leave the running turn, compression and waiting inbox untouched.
+            save()
+            withContext(NonCancellable) {
                 try {
-                    currentRoute(conversationId)?.takeUnless { it.mode == CollaborationMode.SOLO }?.let { recordRoleChange(it) }
+                    val next = currentRoute(conversationId)
+                    if (before == next?.identity) return@withContext
+                    cancelLocked(lane)
+                    lane.opLock.withLock {
+                        _problems.update { it - conversationId.toString() }
+                        next?.takeUnless { it.mode == CollaborationMode.SOLO }?.let { recordRoleChange(it) }
+                    }
+                    if (inboxPreviews(conversationId.toString()).any { CompanionRoute.materialBudget(it)?.held != true }) {
+                        enqueueLocked(conversationId, lane)
+                    }
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (failure: Exception) {
                     // The configuration is already committed. The next feed also compares the persisted roles.
                     Log.w(TAG, "Could not append the companion role change ($conversationId)", failure)
                 }
-            }
-            if (dao.getInbox(conversationId.toString()).any { CompanionRoute.materialBudget(it)?.held != true }) {
-                enqueueLocked(conversationId, lane)
             }
         }
     }
@@ -1114,13 +1152,17 @@ class CompanionEngine(
         val key = route.key
         val work = currentCoroutineContext()[WorkRun]
         val steward = dao.getSteward(key)
+        val synchronous = question != null && (work == null || work.parentWaiting())
         val pending = if (question == null && follow == null) {
             val selected = work?.target?.inboxId
-            route.inbox(dao.getInbox(key), steward).filter {
+            route.inbox(inboxPreviews(key), steward).filter {
                 !it.held && if (selected != null) it.row.id == selected else it.row.id !in reservedInbox
+            }.mapNotNull { entry ->
+                if (entry.row.source == Source.DIRECT_ROUTE.name || entry.row.text.length <= CompanionRoute.INBOX_PREVIEW_CHARS) entry
+                else dao.getInbox(key, entry.row.id).singleOrNull()?.takeIf { it.target == entry.row.target }?.let { entry.copy(row = it) }
             }
         } else emptyList()
-        val matching = pending.filter { it.accepted && (it.row.source != Source.MAIN_TOOL.name ||
+        val matching = pending.filter { it.budget == null && it.accepted && (it.row.source != Source.MAIN_TOOL.name ||
             route.config.mainAware && (route.mode != CollaborationMode.SOLO || route.dispatchEnabled)) }
         val followNow = follow == route.identity && branch == route.pathFingerprint &&
             (route.config.autoFollow || continuation != null) && route.mode != CollaborationMode.SOLO
@@ -1173,7 +1215,7 @@ class CompanionEngine(
                 _activity.update { states ->
                     states + (key to CompanionActivity(
                         anchor = route.path.lastOrNull()?.id?.takeIf { followNow && question == null && continuation == null }, mode = route.mode,
-                        name = route.specialist?.name, synchronous = question != null, startedAt = System.currentTimeMillis(),
+                        name = route.specialist?.name, synchronous = synchronous, startedAt = System.currentTimeMillis(),
                         taskId = work?.task?.id, ownerReplyId = work?.task?.anchor,
                     ))
                 }
@@ -1198,7 +1240,14 @@ class CompanionEngine(
                     CollaborationMode.FUSION, CollaborationMode.TRINE -> {
                         val disabled = route.mode == CollaborationMode.TRINE && !route.maintenanceAllowed
                         if (matching.any { !it.ready }) unavailable(if (disabled) collaborationStatus.boardMaintainer else collaborationStatus.boardLocked)
-                        val ready = matching.filter { it.ready }.map { it.row }
+                        var directText: String? = null
+                        val ready = matching.filter { it.ready }.map { it.row }.dropWhile { row ->
+                            if (CompanionRoute.materialInput(row) == null) return@dropWhile false
+                            directText = inboxOriginal(conversationId, row.id)
+                            if (directText != null) return@dropWhile false
+                            unavailable(statusContext?.getString(R.string.work_error) ?: "无法核对这份原稿，已保留收件记录。")
+                            true
+                        }
                         if (ready.isEmpty() && !followNow && question == null) return@coroutineScope null
                         // A direct upload never shares a prompt with a job that can mail or revise the main chat.
                         val first = ready.firstOrNull()
@@ -1216,9 +1265,14 @@ class CompanionEngine(
                                 item == first || used < budget / 2
                             }
                         }
-                        markBoardActivity(key, batch)
-                        runCompanion(route, appSettings, checkNotNull(selected), chatAgy.getOrNull(), steward, batch, withdrawn, question,
-                            continuation = continuation)
+                        val claimed = if (direct && directText == null && checkNotNull(first).text.length > CompanionRoute.INBOX_PREVIEW_CHARS) {
+                            val original = dao.getInbox(key, first.id).singleOrNull()?.takeIf { it.target == first.target }
+                                ?: return@coroutineScope unavailable(collaborationStatus.targetChanged)
+                            listOf(original)
+                        } else batch
+                        markBoardActivity(key, claimed)
+                        runCompanion(route, appSettings, checkNotNull(selected), chatAgy.getOrNull(), steward, claimed, withdrawn, question,
+                            continuation = continuation, directText = directText)
                     }
                 }
             } finally {
@@ -1393,6 +1447,7 @@ class CompanionEngine(
         turnWithdrawn: AtomicBoolean,
         question: String?,
         continuation: StewardRow.Request?,
+        directText: String?,
     ): String? {
         val conversation = route.conversation
         val conversationId = conversation.id
@@ -1408,6 +1463,7 @@ class CompanionEngine(
         val flags = route.flags
         val now = System.currentTimeMillis()
         val segment = currentCoroutineContext()[WorkRun]
+        val synchronous = question != null && (segment == null || segment.parentWaiting())
         val hasWork = feed.chunks.isNotEmpty() || inbox.isNotEmpty() || question != null || continuation != null
         // Moving the feed cursor alone must not retarget a previously interrupted turn.
         val nextFlags = flags.copy(turnTarget = if (hasWork) route.encodeDestination() else fedFlags?.turnTarget)
@@ -1428,24 +1484,20 @@ class CompanionEngine(
             if (inbox.any { it.images != null }) requireImageSupport(backend)
             inbox.forEach { item ->
                 val images = if (item.images == null) emptyList() else withContext(Dispatchers.IO) { materials.images(item) }
-                add(StewardRow.Request(Source.valueOf(item.source), item.text, images))
+                add(StewardRow.Request(Source.valueOf(item.source), directText ?: item.text, images))
             }
             if (question != null) add(StewardRow.Request(
-                if (segment?.target?.version != null) Source.DIRECT_ROUTE else Source.MAIN_SYNC,
+                when {
+                    segment?.target?.version != null -> Source.DIRECT_ROUTE
+                    synchronous -> Source.MAIN_SYNC
+                    else -> Source.MAIN_TOOL
+                },
                 if (segment?.resuming == true) "内部任务来信 · ${segment.task.id}" else question,
             ))
             if (continuation != null) add(continuation)
         }
         val groups = if (target != null) buildAgyPromptGroups(feeds, requests) else {
-            val rows = requests.flatMap { request ->
-                // JSON escaping can expand control characters past the Android cursor window.
-                if (request.text.length <= StewardFeed.CHUNK_BYTES) listOf(request) else {
-                    val chunks = StewardFeed.chunk(listOf(request.text))
-                    chunks.mapIndexed { index, chunk ->
-                        StewardRow.Request(request.source, chunk, if (index == chunks.lastIndex) request.images else emptyList())
-                    }
-                }
-            }
+            val rows = requests.flatMap { it.parts() }
             listOf((feeds + rows) to false)
         }
         val claimed = mutableListOf<BoardStewardMessageEntity>()
@@ -1464,18 +1516,37 @@ class CompanionEngine(
             inbox.any { it.source == Source.DIRECT_ROUTE.name }
         val tools = Tools(route, turnSeq, turnWithdrawn, chatAgy, appSettings.toolOverrides, texts, draft, direct,
             manualBoard = inbox.any { it.source == Source.BUTTON.name } || continuation?.source == Source.BUTTON,
-            canReview = question == null && !direct && path.lastOrNull()?.role == MessageRole.ASSISTANT)
+            canReview = !synchronous && !direct && path.lastOrNull()?.role == MessageRole.ASSISTANT)
         var persisted = false
         try {
             val system = tools.policy.instructions(systemPrompt(route, appSettings, target != null, draft?.instructions))
             suspend fun runTurn(): String? = tools.withAccess(model) {
+                var prepared: List<UIMessage>? = null
                 if (model != null && (!route.legacyBoard || direct)) {
                     val available = compressionInputBudget(model, route.specialist?.generationConfig?.maxTokens ?: assistant.maxTokens)
                     if (available != null) {
-                        val pending = assemble(prompts.single().rows).sumOf { it.estimatedTokens() }
-                        val required = pending + TokenCounter.count(system) + 4 +
-                            tools.available().sumOf { estimateToolTokens(it, model, emptyList()) }
-                        if (required > available) {
+                        val currentRows = prompts.single().rows
+                        val input = assemble(currentRows, currentTurn = turnSeq)
+                        val overhead = TokenCounter.count(system) + 4 + tools.available().sumOf { estimateToolTokens(it, model, emptyList()) }
+                        val required = input.sumOf { it.estimatedTokens() } + overhead
+                        if (required > available && !route.legacyBoard && input.isNotEmpty()) {
+                            val (feedRows, requestRows) = currentRows.partition { it.kind == KIND_FEED }
+                            val details = if (requestRows.isNotEmpty()) assemble(feedRows).singleOrNull() else null
+                            val original = if (details == null) input.single()
+                                else assemble(requestRows, currentTurn = turnSeq).single()
+                            val source = inbox.singleOrNull()
+                            var part = 0
+                            prepared = materials.prepareTurn(original, details, source, route.identity, available - overhead) { section, limit ->
+                                tools.requireCurrent()
+                                val label = collaborationStatus.readingPart(++part)
+                                _activity.update { all -> all[key]?.let { all + (key to it.copy(active = listOf(label))) } ?: all }
+                                val notes = readMaterialPart(route, appSettings, model, section, limit)
+                                tools.requireCurrent()
+                                notes
+                            }?.let(::listOf)
+                            _activity.update { all -> all[key]?.let { all + (key to it.copy(active = emptyList())) } ?: all }
+                        }
+                        if (required > available && prepared == null) {
                             val reason = collaborationStatus.apiLimit(required, available)
                             if (direct && inbox.isNotEmpty()) {
                                 val item = inbox.single()
@@ -1505,16 +1576,13 @@ class CompanionEngine(
                     record?.add("prompt", route.specialist?.name ?: route.mode.name, system, "companion")
                     record?.addSource("prompt", route.specialist?.name ?: route.mode.name, system, "role/prompt", system, "role/companion")
                     if (target != null) {
-                        agyTurn(conversationId, assistantId, target, system, tools, prompts, turnSeq, now, synchronous = question != null)
+                        agyTurn(conversationId, assistantId, target, system, tools, prompts, turnSeq, now, synchronous = synchronous)
                     } else {
-                        apiTurn(route, appSettings, checkNotNull(model), system, tools, prompts.single(), turnSeq, now)
+                        apiTurn(route, appSettings, checkNotNull(model), system, tools, prompts.single(), turnSeq, now, prepared)
                     }
                 }
             }
-            val reply = if (bookHistory != null && !route.legacyBoard) {
-                bookHistory.withCompanionTurn(key, prompts.last().replyId.toString()) { runTurn() }
-            } else runTurn()
-            return reply
+            return runTurn()
         } catch (failure: Throwable) {
             if (persisted) withContext(NonCancellable) {
                 val running = dao.getMessages(key).filter { it.turnSeq == turnSeq && it.status == STATUS_RUNNING }
@@ -1590,6 +1658,39 @@ class CompanionEngine(
         }.trimEnd()
     }
 
+    private suspend fun readMaterialPart(
+        route: CompanionRoute,
+        settings: Settings,
+        model: Model,
+        input: UIMessage,
+        limit: Int,
+    ): String {
+        val assistant = stripWorkerAssistant(route.assistant, "先整理本段证据和未完成的工作。保持原要求和资料的受众，不执行外部操作。").copy(
+            workspaceId = null, chatModelId = model.id, maxTokens = minOf(route.assistant.maxTokens ?: limit, limit),
+            tavernMode = false, contextMessageLimit = 0,
+        )
+        // Intermediate summaries have no tools and must not become the owning task's reply or replay checkpoint.
+        return kotlinx.coroutines.CoroutineScope(currentCoroutineContext().minusKey(WorkRun)).async {
+            var result = UIMessage.assistant("")
+            var end: GenerationChunk.GenerationEnd? = null
+            var step: GenerationChunk.StepFinished? = null
+            generationLoop.generateTextObserved(
+                settings = settings, model = model, messages = listOf(input), assistant = assistant,
+                memories = emptyList(), maxSteps = 1, conversationId = requestId(route.conversation.id),
+                usageTag = UsageTag(UsageSource.BOARD, route.assistant.id, route.conversation.id),
+            ).collect { chunk ->
+                when (chunk) {
+                    is GenerationChunk.StepFinished -> step = chunk
+                    is GenerationChunk.GenerationEnd -> end = chunk
+                    is GenerationChunk.Messages -> result = merge(chunk.messages.drop(1))
+                    else -> Unit
+                }
+            }
+            check(completedApiTurn(end, step, result) && result.toText().isNotBlank()) { collaborationStatus.incomplete }
+            result.toText()
+        }.await()
+    }
+
     private suspend fun apiTurn(
         route: CompanionRoute,
         appSettings: Settings,
@@ -1599,6 +1700,7 @@ class CompanionEngine(
         prompt: Prompt,
         turnSeq: Long,
         now: Long,
+        prepared: List<UIMessage>? = null,
     ): String {
         val key = route.key
         val conversation = route.conversation
@@ -1628,7 +1730,7 @@ class CompanionEngine(
         var lastStep: GenerationChunk.StepFinished? = null
         var end: GenerationChunk.GenerationEnd? = null
         try {
-            maybeAutoCompressApiSteward(
+            if (prepared == null) maybeAutoCompressApiSteward(
                 conversationId = conversationId,
                 conversation = conversation,
                 assistant = assistant,
@@ -1640,13 +1742,21 @@ class CompanionEngine(
                 replySeq = replySeq,
                 claimedUserRows = prompt.rows,
             )
-            val rows = projectRows(dao.getMessages(key).filter { it.seq != replySeq }, tools.policy)
+            val rows = if (prepared == null) projectRows(dao.getMessages(key).filter { it.seq != replySeq }, tools.policy) else emptyList()
             val work = currentCoroutineContext()[WorkRun]
-            val saved = work?.takeIf { it.resuming }?.let { it.ledger.history(it.task) }
-            val history = if (saved != null) work.withResults(JsonInstant.decodeFromString<List<UIMessage>>(saved))
-                else assemble(rows, Modality.IMAGE in apiModel.inputModalities, turnSeq).let {
-                    if (work?.resuming == true) work.withResults(it) else it
-                }
+            val saved = work?.takeIf { it.resuming && prepared == null }?.let { it.ledger.history(it.task) }
+            val base = prepared ?: saved?.let { JsonInstant.decodeFromString<List<UIMessage>>(it) }
+                ?: assemble(rows, Modality.IMAGE in apiModel.inputModalities, turnSeq)
+            val assembled = if (work?.resuming == true) work.withResults(base) else base
+            val last = assembled.lastOrNull()
+            val lookup = if (work?.target?.lookupVersion != null && (work.resuming || last?.role == MessageRole.USER) && !prompt.intermediate) {
+                val fits = me.rerere.rikkihub.service.WorkLookup.budget(
+                    apiModel, stewardAssistant.maxTokens, system, assembled, stewardTools,
+                )
+                work.assignmentLookup(stewardTools, route.specialist?.acceptContext != false, fits)
+            } else null
+            val history = if (lookup == null || last == null) assembled else assembled.dropLast(1) +
+                last.copy(parts = last.parts + UIMessagePart.Text(lookup))
             currentCoroutineContext()[ContextRun]?.let { record ->
                 for (item in history) record.add("history", item.role.name, item.toText(), "companion")
             }
@@ -1658,6 +1768,12 @@ class CompanionEngine(
                 memories = emptyList(),
                 tools = stewardTools,
                 maxSteps = route.specialist?.maxSteps ?: MAX_STEPS,
+                persistToolCheckpoint = if (work == null && stewardTools.any {
+                        it.workspaceIdentity?.mode == me.rerere.ai.ui.WorkspaceToolMode.FREEHAND
+                    }) { checkpoint ->
+                    reply = checkpoint.last().copy(id = prompt.replyId)
+                    saveRunningReply()
+                } else null,
                 processingStatus = MutableStateFlow(null),
                 conversationId = requestId(conversationId),
                 usageTag = UsageTag(UsageSource.BOARD, assistant.id, conversationId),
@@ -1685,7 +1801,7 @@ class CompanionEngine(
                 withContext(NonCancellable) { saveTerminalReply(STATUS_WAITING) }
                 return ""
             }
-            work?.original(reply.parts.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text })
+            work?.original(me.rerere.rikkihub.data.ai.tools.lastAssistantText(listOf(reply)))
             if (!route.legacyBoard) check(completedApiTurn(end, lastStep, reply)) { collaborationStatus.incomplete }
             tools.finish()
             withContext(NonCancellable) { saveTerminalReply(STATUS_DONE) }
@@ -1778,8 +1894,7 @@ class CompanionEngine(
                     val instructions = tools.route.agyWorkspaceInstructions(system, available)
                     val exposed = tools.bridge(available) { tool, args ->
                         val call = currentCoroutineContext()[AcpLocalBridge.McpCall]
-                        val history = BookHistory.currentSource()?.let { BookHistory.sourceElement(it) } ?: EmptyCoroutineContext
-                        val running = turn.async(history + (call ?: EmptyCoroutineContext)) {
+                        val running = turn.async(call ?: EmptyCoroutineContext) {
                             tools.requireCurrent()
                             if (synchronized(lock) { prompts[current].intermediate }) {
                                 return@async listOf(UIMessagePart.Text("资料还在分段发送，请等待最后一段再操作。"))
@@ -1872,7 +1987,13 @@ class CompanionEngine(
                                 StewardRow.requestText(directMessage.copy(parts = listOf(part.copy(text = CliInput.arguments(part.text)))))
                             } else messages.joinToString("\n\n") { StewardRow.requestText(it) }
                             val delivery = work?.takeIf { it.resuming && index == prompts.lastIndex }
-                            val required = listOfNotNull(command?.let { cliContextBlock("/$it") }, cliTextBlock(text))
+                            val core = listOfNotNull(command?.let { cliContextBlock("/$it") }, cliTextBlock(text))
+                            val lookup = if (index == prompts.lastIndex && command == null) {
+                                work?.assignmentLookup(available, tools.route.specialist?.acceptContext != false) { material ->
+                                    cliPromptOverCap(target.agent, session.channel.systemAppend.orEmpty(), core + cliTextBlock(material)) == null
+                                }
+                            } else null
+                            val required = if (lookup == null) core else core + cliTextBlock(lookup)
                             val before = session.channel.runtime.value
                             val threshold = session.channel.agent.compactThreshold(before.contextTokens)
                             val protect = !fresh && index == 0 && command == null && delivery == null && historyEnabled &&
@@ -2309,7 +2430,7 @@ class CompanionEngine(
             }
         }
 
-        fun available(): List<Tool> = buildList {
+        fun available(): List<Tool> = if (!route.usesAgy && route.apiModel?.let(::isToolCapableChatModel) == false) emptyList() else buildList {
             if ((route.config.mainAware || route.legacyBoard) && (!route.usesAgy || !direct)) add(messageMain)
             if (!route.legacyBoard && (!route.usesAgy || canReview)) add(publishReport)
             if (route.mode == CollaborationMode.TRINE && route.board != null && route.maintenanceAllowed &&
@@ -2446,21 +2567,8 @@ class CompanionEngine(
             val texts = reportLetters(report.entries(actionable))
             val complete = texts.joinToString("\n")
             if (pending.any { it.text == complete }) return report
-            val remaining = MAX_PENDING_LETTER_CHARS - dao.getUndeliveredMail(key).sumOf { it.text.length } -
-                pending.sumOf { it.text.length }
-            if (texts.all { it.length <= MAX_LETTER_CHARS } && texts.sumOf { it.length } <= remaining) {
-                pending += report.mail(route, texts)
-                return report
-            }
-            val summaries = actionable.joinToString("\n", prefix = "巡检意见（仅含摘要）\n") { index ->
-                val item = report.findings[index]
-                "- [${item.severity}] ${item.summary}"
-            }
-            if (summaries.length > minOf(remaining, MAX_LETTER_CHARS)) {
-                return report.copy(autoReference = CompanionReport.AutoReference.FULL)
-            }
-            pending += report.mail(route, listOf(summaries))
-            return report.copy(autoReference = CompanionReport.AutoReference.SUMMARIES)
+            pending += report.mail(route, texts)
+            return report
         }
 
         private fun report(row: BoardStewardMessageEntity, original: UIMessage): CompanionReport? {
@@ -2515,9 +2623,6 @@ class CompanionEngine(
                         message.isEmpty() -> "缺少 message"
                         direct -> "这批资料仅交给你，不能转给主会话"
                         !route.config.mainAware -> "主会话目前未接收协作消息"
-                        message.length > MAX_LETTER_CHARS -> "信太长了（${message.length} 字，最多 $MAX_LETTER_CHARS 字），请精简"
-                        dao.getUndeliveredMail(key).sumOf { it.text.length } + (if (route.legacyBoard) 0 else pending.sumOf { it.text.length }) +
-                            message.length > MAX_PENDING_LETTER_CHARS -> "还没送达的信已经太多了，请等主会话收到之后再写"
                         else -> {
                             val letter = BoardStewardMailEntity(
                                 id = "$key:$turnSeq:${pending.size}",
@@ -2584,7 +2689,6 @@ class CompanionEngine(
                 if (excerpts.isNotEmpty()) append("\n\n<excerpts>\n$excerpts\n</excerpts>")
                 if (summary.isNotEmpty()) append("\n\n<summary>\n$summary\n</summary>")
             }
-            if (text.toByteArray().size > MAX_DISPATCH_BYTES) return "任务连同片段和总结超过了 ${MAX_DISPATCH_BYTES / 1024} KB，请精简"
             requireCurrent()
             val boardId = route.board?.id ?: return "这个会话现在没有看板"
             if (route.board.locked) return "看板已锁定，不能派活"
@@ -2695,6 +2799,31 @@ class CompanionEngine(
     internal suspend fun historyPage(id: Uuid, before: Long, limit: Int) =
         dao.historyPage(id.toString(), before, limit)
 
+    internal suspend fun historyOriginal(id: Uuid, seq: Long, messageId: String): String? = withContext(Dispatchers.Default) {
+        // CLI turns can interleave each continuation with a feed and a reply. The next unmarked
+        // request, even from the same sender in the same turn, starts another original.
+        val rows = dao.requestsInTurn(id.toString(), seq)
+        val selected = rows.indexOfFirst { it.seq == seq }
+        if (selected < 0) return@withContext null
+        val requests = rows.map { decode(it.message) }
+        val request = requests[selected]?.takeIf { it.id.toString() == messageId } ?: return@withContext null
+        val source = requestSource(request)
+        var start = selected
+        while (continuedRequest(checkNotNull(requests[start]))) {
+            if (start == 0 || requests[start - 1]?.let(::requestSource) != source) return@withContext null
+            start--
+        }
+        var end = selected + 1
+        while (end < requests.size) {
+            val next = requests[end] ?: break
+            if (!continuedRequest(next) || requestSource(next) != source) break
+            end++
+        }
+        requests.subList(start, end).joinToString("") { part ->
+            checkNotNull(part).parts.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text }
+        }
+    }
+
     internal suspend fun materialImage(id: Uuid, seq: Long, index: Int): UIMessagePart.Image? {
         val row = dao.messagesBefore(id.toString(), seq + 1, 1).singleOrNull {
             it.seq == seq && it.kind == KIND_USER
@@ -2713,7 +2842,7 @@ class CompanionEngine(
     private fun reportLetters(entries: List<String>): List<String> = buildList {
         val text = StringBuilder()
         for (entry in entries) {
-            if (text.isNotEmpty() && text.length + 1 + entry.length > MAX_LETTER_CHARS) {
+            if (text.isNotEmpty() && text.length + 1 + entry.length > StewardFeed.CHUNK_BYTES) {
                 add(text.toString())
                 text.clear()
             }
@@ -2755,8 +2884,7 @@ class CompanionEngine(
             }
             val texts = reportLetters(report.entries(selected))
             if (texts.isEmpty()) return@withLock ReferenceResult.UNAVAILABLE
-            if (texts.any { it.length > MAX_LETTER_CHARS }) return@withLock ReferenceResult.TOO_LONG
-            dao.queueReport(report.id, report.replySeq, report.mail(route, texts, Uuid.random()), MAX_PENDING_LETTER_CHARS)
+            dao.queueReport(report.id, report.replySeq, report.mail(route, texts, Uuid.random()), Int.MAX_VALUE)
         }
     }
 
@@ -3301,11 +3429,16 @@ class CompanionEngine(
         val steward = dao.getSteward(route.key)
         val checkpoint = projected.lastOrNull { it.kind == KIND_CHECKPOINT }
         val bySeq = projected.associateBy { it.seq }
-        val available = tools.withAccess(model, preview = true) { tools.available() }
+        val (available, providerTools) = tools.withAccess(model, preview = true) {
+            val native = if (currentCoroutineContext()[FreehandBashExecutor] == null && statusContext != null)
+                model?.providerToolPreview(statusContext) else null
+            tools.available() to native
+        }
         val base = policy.instructions(systemPrompt(route, settings, agy, draft?.instructions))
         val system = if (agy) route.agyWorkspaceInstructions(base, available) else base
         val sections = buildList {
             add(ContextSection("prompt", route.specialist?.name ?: route.mode.name, system, "companion"))
+            providerTools?.let { add(it) }
             if (policy.variables.isNotEmpty()) add(ContextSection("variables", "变量", policy.variables.toString(), "companion"))
             for (tool in available) {
                 add(ContextSection("tools", tool.name, "${tool.description}\n${schemaOf(tool)}", "companion"))
@@ -3332,7 +3465,7 @@ class CompanionEngine(
             for (chunk in pendingFeed(route, model, steward).feed.chunks) {
                 add(ContextSection("history", "主会话增量", chunk, "feed"))
             }
-            for (item in route.inbox(dao.getInbox(route.key), steward)) {
+            for (item in route.inbox(inboxPreviews(route.key), steward)) {
                 add(ContextSection("history", item.row.source, item.row.text, "inbox", omitted = if (item.ready) null else "pending"))
             }
             if (draftParts.isNotEmpty()) {
@@ -3617,10 +3750,13 @@ class CompanionEngine(
                 }
                 else -> {
                     val message = decode(row.message) ?: return@forEach
-                    val text = StewardRow.requestText(message, historical = row.turnSeq != currentTurn)
+                    val first = message.parts.firstOrNull() as? UIMessagePart.Text
+                    val continuation = first?.metadata?.get(CONTINUATION_KEY) == JsonPrimitive(true) && userText.isNotEmpty()
                     if (includeImages) images += message.parts.filterIsInstance<UIMessagePart.Image>()
-                    if (userText.isNotEmpty()) userText.append("\n\n")
-                    userText.append(text)
+                    if (continuation) userText.append(first.text) else {
+                        if (userText.isNotEmpty()) userText.append("\n\n")
+                        userText.append(StewardRow.requestText(message, historical = row.turnSeq != currentTurn))
+                    }
                 }
             }
         }
@@ -3657,7 +3793,40 @@ class CompanionEngine(
             )
         }
 
-        class Request(val source: Source, val text: String, val images: List<UIMessagePart.Image> = emptyList()) : StewardRow {
+        class Request(
+            val source: Source,
+            val text: String,
+            val images: List<UIMessagePart.Image> = emptyList(),
+            private val continuation: Boolean = false,
+        ) : StewardRow {
+            // Storage and prompt boundaries must not insert separators into the user's original text.
+            fun parts(limit: Int = StewardFeed.CHUNK_BYTES): List<Request> {
+                if (text.length <= limit / 3) return listOf(this)
+                val result = mutableListOf<Request>()
+                var start = 0
+                var offset = 0
+                var bytes = 0
+                while (offset < text.length) {
+                    val point = text.codePointAt(offset)
+                    val width = when {
+                        point < 0x80 -> 1
+                        point < 0x800 -> 2
+                        point < 0x10000 -> 3
+                        else -> 4
+                    }
+                    if (bytes + width > limit) {
+                        result += Request(source, text.substring(start, offset), continuation = start != 0)
+                        start = offset
+                        bytes = 0
+                    }
+                    offset += Character.charCount(point)
+                    bytes += width
+                }
+                if (start == 0) return listOf(this)
+                result += Request(source, text.substring(start), images, continuation = true)
+                return result
+            }
+
             override fun entity(conversationId: String, seq: Long, turnSeq: Long, now: Long) = BoardStewardMessageEntity(
                 conversationId = conversationId,
                 seq = seq,
@@ -3667,7 +3836,10 @@ class CompanionEngine(
                     UIMessage.serializer(),
                     UIMessage(
                         role = MessageRole.USER,
-                        parts = listOf(UIMessagePart.Text(text, buildJsonObject { put(SOURCE_KEY, source.name) })) + images,
+                        parts = listOf(UIMessagePart.Text(text, buildJsonObject {
+                            put(SOURCE_KEY, source.name)
+                            if (continuation) put(CONTINUATION_KEY, true)
+                        })) + images,
                     ),
                 ),
                 createdAt = now,
@@ -3680,7 +3852,7 @@ class CompanionEngine(
                 val part = message.parts.firstOrNull() as? UIMessagePart.Text ?: return message.toText()
                 val source = (part.metadata?.get(SOURCE_KEY) as? JsonPrimitive)?.contentOrNull ?: return part.text
                 val who = when (source) {
-                    Source.MAIN_TOOL.name -> "主会话的 AI 请求"
+                    Source.MAIN_TOOL.name -> if (historical) "此前主会话的委托" else "主会话的后台委托，可独立处理"
                     Source.MAIN_SYNC.name -> if (historical) "此前主会话的同步求助，等待已结束" else "主会话正在等你的答复，请直接回答。本次不发布巡检报告"
                     Source.DIRECT_ROUTE.name -> "用户单独交给你的材料，不要转发原文"
                     Source.BUTTON.name -> "用户在看板上点了按钮"
@@ -3698,13 +3870,15 @@ class CompanionEngine(
         private const val DISPATCH_TITLE = "看板维护"
         private const val MAX_STEPS = 16
         private const val FIRST_FEED_SHARE = 0.3
-        private const val MAX_LETTER_CHARS = 4_000
-        private const val MAX_PENDING_LETTER_CHARS = 16_000
-        const val MAX_REQUEST_BYTES = 512 * 1024
-        const val MAX_MATERIAL_IMAGES = 8
-        const val MAX_MATERIAL_IMAGE_BYTES = 20 * 1024 * 1024
-        private const val MAX_DISPATCH_BYTES = 120 * 1024
         const val SOURCE_KEY = "steward_source"
+        private const val CONTINUATION_KEY = "steward_request_continued"
+        internal fun requestSource(message: UIMessage) =
+            (message.parts.firstOrNull()?.metadata?.get(SOURCE_KEY) as? JsonPrimitive)?.contentOrNull
+
+        internal fun continuedRequest(message: UIMessage): Boolean =
+            message.parts.firstOrNull()?.metadata?.get(CONTINUATION_KEY) == JsonPrimitive(true) &&
+                (requestSource(message) == Source.DIRECT_ROUTE.name || requestSource(message) == Source.STEWARD_VIEW.name)
+
         const val ROLE_CHANGE_KEY = "companion_role_change"
         private const val COMPANION_NAME_KEY = "companion_name"
 
@@ -3943,14 +4117,11 @@ class CompanionEngine(
                     sendPending()
                     out += listOf(row) to true
                 } else {
-                    val chunks = StewardFeed.chunk(listOf(request.text), StewardFeed.CHUNK_BYTES - 1024).ifEmpty { listOf("") }
-                    chunks.forEachIndexed { index, chunk ->
+                    request.parts(StewardFeed.CHUNK_BYTES - 1024).forEach { chunk ->
                         // Account for the source label and separators, even in a batch of many short notes.
-                        val size = chunk.toByteArray().size + 128
+                        val size = chunk.text.toByteArray().size + 128
                         if (bytes + size > StewardFeed.CHUNK_BYTES) sendPending(more = true)
-                        pendingNormal += if (chunks.size == 1) request else StewardRow.Request(
-                            request.source, chunk, if (index == chunks.lastIndex) request.images else emptyList(),
-                        )
+                        pendingNormal += chunk
                         bytes += size
                     }
                 }

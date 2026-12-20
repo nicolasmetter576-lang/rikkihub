@@ -48,11 +48,11 @@ function render(element: ReactElement, client = new QueryClient()) {
 }
 
 test("workspace modes round-trip, including legacy flags and an unknown future mode", () => {
-  assert.deepEqual(WORKSPACE_MODES.map(mode => workspace.list.mode[mode]), ["标准", "作品", "极简", "Freehand"]);
-  assert.deepEqual(WORKSPACE_MODES.map(mode => workspaceEn.list.mode[mode]), ["Standard", "Book", "Minimal", "Freehand"]);
+  assert.deepEqual(WORKSPACE_MODES.map(mode => workspace.list.mode[mode]), ["标准", "Freehand"]);
+  assert.deepEqual(WORKSPACE_MODES.map(mode => workspaceEn.list.mode[mode]), ["Standard", "Freehand"]);
   for (const mode of WORKSPACE_MODES) assert.equal(workspaceMode({ mode: workspaceApiMode(mode) }), mode);
   assert.equal(workspaceMode({ freehand: true }), "freehand");
-  assert.equal(workspaceMode({ harnessMinimal: true, freehand: true }), "minimal");
+  assert.equal(workspaceMode({ harnessMinimal: true, freehand: true }), "freehand");
   assert.equal(workspaceMode({ mode: "future" as never }), null);
   assert.deepEqual(workspaceToolEnablementIds("freehand"), ["bash"]);
   assert.equal(workspaceCodemodeMode({ mode: "freehand", codemodeMode: "only" }), "off");
@@ -62,7 +62,7 @@ test("workspace modes round-trip, including legacy flags and an unknown future m
 test("a stale page cannot authorize a Freehand switch with a newer preflight or missing capability", () => {
   const initial = { mode: "freehand", updatedAt: 44, policyEpoch: 7 } as const;
   const response = {
-    hasActiveModelExecution: false, hasActiveCliGeneration: false, hasBookLocks: false,
+    hasActiveModelExecution: false, hasActiveCliGeneration: false,
     requiresConfirmation: false, reasons: [],
   };
   const current = { ...response, currentMode: initial.mode, currentUpdatedAt: 44, currentPolicyEpoch: 7 };
@@ -71,9 +71,9 @@ test("a stale page cannot authorize a Freehand switch with a newer preflight or 
   });
   assert.equal(workspaceModeExpectations(initial, response, "normal"), "unsupported");
   assert.equal(workspaceModeExpectations({ mode: "normal", updatedAt: 44 }, response, "freehand"), "unsupported");
-  assert.equal(workspaceModeExpectations(initial, { ...current, currentMode: "normal" }, "book"), "stale");
-  assert.equal(workspaceModeExpectations(initial, { ...current, currentUpdatedAt: 45 }, "book"), "stale");
-  assert.equal(workspaceModeExpectations(initial, { ...current, currentPolicyEpoch: 8 }, "book"), "stale");
+  assert.equal(workspaceModeExpectations(initial, { ...current, currentMode: "normal" }, "normal"), "stale");
+  assert.equal(workspaceModeExpectations(initial, { ...current, currentUpdatedAt: 45 }, "normal"), "stale");
+  assert.equal(workspaceModeExpectations(initial, { ...current, currentPolicyEpoch: 8 }, "normal"), "stale");
   const conflict = parseModeChangeConflict(new ApiError("activity", 409, "MODE_CHANGE_CONFIRMATION_REQUIRED", {
     preflight: { ...current, requiresConfirmation: true, hasActiveCliGeneration: true },
   }));
@@ -98,10 +98,10 @@ test("command permissions merge both names, respect damaged data and retain SSH 
 
 test("Freehand creation never submits a previously selected script mode", async t => {
   const request = t.mock.method(api, "post", async () => ({ mode: "normal" }));
-  const response = await workspaceApi.create("Notes", "freehand", "zh", undefined, "hybrid");
+  const response = await workspaceApi.create("Notes", "freehand", undefined, "hybrid");
   assert.equal(response.mode, "normal");
   assert.deepEqual(request.mock.calls[0].arguments[1], {
-    name: "Notes", mode: "freehand", freehand: true, harnessMinimal: false, bookMode: false,
+    name: "Notes", mode: "freehand", freehand: true,
   });
 });
 

@@ -31,6 +31,7 @@ import me.rerere.rikkihub.data.model.GenericSubagentDefaults
 import me.rerere.rikkihub.data.model.SubagentEdit
 import me.rerere.rikkihub.data.model.SubagentState
 import me.rerere.rikkihub.data.model.resolveCollaboration
+import me.rerere.rikkihub.data.model.automaticCollaboration
 import me.rerere.rikkihub.data.mutation.MutationConflictException
 import me.rerere.rikkihub.data.repository.ConversationRepository
 import me.rerere.rikkihub.data.repository.SubagentPresetRepository
@@ -60,18 +61,22 @@ private data class CollaborationState(
 )
 
 @Serializable
-private data class CollaborationEdit(val config: CollaborationConfig?, val expected: CollaborationState)
+private data class CollaborationEdit(val config: CollaborationConfig?, val expected: CollaborationState, val chooseMode: Boolean = false)
 
 private val legacyCollaborationFields = setOf(
     "mode", "fusionSpecialistId", "stewardModelId", "mainAware", "autoFollow", "enabledSpecialistIds", "instructions",
 )
+private val collaborationPreferences = setOf(
+    "autoFollow", "autoContinue", "instructions", "mainAware", "autoWake", "activeWake", "peerMessaging",
+)
 
 // Older web clients post a complete pre-task configuration, including their compare-and-set
 // snapshot. Fill only the newer fields they cannot represent, preserving explicit values.
-internal fun withWorkSettings(value: JsonElement, current: CollaborationConfig?): JsonElement {
+internal fun withWorkSettings(value: JsonElement, current: CollaborationConfig?, preferenceEdit: Boolean = false): JsonElement {
     if (value is JsonNull) return value
     val fields = value.jsonObject
-    require(fields.keys.containsAll(legacyCollaborationFields))
+    require(fields.keys.containsAll(legacyCollaborationFields - "mainAware") ||
+        preferenceEdit && current != null && fields.isNotEmpty() && fields.keys.all { it in collaborationPreferences })
     if (current == null) return value
     val defaults = JsonInstant.encodeToJsonElement(CollaborationConfig.serializer(), current).jsonObject
     return JsonObject(defaults + fields)
@@ -121,7 +126,7 @@ internal fun Route.collaborationRoutes(
             generation = scope.generation,
             problems = emptyMap(),
             defaultFusionId = SubagentPresetRepository.archivistId,
-            legacyBoard = conversation != null && bound != null && conversation.collaborationOverride == null && owner.collaboration == null,
+            legacyBoard = conversation != null && bound != null && conversation.automaticCollaboration(owner),
             boardLocked = bound?.locked == true,
             previewKey = conversation?.let { collaborationPreviewKey(it, owner, bound, workspaces, settings.settingsFlow.value) },
         )
@@ -147,8 +152,9 @@ internal fun Route.collaborationRoutes(
                         "effective" to withWorkSettings(expected.getValue("effective"), current.effective),
                         "inherited" to withWorkSettings(expected.getValue("inherited"), current.inherited),
                     ))
+                    val displayed = JsonInstant.decodeFromJsonElement(CollaborationConfig.serializer(), previous.getValue("effective"))
                     val edit = JsonObject(body + mapOf(
-                        "config" to withWorkSettings(body.getValue("config"), current.effective),
+                        "config" to withWorkSettings(body.getValue("config"), displayed, preferenceEdit = body["chooseMode"] != JsonPrimitive(true)),
                         "expected" to previous,
                     ))
                     JsonInstant.decodeFromJsonElement(CollaborationEdit.serializer(), edit)
@@ -157,16 +163,17 @@ internal fun Route.collaborationRoutes(
                 } catch (_: Exception) {
                     throw BadRequestException("Invalid collaboration configuration")
                 }
-                if (request.expected.copy(
-                        problems = current.problems, previewKey = current.previewKey,
-                        legacyBoard = current.legacyBoard, boardLocked = current.boardLocked,
-                    ) != current
-                ) {
-                    throw ConflictException("Collaboration settings changed")
-                }
+                val expected = request.expected
+                if (expected.assistantId != current.assistantId || expected.generation != current.generation ||
+                    expected.boardId != current.boardId
+                ) throw ConflictException("Collaboration settings changed")
                 try {
-                    if (source == null) settings.updateAssistantCollaboration(id, request.config, owner)
-                    else chat.updateConversationCollaboration(id, request.config, source)
+                    if (source == null) settings.updateAssistantCollaboration(
+                        id, request.config, owner.copy(collaboration = expected.config),
+                        expected.effective, request.chooseMode, current.inherited,
+                    ) else chat.updateConversationCollaboration(
+                        id, request.config, source.copy(collaborationOverride = expected.config), expected.effective, request.chooseMode,
+                    )
                 } catch (_: MutationConflictException) {
                     throw ConflictException("Collaboration settings changed")
                 } catch (_: IllegalArgumentException) {
@@ -186,6 +193,15 @@ private suspend fun ApplicationCall.subagentEdit(): SubagentEdit = try {
     val revision = (body["revision"] as JsonPrimitive).also { require(it.isString && it.content.isNotBlank()) }.content
     val action = (body["action"] as JsonPrimitive).content
     when (action) {
+        "source" -> {
+            require(body.keys == setOf("action", "revision", "source", "recipient", "value"))
+            val value = body["value"] as JsonPrimitive
+            require(value == JsonNull || !value.isString && value.booleanOrNull != null)
+            val source = body["source"] as JsonPrimitive
+            val recipient = body["recipient"] as JsonPrimitive
+            require(source.isString && recipient.isString)
+            SubagentEdit(revision, action, value.booleanOrNull, source = source.content, recipient = recipient.content)
+        }
         "enabled", "generic" -> {
             require(body.keys == setOf("action", "revision", "value"))
             val value = body["value"] as JsonPrimitive

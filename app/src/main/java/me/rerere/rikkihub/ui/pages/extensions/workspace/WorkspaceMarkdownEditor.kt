@@ -641,23 +641,9 @@ internal fun WorkspaceMarkdownEditor(
     active: Boolean = true,
     /** Non-null offers 八股 in the toolbar; while its marks are shown the text is read-only and a tap on a mark opens it. */
     qubagu: WorkspaceEditorQubagu? = null,
-    /** Non-null offers 节拍 in the toolbar. */
-    onBeats: (() -> Unit)? = null,
-    /** Non-null offers 历史 (the file's version history) in the toolbar. */
-    onHistory: (() -> Unit)? = null,
     /** Selected and scrolled into view once the text is laid out, then [onRevealed]. */
     reveal: TextRange? = null,
     onRevealed: () -> Unit = {},
-    /** The whole chapter is locked as final: read-only, the toolbar keeps only what still works (find, history). */
-    chapterLocked: Boolean = false,
-    /** Locked passages: a bar in the left margin beside every visual line of each. */
-    lockedRanges: Collection<IntRange> = emptyList(),
-    /** Lock or unlock the selected paragraphs from the selection menu; null = not offered. */
-    lockMenu: WorkspaceEditorLockMenu? = null,
-    /** Shown in the find bar (the status bar hides while the keyboard is up). */
-    findLock: (@Composable () -> Unit)? = null,
-    /** A tap on the read-only text (not consumed: the caret and selection still work). */
-    onReadOnlyTap: (() -> Unit)? = null,
     /** False hides the workspace formatting toolbar (e.g. compact Notes view). */
     showToolbar: Boolean = true,
     placeholder: (@Composable () -> Unit)? = null,
@@ -1159,11 +1145,6 @@ internal fun WorkspaceMarkdownEditor(
     val currentOnZaizao by rememberUpdatedState(onZaizao)
     val currentOnTranslate by rememberUpdatedState(if (locked) null else onTranslate)
     val currentQubagu by rememberUpdatedState(qubagu)
-    val currentLockMenu by rememberUpdatedState(lockMenu)
-    val currentReadOnlyTap by rememberUpdatedState(onReadOnlyTap)
-    val lockedBars by rememberUpdatedState(lockedRanges)
-    val lockLabel = stringResource(R.string.book_lock_passage)
-    val unlockLabel = stringResource(R.string.book_unlock_passage)
     // Half the default top/bottom padding: the toolbar and the status bar already frame the text.
     val contentPadding = TextFieldDefaults.contentPaddingWithoutLabel(top = 8.dp, bottom = 8.dp)
     val layoutDirection = LocalLayoutDirection.current
@@ -1194,23 +1175,11 @@ internal fun WorkspaceMarkdownEditor(
                     },
                     onFind = ::openFind,
                     qubagu = qubagu,
-                    onBeats = onBeats,
-                    onHistory = onHistory,
                     onBeforeAction = ::flushPendingTableEdits,
                     onHistoryStep = onHistoryStep,
                     hasPendingEdits = effectiveFlushController.hasPendingEdits,
                 ),
                 onEdited = ::syncAfterCommand,
-            ) else if (chapterLocked) WorkspaceEditorToolbar(
-                state,
-                WorkspaceEditorToolbarActions(
-                    markdown = markdown,
-                    formatKind = null,
-                    onFind = ::openFind,
-                    onHistory = onHistory,
-                    readOnly = true,
-                    onBeforeAction = ::flushPendingTableEdits,
-                ),
             )
         }
     }
@@ -1229,7 +1198,6 @@ internal fun WorkspaceMarkdownEditor(
             onNext = { step(1) },
             onReplace = ::replaceCurrent,
             onReplaceAll = ::replaceAll,
-            lock = findLock,
         )
     }
     Column(modifier) {
@@ -1277,7 +1245,6 @@ internal fun WorkspaceMarkdownEditor(
             }
             highlight.qubaguApplied = SpanStyle(textDecoration = TextDecoration.Underline, color = colors.primary)
             highlight.baseSize = textStyle.fontSize
-            val lockBarColor = paper?.link ?: colors.primary.copy(alpha = 0.55f)
             val ruleLineColor = paper?.caret ?: colors.outlineVariant
             val boxColors = workspacePairBoxColors()
             val pageColor = if (paper != null || fileActions != null || onQuote != null) Color.Transparent else Color.Unspecified
@@ -1316,16 +1283,6 @@ internal fun WorkspaceMarkdownEditor(
                             WorkspaceQubaguMarks(marks.marks).indexAt(result.getOffsetForPosition(position))?.let(marks.onOpen)
                         }
                     }
-                    .pointerInput(onReadOnlyTap != null) {
-                        if (onReadOnlyTap == null) return@pointerInput
-                        awaitEachGesture {
-                            val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
-                            val up = withTimeoutOrNull(viewConfiguration.longPressTimeoutMillis) {
-                                waitForUpOrCancellation(PointerEventPass.Initial)
-                            } ?: return@awaitEachGesture
-                            if ((up.position - down.position).getDistance() <= viewConfiguration.touchSlop) currentReadOnlyTap?.invoke()
-                        }
-                    }
                     .drawWithContent {
                         drawContent()
                         val currentAnalysis = highlight.analysis
@@ -1350,23 +1307,6 @@ internal fun WorkspaceMarkdownEditor(
                                 }
                             }
                         }
-                        // 先读锁定范围（快照状态），再取排版：第一帧排版还没出来时也要订阅范围的变化，不然竖条一直画不出来
-                        val bars = lockedBars
-                        if (textLayout != null && bars.isNotEmpty()) {
-                            // 段落锁：左边距里一条 3dp 竖条（不用底色，免得和选区、查找、八股的底色混淆）
-                            val width = 3.dp.toPx()
-                            val length = textLayout.layoutInput.text.length
-                            clipRect(0f, top, size.width, bottom) {
-                                for (range in bars) {
-                                    if (range.isEmpty() || range.first >= length) continue
-                                    val first = textLayout.getLineForOffset(range.first)
-                                    val last = textLayout.getLineForOffset(range.last.coerceAtMost(length - 1).coerceAtLeast(range.first))
-                                    val y0 = textLayout.getLineTop(first) + top - scroll.value
-                                    val y1 = textLayout.getLineBottom(last) + top - scroll.value
-                                    drawRect(lockBarColor, Offset(left / 2 - width / 2, y0), Size(width, y1 - y0))
-                                }
-                            }
-                        }
                         val box = pairs.boxes.lastOrNull()
                         if (box != null && textLayout != null) {
                             clipRect(left, top, right, bottom) {
@@ -1381,21 +1321,6 @@ internal fun WorkspaceMarkdownEditor(
                         val tuiqiao = currentOnTuiqiao
                         val zaizao = currentOnZaizao
                         val sel = state.selection
-                        // 定稿锁：选区碰到锁定段落只给“解锁段落”，否则给“锁定段落”（八股开着时也可以用）
-                        currentLockMenu?.takeIf { !sel.collapsed }?.let { menu ->
-                            separator()
-                            if (menu.touches(sel.min, sel.max)) item(key = UnlockMenuKey, label = unlockLabel) {
-                                latestFlush()
-                                val nowSel = state.selection
-                                menu.onUnlock(nowSel.min, nowSel.max)
-                                close()
-                            } else item(key = LockMenuKey, label = lockLabel) {
-                                latestFlush()
-                                val nowSel = state.selection
-                                menu.onLock(nowSel.min, nowSel.max)
-                                close()
-                            }
-                        }
                         if (sel.collapsed || currentQubagu?.active == true ||
                             (tuiqiao == null && zaizao == null && currentOnTranslate == null)
                         ) return@appendTextContextMenuComponents
@@ -1488,7 +1413,6 @@ internal fun WorkspaceMarkdownEditor(
                 ) {
                     for (slot in overlaidSlots) {
                         key(slot.id) {
-                            val slotLocked = locked || lockedRanges.any { slot.start <= it.last && it.first < slot.endExclusive }
                             val indentCols = slot.lineIndent.sumOf { if (it == '\t') 4 else 1 }
                             val indentPad = if (indentCols > 0) {
                                 with(density) { (textStyle.fontSize.toPx() * 0.5f * indentCols).toDp().coerceAtMost(72.dp) }
@@ -1521,7 +1445,7 @@ internal fun WorkspaceMarkdownEditor(
                                     externalRevision = slot.externalRevision,
                                     palette = if (paper == null) palette.copy(quoted = Color.Unspecified) else palette,
                                     textStyle = textStyle,
-                                    readOnly = slotLocked,
+                                    readOnly = locked,
                                     focusedCell = slot.focusedCell,
                                     onFocusCell = { target ->
                                         flushPendingTableEdits()
@@ -1674,14 +1598,3 @@ private fun DrawScope.drawPairBox(layout: TextLayoutResult, box: WorkspacePairBo
 }
 
 private class MarkdownAnalysisBudgetExceeded : RuntimeException()
-
-/** The selection menu's lock entry: whether the selection touches a locked passage, and lock / unlock it. */
-internal class WorkspaceEditorLockMenu(
-    val touches: (start: Int, end: Int) -> Boolean,
-    val onLock: (start: Int, end: Int) -> Unit,
-    val onUnlock: (start: Int, end: Int) -> Unit,
-)
-
-private object LockMenuKey
-
-private object UnlockMenuKey

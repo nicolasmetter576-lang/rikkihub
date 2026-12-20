@@ -38,25 +38,19 @@ import kotlin.uuid.Uuid
 
 class WorkspaceSubagentTest {
     @Test
-    fun catalogAndApprovalsIncludeSubagentOnBothSurfaces() {
+    fun catalogAndApprovalsIncludeSubagentInStandardMode() {
         assertEquals(BuiltinToolIds.SUBAGENT, BuiltinToolCatalog.require(BuiltinToolIds.SUBAGENT).id)
         assertTrue(WorkspaceToolEnablement.idsFor(WorkspaceMode.NORMAL).contains(BuiltinToolIds.SUBAGENT))
-        assertTrue(WorkspaceToolEnablement.idsFor(WorkspaceMode.HARNESS_MINIMAL).contains(BuiltinToolIds.SUBAGENT))
         assertTrue(workspaceToolApprovalItemsFor(WorkspaceMode.NORMAL).contains(BuiltinToolIds.SUBAGENT))
-        assertTrue(workspaceToolApprovalItemsFor(WorkspaceMode.HARNESS_MINIMAL).contains(BuiltinToolIds.SUBAGENT))
         assertFalse(resolveWorkspaceToolApproval(BuiltinToolIds.SUBAGENT, emptyMap()))
         assertTrue(resolveWorkspaceToolApproval(BuiltinToolIds.SUBAGENT, mapOf(BuiltinToolIds.SUBAGENT to true)))
     }
 
     @Test
     fun remindersNameSubagent() {
-        // 模板里的 {{available_tools}} 由真实能力快照渲染：分别按 normal /
-        // harness_minimal 能力面渲染 reminder，断言 subagent 以 wire 名入列，
-        // 未启用时明确不推荐（不能是默认模板字面提示）。
         val capsNormal = WorkspaceRequestCapabilities(
             workspaceId = "ws-1",
             workspaceName = "demo",
-            harnessMinimal = false,
             availableToolNames = mapOf(
                 BuiltinToolIds.WORKSPACE_SHELL to BuiltinToolIds.WORKSPACE_SHELL,
                 BuiltinToolIds.WORKSPACE_WRITE_FILE to BuiltinToolIds.WORKSPACE_WRITE_FILE,
@@ -64,37 +58,19 @@ class WorkspaceSubagentTest {
             ),
             exposedTargets = setOf("/upload", "/skills"),
         )
-        val capsHarness = capsNormal.copy(
-            harnessMinimal = true,
-            availableToolNames = mapOf(
-                BuiltinToolIds.BASH to BuiltinToolIds.BASH,
-                BuiltinToolIds.STR_REPLACE_EDITOR to BuiltinToolIds.STR_REPLACE_EDITOR,
-                BuiltinToolIds.SUBAGENT to BuiltinToolIds.SUBAGENT,
-            ),
-        )
         val capsNoSubagent = capsNormal.copy(
             availableToolNames = capsNormal.availableToolNames - BuiltinToolIds.SUBAGENT,
         )
 
         val defaultReminder = workspaceReminderPrompt(
             workspaceName = "demo",
-            harnessMinimal = false,
             exposedTargets = capsNormal.exposedTargets,
             cwd = null,
             overrides = emptyMap(),
             capabilities = capsNormal,
         )
-        val harnessReminder = workspaceReminderPrompt(
-            workspaceName = "demo",
-            harnessMinimal = true,
-            exposedTargets = capsHarness.exposedTargets,
-            cwd = null,
-            overrides = emptyMap(),
-            capabilities = capsHarness,
-        )
         val noSubagentReminder = workspaceReminderPrompt(
             workspaceName = "demo",
-            harnessMinimal = false,
             exposedTargets = capsNormal.exposedTargets,
             cwd = null,
             overrides = emptyMap(),
@@ -102,7 +78,6 @@ class WorkspaceSubagentTest {
         )
 
         assertTrue(defaultReminder.contains("`subagent`"))
-        assertTrue(harnessReminder.contains("`subagent`"))
         // 能力面未含 subagent 时渲染不推荐它
         assertFalse(noSubagentReminder.contains("`subagent`"))
     }
@@ -118,7 +93,7 @@ class WorkspaceSubagentTest {
     }
 
     @Test
-    fun parseArgsRejectsMissingAndOversizedFields() {
+    fun parseArgsRejectsMissingPromptAndPreservesLongAssignments() {
         val missing = parseSubagentArgs(buildJsonObject {}, allowContext = true)
         assertTrue(missing is SubagentParseResult.Fail)
         assertEquals("error", (missing as SubagentParseResult.Fail).status)
@@ -127,7 +102,7 @@ class WorkspaceSubagentTest {
             buildJsonObject { put("prompt", "x".repeat(SUBAGENT_MAX_FIELD_CHARS + 1)) },
             allowContext = true,
         )
-        assertEquals("prompt_too_long", (tooLongPrompt as SubagentParseResult.Fail).status)
+        assertEquals("x".repeat(SUBAGENT_MAX_FIELD_CHARS + 1), (tooLongPrompt as SubagentParseResult.Ok).args.prompt)
 
         val tooLongContext = parseSubagentArgs(
             buildJsonObject {
@@ -136,7 +111,7 @@ class WorkspaceSubagentTest {
             },
             allowContext = true,
         )
-        assertEquals("context_too_long", (tooLongContext as SubagentParseResult.Fail).status)
+        assertEquals("y".repeat(SUBAGENT_MAX_FIELD_CHARS + 1), (tooLongContext as SubagentParseResult.Ok).args.context)
     }
 
     @Test
@@ -303,7 +278,7 @@ class WorkspaceSubagentTest {
 
     @Test
     fun trineNeverIssuesDownstreamWorkersToTheMainChat() {
-        val trine = route(CollaborationConfig(mode = CollaborationMode.TRINE, companionSubagents = true))
+        val trine = route(CollaborationConfig(mode = CollaborationMode.TRINE, companionSubagents = true, allowRedispatch = false))
         assertFalse(trine.canIssueWorker(false, "main"))
         assertFalse(trine.canIssueSpecialists(false))
         assertTrue(trine.canIssueWorker(true, "companion"))
@@ -318,7 +293,7 @@ class WorkspaceSubagentTest {
 
     @Test
     fun fusionUsesTwoIndependentGenericGrantsWithoutExposingTheLibrary() {
-        val config = CollaborationConfig(mode = CollaborationMode.FUSION)
+        val config = CollaborationConfig(mode = CollaborationMode.FUSION, companionSubagents = false)
         val main = route(config)
         assertTrue(main.canIssueWorker(false, "main"))
         assertFalse(main.canIssueWorker(true, "companion"))
@@ -332,7 +307,7 @@ class WorkspaceSubagentTest {
     @Test
     fun soloRespectsSeparateGenericAndNamedGrantsAndExplicitRedispatch() {
         val policy = SubagentPolicy(genericToolEnabled = false)
-        val solo = route(CollaborationConfig(mode = CollaborationMode.SOLO), policy)
+        val solo = route(CollaborationConfig(mode = CollaborationMode.SOLO, allowRedispatch = false), policy)
         assertFalse(solo.canIssueWorker(false, "main"))
         assertTrue(solo.canIssueSpecialists(false))
         assertFalse(solo.canIssueWorker(false, "expert:judge"))
@@ -372,7 +347,7 @@ class WorkspaceSubagentTest {
             WorkspaceToolFixture(root, BuiltinToolIds.WORKSPACE_READ_FILE).use { files ->
                 files.outputsDir.resolve("peer.txt").writeText("private")
                 files.workspaceFiles.resolve("material.txt").writeText("original")
-                val read = files.snapshot().forSubagent(null, allowWrites = false).tools.single().reviewScope(null)
+                val read = files.snapshot().forSubagent(null, allowWrites = false).tools.single { it.name == BuiltinToolIds.WORKSPACE_READ_FILE }.reviewScope(null)
                 for (path in listOf("/tool_outputs/peer.txt", "/subagent_runs/peer.json", "/skills/demo/SKILL.md",
                     "/workspace/../tool_outputs/peer.txt", "/workspace/sub/../../subagent_runs/data")) {
                     assertTrue(path, runCatching { read.execute(buildJsonObject { put("path", path) }) }.isFailure)

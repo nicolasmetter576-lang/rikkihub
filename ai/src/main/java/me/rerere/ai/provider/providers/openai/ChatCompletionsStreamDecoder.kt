@@ -51,9 +51,10 @@ import kotlin.time.Clock
  */
 internal class ChatCompletionsStreamDecoder(
     private val knownToolNames: Set<String> = emptySet(),
+    private val preserveIndexedIds: Boolean = false,
 ) : StreamChunkDecoder {
     private val streamState = ChatCompletionsStreamState()
-    private val toolLedger = ToolCallLedger()
+    private val toolLedger = ToolCallLedger(preserveIndexedIds)
     // 每个逻辑调用的流式名称解析器（按 streamKey 索引；只在出现工具调用
     // 时才实例化 resolver，纯文本响应不触碰注册表）。
     private val nameResolvers = mutableMapOf<String, ToolNameResolver>()
@@ -132,8 +133,8 @@ internal class ChatCompletionsStreamDecoder(
         val index = toolCall["index"]?.jsonPrimitive?.intOrNull
         // 空串/空白 id 必须按字段缺失处理：部分实现在后续 chunk 写 "id":""，
         // 若收进账本会把真实 id 的绑定冲掉，名称与 part 身份脱钩翻倍。
-        val wireCallId = toolCall["id"]?.jsonPrimitive?.contentOrNull
-            ?.takeUnless { it.isBlank() }
+        val rawId = toolCall["id"]?.jsonPrimitive?.contentOrNull
+        val wireCallId = rawId?.takeUnless { it.isBlank() }
         val route = toolLedger.route(
             index = index,
             wireCallId = wireCallId,
@@ -154,11 +155,13 @@ internal class ChatCompletionsStreamDecoder(
             addAll(streamState.interruptForTool())
             if (!call.started) {
                 call.started = true
+                val originalIndex = index?.takeIf { preserveIndexedIds && it >= 0 && rawId?.isBlank() == true }
                 add(
                     StreamChunk.ToolCallStart(
                         id = call.streamKey,
                         toolName = nameIncrement,
-                        toolCallId = call.displayId,
+                        toolCallId = if (originalIndex != null) rawId else call.displayId,
+                        wireIndex = originalIndex,
                     )
                 )
                 if (input.isNotEmpty()) {
@@ -182,8 +185,7 @@ internal class ChatCompletionsStreamDecoder(
     }
 
     /**
-     * wire id 缺失时的临时显示身份：响应内稳定非空（Start.toolCallId 必须
-     * 显式填值供 handler 识别双 ID 路径），真实 id 到达后经 Assigned 替换。
+     * wire id 缺失时的临时显示身份，真实 id 到达后经 Assigned 替换。
      */
     private fun syntheticDisplayId(index: Int?): String =
         "${responseId ?: "response"}:tool-${index ?: toolLedger.all().size}"

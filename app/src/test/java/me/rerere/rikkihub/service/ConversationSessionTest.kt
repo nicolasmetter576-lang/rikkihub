@@ -30,6 +30,27 @@ import org.junit.Test
 import kotlin.uuid.Uuid
 
 class ConversationSessionTest {
+    @Test fun anotherApprovalOnlyBlocksWorkThatWouldReuseTheVisibleHistory() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val id = Uuid.random()
+        val message = UIMessage.assistant("").copy(parts = listOf(
+            UIMessagePart.Tool("", "pending", "{}", approvalState = ToolApprovalState.Pending),
+        ))
+        val chat = Conversation.ofId(id).copy(messageNodes = listOf(message.toMessageNode()))
+        val session = ConversationSession(id, chat, scope, {})
+        try {
+            val isolated = scope.launch(start = CoroutineStart.LAZY) { awaitCancellation() }
+            val other = scope.launch(start = CoroutineStart.LAZY) { awaitCancellation() }
+            assertFalse(session.tryResumeWork(other))
+            assertTrue(session.tryResumeWork(isolated, isolatedHistory = true))
+            assertFalse(session.tryResumeWork(other, isolatedHistory = true))
+            assertSame(isolated, session.getJob())
+        } finally {
+            session.cleanup()
+            scope.cancel()
+        }
+    }
+
     @Test
     fun `a user turn taking the slot before delivery keeps the queued work unclaimed`() = runBlocking {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)

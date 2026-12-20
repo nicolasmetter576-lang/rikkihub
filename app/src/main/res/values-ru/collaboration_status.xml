@@ -10,9 +10,6 @@
     <string name="collab_status_model_conflict">Параметры модели конфликтуют с настройками эксперта.</string>
     <string name="collab_status_directory_unavailable">Эксперты недоступны. Проверьте библиотеку и модель.</string>
     <string name="collab_status_no_material">Сначала выберите материалы.</string>
-    <string name="collab_status_text_limit">Отправляйте текст частями до 512 КБ.</string>
-    <string name="collab_status_image_count">За раз можно отправить до 8 изображений.</string>
-    <string name="collab_status_image_limit">Общий размер изображений не должен превышать 20 МБ.</string>
     <string name="collab_status_image_missing">Изображение недоступно. Выберите его заново.</string>
     <string name="collab_status_image_read">Не удалось прочитать изображение. Выберите другое.</string>
     <string name="collab_status_image_unsupported">Эта модель не принимает изображения. Выберите другую.</string>

@@ -141,7 +141,7 @@ class WorkspaceRuntimeGate(
         ctx[WorkspaceOpElement] ?: kotlin.coroutines.EmptyCoroutineContext
 
     /**
-     * 按工作区互斥的写准入（全局无环锁序：CodemodeRwBarrier -> WorkspaceWriteMutex -> BookStore.locks -> withOperation）。
+     * 按工作区互斥的写准入（全局无环锁序：CodemodeRwBarrier -> WorkspaceWriteMutex -> withOperation）。
      * 已持有同一工作区写许可的子代理协程自动继承，不重入死锁。
      */
     suspend fun <T> withWorkspaceWriteAdmission(workspaceId: String, block: suspend () -> T): T {

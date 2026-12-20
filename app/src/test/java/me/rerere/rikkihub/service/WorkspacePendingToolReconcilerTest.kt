@@ -29,7 +29,6 @@ class WorkspacePendingToolReconcilerTest {
 
     private fun workspace(
         id: String = "ws-1",
-        harnessMinimal: Boolean = false,
         shellStatus: String = WorkspaceShellStatus.READY.name,
         toolEnablement: String = "{}",
     ) = WorkspaceEntity(
@@ -39,7 +38,6 @@ class WorkspacePendingToolReconcilerTest {
         createdAt = 1L,
         updatedAt = 1L,
         shellStatus = shellStatus,
-        harnessMinimal = harnessMinimal,
         toolEnablement = toolEnablement,
     )
 
@@ -50,6 +48,26 @@ class WorkspacePendingToolReconcilerTest {
         sessionWorkspace = sessionWorkspace,
         toolOverrides = overrides,
     )
+
+    @Test
+    fun retiredAliasesDoNotHideCurrentReadersOrReplayOldActions() {
+        val current = judge(workspace(), mapOf(
+            "str_replace_editor" to ToolOverride(name = "workspace_search"),
+            BuiltinToolIds.WORKSPACE_READ_FILE to ToolOverride(name = "book_update"),
+        ))
+        fun status(name: String, input: String) = current.resolve(toolPart(name, input), "m").status
+        assertEquals(WorkspacePendingToolStatus.READY, status("workspace_search", """{"query":"战斗"}"""))
+        assertEquals(WorkspacePendingToolStatus.READY, status("book_update", """{"path":"/workspace/text.md"}"""))
+        assertEquals(WorkspacePendingToolStatus.UNAVAILABLE, status("workspace_search", """{"command":"view","path":"/workspace/text.md"}"""))
+        assertEquals(WorkspacePendingToolStatus.UNAVAILABLE, status("book_update", """{"operations":[{"op":"remove"}]}"""))
+        assertEquals(WorkspacePendingToolStatus.UNAVAILABLE, status("book_read", """{"chapter":2}"""))
+        val collision = judge(workspace(), mapOf("book_search" to ToolOverride(name = "workspace_search")))
+        val ambiguous = toolPart("workspace_search", """{"query":"term"}""")
+        assertEquals(WorkspacePendingToolStatus.UNAVAILABLE, collision.resolve(ambiguous, "m").status)
+        assertEquals(WorkspacePendingToolStatus.READY, collision.resolve(
+            ambiguous.copy(input = """{"query":"term","path":"/workspace"}"""), "m",
+        ).status)
+    }
 
     private fun toolPart(
         wireName: String,

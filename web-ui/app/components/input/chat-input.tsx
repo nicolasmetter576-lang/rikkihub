@@ -114,7 +114,7 @@ export interface ChatInputProps {
   onSendNoAnswer?: () => Promise<void> | void;
   companion?: { label: string; disabled: boolean; send: () => Promise<void> };
   onStop?: () => Promise<void> | void;
-  stopTree?: { key: string; preview: () => void };
+  stopTree?: { key: string; preview?: () => void };
   onCancelEdit?: () => void;
   onSuggestionClick?: (suggestion: string) => void;
   onExportConversation?: (includeReasoning: boolean) => void;
@@ -266,7 +266,6 @@ function QubaguTile({ disabled, onOpenSettings }: { disabled: boolean; onOpenSet
   );
 }
 
-const MAX_UPLOAD_BYTES = 20 * 1024 * 1024;
 const LEGACY_OFFICE_HINTS = {
   "application/msword": "chat.legacy_word_hint",
   "application/vnd.ms-excel": "chat.legacy_excel_hint",
@@ -281,7 +280,7 @@ const ALLOWED_DOCUMENT_MIMES = new Set([
 ]);
 
 async function detectUploadFile(file: globalThis.File): Promise<string | undefined> {
-  if (!file.size || file.size > MAX_UPLOAD_BYTES) return;
+  if (!file.size) return;
   const header = new Uint8Array(await file.slice(0, 4100).arrayBuffer());
   // Dynamic import: file-type pulls a large signature table, only needed on upload.
   const { fileTypeFromBlob, fileTypeFromBuffer } = await import("file-type");
@@ -439,6 +438,24 @@ function ChatInputInner({
   const imageInputRef = React.useRef<HTMLInputElement | null>(null);
   const fileInputRef = React.useRef<HTMLInputElement | null>(null);
   const textareaRef = React.useRef<HTMLTextAreaElement | null>(null);
+  const rememberPosition = (input: HTMLTextAreaElement) => {
+    if (!draftKey || document.activeElement !== input) return;
+    const { selectionStart: start, selectionEnd: end, scrollTop: offset } = input;
+    useChatInputStore.setState(state => {
+      if (!state.drafts[draftKey]) return state;
+      const previous = state.draftPositions[draftKey];
+      if (previous && previous.start === start && previous.end === end && previous.offset === offset) return state;
+      return { draftPositions: { ...state.draftPositions, [draftKey]: { start, end, offset } } };
+    });
+  };
+  React.useLayoutEffect(() => {
+    const input = textareaRef.current;
+    const position = draftKey && useChatInputStore.getState().draftPositions[draftKey];
+    if (input && position) {
+      input.setSelectionRange(position.start, position.end);
+      input.scrollTop = position.offset;
+    }
+  }, [draftKey]);
   const [submitting, setSubmitting] = React.useState(false);
   const [removingPart, setRemovingPart] = React.useState<UIMessagePart | null>(null);
   const [uploading, setUploading] = React.useState(false);
@@ -627,14 +644,9 @@ function ChatInputInner({
         const results = await Promise.allSettled(allFiles.map(detectUploadFile));
         const formData = new FormData();
         const unreadable: string[] = [];
-        const oversized: string[] = [];
         let unsupported = 0;
         for (const [index, result] of results.entries()) {
           const file = allFiles[index];
-          if (file.size > MAX_UPLOAD_BYTES) {
-            oversized.push(file.name);
-            continue;
-          }
           if (result.status === "rejected" || !result.value) {
             unreadable.push(file.name);
             continue;
@@ -655,9 +667,6 @@ function ChatInputInner({
         if (unsupported) toast.warning(t("chat.unsupported_file_skipped", { count: unsupported }));
         if (unreadable.length) {
           toast.warning(t("chat.unreadable_file_skipped", { files: unreadable.join(", ") }));
-        }
-        if (oversized.length) {
-          toast.warning(t("chat.oversized_file_skipped", { files: oversized.join(", ") }));
         }
         if (!formData.has("files") && !formData.has("legacyOffice")) return;
 
@@ -1201,7 +1210,7 @@ function ChatInputInner({
             <div className="flex min-h-8 items-center justify-between gap-2 px-1 text-xs">
               <span role="status">{t(stop.isPending ? "chat.stopping" : "chat.running")}</span>
               <Button type="button" size="sm" variant="ghost" className="shrink-0 text-destructive"
-                data-testid="chat-stop-current-turn" disabled={stop.isPending}
+                key={stopTree?.key} data-testid="chat-stop-current-turn" disabled={stop.isPending}
                 onMouseDown={event => event.preventDefault()} {...stopPress}>
                 <Square className="size-3" />{t("chat.stop_turn")}
               </Button>
@@ -1225,7 +1234,8 @@ function ChatInputInner({
             readOnly={polishing || (isEditing && submitting)}
             onChange={handleTextChange}
             onKeyDown={handleKeyDown}
-            onSelect={() => completion.refresh()}
+            onSelect={event => { rememberPosition(event.currentTarget); completion.refresh(); }}
+            onScroll={event => rememberPosition(event.currentTarget)}
             onClick={() => completion.refresh()}
             onKeyUp={(event) => {
               // 方向键已被弹层消费时不要重算（避免 selectedIndex 被回弹）
@@ -1512,6 +1522,7 @@ function ChatInputInner({
                 </Button>
               ) : null}
               <Button
+                key={canStop ? stopTree?.key ?? "stop" : "send"}
                 data-rk-send
                 aria-label={canStop ? t("chat.stop_generating") : t("chat.send")}
                 title={canStop ? t("chat.stop_generating") : sendHint}

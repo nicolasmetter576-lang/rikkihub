@@ -7,6 +7,8 @@ import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonArray
+import me.rerere.rikkihub.data.ai.tools.ToolOverride
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import me.rerere.ai.core.InputSchema
@@ -33,6 +35,129 @@ import kotlin.uuid.Uuid
 class WorkspaceReadFileReadbackReproTest {
     @get:Rule
     val tempFolder = TemporaryFolder()
+
+    @Test
+    fun `discover and read all listed files without shell even when another tool already uses the search name`() = runBlocking {
+        WorkspaceToolFixture(tempFolder.root, BuiltinToolIds.WORKSPACE_READ_FILE).use { fixture ->
+            val files = listOf("卷一.md", "卷一.md ", "卷\n二.md") + List(601) { "篇名 ${it + 1}.md" }
+            val root = fixture.workspaceFiles.resolve("档案").apply { mkdirs() }
+            files.forEachIndexed { index, name -> root.resolve(name).writeText("chapter $index") }
+            val snapshot = fixture.snapshot(mapOf(BuiltinToolIds.WORKSPACE_READ_FILE to ToolOverride(name = "workspace_search")), "档案")
+            val tools = snapshot.tools.associateBy { it.name }
+            assertEquals(setOf("workspace_search", "workspace_search_2", "workspace_list_files"), tools.keys)
+            val read = tools.getValue("workspace_search")
+            val entries = mutableListOf<String>()
+            var cursor: String? = null
+            do {
+                val args = buildJsonObject { cursor?.let { put("cursor", it) } }
+                val result = tools.getValue("workspace_list_files").execute(args).single() as UIMessagePart.Text
+                val page = Json.parseToJsonElement(result.text).jsonObject
+                assertFalse("stable tree restarted", "restarted" in page)
+                entries += page.getValue("entries").jsonArray.map { it.jsonObject.getValue("path").jsonPrimitive.content }
+                cursor = page["nextCursor"]?.jsonPrimitive?.content
+                assertTrue(entries.size <= files.size)
+            } while (cursor != null)
+            assertEquals(files.size, entries.size)
+            assertEquals(files.map { "/workspace/档案/$it" }.toSet(), entries.toSet())
+            for ((index, name) in files.take(3).withIndex()) {
+                assertEquals("chapter $index", read.read("/workspace/档案/$name").getValue("text").jsonPrimitive.content)
+            }
+            assertTrue("entries" in read.read("/workspace/档案"))
+        }
+    }
+
+    @Test
+    fun `editing the first chapter never starves later paths during enumeration or search`() = runBlocking {
+        WorkspaceToolFixture(tempFolder.root, BuiltinToolIds.WORKSPACE_READ_FILE).use { fixture ->
+            val paths = (1..601).map { "%04d 章节.md".format(it) }
+            for (name in paths) fixture.workspaceFiles.resolve(name).writeText("刀锋贴地。")
+            for (tool in fixture.snapshot().tools.filter { it.name in setOf("workspace_list_files", "workspace_search") }) {
+                val seen = mutableListOf<String>()
+                var cursor: String? = null
+                do {
+                    val searching = tool.name == "workspace_search"
+                    val args = buildJsonObject {
+                        cursor?.let { put("cursor", it) }
+                        if (searching) put("query", "刀锋")
+                    }
+                    val result = (tool.execute(args).single() as UIMessagePart.Text).text
+                    val page = Json.parseToJsonElement(result).jsonObject
+                    if (cursor != null) {
+                        val changed = page.getValue("recheck").jsonArray.map { it.jsonObject.getValue("path").jsonPrimitive.content }
+                        assertTrue("/workspace/" + paths.first() in changed)
+                    }
+                    val rows = page.getValue(if (searching) "matches" else "entries").jsonArray
+                    seen += rows.map { it.jsonObject.getValue("path").jsonPrimitive.content }
+                    cursor = page["nextCursor"]?.jsonPrimitive?.content
+                    fixture.workspaceFiles.resolve(paths.first()).appendText("续")
+                    assertTrue(seen.size <= paths.size)
+                } while (cursor != null)
+                assertEquals(paths.map { "/workspace/$it" }, seen)
+            }
+        }
+    }
+
+    @Test
+    fun `900 paths and 160 changes deliver both lists without truncating the cursor`() = runBlocking {
+        WorkspaceToolFixture(tempFolder.root, BuiltinToolIds.WORKSPACE_READ_FILE).use { fixture ->
+            val names = List(900) { "章节%04d-长文件名-正文“.md".format(it) }
+            for (name in names) fixture.workspaceFiles.resolve(name).writeText("刀锋贴地。")
+            val search = fixture.snapshot().tools.single { it.name == "workspace_search" }
+            var cursor: String? = null
+            val seen = mutableListOf<String>()
+            val changes = mutableListOf<String>()
+            val positions = hashSetOf<String>()
+            do {
+                val result = search.execute(buildJsonObject {
+                    put("query", "刀锋")
+                    cursor?.let { put("cursor", it) }
+                }).single() as UIMessagePart.Text
+                assertTrue("response length ${result.text.length}", result.text.length <= WORKSPACE_READ_FILE_HARD_JSON_LIMIT)
+                val page = Json.parseToJsonElement(result.text).jsonObject
+                seen += page.getValue("matches").jsonArray.map { it.jsonObject.getValue("path").jsonPrimitive.content }
+                changes += page["recheck"]?.jsonArray.orEmpty().map { it.jsonObject.getValue("path").jsonPrimitive.content }
+                if (cursor == null) names.take(160).forEach { fixture.workspaceFiles.resolve(it).appendText("续") }
+                cursor = page["nextCursor"]?.jsonPrimitive?.content
+                cursor?.let { assertTrue("cursor repeated", positions.add(it)) }
+            } while (cursor != null)
+            assertEquals(names.map { "/workspace/$it" }, seen)
+            assertEquals(names.take(160).map { "/workspace/$it" }.toSet(), changes.toSet())
+        }
+    }
+
+    @Test
+    fun `a search continues inside one file and across files with exact offsets and no silent binary skips`() = runBlocking {
+        WorkspaceToolFixture(tempFolder.root, BuiltinToolIds.WORKSPACE_READ_FILE).use { fixture ->
+            val first = fixture.workspaceFiles.resolve("a.txt")
+            val data = "x".repeat(8191) + "武斗🎯\r\n" + "武斗🎯\n".repeat(510)
+            first.writeText(data)
+            fixture.workspaceFiles.resolve("b.txt").writeText("末尾武斗")
+            fixture.workspaceFiles.resolve("c.bin").writeText("武斗\u0000")
+            val tool = fixture.snapshot().tools.single { it.name == "workspace_search" }
+            suspend fun query(cursor: String?) = Json.parseToJsonElement((tool.execute(buildJsonObject {
+                put("query", "武斗")
+                cursor?.let { put("cursor", it) }
+            }).single() as UIMessagePart.Text).text).jsonObject
+            var page = query(null)
+            val start = page.getValue("nextCursor").jsonPrimitive.content
+            val found = mutableListOf<Pair<String, Int>>()
+            while (true) {
+                assertFalse("stable page restarted", "restarted" in page)
+                page.getValue("matches").jsonArray.forEach { row ->
+                    val obj = row.jsonObject
+                    if ("offset" in obj) found += obj.getValue("path").jsonPrimitive.content to obj.getValue("offset").jsonPrimitive.content.toInt()
+                }
+                val cursor = page["nextCursor"]?.jsonPrimitive?.content ?: break
+                assertTrue(found.size <= 512)
+                page = query(cursor)
+            }
+            assertEquals(1, page.getValue("unreadable").jsonPrimitive.intOrNull)
+            assertEquals(false, page.getValue("complete").jsonPrimitive.booleanOrNull)
+            assertEquals(Regex("武斗").findAll(data).map { "/workspace/a.txt" to it.range.first }.toList() + ("/workspace/b.txt" to 2), found)
+            first.writeText("正文已改变")
+            assertTrue("recheck" in query(start))
+        }
+    }
 
     @Test
     fun `reading a large escaped JSON file returns a bounded page to the model`() = runBlocking {
@@ -74,7 +199,7 @@ class WorkspaceReadFileReadbackReproTest {
             assertTrue("The readback instructions must say how to advance", notice.contains("nextOffset"))
             assertFalse(notice.contains("head -n"))
             assertFalse(notice.contains("cat "))
-            assertEquals(text, readPages(workspace.snapshot().tools.single(), "/tool_outputs/${saved.name}", text.length))
+            assertEquals(text, readPages(workspace.snapshot().tools.single { it.name == BuiltinToolIds.WORKSPACE_READ_FILE }, "/tool_outputs/${saved.name}", text.length))
         }
     }
 
@@ -100,7 +225,7 @@ class WorkspaceReadFileReadbackReproTest {
         WorkspaceToolFixture(tempFolder.root, BuiltinToolIds.WORKSPACE_READ_FILE).use { workspace ->
             val source = "\"".repeat(50_000)
             File(workspace.workspaceFiles, "quotes.txt").writeText(source)
-            val page = workspace.snapshot().tools.single().read("/workspace/quotes.txt", maxChars = Int.MAX_VALUE)
+            val page = workspace.snapshot().tools.single { it.name == BuiltinToolIds.WORKSPACE_READ_FILE }.read("/workspace/quotes.txt", maxChars = Int.MAX_VALUE)
             val end = page.getValue("nextOffset").jsonPrimitive.intOrNull!!
             assertEquals(source.take(end), page.getValue("text").jsonPrimitive.content)
             assertTrue(page.toString().length in (WORKSPACE_READ_FILE_HARD_JSON_LIMIT - 1)..WORKSPACE_READ_FILE_HARD_JSON_LIMIT)
@@ -110,10 +235,10 @@ class WorkspaceReadFileReadbackReproTest {
     @Test
     fun `unpaginated files that fit the JSON budget use the original response shape`() = runBlocking {
         WorkspaceToolFixture(tempFolder.root, BuiltinToolIds.WORKSPACE_READ_FILE).use { workspace ->
-            val tool = workspace.snapshot().tools.single()
+            val tool = workspace.snapshot().tools.single { it.name == BuiltinToolIds.WORKSPACE_READ_FILE }
             val schema = tool.parameters() as InputSchema.Obj
             assertEquals(listOf("path"), schema.required)
-            assertEquals(setOf("path", "offset", "max_chars"), schema.properties.keys)
+            assertEquals(setOf("path", "offset", "max_chars", "cursor"), schema.properties.keys)
             val filename = "short.txt"
             val path = "/workspace/$filename"
             for (length in listOf(0, 25_000, 29_950)) {
@@ -131,7 +256,7 @@ class WorkspaceReadFileReadbackReproTest {
     fun `an offset inside a surrogate pair is aligned and a one character page advances`() = runBlocking {
         WorkspaceToolFixture(tempFolder.root, BuiltinToolIds.WORKSPACE_READ_FILE).use { workspace ->
             File(workspace.workspaceFiles, "emoji.txt").writeText("a😀b")
-            val tool = workspace.snapshot().tools.single()
+            val tool = workspace.snapshot().tools.single { it.name == BuiltinToolIds.WORKSPACE_READ_FILE }
             val path = "/workspace/emoji.txt"
             val first = tool.read(path, offset = 2, maxChars = 1)
             assertEquals(1, first.getValue("offset").jsonPrimitive.intOrNull)
@@ -151,7 +276,7 @@ class WorkspaceReadFileReadbackReproTest {
         WorkspaceToolFixture(tempFolder.root, BuiltinToolIds.WORKSPACE_READ_FILE).use { workspace ->
             File(workspace.workspaceFiles, "empty.txt").writeText("")
             File(workspace.workspaceFiles, "end.txt").writeText("abc")
-            val tool = workspace.snapshot().tools.single()
+            val tool = workspace.snapshot().tools.single { it.name == BuiltinToolIds.WORKSPACE_READ_FILE }
             for ((path, total) in listOf("/workspace/empty.txt" to 0, "/workspace/end.txt" to 3)) {
                 val page = tool.read(path, offset = 10)
                 assertEquals(listOf("path", "offset", "returnedChars", "totalChars", "hasMore", "text"), page.keys.toList())
@@ -187,7 +312,7 @@ class WorkspaceReadFileReadbackReproTest {
     @Test
     fun `invalid pagination parameters and image pagination fail before reading`() = runBlocking {
         WorkspaceToolFixture(tempFolder.root, BuiltinToolIds.WORKSPACE_READ_FILE).use { workspace ->
-            val tool = workspace.snapshot().tools.single()
+            val tool = workspace.snapshot().tools.single { it.name == BuiltinToolIds.WORKSPACE_READ_FILE }
             for (invalid in listOf("-1", "1.5", "\"1\"", "true", "{}")) {
                 tool.assertReadFails("""{"path":"/workspace/no-file.txt","offset":$invalid}""", "offset must be a non-negative integer")
             }
@@ -209,20 +334,26 @@ class WorkspaceReadFileReadbackReproTest {
     }
 
     @Test
-    fun `images and text both enforce the byte limit before returning content`() = runBlocking {
+    fun `pages cross eight MiB without losing a surrogate pair or the final text`() = runBlocking {
         WorkspaceToolFixture(tempFolder.root, BuiltinToolIds.WORKSPACE_READ_FILE).use { workspace ->
-            val tool = workspace.snapshot().tools.single()
-            for (name in listOf("large.txt", "large.png")) {
-                RandomAccessFile(File(workspace.workspaceFiles, name), "rw").use { it.setLength(8L * 1024 * 1024 + 1) }
-                tool.assertReadFails("""{"path":"/workspace/$name"}""", "File is too large to read")
+            val tool = workspace.snapshot().tools.single { it.name == BuiltinToolIds.WORKSPACE_READ_FILE }
+            val boundary = 8 * 1024 * 1024
+            RandomAccessFile(File(workspace.workspaceFiles, "large.txt"), "rw").use {
+                it.seek(boundary.toLong() - 1)
+                it.write("🎯末尾".encodeToByteArray())
             }
+            val first = tool.read("/workspace/large.txt", boundary - 1, 1)
+            assertEquals("🎯", first.getValue("text").jsonPrimitive.content)
+            val last = tool.read("/workspace/large.txt", first.getValue("nextOffset").jsonPrimitive.intOrNull)
+            assertEquals("末尾", last.getValue("text").jsonPrimitive.content)
+            assertEquals(false, last.getValue("hasMore").jsonPrimitive.booleanOrNull)
         }
     }
 
     private suspend fun assertPagedRoundTrip(name: String, source: String) {
         WorkspaceToolFixture(tempFolder.root, BuiltinToolIds.WORKSPACE_READ_FILE).use { workspace ->
             File(workspace.workspaceFiles, name).writeText(source)
-            assertEquals(source, readPages(workspace.snapshot().tools.single(), "/workspace/$name", source.length))
+            assertEquals(source, readPages(workspace.snapshot().tools.single { it.name == BuiltinToolIds.WORKSPACE_READ_FILE }, "/workspace/$name", source.length))
         }
     }
 
@@ -271,7 +402,7 @@ class WorkspaceReadFileReadbackReproTest {
         extraTools: List<Tool> = emptyList(),
     ): String {
         val workspaceSnapshot = workspace.snapshot()
-        assertEquals(listOf(BuiltinToolIds.WORKSPACE_READ_FILE), workspaceSnapshot.tools.map { it.name })
+        assertEquals(setOf(BuiltinToolIds.WORKSPACE_READ_FILE, BuiltinToolIds.WORKSPACE_LIST_FILES, BuiltinToolIds.WORKSPACE_SEARCH), workspaceSnapshot.tools.map { it.name }.toSet())
         assertTrue(workspaceSnapshot.capabilities.canSaveToolOutputs)
         val tools = workspaceSnapshot.tools + extraTools
         val snapshot = workspaceSnapshot.toChatToolSnapshot().copy(tools = tools, bindings = tools.associateBy { it.name })

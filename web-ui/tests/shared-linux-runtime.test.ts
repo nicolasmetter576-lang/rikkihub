@@ -140,7 +140,6 @@ test("AgyGuard API dispatches __shared_runtime__ to /workspace-runtimes/shared/a
         outsideWorkspaceWrite: false,
         builtinSkillPluginRead: false,
       },
-      enforceBookLocksInHook: false,
       enableSessionStartOverride: false,
       customPostOverrideText: "",
       subagentWhitelistEnabled: false,

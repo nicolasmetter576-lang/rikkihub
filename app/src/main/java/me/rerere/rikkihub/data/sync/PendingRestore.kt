@@ -45,7 +45,10 @@ internal class PendingRestore(
         move(staging, pending)
     }
 
-    suspend fun apply(restoreSettings: suspend (String) -> Unit): Boolean {
+    suspend fun apply(
+        prepareDatabase: suspend (File) -> Unit = {},
+        restoreSettings: suspend (String) -> Unit,
+    ): Boolean {
         // Completed restores must never be replayed, even if cleanup was interrupted.
         root.listFiles()?.filter {
             it.name.startsWith("completed-") || it.name.startsWith("preparing-")
@@ -93,7 +96,8 @@ internal class PendingRestore(
         }
         val settings = File(pending, "settings.json")
         val hasSettings = settings.isFile
-        val restoredDatabase = entries.any { it.install && it.path == "database/${databaseFile.name}" }
+        val databaseEntry = entries.firstOrNull { it.install && it.path == "database/${databaseFile.name}" }
+        val restoredDatabase = databaseEntry != null
         val restoredFilesCount = entries.count { it.install && it.path.startsWith("files/") }
 
         try {
@@ -101,7 +105,14 @@ internal class PendingRestore(
             if (restoredDatabase || restoredFilesCount > 0) {
                 writeDurably(File(root, "generation"), UUID.randomUUID().toString())
             }
-            if (restoredDatabase) {
+            if (databaseEntry != null) {
+                // Older installations can leave a staged DB or a journal after moving it into place.
+                val staged = File(pending, "payload/${databaseEntry.path}")
+                val installed = !staged.isFile
+                if (installed && databaseEntry.hadOriginal) {
+                    check(File(pending, "originals/${databaseEntry.path}").isFile) { "Staged backup database is missing" }
+                }
+                prepareDatabase(if (installed) databaseFile else staged)
                 stashClearedDirectories()
                 beforeDatabaseInstall()
             }
@@ -247,7 +258,15 @@ internal class PendingRestore(
             val target = targetFile(entry.path)
             val original = File(pending, "originals/${entry.path}")
             val source = File(pending, "payload/${entry.path}")
-            if (entry.install && !source.exists() && target.exists()) move(target, source)
+            if (entry.install && !source.exists() && target.exists() && (!entry.hadOriginal || original.exists())) {
+                move(target, source)
+                if (target == databaseFile) {
+                    for (suffix in listOf("-wal", "-shm", "-journal")) {
+                        val sidecar = File(target.path + suffix)
+                        if (sidecar.exists()) move(sidecar, File(source.path + suffix))
+                    }
+                }
+            }
             if (original.exists()) move(original, target)
         }
         restoreStashedDirectories(bestEffort = false)

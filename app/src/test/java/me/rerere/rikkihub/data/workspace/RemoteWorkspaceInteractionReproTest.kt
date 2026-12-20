@@ -9,8 +9,6 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
-import me.rerere.rikkihub.data.ai.tools.BookPromptLanguage
-import me.rerere.rikkihub.data.ai.tools.BookToolPrompts
 import me.rerere.rikkihub.data.ai.tools.BuiltinToolIds
 import me.rerere.rikkihub.data.ai.tools.WorkspaceToolEnablement
 import me.rerere.rikkihub.data.ai.tools.createWorkspaceToolSnapshot
@@ -205,43 +203,6 @@ class RemoteWorkspaceInteractionReproTest {
         assertTrue(normalNotice.contains("workspace_read_file"))
         assertFalse(normalNotice.contains("head -n 200"))
 
-        val minimalRemote = normalRemote.copy(
-            id = "ws-remote-minimal",
-            harnessMinimal = true,
-        )
-        val (minimalRepo, _, _) = newRepoEnv(minimalRemote)
-        val minimalMgr = WorkspaceManager(File(base, "ws-minimal-bash"))
-        val minimalBackend = LocalWorkspaceBackend(minimalMgr, RootfsInstaller(minimalMgr), File(base, "tmp-minimal-bash"), null)
-        val minimalContext = object : android.content.ContextWrapper(null) {
-            override fun getFilesDir(): File = base
-            override fun getCacheDir(): File = base
-            override fun getApplicationContext(): android.content.Context = this
-        }
-        val minimalBash = me.rerere.rikkihub.data.ai.tools.WorkspacePersistentBashSessionManager(
-            minimalContext,
-            minimalRepo,
-            minimalBackend,
-        )
-        val minimalSnap = createWorkspaceToolSnapshot(
-            workspace = minimalRemote,
-            workspaceRepository = minimalRepo,
-            persistentBashSessionManager = minimalBash,
-            loadWorkspace = { minimalRemote },
-        )
-        assertEquals(
-            "Remote minimal workspace must pick str_replace_editor instead of bash for /tool_outputs readback",
-            BuiltinToolIds.STR_REPLACE_EDITOR,
-            minimalSnap.capabilities.readbackStableId,
-        )
-        val minimalNotice = planToolOutputTruncation(
-            totalChars = 100_000,
-            maxOutputChars = 32 * 1024,
-            capabilities = minimalSnap.capabilities,
-            fallbackCanSave = false,
-        )!!.renderNotice("out.txt", "preview")
-        assertTrue(minimalNotice.contains("str_replace_editor"))
-        assertFalse(minimalNotice.contains("bash tool"))
-
         val shellOnlyRemote = normalRemote.copy(
             id = "ws-remote-shell-only",
             toolEnablement = WorkspaceToolEnablement.validatedJson(
@@ -274,7 +235,7 @@ class RemoteWorkspaceInteractionReproTest {
     }
 
     @Test
-    fun `1B-13 applyConfigPatch changing bookMode notifies backend topology and saveAndEnable closes active sessions`() = runBlocking {
+    fun `1B-13 applyConfigPatch changing remoteEnabled notifies backend topology and saveAndEnable closes active sessions`() = runBlocking {
         val ws = WorkspaceEntity(
             id = "ws-remote-topology",
             name = "RemoteTopology",
@@ -282,21 +243,19 @@ class RemoteWorkspaceInteractionReproTest {
             shellStatus = WorkspaceShellStatus.DISABLED.name,
             createdAt = 1L,
             updatedAt = 1L,
-            remoteEnabled = true,
-            bookMode = false,
+            remoteEnabled = false,
         )
         val topologyEvents = mutableListOf<WorkspaceEntity>()
         val (repo, dao, remoteDao) = newRepoEnv(ws, onTopologyChanged = { topologyEvents += it })
 
-        // Web PUT /workspaces/{id} toggles bookMode through applyConfigPatch directly.
-        val patched = repo.applyConfigPatch(ws.id) { it.copy(bookMode = true) }
-        assertTrue(patched?.bookMode == true)
+        val patched = repo.applyConfigPatch(ws.id) { it.copy(remoteEnabled = true) }
+        assertTrue(patched?.remoteEnabled == true)
         assertEquals(
-            "applyConfigPatch changing bookMode must synchronously invoke onBackendTopologyChanged",
+            "applyConfigPatch changing remoteEnabled must synchronously invoke onBackendTopologyChanged",
             1,
             topologyEvents.size,
         )
-        assertTrue(topologyEvents.single().bookMode)
+        assertTrue(topologyEvents.single().remoteEnabled)
 
         // Updating an already-enabled remote workspace must still close registered terminal & bash sessions.
         val closedOwners = mutableListOf<String>()
@@ -349,14 +308,14 @@ class RemoteWorkspaceInteractionReproTest {
 
         // First real load on remote in FILES/chapters preserves initial directory.
         val remoteTopoA = WorkspaceBrowserTopology(
-            remoteEnabled = true, bookMode = false, host = "10.0.0.1", port = 22, username = "u", remotePath = "/proj", configUpdatedAt = 10L,
+            remoteEnabled = true, host = "10.0.0.1", port = 22, username = "u", remotePath = "/proj", configUpdatedAt = 10L,
         )
         assertEquals(
             WorkspaceBrowserRefreshAction.REFRESH_IN_PLACE,
             resolveWorkspaceBrowserUpdate(null, remoteTopoA, WorkspaceStorageArea.FILES, "chapters"),
         )
         // Binding remote while viewing LINUX area forces reset to FILES root.
-        val localTopo = WorkspaceBrowserTopology(remoteEnabled = false, bookMode = false)
+        val localTopo = WorkspaceBrowserTopology(remoteEnabled = false)
         assertEquals(
             WorkspaceBrowserRefreshAction.RESET_TO_FILES_ROOT,
             resolveWorkspaceBrowserUpdate(localTopo, remoteTopoA, WorkspaceStorageArea.LINUX, "etc"),
@@ -407,13 +366,6 @@ class RemoteWorkspaceInteractionReproTest {
         val pcFileErr = oversizedFileReadMessage(remoteWs, "/workspace/huge.log", 20L * 1024 * 1024)
         assertTrue(pcFileErr.contains("workspace_shell"))
 
-        // Chinese book prompts describe SSH environment accurately instead of local Linux.
-        val sshEnv = rootfsEnvironmentPromptLines(me.rerere.workspace.RootfsEnvironment(shell = "ssh", distro = null))
-        val zhRootfs = BookToolPrompts.zhRootfsLines(sshEnv)
-        assertTrue(zhRootfs.contains("SSH/SFTP"))
-        assertFalse(zhRootfs.contains("已装 Linux 环境"))
-        val zhMounts = BookToolPrompts.zhMountLines(setOf("/tool_outputs"), canReadFiles = true, remoteEnabled = true)
-        assertTrue(zhMounts.contains("远程电脑命令无法访问"))
     }
 
     @Test
@@ -453,35 +405,35 @@ class RemoteWorkspaceInteractionReproTest {
             // expected
         }
 
-        val remoteBook = WorkspaceEntity(
+        val remoteFreehand = WorkspaceEntity(
             id = "ws-remote-book", name = "Novel", root = "ws-remote-book",
             shellStatus = WorkspaceShellStatus.DISABLED.name, createdAt = 1L, updatedAt = 1L,
-            remoteEnabled = true, bookMode = true,
+            remoteEnabled = true, freehand = true,
         )
         val remoteLabel = formatWorkspaceStatusLabel(
-            workspace = remoteBook,
+            workspace = remoteFreehand,
             remoteHost = "192.168.1.9",
             formatRemoteBadge = { "SSH · $it" },
             formatShellStatus = { "未安装 Rootfs" },
-            formatModeBadge = { "作品" },
+            formatModeBadge = { "Freehand" },
         )
-        assertEquals("SSH · 192.168.1.9 · 作品", remoteLabel)
+        assertEquals("SSH · 192.168.1.9 · Freehand", remoteLabel)
 
         val fallbackHostLabel = formatWorkspaceStatusLabel(
-            workspace = remoteBook.copy(bookMode = false),
+            workspace = remoteFreehand.copy(freehand = false),
             remoteHost = null,
             formatRemoteBadge = { "SSH · $it" },
             formatShellStatus = { "未安装 Rootfs" },
-            formatModeBadge = { "作品" },
+            formatModeBadge = { "Freehand" },
         )
         assertEquals("SSH · PC", fallbackHostLabel)
 
         val localLabel = formatWorkspaceStatusLabel(
-            workspace = remoteBook.copy(remoteEnabled = false, bookMode = false),
+            workspace = remoteFreehand.copy(remoteEnabled = false, freehand = false),
             remoteHost = "192.168.1.9",
             formatRemoteBadge = { "SSH · $it" },
             formatShellStatus = { "未安装 Rootfs" },
-            formatModeBadge = { "作品" },
+            formatModeBadge = { "Freehand" },
         )
         assertEquals("未安装 Rootfs", localLabel)
     }
@@ -511,10 +463,7 @@ class RemoteWorkspaceInteractionReproTest {
         override suspend fun setShellCompatibilityMode(id: String, enabled: Boolean, updatedAt: Long) = update(id, updatedAt) { it.copy(shellCompatibilityMode = enabled) }
         override suspend fun setFirstMessageFileSnapshot(id: String, enabled: Boolean, updatedAt: Long) = update(id, updatedAt) { it.copy(firstMessageFileSnapshot = enabled) }
         override suspend fun setFirstMessageFileSnapshotDepth(id: String, depth: Int, updatedAt: Long) = update(id, updatedAt) { it.copy(firstMessageFileSnapshotDepth = depth) }
-        override suspend fun setBookMode(id: String, enabled: Boolean, updatedAt: Long) = update(id, updatedAt) { it.copy(bookMode = enabled) }
-        override suspend fun setBookPromptLanguage(id: String, language: String, updatedAt: Long) = update(id, updatedAt) { it.copy(bookPromptLanguage = language) }
         override suspend fun setRemoteEnabled(id: String, enabled: Boolean, updatedAt: Long) = update(id, updatedAt) { it.copy(remoteEnabled = enabled) }
-        override suspend fun setHarnessMinimal(id: String, enabled: Boolean, updatedAt: Long) = update(id, updatedAt) { it.copy(harnessMinimal = enabled) }
         override suspend fun setFreehand(id: String, enabled: Boolean, updatedAt: Long) = update(id, updatedAt) { it.copy(freehand = enabled) }
         override suspend fun setCodemodeMode(id: String, mode: String, updatedAt: Long) = update(id, updatedAt) { it.copy(codemodeMode = mode) }
         override suspend fun setCodemodeApproval(id: String, approval: String, updatedAt: Long) = update(id, updatedAt) { it.copy(codemodeApproval = approval) }

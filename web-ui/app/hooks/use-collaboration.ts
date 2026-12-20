@@ -19,6 +19,7 @@ export interface CollaborationConfig {
   autoContinue: boolean;
   enabledSpecialistIds: string[] | null;
   instructions: string;
+  overrideFields?: string[] | null;
 }
 
 export interface CollaborationState {
@@ -38,6 +39,7 @@ export interface CollaborationState {
 interface SpecialistPreview {
   key: string;
   available: string[];
+  roleTools?: Record<string, string[]>;
   count: number;
   unavailable: Record<string, string>;
   problems: Record<string, string>;
@@ -92,6 +94,13 @@ interface GenericSubagentDefaults {
 }
 
 export interface SubagentState {
+  sources?: {
+    id: string;
+    name: string;
+    available: boolean;
+    tools: string[];
+    recipients: { id: string; key: string; name: string; selected: boolean; override?: boolean | null }[];
+  }[];
   defaults?: GenericSubagentDefaults;
   specialistsEnabled?: boolean;
   revision: string;
@@ -103,6 +112,7 @@ export interface SubagentState {
 }
 
 export type SubagentEdit =
+  | { action: "source"; source: string; recipient: string; value: boolean | null }
   | { action: "defaults"; defaults: GenericSubagentDefaults }
   | { action: "enabled" | "generic"; value: boolean | null };
 

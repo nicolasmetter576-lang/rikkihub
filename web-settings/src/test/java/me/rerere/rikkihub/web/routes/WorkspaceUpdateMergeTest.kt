@@ -211,7 +211,7 @@ class WorkspaceUpdateMergeTest {
     }
 
     @Test
-    fun toolEnablementAcceptsAllSevenStableIds() {
+    fun toolEnablementAcceptsCurrentSettingsAlongsideLegacyKeys() {
         val patch = parseWorkspaceUpdate(
             buildJsonObject {
                 putJsonObject("toolEnablement") {
@@ -225,7 +225,27 @@ class WorkspaceUpdateMergeTest {
                 }
             }
         )
-        assertEquals(7, patch.toolEnablement.size)
+        assertEquals(6, patch.toolEnablement.size)
+        assertFalse("str_replace_editor" in patch.toolEnablement)
+        assertEquals(false, patch.toolEnablement["workspace_read_file"])
+    }
+
+    @Test
+    fun oldEditorOnlyAndMixedFormsMapPerActionWithoutOverwritingSpecificChoices() {
+        fun patch(values: String) = parseWorkspaceUpdate(kotlinx.serialization.json.Json.parseToJsonElement(values) as kotlinx.serialization.json.JsonObject)
+        val only = patch("""{"toolEnablement":{"str_replace_editor":false},"toolApprovals":{"str_replace_editor":true}}""")
+        val actions = setOf("workspace_read_file", "workspace_write_file", "workspace_edit_file")
+        assertEquals(actions.associateWith { false }, only.toolEnablement)
+        assertEquals(actions.associateWith { true }, only.toolApprovals)
+        val mixed = patch("""{"mode":"harness_minimal",
+            "toolEnablement":{"extra":{"state":1},"str_replace_editor":true,"workspace_edit_file":false,"bash":false},
+            "toolApprovals":{"extra":0,"str_replace_editor":false,"workspace_edit_file":true,"bash":true}}""")
+        assertEquals(mapOf("workspace_read_file" to true, "workspace_write_file" to true,
+            "workspace_edit_file" to false, "workspace_shell" to false), mixed.toolEnablement)
+        assertEquals(mapOf("workspace_read_file" to false, "workspace_write_file" to false,
+            "workspace_edit_file" to true, "workspace_shell" to true), mixed.toolApprovals)
+        val current = patch("""{"toolEnablement":{"bash":false}}""")
+        assertEquals(mapOf("bash" to false), current.toolEnablement)
     }
 
     @Test

@@ -15,8 +15,6 @@ import me.rerere.ai.ui.ToolApprovalState
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.metadataAs
 import me.rerere.ai.ui.toMetadata
-import me.rerere.rikkihub.data.ai.tools.BookPromptLanguage
-import me.rerere.rikkihub.data.ai.tools.BookToolPrompts
 import me.rerere.rikkihub.data.ai.tools.BuiltinToolIds
 import me.rerere.rikkihub.data.db.entity.CodemodeApprovalPolicy
 import me.rerere.rikkihub.data.db.entity.CodemodeMode
@@ -187,30 +185,6 @@ class CodemodeAuditRegressionTest {
         assertFalse("Should not fail with APPROVAL_REQUIRED: $text", text.contains("APPROVAL_REQUIRED"))
     }
 
-    @Test
-    fun `Book ONLY prompt includes codemode tool line instead of claiming no tools available`() {
-        val caps = WorkspaceRequestCapabilities(
-            workspaceId = "ws-book",
-            workspaceName = "MyNovel",
-            harnessMinimal = false,
-            promptLanguage = BookPromptLanguage.ZH,
-            availableToolNames = mapOf(BuiltinToolIds.CODEMODE to "codemode"),
-            codemodeMode = CodemodeMode.ONLY,
-            codemodeWireName = "codemode",
-            instructionsCwd = null,
-            instructionsEligible = true,
-            exposedTargets = emptySet(),
-            policyEpoch = 1L,
-            viewFingerprint = "fp",
-        )
-        val zhBlock = BookToolPrompts.availableTools(BookPromptLanguage.ZH, caps)
-        assertTrue("Expected codemode line in ZH book prompt: $zhBlock", zhBlock.contains("`codemode`"))
-        assertFalse("Must not say no tools available: $zhBlock", zhBlock.contains("没有可用的工具"))
-
-        val enBlock = BookToolPrompts.availableTools(BookPromptLanguage.EN, caps)
-        assertTrue("Expected codemode line in EN book prompt: $enBlock", enBlock.contains("`codemode`"))
-        assertFalse("Must not say unavailable: $enBlock", enBlock.contains("unavailable"))
-    }
 
     @Test
     fun codemodeRechecksTheMcpGenerationEvenWhenTheNameIsStatic() {

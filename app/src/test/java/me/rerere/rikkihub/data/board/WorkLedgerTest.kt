@@ -18,6 +18,21 @@ class WorkLedgerTest {
         status = status, resultId = if (status == WorkStatus.COMPLETED) "result-$id" else null,
     )
 
+    @Test fun aToolNamedReviewMustNeverBeDecodedAsARecoveryDecision() {
+        val normal = WorkOperation("r", "2:m:1:call", 2, "REVIEW", "hash", "main", WorkStage.PROCESSED, 1)
+        val old = WorkOperation("r", "2:m:2:call", 2, "coordinate", "hash", "main", WorkStage.UNKNOWN, 2)
+        val unknown = task("r", status = WorkStatus.UNKNOWN).copy(attempt = 3)
+        assertEquals(listOf(old), unknown.unresolvedOperations(listOf(normal, old)))
+        assertEquals(WorkDiagnosis.Fact.OPERATION, unknown.diagnose(emptyList(), listOf(normal, old))!!.fact)
+        assertTrue(unknown.copy(status = WorkStatus.FAILED).unresolvedOperations(listOf(normal, old)).isEmpty())
+    }
+
+    @Test fun aQuestionCannotBeLostByWakingTheTask() {
+        val sleeping = task("child", "parent", WorkStatus.SLEEPING)
+        assertTrue(WorkAction.WAKE in sleeping.actions(false))
+        assertFalse(WorkAction.WAKE in sleeping.copy(questionId = "question").actions(false))
+    }
+
     @Test fun diagnosisUsesOnlyCurrentIncomingReceiptsAndNeverTreatsAnUnknownSendAsUnsent() {
         val receiver = task("receiver", status = WorkStatus.FAILED).copy(attempt = 3, error = "尚未送达。HTTP 403")
         val unsent = WorkDelivery("new", "writer", receiver.id, WorkKind.RESULT, "v", 2L, 0L, true,

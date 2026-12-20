@@ -2,7 +2,6 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import api, { ApiError } from "../app/services/api";
-import { bookApi } from "../app/overlay/lib/book";
 import {
   conversionSpaceNeeded,
   groupPushbackItems,
@@ -113,7 +112,7 @@ test("remoteHostBadgeText: formats badge only when remoteEnabled", () => {
   assert.equal(remoteHostBadgeText({ remoteEnabled: true, remote: null }), "SSH");
 });
 
-test("workspaceApi remote endpoints and bookApi initialize endpoints call expected routes", async () => {
+test("workspaceApi remote endpoints call expected routes", async () => {
   const probePayload = {
     host: "10.0.2.2",
     port: 2222,
@@ -129,13 +128,11 @@ test("workspaceApi remote endpoints and bookApi initialize endpoints call expect
   };
 
   const postCalls = await captureApi("post", async () => {
-    await workspaceApi.create("RemoteNovel", "book", "zh", upsertPayload);
+    await workspaceApi.create("RemoteNovel", "normal", upsertPayload);
     await workspaceApi.testRemote(probePayload);
     await workspaceApi.browseRemote({ ...probePayload, browsePath: "/novel/ch" });
     await workspaceApi.testWorkspaceRemote("ws-1", probePayload);
     await workspaceApi.browseWorkspaceRemote("ws-1", { ...probePayload, browsePath: "/novel" });
-    await bookApi.initialize("ws-1");
-    await bookApi.initializeMissing("ws-1");
   });
 
   assert.deepEqual(
@@ -146,8 +143,6 @@ test("workspaceApi remote endpoints and bookApi initialize endpoints call expect
       "workspaces/remote/browse",
       "workspaces/ws-1/remote/test",
       "workspaces/ws-1/remote/browse",
-      "workspaces/ws-1/book/initialize",
-      "workspaces/ws-1/book/initialize-missing",
     ],
   );
   assert.deepEqual((postCalls[0].body as Record<string, unknown>).remote, upsertPayload);
@@ -172,11 +167,10 @@ test("workspaceApi remote endpoints and bookApi initialize endpoints call expect
   );
 });
 
-test("workspaceFileBrowserKey: changes on remoteEnabled, bookMode, or remote endpoint changes and stays stable otherwise", () => {
+test("workspaceFileBrowserKey: changes on remoteEnabled, or remote endpoint changes and stays stable otherwise", () => {
   const base = {
     id: "ws-1",
     remoteEnabled: true,
-    bookMode: false,
     remote: {
       host: "192.168.1.9",
       port: 22,
@@ -188,22 +182,16 @@ test("workspaceFileBrowserKey: changes on remoteEnabled, bookMode, or remote end
   };
   const k0 = workspaceFileBrowserKey(base);
   assert.equal(k0, workspaceFileBrowserKey({ ...base, remote: { ...base.remote, host: " 192.168.1.9 " } }));
-  assert.notEqual(k0, workspaceFileBrowserKey({ ...base, bookMode: true }));
   assert.notEqual(k0, workspaceFileBrowserKey({ ...base, remoteEnabled: false }));
   assert.notEqual(k0, workspaceFileBrowserKey({ ...base, remote: { ...base.remote, remotePath: "/other" } }));
   assert.notEqual(k0, workspaceFileBrowserKey({ ...base, remote: { ...base.remote, port: 2222 } }));
   assert.notEqual(k0, workspaceFileBrowserKey({ ...base, remote: { ...base.remote, username: "bob" } }));
 });
 
-test("workspace remote and book init locale keys exist in both zh-CN and en-US", () => {
+test("workspace remote locale keys exist in both zh-CN and en-US", () => {
   assert.deepEqual(Object.keys(zhWorkspace.remote).sort(), Object.keys(enWorkspace.remote).sort());
   assert.ok(zhWorkspace.files.topology_changed_readonly);
   assert.ok(enWorkspace.files.topology_changed_readonly);
-  assert.deepEqual(
-    ["uninitialized_title", "uninitialized_desc", "initialize_btn", "missing_files_banner", "initialize_missing_btn"]
-      .filter((key) => key in zhWorkspace.book && key in enWorkspace.book),
-    ["uninitialized_title", "uninitialized_desc", "initialize_btn", "missing_files_banner", "initialize_missing_btn"],
-  );
 });
 
 test("workspaceApi convert-local, pushback and reconnect call the expected routes and bodies", async () => {

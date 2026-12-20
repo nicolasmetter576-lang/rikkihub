@@ -27,6 +27,7 @@ import me.rerere.ai.ui.WorkspaceToolIdentity
 import me.rerere.ai.ui.WorkspaceToolMode
 import me.rerere.rikkihub.data.ai.FakeContext
 import me.rerere.rikkihub.data.ai.testChatModel
+import me.rerere.rikkihub.data.ai.testProviderSetting
 import me.rerere.rikkihub.data.ai.tools.BuiltinToolIds
 import me.rerere.rikkihub.data.ai.tools.ChatToolFactory
 import me.rerere.rikkihub.data.ai.tools.SpecialistCapability
@@ -133,7 +134,7 @@ class FreehandModeStorageAndCompatTest {
     )
 
     @Test
-    fun `all twelve directed transitions preserve stored settings and restore their effects`() = runBlocking {
+    fun `both transitions preserve stored settings and restore their effects`() = runBlocking {
         for (from in WorkspaceMode.entries) for (to in WorkspaceMode.entries - from) {
             for (script in listOf(CodemodeMode.HYBRID, CodemodeMode.ONLY)) {
                 val id = "${from.id}-${to.id}-${script.id}"
@@ -148,7 +149,6 @@ class FreehandModeStorageAndCompatTest {
                     val saved = dao.getById(id)!!
                     assertEquals(id, original.withMode(target), saved.copy(updatedAt = original.updatedAt))
                     assertEquals(id, target, saved.mode)
-                    assertFalse(id, saved.hasConflictingModeFlags)
                     if (target == WorkspaceMode.FREEHAND) {
                         assertEquals(id, CodemodeMode.OFF, saved.effectiveCodemodeMode)
                         assertTrue(id, repo.executionMountTargets(id).isEmpty())
@@ -163,47 +163,15 @@ class FreehandModeStorageAndCompatTest {
     }
 
     @Test
-    fun `creation keeps runtime choice and starts with no shared mounts and book toggles preserve other modes`() = runBlocking {
+    fun `creation keeps runtime choice and starts with no shared mounts`() = runBlocking {
         val local = repo.create("Local", WorkspaceMode.FREEHAND, linuxRuntimeIdOverride = WorkspaceRuntimeIds.SHARED)
         assertTrue(local.isSharedRuntime)
         assertFalse(local.exposeUpload || local.exposeSkills || local.exposeToolOutputs)
         val remote = repo.create("SSH", WorkspaceMode.FREEHAND, remoteEnabled = true, linuxRuntimeIdOverride = WorkspaceRuntimeIds.SHARED)
         assertNull(remote.linuxRuntimeId)
-        repo.setBookMode(local.id, false)
         assertEquals(WorkspaceMode.FREEHAND, dao.getById(local.id)!!.mode)
-        repo.setBookMode(local.id, true)
-        val book = dao.getById(local.id)!!
-        assertTrue(book.bookMode)
-        assertFalse(book.harnessMinimal || book.freehand)
     }
 
-    @Test
-    fun `corrupt mode bits disable all tools until explicit repair and invalid writes never publish`() = runBlocking {
-        for ((index, bad) in listOf(
-            row.copy(bookMode = true), row.copy(harnessMinimal = true), row.copy(bookMode = true, harnessMinimal = true),
-            row.copy(freehand = false, bookMode = true, harnessMinimal = true),
-        ).withIndex()) {
-            val corrupt = bad.copy(id = "bad$index")
-            assertTrue(corrupt.hasConflictingModeFlags)
-            assertEquals(if (bad.harnessMinimal) WorkspaceMode.HARNESS_MINIMAL else WorkspaceMode.BOOK, corrupt.mode)
-            assertTrue(corrupt.exposedMountTargets().isEmpty())
-            assertTrue(enabledWorkspaceToolIds(corrupt).isEmpty())
-            val slice = createWorkspaceToolSnapshot(corrupt, null, loadWorkspace = { corrupt })
-            assertTrue(slice.tools.isEmpty() && slice.codemodeNestedTools.isEmpty())
-            dao.insert(corrupt)
-            repo.setMode(corrupt.id, WorkspaceMode.FREEHAND)
-            val repaired = dao.getById(corrupt.id)!!
-            assertFalse(repaired.hasConflictingModeFlags)
-            assertEquals(setOf(bash), declaredWorkspaceToolIds(repaired))
-            val epochs = repo.runtimeGate.currentEpochs(corrupt.id)
-            val refused = runCatching { repo.applyConfigPatch(corrupt.id) { it.copy(bookMode = true, name = "partial") } }
-            assertEquals("Conflicting workspace mode flags", refused.exceptionOrNull()?.message)
-            val refusedDao = runCatching { dao.updateInTransaction(corrupt.id) { it.copy(harnessMinimal = true) } }
-            assertEquals("Conflicting workspace mode flags", refusedDao.exceptionOrNull()?.message)
-            assertEquals(repaired, dao.getById(corrupt.id))
-            assertEquals(epochs, repo.runtimeGate.currentEpochs(corrupt.id))
-        }
-    }
 
     @Test
     fun `both command switches and every approval combination including SSH defaults`() {
@@ -273,7 +241,7 @@ class FreehandModeStorageAndCompatTest {
             assertEquals("EPOCH_REVOKED", judge.resolve(pending(issued), "m").reason)
         }
         val beforeSwitch = workspaceToolIdentity(row, bash, WorkspaceGateToolRunner(gate))
-        repo.setMode(row.id, WorkspaceMode.HARNESS_MINIMAL)
+        repo.setMode(row.id, WorkspaceMode.NORMAL)
         repo.setMode(row.id, WorkspaceMode.FREEHAND)
         val judge = buildWorkspacePendingToolJudge(dao.getById(row.id), emptyMap(), runtimeGate = gate)
         assertEquals("EPOCH_REVOKED", judge.resolve(pending(beforeSwitch), "m").reason)
@@ -294,7 +262,9 @@ class FreehandModeStorageAndCompatTest {
         assertTrue(slice.codemodeNestedTools.isEmpty())
         assertEquals("", slice.capabilities.reminderPrompt)
         assertEquals(mapOf(bash to "run_it"), slice.capabilities.availableToolNames)
-        assertTrue(slice.wirePolicy.forbiddenWireNames.containsAll(listOf(shell, "subagent", "str_replace_editor", "codemode")))
+        assertTrue(slice.wirePolicy.forbiddenWireNames.containsAll(listOf(
+            shell, "subagent", "workspace_read_file", "workspace_list_files", "workspace_search", "codemode",
+        )))
         val tool = slice.tools.single()
         val identity = tool.workspaceIdentity!!
         assertEquals("freehand", identity.mode)
@@ -311,15 +281,11 @@ class FreehandModeStorageAndCompatTest {
             requireWorkspaceToolAdmissible(identity.copy(implementationId = bash), ws)
         }
         tool.execute(JsonNull)
-        val minimal = row.withMode(WorkspaceMode.HARNESS_MINIMAL).copy(codemodeMode = "off")
-        Tool(name = bash, description = "", execute = { emptyList() }).withWorkspaceExecutionGuard(
-            workspaceToolIdentity(minimal, bash), { minimal }, runner, WorkspaceToolCaller.PARENT,
-        ).execute(JsonNull)
-        assertEquals(listOf(true, false), admissions)
+        assertEquals(listOf(true), admissions)
     }
 
     @Test
-    fun `disabled command names and aliases cannot reopen Bash and child snapshots forbid it`() {
+    fun `child snapshots keep the one allowed command and reject disabled names and aliases`() {
         val overrides = mapOf(bash to ToolOverride("run"), shell to ToolOverride("legacy_command"))
         for (name in listOf(bash, "run", shell, "legacy_command")) {
             val slice = createWorkspaceToolSnapshot(
@@ -327,12 +293,15 @@ class FreehandModeStorageAndCompatTest {
             )
             assertTrue(name, slice.tools.isEmpty())
             assertTrue(name, slice.wirePolicy.forbiddenWireNames.containsAll(listOf(bash, "run")))
+            assertTrue(name, slice.forSubagent(null).tools.isEmpty())
         }
         val child = createWorkspaceToolSnapshot(
             row, null, loadWorkspace = { row }, overrides = overrides, caller = WorkspaceToolCaller.SUBAGENT_CHILD,
         )
-        assertTrue(child.tools.isEmpty())
-        assertTrue(child.wirePolicy.forbiddenWireNames.containsAll(listOf(bash, "run")))
+        assertEquals("run", child.tools.single().name)
+        assertEquals(bash, child.tools.single().workspaceIdentity?.stableId)
+        assertEquals("run", child.wirePolicy.freehandCommandName)
+        assertFalse("run" in child.wirePolicy.forbiddenWireNames)
     }
 
     @Test
@@ -369,9 +338,9 @@ class FreehandModeStorageAndCompatTest {
     fun `pending reconciliation distinguishes alias implementation workspace and interrupted calls`() {
         val alias = "run"
         val overrides = mapOf(bash to ToolOverride(name = alias))
-        val minimal = row.withMode(WorkspaceMode.HARNESS_MINIMAL).copy(codemodeMode = "off")
+        val standard = row.withMode(WorkspaceMode.NORMAL).copy(codemodeMode = "off")
         val current = workspaceToolIdentity(row, bash)
-        val old = workspaceToolIdentity(minimal, bash)
+        val old = current.copy(mode = "harness_minimal", implementationId = "bash")
         val judge = buildWorkspacePendingToolJudge(row, overrides)
         val valid = pending(current, alias)
         assertEquals(WorkspacePendingToolStatus.READY, judge.resolve(valid, "m").status)
@@ -381,7 +350,7 @@ class FreehandModeStorageAndCompatTest {
         for (bad in listOf(old, current.copy(workspaceId = "other"), current.copy(implementationId = bash))) {
             assertEquals(WorkspacePendingToolStatus.UNAVAILABLE, judge.resolve(pending(bad, alias), "m").status)
         }
-        assertEquals(WorkspacePendingToolStatus.UNAVAILABLE, buildWorkspacePendingToolJudge(minimal, overrides)
+        assertEquals(WorkspacePendingToolStatus.UNAVAILABLE, buildWorkspacePendingToolJudge(standard, overrides)
             .resolve(valid, "m").status)
         val done = valid.copy(output = listOf(UIMessagePart.Text("done")))
         val message = UIMessage(role = MessageRole.ASSISTANT, parts = listOf(
@@ -400,30 +369,45 @@ class FreehandModeStorageAndCompatTest {
     }
 
     @Test
-    fun `main API gets Bash while steward specialists and CLI file readers receive no file access`() = runBlocking {
+    fun `API and workers share Bash without exposing standard file readers and text models can still reply`() = runBlocking {
         dao.insert(row)
+        val manager = WorkspaceManager(tmp.root)
+        manager.ensureWorkspace(row.root)
+        for (name in listOf("sh", "bash")) {
+            File(manager.linuxDir(row.root), "bin/$name").apply {
+                parentFile!!.mkdirs()
+                writeText("fixture")
+                setExecutable(true)
+            }
+        }
+        val model = testChatModel()
         val assistant = Assistant(
+            chatModelId = model.id,
             workspaceId = Uuid.parse(row.id), enableMemory = false, enableWebSearch = false,
             collaboration = CollaborationConfig(mode = CollaborationMode.TRINE),
         )
-        settings.update { it.copy(assistants = it.assistants + assistant) }
+        settings.update { it.copy(assistants = it.assistants + assistant, providers = it.providers + testProviderSetting(model)) }
         val live = withTimeout(5_000) { settings.settingsFlow.first { value -> value.assistants.any { it.id == assistant.id } } }
         val factory = ChatToolFactory(
             unusedService(), unusedService(), unusedService(), unusedService(),
             SkillManager(tmp.root, { tmp.root }, {}), repo, FakeContext(tmp.root), settings,
-            unusedService(), unusedService(), unusedService(),
+            unusedService(), unusedService(),
         )
         val chat = Conversation(assistantId = assistant.id, messageNodes = emptyList())
-        val snapshot = factory.createSnapshot(live, assistant, testChatModel(), conversation = chat, readOnly = true)
+        val snapshot = factory.createSnapshot(live, assistant, model, conversation = chat, readOnly = true)
         assertEquals(listOf(bash), snapshot.tools.map { it.name })
         assertEquals(WorkspaceToolMode.FREEHAND, snapshot.bindings.getValue(bash).workspaceIdentity?.mode)
         val route = CompanionRoute(chat, assistant, null, emptyList(), live)
-        factory.specialists.withCompanionTools(route, { true }) { assertTrue(it.isEmpty()) }
+        factory.specialists.withCompanionTools(route, { true }) { assertEquals(listOf(bash), it.map(Tool::name)) }
+        assertTrue(factory.createSnapshot(live, assistant, model.copy(abilities = emptyList()),
+            conversation = chat, readOnly = true).tools.isEmpty())
         val preset = WorkspaceSubagentPreset(capabilities = SpecialistCapability.entries.toSet())
-        assertTrue(row.specialistTools(preset, true)!!.isEmpty())
-        assertNull(row.previewControlledSubagentTools(preset, true))
+        assertEquals(setOf(bash), row.specialistTools(preset))
+        assertEquals(setOf(bash), row.previewControlledSubagentTools(preset))
         val slice = createWorkspaceToolSnapshot(row, null, loadWorkspace = { row })
-        assertTrue(slice.forSubagent(preset).tools.isEmpty())
+        assertEquals(listOf(bash), slice.forSubagent(preset).tools.map(Tool::name))
+        assertEquals(listOf(bash), slice.forSubagent(preset, independent = true).tools.map(Tool::name))
+        assertTrue(slice.forSubagent(preset, allowWrites = false).tools.isEmpty())
         assertFalse(WorkFiles.allowsRead(slice.tools, row.id, emptySet()))
         val cli = chat.copy(cliSession = ConversationCliSession(CliAgent.AGY))
         val profiles = AgyProfileStore(tmp.root)

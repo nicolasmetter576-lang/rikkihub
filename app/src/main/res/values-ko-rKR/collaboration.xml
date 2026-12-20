@@ -59,7 +59,7 @@
     <string name="collab_material">자료 보내기</string>
     <string name="collab_material_tag">자료</string>
     <string name="collab_contains_images">이미지 포함</string>
-    <string name="collab_material_hint">기본 채팅에 보내지 않습니다. 텍스트 512 KB, 이미지 최대 8장(총 20 MB).</string>
+    <string name="collab_material_hint">기본 채팅에 보내지 않습니다. 받을 수 있는 자료는 상대 모델의 컨텍스트와 이미지 지원에 따라 달라집니다.</string>
     <string name="collab_local">기기 파일</string>
     <string name="collab_workspace">작업 공간</string>
     <string name="collab_no_files">빈 폴더입니다</string>
@@ -81,4 +81,8 @@
     <string name="collab_inbox_collapse">접기</string>
     <string name="collab_remove_confirm">이 요청과 첨부 파일 사본을 삭제할까요?</string>
     <string name="collab_remove_continue">이 원본과 첨부 파일 사본을 삭제할까요? 삭제 후 다음 자료부터 순서대로 처리합니다.</string>
+    <string name="collab_edit_conflict">다른 곳에서 이 설정을 변경했습니다. 초안은 그대로 있으니 변경 내용을 비교하세요.</string>
+    <string name="collab_use_latest">현재 값 사용</string>
+    <string name="collab_use_draft">내 초안 저장</string>
+    <string name="collab_current_value">현재 값</string>
 </resources>

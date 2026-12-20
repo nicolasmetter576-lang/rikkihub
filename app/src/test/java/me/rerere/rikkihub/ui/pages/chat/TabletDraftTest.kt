@@ -8,7 +8,13 @@ import kotlin.uuid.Uuid
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
+import me.rerere.ai.core.MessageRole
+import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkihub.data.model.Conversation
+import me.rerere.rikkihub.data.model.MessageNode
+import me.rerere.rikkihub.service.applyEditedMessageNodes
+import me.rerere.rikkihub.utils.JsonInstant
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.cli.CliInput
 import me.rerere.rikkihub.data.model.CollaborationMode
@@ -21,6 +27,86 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class TabletDraftTest {
+    @Test fun differentVersionsRestoreTheirOwnInputsAndQueuesIgnoreNormalStreamAppends() = runBlocking {
+        val node = MessageNode(messages = listOf(UIMessage.user("first"), UIMessage.user("second")))
+        val a = Conversation(assistantId = Uuid.random(), messageNodes = listOf(node))
+        val b = a.copy(messageNodes = listOf(node.copy(selectIndex = 1)))
+        val draft = ChatDraft(this, a.draftOwner)
+        draft.main.setMessageText("hello")
+        draft.main.textContent.edit { selection = TextRange(4, 1) }
+        val original = draft.main
+        val queued = QueuedMessage(parts = original.getContents(), expectedBranch = a.selectedBranch)
+        assertFalse(queued.matchesBranch(b))
+        assertTrue(queued.matchesBranch(a.copy(messageNodes = listOf(node.copy(messages = node.messages.take(1))))))
+        draft.select(b)
+        assertTrue(draft.main.isEmpty())
+        draft.main.setMessageText("other")
+        val other = draft.main
+        val reply = UIMessage(role = MessageRole.ASSISTANT, parts = listOf(UIMessagePart.Text("answer")))
+        val appended = b.updateStreamReply(b.messageNodes, reply)
+        val refreshed = appended.updateStreamReply(b.messageNodes, reply.copy(parts = listOf(UIMessagePart.Text("answer 2"))))
+        draft.select(refreshed)
+        assertSame(other, draft.main)
+        assertFalse(queued.matchesBranch(refreshed))
+        assertTrue(queued.matchesBranch(a.updateStreamReply(a.messageNodes, reply)))
+        assertNotEquals(b.selectedBranch, b.copy(messageNodes = listOf(node.copy(
+            selectIndex = 1, messages = listOf(node.messages.first(), UIMessage.user("replacement")),
+        ))).selectedBranch)
+        draft.select(a)
+        assertSame(original, draft.main)
+        assertEquals(TextRange(4, 1), draft.main.textContent.selection)
+        original.clearInput()
+        draft.select(b)
+        assertEquals("other", draft.main.textContent.text.toString())
+    }
+
+    @Test fun preBranchDraftFollowsTheVersionBeingEditedAndDoesNotLeakToTheCurrentSibling() = runBlocking {
+        val node = MessageNode(messages = listOf(UIMessage.user("first"), UIMessage.user("second")))
+        val a = Conversation(assistantId = Uuid.random(), messageNodes = listOf(node))
+        val b = a.copy(messageNodes = listOf(node.copy(selectIndex = 1)))
+        val old = ChatDraft(this, a.draftOwner.chat)
+        old.main.setMessageText("main")
+        old.ordinaryEdit.editingMessage = node.messages.last().id
+        old.ordinaryEdit.setMessageText("edited")
+        val legacy = JsonInstant.encodeToString(requireNotNull(old.snapshot(null)))
+        val restored = ChatDraft(this, a.draftOwner.chat)
+        restored.restore(JsonInstant.decodeFromString<ChatDraft.Saved>(legacy))
+        restored.select(a)
+        assertTrue(restored.activeInput.isEmpty())
+        restored.select(b)
+        assertEquals("edited", restored.activeInput.textContent.text.toString())
+        restored.activeInput.clearInput()
+        assertEquals("main", restored.activeInput.textContent.text.toString())
+        restored.select(a)
+        assertTrue(restored.main.isEmpty())
+    }
+
+    @Test fun onlyTheNewVersionCreatedByTheSubmittedEditReturnsToTheUnsentMainDraft() = runBlocking {
+        val original = UIMessage.user("old")
+        val node = MessageNode(messages = listOf(original, UIMessage.user("sibling")))
+        val a = Conversation(assistantId = Uuid.random(), messageNodes = listOf(node))
+        val sibling = a.copy(messageNodes = listOf(node.copy(selectIndex = 1)))
+        val draft = ChatDraft(this, a.draftOwner)
+        draft.main.setMessageText("next")
+        val pending = draft.main
+        val editor = draft.ordinaryEdit
+        editor.editingMessage = original.id
+        editor.setMessageText("replacement")
+        draft.followEdit(a, sibling, original.id)
+        assertEquals(a.draftOwner, draft.owner)
+        val (nodes, applied) = applyEditedMessageNodes(a.messageNodes, original.id, editor.getContents(), isCli = false)
+        assertTrue(applied)
+        val committed = a.copy(messageNodes = nodes)
+        draft.followEdit(a, committed, original.id)
+        editor.clearInput()
+        assertEquals(committed.draftOwner, draft.owner)
+        assertSame(pending, draft.activeInput)
+        draft.select(sibling)
+        assertTrue(draft.activeInput.isEmpty())
+        draft.select(committed)
+        assertEquals("next", draft.main.textContent.text.toString())
+    }
+
     @Test fun agyHistoryEditorKeepsTheOriginalDraftAndOnlyExposesVisibleText() = runBlocking {
         val owner = ChatDraft.Owner(Uuid.random(), Uuid.random(), 7)
         val draft = ChatDraft(this, owner)

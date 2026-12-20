@@ -109,8 +109,11 @@ class LocalWorkspaceBackend(
         manager.rootfsFileSize(root, path, bindMounts(mounts), mounts.filesScope, mounts.allowSystemRootfs)
     override fun exportRootfsFile(root: String, path: String, outputStream: OutputStream, mounts: WorkspaceMountSelection) =
         manager.exportRootfsFile(root, path, outputStream, bindMounts(mounts), mounts.filesScope, mounts.allowSystemRootfs)
-    override fun openRootfsFileBounded(root: String, path: String, maxBytes: Long, mounts: WorkspaceMountSelection) =
-        manager.openRootfsFileBounded(root, path, maxBytes, bindMounts(mounts), mounts.filesScope, mounts.allowSystemRootfs)
+    override fun <T> readRootfsFileBounded(
+        root: String, path: String, maxBytes: Long, mounts: WorkspaceMountSelection, read: (InputStream) -> T,
+    ): T = manager.openRootfsFileBounded(
+        root, path, maxBytes, bindMounts(mounts), mounts.filesScope, mounts.allowSystemRootfs,
+    ).use(read)
     override fun rootfsStat(root: String, path: String, mounts: WorkspaceMountSelection) =
         manager.rootfsStat(root, path, bindMounts(mounts), mounts.filesScope, mounts.allowSystemRootfs)
     override fun resolveRootfsFile(root: String, path: String, mounts: WorkspaceMountSelection) =

@@ -5,11 +5,6 @@ import me.rerere.rikkihub.data.freehand.FreehandTranscriptStore
 import me.rerere.rikkihub.data.repository.NoteRepository
 import android.content.Context
 import android.os.Environment
-import me.rerere.rikkihub.data.book.BookReplacer
-import me.rerere.rikkihub.data.book.BookStore
-import me.rerere.rikkihub.data.book.history.BookHistory
-import me.rerere.rikkihub.data.book.history.BookHistoryActions
-import me.rerere.rikkihub.data.book.transfer.BookImporter
 import me.rerere.rikkihub.data.character.imageBytesToPng
 import me.rerere.rikkihub.data.files.FileFolders
 import me.rerere.rikkihub.data.files.FileManagerFolder
@@ -54,7 +49,6 @@ import me.rerere.workspace.WorkspaceUrlHandoff
 import me.rerere.workspace.ssh.RoutingWorkspaceBackend
 import me.rerere.workspace.ssh.SshConnectionPool
 import me.rerere.workspace.ssh.SshWorkspaceBackend
-import me.rerere.workspace.ssh.SyncedBookSshBackend
 import me.rerere.workspace.ssh.WorkspaceBackendKind
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.launchIn
@@ -229,28 +223,6 @@ val repositoryModule = module {
         )
     }
 
-    single {
-        val synced = SyncedBookSshBackend(
-            localBackend = get(),
-            sshBackend = get(),
-            pool = get(),
-        )
-        val workspaceDao = get<me.rerere.rikkihub.data.db.dao.WorkspaceDAO>()
-        val scope = get<AppScope>()
-        val history = get<BookHistory>()
-        synced.onRemotePulled = { root ->
-            scope.launch(Dispatchers.IO) {
-                runCatching {
-                    val wsId = workspaceDao.getAll().firstOrNull { it.root == root }?.id
-                    if (wsId != null) history.scanBooks(setOf(wsId))
-                }
-            }
-        }
-        // 拉取要删掉或覆盖的手写稿：动手前按现在的内容留一版（只写进进程、还没存成对象的也补上）
-        synced.beforePullReplaces = history::beforeExternalWrite
-        synced
-    }
-
     single { me.rerere.workspace.ssh.SshFolderTransfer(pool = get(), sshBackend = get()) }
 
     single { ConcurrentHashMap<String, Pair<Long, WorkspaceBackendKind>>() }
@@ -262,7 +234,6 @@ val repositoryModule = module {
         val workspaceDao = get<me.rerere.rikkihub.data.db.dao.WorkspaceDAO>()
         fun kindOf(ws: me.rerere.rikkihub.data.db.entity.WorkspaceEntity): WorkspaceBackendKind = when {
             !ws.remoteEnabled -> WorkspaceBackendKind.LOCAL
-            ws.bookMode -> WorkspaceBackendKind.SSH_SYNCED_BOOK
             else -> WorkspaceBackendKind.SSH_DIRECT
         }
         workspaceDao.listFlow()
@@ -283,7 +254,6 @@ val repositoryModule = module {
         RoutingWorkspaceBackend(
             local = get(),
             ssh = get(),
-            syncedBook = get(),
             selector = { root ->
                 modeCache[root]?.second ?: runCatching {
                     runBlocking { workspaceDao.getAll().firstOrNull { it.root == root }?.let(::kindOf) }
@@ -306,19 +276,14 @@ val repositoryModule = module {
             dao = get(), manager = get(), settingsStore = get(),
             runtimeGate = get(), sessionInvalidation = get(),
             deviceDirectoryService = get(),
-            bookHistory = get(),
             prepareBuiltinSkillsMount = {
                 me.rerere.rikkihub.data.files.BuiltinSkills.workspaceMountSource(context)
             },
             onDeleted = { id ->
                 FreehandTranscriptStore.clear(context.noBackupFilesDir, workspaceId = id)
                 koin.get<me.rerere.rikkihub.data.workspace.WorkspaceLocalConversion>().forget(id)
-                get<BookStore>().forget(id)
-                get<BookReplacer>().forget(id)
-                get<BookHistory>().forget(id)
                 get<WorkspaceRemoteSecretStore>().deleteSecret(id)
             },
-            syncedBookBackend = get(),
             remoteConfigDao = get(),
             restoreGeneration = { me.rerere.rikkihub.data.sync.restoreGeneration(context.noBackupFilesDir) },
             directSsh = get(),
@@ -332,7 +297,6 @@ val repositoryModule = module {
             onBackendTopologyChanged = { ws ->
                 val nextKind = when {
                     !ws.remoteEnabled -> WorkspaceBackendKind.LOCAL
-                    ws.bookMode -> WorkspaceBackendKind.SSH_SYNCED_BOOK
                     else -> WorkspaceBackendKind.SSH_DIRECT
                 }
                 modeCache.compute(ws.root) { _, prev ->
@@ -342,8 +306,6 @@ val repositoryModule = module {
                 runtimeTopologyCache.compute(ws.root) { _, prev ->
                     if (prev != null && ws.updatedAt < prev.first) prev else ws.updatedAt to nextRuntimeId
                 }
-                // 绑定或解除电脑目录后书稿换了目录（镜像 / 手机本地稿），文件索引缓存按新目录重量
-                runCatching { get<BookStore>().forget(ws.id) }
             },
         )
     }
@@ -422,45 +384,12 @@ val repositoryModule = module {
     single { FileManagerPicks() }
 
     single {
-        BookStore(
-            repository = get(),
-            cacheDir = File(get<Context>().cacheDir, "book_index"),
-        )
-    }
-
-    single { BookImporter(store = get()) }
-
-    single {
-        BookReplacer(
-            store = get(),
-            undoDir = File(get<Context>().noBackupFilesDir, "book_undo"),
-            history = get(),
-            runtimeGate = get(),
-        )
-    }
-
-    // Started in RikkihubApp (write observer, book list, foreground scans).
-    single { BookHistory(scope = get<AppScope>(), monotonic = android.os.SystemClock::elapsedRealtime) }
-
-    single {
         me.rerere.rikkihub.data.lansync.LanSyncManager(
             context = get(),
             dao = get(),
             workspaceDao = get(),
             workspaceManager = get(),
-            bookHistory = get(),
             appScope = get<AppScope>(),
-        )
-    }
-
-    single { BookHistoryActions(store = get(), history = get()) }
-    single { me.rerere.rikkihub.data.book.history.TurnReviewActions(store = get(), history = get()) }
-    single {
-        me.rerere.rikkihub.data.book.history.BookBranchActions(
-            store = get(),
-            history = get(),
-            replacer = get(),
-            runtimeGate = get(),
         )
     }
 

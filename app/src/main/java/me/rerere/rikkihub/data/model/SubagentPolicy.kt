@@ -27,6 +27,22 @@ data class GenericSubagentDefaults(
         }
 }
 
+internal fun Assistant.workerSources(
+    recipient: String,
+    original: Set<SpecialistCapability>,
+    generic: GenericSubagentDefaults? = null,
+): Set<String> = buildSet {
+    fun include(source: String, inherited: Boolean) {
+        if (subagents.externalGrants[source]?.get(recipient) ?: inherited) add(source)
+    }
+    include("memory_read", SpecialistCapability.MEMORY_READ in original)
+    include("memory_write", SpecialistCapability.MEMORY_WRITE in original)
+    val external = SpecialistCapability.WEB_AND_EXTERNAL in original
+    include("search_web", external && generic?.webSearch != false)
+    include("scrape_web", external && generic?.webRead != false)
+    for (server in mcpServers) include("mcp:$server", external && generic?.externalRead != false)
+}
+
 @Serializable
 data class SubagentPolicy(
     val enabled: Boolean? = null,
@@ -39,6 +55,8 @@ data class SubagentPolicy(
     val followWorkspaceDefaults: Boolean = false,
     val genericToolEnabled: Boolean? = null,
     val specialistOverrides: Map<CollaborationMode, Boolean?> = emptyMap(),
+    /** Assistant-owned source, then stable recipient id. Absent entries retain the original role's choice. */
+    val externalGrants: Map<String, Map<String, Boolean>> = emptyMap(),
 ) {
     @Serializable
     data class Dispatch(val enabled: Boolean? = null, val generic: Boolean? = null)
@@ -52,9 +70,7 @@ data class SubagentPolicy(
 
 internal fun SubagentPolicy.genericDefaultsFor(workspace: WorkspaceEntity?): GenericSubagentDefaults {
     if (workspace == null || workspace.id != legacyWorkspaceId) return genericDefaults ?: GenericSubagentDefaults()
-    val approvals = runCatching { JsonInstant.decodeFromString<Map<String, Boolean>>(workspace.toolApprovals) }.getOrNull()
-    val requiresApproval = approvals == null ||
-        resolveWorkspaceToolApproval(BuiltinToolIds.SUBAGENT, approvals, workspace.remoteEnabled)
+    val requiresApproval = resolveWorkspaceToolApproval(BuiltinToolIds.SUBAGENT, workspace.toolApprovalOverrides(), workspace.remoteEnabled)
     if (followWorkspaceDefaults || genericDefaults == null) {
         return GenericSubagentDefaults(
             modelId = workspace.subagentModelId?.takeIf { it.isNotBlank() },
@@ -69,13 +85,13 @@ internal fun SubagentPolicy.genericDefaultsFor(workspace: WorkspaceEntity?): Gen
 }
 
 internal fun Conversation.dispatchMode(assistant: Assistant) =
-    (collaborationOverride ?: assistant.collaboration)?.mode ?: CollaborationMode.SOLO
+    resolveCollaboration(assistant, null).mode
 
 internal fun Conversation.legacySoloRestricted(assistant: Assistant): Boolean =
     subagents.specialistOverride(CollaborationMode.SOLO) == null &&
         assistant.subagents.specialistOverride(CollaborationMode.SOLO) == null &&
-        (collaborationOverride ?: assistant.collaboration)?.mode == CollaborationMode.SOLO &&
-        (if (collaborationOverride == null) assistant.subagents.legacySoloOptOut else subagents.legacySoloOptOut)
+        !automaticCollaboration(assistant) && dispatchMode(assistant) == CollaborationMode.SOLO &&
+        (if (collaborationOverride.choosesMode) subagents.legacySoloOptOut else assistant.subagents.legacySoloOptOut)
 
 // Freeze the narrowest old grant across modes until the owner sets the independent tool.
 private fun Conversation.legacyGenericEnabled(assistant: Assistant, mode: CollaborationMode): Boolean {
@@ -105,10 +121,11 @@ internal fun Conversation.specialistDispatch(assistant: Assistant): Boolean {
         !legacySoloRestricted(assistant)
 }
 
-fun Conversation.allowsGenericSubagent(assistant: Assistant): Boolean {
-    if (dispatchMode(assistant) == CollaborationMode.TRINE) return false
-    return assistant.subagents.genericToolEnabled ?: CollaborationMode.entries.all { legacyGenericEnabled(assistant, it) }
-}
+internal fun Conversation.genericSubagentPreference(assistant: Assistant) =
+    assistant.subagents.genericToolEnabled ?: CollaborationMode.entries.all { legacyGenericEnabled(assistant, it) }
+
+fun Conversation.allowsGenericSubagent(assistant: Assistant): Boolean =
+    dispatchMode(assistant) != CollaborationMode.TRINE && genericSubagentPreference(assistant)
 
 fun Conversation.canDispatchSubagents(assistant: Assistant): Boolean =
     dispatchMode(assistant) != CollaborationMode.TRINE && (specialistDispatch(assistant) || allowsGenericSubagent(assistant))
@@ -123,7 +140,26 @@ internal data class SubagentState(
     val legacyWorkspace: Boolean,
     val defaults: GenericSubagentDefaults = GenericSubagentDefaults(),
     val specialistsEnabled: Boolean = true,
-)
+    val sources: List<Source> = emptyList(),
+) {
+    @Serializable
+    data class Source(
+        val id: String,
+        val name: String,
+        val available: Boolean,
+        val recipients: List<Recipient>,
+        val tools: List<String> = emptyList(),
+    )
+
+    @Serializable
+    data class Recipient(
+        val id: String,
+        val name: String,
+        val key: String,
+        val selected: Boolean,
+        val override: Boolean?,
+    )
+}
 
 @Serializable
 internal data class SubagentEdit(
@@ -131,4 +167,6 @@ internal data class SubagentEdit(
     val action: String,
     val value: Boolean? = null,
     val defaults: GenericSubagentDefaults? = null,
+    val source: String? = null,
+    val recipient: String? = null,
 )

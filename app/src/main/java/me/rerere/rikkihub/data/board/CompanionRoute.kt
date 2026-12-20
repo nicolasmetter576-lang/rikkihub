@@ -4,6 +4,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import me.rerere.ai.core.Tool
 import me.rerere.rikkihub.data.ai.tools.SpecialistBuiltinKind
@@ -21,6 +22,7 @@ import me.rerere.rikkihub.data.model.CollaborationConfig
 import me.rerere.rikkihub.data.model.CollaborationMode
 import me.rerere.rikkihub.data.model.Conversation
 import me.rerere.rikkihub.data.model.resolveCollaboration
+import me.rerere.rikkihub.data.model.automaticCollaboration
 import me.rerere.rikkihub.data.model.specialistDispatch
 import me.rerere.rikkihub.data.repository.SubagentPresetRepository
 import me.rerere.rikkihub.data.repository.decodeSettings
@@ -37,6 +39,7 @@ internal data class CompanionPreview(
     val unavailable: Map<String, String>,
     val tools: List<String>,
     val codes: Map<String, String> = emptyMap(),
+    val roleTools: Map<String, List<String>> = emptyMap(),
 )
 
 internal suspend fun <T> withCollaborationContext(
@@ -78,7 +81,7 @@ internal class CompanionRoute(
     val mode get() = config.mode
     val dispatchEnabled = conversation.specialistDispatch(assistant)
     val canRequestBoard = config.mainAware && (dispatchEnabled || mode == CollaborationMode.FUSION)
-    val automatic = conversation.collaborationOverride == null && assistant.collaboration == null
+    val automatic = conversation.automaticCollaboration(assistant)
     val legacyBoard = board != null && automatic
     val specialistId = if (mode == CollaborationMode.FUSION) config.fusionSpecialistId ?: SubagentPresetRepository.archivistId else null
     val specialist = specialistId?.let { id -> presets.firstOrNull { it.id == id && it.enabled && it.builtinKind == null } }
@@ -102,6 +105,10 @@ internal class CompanionRoute(
     val pathFingerprint by lazy { fingerprint(path) }
 
     fun agyWorkspaceInstructions(system: String, tools: List<Tool>): String {
+        val command = tools.firstOrNull { it.workspaceIdentity?.mode == me.rerere.ai.ui.WorkspaceToolMode.FREEHAND }
+        if (command != null) {
+            return "$system\n\n操作用户工作区时只使用本轮的 `${me.rerere.rikkihub.data.cli.AcpLocalBridge.NATIVE_PREFIX}${command.name}` 命令工具。内置读取只用于明确提供的会话历史。"
+        }
         if (tools.none { it.workspaceIdentity != null }) return system
         val scope = if (conversation.workspaceCwdScoped) WorkspaceFilesScope.normalize(conversation.workspaceCwd) else null
         val directory = scope?.let(WorkspaceFilesScope::guestPath) ?: "/workspace"
@@ -142,13 +149,12 @@ internal class CompanionRoute(
     ) {
         val held get() = budget?.held == true
         val ready get() = accepted && canRetry && !held
+        val needsOriginal get() = row.text.length > INBOX_PREVIEW_CHARS || materialInput(row) != null
         val revision by lazy { digest("${row.id}:${row.target}:$accepted:$canRetry:$blocking") }
     }
 
     /** Preserve DAO order, including the original position of a material that is held for later. */
     fun inbox(rows: List<BoardStewardInboxEntity>, cursor: BoardStewardEntity?): List<InboxItem> {
-        var firstReady = true
-        var blocker: String? = null
         return rows.map { row ->
             val source = CompanionEngine.Source.entries.firstOrNull { it.name == row.source }
             val canRetry = when (source) {
@@ -161,16 +167,11 @@ internal class CompanionRoute(
             }
             val accepted = accepts(row, cursor)
             val budget = materialBudget(row)
-            val ready = accepted && canRetry && budget?.held != true
-            val entry = InboxItem(
-                row, accepted, canRetry, budget, blocking = firstReady && ready && budget != null,
-                blockedBy = blocker.takeIf { ready },
+            InboxItem(
+                row, accepted, canRetry, budget,
+                blocking = accepted && canRetry && budget != null && !budget.held,
+                blockedBy = null,
             )
-            if (ready) {
-                firstReady = false
-                if (blocker == null && budget != null) blocker = row.id
-            }
-            entry
         }
     }
 
@@ -194,7 +195,7 @@ internal class CompanionRoute(
 
     private fun addressedHere(target: String) =
         runCatching { JsonInstant.decodeFromString(Destination.serializer(), target) }.getOrNull()?.takeIf {
-            it == destination(it.length, it.path) && it.length in 0..path.size
+            it.copy(execution = specialist?.executionRevision) == destination(it.length, it.path) && it.length in 0..path.size
         }
 
     fun acceptsDestination(target: String): Boolean {
@@ -241,7 +242,7 @@ internal class CompanionRoute(
             assistant.enabled, assistant.enableMemory, assistant.useGlobalMemory, assistant.enableWebSearch,
             assistant.mcpServers.map { it.toString() }.sorted(), assistant.localTools,
             cli?.configValues?.toSortedMap(), cli?.profileMode, cli?.permissionMode, specialist?.executionRevision,
-            boardRole?.executionRevision.takeIf { board != null }, JsonInstant.encodeToString(CollaborationConfig.serializer(), config),
+            boardRole?.executionRevision.takeIf { board != null }, JsonInstant.encodeToString(CollaborationConfig.serializer(), config.executionSettings()),
         ).joinToString("") { it?.toString()?.let { value -> "${value.length}:$value" } ?: "-" })
 
     fun isContinuationOf(earlier: CompanionRoute): Boolean =
@@ -252,6 +253,18 @@ internal class CompanionRoute(
         last != null && mode != CollaborationMode.SOLO && (last.mode != mode || last.specialistId != specialistId)
 
     companion object {
+        const val INBOX_PREVIEW_CHARS = 640
+
+        fun materialInput(row: BoardStewardInboxEntity): String? {
+            if (row.source != CompanionEngine.Source.DIRECT_ROUTE.name || row.target == null) return null
+            return runCatching {
+                (JsonInstant.parseToJsonElement(row.target).jsonObject["materialInput"] as? JsonPrimitive)?.content
+            }.getOrNull()
+        }
+
+        fun withMaterialInput(target: String, versionId: String): String =
+            JsonObject(JsonInstant.parseToJsonElement(target).jsonObject + ("materialInput" to JsonPrimitive(versionId))).toString()
+
         fun materialBudget(row: BoardStewardInboxEntity): MaterialBudget? {
             if (row.source != CompanionEngine.Source.DIRECT_ROUTE.name || row.target == null) return null
             return runCatching {

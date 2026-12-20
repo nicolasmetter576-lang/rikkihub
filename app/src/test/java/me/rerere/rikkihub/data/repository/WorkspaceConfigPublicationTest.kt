@@ -36,7 +36,6 @@ class WorkspaceConfigPublicationTest {
         shellStatus: String = WorkspaceShellStatus.READY.name,
         toolEnablement: String = "{}",
         toolApprovals: String = "{}",
-        harnessMinimal: Boolean = false,
         exposeUpload: Boolean = true,
         exposeSkills: Boolean = true,
         exposeToolOutputs: Boolean = true,
@@ -55,7 +54,6 @@ class WorkspaceConfigPublicationTest {
         lastAccessAt = lastAccessAt,
         toolApprovals = toolApprovals,
         toolEnablement = toolEnablement,
-        harnessMinimal = harnessMinimal,
         exposeUpload = exposeUpload,
         exposeSkills = exposeSkills,
         exposeToolOutputs = exposeToolOutputs,
@@ -101,11 +99,6 @@ class WorkspaceConfigPublicationTest {
         assertStructural(workspaceConfigChangeSpec(ws(), ws(root = "other")))
     }
 
-    @Test
-    fun `book mode switch is structural and the prompt language only changes the view of the tools`() {
-        assertStructural(workspaceConfigChangeSpec(ws(), ws().copy(bookMode = true)))
-        assertToolPolicy(workspaceConfigChangeSpec(ws(), ws().copy(bookPromptLanguage = "en")), emptySet())
-    }
 
     // ------------------------------------------------- enablement 差分 → toolPolicy(affected)
 
@@ -157,7 +150,7 @@ class WorkspaceConfigPublicationTest {
 
     @Test
     fun `cross mode id diff still counts as policy change`() {
-        // normal 工作区改 minimal 模式 ID：configurableIds 是并集，仍算受影响
+        // normal 工作区改 Freehand 模式 ID：actionIds 是并集，仍算受影响
         assertToolPolicy(
             workspaceConfigChangeSpec(
                 ws(),
@@ -302,7 +295,7 @@ class WorkspaceConfigPublicationTest {
                 ws(toolEnablement = "not-json"),
                 ws(),
             ),
-            WorkspaceToolEnablement.configurableIds,
+            WorkspaceToolEnablement.actionIds,
         )
     }
 
@@ -317,8 +310,8 @@ class WorkspaceConfigPublicationTest {
     @Test
     fun `corrupt current plus partial repair invalidates only revived ids`() {
         // 修复为 {"bash":false}：bash 在旧（全禁）新（显式禁）都为 off → 不翻转；
-        // 其余 6 个 ID 从不可用翻回启用 → 全部进 victim 集
-        val expected = WorkspaceToolEnablement.configurableIds - BuiltinToolIds.BASH
+        // 其余 ID 从不可用翻回启用 → 全部进 victim 集
+        val expected = WorkspaceToolEnablement.actionIds - BuiltinToolIds.BASH
         assertToolPolicy(
             workspaceConfigChangeSpec(
                 ws(toolEnablement = "not-json"),

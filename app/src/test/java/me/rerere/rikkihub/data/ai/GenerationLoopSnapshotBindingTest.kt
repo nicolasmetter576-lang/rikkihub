@@ -184,6 +184,7 @@ class GenerationLoopSnapshotBindingTest {
         initialMessages: List<UIMessage> = listOf(UIMessage.user("hi")),
         assistant: Assistant = testAssistant(),
         inputTransformers: List<InputMessageTransformer> = emptyList(),
+        maxSteps: Int = 8,
     ): List<GenerationChunk> = generateTextObserved(
         settings = settings,
         model = model,
@@ -191,7 +192,7 @@ class GenerationLoopSnapshotBindingTest {
         assistant = assistant,
         inputTransformers = inputTransformers,
         tools = emptyList(),
-        maxSteps = 8,
+        maxSteps = maxSteps,
         conversationId = conversationId,
         toolSnapshotProvider = snapshotProvider,
     ).toList()
@@ -302,7 +303,7 @@ class GenerationLoopSnapshotBindingTest {
     // ---------------------------------------------------------------
     @Test
     fun `Bash approval binds the issuing implementation and cannot cross modes even under an alias`() = runBlocking {
-        val minimal = WorkspaceToolIdentity("w", "bash", mode = WorkspaceToolMode.HARNESS_MINIMAL)
+        val minimal = WorkspaceToolIdentity("w", "bash", mode = "harness_minimal")
         val freehand = minimal.copy(mode = WorkspaceToolMode.FREEHAND, implementationId = "freehand_bash")
         val alias = "execute_command"
         val tool = wsTool(alias, minimal).copy(needsApproval = { true })
@@ -318,14 +319,15 @@ class GenerationLoopSnapshotBindingTest {
         val resumed = h.loop.collectAll(
             h.settings, h.model, snapshotQueue(snapshotOf(current)),
             initialMessages = listOf(UIMessage.user("hi"), message.copy(parts = listOf(approved))),
+            maxSteps = 1,
         )
         assertEquals("unavailable", statusOf(resumed.transcript().flatMap { it.getTools() }.single()))
         assertEquals(0, calls)
     }
 
     @Test
-    fun `unbound or interrupted calls cannot resume as Freehand or return to persistent Bash`() = runBlocking {
-        val minimal = WorkspaceToolIdentity("w", "bash", mode = WorkspaceToolMode.HARNESS_MINIMAL)
+    fun `unbound and interrupted calls cannot resume across Freehand and a retired Bash binding`() = runBlocking {
+        val minimal = WorkspaceToolIdentity("w", "bash", mode = "harness_minimal")
         val freehand = minimal.copy(mode = WorkspaceToolMode.FREEHAND, implementationId = "freehand_bash")
         for ((issued, live) in listOf(null to freehand, freehand to minimal, freehand to freehand)) {
             val part = UIMessagePart.Tool(
@@ -339,11 +341,47 @@ class GenerationLoopSnapshotBindingTest {
             val result = h.loop.collectAll(
                 h.settings, h.model, snapshotQueue(snapshotOf(tool)),
                 initialMessages = listOf(UIMessage.user("hi"), UIMessage(role = MessageRole.ASSISTANT, parts = listOf(part))),
+                maxSteps = 1,
             )
             val closed = result.transcript().flatMap { it.getTools() }.single()
             assertEquals(0, calls)
             assertEquals(if (part.startedAt == null) "unavailable" else "outcome_unknown", statusOf(closed))
         }
+    }
+
+    @Test
+    fun onePendingChangeDoesNotBlockAnApprovedIndependentReadOrDuplicateItsOutput() = runBlocking {
+        val h = harness()
+        val paths = mutableListOf<String>()
+        val write = wsTool("write", wsIdentity(stableId = "workspace_write_file")) {
+            error("Denied write must not run")
+        }.copy(needsApproval = { true })
+        val read = wsTool("read", wsIdentity(stableId = "workspace_read_file")) { input ->
+            paths.add(input.toString())
+            listOf(UIMessagePart.Text("read $input"))
+        }
+        val request = UIMessage(role = MessageRole.ASSISTANT, parts = listOf(
+            UIMessagePart.Tool("same", "write", """{"path":"/workspace/a"}"""),
+            UIMessagePart.Tool("same", "read", """{"path":"/workspace/b"}""", approvalState = ToolApprovalState.Approved),
+            UIMessagePart.Tool("same", "read", """{"path":"/workspace/a"}"""),
+        ))
+        val settings = h.settings.copy(toolExecution = h.settings.toolExecution.copy(maxParallel = 1))
+        val snapshot = snapshotQueue(snapshotOf(write, read))
+        val result = h.loop.collectAll(settings, h.model, snapshot, listOf(UIMessage.user("task"), request), maxSteps = 1)
+        assertEquals(GenerationChunk.GenerationEnd.Reason.AWAITING_APPROVAL, result.endReason())
+        val saved = result.transcript().last()
+        val parts = saved.getTools()
+        assertTrue(parts[0].isPending)
+        assertTrue(parts[1].isExecuted)
+        assertTrue(!parts[2].isExecuted)
+        assertEquals(listOf("""{"path":"/workspace/b"}"""), paths)
+        val declined = saved.copy(parts = listOf(parts[0].copy(approvalState = ToolApprovalState.Denied("no"))) + parts.drop(1))
+        val resumed = h.loop.collectAll(settings, h.model, snapshot, listOf(UIMessage.user("task"), declined), maxSteps = 1)
+        val finished = resumed.transcript().last().getTools()
+        assertTrue(finished.all { it.isExecuted })
+        assertEquals(parts[1], finished[1])
+        assertEquals(listOf("""{"path":"/workspace/b"}""", """{"path":"/workspace/a"}"""), paths)
+        assertTrue(h.provider.paramsHistory.isEmpty())
     }
 
     @Test
@@ -522,7 +560,6 @@ class GenerationLoopSnapshotBindingTest {
         val caps = WorkspaceRequestCapabilities(
             workspaceId = "ws-1",
             workspaceName = "ws",
-            harnessMinimal = false,
             availableToolNames = mapOf("workspace_write_file" to "writer"),
             exposedTargets = setOf("/tool_outputs"),
             policyEpoch = 0,
@@ -544,7 +581,6 @@ class GenerationLoopSnapshotBindingTest {
         val caps = WorkspaceRequestCapabilities(
             workspaceId = "ws-1",
             workspaceName = "ws",
-            harnessMinimal = false,
             availableToolNames = mapOf(
                 "workspace_shell" to "workspace_shell",
                 "workspace_write_file" to "writer",
@@ -570,7 +606,6 @@ class GenerationLoopSnapshotBindingTest {
         val caps = WorkspaceRequestCapabilities(
             workspaceId = "ws-1",
             workspaceName = "ws",
-            harnessMinimal = false,
             availableToolNames = mapOf(
                 "workspace_shell" to "workspace_shell",
                 "workspace_write_file" to "writer",
@@ -704,7 +739,6 @@ class GenerationLoopSnapshotBindingTest {
         val capsA = WorkspaceRequestCapabilities(
             workspaceId = "ws-1",
             workspaceName = "ws",
-            harnessMinimal = false,
             availableToolNames = mapOf("alpha" to "alpha"),
             exposedTargets = emptySet(),
             reminderPrompt = "REMINDER_V1",

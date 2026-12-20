@@ -2,7 +2,6 @@
 <resources>
     <string name="material_unsupported">Формат не поддерживается. Выберите изображение, текст, PDF, DOCX, PPTX или EPUB.</string>
     <string name="material_empty">Файл пуст.</string>
-    <string name="material_document_limit">Каждый документ должен быть не больше 20 МБ.</string>
     <string name="material_missing">Не удалось открыть файл. Проверьте доступ и выберите его снова.</string>
     <string name="material_no_text">Не удалось извлечь текст. Вставьте его вручную или отправьте изображение.</string>
     <string name="material_discard_title">Удалить черновик?</string>
@@ -14,4 +13,9 @@
     <string name="material_change_to">Выбрать %1$s</string>
     <string name="material_finish_first">Перед редактированием сообщения отправьте или уберите вложения для помощника.</string>
     <string name="material_saving">Изображение сохраняется. Отправьте его после сохранения.</string>
+    <string name="material_reselect">Выбрать заново</string>
+    <string name="material_remove">Убрать</string>
+    <string name="material_send_valid">Отправить доступное</string>
+    <string name="material_add_count">Добавить (%1$d)</string>
+    <string name="material_reading_part">Чтение части %1$d</string>
 </resources>

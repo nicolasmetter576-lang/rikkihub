@@ -59,7 +59,7 @@
     <string name="collab_material">Send material</string>
     <string name="collab_material_tag">Material</string>
     <string name="collab_contains_images">Includes images</string>
-    <string name="collab_material_hint">Sent separately from the main chat. Up to 512 KB of text and 8 images (20 MB total).</string>
+    <string name="collab_material_hint">Does not go to the main chat. Delivery depends on the receiving model’s context and image support.</string>
     <string name="collab_local">Local files</string>
     <string name="collab_workspace">Workspace</string>
     <string name="collab_no_files">Empty folder</string>
@@ -81,4 +81,8 @@
     <string name="collab_inbox_collapse">Collapse</string>
     <string name="collab_remove_confirm">Remove this request and its attached copies?</string>
     <string name="collab_remove_continue">Remove this original and its attached copies? Processing will continue with the next eligible item.</string>
+    <string name="collab_edit_conflict">Someone else changed this setting. Your draft is still here.</string>
+    <string name="collab_use_latest">Use current value</string>
+    <string name="collab_use_draft">Save my draft</string>
+    <string name="collab_current_value">Current value</string>
 </resources>

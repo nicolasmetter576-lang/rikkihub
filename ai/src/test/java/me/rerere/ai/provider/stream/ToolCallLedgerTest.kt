@@ -18,6 +18,35 @@ class ToolCallLedgerTest {
     private fun ledger() = ToolCallLedger()
 
     @Test
+    fun `indexed ids stay separate even when the second binding arrives late`() {
+        val ledger = ToolCallLedger(preserveIndexedIds = true)
+        val first = ledger.route(0, "same", 0, "s0").call
+        val second = ledger.route(1, null, 0, "s1").call
+        assertEquals("same", ledger.route(1, "same", 0, "s1").assignedId)
+        assertTrue(first.streamKey != second.streamKey)
+        assertSame(first, ledger.route(0, "same", 0, "s0").call)
+        assertSame(second, ledger.route(1, "same", 0, "s1").call)
+        val missingIndex = assertThrows(ToolStreamProtocolException::class.java) {
+            ledger.route(null, "same", 0, "s2")
+        }
+        assertEquals("tool_call_ambiguous_identity", missingIndex.code)
+        assertThrows(ToolStreamProtocolException::class.java) { ledger.route(1, "changed", 0, "s3") }
+        first.ended = true
+        assertThrows(ToolStreamProtocolException::class.java) { ledger.route(2, "same", 0, "s4") }
+        assertThrows(ToolStreamProtocolException::class.java) { ledger.route(0, "same", 0, "s5") }
+        assertEquals(2, ledger.all().size)
+    }
+
+    @Test
+    fun `an earlier id-only fragment prevents later cross-index reuse`() {
+        val ledger = ToolCallLedger(preserveIndexedIds = true)
+        val first = ledger.route(0, "same", 0, "s0").call
+        assertSame(first, ledger.route(null, "same", 0, "s1").call)
+        assertThrows(ToolStreamProtocolException::class.java) { ledger.route(1, "same", 0, "s2") }
+        assertEquals(listOf(first), ledger.all())
+    }
+
+    @Test
     fun `same real id across two open indexes fails closed`() {
         val ledger = ledger()
         val first = ledger.route(index = 0, wireCallId = "call_1", anonymousInPacket = 0, syntheticId = "s0")

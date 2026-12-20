@@ -23,4 +23,5 @@
     <string name="work_join_point">將游標放在要保留的第一個字前，下方可預覽銜接處。只會要求續寫新文字。</string>
     <string name="work_join_continue">接回並續寫</string>
     <string name="work_anchor">接續的問題</string>
+    <string name="history_queue_branch_changed">這則訊息寫給了另一條分支。請切回原版本後繼續佇列。</string>
 </resources>

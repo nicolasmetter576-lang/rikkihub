@@ -69,33 +69,17 @@ class WorkspaceLocalConversionTest {
         assertFalse(File(files(), "phone-only.txt").exists())
         assertTrue(File(manager.workspaceDir("w"), "convert-baseline.json").isFile)
         assertFalse(File(manager.workspaceDir("w"), "convert-staging").exists())
-        assertFalse(File(manager.workspaceDir("w"), "history").exists())
+        assertEquals("old history", File(manager.workspaceDir("w"), "history/marker").readText())
 
         val aside = repository.list().single { it.id != "w" }
         assertEquals("Novel (before)", aside.name)
         assertFalse(aside.remoteEnabled)
         assertEquals("written before binding", File(files(aside.root), "phone-only.txt").readText())
-        assertEquals("old history", File(manager.workspaceDir(aside.root), "history/marker").readText())
+        assertFalse(File(manager.workspaceDir(aside.root), "history/marker").exists())
         assertTrue(conversion.hasBaseline(ws))
         assertEquals("from PC", File(pc, "a.md").readText())
     }
 
-    @Test
-    fun `a book conversion brings the mirror's history along and drops the mirror`() = rigTest {
-        remoteWorkspace(book = true)
-        pcFile(".book/book.json", """{"format":"rikkihub-book","version":1,"items":[]}""")
-        pcFile("ch1.md", "第一章")
-        synced.pull("w")
-        val mirrorDir = synced.filesDir("w").parentFile
-        File(mirrorDir, "history/marker").apply { parentFile.mkdirs(); writeText("book history") }
-
-        assertEquals(WorkspaceTransferState.Status.DONE, convert().status)
-        assertEquals("第一章", File(files(), "ch1.md").readText())
-        assertEquals("book history", File(manager.workspaceDir("w"), "history/marker").readText())
-        assertFalse(mirrorDir.exists())
-        // Nothing was on the phone before binding: no extra workspace.
-        assertEquals(1, repository.list().size)
-    }
 
     @Test
     fun `a connection edited during the download stops the switch and clears the staging tree`() = rigTest {
@@ -224,25 +208,6 @@ class WorkspaceLocalConversionTest {
         assertTrue(conversion.previewPushback("w", PushbackMode.SYNC_ONLY).items.isEmpty())
     }
 
-    @Test
-    fun `a book reconnect moves files and history back as the mirror and the next pull converges`() = rigTest {
-        remoteWorkspace(book = true)
-        pcFile(".book/book.json", """{"format":"rikkihub-book","version":1,"items":[]}""")
-        pcFile("ch1.md", "第一章")
-        convert()
-        File(manager.workspaceDir("w"), "history/marker").apply { parentFile.mkdirs(); writeText("kept") }
-        assertFalse(conversion.hasLocalChanges("w"))
-        conversion.reconnect("w", discardLocalCopy = true)
-
-        assertTrue(repository.getById("w")!!.remoteEnabled)
-        val mirrorDir = synced.filesDir("w").parentFile
-        assertEquals("kept", File(mirrorDir, "history/marker").readText())
-        assertEquals("第一章", File(synced.filesDir("w"), "ch1.md").readText())
-        pcFile("ch2.md", "第二章")
-        synced.pull("w")
-        assertEquals("第二章", File(synced.filesDir("w"), "ch2.md").readText())
-        assertEquals("kept", File(mirrorDir, "history/marker").readText())
-    }
 
     @Test
     fun `a preview cannot be started twice`() = rigTest {

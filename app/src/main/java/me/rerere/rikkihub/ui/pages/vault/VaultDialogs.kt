@@ -25,9 +25,13 @@ import kotlinx.coroutines.withContext
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.Screen
 import me.rerere.rikkihub.ui.context.LocalNavController
-import me.rerere.rikkihub.data.book.history.ChapterDiff
-import me.rerere.rikkihub.data.book.history.BookBranchMerge
-import me.rerere.rikkihub.ui.pages.extensions.workspace.book.DiffLines
+import androidx.compose.foundation.background
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.withStyle
 import me.rerere.rikkihub.data.vault.*
 import me.rerere.rikkihub.ui.components.ui.DropdownMenu
 import me.rerere.rikkihub.ui.pages.work.HubRow
@@ -497,21 +501,21 @@ internal fun VersionDetails(
 
 @Composable
 private fun Comparison(vault: WorkVault, old: VaultVersion, next: VaultVersion) {
-    var diff by remember(old.id, next.id) { mutableStateOf<ChapterDiff?>(null) }
+    var diff by remember(old.id, next.id) { mutableStateOf<VaultTextDiff?>(null) }
     var unavailable by remember(old.id, next.id) { mutableStateOf(false) }
     LaunchedEffect(old.id, next.id) {
         try {
             val before = vault.slice(old)
             val after = vault.slice(next)
             require(!before.truncated && !after.truncated)
-            diff = withContext(Dispatchers.Default) { ChapterDiff.of(before.text, after.text) }
+            diff = withContext(Dispatchers.Default) { VaultTextDiff.of(before.text, after.text) }
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) { unavailable = true }
     }
     if (unavailable) Text("SHA-256\n${old.hash}\n${next.hash}", style = MaterialTheme.typography.bodySmall)
     diff?.let { result ->
-        val changes = result.blocks.filterIsInstance<ChapterDiff.Block.Changed>()
+        val changes = result.blocks.filterIsInstance<VaultTextDiff.Block.Changed>()
         if (changes.isEmpty()) Text(stringResource(R.string.book_history_same))
         changes.forEach { block -> DiffLines(block.old, block.new, block.spans) }
     }
@@ -605,10 +609,10 @@ internal fun VaultConflict(vault: WorkVault, entry: VaultEntry, id: String?, ope
                 if (ancestor != null) {
                     val initial = vault.slice(ancestor)
                     if (!initial.truncated) withContext(Dispatchers.Default) {
-                        val analysis = BookBranchMerge.analyze(initial.text, left.text, right.text)
+                        val analysis = VaultTextMerge.analyze(initial.text, left.text, right.text)
                         if (!analysis.wholeOnly && analysis.blocks.all { it.defaultChoice != null }) {
                             val choices = analysis.blocks.associate { it.index to checkNotNull(it.defaultChoice) }
-                            BookBranchMerge.apply(initial.text, left.text, right.text, choices).text
+                            VaultTextMerge.apply(initial.text, left.text, right.text, choices).text
                         } else null
                     }?.let { proposed = it }
                 }
@@ -686,6 +690,48 @@ internal fun VaultConflict(vault: WorkVault, entry: VaultEntry, id: String?, ope
                     finally { saving = false }
                 }
             }) { Text(stringResource(label, destination)) }
+        }
+    }
+}
+
+@Composable
+private fun DiffLines(
+    old: List<String>,
+    new: List<String>,
+    spans: List<List<VaultTextDiff.Span>>?,
+    rejected: Boolean = false,
+    showOld: Boolean = true,
+) {
+    val removedColor = MaterialTheme.colorScheme.error.copy(alpha = 0.18f)
+    val addedColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.18f)
+    val muted = MaterialTheme.typography.bodyMedium.copy(color = MaterialTheme.colorScheme.onSurfaceVariant)
+    val normal = MaterialTheme.typography.bodyMedium
+    val oldStyle = if (rejected) normal else muted
+    val newStyle = if (rejected) muted.copy(textDecoration = TextDecoration.LineThrough) else normal
+    if (spans != null) {
+        if (showOld) spans.forEach { line -> Text(paragraph(line, keep = VaultTextDiff.Kind.REMOVED, removedColor, strike = !rejected), style = oldStyle) }
+        spans.forEach { line -> Text(paragraph(line, keep = VaultTextDiff.Kind.ADDED, addedColor), style = newStyle) }
+    } else {
+        if (showOld) {
+            old.filter { it.isNotBlank() }.forEach { line ->
+                Text(line, style = oldStyle, textDecoration = if (rejected) null else TextDecoration.LineThrough, modifier = Modifier.fillMaxWidth().background(removedColor))
+            }
+        }
+        new.filter { it.isNotBlank() }.forEach { line ->
+            Text(line, style = newStyle, modifier = Modifier.fillMaxWidth().background(addedColor))
+        }
+    }
+}
+
+/** 一段的一边：没变的字照印，[keep] 那种改动加底色（删掉的再划线），另一种不印。 */
+private fun paragraph(spans: List<VaultTextDiff.Span>, keep: VaultTextDiff.Kind, color: Color, strike: Boolean = true): AnnotatedString = buildAnnotatedString {
+    for (span in spans) {
+        when (span.kind) {
+            VaultTextDiff.Kind.SAME -> append(span.text)
+            keep -> withStyle(
+                SpanStyle(background = color, textDecoration = if (keep == VaultTextDiff.Kind.REMOVED && strike) TextDecoration.LineThrough else null),
+            ) { append(span.text) }
+            else -> Unit
         }
     }
 }

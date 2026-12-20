@@ -48,8 +48,7 @@ class AntigravityCliHandoffTest {
         hook("PreInvocation", obj("""{"invocationNum":0}"""), 1)
     }
 
-    private fun AntigravityCliHandoff.pre(id: String): JsonObject {
-        val wire = exposed.keys.single()
+    private fun AntigravityCliHandoff.pre(id: String, wire: String = exposed.keys.single()): JsonObject {
         val response = hook("PreToolUse", obj("""{"toolCall":{"name":"call_mcp_tool","id":"$id",
             "args":{"ServerName":"server","ToolName":"$wire","Arguments":{"text":"!same"}}}}"""), 2)
         return buildJsonObject {
@@ -71,6 +70,23 @@ class AntigravityCliHandoffTest {
 
     private fun AntigravityCliHandoff.boundary() =
         hook("PreInvocation", obj("""{"invocationNum":1}"""), 6)
+
+    @Test fun providerHandsFreehandCommandsAndContactsBackToTheAppInTheirOriginalOrder() = runTest {
+        val names = listOf("bash", "invoke_specialist", "coordinate")
+        val batch = AntigravityCliHandoff("server", names.map { tool.copy(name = it) })
+        batch.hook("PreInvocation", obj("""{"invocationNum":0}"""), 1)
+        names.forEach { batch.card("call_$it") }
+        for ((index, entry) in batch.exposed.entries.reversed().withIndex()) {
+            val id = "call_${entry.value.rawName}"
+            assertTrue(batch.receive(JsonPrimitive(index + 1), batch.pre(id, entry.key), "s"))
+            batch.acknowledged()
+            batch.post(id)
+        }
+        assertEquals("terminate", batch.boundary().str("terminationBehavior"))
+        batch.hook("Stop", stop, 7)
+        assertEquals(names, batch.finish(end).map { it.name })
+        assertEquals(0, executions)
+    }
 
     @Test fun eagerToolUsesFlatArgumentsAndOnlyItsBoundServer() = runTest {
         val batch = batch()

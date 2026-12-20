@@ -10,10 +10,7 @@ import me.rerere.rikkihub.ui.components.ui.SegmentedButton
 import me.rerere.rikkihub.ui.components.ui.segmentShape
 import me.rerere.rikkihub.ui.components.ui.SingleChoiceSegmentedButtonRow
 import androidx.compose.ui.graphics.vector.ImageVector
-import me.rerere.hugeicons.stroke.BookOpen01
 import me.rerere.rikkihub.ui.components.ui.switchItem
-import me.rerere.rikkihub.ui.pages.extensions.workspace.book.BookPane
-import me.rerere.rikkihub.ui.pages.extensions.workspace.book.rememberBookVM
 import me.rerere.rikkihub.data.ai.tools.toolEnabled
 import me.rerere.rikkihub.ui.components.ui.CardGroup
 import me.rerere.rikkihub.data.workspace.WorkspaceEnvMirror
@@ -96,7 +93,6 @@ import me.rerere.rikkihub.data.ai.tools.resolveFreehandBashApproval
 import org.koin.compose.koinInject
 import me.rerere.rikkihub.data.ai.tools.resolveWorkspaceToolApproval
 import me.rerere.rikkihub.data.ai.tools.workspaceToolApprovalItemsFor
-import me.rerere.rikkihub.data.ai.tools.BookPromptLanguage
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import me.rerere.rikkihub.ui.components.ui.RadioButton
@@ -130,13 +126,12 @@ import org.koin.core.parameter.parametersOf
 private const val WORKSPACE_TOOL_ENABLEMENT_UI_ENABLED = true
 
 private enum class WorkspaceDetailTab(@StringRes val label: Int, val icon: ImageVector) {
-    BOOK(R.string.workspace_mode_book, HugeIcons.BookOpen01),
     BASIC(R.string.workspace_detail_tab_basic, HugeIcons.Settings03),
     FILES(R.string.workspace_detail_tab_files, HugeIcons.File02),
 }
 
 @Composable
-fun WorkspaceDetailPage(id: String) {
+fun WorkspaceDetailPage(id: String, showFiles: Boolean = false) {
     val navController = LocalNavController.current
     val vm: WorkspaceDetailVM = koinViewModel(parameters = { parametersOf(id) })
     val state by vm.state.collectAsStateWithLifecycle()
@@ -147,14 +142,8 @@ fun WorkspaceDetailPage(id: String) {
     val envStatus by vm.envStatus.collectAsStateWithLifecycle()
     var showEnvSheet by remember { mutableStateOf(false) }
     var shownTab by rememberSaveable { mutableStateOf<WorkspaceDetailTab?>(null) }
-    val tabs = if (state.workspace?.bookMode == true) {
-        listOf(WorkspaceDetailTab.BOOK, WorkspaceDetailTab.FILES, WorkspaceDetailTab.BASIC)
-    } else {
-        listOf(WorkspaceDetailTab.BASIC, WorkspaceDetailTab.FILES)
-    }
-    val pagerState = rememberPagerState { tabs.size }
-    val bookVm = if (state.workspace?.bookMode == true) rememberBookVM(id) else null
-    // 切换作品模式时标签页增减，停在用户正看的那一页
+    val tabs = listOf(WorkspaceDetailTab.BASIC, WorkspaceDetailTab.FILES)
+    val pagerState = rememberPagerState(initialPage = if (showFiles) 1 else 0) { tabs.size }
     LaunchedEffect(tabs) {
         if (state.workspace == null) return@LaunchedEffect
         shownTab?.let { tabs.indexOf(it) }?.takeIf { it >= 0 }?.let { pagerState.scrollToPage(it) }
@@ -183,7 +172,6 @@ fun WorkspaceDetailPage(id: String) {
             onDismiss = { pendingSwitch = null },
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                if (change.bookProtection) Text(stringResource(R.string.book_lock_mode_off_text))
                 if (change.generating) Text(stringResource(R.string.workspace_switch_interrupt))
                 if (change.unconfirmed) Text(stringResource(R.string.workspace_switch_unconfirmed))
                 if (terminalCount > 0) Text(stringResource(R.string.workspace_switch_terminals, terminalCount))
@@ -232,7 +220,6 @@ fun WorkspaceDetailPage(id: String) {
                 actions = {
                     IconButton(onClick = {
                         vm.refresh()
-                        bookVm?.refresh()
                     }) {
                         Icon(HugeIcons.Refresh01, contentDescription = null)
                     }
@@ -265,7 +252,6 @@ fun WorkspaceDetailPage(id: String) {
                 .fillMaxSize(),
         ) { page ->
             when (tabs.getOrNull(page) ?: WorkspaceDetailTab.BASIC) {
-                WorkspaceDetailTab.BOOK -> bookVm?.let { BookPane(it, workspaceId = id, workspaceName = state.workspace?.name.orEmpty()) }
 
                 WorkspaceDetailTab.BASIC -> WorkspaceBasicPage(
                     workspace = state.workspace,
@@ -319,7 +305,7 @@ fun WorkspaceDetailPage(id: String) {
                     terminalCount = terminalCount,
                     onModeChange = { target ->
                         val current = state.workspace ?: return@WorkspaceBasicPage
-                        if (target == current.mode && !current.hasConflictingModeFlags) return@WorkspaceBasicPage
+                        if (target == current.mode) return@WorkspaceBasicPage
                         scope.launch {
                             val change = vm.modeChange(current, target)
                             if (change.needsConfirmation) pendingSwitch = change else vm.setMode(change)
@@ -335,7 +321,6 @@ fun WorkspaceDetailPage(id: String) {
                         }
                     },
                     onOpenCodemodeApproval = { showCodemodeApprovalSheet = true },
-                    onBookPromptLanguageChange = vm::setBookPromptLanguage,
                 )
 
                 WorkspaceDetailTab.FILES -> WorkspaceFilesBrowser(
@@ -404,7 +389,7 @@ fun WorkspaceDetailPage(id: String) {
         onRequestDone = { localTransferRequest = null },
         workspaceName = state.workspace?.name.orEmpty(),
         transfer = localTransfer,
-        showLinuxHint = state.workspace?.let { !it.bookMode && !it.shellReady } == true,
+        showLinuxHint = state.workspace?.let { !it.shellReady } == true,
         loadPreflight = vm::conversionPreflight,
         onStartConversion = vm::startConversion,
         hasLocalChanges = vm::hasLocalChangesSinceConversion,
@@ -525,7 +510,6 @@ private fun WorkspaceBasicPage(
     onModeChange: (WorkspaceMode) -> Unit,
     onCodemodeModeChange: (CodemodeMode) -> Unit,
     onOpenCodemodeApproval: () -> Unit,
-    onBookPromptLanguageChange: (BookPromptLanguage) -> Unit,
 ) {
     val freehand = workspace?.mode == WorkspaceMode.FREEHAND
     val shellStatus = workspace?.shellStatus
@@ -780,13 +764,6 @@ private fun WorkspaceBasicPage(
                                         }
                                     }
                                 }
-                                if (workspace.bookMode && workspace.resolvedCodemodeMode == CodemodeMode.ONLY) {
-                                    Text(
-                                        text = stringResource(R.string.workspace_codemode_book_only_tip),
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.primary,
-                                    )
-                                }
                             }
                         },
                     )
@@ -805,32 +782,6 @@ private fun WorkspaceBasicPage(
                             },
                         )
                     }
-                }
-                if (workspace?.bookMode == true) {
-                    item(
-                        headlineContent = { Text(stringResource(R.string.workspace_mode_book_prompts)) },
-                        supportingContent = {
-                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Text(stringResource(R.string.workspace_mode_book_prompts_desc))
-                                SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
-                                    BookPromptLanguage.entries.forEachIndexed { index, language ->
-                                        SegmentedButton(
-                                            selected = workspace.bookPromptLanguage == language.id,
-                                            onClick = { onBookPromptLanguageChange(language) },
-                                            shape = segmentShape(index, BookPromptLanguage.entries.size),
-                                        ) {
-                                            Text(
-                                                stringResource(
-                                                    if (language == BookPromptLanguage.ZH) R.string.workspace_mode_book_prompts_zh
-                                                    else R.string.workspace_mode_book_prompts_en
-                                                )
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                        },
-                    )
                 }
                 if (!freehand) {
                     item(
@@ -1123,7 +1074,7 @@ private fun WorkspaceExposedMountsGroup(
 }
 
 /**
- * 「工具启用」独立区：按工作区模式 (普通/极简) 展示可配置工具，按稳定内建 ID
+ * 「工具启用」独立区：按工作区模式 展示可配置工具，按稳定内建 ID
  * 保存 (tool_enablement JSON)，与下方工具审批区相互独立。行标题用本地化标签，
  * 副标题显示当前 wire 名 —— 用户在设置里 Override 了工具名时这里看到的就是
  * Override 后的名字。配置损坏时 fail-closed：开关隐藏、只给显式重置入口。
@@ -1210,12 +1161,7 @@ private fun workspaceToolLabel(toolId: String): String = when (toolId) {
     BuiltinToolIds.WORKSPACE_EDIT_FILE -> stringResource(R.string.workspace_detail_tool_edit_file)
     BuiltinToolIds.WORKSPACE_SHELL -> stringResource(R.string.workspace_detail_tool_shell)
     BuiltinToolIds.BASH -> stringResource(R.string.workspace_detail_tool_bash)
-    BuiltinToolIds.STR_REPLACE_EDITOR -> stringResource(R.string.workspace_detail_tool_str_replace_editor)
     BuiltinToolIds.SUBAGENT -> stringResource(R.string.dispatch_legacy_tool)
-    BuiltinToolIds.BOOK_CONTENTS -> stringResource(R.string.book_tool_contents)
-    BuiltinToolIds.BOOK_READ -> stringResource(R.string.book_tool_read)
-    BuiltinToolIds.BOOK_SEARCH -> stringResource(R.string.book_tool_search)
-    BuiltinToolIds.BOOK_UPDATE -> stringResource(R.string.book_tool_update)
     else -> toolId
 }
 
@@ -1276,8 +1222,7 @@ private fun WorkspaceToolApprovalGroup(
                         ),
                         onCheckedChange = { enabled ->
                             if (!enabled && toolName in setOf(
-                                    BuiltinToolIds.SUBAGENT, BuiltinToolIds.WORKSPACE_READ_FILE, BuiltinToolIds.STR_REPLACE_EDITOR,
-                                    BuiltinToolIds.BOOK_READ, BuiltinToolIds.BOOK_CONTENTS, BuiltinToolIds.BOOK_SEARCH,
+                                    BuiltinToolIds.SUBAGENT, BuiltinToolIds.WORKSPACE_READ_FILE,
                                 )
                             ) confirmNoApproval = toolName
                             else onToolApprovalChange(toolName, enabled)

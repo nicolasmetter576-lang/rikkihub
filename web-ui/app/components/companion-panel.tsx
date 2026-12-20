@@ -1,4 +1,5 @@
 import * as React from "react";
+import { WorkContactContext } from "~/hooks/use-work";
 import {
   Check, Clipboard, FileText, FolderKanban, LoaderCircle,
   MessagesSquare, Settings2, Square, X,
@@ -8,7 +9,8 @@ import { toast } from "sonner";
 import { CollaborationSettingsDialog } from "~/components/collaboration-settings";
 import { CompressReviewDialog } from "~/components/compress-dialog";
 import { ContextManager, type ContextTarget } from "~/components/context-manager";
-import { CompanionComposer, emptyDraft, type CompanionDraft } from "~/components/companion-composer";
+import { CompanionComposer, emptyDraft, hasDraftBody, restoreCompanionDrafts,
+  type CompanionDraft, type UpdateCompanionDraft } from "~/components/companion-composer";
 import { ReadingSurface } from "~/components/reading-surface";
 import Markdown from "~/components/markdown/markdown";
 import { SubagentPreview } from "~/components/message/parts/tool-part";
@@ -16,7 +18,7 @@ import { SpecialistMemoryReviews } from "~/components/specialist-memory-reviews"
 import { Button } from "~/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "~/components/ui/dialog";
 import { Sheet, SheetContent, SheetTitle } from "~/components/ui/sheet";
-import type { CompanionController, CompanionReport, CompanionSnapshot } from "~/hooks/use-companion";
+import { companionHistoryRows, type CompanionController, type CompanionReport, type CompanionSnapshot } from "~/hooks/use-companion";
 import type { AgyContextPreviewDto } from "~/lib/cli";
 import { copyTextToClipboard } from "~/lib/clipboard";
 import { stripTitleFromParts } from "~/lib/message-title";
@@ -52,9 +54,7 @@ export function AgySpecialistPreview({ preview }: { preview: AgyContextPreviewDt
             <strong>{item.name} ({item.key}) · {item.model}</strong>
             {item.description && <p>{item.description}</p>}
             <p className="text-muted-foreground">{t(item.acceptsContext ? "companion.contextOn" : "companion.contextOff")}</p>
-            <p className="break-all font-mono">{item.tools.map((name) =>
-              item.viewOnlyEditor && name === "str_replace_editor" ? `${name} (${t("companion.viewOnly")})` : name
-            ).join(", ") || t("companion.previewText")}</p>
+            <p className="break-all font-mono">{item.tools.join(", ") || t("companion.previewText")}</p>
           </div>
         ))}
         {!!issues.length && <strong>{t("companion.state.UNAVAILABLE")}</strong>}
@@ -90,10 +90,58 @@ const DraftContext = React.createContext<[
 
 export function CompanionDraftProvider({ children }: React.PropsWithChildren) {
   const state = React.useState<CompanionDrafts>({});
+  const [drafts, setDrafts] = state;
+  const { t } = useTranslation("page");
+  const [storage, setStorage] = React.useState<IDBDatabase>();
+  const saved = React.useRef<CompanionDrafts>({});
+  const failure = React.useRef(t("companion.storageFailed"));
+  failure.current = t("companion.storageFailed");
+  React.useEffect(() => {
+    if (typeof indexedDB === "undefined") return;
+    let active = true;
+    let db: IDBDatabase | undefined;
+    const open = indexedDB.open("rikkihub-companion-drafts", 1);
+    open.onupgradeneeded = () => open.result.createObjectStore("drafts");
+    open.onerror = () => toast.error(failure.current);
+    open.onsuccess = () => {
+      db = open.result;
+      if (!active) { db.close(); return; }
+      const store = db.transaction("drafts").objectStore("drafts");
+      const restored: CompanionDrafts = {};
+      const request = store.openCursor();
+      request.onerror = () => toast.error(failure.current);
+      request.onsuccess = () => {
+        const cursor = request.result;
+        if (cursor) {
+          restored[String(cursor.key)] = { ...cursor.value, reading: false };
+          cursor.continue();
+        } else if (active) {
+          saved.current = restored;
+          setDrafts(current => restoreCompanionDrafts(restored, current));
+          setStorage(db);
+        }
+      };
+    };
+    return () => { active = false; db?.close(); };
+  }, [setDrafts]);
+  React.useEffect(() => {
+    if (!storage) return;
+    const changed = Object.entries(drafts).filter(([key, draft]) => saved.current[key] !== draft);
+    if (!changed.length) return;
+    const transaction = storage.transaction("drafts", "readwrite");
+    const store = transaction.objectStore("drafts");
+    for (const [key, draft] of changed) {
+      if (hasDraftBody(draft) || draft.sending || draft.saved?.length) store.put(draft, key);
+      else store.delete(key);
+    }
+    transaction.onabort = () => { saved.current = {}; toast.error(t("companion.storageFailed")); };
+    saved.current = drafts;
+  }, [drafts, storage, t]);
   return <DraftContext.Provider value={state}>{children}</DraftContext.Provider>;
 }
 
-export function CompanionFrame({ controller: c, assistantId, onOpenBoard, children }: React.PropsWithChildren<{
+export function CompanionFrame({ controller: c, assistantId, onOpenBoard, children, progress }: React.PropsWithChildren<{
+  progress?: React.ReactNode;
   controller: CompanionController; assistantId?: string; onOpenBoard?: () => void;
 }>) {
   const { t } = useTranslation("page");
@@ -116,13 +164,42 @@ export function CompanionFrame({ controller: c, assistantId, onOpenBoard, childr
         onOpenBoard();
       }
     : undefined;
-  const content = c.open && id ? (
-    <CompanionPanel key={id} c={c} assistantId={assistantId} onOpenBoard={handleOpenBoard} draft={drafts[id] ?? emptyDraft}
-      update={(value, expected = drafts[id]) => setDrafts((all) => {
-        // An upload or file read can finish after the user has resumed editing this chat.
-        if (all[id] !== expected) return all;
-        return { ...all, [id]: value };
-      })} />
+  const draftKey = c.data?.draftOwner ?? id;
+  const [materialViews, setMaterialViews] = React.useState<Record<string, boolean>>({});
+  const inMaterial = !!draftKey && (c.materialTarget === c.data?.identity && !!c.materialTarget ||
+    (materialViews[draftKey] ?? (!drafts[draftKey]?.text && !!drafts[draftKey + "/material"]?.material)));
+  const storageKey = inMaterial ? draftKey + "/material" : draftKey;
+  const activeDraft = React.useMemo(() => storageKey && drafts[storageKey] || (inMaterial ? { ...emptyDraft, material: true } : emptyDraft),
+    [storageKey, drafts, inMaterial]);
+  const content = c.open && id && draftKey ? (
+    <CompanionPanel progress={narrow || drawer ? progress : undefined} key={draftKey} c={c} assistantId={assistantId} onOpenBoard={handleOpenBoard} draft={activeDraft}
+      switchDraft={material => {
+        c.setMaterialTarget(undefined);
+        setMaterialViews(current => ({ ...current, [draftKey]: material }));
+      }}
+      update={(value, expected = activeDraft) => {
+        if (!storageKey) return;
+        if (typeof value === "function") {
+          setDrafts(all => {
+            const current = all[storageKey];
+            if (!current) return all;
+            const next = value(current);
+            return next === current ? all : { ...all, [storageKey]: next };
+          });
+          return;
+        }
+        const key = value.material ? draftKey + "/material" : draftKey;
+        if (key !== storageKey) setMaterialViews(current => ({ ...current, [draftKey]: value.material }));
+        setDrafts((all) => {
+          if ((all[storageKey] ?? activeDraft) !== expected) return all;
+          if (key === storageKey) return { ...all, [key]: value };
+          const direct = all[key] ?? emptyDraft;
+          return { ...all, [storageKey]: { ...expected, reading: false },
+            [key]: { ...direct, material: value.material, operationId: value.operationId, recipient: direct.recipient ?? value.recipient,
+              rejected: [...direct.rejected ?? [], ...value.rejected ?? []],
+              images: [...direct.images, ...value.images], documents: [...direct.documents, ...value.documents] } };
+        });
+      }} />
   ) : null;
   return (
     <Context.Provider value={c}>
@@ -303,6 +380,7 @@ function CompanionProgress({ c, activity }: {
       </span>
       <span className="tabular-nums text-muted-foreground">{elapsed}s</span>
       <Button type="button" variant="ghost" size="sm" disabled={c.busy} className="h-7 shrink-0 px-2"
+        key={[state.taskId, state.startedAt, state.anchor].join("/")}
         onClick={() => void c.submit({ action: "stop", ...task, synchronous: state.synchronous })}>
         <Square className="size-3" />{t("companion.stop")}
       </Button>
@@ -423,6 +501,49 @@ function RunDetails({ id, running = false }: { id: string; running?: boolean }) 
   );
 }
 
+function Contact({ contact, path }: {
+  contact: NonNullable<Message["contacts"]>[number]; path: string;
+}) {
+  const { t } = useTranslation("page", { keyPrefix: "work" });
+  const work = React.useContext(WorkContactContext);
+  const sender = work?.live.find(task => !!task.questionId && task.questionId === contact.event && task.conversationId === work.conversationId);
+  const [raw, setRaw] = React.useState<{ input: string; output: string }>();
+  const [open, setOpen] = React.useState(false);
+  return <div className="space-y-1 border-l-2 py-1 pl-2">
+    <strong className="text-sm">{t("contact." + contact.action)}</strong>
+    {contact.text && <p className="whitespace-pre-wrap select-text">{contact.text}</p>}
+    {contact.error && <p className="text-destructive select-text">{contact.error}</p>}
+    {sender && <Button variant="outline" size="xs" onClick={() => work?.inspect(sender)}>{t("replyWaiting")}</Button>}
+    <Button variant="ghost" size="xs" onClick={async () => {
+      if (open) return setOpen(false);
+      try {
+        if (!raw) setRaw(await api.get<{ input: string; output: string }>(path, { cache: "no-store" }));
+        setOpen(true);
+      } catch { toast.error(t("readFailed")); }
+    }}>{t("contact.raw")}</Button>
+    {open && raw && <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-all text-xs select-text">
+      {raw.input + "\n\n" + raw.output}
+    </pre>}
+  </div>;
+}
+
+function OriginalText({ path, excerpt }: { path: string; excerpt: string }) {
+  const { t } = useTranslation("page");
+  const [full, setFull] = React.useState<string>();
+  const [loading, setLoading] = React.useState(false);
+  return <div>
+    <p className="max-h-64 select-text overflow-y-auto whitespace-pre-wrap break-words">{full ?? excerpt + "…"}</p>
+    <Button size="sm" variant="ghost" disabled={loading} onClick={async () => {
+      if (full) return setFull(undefined);
+      setLoading(true);
+      try { setFull((await api.get<{ text: string }>(path, { cache: "no-store" })).text); }
+      catch { toast.error(t("companion.readFailed")); }
+      finally { setLoading(false); }
+    }}>{t(full ? "companion.closePicker" : "companion.full")}</Button>
+    {full && <Button size="sm" variant="ghost" onClick={() => void copyTextToClipboard(full)}>{t("companion.copyOriginal")}</Button>}
+  </div>;
+}
+
 function HistoryRow({ message: m, c, inspect }: { message: Message; c: CompanionController; inspect: (anchor: string) => void }) {
   const { t } = useTranslation("page");
   if (m.kind === "FEED" || m.kind === "CHECKPOINT") {
@@ -445,8 +566,11 @@ function HistoryRow({ message: m, c, inspect }: { message: Message; c: Companion
         {m.status && m.status !== "DONE" && <span>{t(`companion.state.${m.status}`, { defaultValue: m.status })}</span>}
         {m.kind === "STEWARD" && <Button size="xs" variant="ghost" onClick={() => inspect(m.id)}>{t("context.records")}</Button>}
       </header>
-      {m.text && <p className="rw-body whitespace-pre-wrap break-words">{m.text}</p>}
-      {!m.text && !!m.toolCount && !m.tasks.length &&
+      {m.hasFullText ? <OriginalText path={`${c.path}/original/${m.id}?seq=${m.seq}`} excerpt={m.text} /> :
+        m.text && <p className="rw-body whitespace-pre-wrap break-words">{m.text}</p>}
+      {m.contacts?.map(contact => <Contact key={contact.position} contact={contact}
+        path={c.path + "/contacts/" + m.seq + "/" + contact.position} />)}
+      {!m.text && !m.contacts?.length && !!m.toolCount && !m.tasks.length &&
         <p className="text-muted-foreground">{t("companion.toolCount", { count: m.toolCount })}</p>}
       {m.images > 0 && (
         <div className="mt-2 flex flex-wrap gap-2">
@@ -570,7 +694,8 @@ function Inbox({ c }: { c: CompanionController }) {
               })}
             </p>
           )}
-          <p className="max-h-28 overflow-y-auto whitespace-pre-wrap break-words">{item.text}</p>
+          {item.hasFullText ? <OriginalText path={`${c.path}/original/${item.id}`} excerpt={item.text} /> :
+            <p className="max-h-28 overflow-y-auto whitespace-pre-wrap break-words">{item.text}</p>}
           <div className="mt-1 flex flex-wrap gap-2">
             {item.blocking && <Button size="sm" disabled={c.busy}
               onClick={() => void c.submit({ action: "hold", itemId: item.id, revision: item.revision })}>
@@ -585,7 +710,7 @@ function Inbox({ c }: { c: CompanionController }) {
                   void c.submit({ action: "retry", itemId: item.id, revision: item.revision });
                 }
               }}>{t("companion.retry")}</Button>}
-            {item.text && <Button variant="ghost" size="sm" onClick={async () => {
+            {item.text && !item.hasFullText && <Button variant="ghost" size="sm" onClick={async () => {
               try {
                 await copyTextToClipboard(item.text);
                 toast.success(t("companion.copied"));
@@ -692,7 +817,7 @@ function CompanionHistory({ c, data, visible, scroller, follow, inspect }: {
       let olderCheckpoints: number[] | undefined;
       let more = false;
       do {
-        const result = await api.get<CompanionPage>(`${c.path}?before=${cursor}&limit=100`, { signal });
+        const result = await api.get<CompanionPage>(`${c.path}?before=${cursor}&limit=100&previews=true`, { signal });
         if (signal.aborted) return;
         if (result.identity !== identity) {
           void retry();
@@ -754,19 +879,21 @@ function CompanionHistory({ c, data, visible, scroller, follow, inspect }: {
     {!page.rows.length && <p className="rounded-lg border border-dashed p-4 text-sm text-muted-foreground">
       {t("companion.empty", { role: c.role })}
     </p>}
-    {page.rows.map((row) => gap && row.kind === "CHECKPOINT" && checkpoints && !checkpoints.includes(row.seq)
+    {companionHistoryRows(page.rows).map((row) => gap && row.kind === "CHECKPOINT" && checkpoints && !checkpoints.includes(row.seq)
       ? null : showRow(row))}
     {gap && <Button size="sm" variant="ghost" disabled={loading} onClick={() => setFailed(undefined)}>
       {loading && <LoaderCircle className="size-4 animate-spin" />}{t("companion.reload")}
     </Button>}
-    {gap && messages.map(showRow)}
+    {gap && companionHistoryRows(messages).map(showRow)}
   </>;
 }
 
-function CompanionPanel({ c, assistantId, onOpenBoard, draft, update }: {
+function CompanionPanel({ c, assistantId, onOpenBoard, draft, update, switchDraft, progress }: {
+  switchDraft: (material: boolean) => void;
+  progress?: React.ReactNode;
   assistantId?: string;
   onOpenBoard?: () => void;
-  c: CompanionController; draft: CompanionDraft; update: (draft: CompanionDraft, expected?: CompanionDraft) => void;
+  c: CompanionController; draft: CompanionDraft; update: UpdateCompanionDraft;
 }) {
   const { t } = useTranslation("page");
   const [settings, setSettings] = React.useState(false);
@@ -867,13 +994,15 @@ function CompanionPanel({ c, assistantId, onOpenBoard, draft, update }: {
         </>}
       </div>
       </ReadingSurface>
+      {progress}
       <SpecialistMemoryReviews c={c} />
       {context && c.id && data && <ContextManager key={data.identity} conversationId={c.id}
         target={context} busy={active || c.busy} close={() => setContext(undefined)}
-        draft={!draft.material && draft.text.trim() && draft.recipient?.identity === data.identity
+        draft={!draft.material && draft.text.trim() && draft.recipient?.identity === (data.draftOwner ?? data.identity)
           ? [{ type: "text", text: draft.text }] : []}
         onCompress={data.canCompress ? () => { setContext(undefined); void c.submit({ action: "compress" }); } : undefined} />}
-      {data && companion && <CompanionComposer c={c} assistantId={assistantId} data={data} draft={draft} update={update}
+      {data && companion && <CompanionComposer key={draft.material ? "material" : "chat"}
+        c={c} assistantId={assistantId} data={data} draft={draft} update={update} switchDraft={switchDraft}
         onSent={() => { follow.current = true; }} />}
       {c.id && <CollaborationSettingsDialog id={c.id} scope="conversations" onMaterials={c.openMaterials} open={settings} onOpenChange={setSettings} />}
     </div>

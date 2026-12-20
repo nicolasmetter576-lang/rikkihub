@@ -70,8 +70,8 @@ sealed class StreamChunk {
      * [toolCallId] 是对外展示/回传的调用 id：
      * - 非空（双 ID 路径）= decoder 明确区分了内部路由键与外部 id；
      *   handler 严格按 streamKey→part 定位，不回扫历史 `toolCallId`。
-     *   未获得真实 id 时 provider 也必须填稳定非空的临时显示 id，迟到真实
-     *   id 经 [ToolCallIdAssigned] 补绑。
+     *   缺失 id 时用稳定的临时显示 id，迟到的真实 id 经 [ToolCallIdAssigned]
+     *   补绑。有可靠 [wireIndex] 的显式空号可直接按原值回传。
      * - `null`（legacy 路径）= 旧式 provider，`id` 同时是对外 `toolCallId`，
      *   handler 保持原有兼容查找语义。
      */
@@ -82,6 +82,8 @@ sealed class StreamChunk {
         val toolName: String = "",
         val metadata: JsonObject? = null,
         val toolCallId: String? = null,
+        /** Explicit position where the gateway supplied a blank id that must be returned verbatim. */
+        val wireIndex: Int? = null,
     ) : StreamChunk()
 
     /**

@@ -246,7 +246,7 @@ class FreehandAgyPipelineTest {
         }
     }
 
-    @Test fun A05_profileExcludesDefaultComponentsSkillsSubagentsAndAllMcp() {
+    @Test fun A05_profileExcludesDefaultComponentsSkillsSubagentsAndUnissuedMcp() {
         val store = AgyProfileStore(temp.newFolder("profiles"))
         val files = temp.newFolder("files")
         val id = Uuid.random()
@@ -283,6 +283,53 @@ class FreehandAgyPipelineTest {
         assertTrue(parsed.excludeDefaultComponents)
         assertEquals(listOf("run_command"), parsed.tools)
         assertFalse(parsed.subagent)
+    }
+
+    @Test fun freehandProfileBindsTheIssuedContactsEvenWithCommandsDisabled() {
+        val profiles = AgyProfileStore(temp.newFolder("contacts"))
+        val chat = Uuid.random()
+        val files = temp.newFolder("work")
+        val names = listOf("rk__invoke_specialist", "rk__coordinate")
+        fun prepare(directory: String, command: Boolean) = profiles.prepareProfile(
+            chat, cli, ws, files, null, actor, AgyGuardConfig(), "assistant",
+            bridgedMcpTools = names, bridgedToolGuide = "contact guide", catalogueIdentity = directory,
+            disabledNativeTools = if (command) emptySet() else setOf("run_command"),
+            writeToDisk = true,
+        )
+        val contacts = prepare("selected", false)
+        assertEquals(names.sorted(), contacts.preview.bridgedMcpTools)
+        assertTrue(contacts.allowedBuiltinTools.isEmpty())
+        val markdown = contacts.profileMountSource!!.resolve("config/agents/${contacts.resolvedAgentName}.md").readText()
+        assertTrue(markdown.contains("- name: ${AcpLocalBridge.SERVER_NAME}"))
+        assertTrue(markdown.contains("contact guide"))
+        assertFalse(markdown.contains("read_file"))
+        assertEquals(contacts.agentProfileHash, prepare("selected", false).agentProfileHash)
+        assertNotEquals(contacts.agentProfileHash, prepare("changed", false).agentProfileHash)
+        val active = prepare("selected", true)
+        assertEquals(setOf("run_command"), active.allowedBuiltinTools)
+        assertEquals(names.sorted(), active.preview.bridgedMcpTools)
+        assertNotEquals(contacts.agentProfileHash, active.agentProfileHash)
+    }
+
+    @Test fun freehandBridgeAllowsOnlyTheCurrentCollaborationDirectoryEvenWithoutCommands() {
+        val ctx = AgyGuardEvalContext(workspaceId = ws.id, hostFilesDir = temp.root, freehand = true,
+            config = AgyGuardConfig(), allowedBuiltinTools = emptySet(), allowedMcpToolNames = setOf("rk__coordinate"))
+        fun decision(tool: String, server: String, name: String) = AgyGuardEvaluator.evaluate(buildJsonObject {
+            put("hookEventName", "PreToolUse")
+            putJsonObject("toolCall") {
+                put("name", tool)
+                putJsonObject("args") {
+                    put("ServerName", server)
+                    put("ToolName", name)
+                }
+            }
+        }, ctx).str("decision")
+        for (method in listOf("call_mcp_tool", "mcp_tool")) {
+            assertEquals("allow", decision(method, AcpLocalBridge.SERVER_NAME, "rk__coordinate"))
+            assertEquals("deny", decision(method, "other", "rk__coordinate"))
+            assertEquals("deny", decision(method, AcpLocalBridge.SERVER_NAME, "rk__workspace_read_file"))
+        }
+        assertEquals("deny", decision("run_command", AcpLocalBridge.SERVER_NAME, "rk__coordinate"))
     }
 
     @Test fun A06_remoteMissingUnboundAndSharedPureChatFailClosed() {

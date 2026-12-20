@@ -2,7 +2,6 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import {
-  WORKSPACE_TOOL_ENABLEMENT_MINIMAL_IDS,
   WORKSPACE_TOOL_ENABLEMENT_NORMAL_IDS,
   WORKSPACE_TOOL_ENABLEMENT_UI_ENABLED,
   resolveWorkspaceToolWireName,
@@ -24,34 +23,21 @@ test("enablement ids: 普通模式 5 项且顺序固定", () => {
   assert.deepEqual([...WORKSPACE_TOOL_ENABLEMENT_NORMAL_IDS], workspaceToolEnablementIds("normal"));
 });
 
-test("enablement ids: 极简模式 3 项", () => {
-  assert.deepEqual([...workspaceToolEnablementIds("minimal")], [
-    "bash",
-    "str_replace_editor",
-    "subagent",
-  ]);
-  assert.deepEqual([...WORKSPACE_TOOL_ENABLEMENT_MINIMAL_IDS], workspaceToolEnablementIds("minimal"));
-});
-
-test("enablement ids: 作品模式 = 作品工具 + 标准工具", () => {
-  assert.deepEqual(
-    [...workspaceToolEnablementIds("book")],
-    ["book_contents", "book_read", "book_search", "book_update", ...WORKSPACE_TOOL_ENABLEMENT_NORMAL_IDS],
-  );
-});
-
-test("workspaceMode: 三种模式，旧服务端没有 bookMode 时是标准", () => {
+test("retired workspace flags resolve to the same standard tools", () => {
   assert.equal(workspaceMode({}), "normal");
-  assert.equal(workspaceMode({ bookMode: true }), "book");
-  assert.equal(workspaceMode({ harnessMinimal: true }), "minimal");
+  assert.equal(workspaceMode({ bookMode: true }), "normal");
+  assert.equal(workspaceMode({ harnessMinimal: true }), "normal");
+  for (const mode of ["book", "minimal", "harness_minimal"] as const) {
+    assert.equal(workspaceMode({ mode }), "normal");
+  }
 });
 
-test("enablement ids: 标准与极简并集共 7 个稳定 ID（与后端 configurableIds 一致）", () => {
+test("enablement ids: 标准与 Freehand 并集共 6 个稳定 ID（与后端 configurableIds 一致）", () => {
   const union = new Set([
     ...WORKSPACE_TOOL_ENABLEMENT_NORMAL_IDS,
-    ...WORKSPACE_TOOL_ENABLEMENT_MINIMAL_IDS,
+    ...workspaceToolEnablementIds("freehand"),
   ]);
-  assert.equal(union.size, 7);
+  assert.equal(union.size, 6);
 });
 
 /* ---------- Override 名显示 ---------- */

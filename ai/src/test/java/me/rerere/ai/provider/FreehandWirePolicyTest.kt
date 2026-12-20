@@ -9,7 +9,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class FreehandWirePolicyTest {
-    private val policy = WorkspaceToolWirePolicy(allowedSingleClientTool = "rikki_bash")
+    private val policy = WorkspaceToolWirePolicy(freehandCommandName = "rikki_bash")
     private val tool = """{"type":"function","name":"rikki_bash"}"""
     private fun body(tools: String, fields: String = "") =
         Json.parseToJsonElement("""{"tools":[$tools],"temperature":0.5$fields}""").jsonObject
@@ -22,7 +22,7 @@ class FreehandWirePolicyTest {
     @Test fun chatCompletionsBlocksLegacyAndForcedCalls() {
         val chat = """{"type":"function","function":{"name":"rikki_bash"}}"""
         policy.enforceChatCompletionsBody(body(chat, ""","tool_choice":"auto""""))
-        rejects("functions") { policy.enforceChatCompletionsBody(body(chat, ""","functions":[]""")) }
+        rejects("functions") { policy.enforceChatCompletionsBody(body(chat, ""","functions":[{"name":"unexpected"}]""")) }
         for (mode in listOf("required", "none")) {
             rejects("tool_choice") { policy.enforceChatCompletionsBody(body(chat, ""","tool_choice":"$mode"""")) }
         }
@@ -63,6 +63,33 @@ class FreehandWirePolicyTest {
         policy.enforceDevinChatTools(listOf(DevinTool(name = "rikki_bash")))
         rejects("tools") { policy.enforceDevinChatTools(listOf(DevinTool(name = "bash"))) }
         rejects("tools") { policy.enforceDevinChatTools(emptyList()) }
+    }
+
+    @Test fun collaborationUsesTheIssuedNamesAcrossAdaptingProviders() {
+        val mixed = policy.copy(freehandToolNames = setOf("rikki_bash", "coordinate"))
+        val contact = """{"type":"function","name":"coordinate","parameters":{"type":"object"}}"""
+        val chat = """{"type":"function","function":{"name":"rikki_bash"}},{"type":"function","function":{"name":"coordinate"}}"""
+        mixed.enforceChatCompletionsBody(body(chat, ""","mcp_servers":[],"toolConfig":{"functionCallingConfig":{"mode":"NONE"}}"""))
+        mixed.enforceResponsesApiBody(body("$contact,$tool"))
+        mixed.enforceGoogleInteractionsBody(body("$tool,$contact"))
+        mixed.enforceClaudeMessagesBody(body("""{"name":"coordinate"},{"name":"rikki_bash"}"""))
+        val nested = """{"functionDeclarations":[{"name":"coordinate"},{"name":"rikki_bash"}]}"""
+        mixed.enforceGoogleGenerateContentBody(body(nested,
+            ""","toolConfig":{"functionCallingConfig":{"allowedFunctionNames":["coordinate"]}}"""))
+        mixed.enforceDevinChatTools(listOf(DevinTool(name = "rikki_bash"), DevinTool(name = "coordinate")))
+        rejects("tools") { mixed.enforceResponsesApiBody(body("$tool,$tool")) }
+        rejects("tools") { mixed.enforceResponsesApiBody(body("$contact,$tool,$contact")) }
+        rejects("tools") { mixed.enforceGoogleGenerateContentBody(body(nested.replace("coordinate", "wrong"))) }
+    }
+
+    @Test fun disabledCommandsAllowPlainTextAndCommunicationOnly() {
+        val none = WorkspaceToolWirePolicy(freehandToolNames = emptySet())
+        for (raw in listOf("""{"tool_choice":"none","vendor":{"x":1}}""", """{"tools":null}""", """{"functions":[]}""")) {
+            none.enforceChatCompletionsBody(Json.parseToJsonElement(raw).jsonObject)
+        }
+        val communication = none.copy(freehandToolNames = setOf("coordinate"))
+        communication.enforceResponsesApiBody(body("""{"type":"function","name":"coordinate"}"""))
+        rejects("tools") { communication.enforceResponsesApiBody(body(tool)) }
     }
 
     @Test fun noChangeForOtherModes() {

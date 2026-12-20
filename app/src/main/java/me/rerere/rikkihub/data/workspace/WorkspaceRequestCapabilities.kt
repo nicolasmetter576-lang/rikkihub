@@ -1,6 +1,5 @@
 package me.rerere.rikkihub.data.workspace
 
-import me.rerere.rikkihub.data.ai.tools.BookPromptLanguage
 import me.rerere.rikkihub.data.ai.tools.BuiltinToolIds
 import me.rerere.rikkihub.data.db.entity.CodemodeMode
 
@@ -26,7 +25,6 @@ import me.rerere.rikkihub.data.db.entity.CodemodeMode
 data class WorkspaceRequestCapabilities(
     val workspaceId: String,
     val workspaceName: String,
-    val harnessMinimal: Boolean,
     val availableToolNames: Map<String, String>,
     val exposedTargets: Set<String>,
     val policyEpoch: Long = 0L,
@@ -39,12 +37,8 @@ data class WorkspaceRequestCapabilities(
     val instructionsEligible: Boolean = false,
     /** FILES directory the agent is confined to in this request; null = whole workspace. */
     val filesScope: String? = null,
-    /** Book workspaces: which set of tool prompts this request uses; null = not a book workspace. */
-    val promptLanguage: BookPromptLanguage? = null,
     /** Rendered `{{rootfs_environment}}` lines (shell + distribution) captured with this snapshot. */
     val rootfsEnvironment: String = "",
-    /** Book workspaces: the book has locked chapters or passages (the reminder then adds one line about them). */
-    val bookLocked: Boolean = false,
     /** Remote SSH workspaces: shell tools execute on the remote PC and cannot access phone-local `/tool_outputs` or `/subagent_runs`. */
     val remoteEnabled: Boolean = false,
     /** Raw configured remote directory path (never trimmed) captured for remote prompt/tool rendering. */
@@ -67,8 +61,6 @@ data class WorkspaceRequestCapabilities(
     val codemodeManagedToolCount: Int = 0,
     /** Deferred MCP tools callable inside Codemode without top-level schema bloat. */
     val codemodeDeferredMcpCount: Int = 0,
-    /** 子代理可能只拥有极简编辑器的 view 命令。 */
-    val editorViewOnly: Boolean = false,
 ) {
     /** [stableId] 对应的本次 wire 名（null = 未启用/不在快照）。 */
     fun wireNameOf(stableId: String): String? = availableToolNames[stableId]
@@ -118,7 +110,6 @@ data class WorkspaceRequestCapabilities(
         /** 可回读手机本地挂载目录的文件读取工具稳定 ID（远程工作区专用）。 */
         val LOCAL_FILE_READBACK_TOOL_IDS: List<String> = listOf(
             BuiltinToolIds.WORKSPACE_READ_FILE,
-            BuiltinToolIds.STR_REPLACE_EDITOR,
         )
 
         /** 可回读工具输出的稳定 ID，按提示偏好排序（shell 族优先，可直接 grep/cat）。 */
@@ -126,7 +117,6 @@ data class WorkspaceRequestCapabilities(
             BuiltinToolIds.BASH,
             BuiltinToolIds.WORKSPACE_SHELL,
             BuiltinToolIds.WORKSPACE_READ_FILE,
-            BuiltinToolIds.STR_REPLACE_EDITOR,
         )
     }
 }

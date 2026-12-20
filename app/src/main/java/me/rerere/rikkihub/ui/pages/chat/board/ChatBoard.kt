@@ -123,6 +123,7 @@ import me.rerere.rikkihub.data.datastore.getAssistantById
 import me.rerere.rikkihub.data.model.CollaborationMode
 import me.rerere.rikkihub.data.model.Conversation
 import me.rerere.rikkihub.data.model.resolveCollaboration
+import me.rerere.rikkihub.data.model.automaticCollaboration
 import me.rerere.rikkihub.ui.context.LocalSettings
 import me.rerere.rikkihub.data.repository.BoardRepository
 import me.rerere.rikkihub.data.repository.BoardRepository.Destination
@@ -1655,7 +1656,9 @@ fun rememberChatBoard(
             .flatMapLatest { id -> steward.observeSteward(id) }
     }.collectAsState(initial = null)
     val assistant = LocalSettings.current.getAssistantById(conversation.value.assistantId)
-    val selectedMode = rememberUpdatedState((conversation.value.collaborationOverride ?: assistant?.collaboration)?.mode)
+    val selectedMode = rememberUpdatedState(assistant?.takeUnless { conversation.value.automaticCollaboration(it) }?.let {
+        conversation.value.resolveCollaboration(it, view?.settings).mode
+    })
     val solo = assistant?.let { conversation.value.resolveCollaboration(it, view?.settings).mode == CollaborationMode.SOLO } == true
     val replyPath = if (view == null || view.board.locked || updatingState.value || generating.value) {
         emptyList()

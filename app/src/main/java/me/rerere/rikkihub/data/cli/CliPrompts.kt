@@ -7,7 +7,6 @@ import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkihub.data.ai.dice.DiceRecord
 import me.rerere.rikkihub.data.ai.prompts.buildMemoryPrompt
-import me.rerere.rikkihub.data.ai.tools.BookPromptLanguage
 import me.rerere.rikkihub.data.ai.tools.escapeSkillXmlText
 import me.rerere.rikkihub.data.ai.tools.formatAvailableSkillsXml
 import me.rerere.rikkihub.data.ai.tools.formatEffectiveSkillsXml
@@ -70,7 +69,6 @@ object CliPrompts {
         allSkills: List<SkillMetadata> = emptyList(),
         usesSharedWorkspace: Boolean = false,
         memoryFiles: List<MemoryFile> = emptyList(),
-        bookPromptLanguage: BookPromptLanguage? = null,
         bridgedToolCheatSheet: String? = null,
         skillDelivery: SkillDelivery? = skillDelivery(assistant, allSkills, usesSharedWorkspace, true, exposedTargets, filesScope),
     ): String {
@@ -101,7 +99,6 @@ object CliPrompts {
             rootfsEnvironment = rootfsEnvironment,
             usesSharedWorkspace = usesSharedWorkspace,
             memoryFiles = memoryFiles,
-            bookPromptLanguage = bookPromptLanguage,
             bridgedToolCheatSheet = bridgedToolCheatSheet,
             skillDelivery = skillDelivery,
         )
@@ -168,7 +165,7 @@ object CliPrompts {
         val content: String,
     )
 
-    /** RikkiHub's own CLI sections (workspace env, Book Mode guide, memory prompt, skills, bridged tool cheat sheet, `<rk-title>`). */
+    /** RikkiHub's own CLI sections (workspace env, memory prompt, skills, bridged tool cheat sheet, `<rk-title>`). */
     fun rikkihubAppendix(
         assistant: Assistant,
         settings: Settings,
@@ -177,7 +174,6 @@ object CliPrompts {
         rootfsEnvironment: RootfsEnvironment? = null,
         usesSharedWorkspace: Boolean = false,
         memoryFiles: List<MemoryFile> = emptyList(),
-        bookPromptLanguage: BookPromptLanguage? = null,
         bridgedToolCheatSheet: String? = null,
         skillDelivery: SkillDelivery? = null,
         managedTools: Set<String>? = null,
@@ -189,7 +185,6 @@ object CliPrompts {
         rootfsEnvironment = rootfsEnvironment,
         usesSharedWorkspace = usesSharedWorkspace,
         memoryFiles = memoryFiles,
-        bookPromptLanguage = bookPromptLanguage,
         bridgedToolCheatSheet = bridgedToolCheatSheet,
         skillDelivery = skillDelivery,
         managedTools = managedTools,
@@ -204,7 +199,6 @@ object CliPrompts {
         rootfsEnvironment: RootfsEnvironment? = null,
         usesSharedWorkspace: Boolean = false,
         memoryFiles: List<MemoryFile> = emptyList(),
-        bookPromptLanguage: BookPromptLanguage? = null,
         bridgedToolCheatSheet: String? = null,
         skillDelivery: SkillDelivery? = null,
         managedTools: Set<String>? = null,
@@ -220,17 +214,6 @@ object CliPrompts {
                     if (managedTools == null && (exposedTargets.isNotEmpty() || rootfsEnvironment != null)) add(WORKSPACE_AGENTS_HINT)
                 }
             }.joinToString("\n").takeIf { it.isNotBlank() }
-        }
-
-        val bookSection = if (!usesSharedWorkspace && bookPromptLanguage != null) {
-            when {
-                managedTools == null -> buildCliBookPrompt(bookPromptLanguage)
-                bookPromptLanguage == BookPromptLanguage.ZH ->
-                    "书稿和设定在 /workspace。已锁定的内容和 .book/ 元数据受保护，平行稿目录 .book/branches/ 除外。"
-                else -> "Manuscripts and notes are under /workspace. Locked text and .book/ metadata are protected except parallel drafts under .book/branches/."
-            }
-        } else {
-            null
         }
 
         val memorySection = if (assistant.enableMemory && managedTools != null) {
@@ -312,34 +295,12 @@ object CliPrompts {
 
         val sections = buildList {
             envSection?.takeIf { it.isNotBlank() }?.let { add(PromptSection("workspace_env", "Workspace environment", it)) }
-            bookSection?.takeIf { it.isNotBlank() }?.let { add(PromptSection("book_workspace", "Book workspace guide", it)) }
             memorySection?.takeIf { it.isNotBlank() }?.let { add(PromptSection("memory", "Memory catalog", it)) }
             skillsSection?.takeIf { it.isNotBlank() }?.let { add(PromptSection("skills", "Enabled skills", it)) }
             cheatSheetSection?.takeIf { it.isNotBlank() }?.let { add(PromptSection("bridged_tools", "Bridged MCP tools", it)) }
             titleSection?.takeIf { it.isNotBlank() }?.let { add(PromptSection("message_title", "Title instruction", it)) }
         }
         return sections.joinToString("\n\n") { it.content } to sections
-    }
-
-    /** Concise Book Mode writing workspace guidance adapted to `agy` built-in file tools. */
-    internal fun buildCliBookPrompt(language: BookPromptLanguage): String = when (language) {
-        BookPromptLanguage.ZH -> """
-            <book_workspace>
-            当前工作区处于作品写作模式，书稿与设定文件存放在 `/workspace` 下。
-            - 读写章节和设定稿时请直接使用 `read_file`、`write_file`、`edit_file`，先读相关章节或大纲再动笔修改。
-            - `.book/` 为作品元数据目录，除 `.book/branches/` 下的平行稿外请勿改动。
-            - 用户已定稿锁定的章节或段落不可修改，也不能换方式绕过；如确实需要调整，请先向用户说明。
-            </book_workspace>
-        """.trimIndent()
-
-        BookPromptLanguage.EN -> """
-            <book_workspace>
-            This workspace is in Book writing mode; chapters and notes live under `/workspace`.
-            - Use `read_file`, `write_file`, and `edit_file` for manuscript files, and read the relevant chapter or outline before editing.
-            - Keep `.book/` metadata untouched (except parallel drafts under `.book/branches/`).
-            - Do not modify chapters or passages locked by the user, and do not work around locks via other commands; ask the user first if changes are needed.
-            </book_workspace>
-        """.trimIndent()
     }
 
     /**

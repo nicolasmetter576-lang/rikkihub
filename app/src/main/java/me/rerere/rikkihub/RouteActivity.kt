@@ -156,13 +156,6 @@ import me.rerere.rikkihub.ui.pages.extensions.skills.SkillDetailPage
 import me.rerere.rikkihub.ui.pages.extensions.skills.SkillsPage
 import me.rerere.rikkihub.ui.pages.extensions.workspace.WorkspacePage
 import me.rerere.rikkihub.ui.pages.extensions.workspace.WorkspaceDetailPage
-import me.rerere.rikkihub.ui.pages.extensions.workspace.book.BookImportPage
-import me.rerere.rikkihub.ui.pages.extensions.workspace.book.BookOutlinePage
-import me.rerere.rikkihub.ui.pages.extensions.workspace.book.BookBranchMergePage
-import me.rerere.rikkihub.ui.pages.extensions.workspace.book.BookHistoryPage
-import me.rerere.rikkihub.ui.pages.extensions.workspace.book.BookReplacePage
-import me.rerere.rikkihub.ui.pages.extensions.workspace.book.BookTrashPage
-import me.rerere.rikkihub.ui.pages.extensions.workspace.book.ChapterOutlinePage
 import me.rerere.rikkihub.ui.pages.extensions.workspace.WorkspaceDeviceDirectoryPage
 import me.rerere.rikkihub.ui.pages.extensions.workspace.WorkspaceLanSyncPage
 import me.rerere.rikkihub.ui.pages.extensions.workspace.WorkspaceFileEditorPage
@@ -183,7 +176,6 @@ import me.rerere.rikkihub.ui.pages.setting.SettingPromptTemplateEditPage
 import me.rerere.rikkihub.ui.pages.setting.SettingPromptTemplatesPage
 import me.rerere.rikkihub.ui.pages.setting.SettingQubaguPage
 import me.rerere.rikkihub.ui.pages.setting.SettingTuiqiaoPage
-import me.rerere.rikkihub.ui.pages.setting.SettingBookPage
 import me.rerere.rikkihub.ui.pages.setting.SettingZaizaoPage
 import me.rerere.rikkihub.ui.pages.setting.SettingPreferencesThemePage
 import me.rerere.rikkihub.ui.pages.setting.SettingPreferencesGeneralPage
@@ -894,7 +886,7 @@ class RouteActivity : ComponentActivity() {
                         }
 
                         entry<Screen.SettingBook> {
-                            SettingBookPage()
+                            SettingPage()
                         }
 
                         entry<Screen.SettingZaizao> {
@@ -1026,33 +1018,16 @@ class RouteActivity : ComponentActivity() {
                             WorkspacePage()
                         }
 
-                        entry<Screen.BookImport> { key ->
-                            BookImportPage(key.workspaceId)
-                        }
-
-                        entry<Screen.BookOutline> { key ->
-                            BookOutlinePage(key.workspaceId)
-                        }
-
-                        entry<Screen.ChapterOutline> { key ->
-                            ChapterOutlinePage(key.workspaceId, key.chapterId)
-                        }
-
                         entry<Screen.BookHistory> { key ->
-                            BookHistoryPage(key.workspaceId, key.path, key.noticeId)
+                            WorkspaceFileEditorPage(key.workspaceId, WorkspaceStorageArea.FILES, key.path)
                         }
-                        entry<Screen.BookBranchMerge> { key ->
-                            BookBranchMergePage(key.workspaceId, key.branchId)
-                        }
-                        entry<Screen.BookTurnReview> { key ->
-                            me.rerere.rikkihub.ui.pages.extensions.workspace.book.BookTurnReviewPage(key.workspaceId, key.conversationId, key.messageId)
-                        }
-                        entry<Screen.BookTrash> { key ->
-                            BookTrashPage(key.workspaceId)
-                        }
-                        entry<Screen.BookReplace> { key ->
-                            BookReplacePage(key.workspaceId)
-                        }
+                        entry<Screen.BookImport> { key -> RetiredWorkspacePage(key.workspaceId) }
+                        entry<Screen.BookOutline> { key -> RetiredWorkspacePage(key.workspaceId) }
+                        entry<Screen.ChapterOutline> { key -> RetiredWorkspacePage(key.workspaceId) }
+                        entry<Screen.BookBranchMerge> { key -> RetiredWorkspacePage(key.workspaceId) }
+                        entry<Screen.BookTurnReview> { key -> RetiredWorkspacePage(key.workspaceId) }
+                        entry<Screen.BookTrash> { key -> RetiredWorkspacePage(key.workspaceId) }
+                        entry<Screen.BookReplace> { key -> RetiredWorkspacePage(key.workspaceId) }
 
                         entry<Screen.WorkspaceDetail> { key ->
                             WorkspaceDetailPage(key.id)
@@ -1591,4 +1566,13 @@ internal fun sanitizeRestoredNavBackStack(
     if (backStack.isEmpty()) {
         backStack.add(fallbackStart())
     }
+}
+
+
+@Composable
+private fun RetiredWorkspacePage(workspaceId: String) {
+    val toaster = LocalToaster.current
+    val text = androidx.compose.ui.res.stringResource(R.string.workspace_legacy_book_files)
+    LaunchedEffect(workspaceId) { toaster.show(text, type = ToastType.Info) }
+    WorkspaceDetailPage(workspaceId, showFiles = true)
 }

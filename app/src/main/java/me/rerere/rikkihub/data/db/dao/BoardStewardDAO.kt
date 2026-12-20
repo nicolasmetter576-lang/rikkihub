@@ -1,11 +1,13 @@
 package me.rerere.rikkihub.data.db.dao
 
 import androidx.room.Dao
+import androidx.room.Embedded
 import androidx.room.Insert
 import androidx.room.Query
 import androidx.room.Transaction
 import androidx.room.Upsert
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
 import me.rerere.rikkihub.data.board.CompanionReport.ReferenceResult
 import me.rerere.rikkihub.data.db.entity.BoardStewardEntity
 import me.rerere.rikkihub.data.db.entity.BoardStewardInboxEntity
@@ -37,6 +39,15 @@ interface BoardStewardDAO {
 
     @Query("SELECT * FROM board_steward_message WHERE conversation_id = :conversationId AND seq < :before ORDER BY seq DESC LIMIT :limit")
     suspend fun messagesBefore(conversationId: String, before: Long, limit: Int): List<BoardStewardMessageEntity>
+
+    @Query("""
+        SELECT part.* FROM board_steward_message requested
+        JOIN board_steward_message part ON part.conversation_id = requested.conversation_id
+            AND (part.seq = requested.seq OR part.turn_seq = requested.turn_seq)
+        WHERE requested.conversation_id = :conversationId AND requested.seq = :seq
+            AND requested.kind = 'USER' AND part.kind = 'USER' ORDER BY part.seq
+    """)
+    suspend fun requestsInTurn(conversationId: String, seq: Long): List<BoardStewardMessageEntity>
 
     @Query("SELECT seq FROM board_steward_message WHERE conversation_id = :conversationId AND kind = 'CHECKPOINT' ORDER BY seq")
     suspend fun checkpointSequences(conversationId: String): List<Long>
@@ -91,18 +102,56 @@ interface BoardStewardDAO {
     @Insert
     suspend fun insertInbox(item: BoardStewardInboxEntity)
 
-    @Query("SELECT * FROM board_steward_inbox WHERE conversation_id = :conversationId ORDER BY created_at, id")
-    suspend fun getInbox(conversationId: String): List<BoardStewardInboxEntity>
+    @Query("""SELECT EXISTS (SELECT 1 FROM board_steward_inbox WHERE conversation_id = :conversationId AND id = :id)
+        OR EXISTS (SELECT 1 FROM work_task WHERE conversation_id = :conversationId AND id = :id AND role = 'companion')""")
+    suspend fun receivedMaterial(conversationId: String, id: String): Boolean
 
-    @Query("SELECT * FROM board_steward_inbox WHERE conversation_id = :conversationId ORDER BY created_at, id")
-    fun observeInbox(conversationId: String): Flow<List<BoardStewardInboxEntity>>
+    data class InboxRow(@Embedded val item: BoardStewardInboxEntity, val textBytes: Int)
+
+    // A single large TEXT value can exceed CursorWindow even when querying just one row.
+    @Query("""
+        SELECT id, conversation_id, source, created_at, target, images,
+            length(CAST(text AS BLOB)) AS textBytes,
+            CASE WHEN length(CAST(text AS BLOB)) <= :chunkSize THEN text ELSE '' END AS text
+        FROM board_steward_inbox WHERE conversation_id = :conversationId AND (:itemId IS NULL OR id = :itemId)
+        ORDER BY created_at, id
+    """)
+    suspend fun inboxRows(conversationId: String, chunkSize: Int, itemId: String?): List<InboxRow>
+
+    @Query("SELECT substr(CAST(text AS BLOB), :offset + 1, :chunkSize) FROM board_steward_inbox WHERE id = :id")
+    suspend fun inboxChunk(id: String, offset: Int, chunkSize: Int): ByteArray
+
+    @Transaction
+    suspend fun getInbox(conversationId: String, itemId: String? = null): List<BoardStewardInboxEntity> {
+        val chunkSize = 256 * 1024
+        return inboxRows(conversationId, chunkSize, itemId).map { (item, length) ->
+            if (length <= chunkSize) return@map item
+            val bytes = ByteArray(length)
+            for (offset in bytes.indices step chunkSize) {
+                inboxChunk(item.id, offset, chunkSize).copyInto(bytes, offset)
+            }
+            item.copy(text = bytes.decodeToString(throwOnInvalidSequence = true))
+        }
+    }
+
+    @Query("SELECT id FROM board_steward_inbox WHERE conversation_id = :conversationId")
+    fun observeInboxIds(conversationId: String): Flow<List<String>>
+
+    fun observeInbox(conversationId: String): Flow<List<BoardStewardInboxEntity>> =
+        observeInboxIds(conversationId).map { getInbox(conversationId) }
+
+    @Query("""
+        SELECT id, conversation_id, source, created_at, target, images, substr(text, 1, :characters) AS text
+        FROM board_steward_inbox WHERE conversation_id = :conversationId ORDER BY created_at, id
+    """)
+    fun observeInboxPreviews(conversationId: String, characters: Int): Flow<List<BoardStewardInboxEntity>>
 
     @Query("DELETE FROM board_steward_inbox WHERE id IN (:ids)")
     suspend fun deleteInbox(ids: List<String>)
 
     @Transaction
     suspend fun updateInboxIfCurrent(row: BoardStewardInboxEntity, target: String?): Boolean {
-        if (row !in getInbox(row.conversationId)) return false
+        if (row !in getInbox(row.conversationId, row.id)) return false
         deleteInbox(listOf(row.id))
         if (target != null) insertInbox(row.copy(target = target))
         return true
@@ -115,7 +164,7 @@ interface BoardStewardDAO {
         messages: List<BoardStewardMessageEntity>,
         steward: BoardStewardEntity?,
     ): Boolean {
-        if (inbox.isNotEmpty() && !getInbox(conversationId).containsAll(inbox)) return false
+        if (inbox.any { it !in getInbox(conversationId, it.id) }) return false
         if (steward == null) {
             deleteInbox(inbox.map { it.id })
         } else {

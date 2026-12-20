@@ -32,6 +32,7 @@ import me.rerere.rikkihub.data.files.SkillFrontmatterParser
 import me.rerere.rikkihub.data.files.SkillMetadata
 import me.rerere.rikkihub.data.files.filesForProjection
 import me.rerere.rikkihub.data.model.Assistant
+import me.rerere.rikkihub.data.model.CollaborationConfig
 import me.rerere.rikkihub.data.model.CollaborationMode
 import me.rerere.rikkihub.data.model.Conversation
 import me.rerere.rikkihub.data.model.specialistDispatch
@@ -132,7 +133,6 @@ data class AgySpecialistPreview(
     val model: String,
     val tools: List<String>,
     val acceptsContext: Boolean,
-    val viewOnlyEditor: Boolean,
 )
 
 /** Transparent pre-send composition breakdown displayed in `AgyGuardSheet` and Web preview API. */
@@ -344,9 +344,9 @@ class AgyProfileStore(private val root: File) {
         val tools = LinkedHashSet<String>()
         if (workspace != null) {
             val parsed = WorkspaceToolEnablement.tryParse(workspace.toolEnablement)
-            if (parsed != null && !workspace.hasConflictingModeFlags) {
+            if (parsed != null) {
                 when (workspace.mode) {
-                    WorkspaceMode.NORMAL, WorkspaceMode.BOOK -> {
+                    WorkspaceMode.NORMAL -> {
                         if (parsed.toolEnabled(BuiltinToolIds.WORKSPACE_READ_FILE)) tools += "read_file"
                         if (parsed.toolEnabled(BuiltinToolIds.WORKSPACE_WRITE_FILE)) tools += "write_file"
                         if (parsed.toolEnabled(BuiltinToolIds.WORKSPACE_EDIT_FILE)) tools += "edit_file"
@@ -354,13 +354,6 @@ class AgyProfileStore(private val root: File) {
                     }
 
                     WorkspaceMode.FREEHAND -> if (workspace.isFreehandCommandEnabled()) tools += "run_command"
-
-                    WorkspaceMode.HARNESS_MINIMAL -> {
-                        if (parsed.toolEnabled(BuiltinToolIds.STR_REPLACE_EDITOR)) {
-                            tools += listOf("read_file", "write_file", "edit_file")
-                        }
-                        if (parsed.toolEnabled(BuiltinToolIds.BASH)) tools += "run_command"
-                    }
                 }
                 if (workspace.mode != WorkspaceMode.FREEHAND && allowNativeSubagents && parsed.toolEnabled(BuiltinToolIds.SUBAGENT)) {
                     tools += AGY_SUBAGENT_TOOLS
@@ -428,6 +421,76 @@ class AgyProfileStore(private val root: File) {
         val base: List<String>,
         val effective: List<String>,
     )
+
+    /** Local roles needing interactive approval cannot run as native AGY agents. */
+    internal data class ManagedLocalRoles(
+        val roleIds: Set<String>,
+        val actions: Set<String>,
+        val confirmDispatch: Boolean,
+        val guard: AgyGuardEvalContext,
+    ) {
+        fun checkAction(id: String, args: JsonObject) {
+            require(id in actions) { "This workspace action is unavailable." }
+            val native = nativeAction.getValue(id)
+            val input = if (native == "run_command") buildJsonObject {
+                put("CommandLine", args.str("command").orEmpty())
+                put("Cwd", args.str("cwd")?.let { AgyGuardEvaluator.normalizeGuestPath(it, "/workspace") } ?: guard.cwd)
+            } else buildJsonObject { put("Path", args.str("path") ?: guard.cwd) }
+            val decision = AgyGuardEvaluator.evaluate(buildJsonObject {
+                put("hookEventName", "PreToolUse")
+                put("cwd", guard.cwd)
+                put("toolCall", buildJsonObject {
+                    put("name", native)
+                    put("args", input)
+                })
+            }, guard)
+            require(decision.str("decision") == "allow") { decision.str("reason") ?: "The workspace guard denied this action." }
+        }
+    }
+
+    internal fun managedLocalRoles(
+        workspace: WorkspaceEntity,
+        cli: ConversationCliSession,
+        assistant: Assistant,
+        hostFiles: File,
+        filesScope: String?,
+        cwd: String?,
+        guard: AgyGuardConfig,
+        disabledNative: Set<String>,
+        disabledTools: Set<String>,
+    ): ManagedLocalRoles? {
+        if (!guard.enabled || !guard.subagentWhitelistEnabled || workspace.remoteEnabled ||
+            workspace.mode != WorkspaceMode.NORMAL || workspace.effectiveCodemodeMode == CodemodeMode.ONLY ||
+            workspace.id != assistant.workspaceId?.toString() || assistant.subagents.legacyWorkspaceId == workspace.id ||
+            resolveEffectiveMode(cli, guard, false) !in setOf(AgyProfileMode.NATIVE_ALIGNED, AgyProfileMode.WORKSPACE_AGENT) ||
+            !requiresManagedApproval(workspace)
+        ) return null
+        val selection = selectTools(cli, workspace, hostFiles, filesScope, assistant, guard,
+            usesSharedWorkspace = false, allowNativeSubagents = true, disabledNativeTools = disabledNative)
+        if ("invoke_subagent" !in selection.effective || BuiltinToolIds.SUBAGENT in disabledTools) return null
+        val roles = WorkspaceSubagentPresets.tryParse(workspace.subagentPresets) ?: return null
+        val reserved = reservedAgentNames(selection.agents) + selection.agents.map { it.name.lowercase() } +
+            (guard.allowedWorkspaceSubagents + guard.customAllowedSubagents).map(::sanitizeAgentName) +
+            sanitizeAgentName(selection.chosen?.let { "rikkihub-ws-${sanitizeAgentName(it.name)}" } ?: MAIN_AGENT_NAME)
+        val keyCounts = roles.groupingBy { sanitizeAgentName(it.key) }.eachCount()
+        val eligible = roles.filter {
+            it.canInheritAgy(workspace.subagentModelId) && it.key == sanitizeAgentName(it.key) &&
+                it.key !in reserved && keyCounts[it.key] == 1
+        }.mapTo(linkedSetOf()) { it.id }
+        if (eligible.isEmpty()) return null
+        val actions = declaredWorkspaceToolIds(workspace).filterTo(linkedSetOf()) {
+            nativeAction[it] in selection.effective && it !in disabledTools && AcpLocalBridge.NATIVE_PREFIX + it !in disabledTools &&
+                (BuiltinToolIds.WORKSPACE_READ_FILE !in disabledTools || it !in WorkspaceToolEnablement.discoveryIds)
+        }
+        val directory = WorkspaceFilesScope.normalize(cwd)?.let(WorkspaceFilesScope::guestPath) ?: "/workspace"
+        return ManagedLocalRoles(
+            eligible, actions, resolveWorkspaceToolApproval(BuiltinToolIds.SUBAGENT, workspace.toolApprovalOverrides()),
+            AgyGuardEvalContext(
+                workspace.id, hostFiles, filesScope, directory, isSharedRuntime = workspace.isSharedRuntime, config = guard,
+                allowedBuiltinTools = selection.effective.toSet(), exposedTargets = workspace.exposedMountTargets() - "/skills",
+            ),
+        )
+    }
 
     /** History, skills and the generated agent must use the same snapshot of the workspace frontmatter. */
     internal fun selectTools(
@@ -561,7 +624,7 @@ class AgyProfileStore(private val root: File) {
             )
         }
 
-        val mcpTools = if (freehand) emptyList() else bridgedMcpTools.sorted()
+        val mcpTools = if (freehand && catalogueIdentity == null) emptyList() else bridgedMcpTools.sorted()
         val hasMcpTools = mcpTools.isNotEmpty()
         val usesWorkspaceAgentOwnBody = effectiveMode == AgyProfileMode.WORKSPACE_AGENT && !cliSession.replaceWorkspaceAgentBody
         val effectiveBuiltinTools = selection.effective
@@ -571,7 +634,10 @@ class AgyProfileStore(private val root: File) {
         val resolvedAgentName = generateSequence(0) { it + 1 }
             .map { if (it == 0) base else "$base-$it" }.first { it !in occupied }
         val agentBody = when {
-            freehand -> stableSystemPrompt.ifBlank { AGY_FREEHAND_RUNTIME_PROMPT }
+            freehand -> listOfNotNull(
+                stableSystemPrompt.ifBlank { AGY_FREEHAND_RUNTIME_PROMPT },
+                bridgedToolGuide?.takeIf { hasMcpTools && it.isNotBlank() },
+            ).joinToString("\n\n")
             usesWorkspaceAgentOwnBody -> requireNotNull(chosenWsAgent).body
             else -> stableSystemPrompt.ifBlank { DEFAULT_NEUTRAL_PROMPT }
         }
@@ -600,6 +666,8 @@ class AgyProfileStore(private val root: File) {
             val issue = when {
                 !preset.enabled -> AgyProjectionIssue.DISABLED
                 !guardConfig.enabled || !guardConfig.subagentWhitelistEnabled -> AgyProjectionIssue.UNMANAGED
+                workspace != null && requiresManagedApproval(workspace) && preset.canInheritAgy(workspace.subagentModelId) ->
+                    AgyProjectionIssue.APPROVAL_REQUIRED
                 "invoke_subagent" !in effectiveBuiltinTools || "invoke_subagent" !in baseBuiltinTools ||
                     workspace?.effectiveCodemodeMode == CodemodeMode.ONLY -> AgyProjectionIssue.TOOL_DISABLED
                 key != sanitizeAgentName(key) || keyCounts[key] != 1 || key in reserved -> AgyProjectionIssue.NAME_CONFLICT
@@ -689,8 +757,8 @@ class AgyProfileStore(private val root: File) {
             appendLine("profile=${Json.encodeToString(guardConfig)}")
             val fixed = cliSession.forChannelReuse()
             appendLine("model=${fixed.modelId}:${fixed.modeId}:${Json.encodeToString<Map<String, String>>(fixed.configValues.toSortedMap())}")
+            if (!freehand || hasMcpTools) appendLine("catalogue=$catalogueIdentity:${Json.encodeToString(mcpTools)}")
             if (!freehand) {
-                appendLine("catalogue=$catalogueIdentity:${Json.encodeToString(mcpTools)}")
                 appendLine("assets=${skillDelivery?.via}:${Json.encodeToString(skillHashes)}")
             }
             appendLine("start=$sessionStartText")
@@ -1039,8 +1107,26 @@ class AgyProfileStore(private val root: File) {
         private const val MAX_DETAIL_CONTENT_CHARS = 48_000
         private const val MAX_DETAIL_THINKING_CHARS = 16_000
 
+        private val nativeAction = mapOf(
+            BuiltinToolIds.WORKSPACE_LIST_FILES to "read_file",
+            BuiltinToolIds.WORKSPACE_SEARCH to "read_file",
+            BuiltinToolIds.WORKSPACE_READ_FILE to "read_file",
+            BuiltinToolIds.WORKSPACE_WRITE_FILE to "write_file",
+            BuiltinToolIds.WORKSPACE_EDIT_FILE to "edit_file",
+            BuiltinToolIds.WORKSPACE_SHELL to "run_command",
+        )
+
+        internal fun requiresManagedApproval(workspace: WorkspaceEntity): Boolean {
+            val enabled = declaredWorkspaceToolIds(workspace)
+            val approvals = workspace.toolApprovalOverrides()
+            return BuiltinToolIds.SUBAGENT in enabled && enabled.any {
+                (it in nativeAction || it == BuiltinToolIds.SUBAGENT) && resolveWorkspaceToolApproval(it, approvals)
+            }
+        }
+
         private fun WorkspaceSubagentPreset.canInheritAgy(workspaceModelId: String?): Boolean =
-            enabled && legacyWorkspaceAccess && libraryPresetId == null && builtinKind == null && acceptContext &&
+            enabled && capabilities.isEmpty() && unrecognizedCapabilities.isEmpty() &&
+                libraryPresetId == null && builtinKind == null && acceptContext &&
                 generationConfig == SubagentPresetGenerationConfig() && maxSteps == SUBAGENT_DEFAULT_STEPS &&
                 when (modelSelection) {
                     SubagentPresetModelSelection.FIXED -> false
@@ -1062,20 +1148,20 @@ class AgyProfileStore(private val root: File) {
             assistant: Assistant,
             workspace: WorkspaceEntity?,
             guard: AgyGuardConfig,
+            collaboration: CollaborationConfig,
         ): List<AgyProjectedSubagent> {
             if (workspace == null || assistant.workspaceId?.toString() != workspace.id ||
                 assistant.subagents.legacyWorkspaceId == workspace.id || !conversation.specialistDispatch(assistant) ||
                 !guard.enabled || !guard.subagentWhitelistEnabled
             ) return emptyList()
-            val collaboration = conversation.collaborationOverride ?: assistant.collaboration
-            if (collaboration != null && collaboration.mode != CollaborationMode.SOLO) return emptyList()
-            val selected = collaboration?.enabledSpecialistIds
+            if (collaboration.mode != CollaborationMode.SOLO) return emptyList()
+            val selected = collaboration.enabledSpecialistIds
             return projectWorkspaceSubagentPresets(workspace, ALL_AGY_BUILTIN_TOOLS).filter {
                 selected == null || it.presetId in selected
             }
         }
 
-        /** 只有明确沿用旧工作区权限、模型及参数均可由 agy 表达的角色可进入原生候选。 */
+        /** 需要专属能力、独立模型或生成参数的角色继续由应用调度。 */
         fun projectWorkspaceSubagentPresets(
             workspace: WorkspaceEntity?,
             allowedBuiltinTools: List<String>,
@@ -1083,19 +1169,15 @@ class AgyProfileStore(private val root: File) {
             if (workspace == null || "invoke_subagent" !in allowedBuiltinTools || workspace.remoteEnabled ||
                 workspace.effectiveCodemodeMode == CodemodeMode.ONLY
             ) return emptyList()
-            val approvals = runCatching {
-                Json.decodeFromString<Map<String, Boolean>>(workspace.toolApprovals)
-            }.getOrNull() ?: return emptyList()
-            val enabled = declaredWorkspaceToolIds(workspace).filterNot {
-                resolveWorkspaceToolApproval(it, approvals, workspace.remoteEnabled)
-            }
+            if (requiresManagedApproval(workspace)) return emptyList()
+            val enabled = declaredWorkspaceToolIds(workspace)
             if (BuiltinToolIds.SUBAGENT !in enabled) return emptyList()
             val presets = WorkspaceSubagentPresets.tryParse(workspace.subagentPresets) ?: return emptyList()
             val subTools = allowedBuiltinTools.filter {
                 when (it) {
-                    "read_file" -> BuiltinToolIds.WORKSPACE_READ_FILE in enabled || BuiltinToolIds.STR_REPLACE_EDITOR in enabled
-                    "write_file" -> BuiltinToolIds.WORKSPACE_WRITE_FILE in enabled || BuiltinToolIds.STR_REPLACE_EDITOR in enabled
-                    "edit_file" -> BuiltinToolIds.WORKSPACE_EDIT_FILE in enabled || BuiltinToolIds.STR_REPLACE_EDITOR in enabled
+                    "read_file" -> BuiltinToolIds.WORKSPACE_READ_FILE in enabled
+                    "write_file" -> BuiltinToolIds.WORKSPACE_WRITE_FILE in enabled
+                    "edit_file" -> BuiltinToolIds.WORKSPACE_EDIT_FILE in enabled
                     "run_command" -> BuiltinToolIds.WORKSPACE_SHELL in enabled || BuiltinToolIds.BASH in enabled
                     else -> false
                 }

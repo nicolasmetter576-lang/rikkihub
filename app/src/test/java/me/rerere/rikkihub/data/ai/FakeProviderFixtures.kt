@@ -69,6 +69,7 @@ internal class FakeContext(
 ) : ContextWrapper(null) {
     override fun getFilesDir(): File = filesDirOverride
     override fun getCacheDir(): File = filesDirOverride
+    override fun getNoBackupFilesDir(): File = filesDirOverride
 }
 
 /** 一次 provider 生成尝试的脚本: 正常发出 chunks 后以 [errorAfter] 异常收场(可空)。 */
@@ -266,8 +267,13 @@ internal class WorkspaceToolFixture(val appFiles: File, enabledTool: String) : C
         dao, LocalWorkspaceBackend(manager, RootfsInstaller(manager), File(appFiles, "native"), null), settings,
     )
 
-    suspend fun snapshot() = createWorkspaceToolSnapshot(
+    suspend fun snapshot(
+        overrides: Map<String, me.rerere.rikkihub.data.ai.tools.ToolOverride> = emptyMap(),
+        filesScope: String? = null,
+    ) = createWorkspaceToolSnapshot(
         workspace = workspace,
+        overrides = overrides,
+        filesScope = filesScope,
         workspaceRepository = repository,
         loadWorkspace = repository::getById,
         exposedTargets = repository.executionMountTargets(workspace.id),

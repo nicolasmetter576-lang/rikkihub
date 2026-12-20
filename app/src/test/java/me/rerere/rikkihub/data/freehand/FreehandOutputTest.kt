@@ -84,4 +84,22 @@ class FreehandOutputTest {
         assertFalse(capture("c", "5").partial)
         assertFalse(first.file.exists())
     }
+
+    @Test fun workerOutputsHaveSeparateFoldersAndShareTheConversationQuota() = runBlocking {
+        val store = FreehandOutputStore(tmp.root, conversationLimit = 15)
+        suspend fun capture(owner: String) = store.capture("w", owner, "same",
+            "0123456789".byteInputStream(), "".byteInputStream()).first
+        val first = capture("c.task-one")
+        val second = capture("c.task-two")
+        assertNotEquals(first.file.parentFile, second.file.parentFile)
+        assertEquals(10L, first.saved)
+        assertEquals(5L, second.saved)
+        assertEquals(0L, capture("c").saved)
+        val other = capture("cc.task-one")
+        assertEquals(10L, other.saved)
+        FreehandTranscriptStore.clear(tmp.root, "c")
+        assertTrue(other.file.exists())
+        assertFalse(first.file.exists())
+        assertFalse(second.file.exists())
+    }
 }

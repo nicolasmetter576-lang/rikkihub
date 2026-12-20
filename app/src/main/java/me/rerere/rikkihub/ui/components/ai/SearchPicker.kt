@@ -154,6 +154,7 @@ internal fun SearchPickerButton(
 
 @Composable
 fun SearchPickerSheet(
+    assistantId: kotlin.uuid.Uuid,
     enableSearch: Boolean,
     settings: Settings,
     model: Model?,
@@ -198,6 +199,7 @@ fun SearchPickerSheet(
                 )
             } else {
                 SearchPicker(
+                    assistantId = assistantId,
                     enableSearch = enableSearch,
                     settings = settings,
                     onUpdateSearchMode = onUpdateSearchMode,
@@ -212,6 +214,7 @@ fun SearchPickerSheet(
 
 @Composable
 private fun SearchPicker(
+    assistantId: kotlin.uuid.Uuid,
     enableSearch: Boolean,
     settings: Settings,
     model: Model?,
@@ -261,6 +264,7 @@ private fun SearchPicker(
             }
         }
 
+        WorkerSourceAccess(assistantId) { it == "search_web" || it == "scrape_web" }
         Row(
             modifier = Modifier
                 .fillMaxWidth()

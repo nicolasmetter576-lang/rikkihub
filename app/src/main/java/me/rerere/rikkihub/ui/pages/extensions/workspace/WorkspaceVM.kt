@@ -9,8 +9,6 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
-import me.rerere.rikkihub.data.ai.tools.WorkspacePersistentBashSessionManager
-import me.rerere.rikkihub.data.ai.tools.BookPromptLanguage
 import me.rerere.rikkihub.data.db.entity.CodemodeApprovalPolicy
 import me.rerere.rikkihub.data.db.entity.CodemodeMode
 import me.rerere.rikkihub.data.db.entity.WorkspaceEntity
@@ -37,7 +35,6 @@ import java.util.Locale
 class WorkspaceVM(
     private val repository: WorkspaceRepository,
     private val terminalSessionManager: WorkspaceTerminalSessionManager,
-    private val persistentBashSessionManager: WorkspacePersistentBashSessionManager,
     private val envSetupService: WorkspaceEnvSetupService,
     private val remoteService: WorkspaceRemoteService,
     private val runtimeManager: WorkspaceRuntimeManager,
@@ -97,17 +94,15 @@ class WorkspaceVM(
         codemodeApproval: CodemodeApprovalPolicy = CodemodeApprovalPolicy.FOLLOW_TOOLS,
     ) {
         viewModelScope.launch {
-            val language = if (Locale.getDefault().language == "zh") BookPromptLanguage.ZH else BookPromptLanguage.EN
             val workspace = runCatching {
                 repository.create(
                     name = name,
                     mode = mode,
-                    bookPromptLanguage = language,
                     codemodeMode = codemodeMode,
                     codemodeApproval = codemodeApproval,
                 )
             }.getOrNull() ?: return@launch
-            if (envMirror != null && mode != WorkspaceMode.BOOK) {
+            if (envMirror != null) {
                 runCatching {
                     if (workspace.isSharedRuntime) {
                         if (!runtimeManager.isSharedReady()) {
@@ -267,8 +262,7 @@ class WorkspaceVM(
         codemodeMode: CodemodeMode = CodemodeMode.OFF,
         codemodeApproval: CodemodeApprovalPolicy = CodemodeApprovalPolicy.FOLLOW_TOOLS,
     ): WorkspaceEntity {
-        val language = if (Locale.getDefault().language == "zh") BookPromptLanguage.ZH else BookPromptLanguage.EN
-        return remoteService.createRemoteWorkspace(name, mode, draft, secret, language, codemodeMode, codemodeApproval)
+        return remoteService.createRemoteWorkspace(name, mode, draft, secret, codemodeMode, codemodeApproval)
     }
 
     fun rename(workspace: WorkspaceEntity, name: String) {
@@ -283,7 +277,6 @@ class WorkspaceVM(
                 envSetupService.cancel(workspace.id)
             }
             terminalSessionManager.closeWorkspace(workspace.root)
-            persistentBashSessionManager.closeWorkspaceAndAwait(workspace.id)
             // Credential & SSH pool cleanup runs inside repository.delete() AFTER gate/closer succeed and DB commits.
             repository.delete(workspace.id)
         }

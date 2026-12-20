@@ -9,9 +9,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import me.rerere.ai.ui.UIMessage
 import me.rerere.rikkihub.data.ai.tools.BuiltinToolIds
-import me.rerere.rikkihub.data.ai.tools.BookPromptLanguage
 import me.rerere.rikkihub.data.ai.tools.formatShellResult
-import me.rerere.rikkihub.data.book.history.LockReport
 import me.rerere.rikkihub.data.workspace.UpstreamCaptureTruncation
 import me.rerere.rikkihub.data.workspace.planToolOutputTruncation
 import me.rerere.rikkihub.data.workspace.renderNotice
@@ -48,7 +46,7 @@ class WorkspaceShellTruncationReproTest {
     }
 
     @Test
-    fun `capture flags and book lock status precede the long strings`() {
+    fun `capture flags precede the long strings`() {
         val result = WorkspaceCommandResult(
             exitCode = 1,
             stdout = "normal",
@@ -57,15 +55,13 @@ class WorkspaceShellTruncationReproTest {
             truncated = true,
             stderrTruncated = true,
         )
-        val report = LockReport("chapter.md", chapter = true, restored = true, passages = emptyList(), noSpace = false)
-        val part = formatShellResult(result, BookPromptLanguage.ZH, listOf(report))
+        val part = formatShellResult(result)
         val output = Json.parseToJsonElement(part.text).jsonObject
         assertEquals(
             listOf("exitCode", "timedOut", "truncated", "captureLimitCharsPerStream", "stdoutTruncated",
-                "stderrTruncated", "book_locks_restored", "book_locks", "stdout", "stderr"),
+                "stderrTruncated", "stdout", "stderr"),
             output.keys.toList(),
         )
-        assertEquals(true, output.getValue("book_locks_restored").jsonPrimitive.booleanOrNull)
         assertEquals(UpstreamCaptureTruncation(MAX_OUTPUT_CHARS, false, true), part.upstreamCaptureTruncation())
     }
 

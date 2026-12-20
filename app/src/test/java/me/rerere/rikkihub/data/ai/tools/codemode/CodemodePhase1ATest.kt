@@ -51,8 +51,7 @@ class CodemodePhase1ATest {
 
     private fun workspace(
         id: String = "ws-1",
-        harnessMinimal: Boolean = false,
-        bookMode: Boolean = false,
+        freehand: Boolean = false,
         codemodeMode: String = CodemodeMode.OFF.id,
         codemodeApproval: String = CodemodeApprovalPolicy.FOLLOW_TOOLS.id,
     ) = WorkspaceEntity(
@@ -61,8 +60,7 @@ class CodemodePhase1ATest {
         root = id,
         createdAt = 1L,
         updatedAt = 1L,
-        harnessMinimal = harnessMinimal,
-        bookMode = bookMode,
+        freehand = freehand,
         codemodeMode = codemodeMode,
         codemodeApproval = codemodeApproval,
     )
@@ -91,10 +89,7 @@ class CodemodePhase1ATest {
         override suspend fun setShellCompatibilityMode(id: String, enabled: Boolean, updatedAt: Long) = patch(id, updatedAt) { it.copy(shellCompatibilityMode = enabled) }
         override suspend fun setFirstMessageFileSnapshot(id: String, enabled: Boolean, updatedAt: Long) = patch(id, updatedAt) { it.copy(firstMessageFileSnapshot = enabled) }
         override suspend fun setFirstMessageFileSnapshotDepth(id: String, depth: Int, updatedAt: Long) = patch(id, updatedAt) { it.copy(firstMessageFileSnapshotDepth = depth) }
-        override suspend fun setBookMode(id: String, enabled: Boolean, updatedAt: Long) = patch(id, updatedAt) { it.copy(bookMode = enabled) }
-        override suspend fun setBookPromptLanguage(id: String, language: String, updatedAt: Long) = patch(id, updatedAt) { it.copy(bookPromptLanguage = language) }
         override suspend fun setRemoteEnabled(id: String, enabled: Boolean, updatedAt: Long) = patch(id, updatedAt) { it.copy(remoteEnabled = enabled) }
-        override suspend fun setHarnessMinimal(id: String, enabled: Boolean, updatedAt: Long) = patch(id, updatedAt) { it.copy(harnessMinimal = enabled) }
         override suspend fun setFreehand(id: String, enabled: Boolean, updatedAt: Long) = patch(id, updatedAt) { it.copy(freehand = enabled) }
         override suspend fun setCodemodeMode(id: String, mode: String, updatedAt: Long) = patch(id, updatedAt) { it.copy(codemodeMode = mode) }
         override suspend fun setCodemodeApproval(id: String, approval: String, updatedAt: Long) = patch(id, updatedAt) { it.copy(codemodeApproval = approval) }
@@ -112,18 +107,14 @@ class CodemodePhase1ATest {
     }
 
     @Test
-    fun dao_allows3WayModeTransitions_andRejectsInvalidEnumsOrConflictingModes() = runBlocking {
+    fun dao_allowsModeTransitions_andRejectsInvalidEnums() = runBlocking {
         val dao = InMemoryWorkspaceDAO()
         dao.insert(workspace("w1"))
 
-        // NORMAL -> HARNESS_MINIMAL -> BOOK -> NORMAL
-        dao.updateInTransaction("w1") { it.copy(harnessMinimal = true, bookMode = false) }
-        assertEquals(WorkspaceMode.HARNESS_MINIMAL, dao.getById("w1")!!.mode)
-
-        dao.updateInTransaction("w1") { it.copy(harnessMinimal = false, bookMode = true) }
-        assertEquals(WorkspaceMode.BOOK, dao.getById("w1")!!.mode)
-
-        dao.updateInTransaction("w1") { it.copy(harnessMinimal = false, bookMode = false) }
+        dao.updateInTransaction("w1") { it.copy(freehand = true) }
+        assertEquals(WorkspaceMode.FREEHAND, dao.getById("w1")!!.mode)
+        dao.updateInTransaction("w1") { it.copy(freehand = false) }
+        assertEquals(WorkspaceMode.NORMAL, dao.getById("w1")!!.mode)
         assertEquals(WorkspaceMode.NORMAL, dao.getById("w1")!!.mode)
 
         // Codemode mode + approval targeted updates
@@ -133,12 +124,6 @@ class CodemodePhase1ATest {
         val updated = dao.getById("w1")!!
         assertEquals(CodemodeMode.HYBRID, updated.resolvedCodemodeMode)
         assertEquals(CodemodeApprovalPolicy.NEVER, updated.resolvedCodemodeApproval)
-
-        // Reject simultaneous bookMode + harnessMinimal
-        val conflictError = runCatching {
-            dao.updateInTransaction("w1") { it.copy(harnessMinimal = true, bookMode = true) }
-        }.exceptionOrNull()
-        assertTrue("bookMode + harnessMinimal conflict must fail", conflictError is IllegalArgumentException)
 
         // Reject invalid enum values
         val badModeError = runCatching {
@@ -153,11 +138,11 @@ class CodemodePhase1ATest {
 
         // WorkspaceConfigPatch diff detects all 3 new fields
         val diff = WorkspaceConfigPatch.diff(
-            workspace(harnessMinimal = false, codemodeMode = "off", codemodeApproval = "follow_tools"),
-            workspace(harnessMinimal = true, codemodeMode = "only", codemodeApproval = "always"),
+            workspace(freehand = false, codemodeMode = "off", codemodeApproval = "follow_tools"),
+            workspace(freehand = true, codemodeMode = "only", codemodeApproval = "always"),
         )
         assertTrue(diff.hasChanges)
-        assertEquals(true, diff.harnessMinimal)
+        assertEquals(true, diff.freehand)
         assertEquals("only", diff.codemodeMode)
         assertEquals("always", diff.codemodeApproval)
     }
@@ -191,9 +176,9 @@ class CodemodePhase1ATest {
         assertFalse(WorkspaceHandleClass.FILE_OPERATION in hc)
 
         // Structural mode switch remains structural (affectedStableIds == null)
-        val normalToMinimal = workspaceConfigChangeSpec(workspace(), workspace(harnessMinimal = true))
-        assertNotNull(normalToMinimal)
-        assertNull(normalToMinimal!!.affectedStableIds)
+        val normalToFreehand = workspaceConfigChangeSpec(workspace(), workspace(freehand = true))
+        assertNotNull(normalToFreehand)
+        assertNull(normalToFreehand!!.affectedStableIds)
     }
 
     @Test

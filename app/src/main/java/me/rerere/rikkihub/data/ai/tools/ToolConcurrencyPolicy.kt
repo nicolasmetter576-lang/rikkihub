@@ -33,13 +33,11 @@ data class ToolExecutionConfig(
 object ToolConcurrencyDefaults {
     val PARALLEL_BY_DEFAULT: Set<String> = setOf(
         BuiltinToolIds.WORKSPACE_READ_FILE,
-        BuiltinToolIds.STR_REPLACE_EDITOR, // 仅 view，见 argumentFilter
+        BuiltinToolIds.WORKSPACE_LIST_FILES,
+        BuiltinToolIds.WORKSPACE_SEARCH,
         BuiltinToolIds.SUBAGENT,
         BuiltinToolIds.INVOKE_SPECIALIST,
         BuiltinToolIds.DISPATCH_SPECIALIST,
-        BuiltinToolIds.BOOK_CONTENTS,
-        BuiltinToolIds.BOOK_READ,
-        BuiltinToolIds.BOOK_SEARCH,
         BuiltinToolIds.SEARCH_WEB,
         BuiltinToolIds.SCRAPE_WEB,
         BuiltinToolIds.MEMORY_READ,
@@ -57,17 +55,6 @@ object ToolConcurrencyDefaults {
         BuiltinToolIds.CREATOR_DESCRIBE,
         BuiltinToolIds.CREATOR_GET_CHANGE_STATUS,
     )
-
-    /**
-     * 只在部分参数下可并行的工具：开关打开时也只放行这些参数，其余参数仍独占。
-     * `str_replace_editor` 只有 `view` 是只读的。
-     */
-    fun argumentFilter(id: String): ((JsonElement) -> Boolean)? = when (id) {
-        BuiltinToolIds.STR_REPLACE_EDITOR -> { args ->
-            (args as? JsonObject)?.get("command")?.jsonPrimitive?.contentOrNull == "view"
-        }
-        else -> null
-    }
 
     /** 任务等待和回复按调用顺序登记，不能与同批操作并行。 */
     val exclusiveIds = setOf(BuiltinToolIds.CODEMODE, BuiltinToolIds.COORDINATE)
@@ -87,8 +74,7 @@ internal fun ToolExecutionConfig.specialistDispatchLimit(): Int =
 /** 内置工具 [id] 的最终调度策略。 */
 fun ToolExecutionConfig.builtinConcurrency(id: String): ToolConcurrency {
     if (!isBuiltinParallel(id)) return ToolConcurrency.Exclusive
-    val filter = ToolConcurrencyDefaults.argumentFilter(id) ?: return ToolConcurrency.Parallel
-    return ToolConcurrency.ParallelWhen(filter)
+    return ToolConcurrency.Parallel
 }
 
 /** MCP 工具默认跟随服务器的只读声明，用户覆盖优先。 */

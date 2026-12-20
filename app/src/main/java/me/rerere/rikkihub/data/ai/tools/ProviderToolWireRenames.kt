@@ -8,9 +8,9 @@ import me.rerere.rikkihub.data.workspace.workspaceReminderPrompt
  * Provider 级 wire 工具改名（T-DEVIN-RESERVED）。
  *
  * 背景：Devin 上游（devin-cli 的 Codeium 后端）对部分名字做 MCP 配置校验。
- * 实测 `bash`（harness_minimal 工作区的持久 bash 工具）声明进 Field 10 即
+ * 实测 `bash`（Freehand 的命令工具）声明进 Field 10 即
  * `permission_denied: Unable to process request due to an MCP configuration
- * issue`，而 `str_replace_editor`/`subagent`/`workspace_*` 均放行。同一
+ * issue`，而 `subagent`/`workspace_*` 均放行。同一
  * 保留名校验也可能覆盖历史消息里回放的调用名，因此改名必须端到端同源：
  *
  * - `tools`/`bindings`：`bash` → `rikki_bash`，模型回调与绑定签发
@@ -94,12 +94,11 @@ internal fun ChatToolSnapshot.withProviderWireToolRenames(
             useSkillWireName = newSkillWire,
             codemodeWireName = newCodemodeWire,
         )
-        if (wirePolicy?.allowedSingleClientTool != null) return@let renamed
+        if (wirePolicy?.freehandCommandName != null) return@let renamed
         renamed.copy(
             reminderPrompt = caps.reminderPrompt?.let {
                 workspaceReminderPrompt(
                     workspaceName = caps.workspaceName,
-                    harnessMinimal = caps.harnessMinimal,
                     exposedTargets = caps.exposedTargets,
                     cwd = caps.instructionsCwd,
                     overrides = effectiveOverrides,
@@ -118,8 +117,10 @@ internal fun ChatToolSnapshot.withProviderWireToolRenames(
         bindings = buildToolBindings(finalTools),
         workspaceCapabilities = newCapabilities,
         wireRenames = renames,
-        wirePolicy = wirePolicy?.allowedSingleClientTool?.let { wirePolicy.copy(allowedSingleClientTool = finalTools.single().name) }
-            ?: wirePolicy,
+        wirePolicy = wirePolicy?.copy(
+            freehandCommandName = wirePolicy.freehandCommandName?.let { renames[it] ?: it },
+            freehandToolNames = wirePolicy.freehandToolNames?.mapTo(linkedSetOf()) { renames[it] ?: it },
+        ),
         toolCategories = toolCategories.mapKeys { (name, _) -> renames[name] ?: name },
         collaborationIdentities = collaborationIdentities.mapKeys { (name, _) -> renames[name] ?: name },
     )

@@ -56,12 +56,25 @@ class ChatInputState(@StringRes internal val agyHistoryLabel: Int? = null) {
         val quoted: Boolean,
         val attachments: List<UIMessagePart>,
         val targets: Map<String, String>,
+        val pendingMaterial: Pair<String, String>? = null,
     )
 
+    private var pendingMaterial by mutableStateOf<Pair<String, String>?>(null)
+
+    internal fun materialSubmission(key: String): String {
+        val fingerprint = java.util.UUID.nameUUIDFromBytes(key.encodeToByteArray()).toString()
+        pendingMaterial?.takeIf { it.first == fingerprint }?.let { return it.second }
+        return Uuid.random().toString().also { pendingMaterial = fingerprint to it }
+    }
+
+    internal fun receivedMaterial(operation: String) {
+        if (pendingMaterial?.second == operation) pendingMaterial = null
+    }
+
     internal fun draftValue(): Draft? {
-        if (isEditing() || textContent.text.isEmpty() && attachments.isEmpty()) return null
+        if (isEditing() || textContent.text.isEmpty() && attachments.isEmpty() && pendingMaterial == null) return null
         val selection = textContent.selection
-        return Draft(textContent.text.toString(), selection.start, selection.end, containsQuote, attachments, materialTargets)
+        return Draft(textContent.text.toString(), selection.start, selection.end, containsQuote, attachments, materialTargets, pendingMaterial)
     }
 
     internal fun restoreDraft(draft: Draft) {
@@ -69,6 +82,7 @@ class ChatInputState(@StringRes internal val agyHistoryLabel: Int? = null) {
         quoteInserted = draft.quoted
         attachments = draft.attachments
         materialTargets = draft.targets
+        pendingMaterial = draft.pendingMaterial
     }
 
     /** 编辑中的消息允许改思考内容时不为 null，见 [setContents] */
@@ -78,6 +92,7 @@ class ChatInputState(@StringRes internal val agyHistoryLabel: Int? = null) {
     private var editingAttachmentUrls: Set<String> = emptySet()
 
     fun clearInput() {
+        pendingMaterial = null
         quoteInserted = false
         historyIndex = 0
         if (historyFields.size > 1) historyFields = historyFields.take(1)

@@ -20,6 +20,14 @@ import java.time.Instant
 import java.util.regex.Pattern
 import kotlin.uuid.Uuid
 
+// Appending a reply, streaming its contents or adding alternatives to the original
+// selection must not change the destination of a draft already being written.
+private fun List<MessageNode>.selectedAlternatives() = buildString {
+    for (node in this@selectedAlternatives) {
+        if (node.selectIndex != 0) append(node.id).append('/').append(node.currentMessage.id).append(';')
+    }
+}
+
 @Serializable
 data class Conversation(
     val id: Uuid = Uuid.random(),
@@ -106,12 +114,20 @@ data class Conversation(
         val history: List<MessageNode>,
         val tail: MessageNode,
         val historyPending: Boolean = history.any { it.hasPendingApproval },
+        val branch: String = history.selectedAlternatives(),
     ) : AbstractList<MessageNode>(), RandomAccess {
         override val size = history.size + 1
         override fun get(index: Int) = if (index == history.size) tail else history[index]
         override fun equals(other: Any?) =
             if (other is ReplyNodes && history === other.history) tail == other.tail else super.equals(other)
     }
+
+    @Transient
+    private var branchCache: String? = null
+
+    internal val selectedBranch: String
+        get() = (messageNodes as? ReplyNodes)?.branch ?: branchCache
+            ?: messageNodes.selectedAlternatives().also { branchCache = it }
 
     internal val replyHistory: List<MessageNode>? get() = (messageNodes as? ReplyNodes)?.history
 
@@ -121,7 +137,7 @@ data class Conversation(
         if (nodes is ReplyNodes && nodes.history === history && nodes.tail.currentMessage.id == reply.id) {
             if (nodes.tail.currentMessage === reply) return this
             val tail = nodes.tail.copy(messages = listOf(reply))
-            return copy(messageNodes = ReplyNodes(history, tail, nodes.historyPending))
+            return copy(messageNodes = ReplyNodes(history, tail, nodes.historyPending, nodes.branch))
         }
 
         // A different task may have appended a question since this reply began.

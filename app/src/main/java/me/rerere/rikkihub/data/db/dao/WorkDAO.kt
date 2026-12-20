@@ -103,6 +103,21 @@ interface WorkDAO {
     @Query("SELECT * FROM work_delivery WHERE target_id = :id OR sender_id = :id ORDER BY created_at, rowid")
     suspend fun deliveries(id: String): List<WorkDelivery>
 
+    @Query("SELECT d.* FROM work_delivery d JOIN work_task t ON t.question_id = d.id " +
+        "WHERE d.target_id = :id AND d.kind = 'QUESTION' AND d.stage NOT IN ('FAILED','DISCARDED') " +
+        "ORDER BY d.created_at, d.rowid")
+    suspend fun openQuestions(id: String): List<WorkDelivery>
+
+    @Query("SELECT * FROM work_operation WHERE operation_id = 'defer' AND name = 'DEFER' AND task_id IN " +
+        "(SELECT id FROM work_task WHERE status IN ('UNKNOWN','INTERRUPTED'))")
+    suspend fun deferrals(): List<WorkOperation>
+
+    @Query("SELECT * FROM work_operation WHERE stage IN ('SENT','UNKNOWN','PENDING') AND name IN " +
+        "('coordinate','rk__coordinate','coordinate.ask','coordinate.reply','coordinate.wait'," +
+        "'coordinate.message','coordinate.wake','coordinate.status') AND task_id IN " +
+        "(SELECT id FROM work_task WHERE status NOT IN ('COMPLETED','STOPPED'))")
+    suspend fun unsettledContacts(): List<WorkOperation>
+
     @Query("SELECT * FROM work_delivery WHERE target_id = :id AND stage = 'PENDING' ORDER BY created_at, rowid")
     suspend fun pending(id: String): List<WorkDelivery>
 
@@ -117,6 +132,10 @@ interface WorkDAO {
 
     @Query("SELECT * FROM work_operation WHERE task_id = :taskId AND operation_id = :operationId")
     suspend fun operation(taskId: String, operationId: String): WorkOperation?
+
+    @Query("SELECT * FROM work_operation WHERE task_id = :id AND stage = 'PROCESSED' " +
+        "AND operation_id = CAST(attempt AS TEXT) || ':' || :position ORDER BY attempt DESC LIMIT 1")
+    suspend fun receipt(id: String, position: String): WorkOperation?
 
     @Query(
         "SELECT o.* FROM work_operation o JOIN work_task t ON o.task_id = t.id " +
@@ -147,6 +166,9 @@ interface WorkDAO {
 
     @Query("SELECT * FROM work_version WHERE kind != 'STAGING' GROUP BY sha256, bytes")
     suspend fun storedContents(): List<WorkVersion>
+
+    @Query("SELECT * FROM work_version WHERE kind = 'STAGING' AND created_at < :before")
+    suspend fun unpublishedBefore(before: Long): List<WorkVersion>
 
     @Query("SELECT * FROM work_version WHERE id = :id AND kind != 'STAGING'")
     suspend fun version(id: String): WorkVersion?

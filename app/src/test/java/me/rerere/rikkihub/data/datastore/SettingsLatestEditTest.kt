@@ -9,6 +9,9 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
 import me.rerere.rikkihub.data.model.Assistant
+import me.rerere.rikkihub.data.model.CollaborationConfig
+import me.rerere.rikkihub.data.model.choosesMode
+import me.rerere.rikkihub.data.mutation.MutationConflictException
 import me.rerere.rikkihub.data.mutation.MutationRuntime
 import me.rerere.rikkihub.utils.moveByKey
 import me.rerere.rikkihub.utils.replaceByKey
@@ -42,6 +45,27 @@ class SettingsLatestEditTest {
             val typed = listOf("a", "ab", "abc", "abcd")
             typed.forEach { text -> assertTrue(store.tryUpdate { it.copy(titlePrompt = text) }) }
             assertEquals("abcd", store.settingsSnapshot().titlePrompt)
+        }
+    }
+
+    @Test fun twoEditorsMergeOnlyTheirChangedPreferencesAndDoNotChooseAMode() = runBlocking<Unit> {
+        fixture { store ->
+            val owner = Assistant()
+            store.update { it.copy(assistants = it.assistants + owner) }
+            val base = CollaborationConfig()
+            suspend fun save(submitted: CollaborationConfig?) =
+                store.updateAssistantCollaboration(owner.id, submitted, owner, base)
+            save(base.copy(autoFollow = false))
+            save(base.copy(autoContinue = true))
+            save(base.copy(instructions = "check the source"))
+            val saved = checkNotNull(store.settingsSnapshot().getAssistantById(owner.id)?.collaboration)
+            assertEquals(setOf("autoFollow", "autoContinue", "instructions"), saved.overrideFields)
+            assertFalse(saved.choosesMode)
+            assertFalse(saved.autoFollow)
+            assertTrue(saved.autoContinue)
+            assertTrue(runCatching { save(base.copy(instructions = "another draft")) }.exceptionOrNull() is MutationConflictException)
+            assertTrue(runCatching { save(null) }.exceptionOrNull() is MutationConflictException)
+            assertEquals(saved, store.settingsSnapshot().getAssistantById(owner.id)?.collaboration)
         }
     }
 

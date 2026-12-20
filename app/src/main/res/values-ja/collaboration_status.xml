@@ -10,9 +10,6 @@
     <string name="collab_status_model_conflict">モデルのカスタム設定が専門家の設定と競合しています。</string>
     <string name="collab_status_directory_unavailable">専門家を読み込めません。ライブラリとモデルを確認してください。</string>
     <string name="collab_status_no_material">先に資料を選んでください。</string>
-    <string name="collab_status_text_limit">テキストは 1 回 512 KB までです。分けて送ってください。</string>
-    <string name="collab_status_image_count">画像は 1 回 8 枚までです。</string>
-    <string name="collab_status_image_limit">画像の合計は 20 MB までです。</string>
     <string name="collab_status_image_missing">画像が見つかりません。選び直してください。</string>
     <string name="collab_status_image_read">画像を読み込めません。別の画像を選んでください。</string>
     <string name="collab_status_image_unsupported">このモデルは画像に対応していません。画像対応モデルに切り替えてください。</string>

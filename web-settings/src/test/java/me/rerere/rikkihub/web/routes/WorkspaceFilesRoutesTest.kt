@@ -16,7 +16,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import me.rerere.rikkihub.data.ai.tools.WorkspacePersistentBashSessionManager
 import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.db.dao.WorkspaceDAO
 import me.rerere.rikkihub.data.db.entity.WorkspaceEntity
@@ -54,7 +53,7 @@ class WorkspaceFilesRoutesTest {
                 File(manager.linuxDir(id), ".book").mkdirs()
                 WorkspaceEntity(
                     id = id, name = id, root = id, shellStatus = WorkspaceShellStatus.READY.name,
-                    createdAt = 1, updatedAt = 1, bookMode = id == "book",
+                    createdAt = 1, updatedAt = 1,
                 )
             }
             val dao = Proxy.newProxyInstance(WorkspaceDAO::class.java.classLoader, arrayOf(WorkspaceDAO::class.java)) { _, method, args ->
@@ -67,12 +66,11 @@ class WorkspaceFilesRoutesTest {
             val settings = SettingsStore.forTesting(dataStore, MutationRuntime(File(base, "mutation"), File(base, "restore.marker")), scope)
             val repository = WorkspaceRepository(dao, LocalWorkspaceBackend(manager, RootfsInstaller(manager), File("/nonexistent-native"), null), settings)
             val terminal = unusedService<WebWorkspaceTerminalManager>()
-            val bash = unusedService<WorkspacePersistentBashSessionManager>()
             application {
                 install(ContentNegotiation) { json(JsonInstant) }
                 install(WebSockets)
                 installWebApiStatusPages()
-                routing { route("/api") { workspaceRoutes(repository, terminal, bash, settings) } }
+                routing { route("/api") { workspaceRoutes(repository, terminal, settings) } }
             }
             client.block()
         } finally {
@@ -94,8 +92,8 @@ class WorkspaceFilesRoutesTest {
     }
 
     @Test
-    fun `book files root hides the book directory`() = withApi {
-        assertEquals(setOf("chapter.md", "drafts"), names("book", "?area=FILES"))
+    fun `retired workspaces expose their existing files`() = withApi {
+        assertEquals(setOf(".book", "chapter.md", "drafts"), names("book", "?area=FILES"))
     }
 
     @Test

@@ -1,8 +1,10 @@
 package me.rerere.rikkihub.data.freehand
 
+import android.content.Context
 import kotlinx.coroutines.*
 import kotlinx.serialization.json.*
 import me.rerere.ai.core.MessageRole
+import me.rerere.ai.core.Tool
 import me.rerere.ai.core.ToolExecutionContext
 import me.rerere.ai.core.ToolProgressException
 import me.rerere.ai.provider.Modality
@@ -13,6 +15,11 @@ import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.WorkspaceToolMode
 import me.rerere.ai.ui.limitContext
 import me.rerere.rikkihub.data.ai.tools.isFreehandCommandEnabled
+import me.rerere.rikkihub.data.board.CompanionRoute
+import me.rerere.rikkihub.data.board.StewardRecord
+import me.rerere.rikkihub.data.files.FileFolders
+import me.rerere.rikkihub.service.WorkRun
+import me.rerere.rikkihub.service.cliVirtualModel
 import me.rerere.rikkihub.data.ai.tools.issuedWorkspaceIdentity
 import me.rerere.rikkihub.data.ai.transformers.DocumentAsPromptTransformer
 import me.rerere.rikkihub.data.db.entity.WorkspaceEntity
@@ -30,6 +37,7 @@ import me.rerere.workspace.WorkspaceMountSelection
 import me.rerere.workspace.WorkspaceSafeDelete
 import me.rerere.workspace.ssh.SshEndpointConfig
 import java.io.File
+import java.io.InputStream
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.StandardCopyOption
@@ -54,22 +62,12 @@ internal data class FreehandCommand(val command: String, val timeoutSeconds: Int
     }
 }
 
-internal fun readFreehandFile(root: File, relative: String, limit: Int): ByteArray {
+internal fun openFreehandFile(root: File, relative: String): InputStream {
     require(!relative.startsWith('/') && relative.split('/').none { it == ".." || it == "." || it.isEmpty() })
     val base = root.canonicalFile
     val file = File(base, relative)
-    require(file.canonicalFile == file && file.isFile && file.length() <= limit)
-    return Files.newInputStream(file.toPath(), LinkOption.NOFOLLOW_LINKS).use { input ->
-        val out = java.io.ByteArrayOutputStream()
-        val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
-        while (true) {
-            val n = input.read(buffer)
-            if (n < 0) break
-            require(out.size() + n <= limit)
-            out.write(buffer, 0, n)
-        }
-        out.toByteArray()
-    }
+    require(file.canonicalFile == file && file.isFile)
+    return Files.newInputStream(file.toPath(), LinkOption.NOFOLLOW_LINKS)
 }
 
 internal fun freehandImageExtension(bytes: ByteArray): String {
@@ -80,6 +78,34 @@ internal fun freehandImageExtension(bytes: ByteArray): String {
         has(71, 73, 70, 56) -> "gif"
         has(82, 73, 70, 70) && bytes.size > 12 && bytes.decodeToString(8, 12) == "WEBP" -> "webp"
         else -> error("不支持的图片格式")
+    }
+}
+
+internal suspend fun <T> withFreehandWorker(
+    context: Context,
+    repository: WorkspaceRepository,
+    workspace: WorkspaceEntity?,
+    route: CompanionRoute,
+    model: Model?,
+    tools: List<Tool>,
+    runId: String,
+    block: suspend () -> T,
+): T {
+    if (workspace?.mode != WorkspaceMode.FREEHAND ||
+        model == null && tools.none { it.workspaceIdentity?.mode == WorkspaceToolMode.FREEHAND }
+    ) {
+        return block()
+    }
+    val task = currentCoroutineContext()[WorkRun]?.task
+    val executor = FreehandBashExecutor.create(
+        context.noBackupFilesDir, File(context.filesDir, FileFolders.UPLOAD), repository, workspace,
+        route.conversation, model ?: cliVirtualModel(checkNotNull(route.conversation.cliSession)), route.assistant,
+        workerId = task?.id ?: runId, role = task?.role ?: "companion", nativeContext = model == null,
+    )
+    return try {
+        withContext(executor) { block() }
+    } finally {
+        executor.close()
     }
 }
 
@@ -97,12 +123,16 @@ internal class FreehandBashExecutor private constructor(
     private val host: String,
     val stamp: String,
     private val limit: Int,
+    private val nativeContext: Boolean,
     private val isCurrent: () -> Boolean,
 ) : AbstractCoroutineContextElement(Key) {
     val store = FreehandTranscriptStore(root, workspace.id, conversationId, host, stamp)
     private val outputs = FreehandOutputStore(root)
     private val token = Uuid.random().toString()
-    private val remote = endpoint?.let { repo.freehandRemote(workspace, it, cwd, mounts.filesScope, token) }
+    private val remoteTarget = endpoint?.takeIf { mounts.filesScope == null }?.let {
+        runCatching { repo.freehandRemote(workspace, it, cwd, mounts.filesScope, token) }
+    }
+    private val remote = remoteTarget?.getOrNull()
     private val pending = File(root, "freehand-remote/$host")
     private val directory = remote?.directory ?: "/.freehand"
     private val vision = Modality.IMAGE in model.inputModalities
@@ -113,7 +143,20 @@ internal class FreehandBashExecutor private constructor(
     private var interrupted = false
     private var created = false
 
-    fun prompt(name: String) = FreehandPrompts.render("$directory/transcript.json", name)
+    fun prompt(name: String?, tools: List<Tool> = emptyList()): String {
+        if (name != null) return FreehandPrompts.render(
+            "$directory/transcript.json", name, tools.map { it.name }.filterNot { it == name },
+        )
+        val reason = when {
+            !workspace.isFreehandCommandEnabled() -> "工作区已关闭命令执行。"
+            !workspace.shellReady -> "工作区没有可用的命令环境。"
+            workspace.remoteEnabled && mounts.filesScope != null -> "SSH 命令无法限定在当前子目录，本轮未提供命令。"
+            workspace.remoteEnabled && remote == null -> "SSH 工作区当前无法执行命令。"
+            ModelAbility.TOOL !in model.abilities -> "本轮模型不支持工具调用。"
+            else -> "当前会话未提供命令。"
+        }
+        return reason + "可以直接处理收到的资料，按本轮可用工具协作。"
+    }
 
     private suspend fun verifyAuthorization() {
         val live = repo.getById(workspace.id)
@@ -126,11 +169,15 @@ internal class FreehandBashExecutor private constructor(
     }
 
     suspend fun preflight() = withContext(Dispatchers.IO) {
-        check(ModelAbility.TOOL in model.abilities) { "Freehand 需要支持工具调用的模型。" }
+        check(nativeContext || ModelAbility.TOOL in model.abilities) { "当前模型不能运行命令。" }
         check(workspace.isFreehandCommandEnabled()) { "工作区的命令工具已禁用，请先启用 Bash 和工作区命令。" }
         check(workspace.filesReady && isCurrent()) { "工作区或目录授权已变化，请重新发送。" }
         verifyAuthorization()
         check(root.isDirectory && root.canWrite()) { "无法使用 Freehand 临时存储。" }
+        if (workspace.remoteEnabled && remote == null) {
+            remoteTarget?.getOrThrow()
+            error("当前 SSH 目标未就绪或限制在子目录，无法运行命令。")
+        }
         if (remote == null) repo.freehandBash(workspace, cwd) else {
             remote.preflight()
             for (marker in pending.listFiles().orEmpty()) {
@@ -143,17 +190,16 @@ internal class FreehandBashExecutor private constructor(
         }
     }
 
-    suspend fun project(messages: List<UIMessage>, name: String, readOnly: Boolean = false): List<UIMessage> =
+    suspend fun project(messages: List<UIMessage>, name: String?, readOnly: Boolean = false): List<UIMessage> =
         withContext(Dispatchers.IO) {
-            if (!readOnly) verifyAuthorization()
             val history = messages.limitContext(limit)
-            val projected = store.project(history, readOnly)
+            val projected = if (name == null) history else store.project(history, readOnly)
             val prepared = projected.map { message ->
                 if (message.parts.none { it is UIMessagePart.Tool || it is UIMessagePart.Document || it is UIMessagePart.Image }) message
                 else message.copy(parts = message.parts.map { part ->
                     when {
                         part is UIMessagePart.Tool && part.issuedWorkspaceIdentity?.mode == WorkspaceToolMode.FREEHAND ->
-                            replay(part, name, readOnly)
+                            replay(part, name ?: part.toolName, readOnly)
                         (part is UIMessagePart.Image || part is UIMessagePart.Document) && part.workspacePath != null &&
                             resolveCliGuestPath(part, mounts.filesScope, exposeUpload = false) == null ->
                             UIMessagePart.Text("[附件不在当前工作区授权范围内，未读取。]")
@@ -181,18 +227,22 @@ internal class FreehandBashExecutor private constructor(
                                     val size = (info?.sizeBytes ?: file?.length())?.let { " · $it 字节" }.orEmpty()
                                     UIMessagePart.Text("[文件 ${part.fileName} · ${part.mime}$size · $path]")
                                 }
-                            } else if (file != null && file.length() <= 8L * 1024 * 1024) {
+                            } else if (file != null) {
                                 UIMessagePart.Text("[文件 ${part.fileName}]\n" +
-                                    DocumentAsPromptTransformer.readDocumentContent(part, 32_000))
-                            } else UIMessagePart.Text("[附件 ${part.fileName} 未读取，请提供工作区路径或文字。]")
+                                    DocumentAsPromptTransformer.readDocumentContent(part, file = file))
+                            } else UIMessagePart.Text("[附件 ${part.fileName} 已失效或超出授权范围，请重新选择该文件。]")
                         }
                         else -> part
                     }
                 })
             }
             source = history
-            outbound = prepared
-            prepared
+            val delivered = prepared.map { item ->
+                if (item.role == MessageRole.USER && item.parts.any { it.isFreehandDelivery }) item.copy(isSynthetic = true)
+                else StewardRecord.withUserBlock(item)
+            }
+            outbound = delivered
+            delivered
         }
 
     private fun replay(tool: UIMessagePart.Tool, name: String, readOnly: Boolean): UIMessagePart.Tool {
@@ -221,7 +271,7 @@ internal class FreehandBashExecutor private constructor(
     }
 
     fun recordOutbound(messages: List<UIMessage>) {
-        outbound = messages.filterNot { it.isSynthetic }
+        outbound = messages.filterNot { it.isSynthetic && it.parts.none { part -> part.isFreehandDelivery } }
     }
 
     suspend fun beginBatch(messages: List<UIMessage>, name: String) {
@@ -239,9 +289,8 @@ internal class FreehandBashExecutor private constructor(
 
     private fun stage() {
         if (staged != null) return
-        val task = source?.lastOrNull { it.role == MessageRole.USER }?.id
-        val transcript = FreehandTranscript(checkNotNull(outbound), task)
-        require(transcript.bytes.size <= FreehandTranscript.MAX_BYTES) { "发送副本超过 8 MiB，无法暂存。" }
+        val task = source?.lastOrNull { it.role == MessageRole.USER && !it.isSynthetic && it.parts.none { part -> part.isFreehandDelivery } }?.id
+        val transcript = if (nativeContext) null else FreehandTranscript(checkNotNull(outbound), task)
         if (remote != null) {
             if (!created) {
                 active += token
@@ -250,7 +299,6 @@ internal class FreehandBashExecutor private constructor(
                 created = true
                 File(pending, token).createNewFile()
             }
-            transcript.bytes.inputStream().use { remote.upload("transcript.json", it, transcript.bytes.size.toLong()) }
         } else {
             val dir = store.exchange
             if (!created) {
@@ -259,28 +307,38 @@ internal class FreehandBashExecutor private constructor(
                     .forEach { check(WorkspaceSafeDelete.deleteTreeNoFollow(it)) }
                 created = true
             }
-            val temp = File.createTempFile("input-", ".tmp", dir)
-            temp.writeBytes(transcript.bytes)
-            Files.move(temp.toPath(), File(dir, "transcript.json").toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+        }
+        if (transcript == null) return
+        val temp = File.createTempFile("input-", ".tmp", if (remote == null) store.exchange else root)
+        try {
+            temp.outputStream().buffered().use(transcript::writeTo)
+            if (remote != null) {
+                temp.inputStream().use { remote.upload("transcript.json", it, temp.length()) }
+            } else {
+                Files.move(temp.toPath(), File(store.exchange, "transcript.json").toPath(),
+                    StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+            }
+        } finally {
+            temp.delete()
         }
         staged = transcript
     }
 
-    private fun readImage(path: String): UIMessagePart.Image {
-        val bytes = when {
-            remote != null -> remote.download(path, IMAGE_LIMIT.toLong())
-            path.startsWith("/.freehand/") -> readFreehandFile(store.exchange, path.removePrefix("/.freehand/"), IMAGE_LIMIT)
+    private fun readImage(path: String) = store.saveImage { output ->
+        if (remote != null) return@saveImage remote.download(path, output)
+        val source = when {
+            path.startsWith("/.freehand/") -> openFreehandFile(store.exchange, path.removePrefix("/.freehand/"))
             path.startsWith("/workspace/") -> {
                 val relative = path.removePrefix("/workspace/")
                 mounts.filesScope?.let { require(WorkspaceFilesScope.contains(it, relative)) }
-                readFreehandFile(checkNotNull(files), relative, IMAGE_LIMIT)
+                openFreehandFile(checkNotNull(files), relative)
             }
             else -> {
                 val mount = mounts.deviceMounts.single { path.startsWith("/device/${it.alias}/") }
-                readFreehandFile(File(mount.sourcePath), path.removePrefix("/device/${mount.alias}/"), IMAGE_LIMIT)
+                openFreehandFile(File(mount.sourcePath), path.removePrefix("/device/${mount.alias}/"))
             }
         }
-        return store.saveImage(bytes, freehandImageExtension(bytes))
+        source.use { it.copyTo(output) }
     }
 
     suspend fun finishBatch(expected: Int): String? = withContext(Dispatchers.IO) {
@@ -291,9 +349,17 @@ internal class FreehandBashExecutor private constructor(
         }
         try {
             verifyAuthorization()
-            val bytes = remote?.download("$directory/transcript.json", FreehandTranscript.MAX_BYTES.toLong())
-                ?: readFreehandFile(store.exchange, "transcript.json", FreehandTranscript.MAX_BYTES)
-            val edit = before.parse(bytes, vision, ::readImage)
+            val edit = if (remote == null) {
+                before.parse({ openFreehandFile(store.exchange, "transcript.json") }, vision, ::readImage)
+            } else {
+                val temp = File.createTempFile("transcript-", ".tmp", root)
+                try {
+                    temp.outputStream().buffered().use { remote.download("$directory/transcript.json", it) }
+                    before.parse(temp::inputStream, vision, ::readImage)
+                } finally {
+                    temp.delete()
+                }
+            }
             if (edit != null) store.propose(checkNotNull(source), edit)
             null
         } catch (e: CancellationException) {
@@ -335,12 +401,12 @@ internal class FreehandBashExecutor private constructor(
                 """{"status":"unavailable","started":false,"error":"同批命令已中断，本条未启动。"}"""
             ))
             check(workspace.id == id)
-            verifyAuthorization()
+            if (created) verifyAuthorization() else preflight()
             stage()
             val execution = Uuid.random().toString()
-            var checkpointed = false
+            var checkpointed = nativeContext
             try {
-                context.persistCheckpoint { part ->
+                if (!nativeContext) context.persistCheckpoint { part ->
                     check(part.startedAt == null && !part.isExecuted && part.toolCallId == context.toolCallId && part.inputAsJson() == args)
                     checkpointed = true
                     part.copy(startedAt = Clock.System.now(), metadata = JsonObject(part.metadata.orEmpty() + mapOf(
@@ -405,27 +471,29 @@ internal class FreehandBashExecutor private constructor(
 
     companion object Key : CoroutineContext.Key<FreehandBashExecutor> {
         private val active = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
-        private const val IMAGE_LIMIT = 20 * 1024 * 1024
 
         suspend fun create(
             root: File, upload: File, repo: WorkspaceRepository, workspace: WorkspaceEntity,
             conversation: Conversation, model: Model, assistant: Assistant,
+            workerId: String? = null,
+            role: String = "main",
+            nativeContext: Boolean = false,
             isCurrent: () -> Boolean = { true },
         ): FreehandBashExecutor = withContext(Dispatchers.IO) {
             val cwd = WorkspaceFilesScope.normalize(conversation.workspaceCwd)
             val scope = cwd.takeIf { conversation.workspaceCwdScoped }
             val mounts = repo.freehandMounts(workspace, scope)
-            val endpoint = if (workspace.remoteEnabled) checkNotNull(repo.remoteSubagentTarget(workspace.id)) {
-                "请先连接并核对 SSH 主机。"
-            } else null
+            val endpoint = if (workspace.remoteEnabled) repo.remoteSubagentTarget(workspace.id) else null
             val host = freehandDigest(listOf(workspace.id, workspace.root, workspace.linuxRuntimeId, endpoint).toString())
-            val policy = ContextJournal.policy(conversation.id)
+            val policy = ContextJournal.policy(conversation.id, role)
             val stamp = freehandDigest(listOf(host, cwd, scope, mounts, assistant.id, model.id, model.modelId,
                 model.inputModalities, assistant.contextMessageLimit, conversation.generation,
                 conversation.currentMessages.lastOrNull { it.isContextCheckpoint }?.id, JsonInstant.encodeToString(policy)).toString())
-            FreehandBashExecutor(root.canonicalFile, upload.canonicalFile, repo, workspace, conversation.id.toString(), model, cwd, mounts,
-                if (endpoint == null) repo.localFilesDir(workspace.id) else null, endpoint, host, stamp, assistant.contextMessageLimit,
-                { isCurrent() && ContextJournal.policy(conversation.id) == policy })
+            val owner = if (workerId == null) conversation.id.toString() else "${conversation.id}.task-$workerId"
+            FreehandBashExecutor(root.canonicalFile, upload.canonicalFile, repo, workspace, owner, model, cwd, mounts,
+                if (!workspace.remoteEnabled) repo.localFilesDir(workspace.id) else null, endpoint, host, stamp,
+                if (workerId == null) assistant.contextMessageLimit else 0, nativeContext,
+                { isCurrent() && ContextJournal.policy(conversation.id, role) == policy })
         }
     }
 }

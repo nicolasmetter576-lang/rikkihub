@@ -22,7 +22,6 @@ class AgyProfileStoreTest {
     val tempFolder = TemporaryFolder()
 
     private fun workspace(
-        mode: String = "NORMAL",
         toolEnablement: String = "{}",
     ) = WorkspaceEntity(
         id = "ws-1",
@@ -31,8 +30,6 @@ class AgyProfileStoreTest {
         createdAt = 1L,
         updatedAt = 1L,
         toolEnablement = toolEnablement,
-        harnessMinimal = mode == "HARNESS_MINIMAL",
-        bookMode = mode == "BOOK",
     )
 
     @Test
@@ -78,15 +75,6 @@ class AgyProfileStoreTest {
             usesSharedWorkspace = false,
         )
         assertEquals(listOf("read_file", "write_file", "edit_file", "search_web"), normalTools)
-
-        // HARNESS_MINIMAL maps str_replace_editor + bash
-        val harnessTools = store.resolveAllowedBuiltinTools(
-            workspace(mode = "HARNESS_MINIMAL", toolEnablement = """{"subagent":false}"""),
-            Assistant(name = "Coder", enableWebSearch = false),
-            cfg,
-            usesSharedWorkspace = false,
-        )
-        assertEquals(listOf("read_file", "write_file", "edit_file", "run_command"), harnessTools)
 
         // Corrupt JSON -> fail-closed 0 workspace tools
         val corruptTools = store.resolveAllowedBuiltinTools(

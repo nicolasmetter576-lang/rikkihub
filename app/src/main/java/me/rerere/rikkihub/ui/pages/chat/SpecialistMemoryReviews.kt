@@ -45,11 +45,11 @@ import me.rerere.rikkihub.ui.context.LocalToaster
 import org.koin.compose.koinInject
 
 @Composable
-internal fun SpecialistMemoryReviews(conversationId: String) {
+internal fun SpecialistMemoryReviews(conversationId: String, taskId: String? = null) {
     val approvals = koinInject<SpecialistApprovals>()
     val pending by approvals.pending.collectAsStateWithLifecycle()
-    val requests = remember(conversationId, pending) {
-        pending.filter { it.conversationId == conversationId }
+    val requests = remember(conversationId, pending, taskId) {
+        pending.filter { it.conversationId == conversationId && (taskId == null || taskId == it.taskId) }
     }
     if (requests.isEmpty()) return
     val first = requests.firstOrNull() ?: return
@@ -57,7 +57,18 @@ internal fun SpecialistMemoryReviews(conversationId: String) {
     val review = requests.singleOrNull { it.id == selected }
     val item = review ?: first
     val dispatch = item.operation == "dispatch"
-    val title = if (dispatch) stringResource(R.string.dispatch_confirm_model, item.name) else {
+    val external = item.operation.startsWith("mcp:")
+    val workspace = item.operation.startsWith("workspace:")
+    val title = if (external) "MCP · ${item.name}" else if (workspace) {
+        val action = when (val id = item.operation.substringAfter(':')) {
+            "workspace_read_file", "workspace_search", "workspace_list_files" -> stringResource(R.string.workspace_detail_tool_read_file)
+            "workspace_write_file" -> stringResource(R.string.workspace_detail_tool_write_file)
+            "workspace_edit_file" -> stringResource(R.string.workspace_detail_tool_edit_file)
+            "workspace_shell", "bash" -> stringResource(R.string.workspace_detail_tool_shell)
+            else -> id
+        }
+        "$action · ${item.name}"
+    } else if (dispatch) stringResource(R.string.dispatch_confirm_model, item.name) else {
         val operation = stringResource(when (item.operation) {
             MemoryToolNames.DELETE -> R.string.specialist_memory_delete
             MemoryToolNames.APPEND -> R.string.specialist_memory_append
@@ -80,7 +91,7 @@ internal fun SpecialistMemoryReviews(conversationId: String) {
         ) {
             Column(Modifier.weight(1f)) {
                 Text(title, style = MaterialTheme.typography.labelLarge)
-                if (!dispatch) Text("${item.name} · ${item.path}", maxLines = 1, overflow = TextOverflow.Ellipsis,
+                if (!dispatch && (!workspace || item.path.isNotEmpty())) Text(if (workspace || external) item.path else "${item.name} · ${item.path}", maxLines = 1, overflow = TextOverflow.Ellipsis,
                     style = MaterialTheme.typography.bodySmall)
             }
             Column(horizontalAlignment = Alignment.End) {
@@ -126,7 +137,9 @@ internal fun SpecialistMemoryReviews(conversationId: String) {
                     Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    if (dispatch) {
+                    if (workspace || external) {
+                        ReviewText(item.path.ifBlank { title }, item.after.orEmpty(), false)
+                    } else if (dispatch) {
                         ReviewText(stringResource(R.string.dispatch_task), item.after.orEmpty(), false)
                     } else {
                         Text(item.name, style = MaterialTheme.typography.titleSmall)
@@ -153,7 +166,7 @@ internal fun SpecialistMemoryReviews(conversationId: String) {
                     TextButton(onClick = { decide(false) }) { Text(stringResource(R.string.specialist_memory_deny)) }
                     FilledTonalButton(
                         onClick = { decide(true) },
-                        enabled = if (dispatch) !item.after.isNullOrBlank()
+                        enabled = if (dispatch || workspace || external) !item.after.isNullOrBlank()
                             else item.operation in MemoryToolNames.WRITES && (!destructive || confirmed && item.before != null),
                         colors = if (destructive) ButtonDefaults.buttonColors(
                             containerColor = MaterialTheme.colorScheme.error,

@@ -112,26 +112,7 @@ fun AssistantGenericSubagentPage(id: String) {
                     Text(stringResource(R.string.dispatch_ask))
                 }
             }
-            CardGroup(title = { Text(stringResource(R.string.specialist_permissions)) }) {
-                switchItem(defaults.webSearch, { update(defaults.copy(webSearch = it)) }, enabled = editable) {
-                    Text(stringResource(R.string.generic_web_search))
-                }
-                switchItem(defaults.webRead, { update(defaults.copy(webRead = it)) }, enabled = editable) {
-                    Text(stringResource(R.string.generic_web_read))
-                }
-                switchItem(defaults.externalRead, { update(defaults.copy(externalRead = it)) }, enabled = editable) {
-                    Text(stringResource(R.string.generic_external_read))
-                }
-                switchItem(defaults.memoryRead, { update(defaults.copy(memoryRead = it)) }, enabled = editable) {
-                    Text(stringResource(R.string.specialist_memory_read))
-                }
-                switchItem(
-                    checked = defaults.memoryWrite,
-                    onCheckedChange = { update(defaults.copy(memoryWrite = it)) },
-                    enabled = editable,
-                    supportingContent = { Text(stringResource(R.string.specialist_memory_warning)) },
-                ) { Text(stringResource(R.string.specialist_memory_write)) }
-            }
+            Hint(stringResource(R.string.generic_external_read))
             Hint(stringResource(R.string.generic_inherit))
             if (current.legacyWorkspace) Hint(stringResource(R.string.dispatch_generic_limit))
         }

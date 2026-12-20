@@ -189,9 +189,11 @@ class AssistantDetailVM(
         }
     }
 
-    suspend fun updateCollaboration(source: Assistant, config: CollaborationConfig?) {
+    suspend fun updateCollaboration(
+        source: Assistant, config: CollaborationConfig?, displayed: CollaborationConfig, chooseMode: Boolean = false,
+    ) {
         require(source.id == assistantId)
-        settingsStore.updateAssistantCollaboration(assistantId, config, expectedSource = source)
+        settingsStore.updateAssistantCollaboration(assistantId, config, source, displayed, chooseMode)
     }
 
     // 正文防抖、焦点切换和拖动可能连续提交。每次都在写锁内修改最新预设，避免整份 promptPreset 相互覆盖。

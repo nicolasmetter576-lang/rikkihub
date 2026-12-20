@@ -8,6 +8,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import me.rerere.rikkihub.service.WorkRun
+import me.rerere.rikkihub.data.freehand.FreehandBashExecutor
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
@@ -459,13 +460,13 @@ class BoardAgyHost internal constructor(
             check(cliPromptOverCap(target.agent, channel.systemAppend.orEmpty(), wire) == null) { limitError }
             route.context = route.context.copy(
                 guardContext = route.context.guardContext?.copy(readablePaths = readable + work?.documentPaths.orEmpty()),
-                historySource = me.rerere.rikkihub.data.book.history.BookHistory.currentSource(),
                 owner = currentCoroutineContext()[Job],
                 sessionId = { channel.sessionId },
                 allowExecution = true,
                 onMcpResponse = record.onMcpResponse,
                 recordContext = (run ?: kotlin.coroutines.EmptyCoroutineContext) +
-                    (currentCoroutineContext()[WorkRun] ?: kotlin.coroutines.EmptyCoroutineContext),
+                    (work ?: kotlin.coroutines.EmptyCoroutineContext) +
+                    (currentCoroutineContext()[FreehandBashExecutor] ?: kotlin.coroutines.EmptyCoroutineContext),
             )
             record.withTranscript(dataDir, channel, profile = {
                 AgyReconstruction.Profile(

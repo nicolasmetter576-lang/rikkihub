@@ -25,7 +25,7 @@ export function CliProviderPage({ provider }: { provider: CliProvider }) {
     ["models", t("title"), s.titleModelId], ["models", t("translate"), s.translateModeId],
     ["models", t("vision"), s.translateVisionModelId ?? s.translateModeId], ["models", t("ocr"), s.ocrModelId],
     ["global-memory", t("memory"), s.memoryDream?.modelId], ["tuiqiao", t("tuiqiao"), s.tuiqiao?.defaultModelId],
-    ["zaizao", t("settings:nav.zaizao"), s.zaizao?.modelId], ["book", t("settings:nav.book"), s.book?.modelId],
+    ["zaizao", t("settings:nav.zaizao"), s.zaizao?.modelId],
     ["compression", t("settings:nav.compression"), s.compression?.modelId],
     ["qubagu", t("settings:nav.qubagu"), s.qubagu?.refineModelId],
     ["prompt-polish", t("settings:nav.prompt_polish"), s.promptPolish?.modelId],

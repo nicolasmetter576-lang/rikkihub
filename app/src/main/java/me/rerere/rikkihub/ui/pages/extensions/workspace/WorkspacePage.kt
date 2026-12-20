@@ -373,19 +373,13 @@ fun WorkspacePage(vm: WorkspaceVM = koinViewModel()) {
         },
         onDismiss = { deleteTarget = null },
     ) {
-        // 作品里有定稿锁定的章节：删整个工作区前写明
-        val history = org.koin.compose.koinInject<me.rerere.rikkihub.data.book.history.BookHistory>()
         val target = deleteTarget
-        val locked by androidx.compose.runtime.produceState(0, target?.id) {
-            value = target?.let { runCatching { history.locks(it.id).count { (_, l) -> !l.isEmpty } }.getOrDefault(0) } ?: 0
-        }
         Column {
             if (target?.remoteEnabled == true) {
                 Text(stringResource(R.string.workspace_remote_delete_confirm, target.name))
             } else {
                 Text(stringResource(R.string.workspace_page_delete_confirm))
             }
-            if (locked > 0) Text(stringResource(R.string.book_lock_workspace_delete_note, locked), style = MaterialTheme.typography.bodySmall)
         }
     }
 }
@@ -592,7 +586,7 @@ private fun EditWorkspaceDialog(
     val trimmedName = name.trim()
     val isDuplicate = trimmedName.isNotEmpty() && trimmedName in existingNames
     val selectedCodemode = if (enableCodemode && mode != WorkspaceMode.FREEHAND) CodemodeMode.HYBRID else CodemodeMode.OFF
-    val canSetupLocalLinux = initialEnvMirror != null && !useRemote && mode != WorkspaceMode.BOOK
+    val canSetupLocalLinux = initialEnvMirror != null && !useRemote
     androidx.compose.runtime.LaunchedEffect(canSetupLocalLinux) {
         if (!canSetupLocalLinux) setupEnvironment = false
     }
@@ -733,13 +727,11 @@ private fun <T> WorkspaceChoice(
 
 internal val workspaceModeLabels = listOf(
     WorkspaceMode.NORMAL to R.string.workspace_mode_short_normal,
-    WorkspaceMode.BOOK to R.string.workspace_mode_short_book,
-    WorkspaceMode.HARNESS_MINIMAL to R.string.workspace_mode_short_minimal,
     WorkspaceMode.FREEHAND to R.string.workspace_mode_short_freehand,
 )
 
 internal fun workspaceModeColumns(width: Int, buttonWidths: List<Int>, gap: Int): Int =
-    if (buttonWidths.sum() + gap * (buttonWidths.size - 1) <= width) buttonWidths.size else 2
+    if (buttonWidths.sum() + gap * (buttonWidths.size - 1) <= width) buttonWidths.size else 1
 
 @Composable
 internal fun WorkspaceModeSelector(
@@ -754,9 +746,6 @@ internal fun WorkspaceModeSelector(
     val style = MaterialTheme.typography.labelLarge
     val measurer = rememberTextMeasurer()
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        if (workspace?.hasConflictingModeFlags == true) {
-            Text(stringResource(R.string.workspace_mode_conflict), color = MaterialTheme.colorScheme.error)
-        }
         BoxWithConstraints(Modifier.fillMaxWidth()) {
             val density = LocalDensity.current
             val gap = with(density) { 2.dp.roundToPx() }
@@ -773,7 +762,7 @@ internal fun WorkspaceModeSelector(
                             val mode = workspaceModeLabels[index].first
                             val weight = if (columns == labels.size) (widths[index] + extra).toFloat() else 1f
                             ChoiceButton(
-                                selected = selected == mode && workspace?.hasConflictingModeFlags != true,
+                                selected = selected == mode,
                                 onClick = { onSelect(mode) },
                                 modifier = Modifier.weight(weight).fillMaxHeight(),
                                 role = Role.RadioButton,
@@ -788,8 +777,6 @@ internal fun WorkspaceModeSelector(
         }
         val description = when (selected) {
             WorkspaceMode.NORMAL -> R.string.workspace_mode_normal_desc
-            WorkspaceMode.BOOK -> R.string.workspace_mode_book_desc
-            WorkspaceMode.HARNESS_MINIMAL -> R.string.workspace_page_harness_minimal_desc
             WorkspaceMode.FREEHAND -> R.string.workspace_mode_freehand_desc
         }
         Text(stringResource(description), style = MaterialTheme.typography.bodySmall,
@@ -829,8 +816,6 @@ internal fun WorkspaceModeSelector(
 internal fun WorkspaceMode.badge(): Int? = when (this) {
     WorkspaceMode.NORMAL -> null
     WorkspaceMode.FREEHAND -> R.string.workspace_mode_short_freehand
-    WorkspaceMode.BOOK -> R.string.workspace_mode_book
-    WorkspaceMode.HARNESS_MINIMAL -> R.string.workspace_page_harness_minimal_badge
 }
 
 @Composable

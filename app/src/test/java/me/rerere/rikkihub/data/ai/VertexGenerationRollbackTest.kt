@@ -75,7 +75,7 @@ class VertexGenerationRollbackTest(
                     // A subagent's step survives a cut stream the same way.
                     val runner = WorkspaceSubagentRunner(loop, { settings }, object : InputMessageTransformer {}, context,
                         progressFlushIntervalMs = 0)
-                    val parts = runner.run(testAssistant(), model, null, false, false, null,
+                    val parts = runner.run(testAssistant(), model, null, false, null,
                         JsonInstant.parseToJsonElement("""{"prompt":"synthetic","description":"synthetic"}"""), listOf(tool))
                     val result = JsonInstant.parseToJsonElement((parts.single() as UIMessagePart.Text).text).jsonObject
                     assertEquals("ok", result["status"]!!.jsonPrimitive.content)
@@ -91,7 +91,7 @@ class VertexGenerationRollbackTest(
                 } else if (subagent) {
                     val runner = WorkspaceSubagentRunner(loop, { settings }, object : InputMessageTransformer {}, context,
                         progressFlushIntervalMs = 0)
-                    val parts = runner.run(testAssistant(), model, null, false, false, null,
+                    val parts = runner.run(testAssistant(), model, null, false, null,
                         JsonInstant.parseToJsonElement("""{"prompt":"synthetic","description":"synthetic"}"""), listOf(tool))
                     val result = JsonInstant.parseToJsonElement((parts.single() as UIMessagePart.Text).text).jsonObject
                     assertEquals("error", result["status"]!!.jsonPrimitive.content)

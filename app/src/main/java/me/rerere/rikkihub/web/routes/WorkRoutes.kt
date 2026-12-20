@@ -26,9 +26,12 @@ import me.rerere.rikkihub.data.board.WorkTask
 import me.rerere.rikkihub.data.board.WorkVersion
 import me.rerere.rikkihub.data.board.actions
 import me.rerere.rikkihub.data.board.diagnose
+import me.rerere.rikkihub.data.board.isReview
+import me.rerere.rikkihub.data.board.internalRecord
 import me.rerere.rikkihub.data.board.workErrorCode
 import me.rerere.rikkihub.data.repository.ConversationRepository
 import me.rerere.rikkihub.service.ChatService
+import me.rerere.rikkihub.service.WorkCoordinator
 import me.rerere.rikkihub.web.BadRequestException
 import me.rerere.rikkihub.web.ConflictException
 import me.rerere.rikkihub.web.NotFoundException
@@ -62,9 +65,14 @@ internal data class WebWorkTask(
     val resultId: String?,
     val draftId: String?,
     val actions: List<WorkAction>,
+    val deferred: Boolean = false,
+    val questionTarget: String? = null,
+    val recoveryEvidence: String? = null,
 )
 
-internal fun webWorkTasks(tasks: List<WorkTask>): List<WebWorkTask> {
+internal fun webWorkTasks(
+    tasks: List<WorkTask>, deferred: Set<String> = emptySet(), recipients: Map<String, String> = emptyMap(),
+): List<WebWorkTask> {
     val byId = tasks.associateBy { it.id }
     val parents = mutableSetOf<String>()
     for (task in tasks) {
@@ -77,7 +85,7 @@ internal fun webWorkTasks(tasks: List<WorkTask>): List<WebWorkTask> {
             it.id, it.conversationId, it.anchor, it.role, it.label, it.backend, it.status,
             it.attempt, it.revision, it.createdAt, it.updatedAt, it.parentId, it.controlParentId,
             it.waitIds, it.waitAny, it.questionId, it.independent, it.autoWake, it.pauseRequested, it.resumeStatus,
-            it.error.workErrorCode(), it.inputId, it.resultId, it.draftId, it.actions(it.id in parents),
+            it.error.workErrorCode(), it.inputId, it.resultId, it.draftId, it.actions(it.id in parents), it.id in deferred, it.questionId?.let(recipients::get),
         )
     }
 }
@@ -103,12 +111,23 @@ private data class WebDelivery(
 )
 
 @Serializable
+private data class WebWorkBrief(
+    val evidence: String?,
+    val request: String?,
+    val question: String?,
+    val saved: List<String>,
+    val issues: Int,
+    val draftBytes: Long?,
+)
+
+@Serializable
 private data class WebWorkDetail(
     val attempts: List<WebAttempt>,
     val operations: List<WebOperation>,
     val deliveries: List<WebDelivery>,
     val files: List<WorkVersion>,
     val diagnosis: WorkDiagnosis?,
+    val review: WorkLedger.Review?,
 )
 
 @Serializable
@@ -126,12 +145,22 @@ private data class ControlRequest(
     val scope: Map<String, Long>? = null,
     val redirect: Boolean = false,
     val destination: DocumentTarget? = null,
+    val evidence: String? = null,
 )
 
 @Serializable
 private data class Instruction(
     val operationId: String, val attempt: Int, val revision: Long, val text: String,
+    val action: String? = null, val question: String? = null,
 )
+
+@Serializable
+private data class ReviewRequest(
+    val attempt: Int, val revision: Long, val decision: WorkLedger.Decision,
+)
+
+@Serializable
+private data class DeferRequest(val attempt: Int, val revision: Long, val evidence: String)
 
 @Serializable
 private data class DocumentSave(
@@ -146,6 +175,21 @@ private data class DocumentTarget(
     val conversationId: String, val recipient: WorkLedger.Recipient, val companion: Boolean = false, val operationId: String,
     val anchor: String? = null,
 )
+
+internal suspend fun WorkCoordinator.webWorkSummaries(tasks: List<WorkTask>): List<WebWorkTask> {
+    val recipients = tasks.mapNotNull { it.questionId }.mapNotNull { id ->
+        ledger.delivery(id)?.let { id to it.targetId }
+    }.toMap()
+    val rows = webWorkTasks(tasks, ledger.deferred(), recipients)
+    return rows.mapIndexed { index, row ->
+        if (row.status == WorkStatus.INTERRUPTED || row.status == WorkStatus.UNKNOWN) {
+            val task = tasks[index]
+            val plan = recovery(task)
+            row.copy(recoveryEvidence = plan.key,
+                actions = if (plan.canResume(task)) row.actions else row.actions - WorkAction.RESUME)
+        } else row
+    }
+}
 
 internal fun Route.workRoutes(
     chat: ChatService,
@@ -183,11 +227,11 @@ internal fun Route.workRoutes(
             call.response.header(HttpHeaders.CacheControl, "private, no-store")
             val conversationId = call.request.queryParameters["conversationId"]?.toUuid("conversation id")
             val tasks = if (conversationId == null) ledger.active() else ledger.list(conversationId.toString())
-            call.respond(webWorkTasks(tasks))
+            call.respond(work.webWorkSummaries(tasks))
         }
         get("/recovery") {
             call.response.header(HttpHeaders.CacheControl, "private, no-store")
-            call.respond(webWorkTasks(ledger.pendingRecovery()))
+            call.respond(work.webWorkSummaries(ledger.pendingRecovery()))
         }
         route("/tasks/{task}") {
             get {
@@ -198,7 +242,9 @@ internal fun Route.workRoutes(
                     WebAttempt(it.attempt, it.status, it.startedAt, it.finishedAt, it.waitIds, it.steps, it.tokens, it.cost, it.error.workErrorCode())
                 }
                 val operations = rawOperations.map {
-                    WebOperation(it.attempt, it.name, it.stage, it.createdAt, it.updatedAt, it.scope, it.error.workErrorCode())
+                    WebOperation(it.attempt, it.name, it.stage, it.createdAt, it.updatedAt,
+                        it.scope.takeIf { _ -> it.internalRecord && it.name in setOf("CONTEXT", "SUBAGENT_LOG", "CONTINUATION") }.orEmpty(),
+                        it.error.workErrorCode())
                 }
                 val deliveries = rawDeliveries.map {
                     WebDelivery(
@@ -209,6 +255,20 @@ internal fun Route.workRoutes(
                 }
                 call.respond(WebWorkDetail(
                     attempts, operations, deliveries, ledger.files(task.id), task.diagnose(rawDeliveries, rawOperations),
+                    if (task.status in setOf(WorkStatus.UNKNOWN, WorkStatus.INTERRUPTED) || rawOperations.any { it.isReview })
+                        work.review(task).takeIf { !it.recordOnly || it.issues.isNotEmpty() } else null,
+                ))
+            }
+            get("/brief") {
+                val task = call.task()
+                val review = if (task.status in setOf(WorkStatus.INTERRUPTED, WorkStatus.UNKNOWN)) ledger.review(task) else null
+                call.respond(WebWorkBrief(
+                    evidence = review?.key,
+                    request = if (review != null) ledger.excerpt(task.inputId, assignment = task.parentId != null) else null,
+                    question = task.questionId?.let { ledger.delivery(it)?.versionId }?.let { ledger.excerpt(it) },
+                    saved = review?.saved.orEmpty().map { it.label },
+                    issues = review?.issues.orEmpty().size,
+                    draftBytes = task.draftId?.let { ledger.version(it)?.bytes },
                 ))
             }
             get("/tree") {
@@ -239,17 +299,34 @@ internal fun Route.workRoutes(
                 // The ledger checks the recorded operation before checking the current revision.
                 call.accepted(work.control(
                     task.copy(attempt = request.attempt, revision = request.revision),
-                    operation, request.action, request.scope, request.redirect,
+                    operation, request.action, request.scope, request.redirect, request.evidence,
                 ))
+            }
+            post("/defer") {
+                val request = call.receive<DeferRequest>()
+                call.accepted(ledger.defer(call.task().copy(attempt = request.attempt, revision = request.revision), request.evidence))
+            }
+            post("/resolve") {
+                val request = call.receive<ReviewRequest>()
+                request.decision.operationId.toUuid("operation id")
+                call.accepted(work.resolve(call.task().copy(attempt = request.attempt, revision = request.revision), request.decision))
             }
             post("/instruct") {
                 val request = call.receive<Instruction>()
                 val task = call.task()
                 if (request.text.isBlank()) throw BadRequestException("Empty instruction")
-                call.accepted(work.instruct(
-                    task.copy(attempt = request.attempt, revision = request.revision),
-                    request.text, request.operationId.toUuid("operation id").toString(),
-                ))
+                val question = when (request.action) {
+                    null -> task.questionId
+                    "REPLY" -> request.question?.takeIf { it.isNotBlank() } ?: throw BadRequestException("Missing original question")
+                    "INSTRUCTION" -> null
+                    else -> throw BadRequestException("Unknown instruction type")
+                }
+                if (!work.instruct(task.copy(attempt = request.attempt, revision = request.revision),
+                        request.text, request.operationId.toUuid("operation id").toString(), question)) {
+                    throw ConflictException(if (question != null) "The original question changed or was already answered. Your draft was not sent."
+                        else "The task changed. Your draft was not sent.")
+                }
+                call.respond(HttpStatusCode.Accepted, mapOf("status" to "accepted"))
             }
         }
         get("/targets/{id}/questions") {

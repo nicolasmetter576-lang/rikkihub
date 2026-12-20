@@ -1,4 +1,5 @@
 import * as React from "react";
+import { WorkContactContext } from "~/hooks/use-work";
 import { useQuery } from "@tanstack/react-query";
 import api from "~/services/api";
 import { useSettingsStore } from "~/stores";
@@ -986,7 +987,7 @@ function parseAskUserQuestions(args: unknown): AskUserQuestion[] {
   }
 }
 
-export function AskUserToolPart({ tool, loading, onToolApproval, isFirst, isLast }: ToolPartProps) {
+export function AskUserToolPart({ tool, loading, messageId, partIndex, onToolApproval, isFirst, isLast }: ToolPartProps) {
   const { t } = useTranslation("message");
   const [expanded, setExpanded] = React.useState(true);
 
@@ -1012,12 +1013,18 @@ export function AskUserToolPart({ tool, loading, onToolApproval, isFirst, isLast
   };
   const allAnswered = questions.length > 0 && questions.every((q) => getAnswer(q).trim());
 
-  const handleSubmit = () => {
-    if (!onToolApproval || !allAnswered) return;
+  const [submitting, setSubmitting] = React.useState(false);
+  const handleSubmit = async () => {
+    if (!onToolApproval || submitting || !allAnswered) return;
     const payload = JSON.stringify({
       answers: Object.fromEntries(questions.map((q) => [q.id, getAnswer(q)])),
     });
-    void onToolApproval(tool.toolCallId, true, "", payload);
+    setSubmitting(true);
+    try {
+      await onToolApproval(tool.toolCallId, true, "", payload, { messageId, partIndex });
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   const setAnswer = (questionId: string, value: string) => {
@@ -1121,7 +1128,7 @@ export function AskUserToolPart({ tool, loading, onToolApproval, isFirst, isLast
 
         {isPending && onToolApproval && (
           <div className="flex justify-end">
-            <Button size="sm" variant="secondary" disabled={!allAnswered} onClick={handleSubmit}>
+            <Button size="sm" variant="secondary" disabled={!allAnswered || submitting} onClick={handleSubmit}>
               <Send className="mr-1.5 h-3.5 w-3.5" />
               {t("tool_part.ask_user_submit")}
             </Button>
@@ -1227,6 +1234,25 @@ export function ToolPart({
     [tool.output],
   );
 
+  const { t: workLabel } = useTranslation("page", { keyPrefix: "work" });
+  const work = React.useContext(WorkContactContext);
+  const contact = React.useMemo(() => {
+    let inner = args;
+    if (tool.toolName !== "coordinate") {
+      if (!isRecord(args) || !["acp_call_mcp_tool", "call_mcp_tool"].includes(tool.toolName)) return;
+      const server = getStringField(args, "ServerName") ?? getStringField(args, "serverName") ?? getStringField(args, "server_name");
+      const name = args.ToolName ?? args.toolName ?? args.tool_name;
+      if (name !== "rk__coordinate" || !(server === "rikkihub-mcp" ||
+        server?.startsWith("rikkihub-steward-") || server?.startsWith("rikkihub-specialist-"))) return;
+      inner = args.Arguments ?? args.arguments;
+      if (typeof inner === "string") inner = safeJsonParse(inner);
+    }
+    const action = getStringField(inner, "action");
+    if (!action || !["ask", "reply", "wait", "status", "message", "wake"].includes(action)) return;
+    return { action, text: getStringField(inner, "text"), error: getStringField(outputContent, "error") };
+  }, [tool.toolName, args, outputContent]);
+  const sender = contact?.action === "ask" ? work?.live.find(task => !!task.questionId &&
+    task.conversationId === work.conversationId && task.questionId === outputText.trim().replace(/^"|"$/g, "")) : null;
   const memoryAction = getStringField(args, "action");
   const acpMeta = React.useMemo(() => parseAcpMetadata(tool), [tool]);
   const isAcp = isAcpToolPart(tool);
@@ -1245,6 +1271,7 @@ export function ToolPart({
     [acpMeta, isAcp],
   );
   const title = React.useMemo(() => {
+    if (contact) return workLabel("contact." + contact.action);
     if (isCommand) return command || acpMeta?.title || t("tool_part.command");
     if (!isAcp) return getToolTitle(tool.toolName, args, t);
     if (tool.toolName === "acp_call_mcp_tool" || tool.toolName === "call_mcp_tool") {
@@ -1272,7 +1299,7 @@ export function ToolPart({
     if (tool.toolName === TOOL_NAMES.ACP_PLAN) return t("tool_part.acp_plan");
     if (tool.toolName === TOOL_NAMES.ACP_ASK_QUESTION) return t("tool_part.acp_ask_question");
     return getAcpToolTitle(tool, acpMeta);
-  }, [acpMeta, args, command, isAcp, isCommand, t, tool]);
+  }, [acpMeta, args, command, isAcp, isCommand, t, tool, contact, workLabel]);
   const isPending = !uncertain && !background && tool.output.length === 0 && tool.approvalState.type === "pending";
   const isDenied = tool.approvalState.type === "denied";
   const readRequest = tool.toolName === "creator_read_object";
@@ -1330,6 +1357,7 @@ export function ToolPart({
   }, [isSubagent, subagentMeta, args, title, t]);
 
   const hasExtraContent =
+    !!contact?.text || !!contact?.error ||
     (tool.toolName === TOOL_NAMES.MEMORY &&
       (memoryAction === MEMORY_ACTIONS.CREATE || memoryAction === MEMORY_ACTIONS.EDIT) &&
       Boolean(getStringField(outputContent, "content"))) ||
@@ -1477,6 +1505,14 @@ export function ToolPart({
                 </div>}
               </>
             )}
+            {contact && <div className="space-y-1 whitespace-pre-wrap break-words select-text">
+              {contact.text && <p>{contact.text}</p>}
+              {contact.error && <p className="text-destructive">{contact.error}</p>}
+              {sender && <Button size="sm" variant="outline" onClick={event => {
+                event.stopPropagation();
+                work?.inspect(sender);
+              }}>{workLabel("replyWaiting")}</Button>}
+            </div>}
             {tool.toolName === TOOL_NAMES.MEMORY &&
               (memoryAction === MEMORY_ACTIONS.CREATE || memoryAction === MEMORY_ACTIONS.EDIT) && (
                 <div className="line-clamp-3 text-muted-foreground text-xs">
@@ -1513,7 +1549,7 @@ export function ToolPart({
               <AcpDiffView diffs={acpDiffs} maxLines={ACP_SUMMARY_MAX_LINES} />
             )}
 
-            {isAcp && acpDiffs.length === 0 && acpVisibleOutput.length > 0 && (
+            {!contact && isAcp && acpDiffs.length === 0 && acpVisibleOutput.length > 0 && (
               <pre
                 data-acp-output
                 className="max-h-40 overflow-hidden whitespace-pre-wrap break-words rounded-md border bg-muted/30 p-2 font-mono text-xs"

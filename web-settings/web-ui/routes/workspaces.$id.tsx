@@ -24,7 +24,6 @@ import {
   SettingsSwitchRow,
   reportSettingsError,
 } from "@overlay/components/settings/settings-ui";
-import { WorkspaceBook } from "@overlay/components/workspace/workspace-book";
 import { WorkspaceDevicePanel } from "@overlay/components/workspace/workspace-device-panel";
 import { WorkspaceRemoteDialog } from "@overlay/components/workspace/workspace-remote-dialog";
 import {
@@ -44,7 +43,6 @@ import {
 } from "@overlay/components/workspace/workspace-shared-runtime";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "~/components/ui/select";
 
-import { bookQueryKey } from "@overlay/lib/book";
 import {
   WORKSPACE_MODES,
   WORKSPACE_TOOL_ENABLEMENT_UI_ENABLED,
@@ -107,6 +105,14 @@ function WorkspaceDetail({ id }: { id: string }) {
   const queryClient = useQueryClient();
   const [searchParams, setSearchParams] = useSearchParams();
   const requestedTab = searchParams.get("tab");
+  React.useEffect(() => {
+    if (requestedTab !== "book") return;
+    toast.info(t("detail.retired_files"), { id: `retired-workspace-${id}` });
+    setSearchParams(current => {
+      current.set("tab", "files");
+      return current;
+    }, { replace: true });
+  }, [requestedTab, id, setSearchParams, t]);
   const [resetEnablementOpen, setResetEnablementOpen] = React.useState(false);
   const [remoteDialogOpen, setRemoteDialogOpen] = React.useState(false);
   const [unbindRemoteOpen, setUnbindRemoteOpen] = React.useState(false);
@@ -149,9 +155,8 @@ function WorkspaceDetail({ id }: { id: string }) {
   });
   const workspace = workspaceQuery.data ?? null;
   const remoteEnabled = workspace?.remoteEnabled === true;
-  const defaultTab = workspace?.bookMode && !searchParams.has("file") ? "book" : "files";
+  const defaultTab = "files";
   const tab =
-    (requestedTab === "book" && workspace?.bookMode) ||
     requestedTab === "files" ||
     requestedTab === "terminal" ||
     requestedTab === "settings" ||
@@ -238,7 +243,6 @@ function WorkspaceDetail({ id }: { id: string }) {
     clearDeepLinkFile();
     await queryClient.invalidateQueries({ queryKey: workspaceQueryKeys.detail(id) });
     await queryClient.invalidateQueries({ queryKey: workspaceQueryKeys.list });
-    await queryClient.invalidateQueries({ queryKey: bookQueryKey(id) });
     await queryClient.invalidateQueries({ queryKey: workspaceRemoteStatusKey(id) });
   };
 
@@ -408,7 +412,6 @@ function WorkspaceDetail({ id }: { id: string }) {
             return current;
           }, { replace: true }))}
           options={[
-            ...(workspace.bookMode ? [{ value: "book" as const, label: t("book.tab") }] : []),
             { value: "files", label: t("detail.files") },
             { value: "terminal", label: t("detail.terminal") },
             ...(remoteEnabled ? [] : [{ value: "device" as const, label: t("detail.device") }]),
@@ -418,19 +421,6 @@ function WorkspaceDetail({ id }: { id: string }) {
       </div>
 
       {(modeConflict || !currentMode) && modeSelector}
-      {tab === "book" ? (
-        <WorkspaceBook
-          workspaceId={workspace.id}
-          onOpenFile={(path) =>
-            setSearchParams((current) => {
-              current.set("tab", "files");
-              current.set("file", path);
-              return current;
-            })
-          }
-        />
-      ) : null}
-
       {/* Preserve unsaved role drafts while suspending the hidden settings panels' subscriptions. */}
       {(tab === "settings" || settingsVisited) && (
         <React.Activity mode={tab === "settings" ? "visible" : "hidden"}>
@@ -489,7 +479,7 @@ function WorkspaceDetail({ id }: { id: string }) {
                 workspaceId={workspace.id}
                 workspaceName={workspace.name}
                 remoteEnabled={remoteEnabled}
-                showLinuxHint={!workspace.bookMode && !isWorkspaceShellReady(workspace)}
+                showLinuxHint={!isWorkspaceShellReady(workspace)}
                 onChanged={refreshAfterRemoteChange}
                 onOpenLanSync={() => setSyncTarget(workspace.id)}
               />
@@ -536,22 +526,6 @@ function WorkspaceDetail({ id }: { id: string }) {
                 </div>
               )}
 
-              {workspace.bookMode && !paused ? (
-                <div className="flex items-center justify-between gap-3 border-t pt-3" data-testid="book-mode">
-                  <div className="space-y-0.5">
-                    <h3 className="text-sm">{t("book.prompts")}</h3>
-                    <p className="text-xs text-muted-foreground">{t("book.prompts_desc")}</p>
-                  </div>
-                  <SettingsSegmented
-                    value={workspace.bookPromptLanguage ?? "zh"}
-                    onChange={(language) => applyPatch({ bookPromptLanguage: language })}
-                    options={[
-                      { value: "zh", label: t("book.prompts_zh") },
-                      { value: "en", label: t("book.prompts_en") },
-                    ]}
-                  />
-                </div>
-              ) : null}
 
               {!paused && (
                 <div className="space-y-3 border-t pt-3" data-testid="workspace-codemode-section">
@@ -571,11 +545,6 @@ function WorkspaceDetail({ id }: { id: string }) {
                     />
                   </div>
 
-                  {workspace.bookMode && currentCodemode === "only" ? (
-                    <p className="rounded-lg bg-muted/50 px-3 py-2 text-xs text-muted-foreground">
-                      {t("codemode.book_only_tip")}
-                    </p>
-                  ) : null}
 
                   {currentCodemode !== "off" ? (
                     <button
@@ -979,9 +948,6 @@ function WorkspaceDetail({ id }: { id: string }) {
                 ) : null}
                 {pendingModeConfirm?.preflight.hasActiveCliGeneration ? (
                   <span className="block">{t("codemode.mode_confirm_active_cli")}</span>
-                ) : null}
-                {pendingModeConfirm?.preflight.hasBookLocks ? (
-                  <span className="block">{t("codemode.mode_confirm_book_locks")}</span>
                 ) : null}
               </span>
             </DialogDescription>

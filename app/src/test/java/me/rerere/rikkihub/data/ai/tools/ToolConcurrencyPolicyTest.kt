@@ -77,17 +77,6 @@ class ToolConcurrencyPolicyTest {
         assertEquals(ToolConcurrency.Parallel, config.builtinConcurrency(BuiltinToolIds.WORKSPACE_SHELL))
     }
 
-    @Test
-    fun `str replace editor is parallel only for view`() {
-        val concurrency = ToolExecutionConfig().builtinConcurrency(BuiltinToolIds.STR_REPLACE_EDITOR)
-        assertTrue(concurrency.mayRunInParallel)
-        assertTrue(concurrency.isParallel(args("view")))
-        assertFalse(concurrency.isParallel(args("str_replace")))
-        assertFalse(concurrency.isParallel(args("create")))
-        assertFalse(concurrency.isParallel(buildJsonObject { }))
-        val off = ToolExecutionConfig(parallelOverrides = mapOf(BuiltinToolIds.STR_REPLACE_EDITOR to false))
-        assertFalse(off.builtinConcurrency(BuiltinToolIds.STR_REPLACE_EDITOR).isParallel(args("view")))
-    }
 
     @Test
     fun `effective limit honours switch and range`() {

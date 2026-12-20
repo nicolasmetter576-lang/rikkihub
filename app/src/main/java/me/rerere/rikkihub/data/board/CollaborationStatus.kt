@@ -5,6 +5,7 @@ import me.rerere.rikkihub.R
 
 /** Resolve UI text at the point of use, including when the app language changes between turns. */
 internal class CollaborationStatus(private val context: Context?) {
+    fun readingPart(part: Int) = context?.getString(R.string.material_reading_part, part) ?: "正在阅读第 $part 段"
     fun roleChange(before: String, after: String) = context?.getString(R.string.review_role_change, before, after)
         ?: "已从${before}切换到${after}。接下来按当前职责和可用工具处理。"
     val assistantMissing get() = context?.getString(R.string.collab_status_assistant_missing)
@@ -27,12 +28,6 @@ internal class CollaborationStatus(private val context: Context?) {
         ?: "专家目录暂不可用，请检查专家库和模型设置"
     val noMaterial get() = context?.getString(R.string.collab_status_no_material)
         ?: "请先选择资料"
-    val textLimit get() = context?.getString(R.string.collab_status_text_limit)
-        ?: "文字不能超过 512 KB，请分次投递"
-    val imageCount get() = context?.getString(R.string.collab_status_image_count)
-        ?: "每次最多投递 8 张图片"
-    val imageLimit get() = context?.getString(R.string.collab_status_image_limit)
-        ?: "图片合计不能超过 20 MB"
     val imageMissing get() = context?.getString(R.string.collab_status_image_missing)
         ?: "图片已失效，请重新选择"
     val imageRead get() = context?.getString(R.string.collab_status_image_read)

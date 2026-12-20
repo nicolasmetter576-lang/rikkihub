@@ -101,7 +101,9 @@ object ConversationCommandApplier {
         var removedUrls = emptySet<String>()
         val at = Instant.ofEpochMilli(ids.atMillis.takeIf { it > 0 } ?: System.currentTimeMillis())
         val next = when (command) {
-            is ConversationMutationCommand.SetCollaboration -> current.copy(collaborationOverride = command.config)
+            is ConversationMutationCommand.SetCollaboration -> current.copy(
+                collaborationOverride = command.config?.patch(current.collaborationOverride, command.editFields),
+            )
             is ConversationMutationCommand.PatchMetadata -> patchMetadata(current, command, context)
             is ConversationMutationCommand.AppendPlainMessage -> {
                 val text = plainText(command.parts)

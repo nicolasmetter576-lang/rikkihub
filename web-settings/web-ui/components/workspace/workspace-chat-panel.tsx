@@ -839,7 +839,6 @@ export function WorkspaceChatPanel({
             centered={focus}
             onBackToList={() => pane.close(() => { if (split) setPicking(index); })}
             onOpenFile={file => void openInto(index, { path: file, name: file.slice(file.lastIndexOf("/") + 1) })}
-            beforeBranchAction={saveBeforeBranchAction}
           />
           {!focus && listPane === index ? inPaneList(index) : null}
           {focus && !pane.openFile ? (

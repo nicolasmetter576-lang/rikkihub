@@ -21,6 +21,7 @@ import me.rerere.rikkihub.data.cli.CliAgent
 import me.rerere.rikkihub.data.cli.ConversationCliSession
 import me.rerere.rikkihub.data.model.CollaborationConfig
 import me.rerere.rikkihub.data.model.CollaborationMode
+import me.rerere.rikkihub.data.model.SubagentPolicy
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -35,6 +36,70 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
 class WorkRunTest {
+    @Test fun db60AuthorizationKeepsTheOriginalPolicyFieldOrderButNeverDropsANewGrant() {
+        val previous = "SubagentPolicy(enabled=null, generic=null, modes={FUSION=Dispatch(enabled=true, generic=false)}, " +
+            "legacyWorkspaceId=old, legacySoloOptOut=false, revision=7, genericDefaults=null, " +
+            "followWorkspaceDefaults=false, genericToolEnabled=null, specialistOverrides={TRINE=false})"
+        val policy = SubagentPolicy(
+            modes = mapOf(CollaborationMode.FUSION to SubagentPolicy.Dispatch(true, false)),
+            legacyWorkspaceId = "old", revision = 7, specialistOverrides = mapOf(CollaborationMode.TRINE to false),
+        )
+        assertEquals(previous, policy.workAuthorization(0))
+        assertEquals(policy.toString(), policy.workAuthorization(1))
+        val changed = policy.copy(externalGrants = mapOf("memory_read" to mapOf("general" to true)))
+        assertFalse(changed.workAuthorization(0) == previous)
+        assertEquals(changed.toString(), changed.workAuthorization(1))
+    }
+
+    @Test fun followPreferencesNeverChangeExecutionIdentityWhileReplacingTheRecipientDoes() {
+        val original = CollaborationConfig(mode = CollaborationMode.FUSION, fusionSpecialistId = "a")
+        val edited = original.copy(autoFollow = false, autoContinue = true, instructions = "new style",
+            overrideFields = setOf("autoFollow", "autoContinue", "instructions"))
+        assertEquals(original.executionSettings(), edited.executionSettings())
+        assertFalse(original.executionSettings() == edited.copy(fusionSpecialistId = "b").executionSettings())
+    }
+
+    @Test fun onlyThePendingEventsNeedMatchingCallsEvenWhenHistoryContainsUnfinishedOlderTools() {
+        val earlier = UIMessage.assistant("").copy(parts = listOf(
+            UIMessagePart.Tool("", "other_task", "{", emptyList()),
+        ))
+        val call = UIMessagePart.Tool("", "coordinate", "{}", listOf(
+            UIMessagePart.Text("asked", buildJsonObject { put(WorkRun.RECEIPT, "q1") }),
+        ))
+        val history = listOf(earlier, UIMessage.assistant("").copy(parts = listOf(call)))
+        val reply = WorkDelivery("reply", "sender", "parent", WorkKind.REPLY, null, 1, 0, true, questionId = "q1")
+        assertTrue(canPairPending(history, listOf(reply)))
+        assertFalse(canPairPending(history, listOf(reply.copy(questionId = "q2"))))
+        assertTrue(canPairPending(listOf(earlier), emptyList()))
+    }
+
+    @Test fun aManuallySelectedVersionWithoutItsOriginalCallIsAnExplicitDeliveryNotAToolResult() {
+        val first = WorkDelivery("one", "worker-a", "parent", WorkKind.RESULT, "v1", 1, 0, true)
+        val history = listOf(UIMessage.user("Write from the selected results"))
+        val chosen = Json.parseToJsonElement("""{"selectedVersion":"v1","events":[{"id":"one","version":"v1","text":"original"}]}""").jsonObject
+        val messages = WorkRun.pairResults(history, listOf(first), chosen)
+        assertEquals(2, messages.size)
+        assertTrue(messages.last().isSynthetic)
+        val notice = messages.last().parts.single() as UIMessagePart.Text
+        assertTrue(notice.text.contains("original"))
+        assertTrue(messages.none { it.getTools().isNotEmpty() })
+        val unrelated = first.copy(id = "two", senderId = "worker-b", versionId = "v2")
+        assertTrue(runCatching { WorkRun.pairResults(history, listOf(unrelated), chosen) }.isFailure)
+    }
+
+    @Test fun twoResultsFromOneSenderKeepTheirEventAndVersionOrder() {
+        val call = UIMessagePart.Tool("", "invoke_specialist", "{}", listOf(
+            UIMessagePart.Text("assigned", buildJsonObject { put(WorkRun.RECEIPT, "writer") }),
+        ))
+        val first = WorkDelivery("one", "writer", "parent", WorkKind.RESULT, "v1", 1, 0, true)
+        val second = first.copy(id = "two", versionId = "v2")
+        val envelope = Json.parseToJsonElement("""{"events":[{"id":"one","version":"v1"},{"id":"two","version":"v2"}]}""").jsonObject
+        val updated = WorkRun.pairResults(listOf(UIMessage.assistant("").copy(parts = listOf(call))), listOf(first, second), envelope)
+        val output = updated.single().getTools().single().output.last() as UIMessagePart.Text
+        assertEquals(listOf("v1", "v2"), Json.parseToJsonElement(output.text).jsonObject.getValue("events")
+            .jsonArray.map { it.jsonObject.getValue("version").jsonPrimitive.content })
+    }
+
     @Test fun sharedDisablingAndReenablingUsesTheNameSeenByEachRole() {
         val cli = ConversationCliSession(CliAgent.AGY, profileMode = AgyProfileMode.WORKSPACE_AGENT)
         val raw = "coordinate"
@@ -82,7 +147,9 @@ class WorkRunTest {
             val bridge = AcpLocalBridge.buildExposedTools(AcpLocalBridge.nativeToolsToBridge(listOf(tool)))
             assertEquals(tool.description, bridge.getValue("rk__coordinate").description)
             val guide = AcpLocalBridge.buildToolCheatSheet(bridge, managed = true)
-            assertTrue(guide, "rk__coordinate [wait, reply, status] ${expected.substringBefore(". ")}" in guide)
+            val brief = Regex("""^.*?[。.]""").find(expected)?.value ?: expected
+            assertEquals(template.id, "rk__coordinate [wait, reply, status] $brief",
+                guide.lineSequence().single { it.startsWith("rk__coordinate ") })
         }
     }
 
@@ -97,22 +164,23 @@ class WorkRunTest {
         val tool = WorkRun.communication(config, "expert:proof", child = true, mayAssign = false,
             overrides = overrides, texts = texts).single()
         assertEquals("coordinate", tool.name)
-        assertEquals("[ask, message] My message.", tool.description)
+        assertEquals("[ask, message, wake] My message.", tool.description)
         assertEquals("", tool.systemPrompt(Model(), emptyList()))
         val schema = tool.parameters() as InputSchema.Obj
         assertEquals(listOf("action"), schema.required)
         assertEquals(setOf("action", "to", "text"), schema.properties.keys)
         assertEquals("Parent or sibling", schema.properties.getValue("to").jsonObject.getValue("description").jsonPrimitive.content)
-        assertEquals(listOf("ask", "message"), schema.properties.getValue("action").jsonObject.getValue("enum").jsonArray.map { it.jsonPrimitive.content })
+        assertEquals(listOf("ask", "message", "wake"), schema.properties.getValue("action").jsonObject.getValue("enum").jsonArray.map { it.jsonPrimitive.content })
     }
 
-    @Test fun aPeerCanAnswerWithoutReceivingDispatchOrWakeAuthority() {
-        val settings = CollaborationConfig(mode = CollaborationMode.TRINE, peerMessaging = true)
+    @Test fun aPeerCanAnswerAndWakeTheParentWithoutReceivingDispatchAuthority() {
+        val settings = CollaborationConfig(mode = CollaborationMode.TRINE, peerMessaging = true, allowRedispatch = false)
         val tool = WorkRun.communication(settings, "expert:proof", child = true).single()
         val schema = (tool.parameters() as InputSchema.Obj).properties
         val actions = schema.getValue("action").jsonObject.getValue("enum").jsonArray.map { it.jsonPrimitive.content }
         assertTrue(actions.toString(), actions.containsAll(listOf("ask", "reply", "status")) && "question" in schema)
-        assertFalse(actions.toString(), "wait" in actions || "wake" in actions)
+        assertFalse(actions.toString(), "wait" in actions)
+        assertTrue("wake" in actions)
     }
 
     @Test fun noUnrelatedContactsWhenRoleHasNobodyToReach() {

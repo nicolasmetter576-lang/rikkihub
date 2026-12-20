@@ -220,7 +220,6 @@ internal class WorkFiles(
             ) return@any false
             when (binding.stableId) {
                 BuiltinToolIds.WORKSPACE_READ_FILE -> !tool.needsApproval(JsonObject(emptyMap()))
-                BuiltinToolIds.STR_REPLACE_EDITOR -> !tool.needsApproval(buildJsonObject { put("command", "view") })
                 else -> false
             }
         }
@@ -236,7 +235,7 @@ internal class WorkFiles(
         ): Boolean {
             val id = route.assistant.workspaceId?.toString() ?: return false
             val workspace = workspaces.getById(id)?.takeIf { it.filesReady } ?: return false
-            if (workspace.mode == WorkspaceMode.FREEHAND || workspace.hasConflictingModeFlags) return false
+            if (workspace.mode == WorkspaceMode.FREEHAND) return false
             val gate = workspaces.runtimeGate.snapshot(id)
             if (gate.closed || gate.sealed || gate.quarantined) return false
             val conversation = route.conversation
@@ -255,9 +254,8 @@ internal class WorkFiles(
                 if (profiles == null || cli.agentId != CliAgent.AGY || cli.usesSharedWorkspace || workspace.remoteEnabled) return false
                 val local = workspaces.localWorkspaceDir(id, createIfMissing = false) ?: return false
                 val host = workspaces.localFilesDir(id) ?: return false
-                val approval = if (workspace.harnessMinimal) BuiltinToolIds.STR_REPLACE_EDITOR else BuiltinToolIds.WORKSPACE_READ_FILE
-                val approvals = runCatching { JsonInstant.decodeFromString<Map<String, Boolean>>(workspace.toolApprovals) }
-                    .getOrNull() ?: return false
+                val approval = BuiltinToolIds.WORKSPACE_READ_FILE
+                val approvals = workspace.toolApprovalOverrides()
                 if (resolveWorkspaceToolApproval(approval, approvals) || approval in policy.disabledTools) return false
                 return withContext(Dispatchers.IO) {
                     val guard = guardStore.load(local)

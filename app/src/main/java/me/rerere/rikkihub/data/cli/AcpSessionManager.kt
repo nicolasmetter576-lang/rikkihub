@@ -58,7 +58,7 @@ data class CliLaunch(
     val agyAgentName: String? = null,
     /** Whether to attach a process-scoped [AcpLocalBridge] (`/mcp` + `/hook`) to this process. */
     val useLocalBridge: Boolean = false,
-    /** True when borrowing a shared container in isolated pure-chat mode (empty `/workspace`, skip `watchingBook`). */
+    /** True when borrowing a shared container in isolated pure-chat mode (empty `/workspace`). */
     val usesSharedWorkspace: Boolean = false,
     /** Minimal exposed mount targets when [usesSharedWorkspace] is true (e.g. `/upload` for attachments). */
     val exposedTargetsOverride: Set<String> = emptySet(),
@@ -493,7 +493,7 @@ class AcpSessionManager internal constructor(
                 if (launch.usesSharedWorkspace) {
                     block(current)
                 } else {
-                    workspaceRepository.watchingBook(launch.workspaceId) { block(current) }
+                    block(current)
                 }
             }
         } finally {

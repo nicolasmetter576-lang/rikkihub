@@ -10,9 +10,6 @@
     <string name="collab_status_model_conflict">모델의 맞춤 요청이 전문가 설정과 충돌합니다.</string>
     <string name="collab_status_directory_unavailable">전문가를 불러오지 못했습니다. 라이브러리와 모델을 확인하세요.</string>
     <string name="collab_status_no_material">먼저 자료를 선택하세요.</string>
-    <string name="collab_status_text_limit">텍스트는 한 번에 최대 512 KB까지 보내세요.</string>
-    <string name="collab_status_image_count">이미지는 한 번에 8장까지 보낼 수 있습니다.</string>
-    <string name="collab_status_image_limit">이미지 합계는 최대 20 MB입니다.</string>
     <string name="collab_status_image_missing">이미지가 사라졌습니다. 다시 선택하세요.</string>
     <string name="collab_status_image_read">이미지를 읽을 수 없습니다. 다른 사진을 선택하세요.</string>
     <string name="collab_status_image_unsupported">현재 모델은 이미지를 지원하지 않습니다. 모델을 변경하세요.</string>

@@ -51,7 +51,27 @@ export function GenericSubagentSettings({ id }: { id: string }) {
   </Dialog>;
 }
 
-function GenericSubagentForm({ id }: { id: string }) {
+type Source = "memory" | "web" | "mcp";
+
+export function WorkerSourceAccess({ id, source }: { id: string; source: Source }) {
+  const { t } = useTranslation("workspace");
+  const [open, setOpen] = React.useState(false);
+  return <Dialog open={open} onOpenChange={setOpen}>
+    <Button variant="outline" className="self-start" type="button" onClick={() => setOpen(true)}>
+      {t("dispatch.sourceAccess")}
+    </Button>
+    <DialogContent className="max-h-[85dvh] overflow-y-auto">
+      <DialogHeader>
+        <DialogTitle>{t("dispatch.sourceAccess")}</DialogTitle>
+        <DialogDescription>{t("dispatch.sourceHelp")}</DialogDescription>
+        {source === "web" && <p className="text-sm text-muted-foreground">{t("dispatch.searchScope")}</p>}
+      </DialogHeader>
+      {open && <GenericSubagentForm id={id} source={source} />}
+    </DialogContent>
+  </Dialog>;
+}
+
+function GenericSubagentForm({ id, source }: { id: string; source?: Source }) {
   const { t } = useTranslation("workspace");
   const queries = useQueryClient();
   const query = useSubagents("assistants", id);
@@ -79,6 +99,34 @@ function GenericSubagentForm({ id }: { id: string }) {
   };
   const fixed = defaults.modelId;
   const disabled = mutation.isPending || !!query.data?.generating;
+  if (source) {
+    const sources = (state.sources ?? []).filter(({ id }) => source === "web" ? id.endsWith("_web")
+      : source === "memory" ? id.startsWith("memory_") : id.startsWith("mcp:"));
+    return <fieldset disabled={disabled} className="space-y-3 text-sm">
+      {!sources.length && <p>{t("dispatch.unavailable")}</p>}
+      {sources.map((entry) => <section key={entry.id} className="space-y-2">
+        <h3 className="break-words font-medium">{entry.name}</h3>
+        {!entry.available && <p className="text-muted-foreground">{t("dispatch.unavailable")}</p>}
+        {entry.tools?.map((tool, index) => <div key={index} className="break-words text-xs">{tool}</div>)}
+        {entry.recipients.map((recipient) => {
+          const change = (value: boolean | null) => mutation.mutate({
+            action: "source", source: entry.id, recipient: recipient.id, value,
+          });
+          return <div key={recipient.id} className="flex items-center gap-2">
+            <label className="flex min-h-9 flex-1 items-center gap-3 break-words">
+              <input type="checkbox" checked={recipient.selected} onChange={(event) => change(event.target.checked)} />
+              <span>{recipient.name} · {recipient.key}</span>
+            </label>
+            {recipient.override != null && <Button type="button" variant="link" onClick={() => change(null)}>
+              {t("dispatch.restoreSource")}
+            </Button>}
+          </div>;
+        })}
+      </section>)}
+      {mutation.isError && <p role="alert">{t(mutation.error instanceof ApiError && mutation.error.code === 409
+        ? "dispatch.stale" : "dispatch.failed")}</p>}
+    </fieldset>;
+  }
   return <fieldset disabled={disabled} className="space-y-1 text-sm">
     <label className="flex min-h-9 items-center justify-between gap-2">
       {t("dispatch.generic")}
@@ -91,7 +139,7 @@ function GenericSubagentForm({ id }: { id: string }) {
           action: "defaults", defaults: { ...defaults, modelId: modelId ?? null, cliEffort: modelId ? nextEffort ?? null : null },
         })} />
     </label>
-    {(["allowContext", "requireApproval", "webSearch", "webRead", "externalRead", "memoryRead", "memoryWrite"] as const).map((field) => (
+    {(["allowContext", "requireApproval"] as const).map((field) => (
       <label key={field} className="flex min-h-9 items-center justify-between gap-2">
         {t(`dispatch.${field}`)}
         <Switch checked={defaults[field]} onCheckedChange={(value) => {
@@ -101,6 +149,7 @@ function GenericSubagentForm({ id }: { id: string }) {
         }} />
       </label>
     ))}
+    <p className="text-xs text-muted-foreground">{t("dispatch.externalRead")}</p>
     {state.legacyWorkspace && <p className="text-xs text-muted-foreground">{t("dispatch.generic_limits")}</p>}
     {mutation.isError && <p role="alert" className="text-destructive">
       {t(mutation.error instanceof ApiError && mutation.error.code === 409 ? "dispatch.stale" : "dispatch.failed")}

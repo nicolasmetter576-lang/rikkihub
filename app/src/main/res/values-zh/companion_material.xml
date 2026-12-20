@@ -2,7 +2,6 @@
 <resources>
     <string name="material_unsupported">不支持此格式。请选择图片、文本、PDF、DOCX、PPTX 或 EPUB。</string>
     <string name="material_empty">文件为空，请重新选择。</string>
-    <string name="material_document_limit">单个文档不能超过 20 MB，请拆分后再选。</string>
     <string name="material_missing">无法打开文件，请检查读取权限后重新选择。</string>
     <string name="material_no_text">未能提取可读文字，请粘贴正文或改发图片。</string>
     <string name="material_discard_title">放弃这份草稿？</string>
@@ -14,4 +13,9 @@
     <string name="material_change_to">改为%1$s</string>
     <string name="material_finish_first">请先发送或移除单独投递的附件，再编辑消息。</string>
     <string name="material_saving">正在保存标注后的图片，请稍后再发。</string>
+    <string name="material_reselect">重选</string>
+    <string name="material_remove">移除</string>
+    <string name="material_send_valid">只发有效内容</string>
+    <string name="material_add_count">添加（%1$d）</string>
+    <string name="material_reading_part">正在阅读第 %1$d 段</string>
 </resources>

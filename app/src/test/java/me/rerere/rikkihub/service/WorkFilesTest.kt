@@ -208,7 +208,7 @@ class WorkFilesTest {
             execute = { error("Permission projection must never run a tool") },
         )
         assertTrue(WorkFiles.allowsRead(listOf(tool), id, emptySet()))
-        assertTrue(WorkFiles.allowsRead(listOf(tool.copy(
+        assertFalse(WorkFiles.allowsRead(listOf(tool.copy(
             workspaceIdentity = WorkspaceToolIdentity(id, BuiltinToolIds.STR_REPLACE_EDITOR),
         )), id, emptySet()))
         for (disabled in listOf(read, tool.name, "rk__novel_reader")) {

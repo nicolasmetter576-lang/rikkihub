@@ -41,7 +41,7 @@ import {
 import { SpecialistMemoryReviews } from "~/components/specialist-memory-reviews";
 import { useCompanion } from "~/hooks/use-companion";
 import { WorkPanel, WorkProgress, WorkToggle } from "~/components/work-panel";
-import { useWork, type WorkVersion } from "~/hooks/use-work";
+import { useWork, WorkContactContext, type WorkVersion } from "~/hooks/use-work";
 import { ReadingSurface } from "~/components/reading-surface";
 import { ConversationSettingsMenu } from "~/components/conversation-settings-menu";
 import { CONVERSATION_SIDEBAR_STYLE, ConversationSidebar } from "~/components/conversation-sidebar";
@@ -76,7 +76,6 @@ import { conversationSizeInfo, lastContextTokens } from "~/lib/conversation-size
 import { MessageParts } from "~/components/message/message-part";
 import { ChatMessage } from "~/components/message/chat-message";
 import { useConfigurationResults } from "~/components/message/configuration-result";
-import { ConversationLockCard, useConversationLockCards } from "@overlay/components/workspace/conversation-lock-card";
 import { WorkspaceImageProvider } from "~/components/markdown/workspace-image-context";
 import { workspaceImageContext } from "~/lib/workspace-image";
 import { badgeVariants } from "~/components/ui/badge";
@@ -126,6 +125,8 @@ import api, { ApiError, sse } from "~/services/api";
 import { subscribeToEvent } from "~/services/events";
 import { createConversationStream } from "~/lib/conversation-stream";
 import { type Draft, useChatInputStore, useAppStore, useSettingsStore } from "~/stores";
+import type { EditingSession } from "~/stores/slices/types";
+import { conversationDraftKey, selectedBranch } from "~/stores/slices/chat-input-slice";
 import { displayScriptsSignature } from "@overlay/lib/tavern";
 import { ActiveCharacterContext, useActiveCharacter } from "@overlay/hooks/use-active-character";
 import {
@@ -224,22 +225,6 @@ async function sendWithAttachments(
       replacements[Number(slot[1])] = uploaded.files[0].id;
     }
   }
-}
-
-interface EditingSession {
-  history?: {
-    nodeId: string;
-    assistantId: string;
-    generation: number;
-    sessionId: string | null;
-    fragmentKeys?: string[];
-    originalSummary?: string;
-  };
-  conversationId: string;
-  key: string;
-  messageId: string;
-  sourceParts: UIMessagePart[];
-  textPartIndex: number | null;
 }
 
 function createHomeDraftId() {
@@ -550,6 +535,8 @@ function useDraftInputController({
   pureText,
   onCliConflict,
   homeDraftId,
+  mainKey,
+  branch,
   editKey,
   setHomeDraftId,
   useConversationPromptInjection,
@@ -565,6 +552,8 @@ function useDraftInputController({
   pureText: boolean;
   onCliConflict: () => void;
   homeDraftId: string;
+  mainKey?: string;
+  branch?: string;
   editKey?: string;
   setHomeDraftId: (key: string) => void;
   useConversationPromptInjection: boolean;
@@ -573,7 +562,8 @@ function useDraftInputController({
   navigate: ReturnType<typeof useNavigate>;
   refreshList: () => void;
 }) {
-  const draftKey = editKey ?? activeId ?? (!routeId && currentAssistantId ? homeDraftId : null);
+  const ready = useChatInputStore(state => state.draftsReady);
+  const draftKey = ready ? editKey ?? mainKey ?? (!routeId && currentAssistantId ? homeDraftId : null) : null;
   const draft = useChatInputStore(
     React.useCallback((state) => (draftKey ? state.drafts[draftKey] : undefined), [draftKey]),
   );
@@ -648,6 +638,7 @@ function useDraftInputController({
         previewToken,
         expectedCliAgentId,
         expectedFreehand,
+        ...(activeId && !recovery && branch !== undefined && { expectedBranch: branch }),
         ...(!activeId && currentAssistantId ? { expectedAssistantId: currentAssistantId } : {}),
         ...(!activeId && submitted.title ? { initialTitle: submitted.title } : {}),
         ...(!activeId && folderId ? { folderId } : {}),
@@ -655,6 +646,9 @@ function useDraftInputController({
           ? store.getPromptInjectionIds(draftKey)
           : {}),
       } satisfies SendMessageRequest & { expectedFreehand: boolean }).catch(error => {
+        if (error instanceof ApiError && error.errorCode === "BRANCH_CHANGED") {
+          throw new Error(i18n.t("page:conversations.cli.picker_changed"));
+        }
         if (error instanceof ApiError && error.errorCode === "ASSISTANT_CHANGED") {
           throw new Error(i18n.t("page:conversations.assistant_changed"));
         }
@@ -668,7 +662,7 @@ function useDraftInputController({
       });
 
       if (activeId) {
-        store.finishDraftSubmission(draftKey, activeId, submitted);
+        store.finishDraftSubmission(draftKey, draftKey, submitted);
         return;
       }
 
@@ -699,6 +693,7 @@ function useDraftInputController({
       activeId,
       currentAssistantId,
       draftKey,
+      branch,
       editKey,
       expectedCliAgentId,
       expectedFreehand,
@@ -1402,7 +1397,6 @@ const ConversationTimeline = React.memo(
       return map;
     }, [settings]);
     const timelineNodes = React.useMemo(() => selectedNodeMessages.map((entry) => entry.node), [selectedNodeMessages]);
-    const book = useConversationLockCards(visible ? assistant?.workspaceId : null, activeId, timelineNodes, isGenerating);
     const affectedMessageIds = React.useMemo(() => {
       const affected = new Set<string>();
       let laterCheckpoint = false;
@@ -1512,15 +1506,6 @@ const ConversationTimeline = React.memo(
                       busy={isGenerating || revisionBusy} pending={awaitingApproval} onSelect={onSelectBranch} />
                     <CompanionReports messageId={message.id} generating={isGenerating} />
                   </>}
-                  {message.role === "ASSISTANT" && assistant?.workspaceId ? (
-                    <ConversationLockCard
-                      key={`${activeId}:${assistant.workspaceId}`}
-                      workspaceId={assistant.workspaceId}
-                      conversationId={activeId}
-                      card={book.cards.get(message.id)}
-                      reminders={book.notices.get(message.id)}
-                    />
-                  ) : null}
                 </div>
               );
             })}
@@ -1710,30 +1695,20 @@ function ConversationsPageInner() {
     for (const item of saved) delete next[item.id];
     useChatInputStore.setState({ firstSends: next });
   }, [conversations, activeId]);
-  const [editor, setEditingSession] = React.useState<EditingSession | null>(null);
-  const [historyEditors, setHistoryEditors] = React.useState<Record<string, EditingSession>>({});
-  const openHistoryDrafts = React.useRef(new Set<string>());
+  const historyEditors = useChatInputStore(state => state.editors);
   const savingHistory = React.useRef(new Set<string>());
-  React.useEffect(() => {
-    const keys = openHistoryDrafts.current;
-    return () => keys.forEach(key => useChatInputStore.getState().clearDraft(key));
+  const setHistoryEditors = React.useCallback((change: (state: Record<string, EditingSession>) => Record<string, EditingSession>) => {
+    useChatInputStore.setState(state => ({ editors: change(state.editors) }));
   }, []);
   const closeHistoryEditor = React.useCallback((session: EditingSession) => {
-    setHistoryEditors(current => {
-      if (current[session.conversationId] !== session) return current;
-      const next = { ...current };
-      delete next[session.conversationId];
-      return next;
-    });
-    for (const key of session.history?.fragmentKeys ?? [session.key]) {
-      openHistoryDrafts.current.delete(key);
-      useChatInputStore.getState().clearDraft(key);
-    }
+    const store = useChatInputStore.getState();
+    const key = Object.keys(store.editors).find(key => store.editors[key].key === session.key);
+    if (!key) return;
+    const editors = { ...store.editors };
+    delete editors[key];
+    useChatInputStore.setState({ editors });
+    for (const id of session.history?.fragmentKeys ?? [session.key]) store.clearDraft(id);
   }, []);
-  React.useEffect(() => {
-    if (!editor) return;
-    return () => useChatInputStore.getState().clearDraft(editor.key);
-  }, [editor]);
   React.useLayoutEffect(() => {
     useChatInputStore.setState({ chatPath: routeId ? `/c/${routeId}` : "/" });
   }, [routeId]);
@@ -1800,11 +1775,27 @@ function ConversationsPageInner() {
     syncStatus,
     syncNotice,
   } = useConversationDetail(activeId, updateConversationSummary, clearTranslating);
-  const retained = activeId ? historyEditors[activeId] : undefined;
+  const branch = activeId && detail?.id === activeId ? selectedBranch(detail) : undefined;
+  const mainKey = detail && branch !== undefined ? conversationDraftKey(detail, branch) : undefined;
+  const draftsReady = useChatInputStore(state => state.draftsReady);
+  React.useLayoutEffect(() => {
+    if (!draftsReady || !activeId || !mainKey) return;
+    // Follow-up text typed during the first send initially only knows the new chat id.
+    useChatInputStore.getState().moveDraft(activeId, mainKey);
+  }, [activeId, draftsReady, mainKey]);
+  const retained = mainKey ? historyEditors[mainKey] : undefined;
+  const setEditingSession = React.useCallback((next: React.SetStateAction<EditingSession | null>) => {
+    if (!mainKey) return;
+    const previous = useChatInputStore.getState().editors[mainKey] ?? null;
+    const session = typeof next === "function" ? next(previous) : next;
+    if (session === previous) return;
+    if (previous) closeHistoryEditor(previous);
+    if (session) setHistoryEditors(state => ({ ...state, [mainKey]: { ...session, branch } }));
+  }, [mainKey, branch, closeHistoryEditor, setHistoryEditors]);
   const historyEditor = retained?.history && detail?.id === activeId && detail?.cliSession?.agentId === "builtin:agy" &&
     retained.history.assistantId === detail?.assistantId && retained.history.generation === (detail?.generation ?? 0)
     ? retained : null;
-  const editingSession = historyEditor ?? (editor?.conversationId === activeId ? editor : null);
+  const editingSession = historyEditor ?? (retained && !retained.history && retained.conversationId === activeId ? retained : null);
   React.useEffect(() => {
     if (retained?.history && (syncStatus === "not-found" ||
         (detail?.id === activeId && (retained.history.assistantId !== detail?.assistantId ||
@@ -2117,6 +2108,8 @@ function ConversationsPageInner() {
     pureText,
     onCliConflict: handleCliConflict,
     homeDraftId,
+    mainKey,
+    branch,
     editKey: historyEditor?.history?.fragmentKeys?.[historyEditor.textPartIndex ?? 0] ?? editingSession?.key,
     setHomeDraftId,
     useConversationPromptInjection: currentAssistant?.allowConversationPromptInjection === true,
@@ -2152,7 +2145,6 @@ function ConversationsPageInner() {
   );
 
   React.useEffect(() => {
-    setEditingSession(null);
     setPendingStaleEdit(null);
     setPendingStaleDelete(null);
     setSummaryChoice(null);
@@ -2527,7 +2519,6 @@ function ConversationsPageInner() {
         const fragmentKeys = fragments.map((part, index) => {
           const id = index ? `${key}-${index}` : key;
           useChatInputStore.getState().setText(id, part.text);
-          openHistoryDrafts.current.add(id);
           return id;
         });
         const session: EditingSession = {
@@ -2536,7 +2527,7 @@ function ConversationsPageInner() {
             originalSummary: message.isContextCheckpoint ? text : undefined },
           sourceParts: [{ type: "text", text }], textPartIndex: 0,
         };
-        setHistoryEditors(current => ({ ...current, [activeId]: session }));
+        setEditingSession(session);
         return;
       }
       const draft = toEditDraft(message);
@@ -2554,7 +2545,7 @@ function ConversationsPageInner() {
         textPartIndex: draft.textPartIndex,
       });
     },
-    [activeId, canEditAgyHistory, checkAgyHistory, detail, isCliSession, mayCheckAgyHistory, retained, t],
+    [activeId, canEditAgyHistory, checkAgyHistory, detail, isCliSession, mayCheckAgyHistory, retained, setEditingSession, t],
   );
 
   const handleCancelEdit = React.useCallback(() => {
@@ -2563,7 +2554,7 @@ function ConversationsPageInner() {
       closeHistoryEditor(historyEditor);
     } else setEditingSession(null);
     setPendingStaleEdit(null);
-  }, [closeHistoryEditor, historyEditor]);
+  }, [closeHistoryEditor, historyEditor, setEditingSession]);
 
   const commitEditedMessage = React.useCallback(
     async (
@@ -2574,6 +2565,11 @@ function ConversationsPageInner() {
     ) => {
       if (!activeId || !editingSession || editingSession.conversationId !== activeId ||
           editingSession.messageId !== messageId) throw new Error(t("conversations.cli.picker_changed"));
+      const followSavedBranch = (branch?: string) => {
+        if (!detail || branch === undefined || editingSession.branch === undefined || branch === editingSession.branch) return;
+        useChatInputStore.getState().moveDraft(conversationDraftKey(detail, editingSession.branch),
+          conversationDraftKey(detail, branch), editingSession);
+      };
       const target = editingSession.history;
       if (target) {
         const node = detail?.messages.find(item => item.id === target.nodeId);
@@ -2597,9 +2593,10 @@ function ConversationsPageInner() {
         const submitted = keys.map(id => useChatInputStore.getState().drafts[id]);
         savingHistory.current.add(key);
         try {
-          await api.post<{ status: string }>(
+          const receipt = await api.post<{ status: string; branch?: string }>(
             `conversations/${activeId}/messages/${messageId}/edit`,
             {
+              ...(editingSession.branch !== undefined && { expectedBranch: editingSession.branch }),
               parts: texts.map(({ text }) => ({ type: "text", text })),
               revokeAffectedCheckpoints,
               expectedNodeId: target.nodeId,
@@ -2609,6 +2606,7 @@ function ConversationsPageInner() {
             },
             { retry: 0 },
           );
+          followSavedBranch(receipt?.branch);
         } catch (error) {
           if (!revokeAffectedCheckpoints && (error as ApiError)?.errorCode === "AGY_NATIVE_SUMMARY") {
             setPendingStaleEdit({ messageId, parts: strippedParts, affectedCount: 1, affectedIds: [] });
@@ -2625,13 +2623,15 @@ function ConversationsPageInner() {
       }
       if (isCliSession) throw new Error(t("conversations.cli.picker_changed"));
       protectSubmittedUploads(strippedParts);
-      await api.post<{ status: string }>(
+      const receipt = await api.post<{ status: string; branch?: string }>(
         `conversations/${activeId}/messages/${messageId}/edit`,
-        { parts: strippedParts, revokeAffectedCheckpoints },
+        { parts: strippedParts, revokeAffectedCheckpoints,
+          ...(editingSession.branch !== undefined && { expectedBranch: editingSession.branch }) },
       );
+      followSavedBranch(receipt?.branch);
       setEditingSession(current => current === editingSession ? null : current);
     },
-    [activeId, canEditAgyHistory, closeHistoryEditor, detail, editingSession, isCliSession, t],
+    [activeId, canEditAgyHistory, closeHistoryEditor, detail, editingSession, isCliSession, setEditingSession, t],
   );
 
   const handleSend = React.useCallback(async () => {
@@ -3184,6 +3184,7 @@ function ConversationsPageInner() {
     activeId && detail?.id === activeId ? activeId : undefined,
     selectedNodeMessages.at(-1)?.message.id,
     detail?.isGenerating ?? false,
+    mainKey,
   );
 
   const chatContent = (
@@ -3233,7 +3234,7 @@ function ConversationsPageInner() {
         </div>
       )}
 
-      <div>
+      <div className="max-h-full shrink-0 overflow-y-auto overscroll-contain">
         {isNewChat && (
           <div className="mb-4 text-center">
             <div className="mb-3 flex justify-center">
@@ -3349,7 +3350,7 @@ function ConversationsPageInner() {
                 variant={index === historyEditor.textPartIndex ? "default" : "outline"}
                 aria-pressed={index === historyEditor.textPartIndex}
                 onClick={() => setHistoryEditors(state => ({
-                  ...state, [historyEditor.conversationId]: { ...historyEditor, textPartIndex: index },
+                  ...state, [mainKey!]: { ...historyEditor, textPartIndex: index },
                 }))}>
                 {index + 1}/{keys.length}
               </Button>
@@ -3390,9 +3391,9 @@ function ConversationsPageInner() {
             send: companion.sendDraft,
           } : undefined}
           onStop={activeId ? handleStop : undefined}
-          stopTree={!refining && work.main?.actions.includes("STOP_TREE") ? {
+          stopTree={!refining && work.main ? {
             key: `${work.main.id}/${work.main.attempt}`,
-            preview: () => void work.inspectTree(work.main!),
+            preview: work.main.actions.includes("STOP_TREE") ? () => void work.inspectTree(work.main!) : undefined,
           } : undefined}
           onExportConversation={
             detail && detail.messages.length > 0 ? handleExportConversation : undefined
@@ -3894,13 +3895,16 @@ function ConversationsPageInner() {
           </button>
         </div>
       ) : null}
+      <WorkContactContext.Provider value={work}>
       <CompanionFrame
+        progress={<WorkProgress work={work} />}
         controller={companion}
         assistantId={detail?.assistantId}
         onOpenBoard={board.board ? () => board.setPaneOpen(true) : undefined}
       >
         {chatContent}
       </CompanionFrame>
+      </WorkContactContext.Provider>
     </div>
   );
 
@@ -3912,7 +3916,7 @@ function ConversationsPageInner() {
       className="h-svh overflow-hidden"
       style={CONVERSATION_SIDEBAR_STYLE}
     >
-      <WorkPanel work={work} chats={conversations} />
+      <WorkPanel work={work} chats={conversations} companion={companion} />
       <ConversationSidebar
         conversations={conversations}
         activeId={activeId}

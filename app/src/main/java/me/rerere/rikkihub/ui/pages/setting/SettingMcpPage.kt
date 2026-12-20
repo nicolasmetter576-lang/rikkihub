@@ -96,6 +96,7 @@ import me.rerere.rikkihub.data.ai.mcp.McpServerConfig
 import me.rerere.rikkihub.data.ai.mcp.withUserEdits
 import me.rerere.rikkihub.data.ai.mcp.McpStatus
 import me.rerere.rikkihub.data.ai.mcp.McpTool
+import me.rerere.rikkihub.data.ai.tools.accessSummary
 import me.rerere.rikkihub.ui.components.nav.BackButton
 import me.rerere.rikkihub.ui.components.ui.FormItem
 import me.rerere.rikkihub.ui.components.ui.Switch
@@ -962,6 +963,10 @@ private fun McpToolCard(
                     )
                 }
             }
+            Text(
+                if (tool.enable) tool.accessSummary(LocalContext.current) else stringResource(R.string.external_unavailable),
+                style = MaterialTheme.typography.bodySmall,
+            )
             // 并行执行：默认跟随服务器的只读声明，可手动覆盖
             Row(
                 modifier = Modifier.fillMaxWidth(),

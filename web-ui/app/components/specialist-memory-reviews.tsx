@@ -19,6 +19,20 @@ interface MemoryBody {
 
 function useOperation(item: Review) {
   const { t } = useTranslation("page");
+  if (item.operation.startsWith("mcp:")) return "MCP";
+  if (item.operation.startsWith("workspace:")) {
+    const action = item.operation.split(":")[1];
+    switch (action) {
+      case "workspace_search":
+      case "workspace_list_files":
+      case "workspace_read_file": return t("memoryApproval.readFile");
+      case "workspace_write_file": return t("memoryApproval.writeFile");
+      case "workspace_edit_file": return t("memoryApproval.editFile");
+      case "bash":
+      case "workspace_shell": return t("memoryApproval.runCommand");
+      default: return action;
+    }
+  }
   switch (item.operation) {
     case "dispatch": return t("memoryApproval.dispatch", { model: item.name });
     case "memory_delete": return t("memoryApproval.delete");
@@ -28,8 +42,8 @@ function useOperation(item: Review) {
   }
 }
 
-export function SpecialistMemoryReviews({ c }: { c: CompanionController }) {
-  const requests = c.data?.approvals;
+export function SpecialistMemoryReviews({ c, taskId }: { c: CompanionController; taskId?: string }) {
+  const requests = c.data?.approvals?.filter(request => !taskId || request.taskId === taskId);
   if (!requests?.length || !c.id || c.error) return null;
   return <Reviews key={c.id} c={c} requests={requests} />;
 }
@@ -55,7 +69,8 @@ function ReviewCard({ c, item, requests, open, select }: {
   const { t } = useTranslation("page");
   const operation = useOperation(item);
   const dispatch = item.operation === "dispatch";
-  const title = dispatch ? operation : operation + " · " + t(item.global ? "memoryApproval.global" : "memoryApproval.assistant");
+  const title = dispatch || item.operation.startsWith("workspace:") || item.operation.startsWith("mcp:")
+    ? operation : operation + " · " + t(item.global ? "memoryApproval.global" : "memoryApproval.assistant");
   return (
     <div className="mx-auto w-full max-w-3xl shrink-0 px-3 py-1">
       <button type="button" aria-haspopup="dialog" onClick={() => select(item.id)}
@@ -113,7 +128,8 @@ function MemoryDecision({ c, item, dismiss }: { c: CompanionController; item: Re
 
   const destructive = item.operation === "memory_delete" || (body?.before != null && !body.after?.trim());
   const dispatch = item.operation === "dispatch";
-  const canAllow = !!body && (dispatch ? !!body.after?.trim() :
+  const action = dispatch || item.operation.startsWith("workspace:") || item.operation.startsWith("mcp:");
+  const canAllow = !!body && (action ? !!body.after?.trim() :
     ["memory_write", "memory_delete", "memory_append", "memory_str_replace"].includes(item.operation) &&
       (!destructive || (confirmed && body.before != null)));
   const decide = async (allow: boolean) => {
@@ -135,10 +151,10 @@ function MemoryDecision({ c, item, dismiss }: { c: CompanionController; item: Re
       <div className="min-h-0 space-y-3 overflow-y-auto overscroll-contain break-words text-sm">
         {!dispatch && <p className="break-all font-mono">{item.path}</p>}
         {item.global && <p className="text-destructive">{t("memoryApproval.shared")}</p>}
-        {!body && <p role="status">{failed ? t("memoryApproval.expired") : t(dispatch ? "memoryApproval.taskLoading" : "memoryApproval.loading")}</p>}
+        {!body && <p role="status">{failed ? t("memoryApproval.expired") : t(action ? "memoryApproval.taskLoading" : "memoryApproval.loading")}</p>}
         {body && (["before", "after"] as const).map((field) => body[field] != null && (
           <div key={field}>
-            <strong>{t(dispatch ? "memoryApproval.task" : field === "before" ? "memoryApproval.before" : "memoryApproval.after")}</strong>
+            <strong>{t(action ? "memoryApproval.task" : field === "before" ? "memoryApproval.before" : "memoryApproval.after")}</strong>
             <pre className={cn("mt-1 whitespace-pre-wrap break-words rounded-md p-3 text-xs",
               field === "before" ? "bg-muted" : "bg-primary/10")}>{body[field] || t("memoryApproval.empty")}</pre>
           </div>

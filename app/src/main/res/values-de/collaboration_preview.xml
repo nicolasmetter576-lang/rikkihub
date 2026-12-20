@@ -39,6 +39,6 @@
     <string name="dispatch_steward">Experten durch Leitung</string>
     <string name="generic_web_search">Websuche</string>
     <string name="generic_web_read">Webseiten lesen</string>
-    <string name="generic_external_read">Externe Tools ohne Freigabe, außer als schreibend gekennzeichneten Tools</string>
+    <string name="generic_external_read">Wählen Sie die Mitwirkenden in den Einstellungen für Websuche, Speicher und MCP aus.</string>
     <string name="generic_inherit">Nur vom Assistenten aktivierte Tools sind verfügbar. Reine Textmodelle erhalten nur Textaufgaben. Gilt für alle Modi.</string>
 </resources>

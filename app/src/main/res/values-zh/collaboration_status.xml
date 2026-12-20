@@ -10,9 +10,6 @@
     <string name="collab_status_model_conflict">模型的自定义请求与专家指令或参数冲突。</string>
     <string name="collab_status_directory_unavailable">专家目录暂不可用，请检查专家库和模型设置</string>
     <string name="collab_status_no_material">请先选择资料</string>
-    <string name="collab_status_text_limit">文字不能超过 512 KB，请分次投递</string>
-    <string name="collab_status_image_count">每次最多投递 8 张图片</string>
-    <string name="collab_status_image_limit">图片合计不能超过 20 MB</string>
     <string name="collab_status_image_missing">图片已失效，请重新选择</string>
     <string name="collab_status_image_read">图片无法读取，请换一张</string>
     <string name="collab_status_image_unsupported">当前接收模型不支持图片，请先切换模型</string>

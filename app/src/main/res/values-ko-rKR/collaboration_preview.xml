@@ -39,6 +39,6 @@
     <string name="dispatch_steward">관리자의 전문가 배정</string>
     <string name="generic_web_search">웹 검색</string>
     <string name="generic_web_read">웹 페이지 읽기</string>
-    <string name="generic_external_read">승인이 필요 없는 외부 도구(쓰기 가능으로 표시된 도구 제외)</string>
+    <string name="generic_external_read">웹 검색, 메모리 및 MCP 설정에서 각 서비스를 사용할 협업자를 선택하세요.</string>
     <string name="generic_inherit">기본 어시스턴트가 켠 도구만 사용합니다. 텍스트 전용 모델은 텍스트 작업만 받습니다. 모든 모드에 적용됩니다.</string>
 </resources>

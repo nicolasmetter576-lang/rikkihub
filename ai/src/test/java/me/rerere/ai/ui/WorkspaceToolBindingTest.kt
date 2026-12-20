@@ -81,7 +81,7 @@ class WorkspaceToolBindingTest {
         assertFalse(identity.matches(identity.copy(workspaceId = "ws-2")))
         assertFalse(identity.matches(identity.copy(stableId = "bash")))
         assertFalse(identity.matches(identity.copy(implementationId = "other")))
-        assertFalse(identity.matches(identity.copy(mode = WorkspaceToolMode.HARNESS_MINIMAL)))
+        assertFalse(identity.matches(identity.copy(mode = "harness_minimal")))
         assertFalse(identity.matches(identity.copy(viewFingerprint = null)))
         assertFalse(identity.matches(identity.copy(viewFingerprint = "view-fp-2")))
     }
@@ -100,7 +100,7 @@ class WorkspaceToolBindingTest {
         assertEquals("freehand", json.parseToJsonElement(encoded).jsonObject["mode"].toString().trim('"'))
         assertEquals(freehand, json.decodeFromString<WorkspaceToolIdentity>(encoded))
         assertTrue(freehand.matches(freehand.copy()))
-        assertFalse(freehand.matches(freehand.copy(mode = WorkspaceToolMode.HARNESS_MINIMAL)))
+        assertFalse(freehand.matches(freehand.copy(mode = "harness_minimal")))
         assertFalse(freehand.matches(freehand.copy(implementationId = "bash")))
         assertFalse(freehand.matches(freehand.copy(workspaceId = "other")))
     }

@@ -43,7 +43,7 @@ class WorkspaceToolExecutionGuardTest {
         id: String = "w1",
         toolEnablement: String = "{}",
         shellStatus: String = WorkspaceShellStatus.READY.name,
-        harnessMinimal: Boolean = false,
+        freehand: Boolean = false,
         root: String = id,
     ) = WorkspaceEntity(
         id = id,
@@ -53,7 +53,7 @@ class WorkspaceToolExecutionGuardTest {
         createdAt = 1L,
         updatedAt = 1L,
         toolEnablement = toolEnablement,
-        harnessMinimal = harnessMinimal,
+        freehand = freehand,
     )
 
     private fun identity(
@@ -147,20 +147,20 @@ class WorkspaceToolExecutionGuardTest {
 
     @Test
     fun wrongModeToolIsRefused() {
-        // normal 工作区不应执行 harness_minimal 身份的工具
+        // normal 工作区不应执行 freehand 身份的工具
         val error = runCatching {
             requireWorkspaceToolAdmissible(
-                identity(stableId = BuiltinToolIds.BASH, mode = WorkspaceToolMode.HARNESS_MINIMAL),
-                workspace(harnessMinimal = false),
+                identity(stableId = BuiltinToolIds.BASH, mode = WorkspaceToolMode.FREEHAND),
+                workspace(freehand = false),
             )
         }.exceptionOrNull()
         assertEquals(
             WorkspaceToolUnavailableException.Reason.MODE_MISMATCH,
             reasonOf(error),
         )
-        // 反向同理：minimal 工作区拒绝 normal 身份
+        // 反向同理：Freehand 工作区拒绝 normal 身份
         val reverse = runCatching {
-            requireWorkspaceToolAdmissible(identity(), workspace(harnessMinimal = true))
+            requireWorkspaceToolAdmissible(identity(), workspace(freehand = true))
         }.exceptionOrNull()
         assertEquals(
             WorkspaceToolUnavailableException.Reason.MODE_MISMATCH,
@@ -662,14 +662,6 @@ class WorkspaceToolExecutionGuardTest {
         )
         assertFalse(noShell.contains(BuiltinToolIds.WORKSPACE_SHELL))
         assertTrue(noShell.contains("no shell") || noShell.contains("No shell"))
-        // minimal + bash 禁用 + editor 启用 → 建议 str_replace_editor view_range
-        val editorOnly = oversizedFileReadMessage(
-            workspace(harnessMinimal = true, toolEnablement = """{"bash":false}"""),
-            "/workspace/big.bin",
-            10L * 1024 * 1024,
-        )
-        assertTrue(editorOnly.contains(BuiltinToolIds.STR_REPLACE_EDITOR))
-        assertFalse(editorOnly.contains(BuiltinToolIds.BASH + " "))
         // 损坏配置 → 不推荐任何工具
         val corrupt = oversizedFileReadMessage(
             workspace(toolEnablement = "{broken"),
@@ -692,11 +684,10 @@ class WorkspaceToolExecutionGuardTest {
             toolRunner = null,
             loadWorkspace = { workspace() },
         )
-        assertEquals(4, snap.tools.size)
+        assertEquals(6, snap.tools.size)
         val caps = snap.capabilities
         assertEquals("w1", caps.workspaceId)
-        assertFalse(caps.harnessMinimal)
-        assertEquals(4, caps.availableToolNames.size)
+        assertEquals(6, caps.availableToolNames.size)
         assertTrue(caps.hasTool(BuiltinToolIds.WORKSPACE_SHELL))
         assertEquals(BuiltinToolIds.WORKSPACE_SHELL, caps.readbackStableId)
         assertTrue(caps.exposesToolOutputs)
@@ -721,7 +712,7 @@ class WorkspaceToolExecutionGuardTest {
         )
         assertTrue(snap.tools.isEmpty())
         assertTrue("非 READY 也给空能力面（非 null）", snap.capabilities.availableToolNames.isEmpty())
-        assertEquals(WorkspaceToolEnablement.configurableIds - WorkspaceToolEnablement.bookToolIds.toSet(), snap.forbidden.values.toSet())
+        assertEquals(WorkspaceToolEnablement.actionIds, snap.forbidden.values.toSet())
         Unit
     }
 
@@ -736,7 +727,6 @@ class WorkspaceToolExecutionGuardTest {
     ) = buildWorkspaceTools(
         workspace = entity,
         workspaceRepository = null,
-        persistentBashSessionManager = null,
         subagentHost = null,
         includeSubagent = includeSubagent,
         toolRunner = toolRunner,
@@ -745,10 +735,30 @@ class WorkspaceToolExecutionGuardTest {
     )
 
     @Test
+    fun discoveryNeverClaimsAnotherToolNameOrAnExistingSuffix() {
+        val list = BuiltinToolIds.WORKSPACE_LIST_FILES
+        val search = BuiltinToolIds.WORKSPACE_SEARCH
+        val read = BuiltinToolIds.WORKSPACE_READ_FILE
+        val write = BuiltinToolIds.WORKSPACE_WRITE_FILE
+        val aliases = mapOf(
+            read to ToolOverride(name = search),
+            write to ToolOverride(name = "${search}_2"),
+            search to ToolOverride(name = "__coordinate!"),
+            list to ToolOverride(name = BuiltinToolIds.WORKSPACE_SHELL),
+        )
+        val names = listOf(list, search, read, write, BuiltinToolIds.WORKSPACE_SHELL).map {
+            BuiltinToolCatalog.require(it).resolvedName(aliases)
+        }
+        assertEquals(listOf(list, "${search}_3", search, "${search}_2", BuiltinToolIds.WORKSPACE_SHELL), names)
+    }
+
+    @Test
     fun disabledToolIsAbsentFromSchema() = runBlocking {
         val tools = build(workspace(toolEnablement = """{"workspace_shell":false}"""))
         assertEquals(
             listOf(
+                BuiltinToolIds.WORKSPACE_LIST_FILES,
+                BuiltinToolIds.WORKSPACE_SEARCH,
                 BuiltinToolIds.WORKSPACE_READ_FILE,
                 BuiltinToolIds.WORKSPACE_WRITE_FILE,
                 BuiltinToolIds.WORKSPACE_EDIT_FILE,
@@ -790,23 +800,6 @@ class WorkspaceToolExecutionGuardTest {
         Unit
     }
 
-    @Test
-    fun minimalModeSelectsMinimalIds() = runBlocking {
-        val noBash = workspace(
-            harnessMinimal = true,
-            toolEnablement = """{"str_replace_editor":false,"bash":false,"subagent":false}""",
-        )
-        assertTrue(build(noBash).isEmpty())
-
-        val editorOnly = workspace(
-            harnessMinimal = true,
-            toolEnablement = """{"bash":false,"subagent":false}""",
-        )
-        val editorTools = build(editorOnly)
-        assertEquals(listOf(BuiltinToolIds.STR_REPLACE_EDITOR), editorTools.map { it.name })
-        assertEquals(WorkspaceToolMode.HARNESS_MINIMAL, editorTools.single().workspaceIdentity?.mode)
-        Unit
-    }
 
     @Test
     fun staleToolStillGuardedAtExecution() = runBlocking {
@@ -853,50 +846,21 @@ class WorkspaceToolExecutionGuardTest {
         )
     }
 
-    @Test
-    fun `explicit null view range is rejected before opening the file repository for every command`() = runBlocking {
-        val entity = workspace(harnessMinimal = true)
-        val tool = buildWorkspaceTools(
-            workspace = entity,
-            workspaceRepository = null,
-            loadWorkspace = { entity },
-            allowedStableIds = setOf(BuiltinToolIds.STR_REPLACE_EDITOR),
-        ).single { it.name == "str_replace_editor" }
-        for (command in listOf("view", "create", "str_replace", "insert", "undo_edit")) {
-            val failure = runCatching {
-                tool.execute(buildJsonObject {
-                    put("command", command)
-                    put("path", "/workspace/SENTINEL")
-                    put("view_range", JsonNull)
-                })
-            }.exceptionOrNull()!!
-            assertTrue("$command $failure", failure.message!!.contains("view_range"))
-            assertFalse(failure.message!!.contains("SENTINEL"))
-        }
-    }
 
-    @Test
-    fun editorApprovalIsConfigOnly() {
-        assertFalse(
-            resolveWorkspaceToolApproval(
-                BuiltinToolIds.STR_REPLACE_EDITOR,
-                emptyMap(),
-            ),
-        )
-    }
 
     // ---------- 路径校验增强（既有 absolutePath 之外不加新白名单） ----------
 
     @Test
     fun dotDotAndNulPathsAreRejected() {
-        val err1 = runCatching { requireAbsoluteRootfsPath("/workspace/../etc/passwd") }.exceptionOrNull()
+        fun parse(path: String) = buildJsonObject { put("path", path) }.absolutePath("path")
+        val err1 = runCatching { parse("/workspace/../etc/passwd") }.exceptionOrNull()
         assertTrue(err1!!.message!!.contains(".."))
         // NUL 字节必须显式写在字面量里（之前丢失过 \u0000 转义导致 NPE）
-        val err2 = runCatching { requireAbsoluteRootfsPath("/workspace/a\u0000b") }.exceptionOrNull()
+        val err2 = runCatching { parse("/workspace/a\u0000b") }.exceptionOrNull()
         assertTrue(err2!!.message!!.contains("invalid character"))
-        assertEquals("/workspace/x", requireAbsoluteRootfsPath("/workspace/x"))
+        assertEquals("/workspace/x", parse("/workspace/x"))
         // 合法的深路径不受影响
-        assertEquals("/opt/pkg/bin", requireAbsoluteRootfsPath("/opt/pkg/bin"))
+        assertEquals("/opt/pkg/bin", parse("/opt/pkg/bin"))
     }
 
     // ---------- 结构指纹稳定性 ----------
@@ -912,8 +876,8 @@ class WorkspaceToolExecutionGuardTest {
         )
         assertEquals("root:w1:mode:normal", workspaceToolViewFingerprint(base))
         assertEquals(
-            "root:w1:mode:harness_minimal",
-            workspaceToolViewFingerprint(workspace(harnessMinimal = true)),
+            "root:w1:mode:freehand",
+            workspaceToolViewFingerprint(workspace(freehand = true)),
         )
         assertTrue(
             workspaceToolViewFingerprint(workspace(root = "other")) != workspaceToolViewFingerprint(base),
@@ -926,6 +890,6 @@ class WorkspaceToolExecutionGuardTest {
         assertTrue(id.matches(id))
         assertFalse(id.matches(id.copy(viewFingerprint = "root:other:mode:normal")))
         assertFalse(id.matches(id.copy(stableId = BuiltinToolIds.BASH)))
-        assertFalse(id.matches(id.copy(mode = WorkspaceToolMode.HARNESS_MINIMAL)))
+        assertFalse(id.matches(id.copy(mode = WorkspaceToolMode.FREEHAND)))
     }
 }

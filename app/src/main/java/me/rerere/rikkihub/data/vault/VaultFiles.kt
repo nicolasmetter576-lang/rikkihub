@@ -225,10 +225,7 @@ internal fun checkName(name: String) {
 }
 
 internal fun checkPath(path: String) {
-    path.split('/').forEach { segment ->
-        checkName(segment)
-        require(!segment.trim().equals(".book", ignoreCase = true))
-    }
+    path.split('/').forEach(::checkName)
 }
 
 internal const val PAGE_SIZE = 64 * 1024

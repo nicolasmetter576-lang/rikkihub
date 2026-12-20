@@ -12,6 +12,7 @@ import io.modelcontextprotocol.kotlin.sdk.types.CallToolResult
 import io.modelcontextprotocol.kotlin.sdk.types.ImageContent
 import io.modelcontextprotocol.kotlin.sdk.types.TextContent
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -27,12 +28,15 @@ import me.rerere.oauth.CustomTabsOAuthAuthorizationLauncher
 import me.rerere.oauth.OAuthHttpClient
 import me.rerere.oauth.OAuthLoopbackCallbackServer
 import me.rerere.rikkihub.AppScope
+import me.rerere.rikkihub.data.board.WorkLedger
+import me.rerere.rikkihub.data.cli.CliPrompts
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.datastore.getAssistantById
 import me.rerere.rikkihub.data.files.FilesManager
 import me.rerere.rikkihub.data.files.saveUploadFromBytes
 import me.rerere.rikkihub.data.model.Assistant
+import me.rerere.rikkihub.service.WorkRun
 import me.rerere.rikkihub.utils.JsonInstant
 import okhttp3.OkHttpClient
 import java.security.MessageDigest
@@ -48,6 +52,10 @@ data class LiveMcpToolPolicy(
     val tool: McpTool,
     val needsApproval: Boolean,
     val authorization: String,
+)
+
+internal fun LiveMcpToolPolicy.workAction(assistant: Uuid) = WorkLedger.ExternalAction(
+    assistant, serverId, tool.name, CliPrompts.hash(authorization + "\u0000" + JsonInstant.encodeToString(tool)),
 )
 
 // Keep existing provider-compatible names stable. Only disambiguate collisions or adapt unsupported names.
@@ -77,6 +85,19 @@ internal fun Settings.mcpAuthorization(serverId: Uuid, assistantId: Uuid?): Stri
     val server = mcpRevisions["mcpGrant:$serverId"] ?: 0L
     val assistant = mcpRevisions["mcpBinding:$assistantId"] ?: 0L
     return "$readEpoch/$server/$assistant"
+}
+
+internal fun Settings.offeredMcpTools(assistant: Assistant): List<LiveMcpToolPolicy> {
+    val bound = getAssistantById(assistant.id)?.mcpServers.orEmpty()
+    return mcpServers
+        .filter { it.commonOptions.enable && it.commonOptions.name.isNotBlank() &&
+            it.id in assistant.mcpServers && it.id in bound }
+        .flatMap { server ->
+            val grant = mcpAuthorization(server.id, assistant.id)
+            server.commonOptions.tools.filter { it.enable }.map { tool ->
+                LiveMcpToolPolicy(server.id, server.commonOptions.name, tool, tool.needsApproval, grant)
+            }
+        }
 }
 
 data class McpStructuredImage(
@@ -165,19 +186,8 @@ class McpManager(
 
     fun getStatus(config: McpServerConfig): Flow<McpStatus> = sessionRegistry.getStatus(config.id)
 
-    fun getLiveTools(assistant: Assistant): List<LiveMcpToolPolicy> {
-        val settings = settingsStore.settingsFlow.value
-        val bound = settings.getAssistantById(assistant.id)?.mcpServers.orEmpty()
-        return settings.mcpServers
-            .filter { it.commonOptions.enable && it.commonOptions.name.isNotBlank() &&
-                it.id in assistant.mcpServers && it.id in bound }
-            .flatMap { server ->
-                val grant = settings.mcpAuthorization(server.id, assistant.id)
-                server.commonOptions.tools.filter { it.enable }.map { tool ->
-                    LiveMcpToolPolicy(server.id, server.commonOptions.name, tool, tool.needsApproval, grant)
-                }
-            }
-    }
+    fun getLiveTools(assistant: Assistant): List<LiveMcpToolPolicy> =
+        settingsStore.settingsFlow.value.offeredMcpTools(assistant)
 
     fun findLiveToolPolicy(
         serverId: Uuid,
@@ -269,6 +279,13 @@ class McpManager(
         receiveImage: suspend (ImageContent) -> UIMessagePart.Image = ::convertImageContentToFilePart,
     ): List<UIMessagePart> {
         if (findLiveToolPolicy(issued.serverId, issued.tool.name, assistantId) != issued) {
+            return listOf(mcpFailure(MCP_STALE_GRANT))
+        }
+        val work = currentCoroutineContext()[WorkRun]
+        if (work != null && !work.bindExternal(issued.workAction(assistantId), "${issued.serverName} · ${issued.tool.name}", args)) {
+            return listOf(mcpFailure(MCP_STALE_GRANT))
+        }
+        if (work != null && findLiveToolPolicy(issued.serverId, issued.tool.name, assistantId) != issued) {
             return listOf(mcpFailure(MCP_STALE_GRANT))
         }
         val result = try {

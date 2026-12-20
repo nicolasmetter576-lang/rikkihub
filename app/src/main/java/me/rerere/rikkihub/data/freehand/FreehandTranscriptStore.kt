@@ -1,7 +1,11 @@
 package me.rerere.rikkihub.data.freehand
 
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.decodeFromStream
+import kotlinx.serialization.json.encodeToStream
 import kotlinx.serialization.json.put
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.UIMessage
@@ -9,8 +13,10 @@ import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.util.HttpException
 import me.rerere.ai.util.isContextLengthError
 import me.rerere.rikkihub.utils.JsonInstant
+import me.rerere.rikkihub.service.WorkRun
 import me.rerere.workspace.WorkspaceSafeDelete
 import java.io.File
+import java.io.OutputStream
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
@@ -43,6 +49,10 @@ internal fun Throwable.isFreehandHistoryError(): Boolean {
         "thought_signature", "thought signature", "thinking block", "reasoning item").any { it in text }
 }
 
+internal val UIMessagePart.isFreehandDelivery: Boolean
+    get() = this is UIMessagePart.Text && metadata?.get(WorkRun.DELIVERY) == JsonPrimitive(true)
+
+@OptIn(ExperimentalSerializationApi::class)
 internal class FreehandTranscriptStore(
     private val root: File,
     private val workspaceId: String,
@@ -59,28 +69,45 @@ internal class FreehandTranscriptStore(
     private data class FreehandTranscriptRevision(
         val anchor: Anchor, val messages: List<UIMessage>, val omittedTurnCount: Int,
         val customBlockCount: Int, val attachedImageCount: Int,
+        val deliveries: Set<String> = emptySet(),
     )
 
     @Serializable
     private data class State(
-        val current: FreehandTranscriptRevision,
+        val current: FreehandTranscriptRevision?,
         val previous: FreehandTranscriptRevision? = null,
+        val pending: FreehandTranscriptRevision? = null,
     )
 
     private val canonicalRoot = root.canonicalFile
     private val stateFile = File(canonicalRoot, "freehand-memory/$workspaceId/$conversationId.json")
     val exchange = File(canonicalRoot, "freehand-exchange/$workspaceId/$conversationId")
     private val images = File(canonicalRoot, "freehand-images/$workspaceId/$conversationId")
-    private var candidate: FreehandTranscriptRevision? = null
     private var loaded = false
     private var state: State? = null
+
+    // A handoff appends an event to an existing tool receipt without editing the chat branch.
+    private fun deliveries(history: List<UIMessage>) = history.flatMap { message ->
+        message.parts.flatMap { if (it is UIMessagePart.Tool) it.output else listOf(it) }
+            .filterIsInstance<UIMessagePart.Text>().filter { it.isFreehandDelivery }
+    }
 
     private fun anchor(history: List<UIMessage>): Anchor {
         val hash = freehandDigest(buildString {
             append(hostIdentity).append(userPolicyStamp)
             for (message in history) {
                 append(message.id).append(message.role).append(message.isContextCheckpoint)
-                append(freehandDigest(JsonInstant.encodeToString(message.parts)))
+                val original = message.parts.map { part ->
+                    if (part is UIMessagePart.Tool && part.output.any { it.isFreehandDelivery }) {
+                        part.copy(output = part.output.filterNot { it.isFreehandDelivery })
+                    } else part
+                }
+                val content = MessageDigest.getInstance("SHA-256")
+                JsonInstant.encodeToStream(original, object : OutputStream() {
+                    override fun write(b: Int) = content.update(b.toByte())
+                    override fun write(b: ByteArray, off: Int, len: Int) = content.update(b, off, len)
+                })
+                append(content.digest().toHexString())
             }
         })
         return Anchor(history.size, history.lastOrNull()?.parts?.size ?: 0, hash, userPolicyStamp, hostIdentity)
@@ -99,29 +126,44 @@ internal class FreehandTranscriptStore(
         if (!loaded) {
             loaded = true
             if (stateFile.isFile) {
-                state = runCatching { JsonInstant.decodeFromString<State>(stateFile.readText()) }.getOrNull()
+                state = runCatching {
+                    stateFile.inputStream().buffered().use { JsonInstant.decodeFromStream<State>(it) }
+                }.getOrNull()
                 if (state == null && !readOnly) restore()
             }
         }
         val old = state ?: return null
-        if (!matches(old.current.anchor, history)) {
+        if (old.pending != null) {
+            if (matches(old.pending.anchor, history)) return old
+            if (!readOnly) save(old.copy(pending = null))
+        }
+        if (old.current == null || !matches(old.current.anchor, history)) {
             if (!readOnly) restore()
             return null
         }
-        return old
+        return old.copy(pending = null)
     }
 
     fun project(history: List<UIMessage>, readOnly: Boolean = false): List<UIMessage> {
-        val revision = candidate ?: load(history, readOnly)?.current ?: return history
-        if (!matches(revision.anchor, history)) return history
+        val saved = load(history, readOnly) ?: return history
+        val revision = saved.pending ?: saved.current ?: return history
         val key = revision.anchor
+        val prefix = history.take(key.count).mapIndexed { index, message ->
+            if (index == key.count - 1) message.copy(parts = message.parts.take(key.partCount)) else message
+        }
+        val incoming = deliveries(prefix).filterNot { freehandDigest(it.text) in revision.deliveries }
         return buildList {
-            addAll(revision.messages)
+            for (item in revision.messages) {
+                add(if (item.role == MessageRole.USER && item.parts.any { it.isFreehandDelivery }) {
+                    item.copy(isSynthetic = true)
+                } else item)
+            }
             val growing = history.getOrNull(key.count - 1)
             if (growing?.role == MessageRole.ASSISTANT && growing.parts.size > key.partCount) {
                 add(growing.copy(parts = growing.parts.drop(key.partCount)))
             }
             addAll(history.drop(key.count))
+            for (event in incoming) add(UIMessage(role = MessageRole.USER, parts = listOf(event), isSynthetic = true))
         }
     }
 
@@ -146,20 +188,22 @@ internal class FreehandTranscriptStore(
 
     fun propose(history: List<UIMessage>, edit: FreehandTranscript.Edit) {
         load(history)
-        candidate = FreehandTranscriptRevision(anchor(history), edit.messages,
-            edit.omittedTurnCount, edit.customBlockCount, edit.attachedImageCount)
+        val pending = FreehandTranscriptRevision(anchor(history), edit.messages,
+            edit.omittedTurnCount, edit.customBlockCount, edit.attachedImageCount,
+            deliveries(edit.messages).mapTo(linkedSetOf()) { freehandDigest(it.text) })
+        save((state ?: State(null)).copy(pending = pending))
     }
 
     fun rollback(error: Throwable): Boolean {
-        if (candidate == null || !error.isFreehandHistoryError()) return false
-        candidate = null
+        val saved = state ?: return false
+        if (saved.pending == null || !error.isFreehandHistoryError()) return false
+        save(saved.copy(pending = null))
         return true
     }
 
     fun accept() {
-        val pending = candidate ?: return
+        val pending = state?.pending ?: return
         save(State(pending, state?.current))
-        candidate = null
     }
 
     fun undo(history: List<UIMessage>) {
@@ -170,7 +214,6 @@ internal class FreehandTranscriptStore(
     }
 
     fun restore() {
-        candidate = null
         state = null
         loaded = true
         Files.deleteIfExists(stateFile.toPath())
@@ -183,7 +226,7 @@ internal class FreehandTranscriptStore(
         val tmp = File.createTempFile("revision-", ".tmp", stateFile.parentFile)
         try {
             tmp.outputStream().use {
-                it.write(JsonInstant.encodeToString(next).toByteArray())
+                JsonInstant.encodeToStream(next, it)
                 it.fd.sync()
             }
             Files.move(tmp.toPath(), stateFile.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
@@ -196,7 +239,7 @@ internal class FreehandTranscriptStore(
 
     fun pruneUnusedImages() {
         if (!loaded || !images.isDirectory) return
-        val retained = listOfNotNull(state?.current, state?.previous).flatMap { revision ->
+        val retained = listOfNotNull(state?.current, state?.previous, state?.pending).flatMap { revision ->
             revision.messages.flatMap { it.parts.filterIsInstance<UIMessagePart.Image>() }.map { it.url }
         }.toSet()
         for (file in images.listFiles().orEmpty()) {
@@ -204,11 +247,20 @@ internal class FreehandTranscriptStore(
         }
     }
 
-    fun saveImage(bytes: ByteArray, extension: String): UIMessagePart.Image {
+    fun saveImage(write: (OutputStream) -> Unit): UIMessagePart.Image {
         images.mkdirs()
-        val file = File.createTempFile("image-", ".$extension", images)
-        file.writeBytes(bytes)
-        return UIMessagePart.Image("file://${file.absolutePath}", buildJsonObject { put("freehandImage", true) })
+        val temp = File.createTempFile("image-", ".tmp", images)
+        try {
+            temp.outputStream().buffered().use(write)
+            val header = ByteArray(16)
+            val count = temp.inputStream().use { it.read(header) }
+            val extension = freehandImageExtension(header.copyOf(count.coerceAtLeast(0)))
+            val file = File(images, "${temp.nameWithoutExtension}.$extension")
+            Files.move(temp.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE)
+            return UIMessagePart.Image("file://${file.absolutePath}", buildJsonObject { put("freehandImage", true) })
+        } finally {
+            temp.delete()
+        }
     }
 
     companion object {
@@ -219,8 +271,10 @@ internal class FreehandTranscriptStore(
                     WorkspaceSafeDelete.deleteTreeNoFollow(if (workspaceId == null) base else File(base, workspaceId))
                 } else {
                     for (workspace in base.listFiles().orEmpty()) {
-                        WorkspaceSafeDelete.deleteTreeNoFollow(File(workspace,
-                            if (name == "freehand-memory") "$conversationId.json" else conversationId))
+                        val principal = if (name == "freehand-memory") "$conversationId.json" else conversationId
+                        workspace.listFiles().orEmpty().filter {
+                            it.name == principal || it.name.startsWith("$conversationId.task-")
+                        }.forEach { WorkspaceSafeDelete.deleteTreeNoFollow(it) }
                     }
                 }
             }

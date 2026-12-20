@@ -34,6 +34,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.onFocusChanged
@@ -62,6 +63,10 @@ import me.rerere.rikkihub.ui.components.ui.Select
 import me.rerere.rikkihub.ui.components.ui.TagsInput
 import me.rerere.rikkihub.ui.context.LocalSettings
 import me.rerere.rikkihub.ui.pages.chat.CollaborationSheet
+import me.rerere.rikkihub.data.model.CollaborationConfig
+import me.rerere.rikkihub.data.model.choosesMode
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
 import me.rerere.rikkihub.ui.pages.chat.label
 import me.rerere.rikkihub.ui.pages.chat.rememberSpecialistLibrary
 import me.rerere.rikkihub.ui.theme.CustomColors
@@ -183,7 +188,7 @@ internal fun AssistantBasicContent(
                 description = { Text(stringResource(R.string.collab_default_scope)) },
                 tail = {
                     TextButton(onClick = { showCollaboration = true }) {
-                        Text(assistant.collaboration?.mode?.label ?: stringResource(R.string.collab_auto_mode))
+                        Text(assistant.collaboration?.takeIf { it.choosesMode }?.mode?.label ?: stringResource(R.string.collab_auto_mode))
                     }
                 },
             )
@@ -193,7 +198,9 @@ internal fun AssistantBasicContent(
                     assistant = assistant,
                     library = library,
                     onDismiss = { showCollaboration = false },
-                    onSave = { vm.updateCollaboration(assistant, it) },
+                    onSave = { value, displayed, chooseMode ->
+                        vm.updateCollaboration(assistant, value, displayed, chooseMode)
+                    },
                 )
             }
 
@@ -422,6 +429,38 @@ internal fun AssistantBasicContent(
                     )
                 }
             )
+            HorizontalDivider()
+            val generation = assistant.collaboration?.over(CollaborationConfig()) ?: CollaborationConfig()
+            val scope = rememberCoroutineScope()
+            var savingContinuation by remember(assistant.id) { mutableStateOf(false) }
+            var continuationFailed by remember(assistant.id) { mutableStateOf(false) }
+            FormItem(
+                modifier = Modifier.padding(8.dp),
+                label = { Text(stringResource(R.string.work_continue)) },
+                tail = {
+                    Switch(
+                        contentDescription = stringResource(R.string.work_continue),
+                        checked = generation.autoContinue,
+                        enabled = !savingContinuation,
+                        onCheckedChange = { enabled ->
+                            savingContinuation = true
+                            continuationFailed = false
+                            scope.launch {
+                                try {
+                                    vm.updateCollaboration(assistant, generation.copy(autoContinue = enabled), generation)
+                                } catch (cancel: CancellationException) {
+                                    throw cancel
+                                } catch (_: Exception) {
+                                    continuationFailed = true
+                                } finally {
+                                    savingContinuation = false
+                                }
+                            }
+                        },
+                    )
+                },
+            )
+            if (continuationFailed) Text(stringResource(R.string.collab_save_failed), color = MaterialTheme.colorScheme.error)
             if (cli == null) {
                 HorizontalDivider()
                 FormItem(

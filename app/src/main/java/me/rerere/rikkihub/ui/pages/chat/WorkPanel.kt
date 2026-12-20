@@ -7,6 +7,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import me.rerere.rikkihub.ui.pages.vault.VaultDocuments
 import me.rerere.rikkihub.ui.pages.work.LocalWorkActive
 import me.rerere.rikkihub.ui.pages.work.WorkHeading
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
@@ -19,6 +20,8 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.runtime.key
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -27,7 +30,6 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -69,12 +71,19 @@ import me.rerere.rikkihub.ui.theme.Glyphs
 import kotlinx.coroutines.launch
 import me.rerere.rikkihub.AppScope
 import me.rerere.rikkihub.R
+import me.rerere.rikkihub.data.ai.tools.BuiltinToolIds
 import me.rerere.rikkihub.data.board.WorkAction
+import me.rerere.rikkihub.data.board.WorkLedger
+import me.rerere.rikkihub.data.board.WorkKind
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
 import me.rerere.rikkihub.data.board.WorkAttempt
 import me.rerere.rikkihub.data.board.WorkCoverage
 import me.rerere.rikkihub.data.board.WorkDelivery
 import me.rerere.rikkihub.data.board.WorkDiagnosis
 import me.rerere.rikkihub.data.board.diagnose
+import me.rerere.rikkihub.data.board.isReview
+import me.rerere.rikkihub.data.board.internalRecord
 import me.rerere.rikkihub.data.board.workErrorCode
 import me.rerere.rikkihub.data.board.WorkOperation
 import me.rerere.rikkihub.data.board.WorkStage
@@ -90,7 +99,6 @@ import me.rerere.rikkihub.service.WorkCoordinator
 import me.rerere.rikkihub.ui.components.ui.AlertDialog
 import me.rerere.rikkihub.ui.components.ui.Checkbox
 import me.rerere.rikkihub.ui.components.ui.ModalBottomSheet
-import me.rerere.rikkihub.ui.components.ui.OutlinedTextField
 import me.rerere.rikkihub.ui.components.ui.toast.ToastType
 import me.rerere.rikkihub.ui.context.LocalSettings
 import me.rerere.rikkihub.ui.context.LocalToaster
@@ -141,7 +149,7 @@ internal fun WorkTask.name(): String {
 @Composable
 internal fun WorkTask.stateLabel(tasks: List<WorkTask>): String {
     val state = when {
-        awaitingApproval -> R.string.revision_pending
+        awaitingApproval || error == "WAITING_TOOL" -> R.string.revision_pending
         pauseRequested -> R.string.work_pausing
         status != WorkStatus.SLEEPING -> status.title
         questionId != null -> R.string.work_answer
@@ -156,7 +164,7 @@ internal fun WorkTask.stateLabel(tasks: List<WorkTask>): String {
     if (status == WorkStatus.SLEEPING || status == WorkStatus.INTERRUPTED) {
         for (id in waitIds) {
             val child = tasks.find { it.id == id }
-            parts.add(child?.name() ?: id.take(8))
+            if (child != null) parts.add(child.name())
         }
     }
     return parts.joinToString(" · ")
@@ -166,85 +174,107 @@ private val WorkTask.recoveryKey: String get() = "$id:$attempt:$revision"
 
 @Composable
 internal fun WorkRecoveryDialog(work: WorkCoordinator) {
-    val recovery by remember(work) { work.ledger.observeRecovery() }.collectAsStateWithLifecycle(emptyList())
-    var deferred by remember { mutableStateOf(emptySet<String>()) }
-    val pending = recovery.filter { it.recoveryKey !in deferred && it.resumeStatus != WorkStatus.STOPPING }
+    var reload by remember(work) { mutableStateOf(0) }
+    val snapshots = remember(work, reload) {
+        work.ledger.observeChanges().map {
+            val deferred = work.ledger.deferred()
+            work.ledger.pendingRecovery().filter { it.id !in deferred && it.resumeStatus != WorkStatus.STOPPING }
+                .associateWith { work.recovery(it) }
+        }.distinctUntilChanged()
+    }.collectAsStateWithLifecycle(emptyMap()).value
+    val pending = snapshots.keys.toList()
+    fun consent(task: WorkTask) = task.recoveryKey + "/" + snapshots.getValue(task).key
+    fun direct(task: WorkTask) = snapshots.getValue(task).canResume(task)
+    var focus by remember { mutableStateOf<WorkTask?>(null) }
+    var selected by remember { mutableStateOf(emptySet<String>()) }
+    val listing = rememberLazyListState()
+    focus?.takeIf { current -> pending.any { it.id == current.id } }?.let { item ->
+        WorkPanel(work, item.conversationId, global = false, onInspect = null, initialTask = item, onDismiss = { focus = null })
+        return
+    }
     if (pending.isEmpty()) return
     val context = LocalContext.current
     val toaster = LocalToaster.current
     val scope = rememberCoroutineScope()
-    var selected by remember { mutableStateOf(emptySet<String>()) }
     var busy by remember { mutableStateOf(false) }
-    fun later() {
-        if (!busy) deferred = deferred + pending.map { it.recoveryKey }
-    }
-    AlertDialog(
-        onDismissRequest = ::later,
-        modifier = Modifier.semantics { testTagsAsResourceId = true }.testTag("work_recovery"),
-        title = { Text(stringResource(R.string.work_recover)) },
-        text = {
-            Column {
-                Hint(stringResource(R.string.work_consent))
-                LazyColumn(Modifier.heightIn(max = 390.dp)) {
-                    items(pending, key = { it.id }) { item ->
-                        val resumable = !busy && item.status == WorkStatus.INTERRUPTED
-                        val checked = item.recoveryKey in selected
-                        Row(
-                            Modifier.fillMaxWidth().toggleable(checked, resumable, Role.Checkbox) {
-                                selected = if (it) selected + item.recoveryKey else selected - item.recoveryKey
-                            }.padding(vertical = 6.dp).testTag("work_recover_${item.id}"),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Checkbox(checked, null, Modifier.size(28.dp), enabled = resumable)
-                            Column(Modifier.weight(1f).padding(start = 6.dp)) {
-                                Text(item.name() + " · " + item.id.take(8), style = MaterialTheme.typography.titleSmall)
-                                Hint(item.stateLabel(recovery))
-                                Hint(Instant.ofEpochMilli(item.updatedAt).toLocalDateTime())
-                                val progress by produceState("", item.id, item.draftId) {
-                                    val draft = item.draftId?.let { work.ledger.version(it) }
-                                    val uncertain = work.ledger.operations(item.id).filter { it.stage == WorkStage.UNKNOWN }
-                                    value = listOfNotNull(
-                                        draft?.let { "${it.bytes} B" },
-                                        uncertain.takeIf { it.isNotEmpty() }?.joinToString { it.name },
-                                    ).joinToString(" · ")
-                                }
-                                if (progress.isNotEmpty()) Hint(stringResource(R.string.work_progress) + " · " + progress)
-                                if (item.status == WorkStatus.UNKNOWN) Hint(stringResource(R.string.work_check), true)
-                                val saved by produceState(emptyList<String>(), item.id, item.waitIds) {
-                                    value = item.waitIds.mapNotNull { work.ledger.get(it)?.takeIf { t -> t.resultId != null }?.label }
-                                }
-                                if (saved.isNotEmpty()) Hint(stringResource(R.string.work_saved) + " · " + saved.joinToString())
-                            }
-                        }
-                    }
-                }
-            }
-        },
-        confirmButton = {
-            TextButton(enabled = !busy && pending.any { it.recoveryKey in selected && it.status == WorkStatus.INTERRUPTED }, onClick = {
-                val items = pending.filter { it.recoveryKey in selected && it.status == WorkStatus.INTERRUPTED }
-                busy = true
-                scope.launch {
+    fun run(resume: Boolean) {
+        if (busy) return
+        val chosen = pending.filter { !resume || direct(it) && consent(it) in selected }
+        busy = true
+        scope.launch {
+            try {
+                for (task in chosen) {
                     try {
-                        for (task in items) {
-                            if (!work.control(task, Uuid.random().toString(), WorkAction.RESUME)) {
-                                toaster.show(context.getString(R.string.work_conflict), ToastType.Warning)
-                                return@launch
-                            }
+                        val evidence = snapshots.getValue(task).key
+                        val accepted = if (resume) work.control(task, Uuid.random().toString(), WorkAction.RESUME, evidence = evidence)
+                            else work.ledger.defer(task, evidence)
+                        if (!accepted) {
+                            reload++
+                            toaster.show(context.getString(R.string.work_conflict), ToastType.Warning)
                         }
-                        deferred = deferred + pending.map { it.recoveryKey }
+                        selected -= consent(task)
                     } catch (e: CancellationException) {
                         throw e
                     } catch (_: Exception) {
                         toaster.show(context.getString(R.string.work_error), ToastType.Error)
-                    } finally {
-                        busy = false
                     }
                 }
-            }, modifier = Modifier.testTag("work_recover_confirm")) { Text(stringResource(R.string.work_recover_selected)) }
-        },
-        dismissButton = { TextButton(onClick = ::later, enabled = !busy, modifier = Modifier.testTag("work_recover_later")) { Text(stringResource(R.string.work_later)) } },
-    )
+            } finally {
+                busy = false
+            }
+        }
+    }
+    val hasDirect = pending.any(::direct)
+    ModalBottomSheet(
+        onDismissRequest = { run(false) },
+        modifier = Modifier.semantics { testTagsAsResourceId = true }.testTag("work_recovery"),
+        sheetState = rememberBottomSheetState(
+            initialValue = SheetValue.Hidden, enabledValues = setOf(SheetValue.Expanded, SheetValue.Hidden),
+        ),
+    ) {
+        Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)) {
+            Text(stringResource(R.string.work_recover), style = MaterialTheme.typography.compactSheetTitle)
+            Hint(stringResource(if (hasDirect) R.string.work_consent else R.string.work_review_note))
+            LazyColumn(Modifier.weight(1f, fill = false), state = listing) {
+                    items(pending, key = { it.id }) { item ->
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            if (direct(item)) {
+                                val checked = consent(item) in selected
+                                Checkbox(checked, {
+                                    selected = if (it) selected + consent(item) else selected - consent(item)
+                                }, Modifier.size(36.dp).testTag("work_recover_${item.id}"), enabled = !busy)
+                            }
+                            Column(Modifier.weight(1f).testTag("work_open_${item.id}")
+                                .clickable(enabled = !busy) { focus = item }.padding(vertical = 7.dp)) {
+                                val request by produceState("", item.inputId) { value = work.ledger.excerpt(item.inputId, assignment = item.parentId != null).orEmpty() }
+                                Text(request.ifBlank { item.name() }, style = MaterialTheme.typography.titleSmall,
+                                    maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                Hint(item.name() + " · " + item.stateLabel(pending))
+                                if (item.draftId != null) Hint(stringResource(R.string.work_progress))
+                                snapshots.getValue(item).let { evidence ->
+                                    if (evidence.issues.isNotEmpty()) Hint(stringResource(R.string.work_review_pending, evidence.issues.size))
+                                    for (saved in evidence.saved) Hint(stringResource(R.string.work_result_by, saved.label))
+                                }
+                                Text(stringResource(if (item.questionId != null) R.string.work_review_question else R.string.work_details),
+                                    style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                            }
+                        }
+                    }
+            }
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                TextButton(onClick = { run(false) }, enabled = !busy, modifier = Modifier.testTag("work_recover_later")) {
+                    Text(stringResource(R.string.work_later))
+                }
+                if (hasDirect) {
+                    val count = pending.count { consent(it) in selected && direct(it) }
+                    TextButton(
+                        enabled = !busy && count > 0,
+                        onClick = { run(true) }, modifier = Modifier.testTag("work_recover_confirm"),
+                    ) { Text(stringResource(R.string.work_recover_selected) + " ($count)") }
+                }
+            }
+        }
+    }
 }
 
 @Composable
@@ -274,7 +304,7 @@ internal fun WorkTreeConfirmation(work: WorkCoordinator, root: WorkTask, onDismi
                 else if (!canStop) Hint(stringResource(R.string.work_no_children))
                 else {
                     Text(root.name() + " · " + root.id.take(8), style = MaterialTheme.typography.titleSmall)
-                    if (refresh != 0 || current?.revision != root.revision) Hint(stringResource(R.string.work_scope_changed), true)
+                    if (refresh != 0) Hint(stringResource(R.string.work_scope_changed), true)
                     Hint(stringResource(R.string.work_tree_note))
                     for (task in targets) {
                         Text(task.name() + " · " + task.id.take(8) + " · " + task.stateLabel(preview),
@@ -284,7 +314,7 @@ internal fun WorkTreeConfirmation(work: WorkCoordinator, root: WorkTask, onDismi
             }
         },
         confirmButton = {
-            if (canStop && current != null) TextButton(enabled = !submitting, onClick = {
+            if (canStop) TextButton(enabled = !submitting, onClick = {
                 submitting = true
                 scope.launch {
                     try {
@@ -308,14 +338,17 @@ internal fun WorkTreeConfirmation(work: WorkCoordinator, root: WorkTask, onDismi
 }
 
 internal fun workStripFocus(tasks: List<WorkTask>): WorkTask? =
-    tasks.firstOrNull { it.role == "main" && it.status == WorkStatus.SLEEPING }
+    tasks.firstOrNull { !it.status.terminal && it.questionId != null }
+        ?: tasks.firstOrNull { !it.status.terminal && (it.awaitingApproval || it.error == "WAITING_TOOL") }
+        ?: tasks.firstOrNull { it.role == "main" && it.status == WorkStatus.SLEEPING }
         ?: tasks.firstOrNull { !it.status.terminal && (it.parentId != null || it.status != WorkStatus.RUNNING) }
 
 @Composable
 internal fun WorkStrip(
     tasks: List<WorkTask>,
     conversationId: String,
-    onOpen: () -> Unit,
+    ledger: WorkLedger?,
+    onOpen: (WorkTask?) -> Unit,
     onStop: (WorkTask) -> Unit,
     onTree: (WorkTask) -> Unit,
     onPost: (String) -> Unit,
@@ -334,12 +367,43 @@ internal fun WorkStrip(
     if (focus == null && pending.isEmpty()) return
     var choosing by remember(conversationId) { mutableStateOf(false) }
     val waiting = stringResource(R.string.hub_decisions, pending.size)
-    Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+    val questions = active.filter { it.questionId != null }
+    var chooseQuestion by remember(conversationId) { mutableStateOf(false) }
+    if (chooseQuestion && questions.isNotEmpty()) ModalBottomSheet(onDismissRequest = { chooseQuestion = false }) {
+        LazyColumn(contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)) {
+            items(questions, key = { it.id }) { member ->
+                val body by produceState("", member.questionId) {
+                    val letter = member.questionId?.let { ledger?.delivery(it) }
+                    value = letter?.versionId?.let { ledger?.excerpt(it)?.take(180) }.orEmpty()
+                }
+                HubRow(Glyphs.Prompt, member.name(), body) {
+                    chooseQuestion = false
+                    onOpen(member)
+                }
+            }
+        }
+    }
+    Row(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface).padding(horizontal = 12.dp),
+        verticalAlignment = Alignment.CenterVertically) {
         if (focus != null) {
+            val question = focus.questionId
+            val target by produceState(focus.parentId, question) {
+                if (question != null) value = ledger?.delivery(question)?.targetId ?: focus.parentId
+            }
+            val recipient = tasks.firstOrNull { it.id == target }
+            val status = when {
+                questions.size > 1 -> stringResource(R.string.work_question_count, questions.size)
+                question == null -> focus.name() + " · " + focus.stateLabel(tasks)
+                recipient == null || recipient.status.terminal || recipient.status == WorkStatus.STOPPING ->
+                    focus.name() + " · " + stringResource(R.string.work_review_missing)
+                else -> focus.name() + " · " + stringResource(R.string.work_waiting_for, recipient.name())
+            }
             Text(
-                "${focus.name()} · ${focus.stateLabel(tasks)}" + if (active.size > 1) " · ${active.size}" else "",
-                Modifier.weight(1f).clickable(role = Role.Button, onClick = onOpen).testTag("work_overview")
-                    .padding(vertical = 8.dp),
+                status + if (active.size > 1) " · " + stringResource(R.string.work_task_count, active.size) else "",
+                Modifier.weight(1f).clickable(role = Role.Button) {
+                    if (questions.size > 1) chooseQuestion = true
+                    else onOpen(focus)
+                }.testTag("work_overview").padding(vertical = 8.dp),
                 style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary,
                 maxLines = 2, overflow = TextOverflow.Ellipsis,
             )
@@ -373,15 +437,18 @@ internal fun WorkStrip(
 @Composable
 private fun WorkStop(task: WorkTask, tasks: List<WorkTask>, onStop: (WorkTask) -> Unit, onTree: (WorkTask) -> Unit) {
     val children = task.controlTree(tasks).size > 1
-    Text(
-        stringResource(R.string.stop),
-        Modifier.testTag("work_stop_${task.id}").combinedClickable(
-            role = Role.Button, onClick = { onStop(task) },
-            onLongClickLabel = if (children) stringResource(R.string.work_stop_tree) else null,
-            onLongClick = { onTree(task) },
-        ).padding(vertical = 9.dp, horizontal = 10.dp),
-        color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelLarge,
-    )
+    key(task.id, task.attempt) {
+        Text(
+            stringResource(R.string.work_stop_named, task.name()),
+            Modifier.widthIn(max = 116.dp).testTag("work_stop_${task.id}").combinedClickable(
+                role = Role.Button, onClick = { onStop(task) },
+                onLongClickLabel = if (children) stringResource(R.string.work_stop_tree) else null,
+                onLongClick = if (children) ({ onTree(task) }) else null,
+            ).padding(vertical = 9.dp, horizontal = 6.dp),
+            maxLines = 1, overflow = TextOverflow.Ellipsis,
+            color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelLarge,
+        )
+    }
 }
 
 @Composable
@@ -423,7 +490,6 @@ internal fun WorkPanel(
         when {
             version != null -> version = null
             selectedId != null && initialTask == null -> {
-                details.removeState(checkNotNull(selectedId))
                 selectedId = null
             }
             documents -> documents = false
@@ -449,7 +515,7 @@ internal fun WorkPanel(
         }
     }
     @Composable fun content() {
-        Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp).testTag("work_panel")) {
+        Column(Modifier.fillMaxWidth().imePadding().padding(horizontal = 12.dp).testTag("work_panel")) {
             if (openDocuments == null) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Text(stringResource(title), Modifier.weight(1f), style = MaterialTheme.typography.compactSheetTitle)
                 scopeButton()
@@ -468,6 +534,7 @@ internal fun WorkPanel(
                 details.SaveableStateProvider(selected.id) {
                     WorkDetails(
                         work, selected, tasks, onTree = { tree = it }, onVersion = { version = it },
+                        onTask = { selectedId = it.id },
                         onSegment = { segment = it },
                         onInspect = if (selected.conversationId == conversationId) onInspect else null,
                     )
@@ -600,12 +667,173 @@ private fun FailureDetails(diagnosis: WorkDiagnosis) {
     }
 }
 
+@Composable
+private fun WorkReview(
+    task: WorkTask,
+    review: WorkLedger.Review,
+    busy: Boolean,
+    onVersion: (String) -> Unit,
+    onResolve: (WorkLedger.Decision) -> Unit,
+) {
+    val onlyMain = review.recipients.keys.singleOrNull()?.takeIf {
+        task.role == "main" && review.newTask && it.startsWith("main/")
+    }
+    var selected by rememberSaveable(review.key, onlyMain) {
+        mutableStateOf(review.saved.singleOrNull()?.id?.takeIf { onlyMain != null })
+    }
+    var picked by rememberSaveable(review.key) { mutableStateOf<String?>(null) }
+    val recipient = onlyMain ?: picked
+    var choices by remember(review.key) { mutableStateOf(emptyMap<String, WorkLedger.Resolution>()) }
+    var editing by rememberSaveable(review.key) { mutableStateOf(review.recordOnly) }
+    val operation = remember(review.key, selected, recipient, choices) { Uuid.random().toString() }
+    val canResolve = review.recordOnly || task.questionId == null && task.resumeStatus !in setOf(WorkStatus.PAUSED, WorkStatus.STOPPING) &&
+        (task.status == WorkStatus.UNKNOWN || review.saved.isNotEmpty() || review.newTask || review.issues.isNotEmpty())
+    if (!review.recordOnly) {
+        Column(Modifier.fillMaxWidth().clickable { onVersion(task.inputId) }.padding(vertical = 6.dp)) {
+            Text(stringResource(R.string.work_input), style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.primary)
+            review.request?.let {
+                Text(it, maxLines = 3, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium)
+            }
+        }
+    }
+    for (result in review.saved) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f).testTag("work_view_result_${result.id}")
+                .clickable { onVersion(result.id) }.padding(vertical = 8.dp)) {
+                Text(stringResource(R.string.work_result_by, result.label),
+                    color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelLarge)
+                review.excerpts[result.id]?.let { preview ->
+                    Text(preview, maxLines = 3, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium)
+                }
+            }
+            if (canResolve && !review.recordOnly) TextButton(
+                onClick = { selected = if (selected == result.id) null else result.id },
+                modifier = Modifier.testTag("work_choose_result_${result.id}"),
+            ) { Text((if (selected == result.id) "✓ " else "") + stringResource(R.string.work_review_use)) }
+        }
+    }
+    val issueLabels = review.issues.map { issue ->
+        val source = issue.target ?: stringResource(R.string.work_user)
+        when {
+            issue.kind == WorkKind.RESULT -> stringResource(
+                if (issue.received) R.string.work_processing_pending else R.string.work_receipt_pending, source, task.name(),
+            )
+            issue.kind != null -> source + " → " + task.name() + " · " + stringResource(when (issue.kind) {
+                WorkKind.QUESTION -> R.string.work_contact_ask
+                WorkKind.REPLY -> R.string.work_contact_reply
+                WorkKind.WAKE -> R.string.work_contact_wake
+                WorkKind.INSTRUCTION -> R.string.work_request
+                WorkKind.MESSAGE -> R.string.work_contact_message
+                WorkKind.RESULT -> R.string.work_result
+            })
+            issue.contact -> listOfNotNull(issue.target, stringResource(when (issue.name) {
+                "ask" -> R.string.work_contact_ask
+                "reply" -> R.string.work_contact_reply
+                "wait" -> R.string.work_contact_wait
+                "wake" -> R.string.work_contact_wake
+                "status" -> R.string.work_contact_status
+                else -> R.string.work_contact_message
+            }), stringResource(R.string.work_review_contact)).joinToString(" · ")
+            else -> {
+                val action = when (issue.stableId) {
+                    BuiltinToolIds.WORKSPACE_EDIT_FILE, "edit_file" -> stringResource(R.string.workspace_detail_tool_edit_file)
+                    BuiltinToolIds.WORKSPACE_WRITE_FILE, "write_file" -> stringResource(R.string.workspace_detail_tool_write_file)
+                    BuiltinToolIds.WORKSPACE_SHELL, BuiltinToolIds.BASH, "run_command" -> stringResource(R.string.specialist_command)
+                    else -> null
+                }
+                listOfNotNull(action, issue.target, stringResource(R.string.work_diag_fact_unconfirmed)).joinToString(" · ")
+            }
+        }
+    }
+    if (review.recordOnly) Hint(stringResource(R.string.work_hold_notice))
+    issueLabels.firstOrNull()?.let { Hint(it) }
+    if (issueLabels.size > 1) Hint(stringResource(R.string.work_review_pending, issueLabels.size - 1))
+    review.reason?.let { reason ->
+        Hint(stringResource(when (reason) {
+            WorkLedger.RecoveryReason.CHAT -> R.string.work_change_chat
+            WorkLedger.RecoveryReason.BRANCH -> R.string.work_change_branch
+            WorkLedger.RecoveryReason.ROLE -> R.string.work_change_role
+            WorkLedger.RecoveryReason.DIRECTORY -> R.string.work_change_directory
+            WorkLedger.RecoveryReason.MODEL -> R.string.work_change_model
+            WorkLedger.RecoveryReason.GRANT -> R.string.work_change_grant
+            WorkLedger.RecoveryReason.HISTORY -> R.string.work_change_history
+            WorkLedger.RecoveryReason.LEGACY -> R.string.work_change_legacy
+        }))
+    }
+    if (!canResolve) return
+    if (review.newTask && onlyMain == null && review.recipients.isNotEmpty()) {
+        Hint(stringResource(R.string.work_review_new))
+        FlowRow {
+            for ((id, name) in review.recipients) {
+                TextButton(onClick = { picked = id }) {
+                    val role = stringResource(if (id.startsWith("main/")) R.string.journal_main else R.string.work_recipient)
+                    Text((if (recipient == id) "✓ " else "") + if (name == role || name == "主聊") name else "$role · $name")
+                }
+            }
+        }
+    }
+    if (review.issues.isNotEmpty()) {
+        if (!review.recordOnly) TextButton(onClick = { editing = !editing }) {
+            Text(stringResource(R.string.work_review_options))
+        }
+        if (editing) {
+            Hint(stringResource(R.string.work_review_note))
+            for ((index, issue) in review.issues.withIndex()) {
+                SelectionContainer {
+                    Text(listOfNotNull(issueLabels[index], issue.preview).joinToString("\n"),
+                        style = MaterialTheme.typography.bodyMedium)
+                }
+                if (issue.missingRequest) Hint(stringResource(R.string.work_request_missing), true)
+                FlowRow {
+                    for (option in WorkLedger.Resolution.entries) {
+                        if (option == WorkLedger.Resolution.REPEAT && !issue.canRepeat) continue
+                        val action = when (option) {
+                            WorkLedger.Resolution.HOLD -> R.string.work_review_hold
+                            WorkLedger.Resolution.SKIP -> R.string.work_review_skip
+                            WorkLedger.Resolution.ALREADY_DONE -> R.string.work_review_done
+                            WorkLedger.Resolution.REPEAT -> R.string.work_review_repeat
+                        }
+                        TextButton(onClick = { choices = choices + (issue.id to option) },
+                            modifier = Modifier.testTag("work_review_${option.name}_${issue.id}")) {
+                            Text((if ((choices[issue.id] ?: WorkLedger.Resolution.HOLD) == option) "✓ " else "") + stringResource(action))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (onlyMain != null) {
+        val name = review.recipients.getValue(onlyMain)
+        val role = stringResource(R.string.journal_main)
+        if (name != role && name != "主聊") Hint("$role · $name")
+    }
+    if (!review.newTask || review.recipients.isNotEmpty()) key(review.key, recipient, selected) {
+        androidx.compose.material3.Button(
+            enabled = !busy && (!review.newTask || recipient in review.recipients.keys) &&
+                (!review.requireVersion || selected != null) &&
+                (!review.recordOnly || choices.values.any { it != WorkLedger.Resolution.HOLD }),
+            modifier = Modifier.testTag("work_review_submit"),
+            onClick = { onResolve(WorkLedger.Decision(operation, review.key, choices, selected, review.newTask, recipient)) },
+        ) {
+            Text(stringResource(when {
+                review.recordOnly -> R.string.work_review_save
+                onlyMain != null && selected != null -> R.string.work_resume_main
+                onlyMain != null -> R.string.work_resume_request
+                selected == null -> R.string.work_review_open
+                else -> R.string.work_review_result
+            }))
+        }
+    }
+}
+
 private data class WorkTrace(
     val deliveries: List<WorkDelivery>,
     val attempts: List<WorkAttempt>,
     val operations: List<WorkOperation>,
     val files: List<WorkVersion>,
     val diagnosis: WorkDiagnosis?,
+    val review: WorkLedger.Review? = null,
 )
 
 @Composable
@@ -615,19 +843,23 @@ private fun ColumnScope.WorkDetails(
     tasks: List<WorkTask>,
     onTree: (WorkTask) -> Unit,
     onVersion: (String) -> Unit,
+    onTask: (WorkTask) -> Unit,
     onSegment: (Int) -> Unit,
     onInspect: ((String) -> Unit)?,
 ) {
     val scope = koinInject<AppScope>()
     val context = LocalContext.current
     val toaster = LocalToaster.current
-    val trace by produceState(WorkTrace(emptyList(), emptyList(), emptyList(), emptyList(), null), task.id, task.revision) {
+    var reload by remember(task.id) { mutableStateOf(0) }
+    val trace by produceState(WorkTrace(emptyList(), emptyList(), emptyList(), emptyList(), null), task.id, task.revision, reload) {
         work.ledger.observeChanges().collectLatest {
             val deliveries = work.ledger.deliveries(task.id)
             val operations = work.ledger.operations(task.id)
             value = WorkTrace(
                 deliveries, work.ledger.attempts(task.id), operations, work.ledger.files(task.id),
                 task.diagnose(deliveries, operations),
+                if (task.status in setOf(WorkStatus.UNKNOWN, WorkStatus.INTERRUPTED) || operations.any { it.isReview })
+                    work.review(task).takeIf { !it.recordOnly || it.issues.isNotEmpty() } else null,
             )
         }
     }
@@ -639,15 +871,48 @@ private fun ColumnScope.WorkDetails(
         TransferDocument(work, task.name(), redirect = task, onDone = { redirect = false })
         return
     }
+    val drafts = remember(context) { context.getSharedPreferences("work_replies", android.content.Context.MODE_PRIVATE) }
+    val draftKey = "${task.conversationId}/${task.id}"
+    var note by remember(task.id) {
+        val text = drafts.getString(draftKey, "").orEmpty()
+        mutableStateOf(TextFieldValue(text, TextRange(
+            drafts.getInt("$draftKey/start", text.length), drafts.getInt("$draftKey/end", text.length),
+        )))
+    }
+    var target by remember(task.id) { mutableStateOf(drafts.getString("$draftKey/question", null)) }
+    var operation by remember(task.id) { mutableStateOf(drafts.getString("$draftKey/id", null) ?: Uuid.random().toString()) }
     var writing by rememberSaveable { mutableStateOf(false) }
-    var note by rememberSaveable { mutableStateOf("") }
+    val original = if (note.text.isEmpty()) task.questionId else target
+    val conflict = note.text.isNotEmpty() && target != task.questionId
+    fun edit(value: TextFieldValue, question: String?) {
+        if (value.text != note.text || question != target) operation = Uuid.random().toString()
+        target = question
+        note = value
+        val change = drafts.edit()
+        if (value.text.isEmpty()) {
+            for (suffix in listOf("", "/id", "/question", "/start", "/end")) change.remove(draftKey + suffix)
+        } else {
+            change.putString(draftKey, value.text).putString("$draftKey/id", operation).putString("$draftKey/question", question)
+                .putInt("$draftKey/start", value.selection.start).putInt("$draftKey/end", value.selection.end)
+        }
+        change.apply()
+    }
+    val question = trace.deliveries.singleOrNull { it.id == original && it.kind == WorkKind.QUESTION }
+    val body by key(question?.versionId) {
+        produceState("") { value = question?.versionId?.let { work.ledger.text(it) }.orEmpty() }
+    }
+    val canSend = !task.status.terminal && task.status != WorkStatus.STOPPING &&
+        (task.questionId != null || task.status !in setOf(WorkStatus.INTERRUPTED, WorkStatus.UNKNOWN))
     var busy by remember { mutableStateOf(false) }
     fun act(block: suspend () -> Boolean) {
         if (busy) return
         busy = true
         scope.launch {
             try {
-                if (!block()) toaster.show(context.getString(R.string.work_conflict), ToastType.Warning)
+                if (!block()) {
+                    reload++
+                    toaster.show(context.getString(R.string.work_conflict), ToastType.Warning)
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
@@ -657,14 +922,14 @@ private fun ColumnScope.WorkDetails(
             }
         }
     }
-    val continuation = trace.operations.lastOrNull { it.name == "CONTINUATION" }
+    val continuation = trace.operations.lastOrNull { it.internalRecord && it.name == "CONTINUATION" }
     val piece = if (continuation == null) trace.files.lastOrNull { it.label == "未合并的续写片段" }?.id
         else continuation.scope.takeIf { continuation.attempt == task.attempt }
     val draftId = task.draftId
     var joining by remember(task.id, task.revision, piece) { mutableStateOf(false) }
     val canJoin = draftId != null && piece != null && task.backend.startsWith("AGY") && task.role == "main" &&
         task.status in setOf(WorkStatus.FAILED, WorkStatus.INTERRUPTED, WorkStatus.STOPPED, WorkStatus.UNKNOWN)
-    if (joining && canJoin && piece != null && draftId != null) {
+    if (joining && canJoin) {
         val pieces by produceState<Pair<String, String>?>(null, draftId, piece) {
             value = work.ledger.text(draftId) to work.ledger.text(piece)
         }
@@ -695,7 +960,8 @@ private fun ColumnScope.WorkDetails(
     val settings = LocalSettings.current
     val model = Uuid.parseOrNull(task.backend)?.let { settings.findModelById(it)?.displayName }
     val actions = task.actions(hasChildren = task.controlTree(tasks).size > 1).filterNot {
-        it == WorkAction.RETRY && (diagnosis == null || diagnosis.next == WorkDiagnosis.Next.VERIFY)
+        it == WorkAction.RETRY && (diagnosis == null || diagnosis.next == WorkDiagnosis.Next.VERIFY) ||
+            it == WorkAction.RESUME && task.status == WorkStatus.INTERRUPTED && trace.review?.canResume(task) != true
     }
     if (retry && diagnosis != null && WorkAction.RETRY in actions) AlertDialog(
         onDismissRequest = { retry = false },
@@ -720,18 +986,63 @@ private fun ColumnScope.WorkDetails(
             }
         },
     )
-    val instruction = stringResource(if (task.questionId == null) R.string.work_request else R.string.work_reply)
+    val instruction = stringResource(if (original == null) R.string.work_request else R.string.work_reply)
+    val recovery = task.status == WorkStatus.INTERRUPTED || task.status == WorkStatus.UNKNOWN
+    var evidence by rememberSaveable(task.id, recovery) { mutableStateOf(!recovery) }
     LazyColumn(Modifier.fillMaxWidth().weight(1f, fill = false).padding(bottom = 12.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
         item {
             Text(task.name() + " · " + task.stateLabel(tasks), style = MaterialTheme.typography.titleSmall)
-            val source = tasks.find { it.id == task.parentId }?.name() ?: task.parentId?.take(8) ?: stringResource(R.string.work_user)
+        }
+        if (question != null) item(key = "reply/${question.id}") {
+            val recipient = tasks.firstOrNull { it.id == question.targetId }
+            if (question.id == task.questionId && canSend) {
+                Hint(if (recipient == null || recipient.status.terminal || recipient.status == WorkStatus.STOPPING)
+                    stringResource(R.string.work_review_missing)
+                    else stringResource(R.string.work_review_recipient) + " · " + recipient.name() + " · " + stringResource(question.stage.title))
+            }
+            SelectionContainer {
+                Text(body, modifier = Modifier.testTag("work_question").heightIn(max = 126.dp)
+                    .verticalScroll(rememberScrollState()), style = MaterialTheme.typography.bodyMedium)
+            }
+        }
+        if (conflict) item(key = "conflict") {
+            Hint(stringResource(R.string.work_review_unsent))
+            val next = trace.deliveries.firstOrNull { it.id == task.questionId }?.versionId
+            if (next != null) key(next) {
+                val preview by produceState("") { value = work.ledger.excerpt(next).orEmpty() }
+                Text(preview, Modifier.clickable { onVersion(next) }, maxLines = 3,
+                    overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall)
+            }
+            if (canSend) TextButton(onClick = { edit(note, task.questionId) },
+                enabled = task.questionId == null || next != null) {
+                Text(stringResource(if (task.questionId != null) R.string.work_review_as_question else R.string.work_review_as_note))
+            }
+        }
+        if (!recovery) item {
+            val source = tasks.find { it.id == task.parentId }?.name() ?: stringResource(R.string.work_user)
             Hint(stringResource(R.string.work_source, source) + " · " + (model ?: task.backend))
-            Hint(task.id)
             diagnosis?.let { FailureDetails(it) }
+        }
+        if (task.error == "WAITING_TOOL") item(key = "pending-approval") {
+            SpecialistMemoryReviews(task.conversationId, task.id)
+        }
+        items(tasks.filter { source -> source.questionId != null && trace.deliveries.any {
+            it.id == source.questionId && it.targetId == task.id
+        } }, key = { "answer/${it.id}" }) { source ->
+            TextButton(onClick = { onTask(source) }) {
+                Text(source.name() + " · " + stringResource(R.string.work_review_question))
+            }
+        }
+        trace.review?.let { review ->
+            item(key = "review") {
+                WorkReview(task, review, busy, onVersion) { decision ->
+                    act { work.resolve(task, decision) }
+                }
+            }
         }
         item {
             FlowRow(verticalArrangement = Arrangement.spacedBy(2.dp), itemVerticalAlignment = Alignment.CenterVertically) {
-                TextButton(onClick = { onVersion(task.inputId) }) { Text(stringResource(R.string.work_input)) }
+                if (!recovery) TextButton(onClick = { onVersion(task.inputId) }) { Text(stringResource(R.string.work_input)) }
                 if (canJoin) TextButton(enabled = !busy, onClick = { joining = true }) { Text(stringResource(R.string.work_join_fragment)) }
                 if (diagnosis?.next == WorkDiagnosis.Next.REDIRECT) {
                     TextButton(enabled = !busy, onClick = { redirect = true }) { Text(stringResource(R.string.work_transfer)) }
@@ -745,13 +1056,13 @@ private fun ColumnScope.WorkDetails(
                 if (onInspect != null && (task.role == "main" || task.role == "companion" || task.role.startsWith("expert:"))) {
                     TextButton(onClick = { onInspect(task.role) }) { Text(stringResource(R.string.work_current_context)) }
                 }
-                if (!task.status.terminal && task.status != WorkStatus.STOPPING && task.status != WorkStatus.UNKNOWN) {
+                if (canSend && note.text.isEmpty() && task.questionId == null) {
                     TextButton(onClick = { writing = !writing }) { Text(instruction) }
                 }
                 for (action in actions) {
                     val label = when (action) {
                         WorkAction.DETACH -> R.string.work_detach
-                        WorkAction.WAKE -> R.string.work_wake
+                        WorkAction.WAKE -> R.string.work_review_wake
                         WorkAction.PAUSE -> if (task.status == WorkStatus.RUNNING) R.string.work_pause else R.string.auto_translate_pause
                         WorkAction.RESUME -> R.string.auto_translate_resume
                         WorkAction.RETRY -> when (diagnosis?.next) {
@@ -773,27 +1084,39 @@ private fun ColumnScope.WorkDetails(
                         ) { Text(stringResource(label)) }
                         else -> TextButton(enabled = !busy, onClick = {
                             if (action == WorkAction.STOP_TREE) onTree(task)
-                            else act { work.control(task, Uuid.random().toString(), action) }
+                            else act {
+                                val evidence = trace.review?.key?.takeIf { action == WorkAction.RESUME && task.status == WorkStatus.INTERRUPTED }
+                                work.control(task, Uuid.random().toString(), action, evidence = evidence)
+                            }
                         }) { Text(stringResource(label)) }
                     }
                 }
             }
-            if (writing) {
-                OutlinedTextField(value = note, onValueChange = { note = it }, maxLines = 6,
-                    label = { Text(instruction) }, modifier = Modifier.fillMaxWidth().testTag("work_note"))
-                TextButton(enabled = note.isNotBlank() && !busy, onClick = {
-                    act {
-                        val accepted = work.instruct(task, note, Uuid.random().toString())
-                        if (accepted) {
-                            writing = false
-                            note = ""
-                            toaster.show(context.getString(R.string.work_queued), ToastType.Success)
+        }
+        if (recovery) item {
+            TextButton(onClick = { evidence = !evidence }, modifier = Modifier.testTag("work_evidence")) {
+                Text(stringResource(R.string.work_details_copy))
+            }
+            if (evidence) {
+                SelectionContainer {
+                    Text(buildString {
+                        appendLine(task.id)
+                        appendLine(model ?: task.backend)
+                        appendLine(Instant.ofEpochMilli(task.updatedAt).toLocalDateTime())
+                        trace.review?.draftBytes?.let { appendLine("$it B · ${task.draftId}") }
+                        for (issue in trace.review?.issues.orEmpty()) {
+                            appendLine("#${issue.attempt} · ${issue.name} · ${issue.id} · ${Instant.ofEpochMilli(issue.at).toLocalDateTime()}")
+                            issue.preview?.let { appendLine(it) }
                         }
-                        accepted
-                    }
-                }) { Text(stringResource(R.string.send)) }
+                        for (saved in trace.review?.saved.orEmpty()) {
+                            appendLine("${saved.label} · v${saved.version} · ${saved.bytes} B · ${saved.id}")
+                        }
+                    }, style = MaterialTheme.typography.bodySmall)
+                }
+                diagnosis?.let { FailureDetails(it) }
             }
         }
+        if (!evidence) return@LazyColumn
         if (trace.files.isNotEmpty()) {
             item { Text(stringResource(R.string.tool_ui_subagent_paths), style = MaterialTheme.typography.titleSmall) }
             items(trace.files, key = { it.id }) { file ->
@@ -853,15 +1176,47 @@ private fun ColumnScope.WorkDetails(
                 TextButton(onClick = { onVersion(id) }) { Text(stringResource(R.string.ctx_history)) }
             }
         }
-        items(trace.operations.filterNot { it.name == "CONTEXT" || it.name == "SUBAGENT_LOG" }) { operation ->
+        items(trace.operations.filterNot { it.internalRecord && (it.name == "CONTEXT" || it.name == "SUBAGENT_LOG") }) { operation ->
             SelectionContainer {
                 Column {
                     Text("#${operation.attempt} · ${operation.name} · " + stringResource(operation.stage.title),
                         style = MaterialTheme.typography.bodyMedium)
                     Hint(Instant.ofEpochMilli(operation.updatedAt).toLocalDateTime())
-                    operation.error.workErrorCode()?.let { Hint(it, true) }
+                    if (operation.error == "APPROVAL_EXPIRED") Hint(stringResource(R.string.specialist_memory_expired), true)
+                    else operation.error.workErrorCode()?.let { Hint(it, true) }
                 }
             }
+        }
+    }
+    if (writing || note.text.isNotEmpty() || task.questionId != null && canSend) {
+        Row(
+            Modifier.fillMaxWidth().padding(bottom = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            androidx.compose.material3.OutlinedTextField(
+                value = note, onValueChange = { edit(it, original) }, maxLines = 2,
+                label = { Text(instruction, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                modifier = Modifier.weight(1f).testTag("work_note"),
+            )
+            if (canSend && !conflict) TextButton(
+                modifier = Modifier.testTag("work_send"),
+                enabled = note.text.isNotBlank() && !busy,
+                onClick = {
+                    val sent = operation
+                    val message = note.text
+                    act {
+                        val accepted = work.instruct(task, message, sent, original)
+                        if (accepted) {
+                            if (operation == sent && drafts.getString("$draftKey/id", null) == sent) {
+                                writing = false
+                                edit(TextFieldValue(), null)
+                            }
+                            toaster.show(context.getString(R.string.work_queued), ToastType.Success)
+                        }
+                        accepted
+                    }
+                },
+            ) { Text(stringResource(R.string.send)) }
         }
     }
 }

@@ -154,7 +154,10 @@ fun Route.subagentPresetLibraryRoutes(repository: SubagentPresetRepository, work
             val saved = presetApiOperation {
                 val body = readPresetBody(call)
                 val targets = if ("workspaceIds" in body) presetWorkspaceIds(body["workspaceIds"]) else emptySet()
-                val preset = mergeWebSpecialist(JsonObject(body - "workspaceIds"), null, settings.settingsFlow.value)
+                val preset = createWebSpecialist(JsonObject(body - "workspaceIds"), settings.settingsFlow.value) { source ->
+                    require(source == null) { "Expected a library copy source" }
+                    repository.list().presets.orEmpty()
+                }
                 repository.create(preset, targets)
             }
             call.respond(HttpStatusCode.Created, saved)

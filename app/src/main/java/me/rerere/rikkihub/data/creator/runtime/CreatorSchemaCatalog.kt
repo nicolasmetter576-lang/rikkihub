@@ -15,6 +15,8 @@ import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.rikkihub.data.ai.tools.SUBAGENT_MAX_FIELD_CHARS
 import me.rerere.rikkihub.data.ai.tools.SUBAGENT_MAX_STEPS
+import me.rerere.rikkihub.data.ai.tools.SpecialistCapability
+import me.rerere.rikkihub.data.ai.tools.SpecialistPresets
 import me.rerere.rikkihub.data.ai.tools.WorkspaceSubagentPresets
 import me.rerere.rikkihub.data.creator.session.CreatorObjectKind
 import me.rerere.rikkihub.data.management.adapters.NativeField
@@ -26,8 +28,6 @@ import me.rerere.rikkihub.data.management.adapters.skills.SkillCommand
 import me.rerere.rikkihub.data.management.adapters.subagent.SubagentPresetDraft
 import me.rerere.rikkihub.data.management.adapters.subagent.SubagentPresetPatch
 import me.rerere.rikkihub.data.model.Assistant
-import me.rerere.rikkihub.data.model.CollaborationConfig
-import me.rerere.rikkihub.data.model.CollaborationMode
 import me.rerere.rikkihub.utils.JsonInstant
 import me.rerere.rikkihub.data.model.Dice
 import me.rerere.rikkihub.data.model.DiceRules
@@ -189,25 +189,22 @@ object CreatorSchemaCatalog {
         return (0 until d.elementsCount).map { d.getElementName(it) }.first { it.endsWith(name) }
     }
 
-    private val collaborationExample = JsonInstant.encodeToString(
-        CollaborationConfig(mode = CollaborationMode.FUSION, enabledSpecialistIds = emptySet()),
-    )
-
     private fun collaborationCommand(kind: String) = Command(
         "SetCollaboration",
-        "targetId + {config: complete CollaborationConfig or null}",
-        """{"kind":"$kind","command":"SetCollaboration","targetId":"<id>","params":{"config":$collaborationExample}}""",
-        note = "Read the target first. Copy readOnly.effectiveCollaboration in full, changing only the requested fields. " +
-            "Use config=null to follow the assistant (conversation) or the linked board (assistant). " +
-            "SOLO uses specialists on demand. FUSION assigns one enabled library specialist by fusionSpecialistId, defaulting to the archivist. " +
-            "In TRINE only the steward delegates. For stewardModelId choose a tool-capable chat model ID or null to follow the main chat. " +
-            "enabledSpecialistIds is a list of global specialist IDs, [] for none, null to follow library enablement. " +
-            "Use SUBAGENT_PRESET to find IDs. Use the returned ID after creating a specialist. " +
-            "companionSubagents allows the companion to delegate temporary work. allowRedispatch controls further delegation. " +
-            "peerMessaging, activeWake, autoWake and autoContinue are separate choices. Preserve existing permissions. " +
-            "In SOLO mainAware controls requests to update the board. In other modes it controls companion contact. " +
-            "When changing mainAware or autoFollow, explain how the change affects chat.",
+        "targetId + {config: fields to change, or null to inherit}",
+        """{"kind":"$kind","command":"SetCollaboration","targetId":"<id>","params":{"config":{"autoContinue":false}}}""",
+        note = "Read readOnly.effectiveCollaboration first. Send only requested fields. Omitted fields keep their settings or inheritance. " +
+            "Use config=null to follow the assistant in a conversation or restore automatic choices on an assistant. " +
+            "Set mode to SOLO for direct delegation, FUSION for a dedicated assistant or TRINE for a steward who can delegate. " +
+            "fusionSpecialistId selects an enabled specialist. stewardModelId selects a tool-capable chat model or null to follow the main model. " +
+            "enabledSpecialistIds accepts global specialist IDs from SUBAGENT_PRESET, [] for none, or null to follow library enablement. " +
+            "companionSubagents permits temporary workers for the dedicated assistant or steward. allowRedispatch permits further delegation. " +
+            "autoFollow controls following the main chat. autoContinue controls resuming the main chat after work. " +
+            "Keep instructions, stewardCliEffort, approvals and all unrelated choices unchanged.",
     )
+
+    private val specialistCapabilityType = (SpecialistCapability.entries - SpecialistPresets.fullWorkspace)
+        .joinToString("|", prefix = "array<", postfix = ">") { it.name }
 
     private val docs: Map<CreatorObjectKind, Doc> = mapOf(
         CreatorObjectKind.ASSISTANT to Doc(
@@ -436,7 +433,7 @@ object CreatorSchemaCatalog {
         ),
         CreatorObjectKind.SUBAGENT_PRESET to Doc(
             summary = "The specialist library (专家库 / 子代理预设) supplies roles for Solo, Fusion and Trine. " +
-                "Each specialist has a prompt, a model selection and a set of allowed capabilities. " +
+                "Files and commands follow the active workspace. Specialists have a prompt, a model and separate permissions for other tools. " +
                 "Shared specialists can be linked to workspaces. Local presets belong to just one workspace.",
             fields = listOf("Create draft: " + fieldLines(SubagentPresetDraft.serializer(),
                 SubagentPresetDraft(key = "", name = "", description = "", systemPrompt = ""),
@@ -452,16 +449,17 @@ object CreatorSchemaCatalog {
                     "modelId" to "MODEL_DEFINITION id, only with modelSelection fixed",
                     "maxSteps" to "1..$SUBAGENT_MAX_STEPS",
                     "category" to "display group",
-                    "capabilities" to "allowed tools, limited by the active assistant, workspace and backend. [] means text only",
-                )).joinToString("; "),
+                    "capabilities" to "extra permissions for memory, boards or external services, subject to the active assistant and backend. [] leaves workspace tools unchanged",
+                ), typeOverrides = mapOf("capabilities" to specialistCapabilityType)).joinToString("; "),
                 "Patch: " + fieldLines(SubagentPresetPatch.serializer(), SubagentPresetPatch(),
                     setOf("name", "description", "systemPrompt", "enabled", "modelSelection", "modelId", "clearModelId",
                         "generationConfig", "acceptContext", "maxSteps", "category", "capabilities"),
                     notes = mapOf("clearModelId" to "true removes modelId (when leaving fixed)",
-                        "capabilities" to "replaces the full set. Omit to preserve existing permissions")).joinToString("; ")),
+                        "capabilities" to "replaces the full set. Omit to preserve existing permissions"),
+                    typeOverrides = mapOf("capabilities" to "$specialistCapabilityType|null")).joinToString("; ")),
             commands = listOf(
                 Command("CreateLibraryPreset", "{draft: {...}, workspaceIds?: [WORKSPACE ids]}",
-                    """{"kind":"SUBAGENT_PRESET","command":"CreateLibraryPreset","params":{"draft":{"key":"dialogue_editor","name":"Dialogue editor","description":"Checks each speaker's voice in a scene","systemPrompt":"Quote the lines that sound out of character and explain why.","category":"WRITING","capabilities":["WORKSPACE_READ"]},"workspaceIds":["<workspace id>"]}}"""),
+                    """{"kind":"SUBAGENT_PRESET","command":"CreateLibraryPreset","params":{"draft":{"key":"dialogue_editor","name":"Dialogue editor","description":"Checks each speaker's voice in a scene","systemPrompt":"Quote the lines that sound out of character and explain why.","category":"WRITING"},"workspaceIds":["<workspace id>"]}}"""),
                 Command("PatchLibraryPreset", "targetId (preset id) + {patch: {only changed fields}}",
                     """{"kind":"SUBAGENT_PRESET","command":"PatchLibraryPreset","targetId":"<preset id>","params":{"patch":{"maxSteps":40}}}"""),
                 Command("SetPresetScope", "targetId + {workspaceIds: the full set of workspaces to bind}",
@@ -478,8 +476,8 @@ object CreatorSchemaCatalog {
             ),
             notes = listOf(
                 "creator_list_objects shows the scope in each title; Patch/Delete with the wrong Library/Local variant is corrected automatically.",
-                "Request only permissions the user wants. WORKSPACE_WRITE requires WORKSPACE_READ. WORKSPACE_SHELL can change files and requires both.",
-                "New specialists default to WORKSPACE_READ. For copies, omit legacy permissions and system identity. Use the new library ID in collaboration settings after approval.",
+                "File and command tools follow the active workspace, model, folder and approval rules. Changing a role cannot override them.",
+                "Preserve existing memory, external-service and board choices. Omit system identity when copying a specialist. Use the new library ID once creation is approved.",
                 "The built-in board maintainer only supports enabled, model selection and prompt edits. It cannot be linked to a workspace.",
                 "A workspace holds at most ${WorkspaceSubagentPresets.MAX_PRESETS} presets.",
             ),
@@ -695,8 +693,10 @@ object CreatorSchemaCatalog {
             commands = emptyList(),
         ),
         CreatorObjectKind.WORKSPACE to Doc(
-            summary = "A workspace (工作区): either a local sandboxed Linux environment on the phone or a remote computer folder connected over SSH/SFTP that an assistant can be bound to. Read-only here; " +
-                "its id is used for an assistant's workspaceId and for sub-agent preset scopes.",
+            summary = "A workspace (工作区) contains local files or a computer folder connected over SSH/SFTP. " +
+                "Standard workspaces can list, search and read files under the same read setting, even without Linux. " +
+                "Freehand uses commands. Workspace settings are read-only in this configuration tool. " +
+                "Use the workspace id for an assistant's workspaceId or a specialist's scope.",
             commands = emptyList(),
         ),
     )

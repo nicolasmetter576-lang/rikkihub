@@ -11,6 +11,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import me.rerere.workspace.BoundedRootfsInputStream
 import me.rerere.workspace.LocalWorkspaceBackend
 import me.rerere.workspace.RootfsEnvironment
 import me.rerere.workspace.RootfsInstallProgress
@@ -51,6 +52,7 @@ import me.rerere.workspace.WorkspaceTransferItemResult
 import me.rerere.workspace.WorkspaceTransferMode
 import me.rerere.workspace.WorkspaceTransferProgress
 import me.rerere.workspace.WorkspaceTransferResult
+import me.rerere.workspace.collectTextMatches
 import me.rerere.workspace.validateWorkspaceRevision
 import me.rerere.workspace.workspaceCreationSegments
 import me.rerere.workspace.workspaceRevision
@@ -126,7 +128,8 @@ class SshWorkspaceBackend(
             if (!attrs.isDir && !(attrs.isLink && statOrNull(sftp, sftpDir)?.isDir == true)) {
                 throw IllegalArgumentException("Path is not a directory: $path")
             }
-            listRemoteDir(sftp, sftpDir, rel).take(config.maxListEntries)
+            val entries = listRemoteDir(sftp, sftpDir, rel)
+            if (entries.size > config.maxListEntries) entries.take(config.maxListEntries) else entries
         }
     }
 
@@ -154,9 +157,17 @@ class SshWorkspaceBackend(
         }
     }
 
+    // Older hand-entered paths could carry padding. Never redirect a write, or prefer the trimmed
+    // sibling of an existing file returned by the browser.
+    private fun existingReadPath(sftp: ChannelSftp, target: SshTarget, path: String): String {
+        val exact = SshRemotePaths.normalizeRelative(path)
+        if (path == path.trim() || lstatOrNull(sftp, sftpPath(target, exact)) != null) return exact
+        return SshRemotePaths.normalizeRelative(path.trim())
+    }
+
     override fun readText(root: String, path: String): String =
         pool.withSftp(root) { sftp, target ->
-            val rel = SshRemotePaths.normalizeRelative(path)
+            val rel = existingReadPath(sftp, target, path)
             val bytes = readBoundedSftpBytes(sftp, sftpPath(target, rel), config.maxReadBytes)
             bytes.toString(StandardCharsets.UTF_8)
         }
@@ -167,7 +178,7 @@ class SshWorkspaceBackend(
         }
         return withRootLock(root) {
             pool.withSftp(root) { sftp, target ->
-                val rel = SshRemotePaths.normalizeRelative(path)
+                val rel = existingReadPath(sftp, target, path)
                 val bytes = readBoundedSftpBytes(sftp, sftpPath(target, rel), config.maxReadBytes)
                 WorkspaceTextSnapshot(WorkspaceSourceText(bytes).content, workspaceRevision(bytes))
             }
@@ -679,7 +690,7 @@ class SshWorkspaceBackend(
             )
 
     override fun rootfsFileSize(root: String, path: String, mounts: WorkspaceMountSelection): Long {
-        return when (val route = SshRemotePaths.classifyLocalMountBeforeSsh(path, mounts, localBackend::hasBoundAgentMount)) {
+        return when (val route = SshRemotePaths.classifyLocalMountBeforeSsh(path, mounts, localBackend::hasBoundAgentMount, exactName = true)) {
             is SshRemotePaths.LocalMountClassification.Rejected -> throw IllegalArgumentException(route.message)
             is SshRemotePaths.LocalMountClassification.PhoneLocalReadOnly ->
                 localBackend.rootfsFileSize(root, route.cleanGuest, remoteLocalMountSelection(mounts))
@@ -698,7 +709,7 @@ class SshWorkspaceBackend(
     }
 
     override fun exportRootfsFile(root: String, path: String, outputStream: OutputStream, mounts: WorkspaceMountSelection) {
-        when (val route = SshRemotePaths.classifyLocalMountBeforeSsh(path, mounts, localBackend::hasBoundAgentMount)) {
+        when (val route = SshRemotePaths.classifyLocalMountBeforeSsh(path, mounts, localBackend::hasBoundAgentMount, exactName = true)) {
             is SshRemotePaths.LocalMountClassification.Rejected -> throw IllegalArgumentException(route.message)
             is SshRemotePaths.LocalMountClassification.PhoneLocalReadOnly ->
                 localBackend.exportRootfsFile(root, route.cleanGuest, outputStream, remoteLocalMountSelection(mounts))
@@ -718,13 +729,15 @@ class SshWorkspaceBackend(
         }
     }
 
-    override fun openRootfsFileBounded(root: String, path: String, maxBytes: Long, mounts: WorkspaceMountSelection): InputStream {
-        return when (val route = SshRemotePaths.classifyLocalMountBeforeSsh(path, mounts, localBackend::hasBoundAgentMount)) {
+    override fun <T> readRootfsFileBounded(
+        root: String, path: String, maxBytes: Long, mounts: WorkspaceMountSelection, read: (InputStream) -> T,
+    ): T {
+        return when (val route = SshRemotePaths.classifyLocalMountBeforeSsh(path, mounts, localBackend::hasBoundAgentMount, exactName = true)) {
             is SshRemotePaths.LocalMountClassification.Rejected -> throw IllegalArgumentException(route.message)
             is SshRemotePaths.LocalMountClassification.PhoneLocalReadOnly ->
-                localBackend.openRootfsFileBounded(root, route.cleanGuest, maxBytes, remoteLocalMountSelection(mounts))
+                localBackend.readRootfsFileBounded(root, route.cleanGuest, maxBytes, remoteLocalMountSelection(mounts), read)
             is SshRemotePaths.LocalMountClassification.ProceedRemote -> {
-                val bytes = pool.withSftp(root) { sftp, t ->
+                pool.withSftp(root) { sftp, t ->
                     val rel = requireRemoteRel(t, route.cleanGuest, path, mounts.filesScope)
                     mounts.filesScope?.let { scope ->
                         verifyScopedSftpPath(sftp, t, scope, rel, ScopedSftpCheckMode.READ_OR_LIST)
@@ -734,27 +747,14 @@ class SshWorkspaceBackend(
                         ?: throw IllegalArgumentException("File does not exist: $path")
                     require(attrs.isReg) { "Path is not a file: $path" }
                     if (attrs.size > maxBytes) throw WorkspaceFileReadLimitExceededException(maxBytes + 1)
-                    val out = ByteArrayOutputStream(attrs.size.toInt().coerceAtLeast(256))
-                    sftp.get(SshRemotePaths.sftpLiteral(sftpFile)).use { input ->
-                        val buf = ByteArray(8192)
-                        var total = 0L
-                        while (true) {
-                            val n = input.read(buf)
-                            if (n < 0) break
-                            total += n
-                            if (total > maxBytes) throw WorkspaceFileReadLimitExceededException(total)
-                            out.write(buf, 0, n)
-                        }
-                    }
-                    out.toByteArray()
+                    BoundedRootfsInputStream(sftp.get(SshRemotePaths.sftpLiteral(sftpFile)), maxBytes).use(read)
                 }
-                ByteArrayInputStream(bytes)
             }
         }
     }
 
     override fun rootfsStat(root: String, path: String, mounts: WorkspaceMountSelection): WorkspacePathInfo {
-        return when (val route = SshRemotePaths.classifyLocalMountBeforeSsh(path, mounts, localBackend::hasBoundAgentMount)) {
+        return when (val route = SshRemotePaths.classifyLocalMountBeforeSsh(path, mounts, localBackend::hasBoundAgentMount, exactName = true)) {
             is SshRemotePaths.LocalMountClassification.Rejected -> throw IllegalArgumentException(route.message)
             is SshRemotePaths.LocalMountClassification.PhoneLocalReadOnly ->
                 localBackend.rootfsStat(root, route.cleanGuest, remoteLocalMountSelection(mounts))
@@ -782,7 +782,7 @@ class SshWorkspaceBackend(
     }
 
     override fun listRootfs(root: String, path: String, mounts: WorkspaceMountSelection): List<WorkspaceFileEntry> {
-        return when (val route = SshRemotePaths.classifyLocalMountBeforeSsh(path, mounts, localBackend::hasBoundAgentMount)) {
+        return when (val route = SshRemotePaths.classifyLocalMountBeforeSsh(path, mounts, localBackend::hasBoundAgentMount, exactName = true)) {
             is SshRemotePaths.LocalMountClassification.Rejected -> throw IllegalArgumentException(route.message)
             is SshRemotePaths.LocalMountClassification.PhoneLocalReadOnly ->
                 localBackend.listRootfs(root, route.cleanGuest, remoteLocalMountSelection(mounts))
@@ -813,7 +813,7 @@ class SshWorkspaceBackend(
         mounts: WorkspaceMountSelection,
         createMissingParents: Boolean,
     ): WorkspaceFileEntry {
-        val route = SshRemotePaths.classifyLocalMountBeforeSsh(path, mounts, localBackend::hasBoundAgentMount)
+        val route = SshRemotePaths.classifyLocalMountBeforeSsh(path, mounts, localBackend::hasBoundAgentMount, exactName = true)
         val cleanGuest = when (route) {
             is SshRemotePaths.LocalMountClassification.Rejected -> throw IllegalArgumentException(route.message)
             is SshRemotePaths.LocalMountClassification.PhoneLocalReadOnly ->
@@ -1202,7 +1202,7 @@ class SshWorkspaceBackend(
                 ?: throw IllegalArgumentException("Path does not exist: $path")
             require(startAttrs.isDir) { "Path is not a directory: $path" }
             val results = mutableListOf<WorkspaceFileEntry>()
-            walkRemote(sftp, target, startRel) { entry ->
+            walkRemote(sftp, target, startRel) { entry, _ ->
                 if (results.size >= config.maxListEntries) return@walkRemote false
                 if (matcher.matches(FileSystems.getDefault().getPath(entry.path))) {
                     results += entry
@@ -1232,27 +1232,24 @@ class SshWorkspaceBackend(
             val startAttrs = statOrNull(sftp, sftpPath(target, startRel))
                 ?: throw IllegalArgumentException("Path does not exist: $path")
             val results = mutableListOf<WorkspaceSearchMatch>()
-            fun searchEntry(entry: WorkspaceFileEntry) {
-                if (entry.isDirectory || entry.sizeBytes > config.maxReadBytes) return
-                if (includeMatcher != null && !includeMatcher.matches(FileSystems.getDefault().getPath(entry.path))) return
-                val bytes = runCatching { readBoundedSftpBytes(sftp, sftpPath(target, entry.path), config.maxReadBytes) }.getOrNull() ?: return
-                if (bytes.any { it == 0.toByte() }) return
-                val lines = bytes.toString(StandardCharsets.UTF_8).lineSequence()
-                var lineNo = 0
-                for (line in lines) {
-                    lineNo++
-                    if (results.size >= config.maxSearchResults) break
-                    if (matcher.containsMatchIn(line)) {
-                        results += WorkspaceSearchMatch(entry.path, lineNo, line)
-                    }
+            fun searchEntry(path: String) {
+                if (includeMatcher != null && !includeMatcher.matches(FileSystems.getDefault().getPath(path))) return
+                try {
+                    val input = sftp.get(SshRemotePaths.sftpLiteral(sftpPath(target, path)))
+                    // The SSH backend has always used String.lineSequence(), which includes the final empty line.
+                    results.collectTextMatches(path, input, matcher, config.maxSearchResults, includeTrailingEmptyLine = true)
+                } catch (_: SftpException) {
+                    return
+                } catch (_: IOException) {
+                    return
                 }
             }
             if (startAttrs.isReg) {
-                searchEntry(WorkspaceFileEntry(startRel, startRel.substringAfterLast('/'), false, startAttrs.size, startAttrs.mTime * 1000L))
+                searchEntry(startRel)
             } else {
-                walkRemote(sftp, target, startRel) { entry ->
+                walkRemote(sftp, target, startRel) { entry, attrs ->
                     if (results.size >= config.maxSearchResults) return@walkRemote false
-                    searchEntry(entry)
+                    if (attrs.isReg) searchEntry(entry.path)
                     results.size < config.maxSearchResults
                 }
             }
@@ -1394,7 +1391,7 @@ class SshWorkspaceBackend(
         }
 
         private fun verifyTarget(target: SshTarget) {
-            check(!target.isBookMode && target.config == endpoint) { "SSH 目标已变化，请重新发送。" }
+            check(target.config == endpoint) { "SSH 目标已变化，请重新发送。" }
         }
 
         private fun <T> transfer(block: (ChannelSftp) -> T): T = pool.withSftp(root) { sftp, target ->
@@ -1462,12 +1459,22 @@ class SshWorkspaceBackend(
             check(lstatOrNull(sftp, path)?.size == size) { "SSH 文件传输长度不一致。" }
         }
 
-        fun download(path: String, maxBytes: Long): ByteArray = transfer { sftp ->
+        private fun <T> withDownload(path: String, read: (ChannelSftp, String, Long) -> T): T = transfer { sftp ->
             require(path.split('/').none { it == ".." } && '\u0000' !in path)
             val file = if (path.startsWith("/workspace/")) "$base/${path.removePrefix("/workspace/")}" else path
             if (file.startsWith("$directory/")) checkDirectory(sftp) else require(file.startsWith("$base/"))
-            require(lstatOrNull(sftp, file)?.isReg == true && sftp.realpath(file) == file)
+            val attrs = lstatOrNull(sftp, file)
+            require(attrs?.isReg == true && sftp.realpath(file) == file)
+            read(sftp, file, attrs.size)
+        }
+
+        fun download(path: String, maxBytes: Long): ByteArray = withDownload(path) { sftp, file, _ ->
             readBoundedSftpBytes(sftp, file, maxBytes)
+        }
+
+        fun download(path: String, output: OutputStream) = withDownload(path) { sftp, file, expected ->
+            val received = sftp.get(SshRemotePaths.sftpLiteral(file)).use { it.copyTo(output) }
+            check(received == expected) { "SSH 文件传输长度不一致。" }
         }
 
         fun cleanup() = transfer { sftp ->
@@ -1532,7 +1539,7 @@ class SshWorkspaceBackend(
         RemoteShellKind.UNKNOWN -> "unknown remote shell"
     }
 
-    // ---- Internal SFTP primitives reused by SyncedBookSshBackend ---------------------------------
+    // ---- Internal SFTP primitives ---------------------------------
 
     override fun checkFileChanged(
         root: String,
@@ -1571,8 +1578,11 @@ class SshWorkspaceBackend(
         }
     }
 
-    internal fun sftpPath(target: SshTarget, relative: String): String =
-        SshRemotePaths.toSftpPath(SshRemotePaths.joinRemote(target.config.remotePath, relative))
+    internal fun sftpPath(target: SshTarget, relative: String): String {
+        val base = SshRemotePaths.toSftpPath(target.config.remotePath).trimEnd('/')
+        val exact = SshRemotePaths.normalizeRelative(relative)
+        return if (exact.isEmpty()) base.ifEmpty { "/" } else "$base/$exact"
+    }
 
     internal fun lstatOrNull(sftp: ChannelSftp, path: String): SftpATTRS? = try {
         sftp.lstat(SshRemotePaths.sftpLiteral(path))
@@ -1593,7 +1603,7 @@ class SshWorkspaceBackend(
     }
 
     internal fun normalizeCanonicalSftpPath(path: String): String {
-        val slash = path.replace('\\', '/').trim()
+        val slash = path.replace('\\', '/')
         val withLeading = if (slash.length >= 2 && slash[0].isLetter() && slash[1] == ':') "/$slash" else slash
         val segments = withLeading.split('/').filter { it.isNotEmpty() && it != "." }
         if (segments.isEmpty()) return "/"
@@ -1767,9 +1777,10 @@ class SshWorkspaceBackend(
                     isDirectory = isDir,
                     sizeBytes = if (isDir) 0L else entry.attrs.size,
                     updatedAt = entry.attrs.mTime * 1000L,
+                    symbolicLink = entry.attrs.isLink,
                 )
             }
-            .sortedWith(compareBy<WorkspaceFileEntry> { !it.isDirectory }.thenBy { it.name.lowercase() })
+            .sortedWith(compareBy<WorkspaceFileEntry> { !it.isDirectory }.thenBy { it.name.lowercase() }.thenBy { it.name })
             .toList()
 
     internal fun ensureDirs(sftp: ChannelSftp, sftpDir: String) {
@@ -2109,18 +2120,18 @@ class SshWorkspaceBackend(
         sftp: ChannelSftp,
         target: SshTarget,
         relDir: String,
-        onEntry: (WorkspaceFileEntry) -> Boolean,
-    ) {
+        onEntry: (WorkspaceFileEntry, SftpATTRS) -> Boolean,
+    ): Boolean {
         val entries = listRemoteDir(sftp, sftpPath(target, relDir), relDir)
         for (entry in entries) {
             if (entry.name == ".git" || entry.name == "node_modules") continue
             val sftpItem = sftpPath(target, entry.path)
-            if (lstatOrNull(sftp, sftpItem)?.isLink == true) continue
-            if (!onEntry(entry)) return
-            if (entry.isDirectory) {
-                walkRemote(sftp, target, entry.path, onEntry)
-            }
+            val attrs = lstatOrNull(sftp, sftpItem) ?: continue
+            if (attrs.isLink) continue
+            if (!onEntry(entry, attrs)) return false
+            if (entry.isDirectory && !walkRemote(sftp, target, entry.path, onEntry)) return false
         }
+        return true
     }
 
     private fun readBoundedSftpBytes(sftp: ChannelSftp, sftpFile: String, maxBytes: Long): ByteArray {
@@ -2201,7 +2212,7 @@ class SshWorkspaceBackend(
     /** Copies [path] (a file, or a folder with everything in it; links skipped) of the PC folder to [localTarget]. */
     /**
      * Streams [sftpFile] into a fresh temp file in [tempDir], hashing on the way; returns the file and its SHA-256.
-     * [maxBytes] caps the download (book sync); `null` downloads any size.
+     * [maxBytes] caps the download; `null` downloads any size.
      */
     internal fun downloadRemoteToTempFile(
         sftp: ChannelSftp,

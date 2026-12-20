@@ -1,7 +1,5 @@
 import { workspaceEditorErrorKey } from "@overlay/lib/workspace-editor-errors";
 import { useWorkspaceEditorSession } from "@overlay/components/workspace/use-workspace-editor-session";
-import { useBranchFileRefresh } from "@overlay/components/workspace/workspace-book-branches";
-import { isBranchPath } from "@overlay/lib/book";
 import * as React from "react";
 
 import {
@@ -96,9 +94,9 @@ export function WorkspaceFileBrowser({
   shellReady?: boolean;
   /** 当前工作区是否使用全局共享 Linux 环境 */
   isSharedRuntime?: boolean;
-  /** FILES 里要直接打开的文本文件（作品目录点进来） */
+  /** FILES 里要直接打开的文本文件 */
   initialFile?: string | null;
-  /** 关掉 initialFile 的编辑器之后（回到作品目录） */
+  /** 关掉 initialFile 的编辑器之后 */
   onInitialFileClosed?: () => void;
 }) {
   const { t } = useTranslation("workspace");
@@ -109,7 +107,7 @@ export function WorkspaceFileBrowser({
       setPath("");
     }
   }, [area, remoteEnabled]);
-  const [path, setPath] = React.useState(() => (initialFile && !isBranchPath(initialFile) ? parentWorkspacePath(initialFile) : ""));
+  const [path, setPath] = React.useState(() => (initialFile ? parentWorkspacePath(initialFile) : ""));
   const [entries, setEntries] = React.useState<WorkspaceFileEntry[]>([]);
   const [loading, setLoading] = React.useState(true);
   const [reloadNonce, setReloadNonce] = React.useState(0);
@@ -119,7 +117,6 @@ export function WorkspaceFileBrowser({
   const [staleEditorTopology, setStaleEditorTopology] = React.useState(false);
   const staleEditorTopologyRef = React.useRef(false);
   staleEditorTopologyRef.current = staleEditorTopology;
-  const editingBranch = editor?.area === "FILES" && isBranchPath(editor.path);
   const { session, requestLeave, notice, guard } = useWorkspaceEditorSession((filePath, source, revision) => {
     if (staleEditorTopologyRef.current) {
       return Promise.reject(new Error(t("files.topology_changed_readonly")));
@@ -127,7 +124,6 @@ export function WorkspaceFileBrowser({
     return workspaceApi.writeFile(workspaceId, filePath, source, revision, editor?.area, editor?.runtimeKey);
   });
   const editorDraft = session.source;
-  useBranchFileRefresh(workspaceId, editor?.area === "FILES" ? editor.path : undefined, session);
   const setEditorDraft = (value: string) => session.change(value);
   const initialOpened = React.useRef(false);
   const loadSeqRef = React.useRef(0);
@@ -209,13 +205,13 @@ export function WorkspaceFileBrowser({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [remoteEnabled, topologyKey]);
 
-  const saveBeforeBranchAction = () => {
+  const saveBeforeOpen = () => {
     if (staleEditorTopologyRef.current) return Promise.resolve(false);
     return session.dirty || session.status === "saving" ? session.save() : Promise.resolve(true);
   };
   const openEditorFile = async (targetPath: string) => {
     if (session.path === targetPath && !staleEditorTopologyRef.current) return;
-    if ((session.dirty || session.status === "saving") && !await saveBeforeBranchAction()) {
+    if ((session.dirty || session.status === "saving") && !await saveBeforeOpen()) {
       requestLeave(() => {
         setStaleEditorTopology(false);
         void openEditorFile(targetPath);
@@ -610,9 +606,7 @@ export function WorkspaceFileBrowser({
           if (!open) requestLeave(() => { session.discard(); setStaleEditorTopology(false); setEditor(null); });
         }}
       >
-        <DialogContent className="max-h-[85svh] sm:max-w-3xl" onInteractOutside={editingBranch ? event => {
-          if (event.target instanceof Element && event.target.closest("[data-sonner-toast]")) event.preventDefault();
-        } : undefined}>
+        <DialogContent className="max-h-[85svh] sm:max-w-3xl">
           <DialogHeader>
             <DialogTitle>{editor?.path}</DialogTitle>
           </DialogHeader>
@@ -634,7 +628,6 @@ export function WorkspaceFileBrowser({
             fileName={editor?.path}
             tuiqiaoKey={`${workspaceId}:${editor?.area}:${editor?.path}`}
             onOpenFile={file => void openEditorFile(file)}
-            beforeBranchAction={saveBeforeBranchAction}
             className="h-[55svh]"
             previewContext={
               editor

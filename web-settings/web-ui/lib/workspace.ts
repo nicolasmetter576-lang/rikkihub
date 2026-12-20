@@ -9,7 +9,6 @@ import type {
   CreateWorkspaceDirectoryRequest,
   WorkspaceFileContent,
   WorkspaceFileEntry,
-  BookPromptLanguage,
   WorkspaceFileKind,
   WorkspaceMode,
   WorkspaceModeChangeConflict,
@@ -105,7 +104,6 @@ export function parseSharedRuntimeReplaceConflict(error: unknown): SharedRuntime
 
 export const WORKSPACE_TOOL_ENABLEMENT_UI_ENABLED = true;
 
-/** 对照 app `WorkspaceToolEnablement.normalIds`/`minimalIds`（七稳定 ID） */
 export const WORKSPACE_TOOL_ENABLEMENT_NORMAL_IDS = [
   "workspace_read_file",
   "workspace_write_file",
@@ -114,40 +112,25 @@ export const WORKSPACE_TOOL_ENABLEMENT_NORMAL_IDS = [
   "subagent",
 ] as const;
 
-export const WORKSPACE_TOOL_ENABLEMENT_MINIMAL_IDS = [
-  "bash",
-  "str_replace_editor",
-  "subagent",
-] as const;
-
-export const WORKSPACE_TOOL_ENABLEMENT_BOOK_IDS = [
-  "book_contents",
-  "book_read",
-  "book_search",
-  "book_update",
-  ...WORKSPACE_TOOL_ENABLEMENT_NORMAL_IDS,
-] as const;
-
-export const WORKSPACE_MODES = ["normal", "book", "minimal", "freehand"] as const;
+export const WORKSPACE_MODES = ["normal", "freehand"] as const;
 
 export function workspaceMode(
   workspace: Pick<Workspace, "harnessMinimal" | "bookMode" | "freehand" | "mode">,
 ): WorkspaceMode | null {
   switch (workspace.mode) {
-    case "harness_minimal": return "minimal";
-    case "book":
+    case "harness_minimal":
+    case "minimal":
+    case "book": return "normal";
     case "freehand": return workspace.mode;
     case "normal":
     case undefined:
-      if (workspace.harnessMinimal) return "minimal";
-      if (workspace.bookMode) return "book";
       return workspace.freehand ? "freehand" : "normal";
     default: return null;
   }
 }
 
 export function workspaceApiMode(mode: WorkspaceMode): WorkspaceApiMode {
-  return mode === "minimal" ? "harness_minimal" : mode;
+  return mode;
 }
 
 export function freehandCommandPolicy(workspace: Pick<Workspace,
@@ -196,7 +179,6 @@ export function parseModeChangeConflict(error: unknown): WorkspaceModeChangeConf
       currentPolicyEpoch: p.currentPolicyEpoch,
       hasActiveModelExecution: Boolean(p.hasActiveModelExecution),
       hasActiveCliGeneration: Boolean(p.hasActiveCliGeneration),
-      hasBookLocks: Boolean(p.hasBookLocks),
       requiresConfirmation: Boolean(p.requiresConfirmation),
       reasons: Array.isArray(p.reasons) ? p.reasons.filter((r): r is string => typeof r === "string") : [],
     },
@@ -221,10 +203,6 @@ export function workspaceToolEnablementIds(mode: WorkspaceMode): readonly string
   switch (mode) {
     case "normal":
       return WORKSPACE_TOOL_ENABLEMENT_NORMAL_IDS;
-    case "book":
-      return WORKSPACE_TOOL_ENABLEMENT_BOOK_IDS;
-    case "minimal":
-      return WORKSPACE_TOOL_ENABLEMENT_MINIMAL_IDS;
     case "freehand":
       return ["bash"];
   }
@@ -276,17 +254,17 @@ export function remoteHostBadgeText(workspace: Pick<Workspace, "remoteEnabled" |
 }
 
 /**
- * 工作区文件浏览器拓扑指纹：在切换远程直连、作品模式或远端连接端点时变化，
+ * 工作区文件浏览器拓扑指纹：在切换远程直连或远端连接端点时变化，
  * 供浏览器重置路径并重拉列表；修改名称、工具审批等无关设置时保持稳定。
  */
 export function workspaceFileBrowserKey(
-  workspace: Pick<Workspace, "id" | "remoteEnabled" | "bookMode" | "remote">,
+  workspace: Pick<Workspace, "id" | "remoteEnabled" | "remote">,
 ): string {
   const remote = workspace.remoteEnabled ? workspace.remote : null;
   return [
     workspace.id,
     workspace.remoteEnabled ? "remote" : "local",
-    workspace.bookMode ? "book" : "plain",
+    "plain",
     remote?.host?.trim() ?? "",
     remote?.port ?? "",
     remote?.username?.trim() ?? "",
@@ -803,7 +781,6 @@ export const workspaceApi = {
   create(
     name?: string,
     mode: WorkspaceMode = "normal",
-    bookPromptLanguage?: BookPromptLanguage,
     remote?: WorkspaceRemoteUpsertPayload,
     codemodeMode?: CodemodeMode,
     options?: { setupSharedEnv?: boolean; mirror?: string },
@@ -811,10 +788,7 @@ export const workspaceApi = {
     return api.post<Workspace>("workspaces", {
       name,
       mode: workspaceApiMode(mode),
-      harnessMinimal: mode === "minimal",
-      bookMode: mode === "book",
       ...(mode === "freehand" ? { freehand: true } : {}),
-      ...(mode === "book" ? { bookPromptLanguage } : {}),
       ...(remote ? { remote } : {}),
       ...(mode !== "freehand" && codemodeMode && codemodeMode !== "off" ? { codemodeMode } : {}),
       ...(options?.setupSharedEnv ? { setupSharedEnv: true } : {}),
@@ -912,9 +886,6 @@ export const workspaceApi = {
       toolEnablement?: Record<string, boolean>;
       resetToolEnablement?: boolean;
       mode?: WorkspaceApiMode;
-      bookMode?: boolean;
-      harnessMinimal?: boolean;
-      bookPromptLanguage?: BookPromptLanguage;
       codemodeMode?: CodemodeMode;
       codemodeApproval?: CodemodeApprovalPolicy;
       expectedMode?: WorkspaceApiMode;

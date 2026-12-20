@@ -4,14 +4,15 @@ import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.Index
 import androidx.room.PrimaryKey
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import me.rerere.rikkihub.utils.JsonInstant
+import me.rerere.rikkihub.data.ai.tools.WorkspaceToolEnablement
 import me.rerere.workspace.Workspace
 import me.rerere.workspace.WorkspaceShellStatus
 
 enum class WorkspaceMode(val id: String) {
     NORMAL("normal"),
-    HARNESS_MINIMAL("harness_minimal"),
-    BOOK("book"),
     FREEHAND("freehand"),
 }
 
@@ -78,9 +79,6 @@ data class WorkspaceEntity(
     // 解码/校验见 data.ai.tools.WorkspaceToolEnablement, 损坏配置 fail-closed
     @ColumnInfo("tool_enablement", defaultValue = "{}")
     val toolEnablement: String = "{}",
-    // 极简模式：屏蔽 workspace_read/write/edit/shell，改用 DSH 极简 bash + str_replace_editor
-    @ColumnInfo("harness_minimal", defaultValue = "0")
-    val harnessMinimal: Boolean = false,
     @ColumnInfo("expose_upload", defaultValue = "1")
     val exposeUpload: Boolean = true,
     @ColumnInfo("expose_skills", defaultValue = "1")
@@ -102,13 +100,8 @@ data class WorkspaceEntity(
     // 文件列表展开的层数（1 = 只列工作目录本身，相当于 ls），范围见 WORKSPACE_FILE_SNAPSHOT_MAX_DEPTH
     @ColumnInfo("first_message_file_snapshot_depth", defaultValue = "1")
     val firstMessageFileSnapshotDepth: Int = 1,
-    // 作品模式：标准模式的工具 + 作品工具 + 写作向提示词
-    @ColumnInfo("book_mode", defaultValue = "0")
-    val bookMode: Boolean = false,
-    // 作品模式的工具提示词语言，见 data.ai.tools.BookPromptLanguage
-    @ColumnInfo("book_prompt_language", defaultValue = "zh")
-    val bookPromptLanguage: String = "zh",
-    // 电脑网络直连（SSH/SFTP）：启用后 FILES 直接连接电脑目录，作品模式走本地写穿缓存双向同步
+    @ColumnInfo("previous_workspace_config")
+    val previousWorkspaceConfig: String? = null,
     @ColumnInfo("remote_enabled", defaultValue = "0")
     val remoteEnabled: Boolean = false,
     // 脚本编排（Codemode）运行方式：off | hybrid | only（DB50 -> DB51）
@@ -123,22 +116,15 @@ data class WorkspaceEntity(
     @ColumnInfo("freehand", defaultValue = "0")
     val freehand: Boolean = false,
 ) {
-    val hasConflictingModeFlags: Boolean
-        get() = (if (bookMode) 1 else 0) + (if (harnessMinimal) 1 else 0) + (if (freehand) 1 else 0) > 1
-
     val mode: WorkspaceMode
-        get() = when {
-            harnessMinimal -> WorkspaceMode.HARNESS_MINIMAL
-            bookMode -> WorkspaceMode.BOOK
-            freehand -> WorkspaceMode.FREEHAND
-            else -> WorkspaceMode.NORMAL
-        }
+        get() = if (freehand) WorkspaceMode.FREEHAND else WorkspaceMode.NORMAL
 
-    fun withMode(target: WorkspaceMode): WorkspaceEntity = copy(
-        bookMode = target == WorkspaceMode.BOOK,
-        harnessMinimal = target == WorkspaceMode.HARNESS_MINIMAL,
-        freehand = target == WorkspaceMode.FREEHAND,
-    )
+    fun withMode(target: WorkspaceMode): WorkspaceEntity = copy(freehand = target == WorkspaceMode.FREEHAND)
+
+    val previousMode: String?
+        get() = previousWorkspaceConfig?.let { raw ->
+            runCatching { JsonInstant.parseToJsonElement(raw).jsonObject["mode"]?.jsonPrimitive?.content }.getOrNull()
+        }
 
     val effectiveCodemodeMode: CodemodeMode
         get() = if (mode == WorkspaceMode.FREEHAND) CodemodeMode.OFF else resolvedCodemodeMode
@@ -163,11 +149,11 @@ data class WorkspaceEntity(
 
 
     fun toolApprovalOverrides(): Map<String, Boolean> = runCatching {
-        JsonInstant.decodeFromString<Map<String, Boolean>>(toolApprovals)
-    }.getOrDefault(emptyMap())
+        WorkspaceToolEnablement.parse(toolApprovals, invalidValue = true)
+    }.getOrElse { WorkspaceToolEnablement.configurableIds.associateWith { true } }
 
     fun exposedMountTargets(): Set<String> = buildSet {
-        if (mode == WorkspaceMode.FREEHAND || hasConflictingModeFlags) return emptySet()
+        if (mode == WorkspaceMode.FREEHAND) return emptySet()
         if (!remoteEnabled && exposeSkills) add("/skills")
         if (!remoteEnabled && exposeUpload) add("/upload")
         // /subagent_runs 与 /tool_outputs 共用一个暴露开关, 避免为日志目录新增 DB 列

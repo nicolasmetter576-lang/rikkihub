@@ -10,9 +10,6 @@
     <string name="collab_status_model_conflict">Eigene Modellparameter stehen im Konflikt mit den Expertenvorgaben.</string>
     <string name="collab_status_directory_unavailable">Fachleute nicht verfügbar. Bibliothek und Modell prüfen.</string>
     <string name="collab_status_no_material">Zuerst Material auswählen.</string>
-    <string name="collab_status_text_limit">Text in Teilen von höchstens 512 KB senden.</string>
-    <string name="collab_status_image_count">Höchstens 8 Bilder auf einmal senden.</string>
-    <string name="collab_status_image_limit">Bilder dürfen zusammen höchstens 20 MB groß sein.</string>
     <string name="collab_status_image_missing">Bild nicht mehr verfügbar. Bitte neu wählen.</string>
     <string name="collab_status_image_read">Bild nicht lesbar. Ein anderes wählen.</string>
     <string name="collab_status_image_unsupported">Dieses Modell unterstützt keine Bilder. Ein anderes Modell wählen.</string>

@@ -147,7 +147,6 @@
     "export_conversation_with_reasoning": "Export Conversation as Markdown (with reasoning)",
     "unsupported_file_skipped": "{{count}} file(s) skipped due to unsupported format",
     "unreadable_file_skipped": "Could not identify {{files}}. These files were skipped. Check them and try again.",
-    "oversized_file_skipped": "Skipped {{files}} because the file size exceeds 20 MiB.",
     "legacy_office_unsupported": "Skipped {{files}} because the format is unsupported.",
     "legacy_office_invalid": "Could not read the document structure of {{files}}. Check the skipped files or save a new copy and try again.",
     "legacy_office_encrypted": "Skipped the encrypted files {{files}}. Save an unencrypted copy and try again.",

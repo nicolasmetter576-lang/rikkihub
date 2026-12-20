@@ -23,4 +23,5 @@
     <string name="work_join_point">Setze den Cursor vor das erste zu behaltende Zeichen. Prüfe unten den Übergang. Nur neuer Text wird angefordert.</string>
     <string name="work_join_continue">Einfügen und fortsetzen</string>
     <string name="work_anchor">An diese Frage anknüpfen</string>
+    <string name="history_queue_branch_changed">Diese Nachricht gehört zu einem anderen Zweig. Wechsle vor dem Fortsetzen der Warteschlange zur ursprünglichen Version zurück.</string>
 </resources>

@@ -30,6 +30,7 @@ data class SendMessageRequest(
     val expectedAssistantId: String? = null,
     /** Absent for older clients, empty for ordinary chat, otherwise the selected CLI agent. */
     val expectedCliAgentId: String? = null,
+    val expectedBranch: String? = null,
 )
 
 @Serializable
@@ -55,6 +56,7 @@ data class ToolApprovalRequest(
 @Serializable
 data class EditMessageRequest(
     val parts: List<UIMessagePart>,
+    val expectedBranch: String? = null,
     val revokeAffectedCheckpoints: Boolean = false,
     val expectedNodeId: String? = null,
     val expectedAgySessionId: String? = null,

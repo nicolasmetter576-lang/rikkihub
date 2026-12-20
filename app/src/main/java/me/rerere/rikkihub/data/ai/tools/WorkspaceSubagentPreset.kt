@@ -1,6 +1,14 @@
 package me.rerere.rikkihub.data.ai.tools
 
 import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.KeepGeneratedSerializer
+import kotlinx.serialization.KSerializer
+import kotlinx.serialization.Transient
+import kotlinx.serialization.encoding.Decoder
+import kotlinx.serialization.encoding.Encoder
+import kotlinx.serialization.json.JsonDecoder
+import kotlinx.serialization.json.JsonEncoder
+import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -45,7 +53,8 @@ data class SubagentPresetGenerationConfig(
 
 /** A worker definition or frozen workspace projection, never a chat Assistant/credential. */
 @OptIn(ExperimentalSerializationApi::class)
-@Serializable
+@KeepGeneratedSerializer
+@Serializable(with = WorkspaceSubagentPreset.Storage::class)
 data class WorkspaceSubagentPreset(
     val id: String = Uuid.random().toString(),
     val key: String = "",
@@ -67,14 +76,89 @@ data class WorkspaceSubagentPreset(
     val libraryPresetId: String? = null,
     val category: SpecialistCategory = SpecialistCategory.CUSTOM,
     // Missing capabilities identify pre-DB57 rows. Persist even the default in every snapshot.
-    @EncodeDefault val capabilities: Set<SpecialistCapability> = setOf(SpecialistCapability.WORKSPACE_READ),
+    @EncodeDefault val capabilities: Set<SpecialistCapability> = emptySet(),
     val builtinKind: SpecialistBuiltinKind? = null,
     val legacyWorkspaceAccess: Boolean = false,
     @EncodeDefault(EncodeDefault.Mode.NEVER) val promptSections: List<PromptSection> = emptyList(),
     val cliEffort: String? = null,
+    @Transient internal val extensions: JsonObject = JsonObject(emptyMap()),
+    @Transient internal val generationExtensions: JsonObject = JsonObject(emptyMap()),
+    @Transient internal val unrecognizedCapabilities: Set<String> = emptySet(),
+    @Transient internal val unsupportedRecord: JsonObject? = null,
 ) {
     @Serializable
-    data class PromptSection(val title: String, val content: String, val enabled: Boolean)
+    data class PromptSection(
+        val title: String, val content: String, val enabled: Boolean,
+        @Transient internal val extensions: JsonObject = JsonObject(emptyMap()),
+    )
+
+    /** Unknown data follows the same record through edits, copies, projection and undo. */
+    object Storage : KSerializer<WorkspaceSubagentPreset> {
+        override val descriptor get() = generatedSerializer().descriptor
+
+        override fun deserialize(decoder: Decoder): WorkspaceSubagentPreset {
+            if (decoder !is JsonDecoder) return generatedSerializer().deserialize(decoder)
+            val raw = decoder.decodeJsonElement().jsonObject
+            val grants = raw["capabilities"] as? JsonArray
+            val unrecognized = grants.orEmpty().filterIsInstance<JsonPrimitive>().filter { value ->
+                value.isString && SpecialistCapability.entries.none { it.name == value.content }
+            }
+            val known = if (unrecognized.isEmpty()) raw else JsonObject(
+                raw + ("capabilities" to JsonArray(grants.orEmpty() - unrecognized.toSet())),
+            )
+            val decoded = JsonInstant.decodeFromJsonElement(generatedSerializer(), known)
+            val generation = raw["generationConfig"] as? JsonObject
+            val sections = raw["promptSections"] as? JsonArray
+            return decoded.copy(
+                capabilities = decoded.capabilities - SpecialistPresets.fullWorkspace,
+                legacyWorkspaceAccess = false,
+                unrecognizedCapabilities = unrecognized.mapTo(linkedSetOf()) { it.content },
+                extensions = JsonObject(raw.filterKeys { descriptor.getElementIndex(it) < 0 }),
+                generationExtensions = JsonObject(generation.orEmpty().filterKeys {
+                    SubagentPresetGenerationConfig.serializer().descriptor.getElementIndex(it) < 0
+                }),
+                promptSections = decoded.promptSections.mapIndexed { index, section ->
+                    val item = sections?.getOrNull(index) as? JsonObject
+                    section.copy(extensions = JsonObject(item.orEmpty() - setOf("title", "content", "enabled")))
+                },
+            )
+        }
+
+        override fun serialize(encoder: Encoder, value: WorkspaceSubagentPreset) {
+            if (encoder !is JsonEncoder) return generatedSerializer().serialize(encoder, value)
+            val record = encoder.json.encodeToJsonElement(generatedSerializer(), value.copy(
+                capabilities = value.capabilities - SpecialistPresets.fullWorkspace,
+                legacyWorkspaceAccess = false,
+            )).jsonObject.toMutableMap()
+            if (value.unrecognizedCapabilities.isNotEmpty()) {
+                record["capabilities"] = JsonArray(
+                    (record["capabilities"] as? JsonArray).orEmpty() + value.unrecognizedCapabilities.map(::JsonPrimitive),
+                )
+            }
+            if (value.generationExtensions.isNotEmpty()) {
+                record["generationConfig"] = JsonObject(value.generationExtensions + (record["generationConfig"] as? JsonObject).orEmpty())
+            }
+            val sections = record["promptSections"] as? JsonArray
+            if (sections != null) record["promptSections"] = JsonArray(sections.mapIndexed { index, part ->
+                JsonObject(value.promptSections[index].extensions + part.jsonObject)
+            })
+            encoder.encodeJsonElement(JsonObject(value.extensions + record))
+        }
+    }
+
+    internal fun keepExtensions(old: WorkspaceSubagentPreset) = copy(
+        extensions = JsonObject(old.extensions + extensions),
+        generationExtensions = JsonObject(old.generationExtensions + generationExtensions),
+        unrecognizedCapabilities = old.unrecognizedCapabilities + unrecognizedCapabilities,
+        promptSections = promptSections.mapIndexed { index, section ->
+            val previous = old.promptSections.singleOrNull { it.title == section.title }
+                ?: old.promptSections.singleOrNull { it.content == section.content }
+                ?: old.promptSections.getOrNull(index)?.takeIf {
+                    it.title == section.title || old.promptSections.size == promptSections.size
+                }
+            if (previous == null) section else section.copy(extensions = JsonObject(previous.extensions + section.extensions))
+        },
+    )
 
     fun withSections(sections: List<PromptSection>) = copy(
         promptSections = sections,
@@ -127,6 +211,7 @@ class SubagentPresetConflictException(message: String = "Subagent preset was cha
 
 /** Strict, bounded storage codec. Corruption must not be silently replaced with an empty catalog. */
 object WorkspaceSubagentPresets {
+    val newRoleSources = setOf(SpecialistCapability.MEMORY_READ, SpecialistCapability.MEMORY_WRITE, SpecialistCapability.WEB_AND_EXTERNAL)
     const val MAX_PRESETS = 16
     const val MAX_PROMPT_SECTIONS = 128
     const val MAX_NAME_CHARS = 48
@@ -134,10 +219,6 @@ object WorkspaceSubagentPresets {
     const val MAX_KEY_CHARS = 32
     const val DEFAULT_AGENT = "default"
     private val keyPattern = Regex("[a-z][a-z0-9_-]{0,31}")
-    private val storageFields = setOf("id", "key", "name", "description", "systemPrompt", "promptSections", "enabled",
-        "modelSelection", "modelId", "cliEffort", "generationConfig", "acceptContext", "maxSteps", "sortOrder",
-        "version", "executionRevision", "libraryPresetId", "category", "capabilities", "builtinKind", "legacyWorkspaceAccess")
-    private val generationFields = setOf("temperature", "topP", "maxTokens", "reasoningLevel")
 
     fun normalize(preset: WorkspaceSubagentPreset): WorkspaceSubagentPreset = preset.copy(
         key = preset.key.trim(),
@@ -147,17 +228,16 @@ object WorkspaceSubagentPresets {
         cliEffort = if (preset.modelSelection == SubagentPresetModelSelection.FIXED) {
             preset.cliEffort?.trim()?.takeIf(String::isNotEmpty)
         } else null,
-        legacyWorkspaceAccess = preset.legacyWorkspaceAccess && preset.capabilities == SpecialistPresets.fullWorkspace,
+        capabilities = preset.capabilities - SpecialistPresets.fullWorkspace,
+        legacyWorkspaceAccess = false,
     )
 
     /** An independent copy cannot inherit a system route or a legacy permission grant. */
     fun independentCopy(preset: WorkspaceSubagentPreset): WorkspaceSubagentPreset = preset.copy(
         libraryPresetId = null,
         category = SpecialistCategory.CUSTOM,
-        capabilities = when {
-            preset.builtinKind != null -> preset.capabilities - SpecialistCapability.BOARD
-            preset.legacyWorkspaceAccess -> setOf(SpecialistCapability.WORKSPACE_READ)
-            else -> preset.capabilities
+        capabilities = (preset.capabilities - SpecialistPresets.fullWorkspace).let {
+            if (preset.builtinKind == null) it else it - SpecialistCapability.BOARD
         },
         builtinKind = null,
         legacyWorkspaceAccess = false,
@@ -167,12 +247,22 @@ object WorkspaceSubagentPresets {
         cliEffort = edit.cliEffort ?: current.cliEffort?.takeIf { current.modelId == edit.modelId },
         libraryPresetId = current.libraryPresetId,
         category = current.category,
-        capabilities = current.capabilities,
+        capabilities = current.capabilities - SpecialistPresets.fullWorkspace,
         builtinKind = current.builtinKind,
-        legacyWorkspaceAccess = current.legacyWorkspaceAccess,
-    )
+        legacyWorkspaceAccess = false,
+    ).keepExtensions(current)
+
+    /** A patch containing only retired levels must not revoke independent permissions. */
+    internal fun editedCapabilities(
+        current: WorkspaceSubagentPreset, requested: Set<SpecialistCapability>?,
+    ): Set<SpecialistCapability> {
+        if (requested == null) return current.capabilities
+        val active = requested - SpecialistPresets.fullWorkspace
+        return if (requested.isNotEmpty() && active.isEmpty()) current.capabilities else active
+    }
 
     fun validateEdit(current: WorkspaceSubagentPreset, next: WorkspaceSubagentPreset) {
+        require(current.unsupportedRecord == null) { "This saved role cannot be edited by this version" }
         require(next.id == current.id && next.key == current.key && next.libraryPresetId == current.libraryPresetId) {
             "Preset identity is immutable"
         }
@@ -203,15 +293,18 @@ object WorkspaceSubagentPresets {
     fun decodeSections(raw: kotlinx.serialization.json.JsonElement): List<WorkspaceSubagentPreset.PromptSection> {
         require(raw is JsonArray && raw.size <= MAX_PROMPT_SECTIONS) { "Invalid prompt sections" }
         return raw.map {
-            require(it is JsonObject && it.keys == setOf("title", "content", "enabled") &&
+            require(it is JsonObject && it.keys.containsAll(setOf("title", "content", "enabled")) &&
                 (it["title"] as? JsonPrimitive)?.isString == true && (it["content"] as? JsonPrimitive)?.isString == true &&
                 it["enabled"].let { value -> value is JsonPrimitive && !value.isString && value.content in setOf("true", "false") }
             ) { "Invalid prompt section" }
-            JsonInstant.decodeFromJsonElement<WorkspaceSubagentPreset.PromptSection>(it)
+            JsonInstant.decodeFromJsonElement<WorkspaceSubagentPreset.PromptSection>(it).copy(
+                extensions = JsonObject(it - setOf("title", "content", "enabled")),
+            )
         }
     }
 
     fun validate(preset: WorkspaceSubagentPreset) {
+        require(preset.unsupportedRecord == null) { "This saved role requires a compatible editor" }
         require(runCatching { Uuid.parse(preset.id) }.isSuccess) { "Invalid subagent preset id" }
         preset.libraryPresetId?.let {
             require(runCatching { Uuid.parse(it) }.isSuccess) { "Invalid library preset reference" }
@@ -220,15 +313,6 @@ object WorkspaceSubagentPresets {
             "Preset key must be 1-$MAX_KEY_CHARS lowercase ASCII letters, digits, '_' or '-', start with a letter, and not be 'default'"
         }
         val grants = preset.capabilities
-        require(SpecialistCapability.WORKSPACE_WRITE !in grants || SpecialistCapability.WORKSPACE_READ in grants) {
-            "Workspace write access requires read access"
-        }
-        require(SpecialistCapability.WORKSPACE_SHELL !in grants || SpecialistCapability.WORKSPACE_WRITE in grants) {
-            "Shell access requires workspace write access"
-        }
-        require(!preset.legacyWorkspaceAccess || grants == SpecialistPresets.fullWorkspace) {
-            "Invalid legacy workspace permissions"
-        }
         if (preset.builtinKind == SpecialistBuiltinKind.BOARD_MAINTAINER) {
             require(preset.id == SpecialistPresets.boardMaintainerId && preset.key == "board_maintainer" &&
                 preset.libraryPresetId == null && grants == setOf(SpecialistCapability.BOARD)) {
@@ -271,7 +355,11 @@ object WorkspaceSubagentPresets {
 
     fun validateAll(presets: List<WorkspaceSubagentPreset>, maximum: Int = MAX_PRESETS) {
         require(presets.size <= maximum) { "At most $maximum subagent presets are allowed" }
-        presets.forEach(::validate)
+        presets.forEach { preset ->
+            if (preset.unsupportedRecord == null) validate(preset) else require(!preset.enabled) {
+                "This saved role cannot run in this version"
+            }
+        }
         require(presets.map { it.id }.distinct().size == presets.size) { "Duplicate subagent preset id" }
         require(presets.map { it.key }.distinct().size == presets.size) { "Duplicate subagent preset key" }
         val links = presets.mapNotNull { it.libraryPresetId }
@@ -285,60 +373,24 @@ object WorkspaceSubagentPresets {
             require(array.size <= maximum) { "Too many subagent presets" }
             array.map { element ->
                 val obj = element as? JsonObject ?: throw IllegalArgumentException("Preset must be an object")
-                // Future permission fields must not be silently ignored by an older runtime.
-                require(obj.keys.all { it in storageFields }) { "Unknown stored preset field" }
-                // A constructor-generated UUID must never repair a missing stored identity: otherwise
-                // reading the same corrupt row twice would produce different signed implementations.
-                listOf("id", "key", "name", "description", "systemPrompt").forEach { field ->
-                    require((obj[field] as? JsonPrimitive)?.isString == true) { "Preset $field must be a string" }
+                try {
+                    decodeRecord(obj)
+                } catch (error: IllegalArgumentException) {
+                    // A later format or a bad value must not erase a whole library when a sibling is saved.
+                    // Without a stable identity we cannot safely distinguish this row from another role.
+                    fun string(key: String) = (obj[key] as? JsonPrimitive)?.takeIf { it.isString }?.content
+                    val id = string("id")?.takeIf { Uuid.parseOrNull(it) != null } ?: throw error
+                    val key = string("key")?.takeIf { keyPattern.matches(it) && it != DEFAULT_AGENT } ?: throw error
+                    val link = string("libraryPresetId")
+                    if (obj["libraryPresetId"]?.let { it != JsonNull } == true && (link == null || Uuid.parseOrNull(link) == null)) throw error
+                    WorkspaceSubagentPreset(
+                        id = id, key = key, name = string("name") ?: key, description = string("description").orEmpty(),
+                        systemPrompt = string("systemPrompt").orEmpty(), libraryPresetId = link, enabled = false,
+                        sortOrder = (obj["sortOrder"] as? JsonPrimitive)?.content?.toIntOrNull() ?: 0,
+                        version = (obj["version"] as? JsonPrimitive)?.content?.toLongOrNull() ?: 1,
+                        unsupportedRecord = obj,
+                    )
                 }
-                obj["libraryPresetId"]?.takeUnless { it == JsonNull }?.let { raw ->
-                    require((raw as? JsonPrimitive)?.isString == true) { "libraryPresetId must be a string or null" }
-                }
-                listOf("enabled", "acceptContext", "legacyWorkspaceAccess").forEach { field ->
-                    obj[field]?.let { raw ->
-                        val primitive = raw as? JsonPrimitive
-                        require(primitive != null && !primitive.isString && primitive.content in setOf("true", "false")) {
-                            "Preset $field must be a boolean"
-                        }
-                    }
-                }
-                listOf("version", "executionRevision", "maxSteps", "sortOrder").forEach { field ->
-                    obj[field]?.let { raw ->
-                        val primitive = raw as? JsonPrimitive
-                        require(primitive != null && !primitive.isString && primitive.content.toLongOrNull() != null) {
-                            "Preset $field must be an integer"
-                        }
-                    }
-                }
-                obj["generationConfig"]?.let { raw ->
-                    val config = raw as? JsonObject
-                        ?: throw IllegalArgumentException("Preset generationConfig must be an object")
-                    require(config.keys.all { it in generationFields }) { "Unknown stored generation parameter" }
-                    listOf("temperature", "topP", "maxTokens").forEach { field ->
-                        config[field]?.takeUnless { it == JsonNull }?.let { value ->
-                            val primitive = value as? JsonPrimitive
-                            require(primitive != null && !primitive.isString && primitive.content.toFloatOrNull() != null) {
-                                "Preset generationConfig.$field must be a number or null"
-                            }
-                            if (field == "maxTokens") require(primitive.content.toIntOrNull() != null) {
-                                "Preset maxTokens must be an integer or null"
-                            }
-                        }
-                    }
-                }
-                obj["promptSections"]?.let(::decodeSections)
-                val rawCapabilities = obj["capabilities"]
-                if (rawCapabilities != null) {
-                    require(rawCapabilities is JsonArray && rawCapabilities.all { it is JsonPrimitive && it.isString } &&
-                        rawCapabilities.distinct().size == rawCapabilities.size) { "Invalid specialist capabilities" }
-                } else {
-                    require("category" !in obj && "builtinKind" !in obj && "legacyWorkspaceAccess" !in obj) {
-                        "Missing specialist capabilities"
-                    }
-                }
-                val preset = JsonInstant.decodeFromJsonElement<WorkspaceSubagentPreset>(obj)
-                if (rawCapabilities == null) SpecialistPresets.migrateLegacy(preset) else preset
             }
         } catch (_: IllegalArgumentException) {
             throw IllegalArgumentException("subagent_presets must be a valid preset array")
@@ -347,18 +399,74 @@ object WorkspaceSubagentPresets {
         return presets
     }
 
+    private fun decodeRecord(obj: JsonObject): WorkspaceSubagentPreset {
+        // A constructor-generated UUID must never repair a missing stored identity: otherwise
+        // reading the same corrupt row twice would produce different signed implementations.
+        listOf("id", "key", "name", "description", "systemPrompt").forEach { field ->
+            require((obj[field] as? JsonPrimitive)?.isString == true) { "Preset $field must be a string" }
+        }
+        obj["libraryPresetId"]?.takeUnless { it == JsonNull }?.let { raw ->
+            require((raw as? JsonPrimitive)?.isString == true) { "libraryPresetId must be a string or null" }
+        }
+        listOf("enabled", "acceptContext", "legacyWorkspaceAccess").forEach { field ->
+            obj[field]?.let { raw ->
+                val primitive = raw as? JsonPrimitive
+                require(primitive != null && !primitive.isString && primitive.content in setOf("true", "false")) {
+                    "Preset $field must be a boolean"
+                }
+            }
+        }
+        listOf("version", "executionRevision", "maxSteps", "sortOrder").forEach { field ->
+            obj[field]?.let { raw ->
+                val primitive = raw as? JsonPrimitive
+                require(primitive != null && !primitive.isString && primitive.content.toLongOrNull() != null) {
+                    "Preset $field must be an integer"
+                }
+            }
+        }
+        obj["generationConfig"]?.let { raw ->
+            val config = raw as? JsonObject
+                ?: throw IllegalArgumentException("Preset generationConfig must be an object")
+
+            listOf("temperature", "topP", "maxTokens").forEach { field ->
+                config[field]?.takeUnless { it == JsonNull }?.let { value ->
+                    val primitive = value as? JsonPrimitive
+                    require(primitive != null && !primitive.isString && primitive.content.toFloatOrNull() != null) {
+                        "Preset generationConfig.$field must be a number or null"
+                    }
+                    if (field == "maxTokens") require(primitive.content.toIntOrNull() != null) {
+                        "Preset maxTokens must be an integer or null"
+                    }
+                }
+            }
+        }
+        obj["promptSections"]?.let(::decodeSections)
+        val rawCapabilities = obj["capabilities"]
+        if (rawCapabilities != null) {
+            require(rawCapabilities is JsonArray && rawCapabilities.all { it is JsonPrimitive && it.isString } &&
+                rawCapabilities.distinct().size == rawCapabilities.size) { "Invalid specialist capabilities" }
+        } else {
+            require("category" !in obj && "builtinKind" !in obj && "legacyWorkspaceAccess" !in obj) {
+                "Missing specialist capabilities"
+            }
+        }
+        val preset = JsonInstant.decodeFromJsonElement<WorkspaceSubagentPreset>(obj)
+        return (if (rawCapabilities == null) SpecialistPresets.migrateLegacy(preset) else preset).also(::validate)
+    }
+
     fun tryParse(json: String): List<WorkspaceSubagentPreset>? = runCatching { parse(json) }.getOrNull()
         ?.takeIf { presets -> presets.none { it.builtinKind != null } }
 
     /** Only persisted library records and host-owned recycle images use the legacy migration. */
     internal fun parseSnapshot(json: String): WorkspaceSubagentPreset {
-        val record = JsonInstant.parseToJsonElement(json)
-        return parse(JsonArray(listOf(record)).toString()).single()
+        return decodeRecord(JsonInstant.parseToJsonElement(json).jsonObject)
     }
 
     fun encode(presets: List<WorkspaceSubagentPreset>, maximum: Int = MAX_PRESETS): String {
         validateAll(presets, maximum)
-        return JsonInstant.encodeToString(presets)
+        return JsonArray(presets.map { preset ->
+            preset.unsupportedRecord ?: JsonInstant.encodeToJsonElement(WorkspaceSubagentPreset.serializer(), preset)
+        }).toString()
     }
 
     fun sameExecution(a: WorkspaceSubagentPreset, b: WorkspaceSubagentPreset): Boolean =
@@ -440,7 +548,7 @@ fun workspaceSubagentPresetTemplates(): List<WorkspaceSubagentPreset> = listOf(
     WorkspaceSubagentPreset(
         key = "developer", name = "Developer",
         category = SpecialistCategory.ENGINEERING_RESEARCH,
-        capabilities = SpecialistPresets.fullWorkspace,
+        capabilities = emptySet(),
         description = "Implement a clearly scoped change and report the modifications and verification results.",
         systemPrompt = """
             You are an implementation subagent. Implement the delegated task while preserving unrelated changes.
@@ -465,7 +573,7 @@ fun workspaceSubagentPresetTemplates(): List<WorkspaceSubagentPreset> = listOf(
     WorkspaceSubagentPreset(
         key = "tester", name = "Tester",
         category = SpecialistCategory.ENGINEERING_RESEARCH,
-        capabilities = SpecialistPresets.fullWorkspace,
+        capabilities = emptySet(),
         description = "Design and add regression tests; distinguish verified results from environment blockers.",
         systemPrompt = """
             You are a regression testing subagent. Inspect the delegated behavior and existing test conventions.

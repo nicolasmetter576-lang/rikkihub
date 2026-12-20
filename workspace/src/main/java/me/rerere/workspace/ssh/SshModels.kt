@@ -62,7 +62,6 @@ internal fun sshEndpointKey(config: SshEndpointConfig): String =
 data class SshTarget(
     val config: SshEndpointConfig,
     val secret: SshSecret,
-    val isBookMode: Boolean = false,
 )
 
 data class SshDirectoryEntry(
@@ -112,10 +111,6 @@ class SshOperationException(
         SFTP_ERROR,
     }
 }
-
-class RemoteBookUninitializedException(
-    message: String = "Remote book workspace is not initialized (.book/book.json missing)",
-) : IllegalStateException(message)
 
 fun sshHostKeyFingerprint(keyBytes: ByteArray): String {
     val digest = MessageDigest.getInstance("SHA-256").digest(keyBytes)

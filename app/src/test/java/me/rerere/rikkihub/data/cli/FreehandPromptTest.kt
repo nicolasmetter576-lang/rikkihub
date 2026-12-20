@@ -37,6 +37,23 @@ class FreehandPromptTest {
         }
     }
 
+    @Test fun deliveryRecordsEachSendAndRenewsOnlyAfterThePreviousInvocation() = runBlocking {
+        val f = Fixture(restored = true)
+        f.prepare()
+        val order = mutableListOf<String>()
+        f.permit.write("sid", { order += "claim" }) { order += "part" }
+        assertTrue(runCatching { f.permit.nextPart("sid") }.isFailure)
+        assertTrue(f.permit.preInvocation("sid"))
+        assertTrue(runCatching { f.permit.nextPart("different") }.isFailure)
+        f.permit.nextPart("sid")
+        assertFalse(f.permit.canExecute("sid"))
+        f.permit.write("sid", { order += "check" }) { order += "last" }
+        assertEquals(listOf("claim", "part", "check", "last"), order)
+        assertTrue(f.permit.preInvocation("sid"))
+        f.permit.confirm()
+        assertTrue(runCatching { f.permit.nextPart("sid") }.isFailure)
+    }
+
     @Test fun probeCannotSubstituteForNativeSessionStart() = runBlocking {
         val f = Fixture()
         assertFalse(f.permit.receiveProbe("other", "challenge"))

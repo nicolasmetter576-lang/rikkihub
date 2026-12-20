@@ -124,7 +124,9 @@ fun Route.workspaceSubagentPresetRoutes(repository: WorkspaceRepository, setting
     route("/workspaces/{id}/specialists") {
         post {
             val saved = presetApiOperation {
-                val preset = mergeWebSpecialist(readPresetBody(call), null, settingsStore.settingsFlow.value)
+                val preset = createWebSpecialist(readPresetBody(call), settingsStore.settingsFlow.value) { source ->
+                    service.list(requireNotNull(source)).presets.orEmpty()
+                }
                 repository.createSubagentPreset(call.presetWorkspaceId(), preset)
             }
             call.respond(HttpStatusCode.Created, saved)
@@ -240,7 +242,24 @@ internal fun mergeWebSubagentPreset(body: JsonObject, existing: WorkspaceSubagen
     ))
     require(existing == null || next.key == existing.key) { "Preset key is immutable" }
     if (existing == null) WorkspaceSubagentPresets.validate(next) else WorkspaceSubagentPresets.validateEdit(existing, next)
-    return next
+    return if (existing == null) next else next.keepExtensions(existing)
+}
+
+/** Carry opaque fields from the saved source without accepting them as editable fields from clients. */
+internal suspend fun createWebSpecialist(
+    body: JsonObject,
+    settings: Settings,
+    sourcePresets: suspend (String?) -> List<WorkspaceSubagentPreset>,
+): WorkspaceSubagentPreset {
+    val next = mergeWebSpecialist(JsonObject(body - "copyFrom"), null, settings)
+    val raw = body["copyFrom"] ?: return next
+    require(raw is JsonObject) { "Invalid copy source" }
+    requirePresetKeys(raw, setOf("id", "version", "workspaceId"))
+    val id = presetString(raw["id"], "id")
+    val version = presetExpectedVersion(raw["version"])
+    val source = sourcePresets(raw["workspaceId"]?.let { presetString(it, "workspaceId") })
+        .singleOrNull { it.id == id && it.version == version } ?: throw SubagentPresetConflictException()
+    return next.keepExtensions(source)
 }
 
 internal fun mergeWebSpecialist(
@@ -253,10 +272,10 @@ internal fun mergeWebSpecialist(
     val preset = if (current != null && fields.isEmpty()) current else mergeWebSubagentPreset(fields, current)
     val next = WorkspaceSubagentPresets.normalize(preset.copy(
         category = body["category"]?.let { SpecialistCategory.valueOf(presetString(it, "category")) } ?: preset.category,
-        capabilities = body["capabilities"]?.let { raw ->
+        capabilities = WorkspaceSubagentPresets.editedCapabilities(preset, body["capabilities"]?.let { raw ->
             require(raw is JsonArray && raw.distinct().size == raw.size) { "Expected a list of distinct specialist capabilities" }
             raw.mapTo(linkedSetOf()) { SpecialistCapability.valueOf(presetString(it, "capabilities")) }
-        } ?: preset.capabilities,
+        }),
     ))
     if (current == null) WorkspaceSubagentPresets.validate(next) else WorkspaceSubagentPresets.validateEdit(current, next)
     if (next.modelSelection == SubagentPresetModelSelection.FIXED && next.modelId != current?.modelId) {

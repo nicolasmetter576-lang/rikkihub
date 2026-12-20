@@ -82,7 +82,9 @@ class WorkspaceRemoteMigrationInstrumentedTest {
             val migrated = wsDao.getById("ws-local")
             assertNotNull(migrated)
             assertFalse(migrated!!.remoteEnabled)
-            assertTrue(migrated.bookMode)
+            assertEquals("BOOK", migrated.previousMode)
+            assertEquals("normal", migrated.mode.id)
+            assertNull(migrated.linuxRuntimeId)
 
             remoteDao.upsert(
                 WorkspaceRemoteConfigEntity(

@@ -1,8 +1,6 @@
 package me.rerere.rikkihub.web.routes
 
 import kotlinx.coroutines.withContext
-import me.rerere.rikkihub.data.book.history.HistorySource
-import me.rerere.rikkihub.data.book.history.BookHistory
 import androidx.core.net.toUri
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.content.PartData
@@ -158,7 +156,7 @@ fun Route.fileManagerRoutes(
             val body = readWorkspaceSelectionBody(call)
             // 带版本号的保存是用户在网页编辑器里写的：段落锁跟着走
             val result = fileOperation {
-                withContext(BookHistory.sourceElement(HistorySource.Manual)) {
+                run {
                     service.writeText(parseRoot(body.string("root")), body.requireString("path"), body.requireString("content"), body.requireString("revision"))
                 }
             }

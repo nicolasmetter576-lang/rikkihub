@@ -108,9 +108,9 @@ class ChatCompletionsAPI(
         )
         executeWithDeepSeekTitleFallback(
             autoTitleInjected = builtRequest.autoTitleInjected,
-            primary = { generateTextWithBody(providerSetting, params, builtRequest.body) },
+            primary = { generateTextWithBody(providerSetting, params, builtRequest) },
             fallbackWithoutTitle = {
-                generateTextWithBody(providerSetting, params, stripAutoInjectedDeepSeekTitle(builtRequest.body))
+                generateTextWithBody(providerSetting, params, builtRequest.copy(body = stripAutoInjectedDeepSeekTitle(builtRequest.body)))
             },
         )
     }
@@ -118,9 +118,9 @@ class ChatCompletionsAPI(
     private suspend fun generateTextWithBody(
         providerSetting: ProviderSetting.OpenAI,
         params: TextGenerationParams,
-        bodyJsonObject: JsonObject,
+        builtRequest: BuiltChatRequest,
     ): TextGenerationResult {
-        val requestBody = json.streamingJsonObjectBody(bodyJsonObject)
+        val requestBody = json.streamingJsonObjectBody(builtRequest.body)
 
         return credentialPool.executeWithFailover(
             providerId = providerSetting.id.toString(),
@@ -181,6 +181,7 @@ class ChatCompletionsAPI(
                     usage = usage.snapshot,
                     hasCompleteUsage = usage.hasCompleteUsage,
                     conversationTitle = conversationTitle,
+                    preserveIndexedIds = builtRequest.preserveIndexedIds,
                 )
             }
         }
@@ -205,7 +206,7 @@ class ChatCompletionsAPI(
                 candidates = providerSetting.apiKeyCandidates(),
                 strategy = providerSetting.rotationStrategyOrDefault(),
             ) { cred ->
-                streamSingleRequest(providerSetting, params, builtRequest.wireToolNames, requestBody, cred.value, cred.displayLabel)
+                streamSingleRequest(providerSetting, params, builtRequest, requestBody, cred.value, cred.displayLabel)
             }.releaseOnFirstChunk(requestBody)
         }
         return streamWithDeepSeekTitleFallback(
@@ -218,7 +219,7 @@ class ChatCompletionsAPI(
     private fun streamSingleRequest(
         providerSetting: ProviderSetting.OpenAI,
         params: TextGenerationParams,
-        wireToolNames: Set<String>,
+        builtRequest: BuiltChatRequest,
         requestBody: RequestBody,
         apiKey: String,
         credentialLabel: String,
@@ -244,7 +245,8 @@ class ChatCompletionsAPI(
         // “重发/累计快照 vs 真增量”歧义；customBody 删减/重排过的子集以
         // preflight 结果为准，不能只按 params.tools 直传。
         val decoder = ChatCompletionsStreamDecoder(
-            knownToolNames = wireToolNames,
+            knownToolNames = builtRequest.wireToolNames,
+            preserveIndexedIds = builtRequest.preserveIndexedIds,
         )
 
         fun sendChunks(chunks: Iterable<StreamChunk>) {
@@ -340,6 +342,7 @@ class ChatCompletionsAPI(
     private data class BuiltChatRequest(
         val body: JsonObject,
         val wireToolNames: Set<String>,
+        val preserveIndexedIds: Boolean,
         val autoTitleInjected: Boolean = false,
     )
 
@@ -609,6 +612,9 @@ class ChatCompletionsAPI(
         return BuiltChatRequest(
             body = body,
             wireToolNames = wireToolNames,
+            preserveIndexedIds = wireToolNames.any {
+                it in params.coordinationToolNames || it == params.workspaceToolPolicy?.freehandCommandName
+            },
             autoTitleInjected = autoTitleInjected,
         )
     }

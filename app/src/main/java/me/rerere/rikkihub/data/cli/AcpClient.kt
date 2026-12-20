@@ -168,8 +168,11 @@ class AcpClient(
                         beforeOutput?.invoke()
                         revision?.writing()
                         send()
-                    } else prompt.write(params?.str("sessionId")) {
-                        revision?.beforeWrite(checkNotNull(params))
+                    } else prompt.write(params?.str("sessionId"), beforeOutput = {
+                        revision?.beforeWrite(checkNotNull(params), markAttempt = false)
+                        beforeOutput?.invoke()
+                    }) {
+                        revision?.writing()
                         send()
                     }
                 }

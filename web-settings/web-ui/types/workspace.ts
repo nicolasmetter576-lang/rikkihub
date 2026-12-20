@@ -3,16 +3,15 @@ export type { WorkspaceSubagentPreset, SubagentPresetDraft, SubagentPresetsRespo
 export type WorkspaceShellStatus = "DISABLED" | "INSTALLING" | "READY" | "BROKEN";
 
 /** 工作区模式（前端本地值） */
-export type WorkspaceMode = "normal" | "book" | "minimal" | "freehand";
+export type WorkspaceMode = "normal" | "freehand";
 
 /** 服务端统一工作区模式枚举 */
-export type WorkspaceApiMode = "normal" | "book" | "harness_minimal" | "freehand";
+export type WorkspaceApiMode = WorkspaceMode | "book" | "minimal" | "harness_minimal";
 
 export type CodemodeMode = "off" | "hybrid" | "only";
 
 export type CodemodeApprovalPolicy = "follow_tools" | "always" | "never";
 
-export type BookPromptLanguage = "zh" | "en";
 
 export type WorkspaceStorageArea = "FILES" | "LINUX";
 
@@ -27,7 +26,6 @@ export interface WorkspaceModeChangePreflightRequest {
 export interface WorkspaceModeChangePreflightResponse {
   hasActiveModelExecution: boolean;
   hasActiveCliGeneration: boolean;
-  hasBookLocks: boolean;
   requiresConfirmation: boolean;
   reasons: string[];
   currentMode?: WorkspaceApiMode;
@@ -60,7 +58,6 @@ export interface Workspace {
   harnessMinimal?: boolean;
   /** 作品模式：标准工具面 + 作品工具，写作向提示词；不装 Rootfs 也能用 */
   bookMode?: boolean;
-  bookPromptLanguage?: BookPromptLanguage;
   codemodeMode?: CodemodeMode;
   codemodeApproval?: CodemodeApprovalPolicy;
   exposeUpload?: boolean;
@@ -187,7 +184,6 @@ export interface ConversionPreflight {
   nodeModulesDirs: string[];
   freeBytes: number;
   existingLocalFiles: number;
-  bookMode: boolean;
   resumable: boolean;
 }
 

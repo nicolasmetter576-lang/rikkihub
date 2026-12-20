@@ -11,6 +11,7 @@ import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import me.rerere.rikkihub.data.creator.session.CreatorObjectKind
 import me.rerere.rikkihub.data.creator.session.CreatorOperation
@@ -97,7 +98,7 @@ object CreatorCommandDecoder {
             }
             CreatorObjectKind.ASSISTANT -> when (canonical(op.command, listOf("CreateTag", "PatchTag", "DeleteTag", "SetCollaboration"))) {
                 "SetCollaboration" -> SettingsDomainCommand("settings.assistants",
-                    SettingsAction.SetCollaboration(target(op), collaboration(p)))
+                    collaboration(p) { config, fields -> SettingsAction.SetCollaboration(target(op), config, fields) })
                 // Older form of ASSISTANT_TAG commands.
                 "CreateTag", "PatchTag", "DeleteTag" -> settings(CreatorObjectKind.ASSISTANT_TAG, "settings.assistantTags",
                     op.copy(command = canonical(op.command, listOf("CreateTag", "PatchTag", "DeleteTag"))!!.removeSuffix("Tag")), p, TAG_COMMANDS)
@@ -386,19 +387,23 @@ object CreatorCommandDecoder {
         }
     }
 
-    private fun collaboration(raw: JsonObject): CollaborationConfig? {
+    private fun <T> collaboration(raw: JsonObject, build: (CollaborationConfig?, Set<String>?) -> T): T {
         onlyKeys(raw, "config")
-        val value = raw["config"] ?: reject("BAD_INPUT", "Supply config from effectiveCollaboration, or null to inherit")
-        if (value is JsonNull) return null
-        val expected = (strict.encodeToJsonElement(CollaborationConfig.serializer(), CollaborationConfig()) as JsonObject).keys
-        if (value !is JsonObject || value.keys != expected) {
-            reject("BAD_INPUT", "Copy effectiveCollaboration and edit only the desired values. Required keys $expected")
+        val value = raw["config"] ?: reject("BAD_INPUT", "Supply the collaboration fields to change, or null to inherit")
+        if (value is JsonNull) return build(null, null)
+        val supported = strict.encodeToJsonElement(CollaborationConfig.serializer(), CollaborationConfig()).jsonObject.keys
+        if (value !is JsonObject || !supported.containsAll(value.keys)) {
+            reject("BAD_INPUT", "Invalid collaboration fields. Read the current configuration before editing it.")
         }
-        return try {
+        // Old clients echo the old switches and descriptors. They no longer carry editing intent.
+        val fields = value.keys - setOf("mainAware", "activeWake", "autoWake", "peerMessaging", "overrideFields")
+        if (fields.isEmpty()) reject("BAD_INPUT", "Supply at least one current collaboration field")
+        val config = try {
             strict.decodeFromJsonElement(CollaborationConfig.serializer(), value)
         } catch (_: IllegalArgumentException) {
             reject("BAD_INPUT", "Invalid collaboration settings. Read the current configuration before editing it.")
         }
+        return build(config, fields)
     }
 
     private fun conversation(op: CreatorOperation, raw: JsonObject): ConversationManagementCommand {
@@ -406,7 +411,7 @@ object CreatorCommandDecoder {
         val name = canonical(op.command, supported) ?: reject("BAD_COMMAND",
             "CONVERSATION supports: ${CONVERSATION_COMMANDS.keys + listOf("SoftDelete", "Restore")}")
         val command = when (name) {
-            "SetCollaboration" -> ConversationMutationCommand.SetCollaboration(collaboration(raw))
+            "SetCollaboration" -> collaboration(raw) { config, fields -> ConversationMutationCommand.SetCollaboration(config, fields) }
             "SoftDelete", "Delete" -> { onlyKeys(raw); ConversationMutationCommand.SoftDelete }
             "Restore" -> { onlyKeys(raw); ConversationMutationCommand.Restore }
             else -> {

@@ -10,6 +10,8 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.runInterruptible
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import me.rerere.rikkihub.data.ai.tools.SubagentPresetConflictException
 import me.rerere.rikkihub.data.ai.tools.WorkspaceSubagentPreset
@@ -31,10 +33,10 @@ import me.rerere.rikkihub.utils.JsonInstant
 import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.db.dao.WorkspaceDAO
 import me.rerere.rikkihub.data.db.dao.WorkspaceRemoteConfigDAO
-import me.rerere.rikkihub.data.ai.tools.BookPromptLanguage
 import me.rerere.rikkihub.data.db.entity.CodemodeApprovalPolicy
 import me.rerere.rikkihub.data.db.entity.CodemodeMode
 import me.rerere.rikkihub.data.db.entity.WorkspaceEntity
+import me.rerere.rikkihub.data.db.entity.WorkspaceRemoteConfigEntity
 import me.rerere.rikkihub.data.db.entity.WorkspaceMode
 import me.rerere.workspace.RootfsInstallProgress
 import me.rerere.workspace.WorkspaceArchiveResult
@@ -44,14 +46,11 @@ import me.rerere.workspace.WorkspaceFileEntry
 import me.rerere.workspace.WorkspaceFileOperationException
 import me.rerere.workspace.WorkspaceImportNode
 import me.rerere.workspace.WorkspaceImportResult
-import me.rerere.rikkihub.data.book.history.BookHistory
-import me.rerere.rikkihub.data.book.history.BookHistoryStore
 import me.rerere.workspace.WorkspaceFileRevisionConflictException
 import me.rerere.workspace.WorkspaceTextSnapshot
 import me.rerere.workspace.WorkspaceTextWriteGuard
 import java.nio.file.LinkOption
 import java.nio.file.attribute.BasicFileAttributes
-import me.rerere.rikkihub.data.book.history.HistorySource
 import me.rerere.workspace.WorkspaceBindMount
 import me.rerere.workspace.WorkspaceFilesScope
 import me.rerere.workspace.WorkspaceSubprocess
@@ -68,7 +67,6 @@ import me.rerere.workspace.WorkspaceTransferMode
 import me.rerere.workspace.WorkspaceTransferProgress
 import me.rerere.workspace.WorkspaceTransferResult
 import me.rerere.workspace.ssh.SshWorkspaceBackend
-import me.rerere.workspace.ssh.SyncedBookSshBackend
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.InputStream
@@ -83,12 +81,9 @@ class WorkspaceRepository(
     val runtimeGate: WorkspaceRuntimeGate = WorkspaceRuntimeGate(),
     val sessionInvalidation: WorkspaceLegacySessionInvalidation = WorkspaceLegacySessionInvalidation(),
     private val deviceDirectoryService: WorkspaceDeviceDirectoryService? = null,
-    /** Version history of book-mode workspaces: PRoot commands, shells and CLI turns are scanned around. */
-    private val bookHistory: BookHistory? = null,
     private val prepareBuiltinSkillsMount: () -> Unit = {},
     /** Drops data kept for a workspace outside its directory; runs after its sessions are closed and its row is gone. */
     private val onDeleted: suspend (workspaceId: String) -> Unit = {},
-    private val syncedBookBackend: SyncedBookSshBackend? = null,
     private val onBackendTopologyChanged: (WorkspaceEntity) -> Unit = {},
     private val remoteConfigDao: WorkspaceRemoteConfigDAO? = null,
     val runtimeCoordinator: me.rerere.rikkihub.data.workspace.WorkspaceRuntimeCoordinator? = null,
@@ -137,7 +132,7 @@ class WorkspaceRepository(
                     WorkspaceManager.isUsableRootfs(privLinux) ||
                         (privLinux.isDirectory && !privLinux.list().isNullOrEmpty())
                     )
-                val migratedRuntimeId = if (!workspace.bookMode && !privHasContent && rtManager != null) {
+                val migratedRuntimeId = if (!privHasContent && rtManager != null) {
                     me.rerere.rikkihub.data.workspace.WorkspaceRuntimeIds.SHARED
                 } else {
                     null
@@ -232,8 +227,6 @@ class WorkspaceRepository(
                     require(next.id == current.id && next.root == current.root &&
                         next.createdAt == current.createdAt
                     ) { "Workspace identity cannot be changed" }
-                    require(!(next.harnessMinimal && next.bookMode)) { "A harness workspace cannot be a book workspace" }
-                    require(!next.hasConflictingModeFlags) { "Conflicting workspace mode flags" }
                     if (next.codemodeMode != current.codemodeMode) {
                         CodemodeMode.parseStrict(next.codemodeMode)
                     }
@@ -263,11 +256,6 @@ class WorkspaceRepository(
                     if (base.mode != next.mode || base.remoteEnabled != next.remoteEnabled || base.linuxRuntimeId != next.linuxRuntimeId) {
                         check(!hasUnconfirmedFreehandCommand(id)) { "Freehand 命令尚未确认退出，请检查运行环境后再切换。" }
                     }
-                    val wasRemoteBook = base.remoteEnabled && base.bookMode
-                    val isRemoteBook = next.remoteEnabled && next.bookMode
-                    if (wasRemoteBook != isRemoteBook) {
-                        withContext(Dispatchers.IO) { syncedBookBackend?.clearSyncState(base.root) }
-                    }
                 }
                 if (next == null) null else dao.updateInTransaction(id) { latest ->
                     // Fail rather than publish a stale entity if a caller bypassed this repository.
@@ -277,7 +265,7 @@ class WorkspaceRepository(
                     check(merged == next) { "Workspace configuration transform must be deterministic" }
                     merged
                 }?.also { updated ->
-                    if (base != null && (updated.remoteEnabled != base.remoteEnabled || updated.bookMode != base.bookMode)) {
+                    if (base != null && updated.remoteEnabled != base.remoteEnabled) {
                         runCatching { onBackendTopologyChanged(updated) }
                     }
                 }
@@ -300,8 +288,7 @@ class WorkspaceRepository(
                 val (current, next) = pair
                 require(current.id == id && next.id == current.id && next.root == current.root &&
                     next.createdAt == current.createdAt && next.mode == current.mode &&
-                    next.freehand == current.freehand && next.bookMode == current.bookMode &&
-                    next.harnessMinimal == current.harnessMinimal
+                    next.freehand == current.freehand
                 ) { "Workspace identity cannot be changed" }
                 if (next.toolEnablement != current.toolEnablement) WorkspaceToolEnablement.parse(next.toolEnablement)
                 if (next.subagentPresets != current.subagentPresets) WorkspaceSubagentPresets.parse(next.subagentPresets)
@@ -363,13 +350,12 @@ class WorkspaceRepository(
     suspend fun create(
         name: String,
         mode: WorkspaceMode = WorkspaceMode.NORMAL,
-        bookPromptLanguage: BookPromptLanguage = BookPromptLanguage.ZH,
         remoteEnabled: Boolean = false,
         codemodeMode: CodemodeMode = CodemodeMode.OFF,
         codemodeApproval: CodemodeApprovalPolicy = CodemodeApprovalPolicy.FOLLOW_TOOLS,
         linuxRuntimeIdOverride: String? = UNSPECIFIED_RUNTIME_OVERRIDE,
     ): WorkspaceEntity {
-        val exposeSharedFiles = mode != WorkspaceMode.HARNESS_MINIMAL && mode != WorkspaceMode.FREEHAND
+        val exposeSharedFiles = mode != WorkspaceMode.FREEHAND
         val id = Uuid.random().toString()
         val now = System.currentTimeMillis()
         val finalName = name.trim().ifBlank { "Workspace" }
@@ -379,7 +365,7 @@ class WorkspaceRepository(
         val rtManager = runtimeManagerProvider?.invoke()
         val buildAndInsert: suspend () -> WorkspaceEntity = {
             val resolvedRuntimeId: String? = when {
-                remoteEnabled || mode == WorkspaceMode.BOOK -> null
+                remoteEnabled -> null
                 linuxRuntimeIdOverride != UNSPECIFIED_RUNTIME_OVERRIDE -> linuxRuntimeIdOverride
                 rtManager != null -> me.rerere.rikkihub.data.workspace.WorkspaceRuntimeIds.SHARED
                 else -> null
@@ -413,7 +399,6 @@ class WorkspaceRepository(
                 exposeToolOutputs = mode != WorkspaceMode.FREEHAND,
                 // 新工作区默认关闭子代理工具（可在「工具启用」里打开）；已有工作区不受影响
                 toolEnablement = WorkspaceToolEnablement.validatedJson(mapOf(BuiltinToolIds.SUBAGENT to false)),
-                bookPromptLanguage = bookPromptLanguage.id,
                 remoteEnabled = remoteEnabled,
                 codemodeMode = codemodeMode.id,
                 codemodeApproval = codemodeApproval.id,
@@ -453,12 +438,6 @@ class WorkspaceRepository(
     suspend fun setMode(id: String, mode: WorkspaceMode): Boolean =
         applyConfigPatch(id) { it.withMode(mode) } != null
 
-    /** 关闭作品模式时不改变其他模式。 */
-    suspend fun setBookMode(id: String, enabled: Boolean): Boolean =
-        applyConfigPatch(id) {
-            if (enabled) it.withMode(WorkspaceMode.BOOK) else it.copy(bookMode = false)
-        } != null
-
     suspend fun setCodemodeMode(id: String, mode: CodemodeMode): Boolean =
         applyConfigPatch(id) { it.copy(codemodeMode = mode.id) } != null
 
@@ -470,7 +449,6 @@ class WorkspaceRepository(
             val nextShellStatus = if (enabled) ws.shellStatus else projectLocalShellStatus(ws)
             ws.copy(remoteEnabled = enabled, shellStatus = nextShellStatus)
         }?.also { ws ->
-            if (!enabled) withContext(Dispatchers.IO) { syncedBookBackend?.clearSyncState(ws.root) }
             if (enabled) clearSharedCliWorkspaceIfMatches(id)
         } != null
 
@@ -498,7 +476,6 @@ class WorkspaceRepository(
                 sessionInvalidation.closeWorkspace(current.id, current.root, affectedStableIds = null)
                 withContext(Dispatchers.IO) {
                     applyRemoteChange(current)
-                    syncedBookBackend?.clearSyncState(current.root)
                 }
                 val reprojectedShell = if (enabled) current.shellStatus else withContext(Dispatchers.IO) {
                     projectLocalShellStatus(current)
@@ -534,10 +511,6 @@ class WorkspaceRepository(
         }
     }
 
-    suspend fun setBookPromptLanguage(id: String, language: BookPromptLanguage): Boolean =
-        applyConfigPatch(id) { it.copy(bookPromptLanguage = language.id) } != null
-
-    /** 在 FILES 根目录上做一次文件操作（作品数据层用）；远程作品模式自动包裹写穿双向同步。 */
     suspend fun <T> withFilesRoot(id: String, block: suspend (File) -> T): T = runtimeGate.withOperation(
         workspaceId = id,
         kind = WorkspaceOperationKind.FILE_OPERATION,
@@ -546,13 +519,7 @@ class WorkspaceRepository(
         validate = { dao.getById(id) != null },
     ) {
         val workspace = requireWorkspace(id)
-        if (workspace.remoteEnabled && workspace.bookMode && syncedBookBackend != null) {
-            syncedBookBackend.withWriteThrough(workspace.root, requireManifest = false) { filesDir ->
-                block(filesDir)
-            }
-        } else {
-            withContext(Dispatchers.IO) { block(manager.filesDir(workspace.root)) }
-        }
+        withContext(Dispatchers.IO) { block(manager.filesDir(workspace.root)) }
     }
 
     suspend fun setExposedMount(id: String, target: String, exposed: Boolean): Boolean {
@@ -623,7 +590,7 @@ class WorkspaceRepository(
                 ?: throw NoSuchElementException("Subagent preset not found: $presetId")
             checkSubagentPresetVersion(old, expectedVersion)
             if (old.libraryPresetId != null) throw SubagentPresetConflictException("Edit shared presets through the preset library")
-            val normalized = WorkspaceSubagentPresets.normalize(edit(old))
+            val normalized = WorkspaceSubagentPresets.normalize(edit(old).keepExtensions(old))
             WorkspaceSubagentPresets.validateEdit(old, normalized)
             val updated = normalized.copy(
                 sortOrder = old.sortOrder,
@@ -804,7 +771,7 @@ class WorkspaceRepository(
     suspend fun setToolApproval(id: String, toolName: String, needsApproval: Boolean): Boolean {
         require(toolName in WorkspaceToolDefaultApprovals) { "Unknown workspace tool id: $toolName" }
         return applyConfigPatch(id) {
-            it.copy(toolApprovals = JsonInstant.encodeToString(it.toolApprovalOverrides() + (toolName to needsApproval)))
+            it.copy(toolApprovals = WorkspaceToolEnablement.mergedJson(it.toolApprovals, mapOf(toolName to needsApproval)))
         } != null
     }
 
@@ -815,8 +782,9 @@ class WorkspaceRepository(
 
     /** 用户明确修复/重置才允许全量替换；发布仍经过同一个运行准入 gate。 */
     suspend fun replaceToolEnablement(id: String, overrides: Map<String, Boolean>): Boolean {
-        val json = WorkspaceToolEnablement.validatedJson(overrides)
-        return applyConfigPatch(id) { it.copy(toolEnablement = json) } != null
+        return applyConfigPatch(id) {
+            it.copy(toolEnablement = WorkspaceToolEnablement.validatedJson(overrides, it.toolEnablement))
+        } != null
     }
 
     suspend fun installRootfs(
@@ -969,8 +937,11 @@ class WorkspaceRepository(
         if (!attrs.isRegularFile) throw EditorSourceChanged()
         val changed = runCatching { Files.getAttribute(path, "unix:ctime", LinkOption.NOFOLLOW_LINKS) }.getOrNull()
         val stamp = listOf(attrs.fileKey() ?: editorProcess, attrs.creationTime(), attrs.lastModifiedTime(), changed)
-        return BookHistoryStore.sha256(stamp.toString().encodeToByteArray())
+        return sourceDigest(stamp.toString().encodeToByteArray())
     }
+
+    private fun sourceDigest(bytes: ByteArray) =
+        java.security.MessageDigest.getInstance("SHA-256").digest(bytes).toHexString()
 
     private suspend fun <T> previewAccess(
         id: String, path: String, filesScope: String?,
@@ -988,12 +959,11 @@ class WorkspaceRepository(
             val mounts = agentMounts(workspace, filesScope)
             val remote = if (workspace.remoteEnabled) remoteConfigDao?.getByWorkspaceId(id) ?: throw EditorSourceChanged() else null
             val location = listOf(
-                restoreGeneration(), id, workspace.root, workspace.createdAt, workspace.bookMode, workspace.linuxRuntimeId,
+                restoreGeneration(), id, workspace.root, workspace.createdAt, (workspace.previousMode == "BOOK"), workspace.linuxRuntimeId,
                 path, filesScope, remote?.host, remote?.port, remote?.username, remote?.remotePath, remote?.trustedFingerprint,
                 remote?.updatedAt, if (remote == null) null else editorProcess,
             ).joinToString("\u0000")
-            // The synchronized book backend may serve its offline mirror. A pin needs a live source.
-            val reader = if (remote != null && workspace.bookMode) checkNotNull(directSsh) else manager
+            val reader = manager
             read(reader, workspace.root, mounts) {
                 val target = if (remote == null) {
                     val file = manager.resolveRootfsFile(workspace.root, path, mounts) ?: throw EditorSourceChanged()
@@ -1003,7 +973,7 @@ class WorkspaceRepository(
                     if (!stat.isFile) throw EditorSourceChanged()
                     listOf(stat.path, stat.sizeBytes, stat.updatedAt)
                 }
-                BookHistoryStore.sha256((location + target).encodeToByteArray())
+                sourceDigest((location + target).encodeToByteArray())
             }
         }
     }
@@ -1016,9 +986,9 @@ class WorkspaceRepository(
     ): Pair<ByteArray, String> = previewAccess(id, path, filesScope) { backend, root, mounts, source ->
         val before = source()
         if (expectedSource != null && expectedSource.substringBefore(':') != before) throw EditorSourceChanged()
-        val bytes = backend.openRootfsFileBounded(root, path, 8L * 1024 * 1024, mounts).use { it.readBytes() }
+        val bytes = backend.readRootfsFileBounded(root, path, 8L * 1024 * 1024, mounts) { it.readBytes() }
         // An SFTP replacement may have the same size and whole-second timestamp as the displayed file.
-        val identity = "$before:${BookHistoryStore.sha256(bytes)}"
+        val identity = "$before:${sourceDigest(bytes)}"
         if (before != source() || expectedSource != null && identity != expectedSource) throw EditorSourceChanged()
         bytes to identity
     }
@@ -1030,7 +1000,7 @@ class WorkspaceRepository(
     /** Editor reads and commits must identify the same backend *after* admission. Never ensure a missing root. */
     internal inner class EditorFile(val id: String, val area: WorkspaceStorageArea, val path: String) {
         private suspend fun <T> access(
-            block: (workspace: WorkspaceEntity, book: BookHistoryStore?, source: () -> String) -> T,
+            block: (workspace: WorkspaceEntity, source: () -> String, remote: WorkspaceRemoteConfigEntity?) -> T,
         ): T = runtimeGate.withOperation(
             workspaceId = id,
             kind = WorkspaceOperationKind.FILE_OPERATION,
@@ -1048,37 +1018,32 @@ class WorkspaceRepository(
                     WorkspaceStorageArea.FILES -> manager.filesDir(workspace.root)
                     WorkspaceStorageArea.LINUX -> checkNotNull(localWorkspaceManager).linuxDir(workspace.root)
                 }.canonicalFile
-                val book = if (workspace.bookMode && area == WorkspaceStorageArea.FILES) {
-                    val history = checkNotNull(bookHistory)
-                    history.ensureBookRegistered(id, root)
-                    history.editorStore(id, root)
-                } else null
-                val session = if (remote == null) null else editorProcess
+                val session = if (remote == null) null else "ssh"
                 val location = listOf(
                     restoreGeneration(), id, workspace.createdAt, workspace.root, root.path,
-                    workspace.bookMode, area.name, path, remote?.host, remote?.port, remote?.username,
+                    (workspace.previousMode == "BOOK"), area.name, path, remote?.host, remote?.port, remote?.username,
                     remote?.remotePath, remote?.trustedFingerprint, remote?.updatedAt, session,
                 ).joinToString("\u0000")
                 fun source(): String {
                     val file = File(root, path).canonicalFile
                     if (remote == null && !file.toPath().startsWith(root.toPath())) throw EditorSourceChanged()
-                    val actual = if (remote == null) file.relativeTo(root).invariantSeparatorsPath else path
                     val stamp = if (remote == null) fileStamp(file) else null
-                    val branch = if (book != null && bookHistory!!.isBranchPath(actual)) book.branchByPath(actual) else null
-                    val digest = BookHistoryStore.sha256(
-                        listOf(location, file.path, branch?.id, branch?.chapterKey).joinToString("\u0000").encodeToByteArray(),
+                    val digest = sourceDigest(
+                        listOf(location, file.path, null, null).joinToString("\u0000").encodeToByteArray(),
                     )
-                    val token = if (stamp == null) digest else "$digest/$stamp"
-                    val key = book?.keyOf(actual)
-                    return if (key == null) token else "$token:$key"
+                    return if (stamp == null) digest else "$digest/$stamp"
                 }
-                withLinuxAreaGuard(workspace, area, requireReady = false) { block(workspace, book, ::source) }
+                withLinuxAreaGuard(workspace, area, requireReady = false) { block(workspace, ::source, remote) }
             }
         }
 
-        // A first scan can register a chapter while it is open. Never replace a key we already knew.
         private fun matchesSource(expected: String, current: String) =
-            current == expected || current.substringBefore(':') == expected
+            current == expected.substringBefore(':')
+
+        suspend fun reviewEndpoint(expected: String): String? = access { _, source, remote ->
+            if (!matchesSource(expected, source())) throw EditorSourceChanged()
+            remote?.let { "${it.username}@${it.host}:${it.port} · ${it.remotePath}" }
+        }
 
         suspend fun sameTarget(otherArea: WorkspaceStorageArea, otherPath: String): Boolean = access { workspace, _, _ ->
             if (workspace.remoteEnabled) {
@@ -1092,7 +1057,7 @@ class WorkspaceRepository(
             }
         }
 
-        suspend fun read(expected: String?, cleanRevision: String? = null): Pair<WorkspaceTextSnapshot, String> = access { workspace, _, source ->
+        suspend fun read(expected: String?, cleanRevision: String? = null): Pair<WorkspaceTextSnapshot, String> = access { workspace, source, _ ->
             val before = source()
             val changed = expected != null && !matchesSource(expected, before)
             if (expected != null && changed) {
@@ -1100,16 +1065,14 @@ class WorkspaceRepository(
                     expected.substringAfter(':', "") != before.substringAfter(':', "")
                 ) throw EditorSourceChanged()
             }
-            val snapshot = if (expected != null && workspace.remoteEnabled && workspace.bookMode) {
-                checkNotNull(directSsh).readTextSnapshot(workspace.root, path, area)
-            } else manager.readTextSnapshot(workspace.root, path, area)
+            val snapshot = manager.readTextSnapshot(workspace.root, path, area)
             val after = source()
             if (!matchesSource(before, after) && (expected != null || !workspace.remoteEnabled)) throw EditorSourceChanged()
             if (changed && snapshot.revision == cleanRevision) throw EditorSourceChanged()
             snapshot to after
         }
 
-        suspend fun poll(revision: String, expected: String?): WorkspaceTextSnapshot? = access { workspace, _, source ->
+        suspend fun poll(revision: String, expected: String?): WorkspaceTextSnapshot? = access { workspace, source, _ ->
             if (expected == null || !matchesSource(expected, source())) throw EditorSourceChanged()
             manager.checkFileChanged(workspace.root, path, revision, area)
         }
@@ -1117,47 +1080,38 @@ class WorkspaceRepository(
         suspend fun write(
             text: String, revision: String, expected: String?, reply: ReplyEdit?,
         ): Pair<String, String> {
-            val writer = if (reply == null) HistorySource.Manual else HistorySource.Replace
-            return withContext(BookHistory.sourceElement(writer)) {
-                access { workspace, book, source ->
-                    if (expected == null || !matchesSource(expected, source())) throw EditorSourceChanged()
-                    val root = manager.filesDir(workspace.root).canonicalFile
-                    var committed: String = expected
-                    var replacing = false
-                    val guard = WorkspaceTextWriteGuard(
-                        validate = {
-                            if (reply?.valid?.invoke() == false) throw WorkspaceFileRevisionConflictException()
-                            if (book != null && bookHistory!!.editorStore(id, root) !== book) throw EditorSourceChanged()
-                            if (!matchesSource(expected, source())) throw EditorSourceChanged()
-                        },
-                        beforeWrite = { file, original, replacement ->
-                            if (book != null && reply != null) {
-                                book.checkpointReply(checkNotNull(file), original, replacement, reply.range)
-                            }
-                            replacing = true
-                        },
-                        written = { committed = source() },
-                    )
-                    val result = try {
-                        writeEditorText(workspace, area, path, text, revision, guard).revision
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (failure: Exception) {
-                        if (!workspace.remoteEnabled || !replacing || failure is WorkspaceFileRevisionConflictException ||
-                            failure is me.rerere.workspace.WorkspaceLockedException || failure is EditorSourceChanged
-                        ) throw failure
-                        // A disconnected upload may already be installed. Read the PC, never the cached mirror.
-                        val disk = runCatching {
-                            if (workspace.bookMode) checkNotNull(directSsh).readTextSnapshot(workspace.root, path, area)
-                            else manager.readTextSnapshot(workspace.root, path, area)
-                        }.getOrElse { throw UnconfirmedEditorWrite() }
-                        if (disk.revision == revision) throw failure
-                        if (disk.content != text) throw WorkspaceFileRevisionConflictException()
-                        committed = source()
-                        disk.revision
-                    }
-                    result to committed
+            return access { workspace, source, _ ->
+                if (expected == null || !matchesSource(expected, source())) throw EditorSourceChanged()
+                var committed: String = expected
+                var replacing = false
+                val guard = WorkspaceTextWriteGuard(
+                    validate = {
+                        if (reply?.valid?.invoke() == false) throw WorkspaceFileRevisionConflictException()
+                        if (!matchesSource(expected, source())) throw EditorSourceChanged()
+                    },
+                    beforeWrite = { _, _, _ ->
+                        replacing = true
+                    },
+                    written = { committed = source() },
+                )
+                val result = try {
+                    writeEditorText(workspace, area, path, text, revision, guard).revision
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    if (!workspace.remoteEnabled || !replacing || failure is WorkspaceFileRevisionConflictException ||
+                        failure is me.rerere.workspace.WorkspaceLockedException || failure is EditorSourceChanged
+                    ) throw failure
+                    // A disconnected upload may already be installed. Read the PC, never the cached mirror.
+                    val disk = runCatching {
+                        manager.readTextSnapshot(workspace.root, path, area)
+                    }.getOrElse { throw UnconfirmedEditorWrite() }
+                    if (disk.revision == revision) throw failure
+                    if (disk.content != text) throw WorkspaceFileRevisionConflictException()
+                    committed = source()
+                    disk.revision
                 }
+                result to committed
             }
         }
     }
@@ -1208,11 +1162,11 @@ class WorkspaceRepository(
             val root = manager.filesDir(workspace.root).canonicalFile
             if (directory.isNotEmpty()) requireNoteDestination(root, directory)
             manager.listFiles(workspace.root, directory, WorkspaceStorageArea.FILES).filter { entry ->
-                !entry.name.equals(".book", ignoreCase = true) && !Files.isSymbolicLink(File(root, entry.path).toPath())
+                !Files.isSymbolicLink(File(root, entry.path).toPath())
             }
         }
 
-    /** A note can only target a regular FILES path outside the book's private metadata. */
+    /** A note can only target a regular FILES path. */
     suspend fun appendNoteToFile(id: String, path: String, content: String, create: Boolean): WorkspaceFileEntry =
         runtimeGate.withOperation(
             workspaceId = id,
@@ -1221,7 +1175,7 @@ class WorkspaceRepository(
             waitIfSealed = true,
             validate = { dao.getById(id) != null },
         ) {
-            withContext(Dispatchers.IO + BookHistory.sourceElement(HistorySource.Manual)) {
+            withContext(Dispatchers.IO) {
                 val workspace = requireWorkspace(id)
                 val root = manager.filesDir(workspace.root).canonicalFile
                 requireNoteDestination(root, path)
@@ -1235,7 +1189,6 @@ class WorkspaceRepository(
                     ).entry
                 }
 
-                if (workspace.bookMode) bookHistory?.ensureBookRegistered(id, root)
                 write()
             }
         }
@@ -1243,7 +1196,7 @@ class WorkspaceRepository(
     private fun requireNoteDestination(root: File, path: String) {
         val target = File(root, path)
         if (path != path.trim() || '\\' in path || '\u0000' in path ||
-            path.split('/').any { it.isEmpty() || it == "." || it == ".." || it.equals(".book", ignoreCase = true) } ||
+            path.split('/').any { it.isEmpty() || it == "." || it == ".." } ||
             target.canonicalFile != target
         ) {
             throw WorkspaceFileOperationException(WorkspaceFileOperationException.INVALID_PATH, "Invalid note destination")
@@ -1472,8 +1425,10 @@ class WorkspaceRepository(
         offset: Int,
         maxWindowChars: Int,
         filesScope: String?,
+        digest: java.security.MessageDigest? = null,
     ): WorkspaceTextWindow = readRootfsBounded(id, path, maxBytes, filesScope) { input ->
-        val reader = input.bufferedReader(Charsets.UTF_8)
+        val source = if (digest == null) input else java.security.DigestInputStream(input, digest)
+        val reader = source.bufferedReader(Charsets.UTF_8)
         // Keep one character on either side to align both ends of the page to code points.
         val startOffset = (offset - 1).coerceAtLeast(0)
         val windowLimit = maxWindowChars + 2
@@ -1492,7 +1447,7 @@ class WorkspaceRepository(
         WorkspaceTextWindow(startOffset.coerceAtMost(totalChars), window.toString(), totalChars)
     }
 
-    private suspend fun <T> readRootfsBounded(
+    internal suspend fun <T> readRootfsBounded(
         id: String,
         path: String,
         maxBytes: Long,
@@ -1500,7 +1455,7 @@ class WorkspaceRepository(
         read: (InputStream) -> T,
     ): T = withContext(Dispatchers.IO) {
         val workspace = requireWorkspace(id)
-        manager.openRootfsFileBounded(workspace.root, path, maxBytes, agentMounts(workspace, filesScope)).use(read)
+        manager.readRootfsFileBounded(workspace.root, path, maxBytes, agentMounts(workspace, filesScope), read)
     }
 
     data class RootfsPreviewResult(
@@ -1557,7 +1512,7 @@ class WorkspaceRepository(
                     )
                 }
                 val bytes = try {
-                    manager.openRootfsFileBounded(workspace.root, targetPath, maxBytes, mounts).use { it.readBytes() }
+                    manager.readRootfsFileBounded(workspace.root, targetPath, maxBytes, mounts) { it.readBytes() }
                 } catch (_: me.rerere.workspace.WorkspaceFileReadLimitExceededException) {
                     return@withContext RootfsPreviewResult(
                         resolvedPath = targetPath,
@@ -1798,7 +1753,6 @@ class WorkspaceRepository(
         timeoutMillis: Long = WorkspaceManager.DEFAULT_COMMAND_TIMEOUT_MS,
         stdin: ByteArray? = null,
         filesScope: String? = null,
-        onBookLocks: (List<me.rerere.rikkihub.data.book.history.LockReport>) -> Unit = {},
     ): WorkspaceCommandResult {
         if (id == me.rerere.rikkihub.data.workspace.WorkspaceRuntimeIds.SHARED_CLI_HOST_ID) {
             val rt = runtimeManagerProvider?.invoke() ?: error("Shared runtime manager is not configured")
@@ -1808,23 +1762,12 @@ class WorkspaceRepository(
         }
         val workspace = dao.getById(id) ?: error("Workspace not found: $id")
         val mounts = agentMounts(workspace, filesScope)
-        val preWalkValidate: ((me.rerere.workspace.ssh.SshTarget) -> Unit)? = if (workspace.remoteEnabled && workspace.bookMode) {
-            { actualTarget ->
-                me.rerere.workspace.ssh.SshRemotePaths.resolveRemoteCommandCwd(
-                    actualTarget.config.remotePath,
-                    cwd,
-                    filesScope,
-                )
-            }
-        } else {
-            null
-        }
         val lease = if (!workspace.remoteEnabled) {
             runtimeCoordinator?.acquireLease(runtimeKeyOf(workspace))
         } else null
         // runInterruptible 让协程取消转化为线程中断，从而打断阻塞的 Process.waitFor 并杀掉进程
         return try {
-            watchingBook(id, onBookLocks, preWalkValidate = preWalkValidate) { runInterruptible(Dispatchers.IO) {
+            runInterruptible(Dispatchers.IO) {
                 manager.ensureWorkspace(workspace.root)
                 manager.executeCommand(
                     root = workspace.root,
@@ -1835,7 +1778,7 @@ class WorkspaceRepository(
                     mounts = mounts,
                     shellCompatibilityMode = workspace.shellCompatibilityMode,
                 )
-            } }
+            }
         } finally {
             lease?.close()
         }
@@ -1898,34 +1841,6 @@ class WorkspaceRepository(
                 }
             } finally {
                 lease?.close()
-            }
-        }
-    }
-
-    /**
-     * Runs [block] (a PRoot command or CLI turn) with the book's version history scanned before and after; locked
-     * content the turn changed is put back and reported to [onLocks].
-     *
-     * A remote book is pulled first and scanned as outside edits, so the PC's own edits are not taken for the turn's;
-     * it is pulled again before the closing scan, so what the turn changed on the PC is counted on the turn.
-     */
-    suspend fun <T> watchingBook(
-        id: String,
-        onLocks: (List<me.rerere.rikkihub.data.book.history.LockReport>) -> Unit = {},
-        preWalkValidate: ((me.rerere.workspace.ssh.SshTarget) -> Unit)? = null,
-        block: suspend () -> T,
-    ): T {
-        val history = bookHistory ?: return block()
-        val workspace = dao.getById(id)
-        if (workspace == null || !workspace.remoteEnabled || !workspace.bookMode || syncedBookBackend == null) {
-            return history.watching(id, onLocks, block)
-        }
-        if (syncedBookBackend.pull(workspace.root, preWalkValidate = preWalkValidate)) history.scan(id)
-        return history.watching(id, onLocks) {
-            try {
-                block()
-            } finally {
-                withContext(NonCancellable) { runCatching { syncedBookBackend.pull(workspace.root) } }
             }
         }
     }
@@ -2027,7 +1942,6 @@ class WorkspaceRepository(
             val workspace = requireWorkspace(workspaceId)
             val mounts = agentMounts(workspace, filesScope)
             val lease = if (!workspace.remoteEnabled) runtimeCoordinator?.acquireLease(runtimeKeyOf(workspace)) else null
-            bookHistory?.scan(workspaceId)
             val rawPty = try {
                 manager.openShell(
                     workspace.root,
@@ -2043,7 +1957,6 @@ class WorkspaceRepository(
             val pty = if (lease != null) LeasedWorkspacePty(rawPty, lease) else rawPty
             try {
                 onCreated?.invoke(pty)
-                bookHistory?.scanAfter(workspaceId) { pty.awaitExit() }
                 pty
             } catch (t: Throwable) {
                 if (onCreated == null) {
@@ -2054,6 +1967,7 @@ class WorkspaceRepository(
         }
 
     /** Starts a long-lived program on plain pipes inside the workspace rootfs ([filesScope]: confined like model shells). */
+    private val freehandCommands = java.util.concurrent.ConcurrentHashMap<String, Mutex>()
     private val freehandProcesses = java.util.concurrent.ConcurrentHashMap<String, WorkspaceSubprocess>()
     private val unknownRemoteCommands = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     private val unconfirmedAgyCommands = java.util.concurrent.ConcurrentHashMap<Uuid, Set<String>>()
@@ -2073,6 +1987,24 @@ class WorkspaceRepository(
 
     internal suspend fun freehandMounts(workspace: WorkspaceEntity, filesScope: String?) =
         agentMounts(workspace, filesScope).copy(exposedTargets = emptySet())
+
+    internal suspend fun freehandCommandAvailable(
+        workspace: WorkspaceEntity, cwd: String?, filesScope: String?,
+    ): Boolean = withContext(Dispatchers.IO) {
+        if (!workspace.shellReady) return@withContext false
+        try {
+            if (workspace.remoteEnabled) {
+                filesScope == null && directSsh != null && remoteSubagentTarget(workspace.id) != null
+            } else {
+                freehandBash(workspace, WorkspaceFilesScope.normalize(cwd))
+                true
+            }
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (_: Exception) {
+            false
+        }
+    }
 
     internal suspend fun freehandBash(workspace: WorkspaceEntity, cwd: String?): String {
         check(workspace.shellReady && rootfsReady(workspace.id)) { "请先为工作区安装并启用 Linux。" }
@@ -2096,44 +2028,46 @@ class WorkspaceRepository(
         command: String,
         consume: suspend (WorkspaceSubprocess) -> T,
     ): T = withContext(Dispatchers.IO) {
-        val live = requireWorkspace(workspace.id)
-        check(live.mode == WorkspaceMode.FREEHAND && live.remoteEnabled == (remote != null) &&
-            live.root == workspace.root && live.linuxRuntimeId == workspace.linuxRuntimeId &&
-            live.toolApprovals == workspace.toolApprovals && live.toolEnablement == workspace.toolEnablement &&
-            freehandMounts(live, mounts.filesScope) == mounts) { "工作区或授权已变更，请重新发起命令。" }
-        val lease = if (remote == null) runtimeCoordinator?.acquireLease(runtimeKeyOf(live)) else null
-        var process: WorkspaceSubprocess? = null
-        try {
-            currentCoroutineContext().ensureActive()
-            val proc = if (remote != null) remote.start(command) else {
-                val bash = freehandBash(live, cwd)
-                val mountPoint = File(checkNotNull(localLinuxDir(live.id)), ".freehand")
-                check(!Files.isSymbolicLink(mountPoint.toPath()) && (mountPoint.isDirectory || mountPoint.mkdir()))
-                check(!Files.isSymbolicLink(exchange.toPath()))
-                val canonicalExchange = exchange.canonicalFile
-                manager.openSubprocess(live.root, WorkspaceSubprocessRequest(
-                    command = listOf(bash, "-c", command),
-                    cwd = cwd?.let(WorkspaceFilesScope::guestPath) ?: "/workspace",
-                    env = mapOf("FREEHAND_DIR" to "/.freehand"),
-                    mounts = mounts,
-                    shellCompatibilityMode = live.shellCompatibilityMode,
-                    extraBinds = listOf(WorkspaceBindMount(canonicalExchange, "/.freehand", required = true)),
-                ))
-            }
-            process = proc
-            freehandProcesses[live.id] = proc
-            runCatching { proc.stdin.close() }
-            consume(proc)
-        } finally {
-            // Keep the gate operation and runtime lease until the actual waiter confirms exit.
-            withContext(NonCancellable) {
-                process?.let { proc ->
-                    proc.close()
-                    val code = proc.awaitExit()
-                    if (remote != null && code < 0) unknownRemoteCommands.add("${live.id}/$execution")
-                    freehandProcesses.remove(live.id, proc)
+        freehandCommands.getOrPut(workspace.id) { Mutex() }.withLock {
+            val live = requireWorkspace(workspace.id)
+            check(live.mode == WorkspaceMode.FREEHAND && live.remoteEnabled == (remote != null) &&
+                live.root == workspace.root && live.linuxRuntimeId == workspace.linuxRuntimeId &&
+                live.toolApprovals == workspace.toolApprovals && live.toolEnablement == workspace.toolEnablement &&
+                freehandMounts(live, mounts.filesScope) == mounts) { "工作区或授权已变更，请重新发起命令。" }
+            val lease = if (remote == null) runtimeCoordinator?.acquireLease(runtimeKeyOf(live)) else null
+            var process: WorkspaceSubprocess? = null
+            try {
+                currentCoroutineContext().ensureActive()
+                val proc = if (remote != null) remote.start(command) else {
+                    val bash = freehandBash(live, cwd)
+                    val mountPoint = File(checkNotNull(localLinuxDir(live.id)), ".freehand")
+                    check(!Files.isSymbolicLink(mountPoint.toPath()) && (mountPoint.isDirectory || mountPoint.mkdir()))
+                    check(!Files.isSymbolicLink(exchange.toPath()))
+                    val canonicalExchange = exchange.canonicalFile
+                    manager.openSubprocess(live.root, WorkspaceSubprocessRequest(
+                        command = listOf(bash, "-c", command),
+                        cwd = cwd?.let(WorkspaceFilesScope::guestPath) ?: "/workspace",
+                        env = mapOf("FREEHAND_DIR" to "/.freehand"),
+                        mounts = mounts,
+                        shellCompatibilityMode = live.shellCompatibilityMode,
+                        extraBinds = listOf(WorkspaceBindMount(canonicalExchange, "/.freehand", required = true)),
+                    ))
                 }
-                lease?.close()
+                process = proc
+                freehandProcesses[live.id] = proc
+                runCatching { proc.stdin.close() }
+                consume(proc)
+            } finally {
+                // Keep the gate operation and runtime lease until the actual waiter confirms exit.
+                withContext(NonCancellable) {
+                    process?.let { proc ->
+                        proc.close()
+                        val code = proc.awaitExit()
+                        if (remote != null && code < 0) unknownRemoteCommands.add("${live.id}/$execution")
+                        freehandProcesses.remove(live.id, proc)
+                    }
+                    lease?.close()
+                }
             }
         }
     }

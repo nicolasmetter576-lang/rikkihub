@@ -40,7 +40,7 @@ import kotlin.uuid.Uuid
 internal fun Settings.cliReferenceCount(provider: AntigravityCli): Int {
     val ids = provider.models.mapTo(hashSetOf()) { it.id }
     return listOf(chatModelId, fastModelId, titleModelId, translateModeId, translateVisionModelId, ocrModelId,
-        book.modelId, compression.modelId, memoryDream.modelId, promptPolish.modelId, qubagu.refineModelId,
+        compression.modelId, memoryDream.modelId, promptPolish.modelId, qubagu.refineModelId,
         zaizao.modelId, tuiqiao.defaultModelId).count { it in ids } +
         tuiqiao.roles.count { it.modelId in ids } +
         assistiveBall.quickInstructions.count { it.modelId?.let(Uuid::parseOrNull) in ids } +

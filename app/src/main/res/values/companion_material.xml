@@ -2,7 +2,6 @@
 <resources>
     <string name="material_unsupported">Unsupported file. Choose a picture, text, PDF, DOCX, PPTX or EPUB.</string>
     <string name="material_empty">This file is empty.</string>
-    <string name="material_document_limit">Each document must be 20 MB or smaller.</string>
     <string name="material_missing">File unavailable. Check access and select it again.</string>
     <string name="material_no_text">No readable text found. Paste the text or send an image.</string>
     <string name="material_discard_title">Discard this draft?</string>
@@ -14,4 +13,9 @@
     <string name="material_change_to">Use %1$s</string>
     <string name="material_finish_first">Send or remove the companion attachments before editing a message.</string>
     <string name="material_saving">Saving the edited image. Send it once it is ready.</string>
+    <string name="material_reselect">Choose again</string>
+    <string name="material_remove">Remove</string>
+    <string name="material_send_valid">Send valid items only</string>
+    <string name="material_add_count">Add (%1$d)</string>
+    <string name="material_reading_part">Reading part %1$d</string>
 </resources>

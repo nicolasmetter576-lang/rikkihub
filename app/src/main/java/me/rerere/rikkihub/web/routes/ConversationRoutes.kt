@@ -553,8 +553,12 @@ fun Route.conversationRoutes(
                     siwcPermit = if (request.answer) call.planPermit(uuid) else null,
                     expectedCliAgentId = request.expectedCliAgentId,
                     expectedFreehand = expectedFreehand,
+                    expectedBranch = request.expectedBranch,
                 )
             } catch (_: MutationConflictException) {
+                if (request.expectedBranch != null && request.expectedBranch != chatService.getConversationFlow(uuid).value.selectedBranch) {
+                    throw CodedApiException(HttpStatusCode.Conflict, "BRANCH_CHANGED", "The selected answer changed")
+                }
                 throw CodedApiException(HttpStatusCode.Conflict, "CLI_CHANGED", "CLI selection changed")
             }
 
@@ -674,6 +678,7 @@ fun Route.conversationRoutes(
                 ) throw BadRequestException("Expected replacement text or one text per original fragment")
                 texts.map { UIMessagePart.Text(it.text) }
             }
+            val receipt = mutableMapOf("status" to "accepted")
             try {
                 chatService.editMessage(
                     uuid, messageId, parts,
@@ -683,13 +688,15 @@ fun Route.conversationRoutes(
                     expectedAgySessionId = request.expectedAgySessionId,
                     expectedSummary = request.expectedSummary,
                     expectedAffectedCheckpoints = request.expectedAffectedCheckpoints?.map { it.toUuid("checkpoint message id") },
+                    expectedBranch = request.expectedBranch,
+                    onSavedBranch = if (request.expectedBranch == null) null else { branch -> receipt["branch"] = branch },
                 )
             } catch (_: AgyHistoryRewriter.CoveredBySummary) {
                 call.respond(HttpStatusCode.Conflict, mapOf("errorCode" to "AGY_NATIVE_SUMMARY"))
                 return@post
             }
 
-            call.respond(HttpStatusCode.Accepted, mapOf("status" to "accepted"))
+            call.respond(HttpStatusCode.Accepted, receipt)
         }
 
         // POST /api/conversations/{id}/messages/{messageId}/reroll-dice - 重掷最新一条用户消息的骰子并重新生成

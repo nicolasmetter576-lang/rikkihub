@@ -59,7 +59,6 @@ import me.rerere.lansync.SyncEngine
 import me.rerere.rikkihub.BuildConfig
 import me.rerere.rikkihub.LAN_SYNC_NOTIFICATION_CHANNEL_ID
 import me.rerere.rikkihub.R
-import me.rerere.rikkihub.data.book.history.BookHistory
 import me.rerere.rikkihub.data.db.dao.LanSyncDAO
 import me.rerere.rikkihub.data.db.dao.WorkspaceDAO
 import me.rerere.rikkihub.data.db.entity.LanSyncDeviceEntity
@@ -98,7 +97,6 @@ class LanSyncManager(
     private val dao: LanSyncDAO,
     private val workspaceDao: WorkspaceDAO,
     private val workspaceManager: WorkspaceManager,
-    private val bookHistory: BookHistory,
     private val appScope: CoroutineScope,
     private val identityStore: LanSyncIdentityStore = LanSyncIdentityStore(File(context.noBackupFilesDir, "lan_sync/identity.bin")),
     private val indexRoot: File = File(context.noBackupFilesDir, "lan_sync/folders"),
@@ -139,7 +137,6 @@ class LanSyncManager(
         val folder: LanSyncFolderEntity,
         val root: String,
         val remoteEnabled: Boolean,
-        val bookMode: Boolean,
         val inSession: Boolean,
     ) {
         val id get() = folder.folderId
@@ -177,7 +174,7 @@ class LanSyncManager(
             devices,
             folders.mapNotNull { folder ->
                 val ws: WorkspaceEntity = byId[folder.workspaceId] ?: return@mapNotNull null
-                FolderSpec(folder.copy(lastSyncedAt = null), ws.root, ws.remoteEnabled, ws.bookMode, folder.folderId in sessions)
+                FolderSpec(folder.copy(lastSyncedAt = null), ws.root, ws.remoteEnabled, folder.folderId in sessions)
             },
         )
     }.distinctUntilChanged().stateIn(appScope, SharingStarted.Eagerly, null)
@@ -488,8 +485,8 @@ class LanSyncManager(
                 io = lanSyncFolderIo(
                     filesDir = files,
                     tempDir = tmp,
-                    versionsDir = if (f.bookMode) null else versionsDir(f.root),
-                    canApplyNow = { !bookHistory.hasActiveWatch(f.folder.workspaceId) && files.usableSpace >= MIN_FREE_BYTES },
+                    versionsDir = versionsDir(f.root),
+                    canApplyNow = { files.usableSpace >= MIN_FREE_BYTES },
                 ),
                 indexDir = File(indexRoot, f.id),
             )
@@ -507,7 +504,7 @@ class LanSyncManager(
     private fun pruneVersions() {
         val now = System.currentTimeMillis()
         for (f in spec.value?.folders.orEmpty()) {
-            if (!f.bookMode) runCatching { LanSyncVersions.prune(versionsDir(f.root), now) }
+            runCatching { LanSyncVersions.prune(versionsDir(f.root), now) }
         }
     }
 

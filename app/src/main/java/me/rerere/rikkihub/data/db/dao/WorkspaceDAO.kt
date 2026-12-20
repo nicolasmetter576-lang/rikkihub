@@ -82,17 +82,8 @@ interface WorkspaceDAO {
     @Query("UPDATE workspaces SET first_message_file_snapshot_depth = :depth, updated_at = :updatedAt WHERE id = :id")
     suspend fun setFirstMessageFileSnapshotDepth(id: String, depth: Int, updatedAt: Long): Int
 
-    @Query("UPDATE workspaces SET book_mode = :enabled, updated_at = :updatedAt WHERE id = :id")
-    suspend fun setBookMode(id: String, enabled: Boolean, updatedAt: Long): Int
-
-    @Query("UPDATE workspaces SET book_prompt_language = :language, updated_at = :updatedAt WHERE id = :id")
-    suspend fun setBookPromptLanguage(id: String, language: String, updatedAt: Long): Int
-
     @Query("UPDATE workspaces SET remote_enabled = :enabled, updated_at = :updatedAt WHERE id = :id")
     suspend fun setRemoteEnabled(id: String, enabled: Boolean, updatedAt: Long): Int
-
-    @Query("UPDATE workspaces SET harness_minimal = :enabled, updated_at = :updatedAt WHERE id = :id")
-    suspend fun setHarnessMinimal(id: String, enabled: Boolean, updatedAt: Long): Int
 
     @Query("UPDATE workspaces SET freehand = :enabled, updated_at = :updatedAt WHERE id = :id")
     suspend fun setFreehand(id: String, enabled: Boolean, updatedAt: Long): Int
@@ -132,8 +123,6 @@ interface WorkspaceDAO {
         require(next.id == current.id && next.root == current.root &&
             next.createdAt == current.createdAt
         ) { "updateInTransaction must not change id/root/createdAt" }
-        require(!(next.harnessMinimal && next.bookMode)) { "A harness workspace cannot be a book workspace" }
-        require(!next.hasConflictingModeFlags) { "Conflicting workspace mode flags" }
         if (next.codemodeMode != current.codemodeMode) {
             CodemodeMode.parseStrict(next.codemodeMode)
         }
@@ -167,10 +156,7 @@ interface WorkspaceDAO {
             patch.firstMessageFileSnapshotDepth?.let { setFirstMessageFileSnapshotDepth(id, it, now) }
             patch.toolApprovals?.let { updateToolApprovalsJson(id, it, now) }
             patch.toolEnablement?.let { updateToolEnablementJson(id, it, now) }
-            patch.bookMode?.let { setBookMode(id, it, now) }
-            patch.bookPromptLanguage?.let { setBookPromptLanguage(id, it, now) }
             patch.remoteEnabled?.let { setRemoteEnabled(id, it, now) }
-            patch.harnessMinimal?.let { setHarnessMinimal(id, it, now) }
             patch.freehand?.let { setFreehand(id, it, now) }
             patch.codemodeMode?.let { setCodemodeMode(id, it, now) }
             patch.codemodeApproval?.let { setCodemodeApproval(id, it, now) }
@@ -192,8 +178,8 @@ interface WorkspaceDAO {
         updatedAt: Long,
     ): Boolean {
         val current = getById(id) ?: return false
-        val merged = current.toolApprovalOverrides() + patch
-        return updateToolApprovalsJson(id, JsonInstant.encodeToString(merged), updatedAt) > 0
+        val merged = WorkspaceToolEnablement.mergedJson(current.toolApprovals, patch)
+        return updateToolApprovalsJson(id, merged, updatedAt) > 0
     }
 
     /**

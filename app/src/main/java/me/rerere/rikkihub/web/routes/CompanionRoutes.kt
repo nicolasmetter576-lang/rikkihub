@@ -4,13 +4,19 @@ import android.net.Uri
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.request.receive
+import io.ktor.server.request.receiveChannel
 import io.ktor.server.response.header
 import io.ktor.server.response.respond
 import io.ktor.server.routing.Route
 import io.ktor.server.routing.get
 import io.ktor.server.routing.post
+import io.ktor.server.routing.put
+import io.ktor.utils.io.jvm.javaio.toInputStream
 import io.ktor.server.routing.route
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
@@ -18,8 +24,6 @@ import kotlinx.datetime.TimeZone
 import kotlinx.datetime.toInstant
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.put
 import me.rerere.ai.provider.Modality
 import me.rerere.ai.ui.SubagentMetadata
@@ -32,6 +36,7 @@ import me.rerere.rikkihub.data.board.BoardKind
 import me.rerere.rikkihub.data.board.BoardPlayerView
 import me.rerere.rikkihub.data.board.CompanionActivity
 import me.rerere.rikkihub.data.board.CompanionEngine
+import me.rerere.rikkihub.data.board.workContact
 import me.rerere.rikkihub.data.board.CompanionMaterials
 import me.rerere.rikkihub.data.board.CompanionReport
 import me.rerere.rikkihub.data.board.CompanionReport.ReferenceResult
@@ -40,6 +45,7 @@ import me.rerere.rikkihub.data.board.WorkAction
 import me.rerere.rikkihub.data.board.WorkStatus
 import me.rerere.rikkihub.data.board.isSynchronousCompanionRequest
 import me.rerere.rikkihub.data.files.FilesManager
+import me.rerere.rikkihub.ui.pages.chat.prepareMaterial
 import me.rerere.rikkihub.data.model.CollaborationMode
 import me.rerere.rikkihub.data.model.allowsGenericSubagent
 import me.rerere.rikkihub.data.repository.ConversationRepository
@@ -57,14 +63,91 @@ import me.rerere.rikkihub.web.ConflictException
 import me.rerere.rikkihub.web.ForbiddenException
 import me.rerere.rikkihub.web.NotFoundException
 import me.rerere.rikkihub.web.respondManagedWebFile
+import java.io.File
+import java.io.InputStream
+import java.io.InputStreamReader
+import java.io.SequenceInputStream
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.security.DigestOutputStream
+import java.security.MessageDigest
+import java.util.Enumeration
 import kotlin.uuid.Uuid
+
+@Serializable
+private data class UploadBlock(val id: String, val bytes: Long, val sha256: String)
+
+@Serializable
+private data class UploadContents(val text: List<UploadBlock>, val images: List<List<UploadBlock>>)
+
+@Serializable
+private data class UploadStatus(val received: Boolean, val blocks: List<UploadBlock>)
+
+/** Unpublished blocks live outside chat uploads, the workspace, and the backup. */
+private class MaterialTransfer(files: FilesManager, source: CompanionRoute, operation: Uuid) {
+    val directory = files.pendingMaterials.resolve(source.key).resolve(source.identity).resolve(operation.toString())
+
+    fun existing(): List<UploadBlock> = directory.listFiles().orEmpty().mapNotNull { file ->
+        val id = file.name.substringBefore('.')
+        if (Uuid.parseOrNull(id) == null || !file.isFile) return@mapNotNull null
+        val digest = file.name.substringAfter('.')
+        UploadBlock(id, file.length(), digest)
+    }
+
+    fun store(id: Uuid, input: InputStream): UploadBlock {
+        val checksum = MessageDigest.getInstance("SHA-256")
+        directory.mkdirs()
+        val temp = File.createTempFile("part-", ".tmp", directory)
+        try {
+            val size = DigestOutputStream(temp.outputStream(), checksum).use { input.copyTo(it) }
+            if (size == 0L) throw BadRequestException("Empty transfer block")
+            val digest = checksum.digest().toHexString()
+            Files.move(temp.toPath(), directory.resolve("$id.$digest").toPath(),
+                StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+            return UploadBlock(id.toString(), size, digest)
+        } finally {
+            temp.delete()
+        }
+    }
+
+    fun open(blocks: List<UploadBlock>) = SequenceInputStream(object : Enumeration<InputStream> {
+        private val stream = blocks.iterator()
+
+        override fun hasMoreElements() = stream.hasNext()
+
+        override fun nextElement(): InputStream {
+            val part = stream.next()
+            val id = part.id.toUuid()
+            if (!part.sha256.matches(Regex("[0-9a-f]{64}"))) throw BadRequestException("Invalid transfer digest")
+            val file = directory.resolve("$id.${part.sha256}")
+            if (!file.isFile) throw ConflictException("Missing transfer block")
+            val checksum = MessageDigest.getInstance("SHA-256")
+            file.inputStream().buffered().use { input ->
+                val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+                while (true) {
+                    val count = input.read(buffer)
+                    if (count < 0) break
+                    checksum.update(buffer, 0, count)
+                }
+            }
+            if (file.length() != part.bytes || checksum.digest().toHexString() != part.sha256) {
+                file.delete()
+                throw ConflictException("Transfer block changed")
+            }
+            return file.inputStream()
+        }
+    })
+}
 
 @Serializable
 private data class CompanionAction(
     val identity: String,
     val action: String,
     val text: String = "",
+    val upload: UploadContents? = null,
     val imageIds: List<Long> = emptyList(),
+    val documentIds: List<Long> = emptyList(),
+    val branch: String? = null,
     val itemId: String? = null,
     val revision: String? = null,
     val boardName: String? = null,
@@ -90,6 +173,7 @@ private data class PreviewRequest(
 private data class WebSpecialistPreview(
     val key: String,
     val available: List<String>,
+    val roleTools: Map<String, List<String>>,
     val count: Int,
     val unavailable: Map<String, String>,
     val problems: Map<String, String>,
@@ -106,6 +190,7 @@ private data class SpecialistReviewSummary(
     val operation: String,
     val creating: Boolean,
     val path: String,
+    val taskId: String?,
 )
 
 @Serializable
@@ -121,6 +206,10 @@ private data class WebCompanionActivity(
 @Serializable
 private data class WebCompanion(
     val identity: String,
+    val draftOwner: String,
+    val branch: String,
+    val workspaceId: String?,
+    val workspaceRoot: String,
     val mode: CollaborationMode,
     val automatic: Boolean,
     val specialist: String?,
@@ -162,10 +251,22 @@ private data class WebCompanionMessage(
     val name: String?,
     val toolCount: Int,
     val text: String,
+    val hasFullText: Boolean,
+    val turnSeq: Long? = null,
+    val continued: Boolean = false,
     val images: Int,
     val createdAt: Long,
     val tasks: List<WebCompanionTask>,
+    val contacts: List<WebContact>,
 )
+
+@Serializable
+private data class WebContact(
+    val position: Int, val action: String, val text: String?, val event: String?, val error: String?,
+)
+
+@Serializable
+private data class WebContactDetail(val input: String, val output: String)
 
 @Serializable
 private data class WebCompanionTask(
@@ -179,6 +280,7 @@ private data class WebCompanionTask(
 private data class WebCompanionItem(
     val id: String,
     val text: String,
+    val hasFullText: Boolean,
     val source: String,
     val images: Int,
     val paused: Boolean,
@@ -231,6 +333,10 @@ internal fun Route.companionRoutes(
 
     fun SpecialistApprovals.Request.appliesTo(source: CompanionRoute): Boolean {
         if (conversationId != source.key) return false
+        if (operation.startsWith("workspace:")) return !global && source.assistant.workspaceId != null
+        if (operation.startsWith("mcp:")) return !global && source.assistant.mcpServers.any {
+            it.toString() == operation.substringAfter(':')
+        }
         return if (operation == "dispatch") {
             !global && source.conversation.allowsGenericSubagent(source.assistant)
         } else {
@@ -271,6 +377,31 @@ internal fun Route.companionRoutes(
     }
 
     route("/conversations/{id}/companion") {
+        get("/incoming/{operation}") {
+            val id = call.parameters["id"].toUuid()
+            val source = owner(id)
+            if (call.request.headers["X-Recipient"] != source.identity) throw ConflictException("Recipient changed")
+            val operation = call.parameters["operation"].toUuid()
+            val received = engine.receivedSubmission(id, operation.toString())
+            val transfer = MaterialTransfer(files, source, operation)
+            val blocks = withContext(Dispatchers.IO) {
+                if (received) {
+                    transfer.directory.deleteRecursively()
+                    emptyList()
+                } else transfer.existing()
+            }
+            call.respond(UploadStatus(received, blocks))
+        }
+
+        put("/incoming/{operation}/{part}") {
+            val source = owner(call.parameters["id"].toUuid())
+            if (call.request.headers["X-Recipient"] != source.identity) throw ConflictException("Recipient changed")
+            val transfer = MaterialTransfer(files, source, call.parameters["operation"].toUuid())
+            val part = call.parameters["part"].toUuid()
+            val channel = call.receiveChannel()
+            call.respond(withContext(Dispatchers.IO) { channel.toInputStream().use { transfer.store(part, it) } })
+        }
+
         post("/preview") {
             val id = call.parameters["id"].toUuid()
             val request = try {
@@ -315,7 +446,7 @@ internal fun Route.companionRoutes(
             }
             val available = roles.filter { role ->
                 role.enabled && (selected == null || role.id in selected) && role.id !in unavailable &&
-                    role.name in preview.names
+                    role.id in preview.roleTools
             }.map { it.id }
             val problems = preview.unavailable.filterKeys { it in setOf("main", "workspace", "agy", "companion", "*") }
                 .mapValues { (key, _) -> preview.codes[key] ?: "unavailable" }
@@ -334,7 +465,8 @@ internal fun Route.companionRoutes(
             call.respond(WebSpecialistPreview(
                 key = request.key,
                 available = available,
-                count = preview.names.size,
+                count = preview.roleTools.size,
+                roleTools = preview.roleTools,
                 unavailable = unavailable,
                 problems = problems,
                 tools = preview.tools,
@@ -352,6 +484,8 @@ internal fun Route.companionRoutes(
             val api = (backend as? CompanionEngine.StewardBackend.Api)?.model
             val live = engine.liveReplies.value[key]
             val compact = call.request.queryParameters["summary"] == "true"
+            val previews = call.request.queryParameters["previews"] == "true"
+            fun preview(text: String) = if (previews) text.take(CompanionRoute.INBOX_PREVIEW_CHARS).dropLastWhile { it.isHighSurrogate() } else text
             val limit = call.request.queryParameters["limit"]?.toIntOrNull()?.coerceIn(1, 100) ?: 60
             val before = call.request.queryParameters["before"]?.toLongOrNull() ?: Long.MAX_VALUE
             val historical = before != Long.MAX_VALUE
@@ -361,14 +495,22 @@ internal fun Route.companionRoutes(
                 val running = row.status == CompanionEngine.STATUS_RUNNING
                 val message = live?.takeIf { running && it.first == row.seq }?.second ?: row.message.messageOrNull()
                     ?: return@mapNotNull null
+                val fullText = message.parts.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text }
+                val excerpt = if (row.kind == CompanionEngine.KIND_USER && !running) preview(fullText) else fullText
+                val continued = previews && row.kind == CompanionEngine.KIND_USER && CompanionEngine.continuedRequest(message)
                 WebCompanionMessage(
                     seq = row.seq, id = message.id.toString(), kind = row.kind, status = row.status,
-                    source = (message.parts.firstOrNull()?.metadata?.get(CompanionEngine.SOURCE_KEY) as? JsonPrimitive)?.contentOrNull,
+                    source = CompanionEngine.requestSource(message),
                     name = CompanionEngine.companionName(message),
                     toolCount = message.parts.count { it is UIMessagePart.Tool && AcpParts.isAcpTool(it) && it.toolName != AcpParts.PLAN_TOOL },
-                    text = message.parts.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text },
+                    text = excerpt, hasFullText = continued || fullText.length != excerpt.length,
+                    turnSeq = row.turnSeq.takeIf { previews && row.kind == CompanionEngine.KIND_USER }, continued = continued,
                     images = if (row.kind == CompanionEngine.KIND_USER) message.parts.count { it is UIMessagePart.Image } else 0,
                     createdAt = row.createdAt,
+                    contacts = message.getTools().mapIndexedNotNull { index, tool ->
+                        val contact = tool.workContact() ?: return@mapIndexedNotNull null
+                        WebContact(index, contact.action, contact.text?.take(240), contact.eventId, contact.error?.take(240))
+                    },
                     tasks = message.getTools().mapNotNull task@{ tool ->
                         val meta = tool.metadataAs<SubagentMetadata>() ?: return@task null
                         val status = if (!running && meta.status == "running") "interrupted" else meta.status
@@ -380,8 +522,11 @@ internal fun Route.companionRoutes(
             val problem = engine.problems.value[key]
             val inbox = requests.map { entry ->
                 val item = entry.row
+                val long = entry.needsOriginal
+                val complete = if (long && !compact && !previews) engine.inboxOriginal(id, item.id) else null
                 WebCompanionItem(
-                    id = item.id, source = item.source, text = if (compact) "" else item.text,
+                    id = item.id, source = item.source, text = if (compact) "" else complete ?: preview(item.text),
+                    hasFullText = compact || long && complete == null,
                     images = item.images?.let { runCatching { JsonInstant.decodeFromString<List<String>>(it).size }.getOrNull() } ?: 0,
                     paused = !entry.ready || entry.blocking || (entry.blockedBy == null && problem != null),
                     revision = entry.revision, canRetry = entry.canRetry, materialBudget = entry.budget,
@@ -424,13 +569,19 @@ internal fun Route.companionRoutes(
                 chat.specialistApprovals.pending.value.mapNotNull { request ->
                     if (!request.appliesTo(source)) return@mapNotNull null
                     SpecialistReviewSummary(request.id, request.name, request.global, request.operation,
-                        request.operation != "dispatch" && request.before == null, request.path)
+                        request.operation == "memory_write" && request.before == null, request.path, request.taskId)
                 }
             val compression = engine.compressStates.value[key]
             val runningCompression = compression?.takeIf {
                 it.status == CompressStatus.RUNNING || it.status == CompressStatus.AWAITING_REVIEW
             }
+            val workspace = me.rerere.rikkihub.data.workspace.workspaceImageContext(
+                source.assistant.workspaceId?.toString(), source.conversation.workspaceCwd, source.conversation.workspaceCwdScoped,
+            )
             call.respond(WebCompanion(
+                workspaceId = workspace?.workspaceId, workspaceRoot = workspace?.filesScope.orEmpty(),
+                draftOwner = "${source.key}/${source.conversation.generation}/${source.assistant.id}/${source.mode}/${source.specialistId}",
+                branch = source.pathFingerprint,
                 identity = source.identity, mode = source.mode, automatic = source.automatic, specialist = source.specialist?.name,
                 model = (backend as? CompanionEngine.StewardBackend.Api)?.recipientLabel
                     ?: (backend as? CompanionEngine.StewardBackend.Agy)?.let { it.modelLabel ?: "Antigravity" },
@@ -450,6 +601,20 @@ internal fun Route.companionRoutes(
         }
 
         // Request contents stay out of the polling response and are read only when opening the review.
+        get("/original/{itemId}") {
+            val id = call.parameters["id"].toUuid()
+            owner(id)
+            val item = call.parameters["itemId"] ?: throw BadRequestException("Missing item")
+            val seq = call.request.queryParameters["seq"]?.toLongOrNull()
+            val body = if (seq == null) {
+                engine.inboxOriginal(id, item)
+            } else if (seq in 0 until Long.MAX_VALUE) {
+                engine.historyOriginal(id, seq, item)
+            } else null
+            call.response.header(HttpHeaders.CacheControl, "private, no-store")
+            call.respond(buildJsonObject { put("text", body ?: throw NotFoundException("Original unavailable")) })
+        }
+
         get("/approvals/{requestId}") {
             val source = owner(call.parameters["id"].toUuid())
             val request = chat.specialistApprovals.pending.value.singleOrNull {
@@ -472,13 +637,26 @@ internal fun Route.companionRoutes(
             call.respond(mapOf("status" to "ok"))
         }
 
+        get("/contacts/{seq}/{index}") {
+            val id = call.parameters["id"].toUuid()
+            owner(id)
+            val seq = call.parameters["seq"]?.toLongOrNull()?.takeIf { it in 0 until Long.MAX_VALUE }
+                ?: throw BadRequestException("Invalid message")
+            val index = call.parameters["index"]?.toIntOrNull() ?: throw BadRequestException("Invalid call")
+            val row = engine.historyPage(id, seq + 1, 1).first.lastOrNull { it.seq == seq }
+            val tool = row?.message?.messageOrNull()?.getTools()?.getOrNull(index)
+                ?.takeIf { it.workContact() != null } ?: throw NotFoundException("Contact not found")
+            call.response.header(HttpHeaders.CacheControl, "private, no-store")
+            call.respond(WebContactDetail(tool.input, tool.output.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text }))
+        }
+
         // A row and its image index are the only selectors. A client cannot supply a URL or a disk path.
         get("/images/{seq}/{index}") {
             val id = call.parameters["id"].toUuid()
             val source = owner(id)
             val seq = call.parameters["seq"]?.toLongOrNull() ?: throw BadRequestException("Invalid message")
             val index = call.parameters["index"]?.toIntOrNull() ?: throw BadRequestException("Invalid image")
-            if (seq !in 0 until Long.MAX_VALUE || index !in 0 until CompanionEngine.MAX_MATERIAL_IMAGES) {
+            if (seq !in 0 until Long.MAX_VALUE || index < 0) {
                 throw BadRequestException("Invalid image")
             }
             val image = engine.materialImage(id, seq, index)
@@ -506,9 +684,7 @@ internal fun Route.companionRoutes(
             }
             val source = owner(id)
             if (source.identity != action.identity) throw ConflictException("The recipient changed. Refresh and try again.")
-            if (action.text.toByteArray().size > CompanionEngine.MAX_REQUEST_BYTES ||
-                action.imageIds.size > CompanionEngine.MAX_MATERIAL_IMAGES ||
-                action.imageIds.distinct().size != action.imageIds.size ||
+            if (action.imageIds.distinct().size != action.imageIds.size ||
                 action.imageIds.isNotEmpty() && action.action != "material"
             ) throw BadRequestException("Invalid companion material")
 
@@ -529,20 +705,57 @@ internal fun Route.companionRoutes(
                 accepted(result.isSuccess)
             }
 
+            val upload = action.upload
+            if (upload != null) {
+                requireRecipient()
+                if (action.action !in setOf("message", "material") || action.text.isNotEmpty() ||
+                    action.action == "message" && upload.images.isNotEmpty() || action.imageIds.isNotEmpty() && upload.images.isNotEmpty()
+                ) throw BadRequestException("Invalid transfer")
+            }
             when (action.action) {
-                "message" -> {
+                "message", "material" -> {
                     requireRecipient()
-                    accepted(engine.request(id, CompanionEngine.Source.STEWARD_VIEW, action.text, source.identity))
-                }
-                "material" -> {
-                    requireRecipient()
+                    val operation = action.operationId?.toUuid()
+                    if (upload != null && operation == null) throw BadRequestException("Missing transfer id")
+                    val transfer = if (upload != null) MaterialTransfer(files, source, checkNotNull(operation)) else null
+                    if (operation != null && engine.receivedSubmission(id, operation.toString())) {
+                        withContext(Dispatchers.IO) { transfer?.directory?.deleteRecursively() }
+                        call.respond(HttpStatusCode.OK, buildJsonObject { put("ok", true) })
+                        return@post
+                    }
                     val images = action.imageIds.map { imageId ->
                         val (entity, file) = files.resolveUploadEntity(imageId)
                             ?: throw BadRequestException("Upload unavailable")
                         if (!entity.mimeType.startsWith("image/")) throw BadRequestException("Only images are supported")
                         UIMessagePart.Image(Uri.fromFile(file).toString())
                     }
-                    requireResult(engine.submitMaterial(id, action.text, images, action.identity))
+                    val documents = action.documentIds.map { documentId ->
+                        val (entity, file) = files.resolveUploadEntity(documentId)
+                            ?: throw BadRequestException("Upload unavailable")
+                        UIMessagePart.Document(Uri.fromFile(file).toString(), entity.displayName, entity.mimeType)
+                    }
+                    val temporary = mutableListOf<File>()
+                    try {
+                        val (body, pictures) = if (transfer != null && upload != null) withContext(Dispatchers.IO) {
+                            val text = InputStreamReader(transfer.open(upload.text), Charsets.UTF_8.newDecoder()).use { it.readText() }
+                            val photos = upload.images.map { blocks ->
+                                val file = File.createTempFile("companion-", ".tmp", files.uploadDir().apply { mkdirs() })
+                                temporary += file
+                                transfer.open(blocks).use { input -> file.outputStream().use { input.copyTo(it) } }
+                                UIMessagePart.Image(Uri.fromFile(file).toString())
+                            }
+                            text to photos
+                        } else action.text to emptyList()
+                        if (action.action == "message") {
+                            accepted(engine.request(id, CompanionEngine.Source.STEWARD_VIEW, body, source.identity, action.branch, action.operationId))
+                        } else {
+                            val text = if (documents.isEmpty()) body else files.prepareMaterial(documents).textWith("", body)
+                            requireResult(engine.submitMaterial(id, text, images + pictures, action.identity, action.operationId, action.branch))
+                        }
+                        withContext(Dispatchers.IO) { transfer?.directory?.deleteRecursively() }
+                    } finally {
+                        withContext(NonCancellable + Dispatchers.IO) { temporary.forEach { it.delete() } }
+                    }
                 }
                 "stop" -> {
                     val progress = progress(source)

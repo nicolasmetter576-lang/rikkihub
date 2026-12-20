@@ -24,7 +24,6 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
-import me.rerere.rikkihub.data.ai.tools.WorkspacePersistentBashSessionManager
 import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.db.dao.WorkspaceDAO
 import me.rerere.rikkihub.data.db.entity.CodemodeApprovalPolicy
@@ -97,10 +96,7 @@ class CodemodeWorkspaceRoutesTest {
         override suspend fun setShellCompatibilityMode(id: String, enabled: Boolean, updatedAt: Long) = mutate(id) { it.copy(shellCompatibilityMode = enabled, updatedAt = updatedAt) }
         override suspend fun setFirstMessageFileSnapshot(id: String, enabled: Boolean, updatedAt: Long) = mutate(id) { it.copy(firstMessageFileSnapshot = enabled, updatedAt = updatedAt) }
         override suspend fun setFirstMessageFileSnapshotDepth(id: String, depth: Int, updatedAt: Long) = mutate(id) { it.copy(firstMessageFileSnapshotDepth = depth, updatedAt = updatedAt) }
-        override suspend fun setBookMode(id: String, enabled: Boolean, updatedAt: Long) = mutate(id) { it.copy(bookMode = enabled, updatedAt = updatedAt) }
-        override suspend fun setBookPromptLanguage(id: String, language: String, updatedAt: Long) = mutate(id) { it.copy(bookPromptLanguage = language, updatedAt = updatedAt) }
         override suspend fun setRemoteEnabled(id: String, enabled: Boolean, updatedAt: Long) = mutate(id) { it.copy(remoteEnabled = enabled, updatedAt = updatedAt) }
-        override suspend fun setHarnessMinimal(id: String, enabled: Boolean, updatedAt: Long) = mutate(id) { it.copy(harnessMinimal = enabled, updatedAt = updatedAt) }
         override suspend fun setFreehand(id: String, enabled: Boolean, updatedAt: Long) = mutate(id) { it.copy(freehand = enabled, updatedAt = updatedAt) }
         override suspend fun setCodemodeMode(id: String, mode: String, updatedAt: Long) = mutate(id) { it.copy(codemodeMode = mode, updatedAt = updatedAt) }
         override suspend fun setCodemodeApproval(id: String, approval: String, updatedAt: Long) = mutate(id) { it.copy(codemodeApproval = approval, updatedAt = updatedAt) }
@@ -125,12 +121,11 @@ class CodemodeWorkspaceRoutesTest {
             val settings = SettingsStore.forTesting(dataStore, MutationRuntime(File(base, "mutation"), File(base, "restore.marker")), scope)
             val repository = WorkspaceRepository(dao, LocalWorkspaceBackend(manager, RootfsInstaller(manager), File("/nonexistent-native"), null), settings)
             val terminal = unusedService<WebWorkspaceTerminalManager>()
-            val bash = unusedService<WorkspacePersistentBashSessionManager>()
             application {
                 install(ContentNegotiation) { json(JsonInstant) }
                 install(WebSockets)
                 installWebApiStatusPages()
-                routing { route("/api") { workspaceRoutes(repository, terminal, bash, settings) } }
+                routing { route("/api") { workspaceRoutes(repository, terminal, settings) } }
             }
             block(client, repository)
         } finally {
@@ -146,22 +141,17 @@ class CodemodeWorkspaceRoutesTest {
         }
         assertEquals(createResp.bodyAsText(), HttpStatusCode.Created, createResp.status)
         val created = JsonInstant.decodeFromString<WorkspaceDto>(createResp.bodyAsText())
-        assertEquals(WorkspaceMode.HARNESS_MINIMAL.id, created.mode)
-        assertTrue(created.harnessMinimal)
-        assertFalse(created.bookMode)
+        assertEquals(WorkspaceMode.NORMAL.id, created.mode)
         assertEquals(CodemodeMode.HYBRID.id, created.codemodeMode)
         assertEquals(CodemodeApprovalPolicy.NEVER.id, created.codemodeApproval)
 
-        // Unlock harnessMinimal post-creation: switch harness_minimal -> book -> normal
         val toBook = client.put("/api/workspaces/${created.id}") {
             contentType(ContentType.Application.Json)
             setBody("""{"mode":"book","codemodeMode":"only","codemodeApproval":"always"}""")
         }
         assertEquals(toBook.bodyAsText(), HttpStatusCode.OK, toBook.status)
         val bookDto = JsonInstant.decodeFromString<WorkspaceDto>(toBook.bodyAsText())
-        assertEquals(WorkspaceMode.BOOK.id, bookDto.mode)
-        assertTrue(bookDto.bookMode)
-        assertFalse(bookDto.harnessMinimal)
+        assertEquals(WorkspaceMode.NORMAL.id, bookDto.mode)
         assertEquals(CodemodeMode.ONLY.id, bookDto.codemodeMode)
         assertEquals(CodemodeApprovalPolicy.ALWAYS.id, bookDto.codemodeApproval)
 

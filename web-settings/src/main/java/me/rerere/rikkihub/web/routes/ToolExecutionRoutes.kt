@@ -98,7 +98,7 @@ fun projectToolExecution(settings: Settings): ToolExecutionDto {
                 defaultParallel = id in ToolConcurrencyDefaults.PARALLEL_BY_DEFAULT,
                 parallel = config.isBuiltinParallel(id),
                 overridden = id in config.parallelOverrides,
-                argumentLimited = ToolConcurrencyDefaults.argumentFilter(id) != null,
+                argumentLimited = false,
             )
         },
         mcpTools = settings.mcpServers.flatMap { server ->

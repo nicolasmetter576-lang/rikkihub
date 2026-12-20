@@ -34,13 +34,13 @@ sealed interface WorkspaceChange {
 }
 
 /**
- * 观察者拒绝一次写入（作品的定稿锁）：带固定错误码 [FILE_LOCKED]，各层原样交给调用方，
+ * 观察者拒绝一次写入：带固定错误码 [FILE_LOCKED]，各层原样交给调用方，
  * 由调用方给出专门的说明。
  */
 open class WorkspaceLockedException(message: String) : WorkspaceFileOperationException(FILE_LOCKED, message)
 
 /**
- * 进程级的写入观察口（作品版本史与定稿锁、局域网同步用），App 启动时按顺序注册。
+ * 进程级的写入观察口（局域网同步用），App 启动时按顺序注册。
  *
  * 观察者在写入方持有的存储根锁里同步运行：不能再调会加锁的文件 API（[WorkspaceFileSystem] 等），
  * 调了立刻报错，而不是卡死在不可重入的锁上。写前的通知（[WorkspaceChange.Overwrite]、[WorkspaceChange.Delete]、

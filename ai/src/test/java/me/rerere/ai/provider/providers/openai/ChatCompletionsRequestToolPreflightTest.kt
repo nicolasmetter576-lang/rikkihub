@@ -22,7 +22,9 @@ import me.rerere.ai.provider.ModelAbility
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.provider.TextGenerationParams
 import me.rerere.ai.provider.stream.ToolStreamProtocolException
+import me.rerere.ai.ui.StreamChunk
 import me.rerere.ai.ui.UIMessage
+import me.rerere.ai.ui.handleTextGenerationResult
 import me.rerere.ai.util.json
 import okhttp3.OkHttpClient
 import org.junit.Assert.assertEquals
@@ -127,6 +129,59 @@ class ChatCompletionsRequestToolPreflightTest {
         apiKey = "preflight-test-key",
         baseUrl = "http://127.0.0.1:$port/v1",
     )
+
+    @Test
+    fun `indexed ids require an issued coordination tool still present in the final declaration`() = runBlocking {
+        val lookup = "workspace_list_files"
+        val contact = "delegate_alias"
+        val request = params(listOf(tool(lookup), tool(contact))).copy(coordinationToolNames = setOf(contact))
+        fun response(id: String, streaming: Boolean = true) = buildJsonObject {
+            put("choices", buildJsonArray {
+                addJsonObject {
+                    put(if (streaming) "delta" else "message", buildJsonObject {
+                        put("role", "assistant")
+                        put("tool_calls", buildJsonArray {
+                            repeat(2) { index ->
+                                addJsonObject {
+                                    put("index", index)
+                                    put("id", id)
+                                    put("type", "function")
+                                    put("function", buildJsonObject {
+                                        put("name", lookup)
+                                        put("arguments", "{}")
+                                    })
+                                }
+                            }
+                        })
+                    })
+                    put("finish_reason", "tool_calls")
+                }
+            })
+        }.toString()
+        FakeEndpoint().use { endpoint ->
+            val api = ChatCompletionsAPI(OkHttpClient())
+            for (id in listOf("same", "")) {
+                endpoint.enqueueSse(response(id))
+                val chunks = api.streamText(provider(endpoint.port), listOf(UIMessage.user("hi")), request).toList()
+                val starts = chunks.filterIsInstance<StreamChunk.ToolCallStart>()
+                assertEquals(listOf(id, id), starts.map { it.toolCallId })
+                assertEquals(2, starts.map { it.id }.distinct().size)
+                endpoint.enqueueJson(response(id, streaming = false))
+                val result = api.generateText(provider(endpoint.port), listOf(UIMessage.user("hi")), request)
+                val messages = listOf(UIMessage.assistant("previous step"))
+                    .handleTextGenerationResult(result, request.model, newStep = true)
+                assertEquals(listOf(id, id), messages.last().getTools().map { it.toolCallId })
+            }
+            for (ordinary in listOf(
+                request.copy(coordinationToolNames = emptySet()),
+                request.copy(customBody = listOf(CustomBody("tools", buildJsonArray { add(wireTool(lookup)) }))),
+            )) {
+                endpoint.enqueueSse(response("same"))
+                assertPreflightFails(endpoint, api, ordinary, "tool_call_id_reused_across_index")
+            }
+            assertEquals(6, endpoint.requestCount)
+        }
+    }
 
     private fun sseText(text: String): String = buildJsonObject {
         put("choices", buildJsonArray {

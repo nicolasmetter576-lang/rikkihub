@@ -7,8 +7,6 @@ import me.rerere.rikkihub.data.creator.definition.CreatorToolNamespace
 enum class BuiltinToolCategory {
     LOCAL,
     WORKSPACE,
-    BOOK_ZH,
-    BOOK_EN,
     SEARCH,
     MEMORY,
     CONVERSATION,
@@ -29,8 +27,6 @@ data class BuiltinToolSpec(
     val isTool: Boolean = true,
     /** false：名称固定（按名称分派的私有工具），只允许覆盖描述与系统提示词。 */
     val renamable: Boolean = true,
-    /** 非 null：不是独立工具，只是 [variantOf] 在作品模式某种语言下的说明文字（见 [BookToolPrompts]）。 */
-    val variantOf: String? = null,
 )
 
 object BuiltinToolIds {
@@ -45,6 +41,8 @@ object BuiltinToolIds {
     const val CHART_DISPLAY = "chart_display"
     const val PSEUDO_READ = "read"
     const val PSEUDO_WRITE = "write"
+    const val WORKSPACE_LIST_FILES = "workspace_list_files"
+    const val WORKSPACE_SEARCH = "workspace_search"
     const val WORKSPACE_READ_FILE = "workspace_read_file"
     const val WORKSPACE_WRITE_FILE = "workspace_write_file"
     const val WORKSPACE_EDIT_FILE = "workspace_edit_file"
@@ -54,7 +52,6 @@ object BuiltinToolIds {
     const val SUBAGENT = "subagent"
     const val CODEMODE = "codemode"
     const val WORKSPACE_REMINDER = "workspace_reminder"
-    const val HARNESS_MINIMAL_REMINDER = "harness_minimal_reminder"
     const val BOOK_CONTENTS = "book_contents"
     const val BOOK_READ = "book_read"
     const val BOOK_SEARCH = "book_search"
@@ -250,16 +247,22 @@ object BuiltinToolCatalog {
             placeholders = listOf("read_tool", "write_tool"),
         ),
         BuiltinToolSpec(
+            id = BuiltinToolIds.WORKSPACE_LIST_FILES,
+            category = BuiltinToolCategory.WORKSPACE,
+            defaultName = BuiltinToolIds.WORKSPACE_LIST_FILES,
+            defaultDescription = "List the current working directory or an absolute path within the allowed workspace. Set recursive=true for the full tree. Use returned paths directly to read files. While hasMore is true, pass nextCursor as cursor with the same arguments. For recheck paths, refresh changed entries and replace their earlier results. Report unreadable or unverified paths.",
+        ),
+        BuiltinToolSpec(
+            id = BuiltinToolIds.WORKSPACE_SEARCH,
+            category = BuiltinToolCategory.WORKSPACE,
+            defaultName = BuiltinToolIds.WORKSPACE_SEARCH,
+            defaultDescription = "Find case-insensitive literal text in UTF-8 files. Search the current working directory by default or give an allowed absolute file or directory path. Use recursive=false for one level. Verify matches in context using the returned path, line and UTF-16 offset. Keyword matches alone cannot establish completeness. While hasMore is true, pass nextCursor as cursor with the same arguments. For recheck paths, refresh changed entries and replace their earlier results. Report unreadable or unverified paths.",
+        ),
+        BuiltinToolSpec(
             id = BuiltinToolIds.WORKSPACE_READ_FILE,
             category = BuiltinToolCategory.WORKSPACE,
             defaultName = BuiltinToolIds.WORKSPACE_READ_FILE,
-            defaultDescription = """
-                Read a file using the assistant's bound workspace Rootfs. Paths must be absolute inside Rootfs.
-                Use /workspace for the workspace files area.
-                Supports UTF-8 text files and image files (png, jpg, jpeg, gif, webp, bmp, svg, heic, heif, avif, ico).
-                To page through text, use offset (zero-based UTF-16) and optionally max_chars. Pass each returned nextOffset as offset.
-                Pages reconstruct the file exactly if it remains unchanged between reads. Omit both parameters for images.
-            """.trimIndent().replace("\n", " "),
+            defaultDescription = "Read a file or list one level of a directory using an allowed absolute path. Workspace files are under /workspace. For directories, omit offset and max_chars. While hasMore is true, pass nextCursor as cursor with the same arguments. For recheck paths, refresh changed entries and replace their earlier results. Report unreadable or unverified paths. For UTF-8 text, pass nextOffset as offset (zero-based UTF-16) and optionally set max_chars. Pages reconstruct the file exactly if it remains unchanged between reads. Omit both parameters for images (png, jpg, jpeg, gif, webp, bmp, svg, heic, heif, avif, ico).",
         ),
         BuiltinToolSpec(
             id = BuiltinToolIds.WORKSPACE_WRITE_FILE,
@@ -292,50 +295,14 @@ object BuiltinToolCatalog {
             id = BuiltinToolIds.BASH,
             category = BuiltinToolCategory.WORKSPACE,
             defaultName = BuiltinToolIds.BASH,
-            defaultDescription = """
-                Run commands in a bash shell
-                * When invoking this tool, the contents of the "command" parameter does NOT need to be XML-escaped.
-                * You don't have access to the internet via this tool.
-                * You do have access to a mirror of common linux and python packages via apt and pip.
-                * State is persistent across command calls and discussions with the user.
-                * To inspect a particular line range of a file, e.g. lines 10-25, try 'sed -n 10,25p /path/to/the/file'.
-                * Please avoid commands that may produce a very large amount of output.
-                * Please run long lived commands in the background, e.g. 'sleep 10 &' or start a server in the background.
-            """.trimIndent(),
-        ),
-        BuiltinToolSpec(
-            id = BuiltinToolIds.STR_REPLACE_EDITOR,
-            category = BuiltinToolCategory.WORKSPACE,
-            defaultName = BuiltinToolIds.STR_REPLACE_EDITOR,
-            defaultDescription = """
-                Custom editing tool for viewing, creating and editing files
-                * State is persistent across command calls and discussions with the user
-                * If `path` is a file, `view` displays the result of applying `cat -n`. If `path` is a directory, `view` lists non-hidden files and directories up to 2 levels deep
-                * The `create` command cannot be used if the specified `path` already exists as a file
-                * If a `command` generates a long output, it will be truncated and marked with `<response clipped>`
-
-                Notes for using the `str_replace` command:
-                * The `old_str` parameter should match EXACTLY one or more consecutive lines from the original file. Be mindful of whitespaces!
-                * If the `old_str` parameter is not unique in the file, the replacement will not be performed. Make sure to include enough context in `old_str` to make it unique
-                * The `new_str` parameter should contain the edited lines that should replace the `old_str`
-            """.trimIndent(),
+            defaultDescription = "Run a command in the current Freehand workspace. Check stdout, stderr and the exit status. Long output may be abbreviated. Use the returned file path for the complete output when available.",
         ),
         BuiltinToolSpec(
             id = BuiltinToolIds.SUBAGENT,
             category = BuiltinToolCategory.WORKSPACE,
             defaultName = BuiltinToolIds.SUBAGENT,
-            defaultDescription = """
-                Dispatch a workspace subagent to complete a focused sandbox task.
-                The subagent runs with the current workspace tools (except `subagent`) and returns a short report plus the files it changed.
-                Use `prompt` for the task. Optionally set `description` as a short card title.
-                If the workspace allows it, you may also pass `context` with extra excerpts the subagent should see.
-                Do not use this for trivial one-step reads; prefer the workspace file or shell tools directly.
-            """.trimIndent().replace("\n", " "),
-            defaultSystemPrompt = """
-                Use `subagent` to delegate a bounded workspace task to a nested worker.
-                Write a self-contained `prompt`. The worker cannot see this conversation unless you pass `context` and the workspace allows it.
-                The worker cannot dispatch further subagents.
-            """.trimIndent(),
+            defaultDescription = "Delegate a focused task with a self-contained prompt and an optional short description. Supply relevant context only when allowed. Specify the expected result and how to verify it. The worker can use the tools available for this assignment.",
+            defaultSystemPrompt = "Give the worker the task, scope and evidence it should return. Include permitted excerpts if needed. Use only the delegation options available for this assignment.",
         ),
         BuiltinToolSpec(
             id = BuiltinToolIds.CODEMODE,
@@ -361,22 +328,6 @@ object BuiltinToolCatalog {
                 You have access to a persistent Linux workspace named "{{workspace_name}}", running in a sandboxed proot rootfs environment.
                 - The workspace files area is mounted at `/workspace`. Use it as your working directory; files written there persist across turns of this conversation.
                 - All paths passed to workspace tools must be absolute and inside the Rootfs (for example `/workspace/notes.md`).
-                {{rootfs_environment}}{{available_tools}}
-                {{extra_mounts}}{{cwd_line}}</workspace>
-            """.trimIndent(),
-            placeholders = listOf("workspace_name", "cwd_line", "extra_mounts", "available_tools", "rootfs_environment"),
-            isTool = false,
-        ),
-        BuiltinToolSpec(
-            id = BuiltinToolIds.HARNESS_MINIMAL_REMINDER,
-            category = BuiltinToolCategory.WORKSPACE,
-            defaultName = "",
-            defaultDescription = "System prompt injected when a DeepSeek Harness-style workspace is ready.",
-            defaultSystemPrompt = """
-                <workspace>
-                You have access to a persistent Linux workspace named "{{workspace_name}}", running in a sandboxed proot rootfs environment.
-                - The workspace files area is mounted at `/workspace`. Use it as your working directory; files written there persist across turns of this conversation.
-                - This workspace uses the DeepSeek Harness minimal tool surface. Do not call `workspace_read_file`, `workspace_write_file`, `workspace_edit_file`, or `workspace_shell`.
                 {{rootfs_environment}}{{available_tools}}
                 {{extra_mounts}}{{cwd_line}}</workspace>
             """.trimIndent(),
@@ -715,7 +666,7 @@ object BuiltinToolCatalog {
             id = BuiltinToolIds.COORDINATE,
             category = BuiltinToolCategory.COLLABORATION,
             defaultName = BuiltinToolIds.COORDINATE,
-            defaultDescription = "Manage task dependencies and messages using the listed actions.",
+            defaultDescription = "Coordinate tasks and use reply to answer a question. Set question to its event id or omit it if only one question matches. Use status for pending questions. A plain message does not answer a question.",
             renamable = false,
         ),
         BuiltinToolSpec(
@@ -782,7 +733,7 @@ object BuiltinToolCatalog {
             isTool = false,
             renamable = false,
         ),
-    ) + BookToolPrompts.specs
+    )
 
     val ids: Set<String> = all.map { it.id }.toSet()
 
@@ -806,6 +757,25 @@ private val reservedCoordinateName = Regex("[^a-zA-Z0-9-]*${BuiltinToolIds.COORD
 fun BuiltinToolSpec.resolvedName(overrides: Map<String, ToolOverride>): String {
     val fallback = defaultName.ifBlank { id }
     val alias = if (renamable) overrides[id]?.name?.trim() else null
+    if (id in WorkspaceToolEnablement.discoveryIds && overrides.isNotEmpty()) {
+        // A pre-upgrade alias takes precedence over the default name of a newly added reader.
+        val occupied = BuiltinToolCatalog.all.mapNotNullTo(hashSetOf()) { other ->
+            when {
+                !other.isTool || other.id == id -> null
+                other.id in WorkspaceToolEnablement.discoveryIds -> overrides[other.id]?.name?.trim()
+                    ?.takeIf { it.isNotBlank() && !reservedCoordinateName.matches(it) && !CreatorToolNamespace.isCreatorWireName(it) }
+                    ?: other.defaultName
+                else -> other.resolvedName(overrides)
+            }
+        }
+        val requested = alias?.takeIf {
+            it.isNotBlank() && !reservedCoordinateName.matches(it) && !CreatorToolNamespace.isCreatorWireName(it)
+        }
+        if (requested != null && requested !in occupied && requested !in BuiltinToolCatalog.ids) return requested
+        if (fallback !in occupied) return fallback
+        return generateSequence(2) { it + 1 }.map { "${fallback}_$it" }
+            .first { it !in occupied && it !in BuiltinToolCatalog.ids }
+    }
     if (alias.isNullOrBlank() || reservedCoordinateName.matches(alias)) return fallback
     if (!CreatorToolNamespace.isCreatorWireName(alias)) return alias
 
@@ -818,16 +788,12 @@ fun BuiltinToolSpec.resolvedName(overrides: Map<String, ToolOverride>): String {
         .first { it !in occupied && it !in BuiltinToolCatalog.ids }
 }
 
-/** 模板里这条规格的文字所用的键 id；英文作品工具是基础规格，键带 `book_en` 前缀（与作品模式的 `book_zh` 对应）。 */
-fun BuiltinToolSpec.templateTextId(): String =
-    if (category == BuiltinToolCategory.BOOK_EN && variantOf == null) "book_en.$id" else id
-
 fun BuiltinToolSpec.resolvedDescription(overrides: Map<String, ToolOverride>, texts: PromptTexts = PromptTexts.ORIGINAL_EN): String =
     overrides[id]?.description?.takeIf { it.isNotBlank() }
-        ?: texts.raw("tool.${templateTextId()}.description")
+        ?: texts.raw("tool.$id.description")
         ?: defaultDescription
 
 fun BuiltinToolSpec.resolvedSystemPrompt(overrides: Map<String, ToolOverride>, texts: PromptTexts = PromptTexts.ORIGINAL_EN): String =
     overrides[id]?.systemPrompt
-        ?: texts.raw("tool.${templateTextId()}.system_prompt")
+        ?: texts.raw("tool.$id.system_prompt")
         ?: defaultSystemPrompt.orEmpty()

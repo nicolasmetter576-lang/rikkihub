@@ -39,6 +39,6 @@
     <string name="dispatch_steward">允許總管派發專家</string>
     <string name="generic_web_search">網路搜尋</string>
     <string name="generic_web_read">讀取網頁</string>
-    <string name="generic_external_read">免審批的外部工具（不含已標明可寫的工具）</string>
+    <string name="generic_external_read">在聊天中的網頁搜尋、助手記憶和 MCP 設定中，分別選擇可使用這些服務的協作者。</string>
     <string name="generic_inherit">僅使用主助手已開啟的工具。純文字模型只接收文字任務。此設定適用於所有協作模式。</string>
 </resources>

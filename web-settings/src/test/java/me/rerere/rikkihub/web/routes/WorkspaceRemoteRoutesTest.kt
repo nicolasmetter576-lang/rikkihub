@@ -27,18 +27,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.map
 import me.rerere.ai.provider.ProviderManager
 import me.rerere.rikkihub.data.ai.FakeContext
-import me.rerere.rikkihub.data.ai.book.BeatWriter
-import me.rerere.rikkihub.data.ai.book.BookAi
-import me.rerere.rikkihub.data.ai.book.BookOutliner
-import me.rerere.rikkihub.data.ai.tools.WorkspacePersistentBashSessionManager
-import me.rerere.rikkihub.data.book.BookManifest
-import me.rerere.rikkihub.data.book.BookReplacer
-import me.rerere.rikkihub.data.book.BookStore
-import me.rerere.rikkihub.data.book.history.BookBranchActions
-import me.rerere.rikkihub.data.book.history.BookHistory
-import me.rerere.rikkihub.data.book.history.BookHistoryActions
-import me.rerere.rikkihub.data.book.history.TurnReviewActions
-import me.rerere.rikkihub.data.book.transfer.BookImporter
 import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.db.dao.WorkspaceDAO
 import me.rerere.rikkihub.data.db.dao.WorkspaceRemoteConfigDAO
@@ -64,7 +52,6 @@ import me.rerere.workspace.WorkspaceManager
 import me.rerere.workspace.ssh.RoutingWorkspaceBackend
 import me.rerere.workspace.ssh.SshConnectionPool
 import me.rerere.workspace.ssh.SshWorkspaceBackend
-import me.rerere.workspace.ssh.SyncedBookSshBackend
 import me.rerere.workspace.ssh.WorkspaceBackendKind
 import okhttp3.OkHttpClient
 import org.apache.sshd.common.file.virtualfs.VirtualFileSystemFactory
@@ -89,9 +76,8 @@ class WorkspaceRemoteRoutesTest {
     val tmp = TemporaryFolder()
 
     @Test
-    fun `remote probe TOFU, remote book manual initialization, missing files repair, and safe unbind`() = testApplication {
+    fun `remote probe TOFU, retired mode normalization, and safe unbind`() = testApplication {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-        val previousObserver = WorkspaceChanges.observers
         val base = tmp.root
         val remoteRoot = File(base, "pc-novel").apply { mkdirs() }
         val hostSubDir = File(remoteRoot, "chapters").apply { mkdirs() }
@@ -131,11 +117,9 @@ class WorkspaceRemoteRoutesTest {
             val manager = WorkspaceManager(wsDir)
             val localBackend = LocalWorkspaceBackend(manager, RootfsInstaller(manager), File("/nonexistent-native"), null)
             val sshBackend = SshWorkspaceBackend(pool, localBackend, File(base, "ssh-tmp"))
-            val syncedBookBackend = SyncedBookSshBackend(pool, sshBackend, localBackend)
-            val routingBackend = RoutingWorkspaceBackend(localBackend, sshBackend, syncedBookBackend) { root ->
+            val routingBackend = RoutingWorkspaceBackend(localBackend, sshBackend) { root ->
                 val entity = workspaceDao.all().firstOrNull { it.root == root }
                 when {
-                    entity?.remoteEnabled == true && entity.bookMode -> WorkspaceBackendKind.SSH_SYNCED_BOOK
                     entity?.remoteEnabled == true -> WorkspaceBackendKind.SSH_DIRECT
                     else -> WorkspaceBackendKind.LOCAL
                 }
@@ -147,35 +131,15 @@ class WorkspaceRemoteRoutesTest {
                 dao = workspaceDao,
                 manager = routingBackend,
                 settingsStore = settings,
-                syncedBookBackend = syncedBookBackend,
             )
             val remoteService = WorkspaceRemoteService(workspaceDao, remoteDao, secretStore, pool, repository)
             val cache = File(base, "cache").apply { mkdirs() }
-            val store = BookStore(repository, cache)
-            val history = BookHistory(scope, freeSpace = { Long.MAX_VALUE })
-            WorkspaceChanges.observers = listOf(history::onChange)
-            val replacer = BookReplacer(store, File(base, "undo"), history)
-            val ai = BookAi(ProviderManager(OkHttpClient(), FakeContext(cache)))
-            val bookServices = WebBookServices(
-                store = store,
-                replacer = replacer,
-                importer = BookImporter(store),
-                outliner = BookOutliner(store, ai, repository, scope) { error("Unexpected outline") },
-                writer = BeatWriter(store, ai, repository, scope) { error("Unexpected beat") },
-                tempDir = cache,
-                history = history,
-                historyActions = BookHistoryActions(store, history),
-                turnActions = TurnReviewActions(store, history),
-                branchActions = BookBranchActions(store, history, replacer),
-                conversationTitle = { null },
-            )
             val testContext = object : android.content.ContextWrapper(null) {
                 override fun getFilesDir(): File = base
                 override fun getCacheDir(): File = cache
                 override fun getApplicationContext(): android.content.Context = this
             }
             val terminal = WebWorkspaceTerminalManager(testContext, repository)
-            val bash = WorkspacePersistentBashSessionManager(testContext, repository, routingBackend)
 
             application {
                 install(ContentNegotiation) { json(JsonInstant) }
@@ -183,8 +147,7 @@ class WorkspaceRemoteRoutesTest {
                 installWebApiStatusPages()
                 routing {
                     route("/api") {
-                        workspaceRoutes(repository, terminal, bash, settings, remoteService = remoteService)
-                        bookRoutes(repository, bookServices)
+                        workspaceRoutes(repository, terminal, settings, remoteService = remoteService)
                     }
                 }
             }
@@ -250,7 +213,7 @@ class WorkspaceRemoteRoutesTest {
             assertFalse(createRaw.contains("s3cret-pass!"))
             val createdWs = JsonInstant.decodeFromString<WorkspaceDto>(createRaw)
             assertTrue(createdWs.remoteEnabled)
-            assertTrue(createdWs.bookMode)
+            assertEquals("normal", createdWs.mode)
             assertNotNull(createdWs.remote)
             assertTrue(createdWs.remote!!.hasSecret)
 
@@ -261,35 +224,8 @@ class WorkspaceRemoteRoutesTest {
             assertTrue(remoteStatus.enabled)
             assertTrue(remoteStatus.remote!!.hasSecret)
 
-            // 5. Opening uninitialized remote book returns 409 BOOK_UNINITIALIZED and does NOT create .book/book.json on PC
-            val uninitBookResp = client.get("/api/workspaces/$wsId/book")
-            assertEquals(HttpStatusCode.Conflict, uninitBookResp.status)
-            val uninitErr = JsonInstant.decodeFromString<ErrorResponse>(uninitBookResp.bodyAsText())
-            assertEquals("BOOK_UNINITIALIZED", uninitErr.errorCode)
+            assertEquals(HttpStatusCode.NotFound, client.get("/api/workspaces/$wsId/book").status)
             assertFalse(File(remoteRoot, ".book/book.json").exists())
-
-            // 6. Manual initialization creates .book/book.json & folders on PC and scans ch1.md
-            val initResp = client.post("/api/workspaces/$wsId/book/initialize")
-            assertEquals(HttpStatusCode.OK, initResp.status)
-            val initializedBook = JsonInstant.decodeFromString<BookDto>(initResp.bodyAsText())
-            assertEquals(listOf("ch1.md"), initializedBook.items.mapNotNull { it.path })
-            assertTrue(File(remoteRoot, ".book/book.json").isFile)
-            assertTrue(File(remoteRoot, ".book/chapters").isDirectory)
-            assertTrue(File(remoteRoot, ".book/branches").isDirectory)
-
-            // 7. Missing chapter file completion creates missing file without touching ch1.md
-            store.edit(wsId) { current ->
-                current.manifest.addChapters(
-                    listOf(me.rerere.rikkihub.data.book.BookChapter(BookManifest.newId(), "chapters/ch2.md", "Chapter 2")),
-                    afterId = current.entries.first().id,
-                )
-            }
-            assertFalse(File(remoteRoot, "chapters/ch2.md").exists())
-            val missingResp = client.post("/api/workspaces/$wsId/book/initialize-missing")
-            assertEquals(HttpStatusCode.OK, missingResp.status)
-            val missingBody = JsonInstant.decodeFromString<BookInitializeMissingResponse>(missingResp.bodyAsText())
-            assertEquals(listOf("chapters/ch2.md"), missingBody.createdPaths)
-            assertTrue(File(remoteRoot, "chapters/ch2.md").isFile)
             assertEquals("# Chapter 1\n\nOpening line on PC.", File(remoteRoot, "ch1.md").readText())
 
             // 8. Unbind remote preserves PC files and clears stored phone secret
@@ -302,7 +238,6 @@ class WorkspaceRemoteRoutesTest {
             assertTrue(File(remoteRoot, "ch1.md").isFile)
             assertEquals("# Chapter 1\n\nOpening line on PC.", File(remoteRoot, "ch1.md").readText())
         } finally {
-            WorkspaceChanges.observers = previousObserver
             pool.closeAll()
             runCatching { sshd.stop(true) }
             scope.cancel()
@@ -346,14 +281,13 @@ class WorkspaceRemoteRoutesTest {
             val manager = WorkspaceManager(File(base, "ws-err"))
             val localBackend = LocalWorkspaceBackend(manager, RootfsInstaller(manager), File("/nonexistent-native"), null)
             val sshBackend = SshWorkspaceBackend(pool, localBackend, File(base, "ssh-tmp-err"))
-            val syncedBookBackend = SyncedBookSshBackend(pool, sshBackend, localBackend)
-            val routingBackend = RoutingWorkspaceBackend(localBackend, sshBackend, syncedBookBackend) { root ->
+            val routingBackend = RoutingWorkspaceBackend(localBackend, sshBackend) { root ->
                 val entity = workspaceDao.all().firstOrNull { it.root == root }
                 if (entity?.remoteEnabled == true) WorkspaceBackendKind.SSH_DIRECT else WorkspaceBackendKind.LOCAL
             }
             val dataStore = PreferenceDataStoreFactory.create(scope = scope, produceFile = { File(base, "settings-err.preferences_pb") })
             val settings = SettingsStore.forTesting(dataStore, MutationRuntime(File(base, "mut-err"), File(base, "res-err")), scope)
-            val repository = WorkspaceRepository(workspaceDao, routingBackend, settings, syncedBookBackend = syncedBookBackend)
+            val repository = WorkspaceRepository(workspaceDao, routingBackend, settings)
             val remoteService = WorkspaceRemoteService(workspaceDao, remoteDao, secretStore, pool, repository)
             val cache = File(base, "cache-err").apply { mkdirs() }
             val testContext = object : android.content.ContextWrapper(null) {
@@ -362,7 +296,6 @@ class WorkspaceRemoteRoutesTest {
                 override fun getApplicationContext(): android.content.Context = this
             }
             val terminal = WebWorkspaceTerminalManager(testContext, repository)
-            val bash = WorkspacePersistentBashSessionManager(testContext, repository, routingBackend)
 
             application {
                 install(ContentNegotiation) { json(JsonInstant) }
@@ -370,7 +303,7 @@ class WorkspaceRemoteRoutesTest {
                 installWebApiStatusPages()
                 routing {
                     route("/api") {
-                        workspaceRoutes(repository, terminal, bash, settings, remoteService = remoteService)
+                        workspaceRoutes(repository, terminal, settings, remoteService = remoteService)
                     }
                 }
             }
@@ -524,17 +457,11 @@ class WorkspaceRemoteRoutesTest {
         override suspend fun setFirstMessageFileSnapshotDepth(id: String, depth: Int, updatedAt: Long) =
             mutate(id) { it.copy(firstMessageFileSnapshotDepth = depth, updatedAt = updatedAt) }
 
-        override suspend fun setBookMode(id: String, enabled: Boolean, updatedAt: Long) =
-            mutate(id) { it.copy(bookMode = enabled, updatedAt = updatedAt) }
 
-        override suspend fun setBookPromptLanguage(id: String, language: String, updatedAt: Long) =
-            mutate(id) { it.copy(bookPromptLanguage = language, updatedAt = updatedAt) }
 
         override suspend fun setRemoteEnabled(id: String, enabled: Boolean, updatedAt: Long) =
             mutate(id) { it.copy(remoteEnabled = enabled, updatedAt = updatedAt) }
 
-        override suspend fun setHarnessMinimal(id: String, enabled: Boolean, updatedAt: Long) =
-            mutate(id) { it.copy(harnessMinimal = enabled, updatedAt = updatedAt) }
         override suspend fun setFreehand(id: String, enabled: Boolean, updatedAt: Long) =
             mutate(id) { it.copy(freehand = enabled, updatedAt = updatedAt) }
 

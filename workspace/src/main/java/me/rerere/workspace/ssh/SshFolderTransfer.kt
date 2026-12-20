@@ -153,7 +153,7 @@ data class PushbackOutcome(
         CONFLICT_COPY,
         /** The PC changed this path since the preview, so its version was kept (and pulled back when syncing only). */
         KEPT_REMOTE,
-        /** The book's final-draft lock refused the phone-side change; neither side was touched. */
+        /** A file lock refused the phone-side change. */
         LOCKED,
         FAILED,
         UNCHECKED,
@@ -182,7 +182,7 @@ data class PushbackResult(
  *
  * Every PC overwrite or delete is preceded by a fresh stat compared with what the plan saw (CAS); a mismatch turns the
  * item into a conflict copy or keeps the PC version, never into a blind overwrite. Phone-side writes go through
- * [WorkspaceChanges] under the FILES root lock, so book history keeps the old version and final-draft locks can refuse.
+ * [WorkspaceChanges] under the FILES root lock.
  */
 class SshFolderTransfer(
     private val pool: SshConnectionPool,

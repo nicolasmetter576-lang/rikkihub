@@ -15,8 +15,9 @@ internal object FreehandPrompts {
 
 任务完成后，直接回复，不再调用工具。这条回复会结束任务，请说明你完成了什么，成果放在哪里。"""
 
-    fun render(transcriptPath: String, wireName: String): String = TEMPLATE
-        .replace("你可以使用的工具是 bash。", "你可以使用的工具是 $wireName。")
+    fun render(transcriptPath: String, wireName: String, collaboration: Collection<String> = emptyList()): String = TEMPLATE
+        .replace("你可以使用的工具是 bash。", if (collaboration.isEmpty()) "你可以使用的工具是 $wireName。"
+            else "操作工作区请使用 $wireName。协作时还可以使用 ${collaboration.joinToString("、")}。")
         .replace("{image_part}", """{"type": "image", "path": "图片路径"}""")
         .replace("{transcript_path}", transcriptPath)
 }

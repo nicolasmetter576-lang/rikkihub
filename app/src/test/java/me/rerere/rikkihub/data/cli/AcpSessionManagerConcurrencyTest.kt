@@ -184,10 +184,7 @@ class AcpSessionManagerConcurrencyTest {
             override suspend fun setShellCompatibilityMode(id: String, enabled: Boolean, updatedAt: Long) = 0
             override suspend fun setFirstMessageFileSnapshot(id: String, enabled: Boolean, updatedAt: Long) = 0
             override suspend fun setFirstMessageFileSnapshotDepth(id: String, depth: Int, updatedAt: Long) = 0
-            override suspend fun setBookMode(id: String, enabled: Boolean, updatedAt: Long) = 0
-            override suspend fun setBookPromptLanguage(id: String, language: String, updatedAt: Long) = 0
             override suspend fun setRemoteEnabled(id: String, enabled: Boolean, updatedAt: Long) = 1
-            override suspend fun setHarnessMinimal(id: String, enabled: Boolean, updatedAt: Long) = 0
             override suspend fun setFreehand(id: String, enabled: Boolean, updatedAt: Long): Int =
                 if (wsMap.computeIfPresent(id) { _, row -> row.copy(freehand = enabled, updatedAt = updatedAt) } != null) 1 else 0
             override suspend fun setCodemodeMode(id: String, mode: String, updatedAt: Long) = 0
@@ -529,10 +526,7 @@ class AcpSessionManagerConcurrencyTest {
                 override suspend fun setShellCompatibilityMode(id: String, enabled: Boolean, updatedAt: Long) = 0
                 override suspend fun setFirstMessageFileSnapshot(id: String, enabled: Boolean, updatedAt: Long) = 0
                 override suspend fun setFirstMessageFileSnapshotDepth(id: String, depth: Int, updatedAt: Long) = 0
-                override suspend fun setBookMode(id: String, enabled: Boolean, updatedAt: Long) = 0
-                override suspend fun setBookPromptLanguage(id: String, language: String, updatedAt: Long) = 0
                 override suspend fun setRemoteEnabled(id: String, enabled: Boolean, updatedAt: Long) = 1
-                override suspend fun setHarnessMinimal(id: String, enabled: Boolean, updatedAt: Long) = 0
                 override suspend fun setFreehand(id: String, enabled: Boolean, updatedAt: Long): Int =
                     if (wsMap.computeIfPresent(id) { _, row -> row.copy(freehand = enabled, updatedAt = updatedAt) } != null) 1 else 0
                 override suspend fun setCodemodeMode(id: String, mode: String, updatedAt: Long) = 0

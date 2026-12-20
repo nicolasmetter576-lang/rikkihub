@@ -109,23 +109,16 @@ class WorkspaceFileWriteContractTest {
         }
     }
 
-    @Test fun decodedUtf8ByteLimitEnforced() {
-        val raw = "{\"content\":\"" + "中".repeat(MAX_FILE_WRITE_CONTENT_BYTES / 3 + 1) + "\"}"
+    @Test fun workspaceWritesAcceptLargeUtf8ContentAndKeepExplicitSkillLimit() {
+        val text = "中".repeat(SKILL_TEXT_MAX_BYTES / 3 + 1) + "🎯"
+        val raw = "{\"content\":\"$text\"}"
+        assertEquals(text, parse(raw).content)
         try {
-            parse(raw)
+            parseWorkspaceFileWriteRequest(raw.toByteArray(), SKILL_TEXT_MAX_BYTES)
             fail("Oversized content accepted")
         } catch (error: FileOperationApiException) {
             assertEquals(HttpStatusCode.PayloadTooLarge, error.status)
             assertEquals("FILE_TOO_LARGE", error.errorCode)
-        }
-    }
-
-    @Test fun transportLimitEnforcedBeforeParsing() {
-        try {
-            parseWorkspaceFileWriteRequest(ByteArray(MAX_FILE_WRITE_BODY_BYTES.toInt() + 1))
-            fail("Oversized body accepted")
-        } catch (error: FileOperationApiException) {
-            assertEquals(HttpStatusCode.PayloadTooLarge, error.status)
         }
     }
 

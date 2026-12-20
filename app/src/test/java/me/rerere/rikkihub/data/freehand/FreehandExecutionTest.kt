@@ -92,7 +92,9 @@ class FreehandExecutionTest {
     private suspend fun create(chat: Conversation = conversation, chosen: Model = model, ws: WorkspaceEntity = row) =
         FreehandBashExecutor.create(tmp.root, tmp.root, repo, ws, chat, chosen, assistant)
 
-    private suspend fun execute(command: String, seconds: Int = 120, failCheckpoint: Boolean = false): JsonObject {
+    private suspend fun execute(
+        command: String, seconds: Int = 120, failCheckpoint: Boolean = false, owner: FreehandBashExecutor = runtime,
+    ): JsonObject {
         val args = buildJsonObject { put("command", command); put("timeout_s", seconds) }
         val call = UIMessagePart.Tool(Uuid.random().toString(), "bash", args.toString())
         val ctx = ToolExecutionContext(call.toolCallId, {}, persistCheckpointCallback = { mutate ->
@@ -101,7 +103,7 @@ class FreehandExecutionTest {
         })
         val tool = createWorkspaceToolSnapshot(row, repo, loadWorkspace = repo::getById,
             toolRunner = WorkspaceGateToolRunner(repo.runtimeGate)).tools.single()
-        val result = withContext(runtime) { tool.executeWithContext!!(args, ctx) }.single() as UIMessagePart.Text
+        val result = withContext(owner) { tool.executeWithContext!!(args, ctx) }.single() as UIMessagePart.Text
         return Json.parseToJsonElement(result.text).jsonObject
     }
 
@@ -114,7 +116,9 @@ class FreehandExecutionTest {
         assertTrue(runCatching { create(chosen = Model()).preflight() }.isFailure)
         assertTrue(runCatching { create(ws = row.copy(toolEnablement = """{"workspace_shell":false}""")).preflight() }.isFailure)
         assertTrue(runCatching { create(conversation.copy(workspaceCwd = "gone")).preflight() }.isFailure)
+        assertTrue(repo.freehandCommandAvailable(row, "/workspace", null))
         File(manager.linuxDir(row.root), "bin/bash").delete()
+        assertFalse(repo.freehandCommandAvailable(row, "/workspace", null))
         assertTrue(runCatching { runtime.preflight() }.exceptionOrNull()!!.message!!.contains("Bash"))
         File(manager.linuxDir(row.root), "bin/sh").delete()
         assertTrue(runCatching { runtime.preflight() }.exceptionOrNull()!!.message!!.contains("Linux"))
@@ -134,6 +138,88 @@ class FreehandExecutionTest {
         assertEquals(2, starts.size)
         assertTrue(starts.all { it.mounts.exposedTargets.isEmpty() && it.extraBinds.single().target == "/.freehand" })
         assertEquals(2, intents.map { it.metadata!!["freehand_execution_id"] }.distinct().size)
+    }
+
+    @Test fun aLargePriorTurnCannotBlockTheCommandOrLoseAnyReceiptsAfterEditingAndReopening() = runBlocking {
+        val old = UIMessage.user("a".repeat(8_500_000) + "🎯旧稿末行")
+        val receipts = listOf(
+            UIMessagePart.Tool("1", "bash", """{"command":"true"}""", listOf(UIMessagePart.Text("first"))),
+            UIMessagePart.Tool("1", "coordinate", """{"action":"ask"}""", listOf(UIMessagePart.Text("second"))),
+        )
+        val input = listOf(old, messages[1].copy(parts = messages[1].parts + receipts), messages.last())
+        runtime.project(input, "bash")
+        runtime.beginBatch(input, "bash")
+        assertEquals("hello", execute("printf hello")["stdout"]!!.jsonPrimitive.content)
+        assertNull(runtime.finishBatch(1))
+        assertFalse(runtime.store.summary(input).active)
+        runtime.beginBatch(input, "bash")
+        val edited = execute("""sed -i 's/history/short/' "${'$'}FREEHAND_DIR/transcript.json"; printf after""")
+        assertEquals("after", edited["stdout"]!!.jsonPrimitive.content)
+        assertNull(runtime.finishBatch(1))
+        runtime.store.accept()
+        val restored = create().store.project(input)
+        assertTrue(restored.first() == old)
+        assertEquals(UIMessagePart.Text("short"), restored[1].parts.first())
+        assertEquals(receipts, restored[1].getTools())
+        assertEquals(messages.last(), restored.last())
+        assertEquals(2, starts.size)
+        assertEquals(2, intents.size)
+    }
+
+    @Test fun uploadedTextIncludesTheWholeSourceRegardlessOfByteCountAndKeepsTheUploadPrivate() = runBlocking {
+        for (length in listOf(70_000, 8_500_000)) {
+            val file = tmp.newFile("chapter-$length.txt")
+            val text = "正文🌕".repeat(length / 10) + "END"
+            file.writeText(text)
+            val document = UIMessagePart.Document(file.toURI().toString(), file.name, "text/plain")
+            val raw = listOf(UIMessage(role = MessageRole.USER, parts = listOf(document)))
+            val result = runtime.project(raw, "bash").single().parts.single() as UIMessagePart.Text
+            assertTrue("length=$length", result.text.endsWith(text))
+            assertFalse(result.text.contains(tmp.root.absolutePath))
+        }
+    }
+
+    @Test fun parallelWorkersEditOnlyTheirOwnTranscriptAndReuseItOnResume() = runBlocking {
+        suspend fun worker(id: String) = FreehandBashExecutor.create(
+            tmp.root, tmp.root, repo, row, conversation, model, assistant, workerId = id, role = "expert:$id",
+        ).also {
+            it.project(messages, "bash")
+            it.beginBatch(messages, "bash")
+        }
+        val left = worker("left")
+        val right = worker("right")
+        val workers = mapOf("left" to left, "right" to right)
+        try {
+            workers.map { (name, worker) ->
+                async {
+                    val result = execute(
+                        """sed -i 's/history/$name/' "${'$'}FREEHAND_DIR/transcript.json"; echo $name > $name; printf 'x%.0s' {1..18000}""",
+                        owner = worker,
+                    )
+                    assertEquals("0", result["exit_code"].toString())
+                    assertNull(worker.finishBatch(1))
+                    assertEquals(name, worker.store.project(messages)[1].toText())
+                    val path = result.getValue("stdout_path").jsonPrimitive.content.removePrefix("/.freehand/")
+                    assertTrue(File(worker.store.exchange, path).isFile)
+                    assertFalse(File(runtime.store.exchange, path).exists())
+                }
+            }.awaitAll()
+            assertEquals(1, starts.map { it.cwd }.distinct().size)
+            assertEquals(2, starts.map { it.extraBinds.single().source }.distinct().size)
+            assertEquals("history", runtime.store.project(messages)[1].toText())
+            assertTrue(left.close())
+            assertTrue(File(right.store.exchange, "transcript.json").isFile)
+            val reopened = worker("left")
+            try {
+                assertEquals("left", reopened.store.project(messages)[1].toText())
+                assertEquals("left\nright\n", execute("cat left right", owner = reopened)["stdout"]!!.jsonPrimitive.content)
+            } finally {
+                reopened.close()
+            }
+        } finally {
+            left.close()
+            right.close()
+        }
     }
 
     @Test fun failedCheckpointStartsNothingAndExpiredApprovalCannotLaunch() = runBlocking {

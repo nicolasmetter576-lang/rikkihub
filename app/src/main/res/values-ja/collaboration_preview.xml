@@ -39,6 +39,6 @@
     <string name="dispatch_steward">管理役が専門家を呼び出す</string>
     <string name="generic_web_search">ウェブ検索</string>
     <string name="generic_web_read">ウェブページの読み取り</string>
-    <string name="generic_external_read">承認不要の外部ツール（書き込み可能と明示されたものを除く）</string>
+    <string name="generic_external_read">ウェブ検索、メモリ、MCP の各設定で、利用を許可する相手を選びます。</string>
     <string name="generic_inherit">アシスタントが有効にしたツールのみ使用します。テキスト専用モデルは文章のタスクのみ受け取ります。すべてのモードに適用されます。</string>
 </resources>

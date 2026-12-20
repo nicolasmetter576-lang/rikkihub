@@ -55,7 +55,6 @@ export type LanSyncFolderStatus = {
 
 export type LanSyncWorkspace = {
   remote: boolean;
-  bookMode: boolean;
   folder: LanSyncFolder | null;
   status: LanSyncFolderStatus | null;
   conflicts: number;

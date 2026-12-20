@@ -121,6 +121,7 @@ import me.rerere.rikkihub.data.projects.ProjectStore
 import me.rerere.rikkihub.data.projects.ProjectTurn
 import org.koin.compose.koinInject
 import me.rerere.rikkihub.data.model.Assistant
+import me.rerere.rikkihub.data.model.PendingToolRef
 import me.rerere.rikkihub.data.model.MessageNode
 import me.rerere.rikkihub.data.repository.memoryId
 import me.rerere.rikkihub.ui.components.charts.ChartCard
@@ -211,8 +212,8 @@ fun ChatMessage(
     onToggleFavorite: (() -> Unit)? = null,
     onTranslate: ((UIMessage, Locale) -> Unit)? = null,
     onClearTranslation: (UIMessage) -> Unit = {},
-    onToolApproval: ((toolCallId: String, approved: Boolean, reason: String) -> Unit)? = null,
-    onToolAnswer: ((toolCallId: String, answer: String) -> Unit)? = null,
+    onToolApproval: ((target: PendingToolRef, approved: Boolean, reason: String) -> Unit)? = null,
+    onToolAnswer: ((target: PendingToolRef, answer: String) -> Unit)? = null,
     onPreviewWorkspaceFile: ((String) -> Unit)? = null,
     onOpenContextBreakdown: (() -> Unit)? = null,
     workspaceCwd: String? = null,
@@ -733,8 +734,8 @@ internal fun MessagePartsBlock(
     parts: List<UIMessagePart>,
     annotations: List<UIMessageAnnotation>,
     loading: Boolean,
-    onToolApproval: ((toolCallId: String, approved: Boolean, reason: String) -> Unit)? = null,
-    onToolAnswer: ((toolCallId: String, answer: String) -> Unit)? = null,
+    onToolApproval: ((target: PendingToolRef, approved: Boolean, reason: String) -> Unit)? = null,
+    onToolAnswer: ((target: PendingToolRef, answer: String) -> Unit)? = null,
     onUserMessageClick: (() -> Unit)? = null,
     isCliSession: Boolean = LocalIsCliSession.current,
     conversationId: kotlin.uuid.Uuid? = null,
@@ -831,12 +832,17 @@ internal fun MessagePartsBlock(
                             }
 
                             is ThinkingStep.ToolStep -> {
-                                key("${step.partIndex}:${step.tool.toolCallId.ifBlank { "${blockIndex}_${step.tool.toolName}" }}") {
+                                key(messageId, step.partIndex, step.tool.toolCallId, step.tool.toolName) {
+                                    val target = messageId?.let { PendingToolRef(it, step.partIndex, step.tool) }
                                     ChatMessageToolStep(
                                         tool = step.tool,
                                         loading = loading && !step.tool.isExecuted,
-                                        onToolApproval = onToolApproval,
-                                        onToolAnswer = onToolAnswer,
+                                        onToolApproval = if (target != null && onToolApproval != null) {
+                                            { approved, reason -> onToolApproval(target, approved, reason) }
+                                        } else null,
+                                        onToolAnswer = if (target != null && onToolAnswer != null) {
+                                            { answer -> onToolAnswer(target, answer) }
+                                        } else null,
                                         workspaceCwd = workspaceCwd,
                                         memoryId = assistant?.memoryId,
                                         conversationId = conversationId,

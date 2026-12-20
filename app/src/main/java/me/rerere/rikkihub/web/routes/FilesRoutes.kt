@@ -14,7 +14,7 @@ import io.ktor.server.routing.delete
 import io.ktor.server.routing.get
 import io.ktor.server.routing.post
 import io.ktor.server.routing.route
-import io.ktor.utils.io.readAvailable
+import io.ktor.utils.io.jvm.javaio.toInputStream
 import me.rerere.document.LegacyOfficeFormat
 import me.rerere.rikkihub.data.db.entity.ManagedFileEntity
 import me.rerere.rikkihub.data.files.FilesManager
@@ -25,11 +25,7 @@ import me.rerere.rikkihub.web.respondManagedWebFile
 import me.rerere.rikkihub.web.resolveManagedWebFile
 import me.rerere.rikkihub.web.dto.UploadFilesResponseDto
 import me.rerere.rikkihub.web.dto.UploadedFileDto
-import java.io.ByteArrayOutputStream
 import java.io.File
-
-private const val MAX_UPLOAD_FILE_SIZE_BYTES = 20 * 1024 * 1024 // 20 MB
-private const val MAX_UPLOAD_PARTS = 32 // bounded multipart: parts beyond this are rejected
 
 fun Route.filesRoutes(
     filesManager: FilesManager,
@@ -38,48 +34,38 @@ fun Route.filesRoutes(
     route("/files") {
         // POST /api/files/upload - Upload files
         post("/upload") {
-            val multipart = call.receiveMultipart()
+            val multipart = call.receiveMultipart(formFieldLimit = Long.MAX_VALUE)
             val uploadedFiles = mutableListOf<UploadedFileDto>()
             val rejected = mutableListOf<UploadFilesResponseDto.Rejected>()
-            var partCount = 0
 
             while (true) {
                 val part = multipart.readPart() ?: break
-                partCount += 1
                 try {
-                    if (partCount > MAX_UPLOAD_PARTS) {
-                        throw BadRequestException("Too many upload parts (max $MAX_UPLOAD_PARTS)")
-                    }
                     when (part) {
                         is PartData.FileItem -> {
                             val originalFileName = part.originalFileName
                                 ?.takeIf { it.isNotBlank() }
                                 ?: "file"
                             val displayName = sanitizeDisplayName(originalFileName)
-                            val bytes = readPartBytes(part, MAX_UPLOAD_FILE_SIZE_BYTES)
-                            val mimeType = if (part.name == "legacyOffice" &&
-                                part.contentType?.withoutParameters()?.toString() == "application/x-cfb"
-                            ) {
-                                when (val type = LegacyOfficeFormat.identify(bytes)) {
+                            val type = part.contentType?.withoutParameters()?.toString()
+                            val entity = if (part.name == "legacyOffice" && type == "application/x-cfb") {
+                                val bytes = part.provider().toInputStream().use { it.readBytes() }
+                                val mime = when (val format = LegacyOfficeFormat.identify(bytes)) {
                                     LegacyOfficeFormat.DOC -> "application/msword"
                                     LegacyOfficeFormat.XLS -> "application/vnd.ms-excel"
-                                    LegacyOfficeFormat.INVALID, LegacyOfficeFormat.ENCRYPTED, LegacyOfficeFormat.UNSUPPORTED -> {
-                                        rejected.add(UploadFilesResponseDto.Rejected(displayName, type.name.lowercase()))
+                                    else -> {
+                                        rejected.add(UploadFilesResponseDto.Rejected(displayName, format.name.lowercase()))
                                         continue
                                     }
                                 }
+                                filesManager.saveUploadFromBytes(bytes, displayName, mime)
                             } else {
-                                part.contentType?.toString() ?: "application/octet-stream"
+                                val mime = part.contentType?.toString() ?: "application/octet-stream"
+                                filesManager.saveManagedUpload(displayName, mime) { out ->
+                                    val size = part.provider().toInputStream().use { it.copyTo(out) }
+                                    if (size == 0L) throw BadRequestException("Uploaded file is empty")
+                                }
                             }
-                            if (bytes.isEmpty()) {
-                                throw BadRequestException("Uploaded file is empty")
-                            }
-
-                            val entity = filesManager.saveUploadFromBytes(
-                                bytes = bytes,
-                                displayName = displayName,
-                                mimeType = mimeType,
-                            )
                             uploadedFiles.add(entity.toUploadedFileDto(filesManager))
                         }
 
@@ -186,27 +172,6 @@ fun Route.assetsRoutes(context: Context) {
             }
         }
     }
-}
-
-private suspend fun readPartBytes(part: PartData.FileItem, maxBytes: Int): ByteArray {
-    val input = part.provider()
-    val output = ByteArrayOutputStream()
-    val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
-    var totalBytes = 0
-
-    while (true) {
-        val read = input.readAvailable(buffer, 0, buffer.size)
-        if (read <= 0) break
-
-        totalBytes += read
-        if (totalBytes > maxBytes) {
-            throw BadRequestException("File too large: max ${maxBytes / (1024 * 1024)} MB")
-        }
-
-        output.write(buffer, 0, read)
-    }
-
-    return output.toByteArray()
 }
 
 private val CONTROL_CHAR_REGEX = Regex("[\\u0000-\\u001F\\u007F]")

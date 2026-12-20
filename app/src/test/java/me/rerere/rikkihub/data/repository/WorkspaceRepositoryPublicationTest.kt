@@ -11,9 +11,6 @@ import me.rerere.workspace.WorkspaceTextWriteGuard
 import me.rerere.workspace.WorkspaceTextSnapshot
 import me.rerere.rikkihub.data.db.dao.WorkspaceRemoteConfigDAO
 import me.rerere.rikkihub.data.db.entity.WorkspaceRemoteConfigEntity
-import me.rerere.rikkihub.data.book.history.BookHistory
-import me.rerere.rikkihub.data.book.history.BookLockedException
-import me.rerere.rikkihub.data.book.history.HistorySource
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -32,7 +29,6 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.yield
-import me.rerere.rikkihub.data.ai.tools.BookPromptLanguage
 import me.rerere.rikkihub.data.db.entity.WorkspaceMode
 import me.rerere.rikkihub.data.ai.tools.BuiltinToolIds
 import me.rerere.rikkihub.data.ai.tools.SubagentPresetConflictException
@@ -231,31 +227,10 @@ class WorkspaceRepositoryPublicationTest {
                 publish()
                 1
             }
-        override suspend fun setBookMode(id: String, enabled: Boolean, updatedAt: Long): Int =
-            statement.withLock {
-                val row = rows[id] ?: return@withLock 0
-                rows[id] = row.copy(bookMode = enabled, updatedAt = updatedAt)
-                publish()
-                1
-            }
-        override suspend fun setBookPromptLanguage(id: String, language: String, updatedAt: Long): Int =
-            statement.withLock {
-                val row = rows[id] ?: return@withLock 0
-                rows[id] = row.copy(bookPromptLanguage = language, updatedAt = updatedAt)
-                publish()
-                1
-            }
         override suspend fun setRemoteEnabled(id: String, enabled: Boolean, updatedAt: Long): Int =
             statement.withLock {
                 val row = rows[id] ?: return@withLock 0
                 rows[id] = row.copy(remoteEnabled = enabled, updatedAt = updatedAt)
-                publish()
-                1
-            }
-        override suspend fun setHarnessMinimal(id: String, enabled: Boolean, updatedAt: Long): Int =
-            statement.withLock {
-                val row = rows[id] ?: return@withLock 0
-                rows[id] = row.copy(harnessMinimal = enabled, updatedAt = updatedAt)
                 publish()
                 1
             }
@@ -534,82 +509,7 @@ class WorkspaceRepositoryPublicationTest {
         }
     }
 
-    @Test
-    fun `manual saves can move a passage lock but reply commits cannot change it and must keep the exact raw version`() = runBlocking {
-        newHarness().use { h ->
-            val manager = WorkspaceManager(h.baseDir)
-            val history = BookHistory(this, freeSpace = { Long.MAX_VALUE })
-            val repo = WorkspaceRepository(
-                h.dao, LocalWorkspaceBackend(manager, RootfsInstaller(manager), File("/nonexistent-native"), null),
-                detachedSettingsStore(), bookHistory = history,
-            )
-            h.dao.insert(newWorkspace("a").copy(bookMode = true))
-            manager.ensureWorkspace("a")
-            val files = manager.filesDir("a")
-            val file = files.resolve("chapter.txt").apply { writeText("\uFEFF原稿已锁定，请勿替换这一段。\r\n后记\r\n") }
-            history.setBooks(mapOf("a" to files))
-            history.lockPassage("a", file.name, file.readBytes(), 0..0, web = false)
-            val previous = WorkspaceChanges.observers
-            WorkspaceChanges.observers = listOf(history::onChange)
-            try {
-                val target = repo.EditorFile("a", WorkspaceStorageArea.FILES, file.name)
-                val (disk, source) = target.read(null)
-                val edited = disk.content.replace("已", "刚")
-                val (baseline, savedSource) = target.write(edited, disk.revision, source, null)
-                val before = file.readBytes()
-                val failure = runCatching {
-                    target.write(disk.content, baseline, savedSource, WorkspaceRepository.ReplyEdit(2..2) { true })
-                }
-                assertTrue(failure.exceptionOrNull() is BookLockedException)
-                val at = edited.indexOf("后记")
-                val reply = WorkspaceRepository.ReplyEdit(at until at + 2) { true }
-                val (next, newSource) = target.write(edited.replace("后记", "后记   "), baseline, savedSource, reply)
-                assertEquals("\uFEFF原稿刚锁定，请勿替换这一段。\r\n后记   \r\n", file.readText())
-                assertTrue(checkNotNull(history.editorStore("a", files).read(baseline)).contentEquals(before))
-                assertEquals(next, target.read(newSource).first.revision)
-            } finally {
-                WorkspaceChanges.observers = previous
-            }
-        }
-    }
 
-    @Test
-    fun `note append registers a book before it checks a chapter lock`() = runBlocking {
-        newHarness().use { h ->
-            val workspace = newWorkspace("book").copy(bookMode = true)
-            h.dao.insert(workspace)
-            val manager = WorkspaceManager(h.baseDir)
-            manager.ensureWorkspace(workspace.root)
-            val files = manager.filesDir(workspace.root)
-            val chapter = files.resolve("chapter.md").apply { writeText("Final chapter") }
-            val history = BookHistory(this, freeSpace = { Long.MAX_VALUE })
-            history.setBooks(mapOf(workspace.id to files))
-            history.lockChapter(workspace.id, chapter.name, chapter.readBytes(), web = false)
-            history.setBooks(emptyMap())
-
-            val repository = WorkspaceRepository(
-                h.dao, LocalWorkspaceBackend(manager, RootfsInstaller(manager), File("/nonexistent-native"), null),
-                detachedSettingsStore(), bookHistory = history,
-            )
-            val previous = WorkspaceChanges.observers
-            var source: HistorySource? = null
-            WorkspaceChanges.observers = listOf({
-                source = BookHistory.currentSource()
-                history.onChange(it)
-            })
-            try {
-                val error = runCatching {
-                    repository.appendNoteToFile(workspace.id, chapter.name, "More", create = false)
-                }.exceptionOrNull() as BookLockedException
-                assertEquals(BookLockedException.Reason.CHAPTER, error.reason)
-                assertEquals(HistorySource.Manual, source)
-                assertEquals("Final chapter", chapter.readText())
-                assertTrue(history.isBook(workspace.id))
-            } finally {
-                WorkspaceChanges.observers = previous
-            }
-        }
-    }
 
     @Test
     fun `note append never repeats a write after the target revision changes`() = runBlocking {
@@ -641,7 +541,7 @@ class WorkspaceRepositoryPublicationTest {
     }
 
     @Test
-    fun `note destinations exclude metadata traversal and symlink aliases`() = runBlocking {
+    fun `note destinations allow former metadata but reject traversal and symlink aliases`() = runBlocking {
         newHarness().use { h ->
             val workspace = newWorkspace("writing")
             h.dao.insert(workspace)
@@ -650,12 +550,14 @@ class WorkspaceRepositoryPublicationTest {
             val files = manager.filesDir(workspace.root)
             val metadata = files.resolve(".book").apply { mkdirs() }.resolve("private.md").apply { writeText("Private") }
             Files.createSymbolicLink(files.resolve("alias.md").toPath(), metadata.toPath())
-            for (path in listOf(".book/private.md", "../outside.md", "alias.md")) {
+            for (path in listOf("../outside.md", "alias.md")) {
                 val failure = runCatching { h.repo.appendNoteToFile(workspace.id, path, "Extra", create = false) }
                     .exceptionOrNull() as WorkspaceFileOperationException
                 assertEquals(WorkspaceFileOperationException.INVALID_PATH, failure.code)
             }
             assertEquals("Private", metadata.readText())
+            h.repo.appendNoteToFile(workspace.id, ".book/private.md", "Extra", create = false)
+            assertEquals("Private\nExtra", metadata.readText())
             h.repo.appendNoteToFile(workspace.id, "new.md", "# One", create = true)
             h.repo.appendNoteToFile(workspace.id, "new.md", "# Two", create = false)
             assertEquals("# One\n# Two", files.resolve("new.md").readText())
@@ -1491,7 +1393,7 @@ class WorkspaceRepositoryPublicationTest {
     fun `new workspaces start with the subagent tool off and other tools on`() = runBlocking {
         newHarness().use { h ->
             for (mode in WorkspaceMode.entries) {
-                val created = h.repo.create("new-$mode", mode, BookPromptLanguage.ZH)
+                val created = h.repo.create("new-$mode", mode)
                 assertEquals(mode, created.mode)
                 val enablement = WorkspaceToolEnablement.parse(h.dao.getById(created.id)!!.toolEnablement)
                 assertEquals(mapOf(BuiltinToolIds.SUBAGENT to false), enablement)

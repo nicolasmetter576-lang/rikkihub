@@ -94,7 +94,6 @@ class WorkspaceSubagentRunnerStatsTest {
             parentAssistant = testAssistant(),
             parentModel = model,
             cwd = null,
-            harnessMinimal = false,
             allowContext = false,
             subagentModelId = null,
             args = JsonInstant.parseToJsonElement("""{"prompt":"do the task","description":"demo"}"""),
@@ -390,7 +389,6 @@ class WorkspaceSubagentRunnerStatsTest {
                 capabilities = WorkspaceRequestCapabilities(
                     workspaceId = "ws-1",
                     workspaceName = "ws",
-                    harnessMinimal = false,
                     availableToolNames = emptyMap(),
                     exposedTargets = emptySet(),
                 ),
@@ -536,6 +534,6 @@ class WorkspaceSubagentRunnerStatsTest {
         assertEquals(draft, received["summary"]!!.jsonPrimitive.content)
         val messages = JsonInstant.decodeFromJsonElement<List<UIMessage>>(harness.logJson()["messages"]!!)
         assertEquals(draft, lastAssistantText(messages))
-        assertEquals(4000, harness.logJson()["summary"]!!.jsonPrimitive.content.length)
+        assertEquals(draft, harness.logJson()["summary"]!!.jsonPrimitive.content)
     }
 }

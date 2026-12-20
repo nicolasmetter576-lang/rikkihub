@@ -118,6 +118,12 @@ internal class InMemoryBoardStewardDAO : BoardStewardDAO {
         getMessages(conversationId).filter { it.kind == "CHECKPOINT" }.map { it.seq }
     override suspend fun messagesBefore(conversationId: String, before: Long, limit: Int) =
         getMessages(conversationId).filter { it.seq < before }.asReversed().take(limit)
+    override suspend fun requestsInTurn(conversationId: String, seq: Long): List<BoardStewardMessageEntity> {
+        val target = messages[conversationId to seq]?.takeIf { it.kind == "USER" } ?: return emptyList()
+        return getMessages(conversationId).filter {
+            it.kind == "USER" && (it.seq == seq || target.turnSeq != null && it.turnSeq == target.turnSeq)
+        }
+    }
     override suspend fun maxSeq(conversationId: String) = messages.keys.filter { it.first == conversationId }.maxOfOrNull { it.second } ?: 0L
     override suspend fun getMessagesWithStatus(status: String) = messages.values.filter { it.status == status }
     override suspend fun insertMessages(messages: List<BoardStewardMessageEntity>) {
@@ -152,10 +158,17 @@ internal class InMemoryBoardStewardDAO : BoardStewardDAO {
         inbox[item.id] = item
         notifyChanged()
     }
-    override suspend fun getInbox(conversationId: String) = inbox.values.filter { it.conversationId == conversationId }
-    override fun observeInbox(conversationId: String): Flow<List<BoardStewardInboxEntity>> =
-        changes.map { getInboxNow(conversationId) }
-    private fun getInboxNow(conversationId: String) = inbox.values.filter { it.conversationId == conversationId }
+    override suspend fun receivedMaterial(conversationId: String, id: String) = inbox[id]?.conversationId == conversationId
+    override suspend fun inboxRows(conversationId: String, chunkSize: Int, itemId: String?) =
+        inbox.values.filter { it.conversationId == conversationId && (itemId == null || it.id == itemId) }.map {
+            BoardStewardDAO.InboxRow(it, it.text.encodeToByteArray().size)
+        }
+    override suspend fun inboxChunk(id: String, offset: Int, chunkSize: Int): ByteArray =
+        inbox.getValue(id).text.encodeToByteArray().let { it.copyOfRange(offset, minOf(it.size, offset + chunkSize)) }
+    override fun observeInboxIds(conversationId: String) =
+        changes.map { inbox.values.filter { it.conversationId == conversationId }.map { it.id } }
+    override fun observeInboxPreviews(conversationId: String, characters: Int) =
+        observeInbox(conversationId).map { rows -> rows.map { it.copy(text = it.text.take(characters)) } }
     override suspend fun deleteInbox(ids: List<String>) {
         ids.forEach { inbox.remove(it) }
         notifyChanged()

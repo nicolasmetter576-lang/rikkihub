@@ -21,7 +21,6 @@ class PromptCatalogDumpTest {
                     "category" to JsonPrimitive(spec.category.name),
                     "isTool" to JsonPrimitive(spec.isTool),
                     "renamable" to JsonPrimitive(spec.renamable),
-                    "variantOf" to (spec.variantOf?.let(::JsonPrimitive) ?: JsonNull),
                     "defaultName" to JsonPrimitive(spec.defaultName),
                     "description" to JsonPrimitive(spec.defaultDescription),
                     "systemPrompt" to (spec.defaultSystemPrompt?.let(::JsonPrimitive) ?: JsonNull),

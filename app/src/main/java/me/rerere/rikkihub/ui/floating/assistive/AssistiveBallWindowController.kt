@@ -2715,7 +2715,11 @@ internal class AssistiveBallWindowController(
                 actions.open(AssistiveRouteRequest.Chat(id), this)
             },
             onOpenFullText = onOpenFullText,
-            onToolApproval = { tool, approved -> reportFailure { chatService.handleToolApproval(id, tool, approved) } },
+            onToolApproval = { tool, approved, messageId, partIndex ->
+                reportFailure {
+                    chatService.handleToolApproval(id, tool, approved, messageId = messageId, partIndex = partIndex)
+                }
+            },
             onReviewCodemode = onReviewCodemode,
             onStop = {
                 if (state.compressing && state.isCliSession) chatService.cancelCompression(id)

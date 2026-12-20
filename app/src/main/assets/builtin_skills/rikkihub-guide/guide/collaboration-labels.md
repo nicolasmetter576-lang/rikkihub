@@ -6,6 +6,9 @@
 |---|---|---|---|---|---|---|
 | Collaboration | 协作模式 | 協作模式 | 連携モード | 협업 모드 | Zusammenarbeit | Совместная работа |
 | Done | 完成 | 完成 | 完了 | 완료 | Fertig | Готово |
+| Current value | 当前值 | 目前的值 | 現在の値 | 현재 값 | Aktueller Wert | Текущее значение |
+| Use current value | 采用当前值 | 採用目前的值 | 現在の値を使う | 현재 값 사용 | Aktuellen Wert verwenden | Текущее значение |
+| Save my draft | 保存我的草稿 | 儲存我的草稿 | 下書きを保存 | 내 초안 저장 | Meinen Entwurf speichern | Сохранить мой черновик |
 | Save | 保存 | 儲存 | 保存 | 저장 | Speichern | Сохранить |
 | Auto | 自动 | 自動 | 自動 | 자동 | Automatisch | Авто |
 | Use assistant settings | 恢复跟随助手 | 恢復跟隨助理 | アシスタントの設定に戻す | 어시스턴트 설정으로 복원 | Assistenteneinstellungen übernehmen | Вернуть настройки ассистента |
@@ -16,17 +19,14 @@
 | Select none | 全不选 | 全部不選 | すべて解除 | 모두 해제 | Keine auswählen | Снять все отметки |
 | Collaboration model | 协作模型 | 協作模型 | 連携モデル | 협업 모델 | Kooperationsmodell | Модель совместной работы |
 | Follow up automatically after replies | 回复后自动跟进 | 回覆後自動跟進 | 返信後に自動でフォロー | 답변 후 자동으로 후속 작업 | Antworten automatisch nachbereiten | Автоматически продолжать после ответа |
-| Let the main chat contact and hear from the companion | 主会话知道助手，可呼叫和收信 | 主對話知道助理，可呼叫和收信 | メインからの呼び出しと受信を許可 | 기본 채팅에서 호출 및 수신 허용 | Kontakt und Nachrichten im Hauptchat erlauben | Разрешить вызовы и получение сообщений в основном чате |
 | Allow specialist delegation | 允许派发专家 | 允許派發專家 | 専門家への依頼を許可 | 전문가에게 위임 허용 | Aufgaben an Experten delegieren | Разрешить вызов экспертов |
 | General subagent | 通用子代理 | 通用子代理 | 汎用サブエージェント | 범용 하위 에이전트 | Allgemeiner Unteragent | Универсальный субагент |
 | Web search | 联网搜索 | 網路搜尋 | ウェブ検索 | 웹 검색 | Websuche | Поиск в интернете |
 | Read web pages | 网页读取 | 讀取網頁 | ウェブページの読み取り | 웹 페이지 읽기 | Webseiten lesen | Чтение веб-страниц |
-| External tools without approval, excluding tools marked writable | 免审批的外部工具（不含已标明可写的工具） | 免審批的外部工具（不含已標明可寫的工具） | 承認不要の外部ツール（書き込み可能と明示されたものを除く） | 승인이 필요 없는 외부 도구(쓰기 가능으로 표시된 도구 제외) | Externe Tools ohne Freigabe, außer als schreibend gekennzeichneten Tools | Внешние инструменты без подтверждения, кроме помеченных для записи |
 | Steward assigns specialists | 允许总管派发专家 | 允許總管派發專家 | 管理役が専門家を呼び出す | 관리자의 전문가 배정 | Experten durch Leitung | Координатор назначает экспертов |
 | Use parent chat model | 跟随父聊天模型 | 跟隨上層對話模型 | 親チャットのモデルを使用 | 상위 대화 모델 따르기 | Modell des übergeordneten Chats verwenden | Модель родительского чата |
 | Allow excerpts | 允许传入摘录 | 允許傳入摘錄 | 抜粋の受け渡しを許可 | 발췌문 전달 허용 | Auszüge zulassen | Разрешить передачу отрывков |
 | Ask before starting | 启动前需要确认 | 啟動前需要確認 | 開始前に確認する | 시작 전 확인 | Vor dem Start nachfragen | Спрашивать перед запуском |
-| Also allow specialists | 同时允许派发专家 | 同時允許派發專家 | 専門家への依頼も許可 | 전문가 위임도 허용 | Auch Fachleute zulassen | Также разрешить специалистов |
 | Use assistant default | 恢复跟随 | 恢復跟隨 | 既定値に戻す | 기본값 복원 | Vorgabe übernehmen | Как у ассистента |
 | Quick fix | 一键修复 | 一鍵修復 | クイック修正 | 바로 해결 | Schnell beheben | Исправить |
 | Advanced · Legacy workspace links | 进阶 · 旧工作区关联 | 進階 · 舊工作區關聯 | 詳細 · 従来のワークスペース連携 | 고급 · 기존 작업 공간 연결 | Erweitert · Alte Verknüpfungen | Дополнительно · прежние привязки |
@@ -36,6 +36,8 @@
 | Design with AI | 让模型设计 | 讓模型設計 | AI に設計を依頼 | 모델에게 설계 요청 | Mit KI gestalten | Поручить модели |
 | Update | 更新 | 更新 | 更新 | 업데이트 | Aktualisieren | Обновить |
 | Inbox | 收件箱 | 收件匣 | 受信箱 | 받은 편지함 | Posteingang | Входящие |
+| Show full text | 查看全文 | 查看全文 | 全文を表示 | 전체 내용 보기 | Volltext anzeigen | Весь текст |
+| Hold original and continue | 暂存原稿并继续 | 暫存原稿並繼續 | 原稿を保留して次へ | 원본 보류 후 계속 | Original zurückstellen und fortfahren | Отложить оригинал и продолжить |
 | Send to current recipient | 按当前身份重投 | 依目前身分重送 | 現在の宛先に再送 | 현재 수신자에게 다시 보내기 | An aktuelles Ziel senden | Отправить текущему получателю |
 | Main chat | 主会话 | 主對話 | メイン | 기본 채팅 | Hauptchat | Основной чат |
 | Send material | 单独发资料 | 單獨傳資料 | 資料を送る | 자료 보내기 | Material senden | Отправить материалы |
@@ -80,8 +82,45 @@
 | Use this version | 切换到此版 | 切換到此版 | この版に切り替える | 이 버전 사용 | Diese Version verwenden | Выбрать версию |
 | Unfinished | 未完成 | 未完成 | 未完了 | 미완료 | Unvollständig | Не завершена |
 
-有一条待处理的记忆修改时，按钮上的数字表示待审阅数量。
+有待审阅的操作时，按钮上的数字表示请求数量。
 
 | English | 简体中文 | 繁體中文 | 日本語 | 한국어 | Deutsch | Русский |
 |---|---|---|---|---|---|---|
 | Review (1) | 审阅（1） | 審閱（1） | 確認（1） | 검토 (1) | Prüfen (1) | Проверить (1) |
+
+## 任务恢复与答复
+
+| English | 简体中文 | 繁體中文 | 日本語 | 한국어 | Deutsch | Русский |
+|---|---|---|---|---|---|---|
+| Review and continue | 核对并继续 | 核對並繼續 | 確認して続ける | 확인 후 계속 | Prüfen und fortfahren | Проверить и продолжить |
+| Select result | 用这份 | 用這份 | この結果を使う | 이 결과 선택 | Auswählen | Выбрать |
+| Continue with the selected result | 用所选成果继续 | 用所選成果繼續 | 選んだ結果で続ける | 선택한 결과로 계속 | Mit Auswahl fortfahren | Продолжить с выбранным результатом |
+| Skip this step | 跳过此步 | 跳過此步 | この手順を省く | 이 단계 건너뛰기 | Überspringen | Пропустить |
+| Treat as done | 按已做处理 | 視為已做 | 実施済みとみなす | 완료로 간주 | Als erledigt behandeln | Считать выполненным |
+| Keep for review | 留待核实 | 留待核實 | 確認待ちにする | 확인 보류 | Offen lassen | Проверить позже |
+| View question and reply | 查看原问并代答 | 查看原問並代答 | 質問を確認して回答 | 질문 보기 및 답변 | Frage ansehen und beantworten | Открыть вопрос и ответить |
+| Use for current question | 改答当前问题 | 改答目前問題 | 現在の質問に使う | 현재 질문에 사용 | Für aktuelle Frage verwenden | Ответить на текущий вопрос |
+| Use as instructions | 改作补充要求 | 改作補充要求 | 追加指示に使う | 추가 요청으로 사용 | Als Anweisung verwenden | Использовать как указание |
+| Continue with available results | 先用已有结果继续 | 先用已有結果繼續 | 届いた結果で先に進む | 현재 결과로 계속 | Mit vorhandenen Ergebnissen fortfahren | Продолжить с доступными результатами |
+| Resume selected | 恢复所选 | 恢復所選 | 選択を再開 | 선택 항목 재개 | Auswahl fortsetzen | Возобновить выбранные |
+| Not now | 暂不恢复 | 暫不恢復 | 後で | 나중에 | Später | Позже |
+| Needs verification | 状态待核实 | 狀態待確認 | 要確認 | 확인 필요 | Zu prüfen | Нужна проверка |
+| Review remaining steps | 逐项核对 | 逐項核對 | 項目別に確認 | 각 단계 확인 | Einzeln prüfen | Проверить действия |
+| Save review | 保存核对结果 | 儲存核對結果 | 確認内容を保存 | 확인 결과 저장 | Prüfung speichern | Сохранить решение |
+| Ask to repeat this step | 明确要求重做此步 | 要求重做此步 | 再実行を依頼 | 이 단계 재실행 요청 | Erneut anfordern | Запросить повтор |
+| Continue in the main chat with this result (new task) | 用这份交给主聊继续（新任务） | 用這份交給主聊天繼續（新任務） | この成果でメインチャットを再開（新規タスク） | 이 결과로 메인 채팅에서 계속하기(새 작업) | Mit diesem Ergebnis im Hauptchat fortfahren (neue Aufgabe) | Продолжить с результатом в основном чате (новая задача) |
+| Send the original request and progress to the main chat (new task) | 将原要求和进度交给主聊继续（新任务） | 將原要求和進度交給主聊天繼續（新任務） | 依頼と進捗をメインチャットに渡す（新規タスク） | 원래 요청과 진행 상황을 메인 채팅으로 보내기(새 작업) | Anfrage und Fortschritt an den Hauptchat senden (neue Aufgabe) | Передать запрос и наработки в основной чат (новая задача) |
+| Technical details | 查看操作详情 | 查看操作詳情 | 操作の詳細 | 작업 세부 정보 | Technische Details | Технические сведения |
+
+## 协作者的外部工具
+
+| English | 简体中文 | 繁體中文 | 日本語 | 한국어 | Deutsch | Русский |
+|---|---|---|---|---|---|---|
+| Collaborator access | 哪些协作者可以使用 | 哪些協作者可以使用 | 利用を許可する相手 | 사용 가능한 협업자 | Zugriff für Mitwirkende | Доступ участников |
+| Follow original choice | 恢复原选择 | 恢復原選擇 | 元の選択に戻す | 원래 선택으로 복원 | Ursprüngliche Auswahl | Исходный выбор |
+| Declared read-only | 已声明只读 | 已聲明唯讀 | 読み取り専用と明示 | 읽기 전용으로 명시 | Als schreibgeschützt angegeben | Заявлено только чтение |
+| May modify data | 可能修改 | 可能修改 | 変更の可能性あり | 수정 가능 | Kann Daten ändern | Возможны изменения |
+| Read/write access not declared | 未声明读写 | 未聲明讀寫 | 読み書きの指定なし | 읽기 및 쓰기 미지정 | Lese- und Schreibzugriff nicht angegeben | Права на чтение и запись не указаны |
+| Asks before use | 使用前询问 | 使用前詢問 | 利用前に確認 | 사용 전 확인 | Vor Nutzung fragen | Запрос перед вызовом |
+| No confirmation required | 无需询问 | 無須詢問 | 確認不要 | 확인 필요 없음 | Keine Bestätigung nötig | Подтверждение не требуется |
+| Currently unavailable | 当前未提供 | 目前未提供 | 現在は利用不可 | 현재 사용할 수 없음 | Derzeit nicht verfügbar | Сейчас недоступно |

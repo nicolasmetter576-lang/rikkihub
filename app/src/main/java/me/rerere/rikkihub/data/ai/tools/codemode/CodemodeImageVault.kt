@@ -1,12 +1,13 @@
 package me.rerere.rikkihub.data.ai.tools.codemode
 
+import androidx.core.net.toUri
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkihub.data.files.FilesManager
 import java.io.File
+import java.io.OutputStream
 import java.nio.file.Files
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
-import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
 import kotlin.io.encoding.Base64
@@ -33,7 +34,7 @@ internal class CodemodeImageVaultElement(
 class CodemodeImageVault(
     runId: String,
     cacheDir: File,
-    private val commitToFilesManager: suspend (List<ByteArray>) -> List<String>,
+    private val commitToFilesManager: suspend (File) -> String?,
 ) {
     constructor(
         runId: String,
@@ -42,55 +43,37 @@ class CodemodeImageVault(
     ) : this(
         runId = runId,
         cacheDir = cacheDir,
-        commitToFilesManager = { byteList ->
-            filesManager.createChatFilesByByteArrays(byteList).map { it.toString() }
+        commitToFilesManager = { file ->
+            val stored = filesManager.saveManagedUpload("image.png", "image/png") { out ->
+                file.inputStream().use { it.copyTo(out) }
+            }
+            checkNotNull(filesManager.resolveUploadFile(stored)).toUri().toString()
         },
     )
 
     companion object {
-        const val MAX_STAGED_IMAGES = 8
-        const val MAX_TOTAL_BYTES = 16L * 1024 * 1024
-        const val MAX_SINGLE_IMAGE_BYTES = 8L * 1024 * 1024
         const val MAX_DATA_URL_BYTES = 2L * 1024 * 1024
         private val DATA_URL_REGEX = Regex("""^data:(image/[a-zA-Z0-9.+-]+);base64,(.+)$""", RegexOption.DOT_MATCHES_ALL)
     }
 
-    private data class StagedEntry(
-        val handle: String,
-        val file: File,
-        val mimeType: String,
-        val sizeBytes: Long,
-    )
-
     private val safeRunId = runId.replace(Regex("[^A-Za-z0-9_-]"), "_").take(64).ifEmpty { "run" }
     private val stagingDir = File(File(cacheDir, "codemode_tmp"), safeRunId)
-    private val entries = ConcurrentHashMap<String, StagedEntry>()
+    private val entries = ConcurrentHashMap<String, File>()
     private val committedOrder = ArrayList<String>()
     private val commitLock = Any()
     private val nextIndex = AtomicInteger(0)
-    private val totalBytes = AtomicLong(0L)
 
-    fun stageBytes(bytes: ByteArray, mimeType: String = "image/png"): String {
-        val size = bytes.size.toLong()
-        require(size > 0L) { "Cannot stage empty image." }
-        require(size <= MAX_SINGLE_IMAGE_BYTES) {
-            "Image exceeds single-image limit (${MAX_SINGLE_IMAGE_BYTES / (1024 * 1024)} MiB)."
-        }
+    fun stageBytes(bytes: ByteArray, mimeType: String = "image/png"): String =
+        stageImage(mimeType) { it.write(bytes) }
+
+    internal inline fun stageImage(mimeType: String, write: (OutputStream) -> Unit): String {
         val idx = nextIndex.incrementAndGet()
-        if (idx > MAX_STAGED_IMAGES) {
-            error("Codemode staged image quota exceeded (max $MAX_STAGED_IMAGES images per run).")
-        }
-        val newTotal = totalBytes.addAndGet(size)
-        if (newTotal > MAX_TOTAL_BYTES) {
-            totalBytes.addAndGet(-size)
-            error("Codemode staged image total size exceeded (max ${MAX_TOTAL_BYTES / (1024 * 1024)} MiB per run).")
-        }
         stagingDir.mkdirs()
-        val ext = extensionForMime(mimeType)
-        val file = File(stagingDir, "img_$idx.$ext")
-        file.writeBytes(bytes)
+        val file = File(stagingDir, "img_$idx.${extensionForMime(mimeType)}")
+        file.outputStream().use(write)
+        require(file.length() > 0L) { "Cannot stage empty image." }
         val handle = "codemode://img/$safeRunId/$idx"
-        entries[handle] = StagedEntry(handle = handle, file = file, mimeType = mimeType, sizeBytes = size)
+        entries[handle] = file
         return handle
     }
 
@@ -124,17 +107,9 @@ class CodemodeImageVault(
     suspend fun commitAndCleanup(): List<UIMessagePart.Image> {
         val toCommit = synchronized(commitLock) { committedOrder.toList() }
         return try {
-            if (toCommit.isEmpty()) {
-                emptyList()
-            } else {
-                val payloads = toCommit.mapNotNull { handle ->
-                    entries[handle]?.file?.takeIf { it.isFile }?.readBytes()
-                }
-                if (payloads.isEmpty()) {
-                    emptyList()
-                } else {
-                    commitToFilesManager(payloads).map { uri -> UIMessagePart.Image(url = uri) }
-                }
+            toCommit.mapNotNull { handle ->
+                val file = entries[handle]?.takeIf { it.isFile } ?: return@mapNotNull null
+                commitToFilesManager(file)?.let { UIMessagePart.Image(url = it) }
             }
         } finally {
             discardAll()

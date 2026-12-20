@@ -41,7 +41,9 @@ export interface WorkspaceSubagentPreset {
   /** Server-owned link. Missing/null means an independent local or canonical definition. */
   libraryPresetId?: string | null;
 }
-export type SubagentPresetDraft = Omit<WorkspaceSubagentPreset, "id" | "version" | "executionRevision" | "sortOrder" | "libraryPresetId" | "legacyWorkspaceAccess" | "builtinKind">;
+export type SubagentPresetDraft = Omit<WorkspaceSubagentPreset, "id" | "version" | "executionRevision" | "sortOrder" | "libraryPresetId" | "legacyWorkspaceAccess" | "builtinKind"> & {
+  copyFrom?: { id: string; version: number; workspaceId?: string };
+};
 export interface LibrarySubagentPreset extends WorkspaceSubagentPreset {
   workspaceIds: string[];
   builtIn: boolean;

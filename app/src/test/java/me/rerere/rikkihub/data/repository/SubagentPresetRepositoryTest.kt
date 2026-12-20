@@ -1,6 +1,11 @@
 package me.rerere.rikkihub.data.repository
 
 import me.rerere.workspace.LocalWorkspaceBackend
+import kotlinx.serialization.json.*
+import me.rerere.rikkihub.data.ai.tools.SpecialistCapability
+import me.rerere.rikkihub.data.management.adapters.subagent.SubagentPresetStoreOp
+import me.rerere.rikkihub.data.management.ports.StoreOperationCodec
+import me.rerere.rikkihub.utils.JsonInstant
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
@@ -123,14 +128,8 @@ class SubagentPresetRepositoryTest {
             patch(id, updatedAt) { it.copy(firstMessageFileSnapshot = enabled) }
         override suspend fun setFirstMessageFileSnapshotDepth(id: String, depth: Int, updatedAt: Long) =
             patch(id, updatedAt) { it.copy(firstMessageFileSnapshotDepth = depth) }
-        override suspend fun setBookMode(id: String, enabled: Boolean, updatedAt: Long) =
-            patch(id, updatedAt) { it.copy(bookMode = enabled) }
-        override suspend fun setBookPromptLanguage(id: String, language: String, updatedAt: Long) =
-            patch(id, updatedAt) { it.copy(bookPromptLanguage = language) }
         override suspend fun setRemoteEnabled(id: String, enabled: Boolean, updatedAt: Long) =
             patch(id, updatedAt) { it.copy(remoteEnabled = enabled) }
-        override suspend fun setHarnessMinimal(id: String, enabled: Boolean, updatedAt: Long) =
-            patch(id, updatedAt) { it.copy(harnessMinimal = enabled) }
         override suspend fun setFreehand(id: String, enabled: Boolean, updatedAt: Long) =
             patch(id, updatedAt) { it.copy(freehand = enabled) }
         override suspend fun setCodemodeMode(id: String, mode: String, updatedAt: Long) =
@@ -433,6 +432,80 @@ class SubagentPresetRepositoryTest {
             val detached = h.library.update(display, display.version, emptySet())
             assertEquals(display.version + 1, detached.version)
             h.ids.forEach { assertTrue(h.presets(it).isEmpty()) }
+        }
+    }
+
+    @Test
+    fun incompatibleDefinitionAndProjectionRemainIntactWhenAnotherRoleIsEdited() = runBlocking {
+        Harness().use { h ->
+            h.seed()
+            val first = h.library.create(preset("first").copy(name = "研究员", enabled = false), setOf(h.w1))
+            val healthy = h.library.create(preset("second").copy(name = "研究员"), setOf(h.w1))
+            fun replace(raw: String, invalid: JsonObject) = JsonArray(JsonInstant.parseToJsonElement(raw).jsonArray.map {
+                if (it.jsonObject["key"] == JsonPrimitive(first.key)) JsonObject(it.jsonObject + invalid) else it
+            })
+            fun original(array: JsonArray) = array.single { it.jsonObject["key"] == JsonPrimitive(first.key) }
+            val row = requireNotNull(h.store.read())
+            val library = replace(row.presets, JsonObject(mapOf("category" to JsonPrimitive("FUTURE"))))
+            assertTrue(h.store.compareAndSet(row.copy(presets = library.toString(), revision = row.revision + 1), row.revision))
+            val workspace = replace(requireNotNull(h.dao.getById(h.w1)).subagentPresets, JsonObject(mapOf(
+                "generationConfig" to JsonObject(mapOf("maxTokens" to JsonPrimitive(0))),
+            )))
+            h.dao.updateSubagentPresetsJson(h.w1, workspace.toString(), 10L)
+            val current = requireNotNull(h.library.list().presets)
+            assertFalse(current.single { it.id == first.id }.enabled)
+            assertFalse(h.linked(h.w1, first.id).enabled)
+            assertTrue(h.linked(h.w1, healthy.id).enabled)
+            h.library.update(healthy.copy(name = "已修改"), healthy.version)
+            assertEquals("已修改", h.linked(h.w1, healthy.id).name)
+            assertEquals(original(library), original(JsonInstant.parseToJsonElement(requireNotNull(h.store.read()).presets).jsonArray))
+            val saved = requireNotNull(h.dao.getById(h.w1)).subagentPresets
+            assertEquals(original(workspace), original(JsonInstant.parseToJsonElement(saved).jsonArray))
+        }
+    }
+
+    @Test
+    fun extensionDataSurvivesRoleEditsProjectionCopiesAndStoredOperations() = runBlocking {
+        val raw = """[
+            {"id":"00000000-0000-4000-8000-000000000001","key":"first","name":"研究员","description":"甲",
+             "systemPrompt":"第一位","enabled":false,"capabilities":["WORKSPACE_READ","BOARD","FUTURE"],
+             "plugin_state":{"variant":"blue"},"generationConfig":{"temperature":0.1,"customSampler":3},
+             "promptSections":[{"title":"1","enabled":true,"content":"第一位","accent":"蓝"}]},
+            {"id":"00000000-0000-4000-8000-000000000002","key":"second","name":"研究员","description":"乙",
+             "systemPrompt":"第二位","capabilities":[]}
+        ]"""
+        val (first, second) = requireNotNull(WorkspaceSubagentPresets.tryParse(raw))
+        assertEquals(setOf(SpecialistCapability.BOARD), first.capabilities)
+        assertTrue(second.capabilities.isEmpty())
+        assertNotEquals(first.id, second.id)
+        fun verify(preset: WorkspaceSubagentPreset) {
+            val record = JsonInstant.encodeToJsonElement(preset).jsonObject
+            assertEquals("blue", record.getValue("plugin_state").jsonObject.getValue("variant").jsonPrimitive.content)
+            assertEquals(3, record.getValue("generationConfig").jsonObject.getValue("customSampler").jsonPrimitive.int)
+            assertEquals("蓝", record.getValue("promptSections").jsonArray.single().jsonObject.getValue("accent").jsonPrimitive.content)
+            assertEquals(setOf("BOARD", "FUTURE"), record.getValue("capabilities").jsonArray.map { it.jsonPrimitive.content }.toSet())
+            assertFalse(preset.enabled)
+        }
+        Harness().use { h ->
+            h.seed()
+            val source = h.library.create(first, setOf(h.w1))
+            val linked = h.linked(h.w1, source.id)
+            verify(linked)
+            val patch = source.withSections(listOf(WorkspaceSubagentPreset.PromptSection("new", "new text", true)))
+            val edited = h.library.update(patch, source.version)
+            val projected = h.linked(h.w1, source.id)
+            assertEquals(linked.id, projected.id)
+            assertEquals(source.id, projected.libraryPresetId)
+            verify(projected)
+            val copy = WorkspaceSubagentPresets.independentCopy(edited)
+            verify(copy)
+            val step = SubagentPresetStoreOp.LibraryPatch(copy, source.version, emptyList())
+            val encoded = StoreOperationCodec.encode(step)
+            verify((StoreOperationCodec.decode(encoded) as SubagentPresetStoreOp.LibraryPatch).preset)
+            val v1 = encoded.replace("room.subagent.v2", "room.subagent.v1")
+            val legacy = StoreOperationCodec.decode(v1) as StoreOperationCodec.LegacySubagentStep
+            assertEquals(v1, StoreOperationCodec.encode(legacy))
+            assertTrue((legacy.operation as SubagentPresetStoreOp.LibraryPatch).preset.capabilities.isEmpty())
         }
     }
 

@@ -13,7 +13,6 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
-import me.rerere.rikkihub.data.book.history.BookHistory
 import me.rerere.rikkihub.data.db.entity.WorkspaceEntity
 import me.rerere.rikkihub.data.repository.WorkspaceRepository
 import me.rerere.workspace.WorkspaceManager
@@ -27,7 +26,6 @@ import me.rerere.workspace.ssh.PushbackResult
 import me.rerere.workspace.ssh.SshConnectionPool
 import me.rerere.workspace.ssh.SshFolderTransfer
 import me.rerere.workspace.ssh.SshTarget
-import me.rerere.workspace.ssh.SyncedBookSshBackend
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
@@ -109,7 +107,6 @@ data class ConversionPreflight(
     val freeBytes: Long,
     /** Files the phone already holds for this workspace (saved aside as a new workspace on conversion). */
     val existingLocalFiles: Int,
-    val bookMode: Boolean,
     /** An earlier conversion left a staging tree: starting resumes it. */
     val resumable: Boolean,
 )
@@ -141,7 +138,7 @@ class WorkspacePreviewExpiredException : IllegalStateException("The sync preview
  *
  * Conversion downloads the PC folder into `<root>/convert-staging/` while the workspace keeps working on the PC, then
  * switches inside [WorkspaceRepository.publishRemoteConfigChange]: one last catch-up, the phone's earlier content moves
- * to a new "(before conversion)" workspace, the download becomes `files/` (and a book's history comes along), and the
+ * to a new "(before conversion)" workspace, the download becomes `files/`, and the
  * download manifest stays as `convert-baseline.json`. Sync back compares that baseline, the phone and the PC.
  */
 class WorkspaceLocalConversion(
@@ -151,8 +148,6 @@ class WorkspaceLocalConversion(
     private val pool: SshConnectionPool,
     private val transfer: SshFolderTransfer,
     private val manager: WorkspaceManager,
-    private val syncedBook: SyncedBookSshBackend,
-    private val bookHistory: BookHistory,
     private val scope: CoroutineScope,
     /** "<name> (before conversion)" in the UI language. */
     private val asideName: (String) -> String,
@@ -191,7 +186,6 @@ class WorkspaceLocalConversion(
             nodeModulesDirs = result.nodeModulesDirs,
             freeBytes = freeSpace(workspace.root),
             existingLocalFiles = manager.filesDir(workspace.root).walkTopDown().count { it.isFile },
-            bookMode = workspace.bookMode,
             resumable = manifestFile(workspace.root).isFile,
         )
     }
@@ -213,8 +207,6 @@ class WorkspaceLocalConversion(
                 onProgress = report,
                 checkCancelled = { ctx.ensureActive() },
             )
-            // The book's history beside the mirror catches up with the PC before it moves.
-            if (workspace.bookMode) syncedBook.pull(root)
             var outcome: ConversionReport? = null
             val published = repository.publishRemoteConfigChange(workspaceId, enabled = false) { current ->
                 if (requireTarget(workspaceId) != target) {
@@ -251,38 +243,31 @@ class WorkspaceLocalConversion(
      */
     private suspend fun commitConversion(workspace: WorkspaceEntity, download: FolderDownloadReport): ConversionReport {
         val root = workspace.root
-        val dir = workspaceDir(root)
         val files = manager.filesDir(root)
-        val history = File(dir, HISTORY_DIR)
-        val mirrorHistory = File(syncedBook.filesDir(root).parentFile, HISTORY_DIR)
         val moves = ArrayDeque<Pair<File, File>>()
         fun move(from: File, to: File) {
             to.parentFile?.mkdirs()
             Files.move(from.toPath(), to.toPath(), StandardCopyOption.ATOMIC_MOVE)
             moves.addFirst(from to to)
         }
-        bookHistory.flush(workspace.id)
         var aside: WorkspaceEntity? = null
         try {
-            val hasPhoneContent = files.list()?.isNotEmpty() == true || history.exists()
+            val hasPhoneContent = files.list()?.isNotEmpty() == true
             if (hasPhoneContent) {
                 // The new workspace's row exists before anything moves: if inserting fails, nothing has moved.
                 aside = repository.create(
                     name = uniqueName(asideName(workspace.name)),
                     mode = workspace.mode,
-                    bookPromptLanguage = me.rerere.rikkihub.data.ai.tools.BookPromptLanguage.of(workspace.bookPromptLanguage),
                     codemodeMode = workspace.resolvedCodemodeMode,
                     codemodeApproval = workspace.resolvedCodemodeApproval,
                 )
                 val asideFiles = manager.filesDir(aside.root)
                 asideFiles.deleteRecursively()
                 if (files.exists()) move(files, asideFiles)
-                if (history.exists()) move(history, File(workspaceDir(aside.root), HISTORY_DIR))
             } else {
                 files.delete()
             }
             move(stagingFilesDir(root), files)
-            if (workspace.bookMode && mirrorHistory.exists()) move(mirrorHistory, history)
             download.baseline.writeTo(baselineFile(root))
         } catch (t: Throwable) {
             moves.forEach { (from, to) -> runCatching { Files.move(to.toPath(), from.toPath(), StandardCopyOption.ATOMIC_MOVE) } }
@@ -291,8 +276,6 @@ class WorkspaceLocalConversion(
             aside?.let { runCatching { repository.delete(it.id) } }
             throw t
         }
-        bookHistory.forget(workspace.id)
-        if (workspace.bookMode) runCatching { syncedBook.deleteMirror(root) }
         runCatching { stagingDir(root).deleteRecursively() }
         pool.evict(root)
         return ConversionReport(
@@ -371,11 +354,6 @@ class WorkspaceLocalConversion(
         }
     }
 
-    /**
-     * Rebinds a converted workspace to its PC. With [discardLocalCopy] (the PC already has everything) a standard
-     * workspace drops its phone copy and baseline, and a book moves its files and history back as the mirror's starting
-     * point; otherwise both stay, and the next conversion saves them aside.
-     */
     suspend fun reconnect(workspaceId: String, discardLocalCopy: Boolean) {
         if (repository.getById(workspaceId) == null) throw NoSuchElementException("Workspace not found: $workspaceId")
         val published = repository.publishRemoteConfigChange(workspaceId, enabled = true) { ws ->
@@ -383,20 +361,7 @@ class WorkspaceLocalConversion(
             pool.evict(ws.root)
             if (!discardLocalCopy) return@publishRemoteConfigChange
             val files = manager.filesDir(ws.root)
-            if (ws.bookMode) {
-                bookHistory.flush(ws.id)
-                syncedBook.deleteMirror(ws.root)
-                val mirrorFiles = syncedBook.filesDir(ws.root)
-                mirrorFiles.parentFile?.mkdirs()
-                Files.move(files.toPath(), mirrorFiles.toPath(), StandardCopyOption.ATOMIC_MOVE)
-                val history = File(workspaceDir(ws.root), HISTORY_DIR)
-                if (history.exists()) {
-                    Files.move(history.toPath(), File(mirrorFiles.parentFile, HISTORY_DIR).toPath(), StandardCopyOption.ATOMIC_MOVE)
-                }
-                bookHistory.forget(ws.id)
-            } else {
-                files.deleteRecursively()
-            }
+            files.deleteRecursively()
             files.mkdirs()
             baselineFile(ws.root).delete()
         }
@@ -532,6 +497,5 @@ class WorkspaceLocalConversion(
         private const val STAGING_DIR = "convert-staging"
         private const val BASELINE_FILE = "convert-baseline.json"
         private const val PUSHBACK_TEMP_DIR = "pushback-tmp"
-        private const val HISTORY_DIR = "history"
     }
 }

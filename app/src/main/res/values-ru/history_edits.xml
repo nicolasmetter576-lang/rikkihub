@@ -23,4 +23,5 @@
     <string name="work_join_point">Установите курсор перед первым сохраняемым символом. Проверьте стык ниже. Будет запрошен только новый текст.</string>
     <string name="work_join_continue">Соединить и продолжить</string>
     <string name="work_anchor">Продолжить с вопроса</string>
+    <string name="history_queue_branch_changed">Сообщение написано для другой ветки. Вернитесь к исходной версии и возобновите очередь.</string>
 </resources>

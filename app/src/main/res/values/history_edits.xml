@@ -23,4 +23,5 @@
     <string name="work_join_point">Place the cursor at the first character to keep. Check the join below. Only new text will be requested.</string>
     <string name="work_join_continue">Join and continue</string>
     <string name="work_anchor">Question to continue from</string>
+    <string name="history_queue_branch_changed">This message was written for another branch. Switch back to that version before resuming the queue.</string>
 </resources>

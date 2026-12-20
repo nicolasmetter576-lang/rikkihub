@@ -293,7 +293,7 @@ export const MessageParts = React.memo(
                     );
                   }
 
-                  const stepKey = `${step.partIndex}:${step.tool.toolCallId || `${blockIndex}-${stepIndex}`}`;
+                  const stepKey = `${messageId}:${step.partIndex}:${step.tool.toolName}:${step.tool.toolCallId}`;
                   if (step.tool.toolName === ASK_USER_TOOL_NAME) {
                     return (
                       <AskUserToolPart

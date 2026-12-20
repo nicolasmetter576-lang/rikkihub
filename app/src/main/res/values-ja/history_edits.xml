@@ -23,4 +23,5 @@
     <string name="work_join_point">残す先頭の文字の前にカーソルを置いて下のプレビューを確認します。続きの文章だけを依頼します。</string>
     <string name="work_join_continue">つないで続きを書く</string>
     <string name="work_anchor">続ける質問</string>
+    <string name="history_queue_branch_changed">このメッセージは別の分岐用です。元のバージョンに戻してからキューを再開してください。</string>
 </resources>

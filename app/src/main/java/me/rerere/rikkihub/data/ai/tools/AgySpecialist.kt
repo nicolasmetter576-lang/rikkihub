@@ -72,9 +72,21 @@ internal suspend fun runAgySpecialist(
         if (tools.any { it.workspaceIdentity != null }) SUBAGENT_WORKER_PREAMBLE else SPECIALIST_WORKER_PREAMBLE,
         agy = true,
     )
-    val identity = if (preset.id == GENERIC_EXPERT_ID) preamble else preamble + "\n\n" + preset.systemPrompt
+    val identity = buildString {
+        append(preamble)
+        if (preset.id != GENERIC_EXPERT_ID) append("\n\n").append(preset.systemPrompt)
+        if (work?.task?.independent == true && tools.any { it.workspaceIdentity?.stableId == BuiltinToolIds.BASH }) {
+            append(INDEPENDENT_COMMAND_REVIEW)
+        }
+    }
     val system = route.agyWorkspaceInstructions(policy.instructions(identity), tools)
-    val prompt = run.prompt(request)
+    val assignment = run.prompt(request)
+    val lookup = work?.assignmentLookup(tools, preset.acceptContext) { material ->
+        me.rerere.rikkihub.service.cliPromptOverCap(
+            target.agent, system, listOf(me.rerere.rikkihub.service.cliTextBlock("$assignment\n\n$material")),
+        ) == null
+    }
+    val prompt = if (lookup == null) assignment else "$assignment\n\n$lookup"
     currentCoroutineContext()[ContextRun]?.let { record ->
         record.add("prompt", preset.name, system, run.runId)
         record.addSource("prompt", preset.name, policy.instructions(identity), "role/prompt", identity, "role/${record.role}")
