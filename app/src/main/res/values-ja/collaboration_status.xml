@@ -29,9 +29,9 @@
     <string name="collab_status_board_missing">ボードがありません。選び直してください。</string>
     <string name="collab_status_board_locked">更新するにはボードのロックを解除してください。</string>
     <string name="collab_status_board_unavailable">ボードがないかロック中です。確認して再試行してください。</string>
-    <string name="collab_status_board_maintainer">ボード担当者が無効です。専門家ライブラリを確認してください。</string>
-    <string name="collab_status_board_fixed">ボード担当者の固定モデルを選び直してください。</string>
-    <string name="collab_status_board_agy">agy が使えません。ワークスペースを確認するかボード用モデルを指定してください。</string>
+    <string name="collab_status_board_maintainer">ボード保守担当が無効です。専門家ライブラリを確認してください。</string>
+    <string name="collab_status_board_fixed">ボード保守担当の固定モデルを選び直してください。</string>
+    <string name="collab_status_board_agy">Antigravity が使えません。ワークスペースを確認するかボード用モデルを指定してください。</string>
     <string name="collab_status_board_model">ツール対応の有効なチャットモデルを選んでください。</string>
     <string name="collab_status_board_conflict">モデルの設定とボードツールが競合しています。モデルか設定を変更してください。</string>
     <string name="collab_status_board_ok">ボードを更新しました。変更 %1$d 件</string>
@@ -48,7 +48,7 @@
     <string name="collab_status_board_now_locked">ボードがロックされたため保存しませんでした。</string>
     <string name="collab_status_workspace">ワークスペースまたはフォルダが使えません。選び直してください。</string>
     <string name="collab_status_codemode">このワークスペースでは Codemode 経由でのみツールを使えます。</string>
-    <string name="collab_status_raw">RAW では管理対象の専門家を使えません。アシスタント設定に切り替えてください。</string>
+    <string name="collab_status_raw">オリジナルの Antigravity では管理対象の専門家を使えません。「アプリの設定に従う」に切り替えてください。</string>
     <string name="collab_status_role_disabled">専門家は無効です。</string>
     <string name="collab_status_role_conflict">同名のローカル役割があります。名前を変更してください。</string>
     <string name="collab_status_workspace_access">ファイルツールを利用できません。ワークスペースのツールと承認設定を確認してください。</string>
@@ -62,7 +62,7 @@
     <string name="collab_status_tool_names">ツール名が重複しています。名前を変更してください。</string>
     <string name="collab_status_approval">バックグラウンドでは代理承認できません。</string>
     <string name="collab_status_busy">連携処理中です。後ほど再試行してください。</string>
-    <string name="collab_status_compress_cli">現在の agy のモデルと設定を適用できず、要約を保存しませんでした。</string>
+    <string name="collab_status_compress_cli">現在の Antigravity のモデルと設定を適用できず、要約を保存しませんでした。</string>
     <string name="collab_status_no_messages">圧縮する新しいメッセージがありません。</string>
     <string name="collab_status_empty_context">消去するコンテキストがありません。</string>
     <string name="collab_status_checkpoint_missing">コンテキストの記録が見つかりません。</string>

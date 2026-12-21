@@ -55,6 +55,12 @@ interface SelectedEntry {
   title: string;
 }
 
+export function omissionLabel(kind: string, reason: string, t: (key: string, options?: Record<string, unknown>) => string) {
+  if (kind === "tool_group" && reason === "excluded") return t("toolGroupExcluded");
+  if (kind !== "world_info" && reason === "budget") return t("reasons.context_budget");
+  return t(`reasons.${reason}`, { defaultValue: reason });
+}
+
 function JournalPreferences({ prefs, busy, save, clear }: {
   prefs: Preferences;
   busy: boolean;
@@ -418,6 +424,11 @@ export function ContextJournal({ path, initialAnchor, labels, onCheckpoints, onJ
   }, [list.data]);
   const prefs = list.data?.pages[0].preferences;
   const busy = saving || list.isFetching;
+  const entryTitle = (entry: Entry) => {
+    const omitted = !entry.bytes && /^未带入 · ([a-z_]+) · ([\s\S]*)$/.exec(entry.title);
+    if (!omitted) return entry.title;
+    return [t("otherSections"), omissionLabel(entry.kind, omitted[1], t), omitted[2]].join(" · ");
+  };
   async function update(action: "lock" | "remove" | "preferences" | "clear-unlocked", values: object) {
     setSaving(true);
     try {
@@ -483,7 +494,8 @@ export function ContextJournal({ path, initialAnchor, labels, onCheckpoints, onJ
           const failed = records.some(r => r.failed && r.source !== "agy");
           const agy = records.some(r => r.source === "agy");
           const date = new Date(primary.createdAt).toLocaleString();
-          const headline = primary.entries.find(e => e.kind === "message")?.title;
+          const firstMessage = primary.entries.find(e => e.kind === "message");
+          const headline = firstMessage && entryTitle(firstMessage);
           return (
             <details key={group} className="group/record rounded-lg border px-3 py-2" open={index === 0 || records.some(r => r.anchor === anchor)}>
               <summary className="cursor-pointer text-sm font-medium">
@@ -520,7 +532,7 @@ export function ContextJournal({ path, initialAnchor, labels, onCheckpoints, onJ
                       <p className="text-muted-foreground">{t("reconstruction.absent")}</p>}
                     {[...reconstructions, ...archives, ...observed].map((entry, i) => {
                       const step = entry.kind === "reconstruction" && /^#(\d+) · (\w+)$/.exec(entry.title);
-                      let title = entry.title;
+                      let title = entryTitle(entry);
                       if (step) {
                         switch (step[2]) {
                           case "PLANNER_RESPONSE": title = t("reconstruction.modelStep", { step: step[1] }); break;

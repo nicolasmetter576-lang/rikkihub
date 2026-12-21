@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="collab_preview_legacy">現在の管理者はボードの更新だけを担当します。他の専門家にも依頼するには、下の「Trine を有効化」をタップし、専門家を選んで確定してください。</string>
-    <string name="collab_preview_solo_off">メインチャットからの専門家の呼び出しとボードへの依頼はオフです。下でオンにできます。</string>
+    <string name="collab_preview_solo_off">メインチャットが単独で作業し、タスクを委任しません。</string>
     <string name="collab_preview_board_off">ボード保守担当は無効です。専門家ライブラリで有効にしてください。</string>
     <string name="collab_preview_board_only">ボード保守担当はボード専用です。別の専属アシスタントを選んでください。</string>
     <string name="collab_preview_activate">Trine を有効化</string>
@@ -19,13 +19,19 @@
     <string name="dispatch_hint">単発の依頼のみを制御します。ファイルへのアクセスは別に許可します。</string>
     <string name="dispatch_paused">専門家への依頼を停止中です。</string>
     <string name="dispatch_generic">汎用サブエージェント</string>
+    <string name="dispatch_solo_title">タスクの委任を許可</string>
+    <string name="dispatch_generic_new_chats">このアシスタントで新しく始めるチャットにのみ適用されます。</string>
+    <string name="dispatch_generic_model">汎用サブエージェントのモデル</string>
+    <string name="dispatch_generic_trine">Trine ではメインチャットからの依頼先は管理役のみです。</string>
+    <string name="dispatch_generic_paused">タスクの委任がオフの間は利用できません。</string>
+    <string name="collab_legacy_board">現在の管理役はボードの更新だけを担当します。</string>
     <string name="dispatch_repair">クイック修正</string>
     <string name="dispatch_missing">ファイルを読むワークスペースが未選択です。</string>
     <string name="dispatch_approval">ファイルを読むたびに承認が必要です。バックグラウンドで代理承認はできません。</string>
     <string name="dispatch_disabled">ワークスペースのファイル読み取りツールが無効です。</string>
     <string name="dispatch_denied">この専門家にはファイルの読み取り権限がありません。</string>
     <string name="dispatch_workspace">ワークスペース設定を表示</string>
-    <string name="dispatch_moved">汎用サブエージェントはアシスタントで設定し、専門家は協働モードで選びます。</string>
+    <string name="dispatch_moved">新しいチャットの汎用サブエージェントはアシスタントの「ローカルツール」で、現在のチャットは「連携モード」で設定します。</string>
     <string name="dispatch_advanced">詳細 · 従来のワークスペース連携</string>
     <string name="dispatch_advanced_hint">従来のワークスペースのサブエージェントツール用の連携です。協力モードではライブラリから役割を直接呼び出せます。</string>
     <string name="dispatch_legacy_tool">従来のワークスペース用サブエージェント</string>

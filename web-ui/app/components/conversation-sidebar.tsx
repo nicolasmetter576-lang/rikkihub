@@ -463,14 +463,14 @@ const ConversationListRow = React.memo(
                                 },
                                 {
                                   success: t("conversation_sidebar.moved_to_assistant", {
-                                    assistant: getAssistantDisplayName(assistant.name),
+                                    assistant: getAssistantDisplayName(assistant),
                                   }),
                                   error: t("conversation_sidebar.move_conversation_failed"),
                                 },
                               );
                             }}
                           >
-                            {getAssistantDisplayName(assistant.name)}
+                            {getAssistantDisplayName(assistant)}
                           </DropdownMenuItem>
                         ))
                       )}
@@ -965,7 +965,7 @@ export const ConversationSidebar = React.memo(
       [assistants, currentAssistantId],
     );
     const assistantLabel = currentAssistant
-      ? getAssistantDisplayName(currentAssistant.name)
+      ? getAssistantDisplayName(currentAssistant)
       : t("conversation_sidebar.select_assistant");
     const railLabel =
       sidebarState === "collapsed"
@@ -984,12 +984,12 @@ export const ConversationSidebar = React.memo(
         assistants.filter(
           (assistant) =>
             (assistant.enabled !== false || assistant.id === currentAssistantId) &&
-            (!keyword || getAssistantDisplayName(assistant.name).toLocaleLowerCase().includes(keyword) ||
+            (!keyword || getAssistantDisplayName(assistant).toLocaleLowerCase().includes(keyword) ||
               assistant.cardNote?.toLocaleLowerCase().includes(keyword)) &&
             (selectedTagIds.length === 0 ||
               assistant.tags.some((tagId) => selectedTagIds.includes(tagId))),
         ),
-      [assistants, currentAssistantId, selectedTagIds, keyword],
+      [assistants, currentAssistantId, selectedTagIds, keyword, i18n.language],
     );
 
     const toggleTag = React.useCallback((tagId: string) => {
@@ -1088,7 +1088,7 @@ export const ConversationSidebar = React.memo(
               {onStartCharacterChat ? (
                 <CharacterPickerButton
                   onStarted={onStartCharacterChat}
-                  assistantName={currentAssistant ? getAssistantDisplayName(currentAssistant.name) : ""}
+                  assistantName={currentAssistant ? getAssistantDisplayName(currentAssistant) : ""}
                 />
               ) : null}
             </div>
@@ -1288,7 +1288,7 @@ export const ConversationSidebar = React.memo(
                     {filteredAssistants.map((assistant) => {
                       const selected = assistant.id === currentAssistantId;
                       const switching = switchingAssistantId === assistant.id;
-                      const displayName = getAssistantDisplayName(assistant.name);
+                      const displayName = getAssistantDisplayName(assistant);
                       return (
                         <button
                           key={assistant.id}

@@ -8,7 +8,7 @@
     <string name="specialist_restore">不足分を追加</string>
     <string name="specialist_no_matches">該当する専門家はいません</string>
     <string name="specialist_enabled">%1$s を有効にする</string>
-    <string name="specialist_system">システムのボード担当</string>
+    <string name="specialist_system">ボード保守担当</string>
     <string name="specialist_edit">編集</string>
     <string name="specialist_more">その他</string>
     <string name="specialist_unlinked">連携先がない場合は渡された文章を処理できます。ファイルを使うにはワークスペースと連携してください。</string>
@@ -28,9 +28,9 @@
     <string name="specialist_external">ウェブと外部ツール</string>
     <string name="specialist_text_only">文章のみ</string>
     <string name="specialist_legacy">従来のワークスペース権限を維持</string>
-    <string name="specialist_system_notice">システムのボード担当はモデル、指示、有効状態のみ変更できます。複製にはシステム権限が付きません。</string>
+    <string name="specialist_system_notice">ボード保守担当の権限は固定です。モデル、指示、有効状態のみ変更できます。複製した専門家にはシステム権限が付きません。</string>
     <string name="specialist_command_warning">読み書き権限が必要です。コマンドはファイルを変更、削除できます。</string>
-    <string name="specialist_memory_warning">個別・共有メモリを編集または削除できます。Antigravity の確認モードでは毎回承認を求めます。</string>
+    <string name="specialist_memory_warning">個別・グローバル記憶を編集または削除できます。Antigravity の確認モードでは毎回承認を求めます。</string>
     <string name="specialist_board_warning">通常の専門家はこの権限がある場合に限り、連携済みでロックされていないボードを利用できます。Fusion では専属アシスタントが連携ボードも管理します。ロック中は変更できません。</string>
     <string name="external_declared_read_only">読み取り専用と明示</string>
     <string name="external_may_modify">変更の可能性あり</string>
@@ -59,7 +59,7 @@
     <string name="specialist_resumed_from">再開元</string>
     <string name="specialist_waiting">協力の応答待ち</string>
     <string name="specialist_assistant">専属アシスタント</string>
-    <string name="specialist_steward">コーディネーター</string>
+    <string name="specialist_steward">管理役</string>
     <string name="specialist_working">%1$s が処理中</string>
     <string name="specialist_delegating">%1$s が %2$s に依頼中</string>
     <string name="specialist_queued">待機中 %1$d 件</string>
@@ -72,8 +72,8 @@
     <string name="specialist_preview_no_request">今回はメインチャットから応援を依頼できません</string>
     <string name="specialist_memory_review">確認（%1$d）</string>
     <string name="specialist_memory_current">現在のアシスタントのメモリ</string>
-    <string name="specialist_memory_global">共有メモリ</string>
-    <string name="specialist_memory_shared">共有メモリを使う全アシスタントに影響します。</string>
+    <string name="specialist_memory_global">グローバル記憶</string>
+    <string name="specialist_memory_shared">グローバル記憶を使う全アシスタントに影響します。</string>
     <string name="specialist_memory_create">追加</string>
     <string name="specialist_memory_overwrite">上書き</string>
     <string name="specialist_memory_delete">削除</string>

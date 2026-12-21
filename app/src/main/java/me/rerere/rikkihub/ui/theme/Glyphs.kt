@@ -151,13 +151,13 @@ internal object Glyphs {
         silver = R.drawable.rk_silver_arrow_up, vector = HugeIcons.Download04)
     val Speed = Glyph("action/speed", R.string.chat_message_usage_speed, R.drawable.rk_metal_zap,
         silver = R.drawable.rk_silver_zap, vector = HugeIcons.Zap)
-    val Translate = Glyph("action/translate", R.string.translate, R.drawable.rk_metal_languages,
+    val Translate = Glyph("action/translate", R.string.chat_translate_message, R.drawable.rk_metal_languages,
         silver = R.drawable.rk_silver_languages, vector = HugeIcons.Translate)
     val Window = Glyph("action/window", R.string.setting_page_assistive_ball, R.drawable.rk_metal_picture_in_picture_2,
         silver = R.drawable.rk_silver_picture_in_picture_2, vector = HugeIcons.PictureInPicture)
     val Cli = Glyph("action/cli", R.string.cli_title, R.drawable.rk_metal_code_xml,
         silver = R.drawable.rk_silver_code_xml, vector = HugeIcons.Code)
-    val Options = Glyph("action/options", R.string.chat_page_compress_conversation_settings, R.drawable.rk_metal_list,
+    val Options = Glyph("action/options", R.string.chat_page_message_overview, R.drawable.rk_metal_list,
         silver = R.drawable.rk_silver_list, vector = HugeIcons.LeftToRightListBullet)
     val NewChat = Glyph("action/newchat", R.string.chat_page_new_chat, R.drawable.rk_metal_message_square_plus,
         silver = R.drawable.rk_silver_message_square_plus, vector = HugeIcons.MessageAdd01)

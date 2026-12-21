@@ -87,7 +87,7 @@
     <string name="work_diag_confirm">Повторить этот этап?</string>
     <string name="work_diag_fact_execution">Выполнение задачи не завершено.</string>
     <string name="work_diag_fact_save">Генерация завершена. Сохранить результат не удалось.</string>
-    <string name="work_diag_fact_file">Файл записан в рабочую область. Архивная версия не проверена.</string>
+    <string name="work_diag_fact_file">Файл записан в рабочее пространство. Архивная версия не проверена.</string>
     <string name="work_diag_fact_unsent">Сбой доставки до отправки.</string>
     <string name="work_diag_fact_receipt">Отправка началась. Получение не подтверждено.</string>
     <string name="work_diag_fact_wake">Получение подтверждено. Запуск не подтверждён.</string>

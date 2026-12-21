@@ -282,7 +282,7 @@ test("ChatInput hides HTTP/tavern/tool controls in CLI sessions while keeping ex
     modelId: "gemini-2.5-pro",
   });
   const cliHtml = renderChatInput(cliConv);
-  assert.doesNotMatch(cliHtml, /aria-label="Web Search"/);
+  assert.doesNotMatch(cliHtml, /aria-label="Web search"/);
   assert.doesNotMatch(cliHtml, /aria-label="MCP"/);
   assert.doesNotMatch(cliHtml, /data-tavern-picker/);
   assert.doesNotMatch(cliHtml, /data-testid="chat-polish-button"/);
@@ -296,7 +296,7 @@ test("ChatInput hides HTTP/tavern/tool controls in CLI sessions while keeping ex
   assert.doesNotMatch(renderChatInput(makeCliConversation(null), { isEditing: true }).match(uploadButton)?.[0] ?? "", / disabled=""/);
 
   const httpHtml = renderChatInput(makeCliConversation(null));
-  assert.match(httpHtml, /aria-label="Web Search"/);
+  assert.match(httpHtml, /aria-label="Web search"/);
   assert.match(httpHtml, /aria-label="MCP"/);
   assert.match(httpHtml, /data-tavern-picker/);
   assert.match(httpHtml, /data-testid="chat-polish-button"/);
@@ -599,7 +599,7 @@ test("AGY history controls require an editable body and keep the rest of the mes
   assert.equal(agyEditableBody({ ...answer, parts: [progress, result, thought] }), null);
   assert.equal(agyEditableBody({ ...answer, parts: [progress, server] }), null);
   assert.match(render({ ...reply, stopReason: "incomplete" }), button);
-  assert.match(render(m), /aria-label="Next branch"/);
+  assert.match(render(m), /aria-label="Next version"/);
   const shell = { ...result, metadata: { acp: { local: true } } };
   assert.equal(isAgyLocalCommand({ ...m, parts: [{ type: "text", text: "!ls" }] }, { ...reply, parts: [shell] }), true);
   assert.equal(isAgyLocalCommand(m, { ...reply, parts: [result] }), false);

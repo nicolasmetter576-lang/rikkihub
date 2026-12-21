@@ -47,7 +47,6 @@ import me.rerere.rikkihub.data.board.isSynchronousCompanionRequest
 import me.rerere.rikkihub.data.files.FilesManager
 import me.rerere.rikkihub.ui.pages.chat.prepareMaterial
 import me.rerere.rikkihub.data.model.CollaborationMode
-import me.rerere.rikkihub.data.model.allowsGenericSubagent
 import me.rerere.rikkihub.data.repository.ConversationRepository
 import me.rerere.rikkihub.data.repository.WorkspaceRepository
 import me.rerere.rikkihub.data.workspace.resolveSafeLocalFile
@@ -338,7 +337,7 @@ internal fun Route.companionRoutes(
             it.toString() == operation.substringAfter(':')
         }
         return if (operation == "dispatch") {
-            !global && source.conversation.allowsGenericSubagent(source.assistant)
+            !global && chat.specialistApprovals.canReviewDispatch(id, source)
         } else {
             source.assistant.enableMemory && global == source.assistant.useGlobalMemory
         }

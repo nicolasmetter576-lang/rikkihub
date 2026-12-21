@@ -1,14 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="specialist_all">All</string>
-    <string name="specialist_search">Search by name, key or purpose</string>
+    <string name="specialist_search">Search by specialist name, ID or purpose</string>
     <string name="specialist_new">New specialist</string>
     <string name="specialist_missing">Missing built-ins: %1$s. Restoring adds only missing roles without workspace links.</string>
     <string name="specialist_conflicts">Keys already in use will be skipped: %1$s</string>
     <string name="specialist_restore">Add missing built-ins</string>
     <string name="specialist_no_matches">No matching specialists</string>
     <string name="specialist_enabled">Enable %1$s</string>
-    <string name="specialist_system">System board role</string>
+    <string name="specialist_system">Board maintenance specialist</string>
     <string name="specialist_edit">Edit</string>
     <string name="specialist_more">More</string>
     <string name="specialist_unlinked">No workspace linked. This specialist can work with supplied text. File tasks require a linked workspace.</string>
@@ -28,7 +28,7 @@
     <string name="specialist_external">Web and external tools</string>
     <string name="specialist_text_only">Text only</string>
     <string name="specialist_legacy">Retains previous workspace permissions</string>
-    <string name="specialist_system_notice">The system board role has fixed permissions. You can change its model, instructions and enabled state. A copy is a custom role without system privileges.</string>
+    <string name="specialist_system_notice">The board maintenance specialist has fixed permissions. You can change its model, instructions and enabled state. Copies are custom specialists without system permissions.</string>
     <string name="specialist_command_warning">Requires file editing. Commands can change or delete files.</string>
     <string name="specialist_memory_warning">May edit or delete assistant or shared memory. Antigravity asks before each change in Ask mode.</string>
     <string name="specialist_board_warning">Regular specialists need this permission and can only use a linked, unlocked board. In Fusion, the dedicated assistant also manages the linked board. Locking it prevents changes.</string>
@@ -59,7 +59,7 @@
     <string name="specialist_resumed_from">Continued from</string>
     <string name="specialist_waiting">Waiting for a reply</string>
     <string name="specialist_assistant">Assistant</string>
-    <string name="specialist_steward">Coordinator</string>
+    <string name="specialist_steward">Steward</string>
     <string name="specialist_working">%1$s is working</string>
     <string name="specialist_delegating">%1$s assigned %2$s</string>
     <string name="specialist_queued">%1$d queued</string>
@@ -68,8 +68,8 @@
     <string name="specialist_preview_sync">Ask for a reply now or send a background request</string>
     <string name="specialist_context_on">Accepts optional excerpts</string>
     <string name="specialist_context_off">No separate context excerpts</string>
-    <string name="specialist_preview_off">No specialists available to the main chat this turn</string>
-    <string name="specialist_preview_no_request">The main chat cannot ask for help this turn</string>
+    <string name="specialist_preview_off">No specialists available to the main conversation this turn</string>
+    <string name="specialist_preview_no_request">The main conversation cannot ask for help this turn</string>
     <string name="specialist_memory_review">Review (%1$d)</string>
     <string name="specialist_memory_current">Assistant memory</string>
     <string name="specialist_memory_global">Global memory</string>

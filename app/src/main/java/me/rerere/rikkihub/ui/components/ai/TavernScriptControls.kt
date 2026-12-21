@@ -124,7 +124,7 @@ internal fun TavernScriptControls(assistant: Assistant, conversation: Conversati
     fun sourceName(source: String) = when (source) {
         "preset" -> stringResource(R.string.tavern_script_preset)
         "global" -> stringResource(R.string.tavern_script_global)
-        "character" -> stringResource(R.string.character_page_title)
+        "character" -> stringResource(R.string.tavern_script_character_card)
         else -> settings.lorebooks.find { "worldbook:${it.id}" == source }?.name
             ?: stringResource(R.string.prompt_page_lorebook_tab)
     }
@@ -558,7 +558,7 @@ internal fun TavernScriptSheet(assistant: Assistant?, onDismiss: () -> Unit, con
     val sources = if (owner == null) mapOf("global" to stringResource(R.string.tavern_global_scripts)) else buildMap {
         put("preset", stringResource(R.string.tavern_script_preset))
         put("global", stringResource(R.string.tavern_script_global))
-        val character = stringResource(R.string.character_page_title)
+        val character = stringResource(R.string.tavern_script_character_card)
         val world = stringResource(R.string.prompt_page_lorebook_tab)
         summaries.forEach { put("character:${it.id}", "$character · ${it.name}") }
         live.lorebooks.forEach { put("worldbook:${it.id}", "$world · ${it.name}") }
@@ -795,7 +795,10 @@ internal fun TavernScriptSheet(assistant: Assistant?, onDismiss: () -> Unit, con
                 }
             }
             if (draft != null) {
-                SelectionContainer { Text(draft.item?.name ?: stringResource(R.string.tavern_script_paste)) }
+                SelectionContainer {
+                    Text(draft.item?.name?.ifBlank { stringResource(R.string.regex_script_unnamed) }
+                        ?: stringResource(R.string.tavern_script_paste))
+                }
                 OutlinedTextField(value = draft.text, onValueChange = {
                     editor.drafts[draft.key] = draft.copy(text = it, operation = Uuid.random())
                 }, modifier = Modifier.fillMaxWidth().heightIn(min = 112.dp, max = 380.dp))
@@ -909,7 +912,13 @@ internal fun TavernScriptSheet(assistant: Assistant?, onDismiss: () -> Unit, con
                         }).heightIn(min = 46.dp), verticalAlignment = Alignment.CenterVertically) {
                         if (editor.selecting) Checkbox(checked = item.identity in editor.selected, onCheckedChange = { select(item) })
                         Column(Modifier.weight(1f)) {
-                            Text(item.name.ifBlank { stringResource(R.string.tavern_script_file) },
+                            Text(item.name.ifBlank {
+                                stringResource(when {
+                                    item.folder -> R.string.tavern_script_unnamed_folder
+                                    known -> R.string.regex_script_unnamed
+                                    else -> R.string.tavern_script_file
+                                })
+                            },
                                 maxLines = 2, overflow = TextOverflow.Ellipsis)
                             if (!known) Text(stringResource(R.string.tavern_script_unavailable), style = MaterialTheme.typography.bodySmall)
                             else if (!item.folder && !editor.selecting) {
@@ -959,7 +968,7 @@ private fun HeldScriptEdits(edits: TavernScriptEdits) {
                 items(heldEdits.entries.toList(), key = { it.key }) { (id, value) ->
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         SelectionContainer(Modifier.weight(1f)) { Text(value, Modifier.padding(vertical = 6.dp)) }
-                        TextButton(onClick = { edits.removeEdit(id) }) { Text(stringResource(R.string.delete)) }
+                        TextButton(onClick = { edits.removeEdit(id) }) { Text(stringResource(R.string.assistant_page_remove)) }
                     }
                 }
             }

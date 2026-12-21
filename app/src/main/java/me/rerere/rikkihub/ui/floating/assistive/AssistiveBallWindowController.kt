@@ -164,6 +164,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkihub.AppScope
 import me.rerere.rikkihub.R
+import me.rerere.rikkihub.ui.components.ai.assistantNameFallback
 import me.rerere.rikkihub.RouteActivity
 import me.rerere.rikkihub.Screen
 import me.rerere.rikkihub.data.ai.TranslationHandler
@@ -2228,7 +2229,7 @@ internal class AssistiveBallWindowController(
                                     },
                                     modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                                 ) {
-                                    Text(assistant.name.ifBlank { stringResource(R.string.assistant_page_default_assistant) })
+                                    Text(assistant.name.ifBlank { stringResource(assistantNameFallback(assistant.id)) })
                                 }
                             }
                         }
@@ -2780,7 +2781,7 @@ internal class AssistiveBallWindowController(
             pickers = FloatingPanelPickers(
                 locked = config.panelLocked,
                 onToggleLock = ::toggleLock,
-                assistantName = state.assistantName.ifBlank { stringResource(R.string.assistant_page_default_assistant) },
+                assistantName = state.assistantName.ifBlank { stringResource(assistantNameFallback(state.assistantId)) },
                 onPickAssistant = {
                     hideOverlayKeyboard()
                     overlay = Overlay.Assistants(fromPanel = id)

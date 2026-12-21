@@ -12,7 +12,7 @@
     <string name="collab_restore_auto">ボードに応じた自動選択に戻す</string>
     <string name="collab_after_reply">メインの返信が終わると切り替えられます。</string>
     <string name="collab_save_failed">保存できません。元の設定が有効です。</string>
-    <string name="collab_solo">必要な時だけ専門家に依頼します。自動フォローはありません。</string>
+    <string name="collab_solo">メインチャットが必要に応じてタスクを委任します。自動フォローはありません。</string>
     <string name="collab_fusion">専任の専門家が連携し、資料を直接受け取れます。</string>
     <string name="collab_trine">管理役がチャットをフォローし、専門家に作業を割り当てます。</string>
     <string name="collab_board_solo">必要な時に専門家がボードを更新します。</string>
@@ -69,7 +69,6 @@
     <string name="collab_sent">%1$s の受信箱に追加しました</string>
     <string name="collab_unreadable">読み取れません。アクセス権、形式とサイズを確認してください。テキスト、PDF、DOCX、PPTX、EPUB、画像に対応。</string>
     <string name="collab_maintenance">ボード更新の指示</string>
-    <string name="collab_lock">AI によるボード更新をロック</string>
     <string name="collab_checking">専門家を読み込み中…</string>
     <string name="collab_inbox_blocked">先に届いた資料がモデルの入力上限を超えています。その資料に対処してから再送してください。</string>
     <string name="collab_inbox_budget">前回の見積もりは約 %1$d トークンで、利用可能なのは約 %2$d トークンです。原稿を保留して分割送信するか、モデルを変更して再送してください。</string>

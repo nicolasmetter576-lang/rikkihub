@@ -56,15 +56,15 @@ test("files are grouped by their directory", () => {
 
 test("the dream line says what is going on", () => {
   const base = { enabled: true, automatic: true, running: false, pendingTurns: 0 };
-  assert.equal(dreamSummary({ ...base, running: true }, t), "Dreaming…");
-  assert.equal(dreamSummary({ ...base, lastError: "boom" }, t), "Dreaming failed: boom");
-  assert.equal(dreamSummary(base, t), "Organizes chats into memory once they pause");
-  assert.equal(dreamSummary({ ...base, automatic: false }, t), "Automatic dreaming is off; tap Dream now to organize");
+  assert.equal(dreamSummary({ ...base, running: true }, t), "Consolidating memory…");
+  assert.equal(dreamSummary({ ...base, lastError: "boom" }, t), "Memory consolidation failed · boom");
+  assert.equal(dreamSummary(base, t), "Automatically consolidate memory when the conversation pauses.");
+  assert.equal(dreamSummary({ ...base, automatic: false }, t), "Automatic memory consolidation is off. Use Consolidate now to run it manually.");
   assert.equal(
     dreamSummary({ ...base, pendingTurns: 2, lastFinishedAt: 1, lastChangedPaths: ["/a.md"], lastDeletedPaths: ["/b.md"] }, t),
-    "New turns waiting: 2 · Last dream changed 2 file(s)",
+    "New turns waiting: 2 · Last consolidation changed 2 files",
   );
-  assert.equal(dreamSummary({ ...base, lastFinishedAt: 1 }, t), "Last dream found nothing new");
+  assert.equal(dreamSummary({ ...base, lastFinishedAt: 1 }, t), "Last consolidation found nothing new");
 });
 
 function render(savedUseGlobal: boolean, draftUseGlobal: boolean): string {
@@ -74,13 +74,13 @@ function render(savedUseGlobal: boolean, draftUseGlobal: boolean): string {
 }
 
 test("scope label follows the saved setting", () => {
-  assert.match(render(false, false), /This assistant/);
+  assert.match(render(false, false), /Private memory/);
   assert.match(render(true, true), /Global/);
   assert.doesNotMatch(render(false, false), /After saving/);
 });
 
 test("an unsaved global-memory toggle explains that the list switches after saving", () => {
-  assert.match(render(false, true), /After saving, this list switches to the global memory store\./);
+  assert.match(render(false, true), /After saving, this assistant uses the global memory library\./);
   assert.match(render(true, false), /After saving, this list switches to this assistant/);
 });
 

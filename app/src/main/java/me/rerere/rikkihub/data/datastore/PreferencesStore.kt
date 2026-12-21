@@ -1957,8 +1957,12 @@ internal fun Settings.preservingAssistantCollaboration(current: Settings): Setti
         val latest = existing[assistant.id] ?: return@mapPreservingIdentity assistant
         val policy = if (assistant.workspaceId == latest.workspaceId) latest.subagents
             else latest.withWorkspace(assistant.workspaceId).subagents
-        if (assistant.collaboration == latest.collaboration && assistant.subagents == policy) assistant
-        else assistant.copy(collaboration = latest.collaboration, subagents = policy)
+        if (assistant.collaboration == latest.collaboration && assistant.subagents == policy &&
+            assistant.defaultGenericSubagentEnabled == latest.defaultGenericSubagentEnabled
+        ) assistant else assistant.copy(
+            collaboration = latest.collaboration, subagents = policy,
+            defaultGenericSubagentEnabled = latest.defaultGenericSubagentEnabled,
+        )
     }
     return if (merged === assistants) this else copy(assistants = merged)
 }

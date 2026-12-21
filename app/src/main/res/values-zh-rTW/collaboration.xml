@@ -12,12 +12,12 @@
     <string name="collab_restore_auto">恢復依看板自動選擇</string>
     <string name="collab_after_reply">主對話正在回覆，結束後即可切換。</string>
     <string name="collab_save_failed">儲存失敗，仍使用原設定。</string>
-    <string name="collab_solo">按需請專家協助，不自動跟進。</string>
+    <string name="collab_solo">主對話可視需要派發任務，不會自動跟進。</string>
     <string name="collab_fusion">一位專屬助理持續協作，可單獨收資料。</string>
-    <string name="collab_trine">總管負責跟進並向專家分派任務。</string>
-    <string name="collab_board_solo">按需呼叫維護專家更新看板。</string>
+    <string name="collab_trine">主對話只向總管派發任務。總管負責安排專家。</string>
+    <string name="collab_board_solo">視需要呼叫看板維護專家更新看板。</string>
     <string name="collab_board_fusion">專屬助理也會直接維護此看板。鎖定後可阻止修改。</string>
-    <string name="collab_board_trine">總管會把看板更新交給維護專家。</string>
+    <string name="collab_board_trine">總管會將看板更新交給看板維護專家。</string>
     <string name="collab_board_locked">看板已鎖定，解鎖後才可更新。</string>
     <string name="collab_assistant">專屬助理</string>
     <string name="collab_pool">可用專家</string>
@@ -28,10 +28,10 @@
     <string name="collab_missing">無法使用 · %1$s</string>
     <string name="collab_corrupt">無法讀取專家，請前往專家庫修復。</string>
     <string name="collab_model">協作模型</string>
-    <string name="collab_follow_model">跟隨主代理模型</string>
+    <string name="collab_follow_model">跟隨上層對話模型</string>
     <string name="collab_auto">回覆後自動跟進</string>
     <string name="collab_aware">主對話知道助理，可呼叫和收信</string>
-    <string name="collab_aware_solo">允許主會話請求更新看板</string>
+    <string name="collab_aware_solo">允許主對話請求更新看板</string>
     <string name="collab_instructions">額外要求</string>
     <string name="collab_managed">協作模型和知情權限已由協作設定管理。</string>
     <string name="collab_design">讓模型設計</string>
@@ -69,7 +69,6 @@
     <string name="collab_sent">已送至%1$s的收件匣</string>
     <string name="collab_unreadable">無法讀取所選資料，請檢查權限、格式與大小。支援文字、PDF、DOCX、PPTX、EPUB 和圖片。</string>
     <string name="collab_maintenance">看板維護需求</string>
-    <string name="collab_lock">鎖定看板更新</string>
     <string name="collab_checking">正在載入專家…</string>
     <string name="collab_inbox_blocked">正在等待前一份超出上限的資料，請先處理該資料再重新投遞。</string>
     <string name="collab_inbox_budget">上次估算約需 %1$d 個詞元，可用約 %2$d 個。可暫存原稿後分次投遞，或更換模型後重新投遞。</string>

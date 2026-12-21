@@ -36,12 +36,21 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import me.rerere.rikkihub.ui.components.ui.toast.ToastType
+import me.rerere.rikkihub.AppScope
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.ai.tools.local.LocalToolOption
 import me.rerere.rikkihub.data.model.Assistant
+import me.rerere.rikkihub.data.model.SubagentEdit
+import me.rerere.rikkihub.data.model.newChatGenericSubagentEnabled
+import me.rerere.rikkihub.service.ChatService
 import me.rerere.rikkihub.ui.components.nav.BackButton
 import me.rerere.rikkihub.ui.components.ui.CardGroup
+import me.rerere.rikkihub.ui.components.ui.switchItem
 import me.rerere.rikkihub.ui.components.ui.permission.PermissionInfo
 import me.rerere.rikkihub.ui.components.ui.permission.PermissionManager
 import me.rerere.rikkihub.ui.components.ui.permission.rememberPermissionState
@@ -175,6 +184,9 @@ private fun LocalToolSwitches(
 ) {
     val context = LocalContext.current
     val toaster = LocalToaster.current
+    val chat = koinInject<ChatService>()
+    val scope = koinInject<AppScope>()
+    var savingGeneric by remember(assistant.id) { mutableStateOf(false) }
     val permissionRequiredText =
         stringResource(R.string.assistant_page_local_tools_screen_time_permission_required)
 
@@ -214,6 +226,30 @@ private fun LocalToolSwitches(
     }
 
     CardGroup {
+        switchItem(
+            checked = assistant.newChatGenericSubagentEnabled(),
+            enabled = !savingGeneric,
+            supportingContent = { Text(stringResource(R.string.dispatch_generic_new_chats)) },
+            onCheckedChange = { value ->
+                savingGeneric = true
+                scope.launch {
+                    try {
+                        withContext(Dispatchers.IO) {
+                            val current = chat.subagentState(assistant.id, null)
+                            if (current.generic != value) {
+                                chat.editSubagents(assistant.id, null, SubagentEdit(current.revision, "generic", value))
+                            }
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        toaster.show(context.getString(R.string.collab_save_failed), type = ToastType.Error)
+                    } finally {
+                        savingGeneric = false
+                    }
+                }
+            },
+        ) { Text(stringResource(R.string.dispatch_generic)) }
         item(
             headlineContent = {
                 Text(stringResource(R.string.assistant_page_local_tools_javascript_engine_title))

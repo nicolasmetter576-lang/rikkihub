@@ -7,7 +7,7 @@ import { SettingsPageHeader } from "./settings-ui";
 import { CliCatalog } from "~/components/input/cli-catalog";
 import { Switch } from "~/components/ui/switch";
 import { cliIssue } from "~/lib/cli-models";
-import { getModelDisplayName } from "~/lib/display";
+import { getAssistantDisplayName, getModelDisplayName } from "~/lib/display";
 import api from "~/services/api";
 import { useSettingsStore } from "~/stores";
 import type { CliProvider } from "@overlay/types/settings";
@@ -29,7 +29,7 @@ export function CliProviderPage({ provider }: { provider: CliProvider }) {
     ["compression", t("settings:nav.compression"), s.compression?.modelId],
     ["qubagu", t("settings:nav.qubagu"), s.qubagu?.refineModelId],
     ["prompt-polish", t("settings:nav.prompt_polish"), s.promptPolish?.modelId],
-    ...s.assistants.map(a => ["assistants/" + a.id, a.name || t("chat"), a.chatModelId] as const),
+    ...s.assistants.map(a => ["assistants/" + a.id, getAssistantDisplayName(a), a.chatModelId] as const),
     ...(s.tuiqiao?.roles ?? []).map(r => ["tuiqiao", t("tuiqiaoRole"), r.modelId] as const),
   ];
   const active = uses.filter(([, , id]) => id && ids.has(id));

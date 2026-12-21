@@ -115,7 +115,7 @@ internal class CollaborationStatus(private val context: Context?) {
     val cliUnsupported get() = context?.getString(R.string.review_cli_unsupported)
         ?: "要直接调用专家，请使用内置 Antigravity 或支持工具的聊天模型。"
     val raw get() = context?.getString(R.string.collab_status_raw)
-        ?: "原生 RAW 没有受控专家通道，请切换到助手配置。"
+        ?: "原版 Antigravity 无法使用受管专家。请切换到「沿用应用设置」。"
     val roleDisabled get() = context?.getString(R.string.collab_status_role_disabled)
         ?: "专家已停用。"
     val roleConflict get() = context?.getString(R.string.collab_status_role_conflict)

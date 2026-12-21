@@ -147,7 +147,7 @@ object SettingsCollectionInterpreter {
     fun assistantView(assistant: Assistant): JsonObject {
         val base = objectJson(Assistant.serializer(), assistant).filterKeys {
             it !in setOf("promptPreset", "localPresetFields", "presetImportReceipt", "tavernScriptsEnabled",
-                "libraryEntryIds", "collaboration", "subagents")
+                "libraryEntryIds", "collaboration", "subagents", "defaultGenericSubagentEnabled")
         }
         return JsonObject(base + mapOf(
             "modeInjectionIds" to JsonArray(assistant.libraryEntryIds.map { JsonPrimitive(it.toString()) }),
@@ -277,6 +277,7 @@ object SettingsCollectionInterpreter {
             decoded.copy(
                 collaboration = current.collaboration,
                 subagents = current.withWorkspace(decoded.workspaceId).subagents,
+                defaultGenericSubagentEnabled = current.defaultGenericSubagentEnabled,
                 localPresetFields = current.localPresetFields,
                 presetImportReceipt = current.presetImportReceipt,
                 tavernScriptsEnabled = current.tavernScriptsEnabled,

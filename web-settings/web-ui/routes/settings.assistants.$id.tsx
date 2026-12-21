@@ -187,7 +187,7 @@ function AssistantEditor({ id }: { id?: string }) {
   return (
     <div className="space-y-6">
       <SettingsPageHeader
-        title={getAssistantDisplayName(draft.name)}
+        title={getAssistantDisplayName(draft)}
         description={assistant.id}
         actions={
           <>
@@ -508,7 +508,7 @@ function AssistantEditor({ id }: { id?: string }) {
         onChange={(quickMessageIds) => updateDraft({ quickMessageIds })}
         items={(settings?.quickMessages ?? []).map((item) => ({
           id: item.id,
-          label: item.title || t("common.unnamed"),
+          label: item.title?.trim() || t("input:chat.quick_message_default_title"),
         }))}
       />
 
@@ -549,7 +549,7 @@ function AssistantEditor({ id }: { id?: string }) {
         open={deleteOpen}
         onOpenChange={setDeleteOpen}
         title={t("common.delete")}
-        description={t("assistants.delete_confirm", { name: getAssistantDisplayName(draft.name) })}
+        description={t("assistants.delete_confirm", { name: getAssistantDisplayName(draft) })}
         loading={deleting}
         onConfirm={async () => {
           if (defaultLocked) {

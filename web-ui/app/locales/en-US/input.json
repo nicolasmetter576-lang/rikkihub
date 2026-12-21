@@ -52,11 +52,11 @@
     "place_before_history": "Before the chat",
     "place_in_chat": "In chat · depth {{depth}}",
     "entries_count": "{{count}} entries",
-    "cli_mode_plain_text_hint": "In CLI chats, prompt library entries apply as plain text only."
+    "cli_mode_plain_text_hint": "In CLI conversations, prompt library entries apply as plain text only."
   },
   "reasoning": {
-    "title": "Reasoning",
-    "description": "Configure reasoning intensity and budget for current assistant",
+    "title": "Reasoning effort",
+    "description": "Set reasoning effort and budget for this assistant",
     "faster": "Faster",
     "smarter": "Smarter",
     "update_failed": "Failed to update reasoning budget",
@@ -72,10 +72,10 @@
       },
       "auto": {
         "label": "Auto",
-        "description": "Let the model decide the reasoning level automatically."
+        "description": "Let the model decide the reasoning effort automatically."
       },
       "low": {
-        "label": "Light",
+        "label": "Low",
         "description": "Use a small amount of reasoning to answer."
       },
       "medium": {
@@ -83,11 +83,11 @@
         "description": "Use more reasoning to answer."
       },
       "high": {
-        "label": "Heavy",
+        "label": "High",
         "description": "Use extensive reasoning to answer."
       },
       "xhigh": {
-        "label": "XHigh",
+        "label": "Extra high",
         "description": "Use very high reasoning effort to answer."
       },
       "max": {
@@ -113,38 +113,38 @@
     "update_search_failed": "Failed to update web search",
     "switch_service_failed": "Failed to switch search service",
     "update_builtin_failed": "Failed to update built-in search",
-    "title": "Web Search",
+    "title": "Web search",
     "description": "Configure web search and search services",
     "builtin_title": "Built-in model search",
     "builtin_desc": "Use the model's native search capability",
-    "web_title": "Web search",
+    "web_title": "Third-party search",
     "status_enabled": "Enabled",
     "status_disabled": "Disabled",
     "unknown": "Unknown",
     "empty": "No search services available",
-    "builtin_notice": "Built-in model search is enabled. App search service settings won't take effect."
+    "builtin_notice": "Built-in model search is enabled. Third-party search is paused."
   },
   "chat": {
     "attachment_image": "Image",
     "attachment_video": "Video",
     "attachment_audio": "Audio",
     "attachment_file": "Attachment",
-    "quick_message_default_title": "Quick Message",
+    "quick_message_default_title": "Untitled quick message",
     "upload_failed": "Upload failed",
     "send_failed": "Send failed",
-    "draft_conflict": "Message sent. The new chat already has a draft. Open it from the chat list to view it.",
+    "draft_conflict": "Message sent. The new conversation already has a draft. Open it from the conversation list.",
     "drop_to_upload": "Drop files here to upload",
-    "editing_tip": "Editing message, sending will create a new branch",
+    "editing_tip": "Editing a message. Sending creates a new version.",
     "editing_agy": "Editing text · Attachments and tool records stay unchanged",
-    "editing_local": "Editing the local chat only · No connection to the original device",
+    "editing_local": "Editing the local conversation only, without connecting to the original device.",
     "cancel_edit": "Cancel Edit",
     "delete_attachment_failed": "Failed to delete attachment",
     "remove_attachment": "Remove attachment {{name}}",
-    "upload_image": "Upload Image",
+    "upload_image": "Upload image",
     "file_manager": "File manager",
-    "upload_document": "Upload Document",
-    "export_conversation": "Export Conversation as Markdown",
-    "export_conversation_with_reasoning": "Export Conversation as Markdown (with reasoning)",
+    "upload_document": "Upload file",
+    "export_conversation": "Export conversation as Markdown",
+    "export_conversation_with_reasoning": "Export conversation as Markdown (with reasoning)",
     "unsupported_file_skipped": "{{count}} file(s) skipped due to unsupported format",
     "unreadable_file_skipped": "Could not identify {{files}}. These files were skipped. Check them and try again.",
     "legacy_office_unsupported": "Skipped {{files}} because the format is unsupported.",
@@ -182,9 +182,9 @@
     "quick_config_failed": "Could not save",
     "cli_app": "App",
     "cli_create_first": "Open CLI in the top bar and choose “Create and configure” before using this command.",
-    "cli_draft_kept": "New chat created. Your draft stayed where it was. Open the new chat from the chat list.",
-    "cli_checking": "Checking the CLI settings for this chat…",
-    "cli_check_failed": "Could not check this chat’s CLI settings. Your draft is safe.",
+    "cli_draft_kept": "Conversation created. Your draft stayed where it was. Open the new conversation from the conversation list.",
+    "cli_checking": "Checking the CLI settings for this conversation…",
+    "cli_check_failed": "Could not check this conversation’s CLI settings. Your draft is safe.",
     "cli_send_changed": "The selection changed elsewhere. Your draft is saved. Check who will reply before sending again.",
     "cli_agent": "Current agent",
     "cli_pending": "Check on connection",
@@ -193,8 +193,8 @@
     "cli_remove_files": "Remove attachments first. To include them in a follow-up, type the task after /compact.",
     "cli_sync": "Compression support is still unknown. Refresh the CLI panel.",
     "cli_upload_only": "Only uploaded files can be used for the next task. Upload the attachments again.",
-    "cli_native": "Native agy compaction applies to this session only",
-    "cli_summary": "RikkiHub summarizes with the current agy model. This uses model quota and can be undone.",
+    "cli_native": "Antigravity native compression applies only to this CLI session.",
+    "cli_summary": "RikkiHub summarizes with the current Antigravity model. This uses model quota and can be undone.",
     "cli_continue": "Summarize and continue",
     "cli_text": "Send original text",
     "cli_context_hint": "Context before a command may cause the agent to read it as ordinary text.",
@@ -203,9 +203,9 @@
     "cli_command_unsupported": "This / CLI command is not supported on Web; please run it in the App.",
     "cli_shell_busy": "CLI is currently generating; wait until it finishes before running a ! shell command.",
     "cli_restarted": "CLI session restarted",
-    "running": "Running. You can stop this turn at any time.",
-    "stopping": "Stopping this turn…",
-    "stop_turn": "Stop turn",
+    "running": "You can stop generation at any time.",
+    "stopping": "Stopping generation…",
+    "stop_turn": "Stop generating",
     "stop_failed": "Could not confirm the stop. Check the current task."
   },
   "workspace_completion": {

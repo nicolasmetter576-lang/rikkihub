@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="collab_preview_legacy">当前总管只维护看板。需要其他专家时，点下方的「启用 Trine 协作」，选好专家范围后确认启用。</string>
-    <string name="collab_preview_solo_off">主会话已关闭专家调用和看板请求。可在下方重新开启。</string>
+    <string name="collab_preview_solo_off">主对话独立完成，不派发任务。</string>
     <string name="collab_preview_board_off">看板维护专家已停用。请在专家库重新启用。</string>
     <string name="collab_preview_board_only">看板维护专家仅用于看板，请另选专属助手。</string>
     <string name="collab_preview_activate">启用 Trine 协作</string>
@@ -19,18 +19,24 @@
     <string name="dispatch_hint">仅控制临时委托。开启不会授予文件权限。</string>
     <string name="dispatch_paused">已暂停派发专家。</string>
     <string name="dispatch_generic">通用子代理</string>
+    <string name="dispatch_solo_title">允许派发任务</string>
+    <string name="dispatch_generic_new_chats">仅影响之后用此助手新建的对话。</string>
+    <string name="dispatch_generic_model">通用子代理模型</string>
+    <string name="dispatch_generic_trine">主对话在 Trine 中只向总管派发任务。</string>
+    <string name="dispatch_generic_paused">派发已关闭，当前不生效。</string>
+    <string name="collab_legacy_board">当前总管只维护看板。</string>
     <string name="dispatch_repair">一键修复</string>
     <string name="dispatch_missing">尚未选择工作区，无法读取目录</string>
     <string name="dispatch_approval">文件读取需要逐次审批，后台不能代批。</string>
     <string name="dispatch_disabled">工作区未启用可用的文件读取工具。</string>
     <string name="dispatch_denied">专家权限不含文件读取</string>
     <string name="dispatch_workspace">查看工作区设置</string>
-    <string name="dispatch_moved">请到助手的「通用子代理」配置工具。具名专家在协作模式中选择。</string>
+    <string name="dispatch_moved">在助手的「本地工具」里设置新对话的通用子代理开关。当前对话请到「协作模式」设置。</string>
     <string name="dispatch_advanced">进阶 · 旧工作区关联</string>
-    <string name="dispatch_advanced_hint">仅用于旧工作区的子代理工具。协作模式可直接调用专家库中的角色。</string>
+    <string name="dispatch_advanced_hint">仅用于原工作区子代理工具。协作模式可直接调用专家库中的专家。</string>
     <string name="dispatch_legacy_tool">原工作区子代理工具</string>
     <string name="dispatch_no_approval">关闭后，所有使用「%1$s」且拥有 %2$s 权限的助手都可免确认调用该工具。继续关闭审批？</string>
-    <string name="dispatch_follow_model">跟随父聊天模型</string>
+    <string name="dispatch_follow_model">跟随上级模型</string>
     <string name="dispatch_context">允许传入摘录</string>
     <string name="dispatch_ask">启动前需要确认</string>
     <string name="dispatch_generic_limit">只影响此助手的通用任务。使用原工作区工具时，仍受工作区摘录限制和启动审批约束。</string>
@@ -39,6 +45,6 @@
     <string name="dispatch_steward">允许总管派发专家</string>
     <string name="generic_web_search">联网搜索</string>
     <string name="generic_web_read">网页读取</string>
-    <string name="generic_external_read">在聊天里的联网搜索、助手的记忆和 MCP 设置中，分别选择可使用这些服务的协作者。</string>
-    <string name="generic_inherit">仅使用主助手已开启的工具。纯文本模型只接收文字任务。此设置适用于所有协作模式。</string>
+    <string name="generic_external_read">在联网搜索、助手的记忆和 MCP 设置中，分别选择可以使用这些服务的协作者。</string>
+    <string name="generic_inherit">通用子代理只使用助手已启用的工具。纯文本模型只接收文字任务。模型、摘录和启动确认适用于此助手的所有对话。</string>
 </resources>

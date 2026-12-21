@@ -1,4 +1,7 @@
 {
+  "default_assistant": "Default assistant",
+  "unnamed_assistant": "Unnamed assistant",
+  "unnamed_model": "Unnamed model",
   "appearance": {
     "title": "Interface and icons",
     "design": "Interface",
@@ -12,16 +15,16 @@
     "target": "Icon to change",
     "file_manager": "File manager",
     "cache": "Cache keep-alive",
-    "qubagu": "Cliché removal",
+    "qubagu": "Cliché cleanup",
     "prompt": "Prompts",
     "compress": "Compress history",
-    "usage": "Context usage",
+    "usage": "Context breakdown",
     "mcp": "MCP",
     "workspace": "Workspace",
     "author_note": "Author note",
     "send_options": "More ways to send",
     "edit": "Edit message",
-    "translate": "Translate",
+    "translate": "Translate message",
     "output": "Output",
     "actions": "Input and messages",
     "change": "Choose image",
@@ -30,8 +33,8 @@
     "reset": "Reset icon",
     "bad_image": "Choose a PNG, JPEG or WebP up to 4 MB.",
     "storage_error": "Could not save appearance. Check browser storage.",
-    "image": "Photo",
-    "file_text": "File",
+    "image": "Upload image",
+    "file_text": "Upload file",
     "globe": "Web search",
     "box": "Extensions",
     "square_terminal": "Terminal",
@@ -43,7 +46,7 @@
     "rotate_cw": "Regenerate",
     "chevron_left": "Previous version",
     "chevron_right": "Next version",
-    "ellipsis": "Message actions",
+    "ellipsis": "More actions",
     "layers": "Context",
     "zap": "Speed"
   },
@@ -76,7 +79,7 @@
     "remove_from_folder": "Remove from folder",
     "moved_to_folder": "Moved to {{folder}}",
     "moved_to_folder_none": "Removed from folder",
-    "folder_all": "Chats",
+    "folder_all": "Unfiled",
     "folder_create": "New folder",
     "folder_actions": "Folder actions",
     "folder_rename": "Rename",
@@ -132,7 +135,7 @@
     "manage_assistants": "Manage"
   },
   "conversation_search": {
-    "search_conversations": "Search conversations",
+    "search_conversations": "Search messages",
     "search_failed": "Search failed",
     "input_placeholder": "Search message content...",
     "searching": "Searching...",
@@ -141,7 +144,7 @@
     "unnamed_conversation": "Untitled conversation",
     "scope_current_assistant": "Current assistant",
     "scope_all_assistants": "All assistants",
-    "sort_relevance": "By relevance",
+    "sort_relevance": "Relevance",
     "sort_newest": "Newest first",
     "sort_oldest": "Oldest first"
   },
@@ -211,6 +214,6 @@
     "refresh": "Refresh"
   },
   "character_picker": {
-    "cli_http_notice": "Character chats use standard HTTP mode (workspace CLI is not enabled)."
+    "cli_http_notice": "Characters use ordinary conversations without the workspace CLI."
   }
 }

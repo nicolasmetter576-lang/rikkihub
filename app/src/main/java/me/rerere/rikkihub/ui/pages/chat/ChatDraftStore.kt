@@ -58,6 +58,7 @@ import me.rerere.rikkihub.data.files.FilesManager
 import me.rerere.rikkihub.data.files.extractUploadRelativePath
 import me.rerere.rikkihub.data.model.CollaborationMode
 import me.rerere.rikkihub.data.model.Conversation
+import me.rerere.rikkihub.data.model.SubagentPolicy
 import me.rerere.rikkihub.data.model.localFileUrls
 import me.rerere.rikkihub.data.repository.ConversationRepository
 import me.rerere.rikkihub.ui.hooks.ChatInputState
@@ -114,6 +115,7 @@ internal class ChatDraft(scope: CoroutineScope, owner: Owner) {
         val anchors: Map<String, Pair<Int, Int>> = emptyMap(),
         val otherBranches: Map<String, BranchDraft> = emptyMap(),
         val withdrawn: Map<Uuid, ChatInputState.Draft> = emptyMap(),
+        val blankGenericSubagentEnabled: Boolean? = null,
     )
 
     @Serializable
@@ -264,7 +266,8 @@ internal class ChatDraft(scope: CoroutineScope, owner: Owner) {
         if (active == null && others.isEmpty() && chats.isEmpty() && direct == null &&
             material.instructions.isBlank() && material.skipped.isEmpty() && withdrawn.isEmpty()) return null
         return Saved(owner, active?.input, blank, chats, direct, material.instructions, material.skipped,
-            material.destination, active?.edit, anchors.toMap(), others, withdrawn.toMap())
+            material.destination, active?.edit, anchors.toMap(), others, withdrawn.toMap(),
+            blankGenericSubagentEnabled = blank?.subagents?.genericToolEnabled)
     }
 
     fun restore(entry: Saved) {
@@ -317,7 +320,7 @@ internal fun WithdrawnDrafts(draft: ChatDraft, save: () -> Unit) {
                             }) {
                                 Text(stringResource(if (draft.main.draftValue() == null) R.string.tavern_recover_insert else R.string.tavern_recover_merge))
                             }
-                            TextButton(onClick = { draft.withdrawn.remove(id); save() }) { Text(stringResource(R.string.delete)) }
+                            TextButton(onClick = { draft.withdrawn.remove(id); save() }) { Text(stringResource(R.string.chat_delete_draft)) }
                         }
                     }
                 }
@@ -372,7 +375,10 @@ internal class ChatDraftStore(
             if (key in open || key in kept) continue
             kept[key] = ChatDraft(viewModelScope, key).apply {
                 restore(entry)
-                if (row == null) blank = entry.blank?.copy(newConversation = true, generation = key.generation)
+                if (row == null) blank = entry.blank?.copy(
+                    newConversation = true, generation = key.generation,
+                    subagents = SubagentPolicy(genericToolEnabled = entry.blankGenericSubagentEnabled),
+                )
                 this.saved = entry
             }
         }
@@ -478,7 +484,7 @@ internal fun UnsentChatRows(vm: ChatVM, assistantId: Uuid, onOpen: (Uuid) -> Uni
     LazyColumn(Modifier.fillMaxWidth().heightIn(max = 94.dp)) {
         items(drafts, key = { it.first.toString() }) { (id, title) ->
             Text(
-                text = stringResource(R.string.ctx_draft) + " · " + title.ifBlank { stringResource(R.string.chat_page_new_chat) },
+                text = stringResource(R.string.ctx_draft) + " · " + title.ifBlank { stringResource(R.string.favorite_page_untitled_conversation) },
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.primary,
                 maxLines = 1,

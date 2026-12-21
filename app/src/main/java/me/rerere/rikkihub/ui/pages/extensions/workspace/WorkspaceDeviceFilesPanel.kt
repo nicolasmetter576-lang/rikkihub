@@ -339,23 +339,23 @@ class WorkspaceDeviceFilesVM(
                 val result = mountOpSuspend { access.deleteBatch(it, paths) }
                 when {
                     result.failures.isEmpty() -> _state.update {
-                        it.copy(transferNotice = "Deleted ${result.deletedCount} item(s)")
+                        it.copy(transferNotice = appContext.getString(R.string.file_manager_deleted, result.deletedCount))
                     }
 
                     else -> _state.update {
                         it.copy(
-                            error = "Deleted ${result.deletedCount}; ${result.failures.size} failed: " +
+                            error = appContext.getString(R.string.file_manager_delete_partial, result.deletedCount, result.failures.size) +
                                 result.failures.joinToString("; ") { f -> "${f.path} (${f.error})" },
                         )
                     }
                 }
             } catch (e: CancellationException) {
                 _state.update {
-                    it.copy(error = "Delete cancelled; items already removed cannot be restored")
+                    it.copy(error = appContext.getString(R.string.workspace_delete_cancelled))
                 }
                 throw e
             } catch (e: Throwable) {
-                _state.update { it.copy(error = e.message ?: "Delete failed") }
+                _state.update { it.copy(error = e.message ?: appContext.getString(R.string.workspace_files_delete_failed)) }
             } finally {
                 _state.update { it.copy(isTransferring = false) }
             }
@@ -375,7 +375,7 @@ class WorkspaceDeviceFilesVM(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
-                _state.update { it.copy(error = e.message ?: "Import failed") }
+                _state.update { it.copy(error = e.message ?: appContext.getString(R.string.workspace_import_failed)) }
             } finally {
                 _state.update { it.copy(isTransferring = false) }
             }
@@ -389,13 +389,13 @@ class WorkspaceDeviceFilesVM(
                 val tree = withContext(Dispatchers.IO) { folderImporter.openTree(treeUri) }
                 val result = mountOpSuspend { access.importFolder(it, destinationPath, tree) }
                 _state.update {
-                    it.copy(transferNotice = "Imported ${result.rootName} (${result.fileCount} files)")
+                    it.copy(transferNotice = appContext.getString(R.string.file_manager_imported_folder, result.rootName, result.fileCount))
                 }
                 load()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
-                _state.update { it.copy(error = e.message ?: "Folder import failed") }
+                _state.update { it.copy(error = e.message ?: appContext.getString(R.string.workspace_import_failed)) }
             } finally {
                 _state.update { it.copy(isTransferring = false) }
             }
@@ -410,18 +410,18 @@ class WorkspaceDeviceFilesVM(
             try {
                 val stream = withContext(Dispatchers.IO) {
                     appContext.contentResolver.openOutputStream(destinationUri)
-                } ?: error("Cannot open output stream")
+                } ?: error(appContext.getString(R.string.workspace_files_export_failed))
                 opened = true
                 stream.use { out ->
                     mountOp { mount -> access.exportFile(mount, path, out as OutputStream) }
                 }
-                _state.update { it.copy(transferNotice = "Exported") }
+                _state.update { it.copy(transferNotice = appContext.getString(R.string.workspace_device_files_exported)) }
             } catch (e: CancellationException) {
                 if (opened) deletePartialDocument(destinationUri)
                 throw e
             } catch (e: Throwable) {
                 if (opened) deletePartialDocument(destinationUri)
-                _state.update { it.copy(error = e.message ?: "Export failed") }
+                _state.update { it.copy(error = e.message ?: appContext.getString(R.string.workspace_files_export_failed)) }
             } finally {
                 _state.update { it.copy(isTransferring = false) }
             }
@@ -435,18 +435,18 @@ class WorkspaceDeviceFilesVM(
             try {
                 val stream = withContext(Dispatchers.IO) {
                     appContext.contentResolver.openOutputStream(destinationUri)
-                } ?: error("Cannot open output stream")
+                } ?: error(appContext.getString(R.string.workspace_files_export_failed))
                 opened = true
                 val result = stream.use { out ->
                     mountOpSuspend { mount -> access.exportZip(mount, paths, out) }
                 }
-                _state.update { it.copy(transferNotice = "Exported ${result.fileCount} file(s)") }
+                _state.update { it.copy(transferNotice = appContext.getString(R.string.workspace_export_directory_done, result.fileCount)) }
             } catch (e: CancellationException) {
                 if (opened) deletePartialDocument(destinationUri)
                 throw e
             } catch (e: Throwable) {
                 if (opened) deletePartialDocument(destinationUri)
-                _state.update { it.copy(error = e.message ?: "ZIP export failed") }
+                _state.update { it.copy(error = e.message ?: appContext.getString(R.string.workspace_files_export_failed)) }
             } finally {
                 _state.update { it.copy(isTransferring = false) }
             }
@@ -462,7 +462,7 @@ class WorkspaceDeviceFilesVM(
                 file.outputStream().use { out -> mountOp { access.exportFile(it, path, out) } }
                 file
             }.onSuccess(onReady).onFailure { error ->
-                _state.update { it.copy(error = error.message ?: "Export failed") }
+                _state.update { it.copy(error = error.message ?: appContext.getString(R.string.workspace_files_export_failed)) }
             }
         }
     }
@@ -1113,7 +1113,6 @@ fun WorkspaceDeviceFilesPanel(
                             Text(
                                 text = when (notice) {
                                     "saved" -> stringResource(R.string.workspace_device_files_saved)
-                                    "Exported" -> stringResource(R.string.workspace_device_files_exported)
                                     else -> notice
                                 },
                                 modifier = Modifier.padding(16.dp),
@@ -1348,7 +1347,7 @@ private fun DeviceFileCard(
             .fillMaxWidth()
             .semantics(mergeDescendants = true) { if (selectionMode) this.selected = selected }
             .combinedClickable(
-                onLongClickLabel = "Select",
+                onLongClickLabel = stringResource(R.string.workspace_device_files_select),
                 onLongClick = onToggleSelect,
                 onClick = { if (selectionMode) onToggleSelect() else onOpen() },
             ),

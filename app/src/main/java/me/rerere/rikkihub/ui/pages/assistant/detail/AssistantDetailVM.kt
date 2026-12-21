@@ -222,6 +222,7 @@ class AssistantDetailVM(
                         enabledSkills = current.enabledSkills,
                         collaboration = current.collaboration,
                         subagents = current.withWorkspace(it.workspaceId).subagents,
+                        defaultGenericSubagentEnabled = current.defaultGenericSubagentEnabled,
                     ) }
                 replaced = current to merged
                 latest.copy(assistants = latest.assistants.map { if (it.id == assistant.id) merged else it })

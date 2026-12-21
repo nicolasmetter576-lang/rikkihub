@@ -12,7 +12,7 @@
     <string name="collab_restore_auto">Automatisch nach Board wählen</string>
     <string name="collab_after_reply">Wechsel nach Abschluss der Hauptantwort möglich.</string>
     <string name="collab_save_failed">Speichern fehlgeschlagen. Die bisherigen Einstellungen gelten weiter.</string>
-    <string name="collab_solo">Fachleute bei Bedarf anfragen. Keine automatische Nachbereitung.</string>
+    <string name="collab_solo">Der Hauptchat kann bei Bedarf Aufgaben delegieren. Keine automatische Nachbereitung.</string>
     <string name="collab_fusion">Eine feste Fachkraft begleitet den Chat und empfängt Material direkt.</string>
     <string name="collab_trine">Die Leitung begleitet den Chat und verteilt Aufgaben an Fachleute.</string>
     <string name="collab_board_solo">Eine Fachkraft aktualisiert das Board auf Anfrage.</string>
@@ -69,7 +69,6 @@
     <string name="collab_sent">Für %1$s eingereiht</string>
     <string name="collab_unreadable">Auswahl nicht lesbar. Zugriff, Typ und Größe prüfen. Unterstützt werden Text, PDF, DOCX, PPTX, EPUB und Bilder.</string>
     <string name="collab_maintenance">Vorgaben zur Boardpflege</string>
-    <string name="collab_lock">KI-Updates des Boards sperren</string>
     <string name="collab_checking">Fachleute werden geladen…</string>
     <string name="collab_inbox_blocked">Ein früherer Eintrag überschreitet das Eingabelimit des Modells. Kümmere dich zuerst darum und versuche es dann erneut.</string>
     <string name="collab_inbox_budget">Letzte Schätzung: %1$d Tokens bei %2$d verfügbaren Tokens. Stelle das Original zurück und sende kleinere Teile oder wechsle das Modell und sende es erneut.</string>

@@ -746,20 +746,19 @@ class WorkspaceDetailVM(
                 val result = repository.deleteFiles(id = id, area = area, paths = paths)
                 when {
                     result.failures.isEmpty() -> _state.update {
-                        it.copy(transferNotice = "Deleted ${result.deletedCount} item(s)")
+                        it.copy(transferNotice = context.getString(R.string.file_manager_deleted, result.deletedCount))
                     }
 
                     result.deletedCount > 0 -> _state.update {
                         it.copy(
-                            error = "Deleted ${result.deletedCount} item(s); " +
-                                "${result.failures.size} failed: " +
+                            error = context.getString(R.string.file_manager_delete_partial, result.deletedCount, result.failures.size) +
                                 result.failures.joinToString("; ") { f -> "${f.path} (${f.error})" },
                         )
                     }
 
                     else -> _state.update {
                         it.copy(
-                            error = "Delete failed: " +
+                            error = context.getString(R.string.workspace_files_delete_failed) + " · " +
                                 result.failures.joinToString("; ") { f -> "${f.path} (${f.error})" },
                         )
                     }
@@ -768,12 +767,12 @@ class WorkspaceDetailVM(
                 // 已删除的条目无法回滚, 但仍要如实告知这是一次被取消的批量删除
                 _state.update {
                     it.copy(
-                        error = "Delete cancelled; items already removed cannot be restored",
+                        error = context.getString(R.string.workspace_delete_cancelled),
                     )
                 }
                 throw error
             } catch (error: Throwable) {
-                _state.update { it.copy(error = error.message ?: "Delete failed") }
+                _state.update { it.copy(error = error.message ?: context.getString(R.string.workspace_files_delete_failed)) }
             } finally {
                 _state.update { it.copy(isTransferring = false) }
             }

@@ -1173,7 +1173,7 @@ private fun TableNode(node: ASTNode, content: String, modifier: Modifier = Modif
 
                 Icon(
                     imageVector = HugeIcons.Copy01,
-                    contentDescription = "Copy",
+                    contentDescription = stringResource(R.string.copy),
                     tint = iconTint,
                     modifier = Modifier
                         .clip(RoundedCornerShape(4.dp))
@@ -1188,7 +1188,7 @@ private fun TableNode(node: ASTNode, content: String, modifier: Modifier = Modif
 
                 Icon(
                     imageVector = HugeIcons.Download04,
-                    contentDescription = "Download",
+                    contentDescription = stringResource(R.string.editor_font_download),
                     tint = iconTint,
                     modifier = Modifier
                         .clip(RoundedCornerShape(4.dp))

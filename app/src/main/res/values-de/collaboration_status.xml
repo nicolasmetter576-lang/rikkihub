@@ -29,9 +29,9 @@
     <string name="collab_status_board_missing">Board fehlt. Bitte neu wählen.</string>
     <string name="collab_status_board_locked">Zum Aktualisieren das Board entsperren.</string>
     <string name="collab_status_board_unavailable">Board fehlt oder ist gesperrt. Prüfen und erneut versuchen.</string>
-    <string name="collab_status_board_maintainer">Board-Fachkraft nicht verfügbar. Expertenbibliothek prüfen.</string>
-    <string name="collab_status_board_fixed">Festes Modell der Board-Fachkraft neu wählen.</string>
-    <string name="collab_status_board_agy">agy nicht verfügbar. Arbeitsbereich prüfen oder Board-Modell festlegen.</string>
+    <string name="collab_status_board_maintainer">Experte für Board-Pflege nicht verfügbar. Expertenbibliothek prüfen.</string>
+    <string name="collab_status_board_fixed">Wähle das feste Modell des Experten für Board-Pflege erneut.</string>
+    <string name="collab_status_board_agy">Antigravity nicht verfügbar. Arbeitsbereich prüfen oder Board-Modell festlegen.</string>
     <string name="collab_status_board_model">Aktives Chatmodell mit Werkzeugunterstützung wählen.</string>
     <string name="collab_status_board_conflict">Modellparameter stören Board-Werkzeuge. Modell oder Parameter ändern.</string>
     <string name="collab_status_board_ok">Board aktualisiert · Änderungen %1$d</string>
@@ -48,7 +48,7 @@
     <string name="collab_status_board_now_locked">Board gesperrt. Keine Änderungen gespeichert.</string>
     <string name="collab_status_workspace">Arbeitsbereich oder Ordner nicht verfügbar. Neu wählen.</string>
     <string name="collab_status_codemode">Werkzeuge in diesem Arbeitsbereich nur über Codemode verfügbar.</string>
-    <string name="collab_status_raw">RAW unterstützt keine verwalteten Fachleute. Zum Assistentenprofil wechseln.</string>
+    <string name="collab_status_raw">Antigravity im Originalmodus unterstützt keine verwalteten Experten. Wähle „App-Einstellungen übernehmen“.</string>
     <string name="collab_status_role_disabled">Fachkraft deaktiviert.</string>
     <string name="collab_status_role_conflict">Eine lokale Rolle hat denselben Namen. Bitte umbenennen.</string>
     <string name="collab_status_workspace_access">Dateiwerkzeuge sind nicht verfügbar. Werkzeuge und Genehmigungen im Arbeitsbereich prüfen.</string>
@@ -62,7 +62,7 @@
     <string name="collab_status_tool_names">Werkzeugname doppelt vergeben. Namen ändern.</string>
     <string name="collab_status_approval">Hintergrundaufgaben können nicht für Sie zustimmen.</string>
     <string name="collab_status_busy">Begleitchat aktiv. Später erneut versuchen.</string>
-    <string name="collab_status_compress_cli">Das aktuelle agy-Modell und seine Optionen konnten nicht übernommen werden. Keine Zusammenfassung gespeichert.</string>
+    <string name="collab_status_compress_cli">Das aktuelle Antigravity-Modell und seine Optionen konnten nicht übernommen werden. Keine Zusammenfassung gespeichert.</string>
     <string name="collab_status_no_messages">Keine neuen Nachrichten zum Komprimieren.</string>
     <string name="collab_status_empty_context">Kein Kontext zum Leeren.</string>
     <string name="collab_status_checkpoint_missing">Kontexteintrag nicht gefunden.</string>

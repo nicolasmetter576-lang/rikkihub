@@ -88,6 +88,10 @@ data class Assistant(
     @kotlinx.serialization.EncodeDefault
     val subagents: SubagentPolicy = SubagentPolicy(),
     val chatCliEffort: String? = null,
+    // Keep the new-chat default out of task grants and omit it when unset to preserve older preset import receipts.
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val defaultGenericSubagentEnabled: Boolean? = null,
 ) {
     /** 更新助手绑定的工作区；实际更换/解绑工作区时清空默认 CLI 与其审批覆盖，未变更（含 null -> null）时保留。 */
     fun withWorkspace(newWorkspaceId: Uuid?): Assistant = copy(

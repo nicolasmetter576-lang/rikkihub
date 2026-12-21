@@ -2,7 +2,7 @@
 <resources>
     <string name="companion_continue">Continue</string>
     <string name="companion_continue_title">Let %1$s continue?</string>
-    <string name="companion_continue_message">The companion will review the last attempt and continue the task. Changes already made to files or other data will stay in place. The main chat will not resume waiting for the earlier request.</string>
+    <string name="companion_continue_message">The companion will review the last attempt and continue the task. Changes already made to files or other data will stay in place. The main conversation will not resume waiting for the earlier request.</string>
     <string name="companion_continue_unavailable">Unable to continue. The task, role, board or branch may have changed. Check them and send the task again.</string>
     <string name="companion_background">Run in background</string>
     <string name="companion_in_background">%1$s is working in the background</string>

@@ -22,6 +22,7 @@ import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.model.CollaborationMode
 import me.rerere.rikkihub.data.model.SubagentEdit
 import me.rerere.rikkihub.data.model.SubagentState
+import me.rerere.rikkihub.ui.components.ui.FormSwitch
 import me.rerere.rikkihub.ui.components.ui.OutlinedButton
 import me.rerere.rikkihub.ui.theme.AppSpacing
 import me.rerere.rikkihub.ui.theme.formLabel
@@ -52,27 +53,42 @@ internal fun RepairRow(
 internal fun SubagentSwitches(
     state: SubagentState,
     mode: CollaborationMode,
+    legacyBoard: Boolean,
     defaults: Boolean,
     editable: Boolean,
     onEdit: (SubagentEdit) -> Unit,
 ) {
     val title = when (mode) {
-        CollaborationMode.SOLO -> R.string.dispatch_title
-        CollaborationMode.FUSION -> if (state.legacyWorkspace) R.string.dispatch_legacy_tool else return
-        CollaborationMode.TRINE -> R.string.dispatch_steward
+        CollaborationMode.SOLO -> R.string.dispatch_solo_title
+        CollaborationMode.FUSION -> R.string.dispatch_legacy_tool.takeIf { state.legacyWorkspace }
+        CollaborationMode.TRINE -> if (legacyBoard) R.string.dispatch_title else R.string.dispatch_steward
     }
-    Row(
-        Modifier.fillMaxWidth().heightIn(min = 48.dp).toggleable(state.enabled, editable, Role.Switch) {
-            onEdit(SubagentEdit(state.revision, "enabled", it))
-        },
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text(stringResource(title), Modifier.weight(1f), style = MaterialTheme.typography.formLabel)
-        if (!defaults && state.overrideEnabled != null) {
-            TextButton(enabled = editable, onClick = { onEdit(SubagentEdit(state.revision, "enabled")) }) {
-                Text(stringResource(R.string.dispatch_restore))
+    if (title != null) {
+        Row(
+            Modifier.fillMaxWidth().heightIn(min = 48.dp).toggleable(state.enabled, editable, Role.Switch) {
+                onEdit(SubagentEdit(state.revision, "enabled", it))
+            },
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(stringResource(title), Modifier.weight(1f), style = MaterialTheme.typography.formLabel)
+            if (!defaults && state.overrideEnabled != null) {
+                TextButton(enabled = editable, onClick = { onEdit(SubagentEdit(state.revision, "enabled")) }) {
+                    Text(stringResource(R.string.dispatch_restore))
+                }
             }
+            Switch(checked = state.enabled, enabled = editable, onCheckedChange = null)
         }
-        Switch(checked = state.enabled, enabled = editable, onCheckedChange = null, modifier = Modifier)
+    }
+    if (!defaults) {
+        FormSwitch(
+            label = stringResource(R.string.dispatch_generic),
+            checked = state.generic,
+            enabled = editable,
+            description = stringResource(when {
+                mode == CollaborationMode.TRINE -> R.string.dispatch_generic_trine
+                mode == CollaborationMode.SOLO && !state.enabled -> R.string.dispatch_generic_paused
+                else -> R.string.collab_only_here
+            }),
+        ) { onEdit(SubagentEdit(state.revision, "generic", it)) }
     }
 }

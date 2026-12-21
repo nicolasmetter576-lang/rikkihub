@@ -1,14 +1,36 @@
 package me.rerere.rikkihub.web.routes
 
 import kotlinx.serialization.DeserializationStrategy
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
+import me.rerere.rikkihub.data.datastore.SettingsStore
+import me.rerere.rikkihub.service.ChatService
 import me.rerere.rikkihub.utils.JsonInstant
 import me.rerere.rikkihub.web.BadRequestException
 import me.rerere.rikkihub.web.dto.ConversationMetadataPatch
+import kotlin.uuid.Uuid
+
+@Serializable
+internal data class NewChatDraft(
+    val expectedAssistantId: String,
+    val folderId: String? = null,
+    val initialTitle: String? = null,
+    val modeInjectionIds: List<String>? = null,
+    val lorebookIds: List<String>? = null,
+    val diceIds: List<String>? = null,
+) {
+    suspend fun prepare(chat: ChatService, settings: SettingsStore, id: Uuid, assistant: Uuid, folder: Uuid?, changed: () -> Nothing) {
+        chat.prepareChat(id, preferredAssistantId = assistant)
+        if (chat.getConversationIfLoaded(id)?.assistantId != assistant) changed()
+        if (folder != null) chat.updateDraftConversationFolder(id, folder)
+        applyInitialConversationInjections(chat, settings, id, modeInjectionIds, lorebookIds, diceIds)
+        initialTitle?.trim()?.takeIf { it.isNotEmpty() }?.let { chat.updateDraftConversationTitle(id, it) }
+    }
+}
 
 private val privateCliBindings = setOf(
     "cliSession", "agyRevision", "agyRevisionProof", "agyRevisionPending", "agyRevisionActive", "agyPreviousSid", "agyFirstNode", "agyHistoryCopies", "agyQuestionByAnswer", "agyCarried", "agyPartlyCarried", "agyOmitted", "agyPendingTurn", "agyVariableChange", "agyRestoreStamp", "agyUnsettled",

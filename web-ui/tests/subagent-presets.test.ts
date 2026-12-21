@@ -126,11 +126,11 @@ test("controlled role editor renders immutable key, model repair, explicit save 
   }));
   const keyInput = html.match(/<input[^>]*value="reviewer"[^>]*>/)?.[0];
   assert.ok(keyInput?.includes('disabled=""'));
-  assert.ok(html.includes("Save role"));
+  assert.ok(html.includes(en.presets.save));
   assert.ok(html.includes("Unavailable model"));
   assert.ok(html.includes(en.presets.prompt_help));
   assert.ok(html.includes(en.library.access_hint));
-  assert.ok(html.includes("workspace currently blocks"));
+  assert.ok(html.includes(en.presets.context_blocked));
   assert.ok(html.includes("PRIVATE_ROLE_PROMPT"), "prompt is visible only inside the deliberate editor/preview");
 });
 
@@ -144,19 +144,19 @@ function renderManager(corrupt: boolean, presets: WorkspaceSubagentPreset[] | nu
 
 test("manager empty catalogue has opt-in creation, corrupt collection requires explicit reset", () => {
   const empty = renderManager(false, []);
-  assert.ok(empty.includes("No custom roles"));
-  assert.ok(empty.includes("New role"));
+  assert.ok(empty.includes(en.presets.empty));
+  assert.ok(empty.includes(en.presets.create));
   assert.ok(!empty.includes("Review role"));
   const corrupt = renderManager(true, null);
-  assert.ok(corrupt.includes("Reset corrupt role configuration"));
-  assert.ok(!corrupt.includes("New role"));
+  assert.ok(corrupt.includes(en.presets.reset));
+  assert.ok(!corrupt.includes(en.presets.create));
 });
 
 test("manager displays roles and actions but no full role prompt outside editor", () => {
   const html = renderManager(false, [role]);
   assert.ok(html.includes("Review role"));
   assert.ok(html.includes("Copy to another workspace"));
-  assert.ok(html.includes("Clone"));
+  assert.ok(html.includes(en.presets.clone));
   assert.ok(!html.includes("PRIVATE_ROLE_PROMPT"));
 });
 

@@ -84,8 +84,16 @@ interface ToolUIRenderer {
 
     /** 折叠步骤的标题 */
     @Composable
-    fun title(context: ToolUIContext): String =
-        stringResource(R.string.chat_message_tool_call_generic, context.tool.toolName)
+    fun title(context: ToolUIContext): String = when (val name = context.tool.toolName) {
+        BuiltinToolIds.CREATOR_LIST_OBJECTS -> stringResource(R.string.configuration_find_settings)
+        BuiltinToolIds.CREATOR_DESCRIBE -> stringResource(R.string.configuration_available_settings)
+        BuiltinToolIds.CREATOR_PREVIEW_CHANGE -> stringResource(R.string.configuration_change_settings)
+        BuiltinToolIds.CREATOR_GET_CHANGE_STATUS -> stringResource(R.string.configuration_view_changes)
+        BuiltinToolIds.CREATOR_PROPOSE_UNDO -> stringResource(R.string.configuration_undo)
+        BuiltinToolIds.CREATOR_READ_OBJECT -> stringResource(R.string.configuration_read_settings)
+        BuiltinToolIds.CREATOR_TEST_PROVIDER -> stringResource(R.string.configuration_check_provider)
+        else -> stringResource(R.string.chat_message_tool_call_generic, name)
+    }
 
     /** 步骤展开时是否显示内联摘要 */
     fun hasSummary(context: ToolUIContext): Boolean = false

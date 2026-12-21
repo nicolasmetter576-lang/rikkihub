@@ -77,7 +77,7 @@
     <string name="vault_progress">View progress</string>
     <string name="vault_recipient">Change recipient</string>
     <string name="vault_no_read">This chat cannot browse the library file. Sending a copy does not grant access.</string>
-    <string name="vault_send_main">Ask the main chat to process it</string>
+    <string name="vault_send_main">Ask the main conversation to process it</string>
     <string name="vault_send_companion">Ask the companion to process it</string>
     <string name="vault_backup_version">Backup version</string>
     <string name="vault_backup_current">Use the backup as the current version</string>

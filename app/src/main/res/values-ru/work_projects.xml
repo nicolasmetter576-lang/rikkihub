@@ -111,7 +111,7 @@
     <string name="wp_version">Версия</string>
     <string name="wp_waiting">Ожидает</string>
     <string name="wp_wake">Разрешить запуск %1$s</string>
-    <string name="wp_workspace">Рабочая область</string>
+    <string name="wp_workspace">Рабочее пространство</string>
     <string name="wp_write">Написать сообщение</string>
     <string name="wp_write_brief">Создать задание</string>
     <string name="wp_changed">Содержимое изменилось. Откройте заново.</string>

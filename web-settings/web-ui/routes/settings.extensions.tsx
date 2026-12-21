@@ -79,7 +79,7 @@ export default function SettingsExtensionsPage() {
         <QuickMessagesPanel
           items={quickMessages}
           onDelete={(item) =>
-            setDeleteTarget({ kind: "quick", id: item.id, name: item.title || t("common.unnamed") })
+            setDeleteTarget({ kind: "quick", id: item.id, name: item.title?.trim() || t("input:chat.quick_message_default_title") })
           }
         />
       ) : null}

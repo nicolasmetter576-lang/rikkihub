@@ -107,7 +107,7 @@ for (const [name, overrides, expected] of previewCases) {
 
 test("the layout editor lists entries in layout order with translated built-in names", () => {
   const html = render(createElement(PromptLayoutEditor, { preset: preset(), onChange: () => {} }));
-  const order = ["World info (before)", "Main prompt", "Style", "Late", "Chat history"].map((title) => html.indexOf(`>${title}<`));
+  const order = ["Lorebook (before)", "Main prompt", "Style", "Late", "Conversation history"].map((title) => html.indexOf(`>${title}<`));
   assert.ok(order.every((index) => index >= 0), JSON.stringify(order));
   assert.deepEqual([...order].sort((a, b) => a - b), order);
   assert.equal(html.match(/data-layout-entry=/g)?.length, 5);
@@ -131,7 +131,7 @@ test("with SillyTavern mode off the editor lists only the main prompt and the us
   };
   const html = render(createElement(PromptLayoutEditor, { preset: withJailbreak, onChange: () => {}, tavernMode: false }));
   assert.equal(html.match(/data-layout-entry=/g)?.length, 3);
-  for (const hidden of ["World info (before)", "Chat history", "Post-history instructions"]) assert.ok(!html.includes(`>${hidden}<`), hidden);
+  for (const hidden of ["Lorebook (before)", "Conversation history", "Post-history instructions"]) assert.ok(!html.includes(`>${hidden}<`), hidden);
   assert.ok(!html.includes(en.layout.hintPlain));
   assert.ok(!html.includes(en.layout.optionsTitle));
   // in SillyTavern mode the same preset shows everything
@@ -285,7 +285,7 @@ test("preview squashes adjacent system text across extracted depth entries, plac
   const layout = visibleLayoutEntries(source, true);
   const html = render(createElement(PromptPreview, { layout, squash: true, messageTemplate: "[{{ role }}] {{ message }}" }));
   assert.match(html, />A\nB</);
-  assert.match(html, />User<.*>Assistant<.*>C\n\d{4}-\d\d-\d\d \d\d:\d\d {{unknown}}<.*depth 2.*>D2<.*Chat history.*Filled in automatically.*depth 0.*>Z0<.*>E<.*System · Post-history instructions.*>F<.*\[{{ role }}] {{ message }}/s);
+  assert.match(html, />User<.*>Assistant<.*>C\n\d{4}-\d\d-\d\d \d\d:\d\d {{unknown}}<.*depth 2.*>D2<.*Conversation history.*Filled in automatically.*depth 0.*>Z0<.*>E<.*System · Post-history instructions.*>F<.*\[{{ role }}] {{ message }}/s);
   assert.doesNotMatch(html, /DISABLED|{{date}}|{{time}}|{{ User }}|{{char}}/);
   const separate = render(createElement(PromptPreview, { layout, squash: false }));
   assert.match(separate, />A<.*>B</);

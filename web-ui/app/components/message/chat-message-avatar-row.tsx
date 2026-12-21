@@ -7,6 +7,7 @@ import { ActiveCharacterContext } from "@overlay/hooks/use-active-character";
 import Logo from "~/components/logo";
 import { AIIcon } from "~/components/ui/ai-icon";
 import { UIAvatar } from "~/components/ui/ui-avatar";
+import { getAssistantDisplayName } from "~/lib/display";
 import { useSettingsStore } from "~/stores";
 import type { AssistantProfile, MessageDto, ProviderModel } from "~/types";
 
@@ -89,7 +90,7 @@ export function ChatMessageAvatarRow({
   const modelInfo = model ?? message.modelSnapshot ?? null;
   const useAssistantAvatar = assistant?.useAssistantAvatar === true;
   const defaultAssistantName = t("common:quick_jump.role_assistant", { defaultValue: "Assistant" });
-  const assistantName = assistant?.name?.trim() || defaultAssistantName;
+  const assistantName = assistant ? getAssistantDisplayName(assistant) : defaultAssistantName;
   const modelName = modelInfo
     ? modelInfo.displayName.trim() || modelInfo.modelId.trim() || defaultAssistantName
     : assistantName;

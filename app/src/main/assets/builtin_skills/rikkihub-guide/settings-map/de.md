@@ -114,7 +114,7 @@ A path reads: Einstellungen › <page> › <item>. `##` headings are the groups 
   - Gesprächstitel automatisch generieren [switch]
   - DeepSeek-Nativer Titel [switch]
   - Chat-Vorschläge aktivieren [switch]
-  - Denkbudget
+  - Reasoning-Stufe
   - Titelmodell
 - Übersetzung
   - Screenshot-Erkennung
@@ -152,7 +152,7 @@ A path reads: Einstellungen › <page> › <item>. `##` headings are the groups 
 - Expertenbibliothek
 - Schnellnachrichten
 - Prompt-Bibliothek
-- Lorebook
+- Lorebooks
 - Würfel
 - Board-Bibliothek
 - Feinschliff
@@ -160,8 +160,8 @@ A path reads: Einstellungen › <page> › <item>. `##` headings are the groups 
   - Konversationskontext einbeziehen [switch]
   - Einzubeziehende Nachrichten
 - Globale Erinnerung
-- Träumen
-  - Automatisch träumen [switch]
+- Erinnerungen ordnen
+  - Erinnerungen automatisch ordnen [switch]
   - Nach einer Pause von
   - Oder sobald so viele Runden warten
   - Beim Verlassen eines Chats [switch]
@@ -186,17 +186,17 @@ A path reads: Einstellungen › <page> › <item>. `##` headings are the groups 
 
 - Arbeitsbereich
 - Dateimanager
-- Agent-Skills
+- Skills
 - Tools
   - Tool-Aufrufe parallel ausführen
   - Chats bei Erwähnungen in Aufgaben standardmäßig automatisch starten
-  - Assistenz oder Koordination um Hilfe bitten
+  - Assistenz oder Leitung um Hilfe bitten
   - Aufgaben und Nachrichten koordinieren
   - Fachkraft aufrufen
   - Aufgabe an eine Fachkraft vergeben
   - Prüfbericht senden
   - Systemprompt für die Fusion-Assistenz
-  - Systemprompt für die Trine-Koordination
+  - Systemprompt für die Trine-Leitung
 - Prompt-Vorlagen
 
 ## Schreiben

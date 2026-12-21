@@ -474,7 +474,7 @@ export function ConversationSettingsMenu({
                   data-testid="menu-context-records"
                 >
                   <History className="size-4" />
-                  <span className="min-w-0 flex-1 truncate">{t("conversations.context_records.title")}</span>
+                  <span className="min-w-0 flex-1 truncate">{t("context.records")}</span>
                 </DropdownMenuItem>
               ) : null}
               {onOpenContextUsage ? (

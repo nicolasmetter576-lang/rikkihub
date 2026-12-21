@@ -12,7 +12,7 @@
     <string name="collab_restore_auto">Выбирать по наличию доски</string>
     <string name="collab_after_reply">Переключение доступно после ответа основного чата.</string>
     <string name="collab_save_failed">Сохранить не удалось. Действуют прежние настройки.</string>
-    <string name="collab_solo">Вызывайте экспертов по запросу. Автоматического сопровождения нет.</string>
+    <string name="collab_solo">Основной чат может делегировать задачи по запросу. Автоматического сопровождения нет.</string>
     <string name="collab_fusion">Личный помощник сопровождает чат и принимает материалы напрямую.</string>
     <string name="collab_trine">Координатор следит за чатом и распределяет задачи между экспертами.</string>
     <string name="collab_board_solo">Эксперт обновляет доску по запросу.</string>
@@ -61,7 +61,7 @@
     <string name="collab_contains_images">С изображениями</string>
     <string name="collab_material_hint">Не попадает в основной чат. Объём контекста и поддержка изображений зависят от модели получателя.</string>
     <string name="collab_local">Файлы устройства</string>
-    <string name="collab_workspace">Рабочая область</string>
+    <string name="collab_workspace">Рабочее пространство</string>
     <string name="collab_no_files">Папка пуста</string>
     <string name="collab_paste">Вставьте или введите материал</string>
     <string name="collab_preview">Предпросмотр · всего символов %1$d</string>
@@ -69,7 +69,6 @@
     <string name="collab_sent">Добавлено в очередь для %1$s</string>
     <string name="collab_unreadable">Не удалось прочитать материалы. Проверьте доступ, формат и размер. Поддерживаются текст, PDF, DOCX, PPTX, EPUB и изображения.</string>
     <string name="collab_maintenance">Указания по ведению доски</string>
-    <string name="collab_lock">Запретить ИИ обновлять доску</string>
     <string name="collab_checking">Загрузка экспертов…</string>
     <string name="collab_inbox_blocked">Предыдущий материал превышает лимит ввода модели. Сначала решите эту проблему, затем повторите попытку.</string>
     <string name="collab_inbox_budget">По последней оценке требуется около %1$d токенов, доступно около %2$d. Отложите оригинал и отправьте текст частями или смените модель и повторите отправку.</string>

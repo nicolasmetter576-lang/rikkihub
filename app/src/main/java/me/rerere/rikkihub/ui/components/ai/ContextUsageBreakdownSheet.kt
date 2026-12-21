@@ -1118,7 +1118,7 @@ private fun ContextSection.groupLabel() = when (sourceGroupKey()) {
 }
 
 @Composable
-internal fun ContextSection.omissionLabel(): String? = when (omitted) {
+internal fun omissionLabel(kind: String, omitted: String?): String? = when (omitted) {
     null -> null
     "invalidated" -> stringResource(R.string.ctx_invalidated)
     "reference" -> stringResource(R.string.ctx_reference)
@@ -1166,7 +1166,7 @@ private fun SectionCard(
     val context = LocalContext.current
     val toaster = LocalToaster.current
     val copiedMessage = stringResource(R.string.copied)
-    val status = section.omissionLabel()
+    val status = omissionLabel(section.kind, section.omitted)
     val delivery = when (section.delivery) {
         "WORKSPACE_AGENT_FILE" -> stringResource(R.string.ctx_delivery_workspace_agent_file)
         "AGENT_MD_BODY" -> stringResource(R.string.ctx_delivery_agent_md_body)

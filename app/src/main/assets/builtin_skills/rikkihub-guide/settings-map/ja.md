@@ -114,7 +114,7 @@ A path reads: 設定 › <page> › <item>. `##` headings are the groups on the 
   - 会話タイトルを自動生成する [switch]
   - DeepSeek ネイティブタイトル [switch]
   - チャット提案を有効にする [switch]
-  - 思考バジェット
+  - 思考強度
   - タイトル用モデル
 - 翻訳
   - スクショ文字認識
@@ -160,8 +160,8 @@ A path reads: 設定 › <page> › <item>. `##` headings are the groups on the 
   - 会話のコンテキストを含める [switch]
   - 含めるメッセージ数
 - グローバル記憶
-- 夢を見る
-  - 自動で夢を見る [switch]
+- 記憶の整理
+  - 記憶を自動で整理 [switch]
   - この時間止まったら
   - またはこのターン数たまったら
   - チャットを離れたとき [switch]
@@ -186,7 +186,7 @@ A path reads: 設定 › <page> › <item>. `##` headings are the groups on the 
 
 - ワークスペース
 - ファイルマネージャー
-- エージェントスキル
+- スキル
 - ツール
   - ツール呼び出しを並列実行
   - タスク内のメンションで会話を自動開始する設定を既定にする
@@ -205,7 +205,7 @@ A path reads: 設定 › <page> › <item>. `##` headings are the groups on the 
   - 候補数
   - 説明
 - 再構築
-  - 推論レベル
+  - 思考強度
   - 選択範囲より後ろの文章を送る [switch]
   - 既定の種類
   - ファイルの種類は推敲と共通です。推敲の設定で変更してください

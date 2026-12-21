@@ -53,6 +53,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import me.rerere.rikkihub.R
+import me.rerere.rikkihub.ui.components.ai.assistantNameFallback
 import me.rerere.rikkihub.Screen
 import me.rerere.rikkihub.data.ai.tavern.helperScripts
 import me.rerere.rikkihub.data.ai.tavern.scriptItems
@@ -446,12 +447,12 @@ private fun AssistantActionSheet(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 UIAvatar(
-                    name = assistant.name.ifBlank { stringResource(R.string.assistant_page_default_assistant) },
+                    name = assistant.name.ifBlank { stringResource(assistantNameFallback(assistant.id)) },
                     value = assistant.avatar,
                     modifier = Modifier.size(36.dp)
                 )
                 Text(
-                    text = assistant.name.ifBlank { stringResource(R.string.assistant_page_default_assistant) },
+                    text = assistant.name.ifBlank { stringResource(assistantNameFallback(assistant.id)) },
                     style = MaterialTheme.typography.titleMedium.copy(
                         fontSize = 15.5.sp,
                         lineHeight = 20.sp,

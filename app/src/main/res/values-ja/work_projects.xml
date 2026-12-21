@@ -13,7 +13,7 @@
     <string name="wp_budget">掲示板のトークン上限（空欄で無制限）</string>
     <string name="wp_busy">ツール承認待ち</string>
     <string name="wp_check_count">完了数と合計を入力してください。完了数は合計以下にしてください。</string>
-    <string name="wp_clone_notice">作業領域の変更時は専用のアシスタントを複製し、元の設定を維持します。</string>
+    <string name="wp_clone_notice">ワークスペースの変更時は専用のアシスタントを複製し、元の設定を維持します。</string>
     <string name="wp_collapse">折り畳む</string>
     <string name="wp_completed">完了</string>
     <string name="wp_conflict">別の編集者が v%1$d を保存しました。内容を確認してから再送信してください。</string>
@@ -111,7 +111,7 @@
     <string name="wp_version">バージョン</string>
     <string name="wp_waiting">待機中</string>
     <string name="wp_wake">%1$s に開始を許可</string>
-    <string name="wp_workspace">作業領域</string>
+    <string name="wp_workspace">ワークスペース</string>
     <string name="wp_write">投稿を書く</string>
     <string name="wp_write_brief">タスク概要を書く</string>
     <string name="wp_changed">内容が変わりました。開き直して再試行してください。</string>

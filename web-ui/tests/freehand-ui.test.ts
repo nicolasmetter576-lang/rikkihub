@@ -157,7 +157,7 @@ test("old Antigravity stays identifiable and can open a new Freehand chat", () =
 test("SSH and unbound chats explain the limit without hiding ordinary chat or blocking shared CLI", () => {
   const ssh = picker({ reason: "remote", available: false, effectiveAgentId: null, currentIdentityLabel: null });
   assert.match(ssh, /SSH · desk/);
-  assert.match(ssh, /SSH 工作区不能启动手机上的 Antigravity/);
+  assert.match(ssh, /电脑直连工作区不能启动手机上的 Antigravity/);
   assert.match(ssh, /cli-choice-builtin:agy"[^>]* disabled=""/);
   assert.match(ssh, /普通对话/);
   const shared = picker({ workspaceId: null, workspaceMode: null, shared: true, unavailableReason: "使用 Freehand 需要绑定本机工作区。", effectiveAgentId: null });
@@ -279,7 +279,7 @@ test("Antigravity explains the missing native command and keeps app summary inde
   const html = context(true, true, true);
   assert.match(html, /由 Antigravity 管理上下文/);
   assert.match(html, /当前会话未提供手动压缩命令/);
-  assert.match(html, /disabled=""[^>]*>由 Antigravity 压缩/);
-  assert.match(html, /由应用生成摘要/);
-  assert.doesNotMatch(html, /disabled=""[^>]*>由应用生成摘要|撤销本次整理/);
+  assert.match(html, /disabled=""[^>]*>Antigravity 原生压缩/);
+  assert.match(html, /生成 RikkiHub 摘要/);
+  assert.doesNotMatch(html, /disabled=""[^>]*>生成 RikkiHub 摘要|撤销本次整理/);
 });

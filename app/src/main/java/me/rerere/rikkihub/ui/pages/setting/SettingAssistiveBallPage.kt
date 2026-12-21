@@ -72,6 +72,7 @@ import me.rerere.hugeicons.stroke.ArrowUp02
 import me.rerere.hugeicons.stroke.Cancel01
 import me.rerere.hugeicons.stroke.Folder01
 import me.rerere.rikkihub.R
+import me.rerere.rikkihub.ui.components.ai.assistantNameFallback
 import me.rerere.rikkihub.Screen
 import me.rerere.rikkihub.data.assistive.AssistiveActionRef
 import me.rerere.rikkihub.data.assistive.AssistiveAutoHidePage
@@ -559,7 +560,7 @@ fun SettingAssistiveBallPage(vm: SettingVM = koinViewModel()) {
             val assistant = currentSettings.assistants.firstOrNull { it.id == assistantId && it.enabled }
                 ?: return@AssistiveQuickSendDialog
             if (modelId != null && currentSettings.assistiveChatModel(modelId) == null) return@AssistiveQuickSendDialog
-            val assistantName = assistant.name.ifBlank { context.getString(R.string.assistant_page_default_assistant) }
+            val assistantName = assistant.name.ifBlank { context.getString(assistantNameFallback(assistant.id)) }
             val created = AssistiveQuickInstruction(
                 id = Uuid.random().toString(),
                 name = context.getString(R.string.assistive_instruction_send_to_name, assistantName),
@@ -980,7 +981,6 @@ private fun AssistiveQuickSendDialog(
     val selectedAssistant = enabledAssistants.firstOrNull { it.id == (assistantId ?: initialAssistant?.id) }
     val selectedModel = modelId?.let(settings::assistiveChatModel)
     val models = rememberModelListState(modelId, settings.providers, ModelType.CHAT)
-    val defaultAssistant = stringResource(R.string.assistant_page_default_assistant)
     val defaultModel = stringResource(R.string.assistive_instruction_default_model)
     val rebind = stringResource(R.string.assistive_instruction_rebind)
 
@@ -1000,12 +1000,12 @@ private fun AssistiveQuickSendDialog(
                     Box {
                         TextButton(onClick = { pickAssistant = true }) {
                             if (selectedAssistant == null) Text(rebind, color = MaterialTheme.colorScheme.error)
-                            else Text(selectedAssistant.name.ifBlank { defaultAssistant })
+                            else Text(selectedAssistant.name.ifBlank { stringResource(assistantNameFallback(selectedAssistant.id)) })
                         }
                         DropdownMenu(expanded = pickAssistant, onDismissRequest = { pickAssistant = false }) {
                             enabledAssistants.forEach { assistant ->
                                 DropdownMenuItem(
-                                    text = { Text(assistant.name.ifBlank { defaultAssistant }) },
+                                    text = { Text(assistant.name.ifBlank { stringResource(assistantNameFallback(assistant.id)) }) },
                                     onClick = {
                                         assistantId = assistant.id
                                         pickAssistant = false
@@ -1109,11 +1109,10 @@ private fun AssistiveInstructionEditor(
                 }
                 Text(stringResource(R.string.setting_page_assistant), style = MaterialTheme.typography.labelLarge)
                 Box {
-                    val defaultAssistant = stringResource(R.string.assistant_page_default_assistant)
                     TextButton(onClick = { pickAssistant = true }) {
                         if (assistantId == null) Text(stringResource(R.string.assistive_instruction_current_assistant))
                         else if (selectedAssistant == null) Text(rebind, color = MaterialTheme.colorScheme.error)
-                        else Text(selectedAssistant.name.ifBlank { defaultAssistant })
+                        else Text(selectedAssistant.name.ifBlank { stringResource(assistantNameFallback(selectedAssistant.id)) })
                     }
                     DropdownMenu(expanded = pickAssistant, onDismissRequest = { pickAssistant = false }) {
                         DropdownMenuItem(
@@ -1122,7 +1121,7 @@ private fun AssistiveInstructionEditor(
                         )
                         settings.assistants.filter { it.enabled }.forEach { assistant ->
                             DropdownMenuItem(
-                                text = { Text(assistant.name.ifBlank { defaultAssistant }) },
+                                text = { Text(assistant.name.ifBlank { stringResource(assistantNameFallback(assistant.id)) }) },
                                 onClick = { assistantId = assistant.id.toString(); pickAssistant = false },
                             )
                         }

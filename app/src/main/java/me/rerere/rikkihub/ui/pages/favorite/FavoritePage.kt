@@ -256,7 +256,7 @@ private fun SwipeableFavoriteCard(
             ) {
                 Icon(
                     imageVector = HugeIcons.Delete01,
-                    contentDescription = stringResource(R.string.assistant_page_remove),
+                    contentDescription = stringResource(R.string.chat_message_remove_favorite),
                     tint = MaterialTheme.colorScheme.onErrorContainer,
                 )
             }

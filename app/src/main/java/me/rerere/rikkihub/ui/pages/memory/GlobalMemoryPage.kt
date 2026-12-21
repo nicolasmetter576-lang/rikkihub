@@ -36,6 +36,7 @@ import me.rerere.hugeicons.stroke.Brain02
 import me.rerere.hugeicons.stroke.FolderTransfer
 import me.rerere.hugeicons.stroke.Globe02
 import me.rerere.rikkihub.R
+import me.rerere.rikkihub.ui.components.ai.assistantNameFallback
 import me.rerere.rikkihub.Screen
 import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.data.repository.MemoryMigrationPreview
@@ -152,7 +153,7 @@ fun GlobalMemoryPage(vm: GlobalMemoryVM = koinViewModel()) {
                                     stringResource(R.string.global_memory_no_assistants)
                                 } else {
                                     val names = globalAssistants.take(4).joinToString("、") {
-                                        it.name.ifBlank { context.getString(R.string.assistant_page_default_assistant) }
+                                        it.name.ifBlank { context.getString(assistantNameFallback(it.id)) }
                                     } + if (globalAssistants.size > 4) "…" else ""
                                     stringResource(R.string.global_memory_used_by, globalAssistants.size, names)
                                 }
@@ -216,7 +217,7 @@ fun GlobalMemoryPage(vm: GlobalMemoryVM = koinViewModel()) {
                     CardGroup {
                         importableAssistants.forEach { (assistant, count) ->
                             val displayName = assistant.name.ifBlank {
-                                context.getString(R.string.assistant_page_default_assistant)
+                                context.getString(assistantNameFallback(assistant.id))
                             }
                             item(
                                 onClick = {
@@ -249,7 +250,7 @@ fun GlobalMemoryPage(vm: GlobalMemoryVM = koinViewModel()) {
 
     val activeSource = migrationSource
     if (activeSource != null) {
-        val displayName = activeSource.name.ifBlank { stringResource(R.string.assistant_page_default_assistant) }
+        val displayName = activeSource.name.ifBlank { stringResource(assistantNameFallback(activeSource.id)) }
         MemoryMigrationDialog(
             sourceName = displayName,
             preview = migrationPreview,

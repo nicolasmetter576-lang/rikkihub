@@ -751,7 +751,7 @@ private fun RecordedRequestView(
                     if (omitted.isEmpty()) item { Text(stringResource(R.string.workspace_find_none)) }
                     items(omitted) { item ->
                         val fields = item.title.split(" · ", limit = 3)
-                        val reason = ContextSection(item.kind, item.title, "", omitted = fields.getOrNull(1)).omissionLabel()
+                        val reason = omissionLabel(item.kind, fields.getOrNull(1))
                         Text(fields.last(), style = MaterialTheme.typography.titleSmall)
                         Text(reason.orEmpty(), style = MaterialTheme.typography.bodySmall)
                         if ('/' in item.source || item.source == "library") TextButton({ onSource(ownerId, item.source) }) {

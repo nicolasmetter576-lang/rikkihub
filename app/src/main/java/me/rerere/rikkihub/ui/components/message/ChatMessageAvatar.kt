@@ -19,6 +19,7 @@ import me.rerere.ai.provider.Model
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.isEmptyUIMessage
 import me.rerere.rikkihub.R
+import me.rerere.rikkihub.ui.components.ai.assistantNameFallback
 import me.rerere.rikkihub.data.cli.displayModelOrNull
 import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.data.model.Avatar
@@ -114,7 +115,7 @@ fun ChatMessageAssistantAvatar(
                 ) {
                     if (settings.displaySetting.showModelName) {
                         Text(
-                            text = assistant.name.ifEmpty { stringResource(R.string.assistant_page_default_assistant) },
+                            text = assistant.name.ifEmpty { stringResource(assistantNameFallback(assistant.id)) },
                             style = MaterialTheme.typography.labelLargeEmphasized,
                             maxLines = 1,
                         )

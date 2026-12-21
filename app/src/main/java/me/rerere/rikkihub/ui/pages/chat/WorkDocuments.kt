@@ -74,6 +74,7 @@ import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkihub.R
+import me.rerere.rikkihub.ui.components.ai.assistantNameFallback
 import me.rerere.rikkihub.data.board.WorkAttempt
 import me.rerere.rikkihub.data.board.WorkLedger
 import me.rerere.rikkihub.data.board.WorkOperation
@@ -494,7 +495,7 @@ internal fun ColumnScope.TransferDocument(
             Row(Modifier.horizontalScroll(rememberScrollState())) {
                 for (choice in assistants) {
                     TextButton(onClick = { assistant = choice.id }, enabled = assistant != choice.id) {
-                        Text(choice.name.ifBlank { stringResource(R.string.assistant_page_default_assistant) })
+                        Text(choice.name.ifBlank { stringResource(assistantNameFallback(choice.id)) })
                     }
                 }
             }

@@ -16,6 +16,7 @@ import { Input } from "~/components/ui/input";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "~/components/ui/sheet";
 import { Switch } from "~/components/ui/switch";
 import { Textarea } from "~/components/ui/textarea";
+import { getAssistantDisplayName } from "~/lib/display";
 import { cn } from "~/lib/utils";
 import api from "~/services/api";
 import { useSettingsStore } from "~/stores";
@@ -203,7 +204,7 @@ function QuickMessageDrawer({ assistant, settings, create, close }: {
             </Button>}
           </div>
           <SheetDescription className="break-words text-xs">
-            {t("quick.scope", { name: assistant.name?.trim() || label("common.unnamed") })}
+            {t("quick.scope", { name: getAssistantDisplayName(assistant) })}
           </SheetDescription>
         </SheetHeader>
         <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-3 pb-3">
@@ -265,7 +266,7 @@ function QuickMessageDrawer({ assistant, settings, create, close }: {
               <DialogDescription className="break-words">
                 {changed ? t("quick.changed") : owners?.length ?
                   t(confirm.kind === "edit" ? "quick.editShared" : "quick.deleteShared", {
-                    names: owners.map(owner => owner.name?.trim() || label("common.unnamed")).join(" · "),
+                    names: owners.map(getAssistantDisplayName).join(" · "),
                   }) : t("quick.unused")}
               </DialogDescription>
             </DialogHeader>

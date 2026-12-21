@@ -616,7 +616,7 @@ private fun ProjectView.MemberDetails(member: ProjectMember) {
         } else if (member.brief.isNotBlank()) Text(member.brief, style = MaterialTheme.typography.bodyMedium)
         HubRow(Glyphs.Work, task.name) { show("task", task.id) }
         HubRow(Glyphs.Notes, stringResource(R.string.wp_directory)) { show("board", task.id) }
-        HubRow(Glyphs.File, stringResource(R.string.wp_files)) { open(Screen.Work("vault", id, "local")) }
+        HubRow(Glyphs.File, stringResource(R.string.vault_legacy)) { open(Screen.Work("vault", id, "local")) }
         HubRow(Glyphs.Companion, stringResource(R.string.hub_runs)) { open(Screen.Work("runs", id, "local")) }
         HubRow(Glyphs.Context, stringResource(R.string.wp_actual)) { open(Screen.Work("context", id, "local")) }
         HubRow(Glyphs.AssistantTools, stringResource(R.string.wp_readable, member.signature)) {

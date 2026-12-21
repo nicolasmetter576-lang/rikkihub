@@ -30,6 +30,8 @@ import me.rerere.rikkihub.data.model.Avatar
 import me.rerere.rikkihub.data.model.CollaborationConfig
 import me.rerere.rikkihub.data.model.CollaborationMode
 import me.rerere.rikkihub.data.model.Conversation
+import me.rerere.rikkihub.data.model.SubagentPolicy
+import me.rerere.rikkihub.data.model.newChatGenericSubagentEnabled
 import me.rerere.rikkihub.data.repository.ConversationRepository
 import me.rerere.rikkihub.data.vault.WorkVault
 import me.rerere.rikkihub.data.sync.restoreGeneration
@@ -415,6 +417,7 @@ class ProjectStore(
                 val mode = item.mode?.let { (source.collaboration ?: CollaborationConfig()).copy(mode = it) }
                 val conversation = Conversation(
                     assistantId = assistant.id, title = item.signature, collaborationOverride = mode, messageNodes = emptyList(),
+                    subagents = SubagentPolicy(genericToolEnabled = assistant.newChatGenericSubagentEnabled()),
                 ).updateCurrentMessages(assistant.presetMessages)
                 val member = ProjectMember(
                     conversationId = conversation.id.toString(), taskId = taskId, generation = conversation.generation,

@@ -18,9 +18,9 @@
   <string name="wc_latest">原文已更新 · 查看差异</string>
   <string name="wc_agy">AGY %1$s 可能无法提供完整的最终请求。RikkiHub 根据该版本适用的规则和本轮留存材料推测可还原的内容。</string>
   <string name="wc_rebuilt">已重新还原 %1$d 条留存请求</string>
-  <string name="wc_selection">同一会话的其他角色</string>
+  <string name="wc_selection">同一对话的其他角色</string>
   <string name="wc_no_rules">暂无替换与排除</string>
-  <string name="wc_filter">会话、角色或来源</string>
+  <string name="wc_filter">对话、角色或来源</string>
   <string name="wc_apply">应用替换</string>
   <string name="wc_editor">替换后续内容</string>
   <string name="wc_replace">替换后续内容…</string>

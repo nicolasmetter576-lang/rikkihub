@@ -2,7 +2,7 @@
 <resources>
     <string name="companion_continue">继续处理</string>
     <string name="companion_continue_title">让“%1$s”继续处理？</string>
-    <string name="companion_continue_message">将先查看上轮进度，再接着处理。已对文件、记忆等做出的改动不会自动撤回。主会话不会重新等待上次同步求助的答复。</string>
+    <string name="companion_continue_message">将先查看上轮进度，再接着处理。已对文件、记忆等做出的改动不会自动撤回。主对话不会重新等待上次同步求助的答复。</string>
     <string name="companion_continue_unavailable">无法继续，任务、角色、看板或分支可能已变化。请核对后重新提交任务。</string>
     <string name="companion_background">转后台</string>
     <string name="companion_in_background">%1$s 正在后台处理</string>

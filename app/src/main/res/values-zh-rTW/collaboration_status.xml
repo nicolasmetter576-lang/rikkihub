@@ -1,11 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="collab_status_assistant_missing">找不到所屬助理，請重新選擇。</string>
-    <string name="collab_status_solo">獨行模式未啟用協作對話</string>
+    <string name="collab_status_solo">Solo 沒有協作對話。</string>
     <string name="collab_status_role_missing">專屬助理已停用或不存在，請重新選擇</string>
     <string name="collab_status_choose_model">請先選擇聊天模型</string>
     <string name="collab_status_model_missing">已選模型不存在，請重新選擇</string>
-    <string name="collab_status_provider_disabled">模型「%1$s」的服務已停用</string>
+    <string name="collab_status_provider_disabled">模型「%1$s」的提供商已停用</string>
     <string name="collab_status_model_tools">模型「%1$s」無法呼叫工具</string>
     <string name="collab_status_model_conflict">模型的自訂請求與專家指令或參數衝突。</string>
     <string name="collab_status_directory_unavailable">專家目錄暫時無法使用，請檢查專家庫與模型設定</string>
@@ -31,7 +31,7 @@
     <string name="collab_status_board_unavailable">看板不存在或已鎖定，請檢查後重試</string>
     <string name="collab_status_board_maintainer">看板維護專家無法使用，請在專家庫中重新選擇</string>
     <string name="collab_status_board_fixed">看板維護專家的固定模型已失效，請重新選擇</string>
-    <string name="collab_status_board_agy">agy 暫時無法使用，請檢查工作區或為看板指定維護模型</string>
+    <string name="collab_status_board_agy">Antigravity 暫時無法使用，請檢查工作區或為看板指定維護模型</string>
     <string name="collab_status_board_model">請為看板選擇已啟用且支援工具呼叫的聊天模型</string>
     <string name="collab_status_board_conflict">維護模型的自訂請求參數與看板工具衝突，請更換模型或調整參數</string>
     <string name="collab_status_board_ok">已更新看板，共 %1$d 項變更</string>
@@ -48,11 +48,11 @@
     <string name="collab_status_board_now_locked">看板已鎖定，變更未送出</string>
     <string name="collab_status_workspace">工作區或目前目錄無法使用，請重新選擇。</string>
     <string name="collab_status_codemode">目前工作區只允許透過 Codemode 使用工具。</string>
-    <string name="collab_status_raw">原生 RAW 沒有受控專家通道，請切換至助理設定。</string>
+    <string name="collab_status_raw">原版 Antigravity 無法使用受管專家。請切換至「沿用應用程式設定」。</string>
     <string name="collab_status_role_disabled">專家已停用。</string>
     <string name="collab_status_role_conflict">工作區有同名獨立角色，請先解決名稱衝突。</string>
     <string name="collab_status_workspace_access">檔案工具無法使用，請檢查工作區的工具開關和審批要求。</string>
-    <string name="collab_status_workspace_read">此角色需要讀取檔案。請檢查角色的讀取權限和工作區檔案工具。</string>
+    <string name="collab_status_workspace_read">這位專家需要讀取檔案。請檢查工作區的檔案工具與審批設定。</string>
     <string name="collab_status_agy_host">Antigravity 隔離程序無法使用。</string>
     <string name="collab_status_agy_parameters">Antigravity 不支援此專家的獨立生成參數，請指定 API 模型。</string>
     <string name="collab_status_role_model">專家模型或服務商無法使用，請重新選擇。</string>
@@ -62,7 +62,7 @@
     <string name="collab_status_tool_names">專家工具同名，請修改工具名稱。</string>
     <string name="collab_status_approval">背景工作不能代替使用者審批</string>
     <string name="collab_status_busy">協作任務執行中，請稍後再試</string>
-    <string name="collab_status_compress_cli">無法套用目前 agy 的模型與選項，未儲存摘要</string>
+    <string name="collab_status_compress_cli">無法套用目前 Antigravity 的模型與選項，未儲存摘要</string>
     <string name="collab_status_no_messages">沒有可壓縮的新訊息</string>
     <string name="collab_status_empty_context">沒有可清空的上下文</string>
     <string name="collab_status_checkpoint_missing">找不到對應的上下文檢查點</string>

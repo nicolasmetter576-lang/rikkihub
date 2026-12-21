@@ -36,7 +36,7 @@ object BoardOfflineHtmlExporter {
     private val SRC_ATTR_REGEX = Regex("""\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)')""", RegexOption.IGNORE_CASE)
 
     private const val OMITTED_FREE_PANEL_NOTICE_CONTENT =
-        """{"type":"text","style":"muted small","text":"此自定义脚本面板在玩家态离线导出中已省略，如需查看请使用 GM / 完整导出。"}"""
+        """{"type":"text","style":"muted small","text":"以玩家视角导出离线网页时已省略此自由面板。如需查看，请切换到主持人视角后重新导出。"}"""
 
     /**
      * Parses stylesheet and script relative asset paths in exact load order from `assets/board/board.html`.

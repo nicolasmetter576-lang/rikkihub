@@ -31,7 +31,7 @@
   <string name="board_form_restore">Use current version</string>
   <string name="board_form_close">Close editor</string>
   <string name="board_form_back">Back</string>
-  <string name="board_form_unpin">Unpin from status strip</string>
+  <string name="board_form_unpin">Unpin from status bar</string>
   <string name="board_form_move">Drag to reorder</string>
   <string name="board_form_minimize">Show fewer fields</string>
   <string name="board_delete_changed">This board or its links changed. Review them before deleting.</string>

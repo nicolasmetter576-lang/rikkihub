@@ -12,7 +12,7 @@
     <string name="collab_restore_auto">보드에 따라 자동 선택</string>
     <string name="collab_after_reply">기본 채팅의 답변이 끝나면 전환할 수 있습니다.</string>
     <string name="collab_save_failed">저장하지 못했습니다. 이전 설정이 유지됩니다.</string>
-    <string name="collab_solo">필요할 때만 전문가를 호출합니다. 자동 후속 작업은 없습니다.</string>
+    <string name="collab_solo">메인 채팅에서 필요할 때 작업을 위임합니다. 자동 후속 작업은 없습니다.</string>
     <string name="collab_fusion">전담 어시스턴트가 협업하며 자료를 직접 받습니다.</string>
     <string name="collab_trine">총괄 담당자가 채팅을 살피고 전문가에게 작업을 배정합니다.</string>
     <string name="collab_board_solo">필요할 때 유지 관리 전문가가 보드를 업데이트합니다.</string>
@@ -69,7 +69,6 @@
     <string name="collab_sent">%1$s의 받은 편지함에 추가했습니다</string>
     <string name="collab_unreadable">자료를 읽을 수 없습니다. 권한, 형식, 크기를 확인하세요. 텍스트, PDF, DOCX, PPTX, EPUB, 이미지를 지원합니다.</string>
     <string name="collab_maintenance">보드 관리 지시</string>
-    <string name="collab_lock">AI 보드 업데이트 잠금</string>
     <string name="collab_checking">전문가 불러오는 중…</string>
     <string name="collab_inbox_blocked">앞서 받은 자료가 모델 입력 한도를 초과했습니다. 해당 자료를 먼저 처리한 뒤 다시 시도하세요.</string>
     <string name="collab_inbox_budget">지난번 예상 사용량은 약 %1$d토큰이고 사용 가능한 양은 약 %2$d토큰입니다. 원본을 보류하고 나눠 보내거나 모델을 바꾼 뒤 다시 보내세요.</string>

@@ -68,6 +68,7 @@ import me.rerere.rikkihub.data.model.SubagentPolicy
 import me.rerere.rikkihub.data.model.SubagentEdit
 import me.rerere.rikkihub.data.model.allowsGenericSubagent
 import me.rerere.rikkihub.data.model.genericSubagentPreference
+import me.rerere.rikkihub.data.model.newChatGenericSubagentEnabled
 import me.rerere.rikkihub.data.model.genericDefaultsFor
 import me.rerere.rikkihub.data.model.dispatchMode
 import me.rerere.rikkihub.data.model.GenericSubagentDefaults
@@ -240,10 +241,13 @@ internal class SpecialistRuntime(
         val mode = chat.dispatchMode(owner)
         val legacy = owner.subagents.legacyWorkspaceId != null
         val sources = if (defaults) externalSources(route, issued) else emptyList()
-        val revision = signature(defaults, route.identity, issued.target, row?.updatedAt, row?.toolApprovals, sources)
+        val revision = signature(defaults, route.identity, issued.target, row?.updatedAt, row?.toolApprovals, sources,
+            owner.defaultGenericSubagentEnabled.takeIf { defaults })
         val state = SubagentState(
             revision, route.dispatchEnabled, current.specialistOverride(mode),
-            chat.genericSubagentPreference(owner), owner.subagents.genericToolEnabled, legacy,
+            if (defaults) owner.newChatGenericSubagentEnabled() else chat.genericSubagentPreference(owner),
+            if (defaults) owner.defaultGenericSubagentEnabled ?: owner.subagents.genericToolEnabled else current.genericToolEnabled,
+            legacy,
             defaults = owner.subagents.genericDefaultsFor(row),
             specialistsEnabled = route.dispatchEnabled && (route.mode != CollaborationMode.SOLO || !chat.legacySoloRestricted(owner)),
             sources = sources,
@@ -270,10 +274,8 @@ internal class SpecialistRuntime(
                 }
                 current.copy(genericDefaults = nextDefaults, followWorkspaceDefaults = false)
             }
-            "generic" -> {
-                require(defaults)
-                current.copy(genericToolEnabled = edit.value)
-            }
+            // The new-chat default lives on Assistant and never revokes a running task's grant.
+            "generic" -> if (defaults) current else current.copy(genericToolEnabled = requireNotNull(edit.value))
             "enabled" -> current.copy(
                 specialistOverrides = current.specialistOverrides + (mode to edit.value),
                 legacySoloOptOut = current.legacySoloOptOut && mode != CollaborationMode.SOLO,
@@ -659,7 +661,10 @@ internal class SpecialistRuntime(
                         request.subagentString("prompt") ?: request.subagentString("task"),
                         request.subagentString("context"), request.subagentString("summary"), request.subagentString("excerpts"),
                     ).joinToString("\n\n")
-                    val approved = approvals.ask(route.key, label, false, "dispatch", "", null, summary)
+                    val approved = approvals.ask(
+                        route.key, label, false, "dispatch", "", null, summary,
+                        SpecialistApprovals.Dispatch(route, source === textAgent, dispatch, delegatedBy, stillCurrent),
+                    )
                     if (!approved) return failParts("unavailable", "Dispatch was not approved.", source.name, progress)
                     requireCurrent()
                 }

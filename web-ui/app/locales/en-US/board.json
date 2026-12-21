@@ -47,7 +47,7 @@
     "relations": "Relations",
     "locate": "Locate on board",
     "enterMap": "Enter map ↗",
-    "hiddenSection": "GM hidden notes",
+    "hiddenSection": "GM-only information",
     "redacted": "Unknown",
     "close": "Close dossier",
     "kind": {
@@ -158,7 +158,7 @@
     "close": "Back to the conversation",
     "edit": "Edit",
     "history": "History",
-    "library": "Library",
+    "library": "Board library",
     "settings": "Settings",
     "share": "Export"
   },
@@ -177,10 +177,10 @@
     "name": "Panel title",
     "type": "Panel type",
     "content": "Panel content",
-    "dock": "Dock content (optional)",
-    "userLocked": "Lock structure for the model",
-    "dockOnly": "Dock only",
-    "tray": "Tray",
+    "dock": "Status bar content (optional)",
+    "userLocked": "Lock panel structure against model edits",
+    "dockOnly": "Status bar only",
+    "tray": "Mini canvas",
     "background": "Use as background",
     "bare": "Hide frame",
     "draft": "Kept on this page until you switch conversations, boards or views.",
@@ -198,8 +198,8 @@
     "images": "Images",
     "upload": "Add image",
     "revisions": "Versions",
-    "runs": "Activity",
-    "noRuns": "No board activity in this conversation yet.",
+    "runs": "Maintenance history",
+    "noRuns": "No maintenance history in this conversation yet.",
     "noHistory": "Your first save will appear here.",
     "showRuns": "Switch to game master view to see details that may contain spoilers",
     "elsewhere": "Other conversation",
@@ -215,6 +215,6 @@
     "FAILED": "Failed",
     "USER": "Manual",
     "AGENT": "Board assistant",
-    "MAIN": "Main chat"
+    "MAIN": "Main conversation"
   }
 }

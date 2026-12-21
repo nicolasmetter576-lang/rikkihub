@@ -5,7 +5,6 @@ import me.rerere.rikkihub.data.ai.tools.BuiltinToolIds
 import me.rerere.rikkihub.data.ai.tools.SpecialistCapability
 import me.rerere.rikkihub.data.ai.tools.resolveWorkspaceToolApproval
 import me.rerere.rikkihub.data.db.entity.WorkspaceEntity
-import me.rerere.rikkihub.utils.JsonInstant
 
 @Serializable
 data class GenericSubagentDefaults(
@@ -93,26 +92,37 @@ internal fun Conversation.legacySoloRestricted(assistant: Assistant): Boolean =
         !automaticCollaboration(assistant) && dispatchMode(assistant) == CollaborationMode.SOLO &&
         (if (collaborationOverride.choosesMode) subagents.legacySoloOptOut else assistant.subagents.legacySoloOptOut)
 
-// Freeze the narrowest old grant across modes until the owner sets the independent tool.
-private fun Conversation.legacyGenericEnabled(assistant: Assistant, mode: CollaborationMode): Boolean {
-    val local = subagents.dispatch(mode)
-    val defaults = assistant.subagents.dispatch(mode)
-    val combined = mode == CollaborationMode.FUSION && assistant.subagents.legacyWorkspaceId == null
-    val generic = local.generic ?: defaults.generic ?: (assistant.subagents.legacyWorkspaceId == null)
-    if (mode == CollaborationMode.SOLO || mode == CollaborationMode.FUSION && !combined) {
-        return generic && (local.enabled ?: defaults.enabled ?: true)
-    }
-
-    // Resolve both old switches across the conversation and assistant before merging them.
-    if (mode !in subagents.modes && mode !in assistant.subagents.modes) {
-        return (local.enabled ?: defaults.enabled ?: true) && generic
+private fun SubagentPolicy.legacyGenericChoice(owner: SubagentPolicy, mode: CollaborationMode): Boolean? {
+    val combined = mode == CollaborationMode.FUSION && owner.legacyWorkspaceId == null
+    if (mode == CollaborationMode.SOLO || mode == CollaborationMode.FUSION && !combined ||
+        mode !in modes && mode !in owner.modes
+    ) {
+        val local = dispatch(mode)
+        val defaults = owner.dispatch(mode)
+        if ((local.enabled ?: defaults.enabled) == false) return false
+        return local.generic ?: defaults.generic
     }
     fun SubagentPolicy.preference(): Boolean? {
         val switches = dispatch(mode)
         if (mode !in modes && switches.enabled == false) return false
         return if (combined && mode in modes) switches.enabled else switches.generic
     }
-    return subagents.preference() ?: assistant.subagents.preference() ?: (assistant.subagents.legacyWorkspaceId == null)
+    return preference() ?: owner.preference()
+}
+
+// Preserve explicit old grants and the narrowest old restriction. An unset switch is not an opt-in.
+private fun SubagentPolicy.genericPreference(chat: SubagentPolicy = SubagentPolicy()): Boolean {
+    chat.genericToolEnabled?.let { return it }
+    genericToolEnabled?.let { return it }
+    var selected = false
+    for (mode in CollaborationMode.entries) {
+        when (chat.legacyGenericChoice(this, mode)) {
+            true -> selected = true
+            false -> return false
+            null -> if (legacyWorkspaceId != null) return false
+        }
+    }
+    return selected
 }
 
 internal fun Conversation.specialistDispatch(assistant: Assistant): Boolean {
@@ -121,11 +131,17 @@ internal fun Conversation.specialistDispatch(assistant: Assistant): Boolean {
         !legacySoloRestricted(assistant)
 }
 
-internal fun Conversation.genericSubagentPreference(assistant: Assistant) =
-    assistant.subagents.genericToolEnabled ?: CollaborationMode.entries.all { legacyGenericEnabled(assistant, it) }
+internal fun Assistant.newChatGenericSubagentEnabled() =
+    defaultGenericSubagentEnabled ?: subagents.genericPreference()
 
-fun Conversation.allowsGenericSubagent(assistant: Assistant): Boolean =
-    dispatchMode(assistant) != CollaborationMode.TRINE && genericSubagentPreference(assistant)
+internal fun Conversation.genericSubagentPreference(assistant: Assistant) =
+    assistant.subagents.genericPreference(subagents)
+
+fun Conversation.allowsGenericSubagent(assistant: Assistant): Boolean = when (dispatchMode(assistant)) {
+    CollaborationMode.SOLO -> specialistDispatch(assistant) && genericSubagentPreference(assistant)
+    CollaborationMode.FUSION -> genericSubagentPreference(assistant)
+    CollaborationMode.TRINE -> false
+}
 
 fun Conversation.canDispatchSubagents(assistant: Assistant): Boolean =
     dispatchMode(assistant) != CollaborationMode.TRINE && (specialistDispatch(assistant) || allowsGenericSubagent(assistant))

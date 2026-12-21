@@ -827,6 +827,7 @@ export function ScriptManager({
                       const known =
                         entry.type === "script" ||
                         (entry.type === "folder" && Array.isArray(entry.scripts));
+                      const entryLabel = entry.name?.trim() ? entry.name : t(entry.type === "folder" ? "scripts.unnamedFolder" : "scripts.unnamedScript");
                       return (
                         <div
                           className="flex min-h-11 items-center gap-2 py-1"
@@ -838,7 +839,7 @@ export function ScriptManager({
                               <input
                                 type="checkbox"
                                 checked={selection.includes(identity)}
-                                aria-label={entry.name || t("scripts.select")}
+                                aria-label={entryLabel}
                                 onChange={(e) =>
                                   setSelection(
                                     e.target.checked
@@ -848,7 +849,7 @@ export function ScriptManager({
                                 }
                               />
                               <span className="min-w-0 flex-1 break-words text-sm">
-                                {entry.name || t("scripts.new")}
+                                {entryLabel}
                               </span>
                             </label>
                           )}
@@ -867,7 +868,7 @@ export function ScriptManager({
                               onPointerCancel={cancelPress}
                               onPointerLeave={cancelPress}
                             >
-                              {entry.name || t("scripts.new")}
+                              {entryLabel}
                               {entry.type === "script" && (
                                 <span className="block break-words text-xs text-muted-foreground">
                                   {names.length
@@ -904,7 +905,7 @@ export function ScriptManager({
                               <input
                                 type="checkbox"
                                 checked={entry.enabled === true}
-                                aria-label={entry.name || t("scripts.enable")}
+                                aria-label={entryLabel}
                                 onChange={(e) =>
                                   void save(
                                     state.rows,

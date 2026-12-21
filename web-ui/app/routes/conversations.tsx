@@ -45,6 +45,7 @@ import { WorkPanel, WorkProgress, WorkToggle } from "~/components/work-panel";
 import { useWork, WorkContactContext, type WorkVersion } from "~/hooks/use-work";
 import { ReadingSurface } from "~/components/reading-surface";
 import { ConversationSettingsMenu } from "~/components/conversation-settings-menu";
+import { NewConversationDelegation } from "~/components/collaboration-settings";
 import { CONVERSATION_SIDEBAR_STYLE, ConversationSidebar } from "~/components/conversation-sidebar";
 import {
   Conversation,
@@ -150,7 +151,7 @@ import {
   type Settings,
   type UIMessagePart,
 } from "~/types";
-import { Check, Folder, Loader2, LogOut, MessageSquare, RotateCw, Terminal, X } from "lucide-react";
+import { Check, Folder, Loader2, LogOut, MessageSquare, RotateCw, Terminal, UsersRound, X } from "lucide-react";
 import Logo from "~/components/logo";
 import type { GroupImperativeHandle } from "react-resizable-panels";
 import { useTranslation } from "react-i18next";
@@ -793,7 +794,7 @@ function useDraftInputController({
     ],
   );
 
-  // Boards and explicit CLI choices can save a new conversation before its first message.
+  // Board, CLI and delegation choices can save a new conversation before its first message.
   // Only the original home visit may move the unsent draft to that new conversation.
   const changeConversation = async (
     change: (draft: object) => Promise<{ conversationId: string; boardId?: string; configureCli?: string }>,
@@ -3964,7 +3965,7 @@ function ConversationsPageInner() {
     : homeCliAgent ? (effectiveFreehand ? "Antigravity · Freehand" : resolveCliAgentName(homeCliAgent, settings?.customCliAgents)) : null;
   const modelLabel =
     !effectiveAgent && !resolvingCli && currentModel && currentProvider
-      ? `${getAssistantDisplayName(currentAssistant?.name)} / ${selected.cli ? selected.label : getModelDisplayName(currentModel.displayName, currentModel.modelId)} (${currentProvider.name})`
+      ? `${getAssistantDisplayName(currentAssistant)} / ${selected.cli ? selected.label : getModelDisplayName(currentModel.displayName, currentModel.modelId)} (${currentProvider.name})`
       : null;
   const headerSubtitle = cliSummary ?? modelLabel;
   const draftTitle = useChatInputStore(state => state.drafts[homeDraftId]?.title);
@@ -4039,6 +4040,24 @@ function ConversationsPageInner() {
         <WorkToggle work={work} />
         <BoardToggle controller={board} />
         <CompanionToggle controller={companion} />
+        {isNewChat && currentAssistantId && (!effectiveAgent || effectiveAgent === "builtin:agy") && (
+          <Popover key={homeDraftId}>
+            <PopoverTrigger asChild>
+              <Button type="button" variant="ghost" size="icon-sm"
+                disabled={!draftKey || changing || inputBusy || resolvingCli}
+                title={t("workspace:collaboration.title")} aria-label={t("workspace:collaboration.title")}>
+                <UsersRound />
+              </Button>
+            </PopoverTrigger>
+            <PopoverContent align="end" className="w-80 max-w-[94vw] space-y-2 p-3">
+              <NewConversationDelegation assistantId={currentAssistantId} start={edit => changeConversation(
+                draft => api.post("conversations/collaboration/subagents", {
+                  expectedAssistantId: currentAssistantId, ...draft, ...edit,
+                }, { retry: 0 }),
+              )} />
+            </PopoverContent>
+          </Popover>
+        )}
         {isMobile && workspaceId ? (
           <Button
             type="button"

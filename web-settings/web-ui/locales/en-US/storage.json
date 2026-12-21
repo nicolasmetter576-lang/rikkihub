@@ -1,12 +1,12 @@
 {
   "nav": {
     "back_to_chat": "Back to chat",
-    "title": "Storage & attachments"
+    "title": "Chat attachments"
   },
   "page": {
     "title": "Chat attachments",
     "description": "Browse and manage uploaded chat attachments (upload folder only).",
-    "notice_protected": "Files in chats, queues, avatars, backgrounds and active drafts are kept. You can remove unused files right away.",
+    "notice_protected": "Files used by conversations, message queues, avatars, backgrounds and active drafts are kept. You can remove unused files right away.",
     "notice_draft_window": "Unsent draft attachments are only visible to this browser: their lease lasts 24 hours. Drafts left offline or closed longer than that may lose protection—double-check before cleaning."
   },
   "list": {
@@ -35,7 +35,7 @@
   },
   "reason": {
     "referenced_db": "Referenced",
-    "referenced_session": "Active session",
+    "referenced_session": "Active conversation",
     "referenced_settings": "Assistant/settings",
     "leased": "Draft lease",
     "new_file": "Recently uploaded",

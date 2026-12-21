@@ -1,5 +1,6 @@
 package me.rerere.rikkihub.ui.components.ai
 
+import androidx.annotation.StringRes
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.TextButton
@@ -54,6 +55,7 @@ import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.LookTop
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.Screen
+import me.rerere.rikkihub.data.datastore.DEFAULT_ASSISTANTS_IDS
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.ui.components.ui.UIAvatar
@@ -62,6 +64,10 @@ import me.rerere.rikkihub.ui.hooks.rememberAssistantState
 import me.rerere.rikkihub.ui.theme.LocalAmoledStrong
 import me.rerere.rikkihub.ui.theme.amoledOutlineBorder
 import kotlin.uuid.Uuid
+
+@StringRes
+internal fun assistantNameFallback(id: Uuid?): Int =
+    if (id != null && id in DEFAULT_ASSISTANTS_IDS) R.string.assistant_page_default_assistant else R.string.assistant_unnamed
 
 @Composable
 fun AssistantPicker(
@@ -73,7 +79,7 @@ fun AssistantPicker(
     onClickSetting: () -> Unit,
 ) {
     val state = rememberAssistantState(settings, onSelectAssistant)
-    val defaultAssistantName = stringResource(R.string.assistant_page_default_assistant)
+    val defaultAssistantName = stringResource(assistantNameFallback(state.currentAssistant.id))
     var showPicker by remember { mutableStateOf(false) }
 
     val strong = LocalAmoledStrong.current

@@ -100,6 +100,7 @@ import me.rerere.hugeicons.stroke.Delete01
 import me.rerere.hugeicons.stroke.MoreVertical
 import me.rerere.rikkihub.AppScope
 import me.rerere.rikkihub.R
+import me.rerere.rikkihub.ui.components.ai.assistantNameFallback
 import me.rerere.rikkihub.data.board.BoardAssetOrigin
 import me.rerere.rikkihub.data.board.BoardIconPackSpec
 import me.rerere.rikkihub.data.board.BoardPackCodec
@@ -520,8 +521,8 @@ fun BoardLibraryPage(assistantId: String?) {
                         val ids = bindings.filter { it.title == null }.map { it.id }
                         Text(stringResource(R.string.board_library_bindings, ids.size, chats.size))
                         ids.forEach { id ->
-                            val name = assistants.firstOrNull { it.id.toString() == id }?.name.orEmpty()
-                            Text("• " + name.ifBlank { stringResource(R.string.assistant_page_default_assistant) })
+                            val owner = assistants.firstOrNull { it.id.toString() == id }
+                            Text("• " + owner?.name.orEmpty().ifBlank { stringResource(assistantNameFallback(owner?.id)) })
                         }
                         chats.forEach { title -> Text("• " + title.ifBlank { stringResource(R.string.search_page_untitled) }) }
                     }

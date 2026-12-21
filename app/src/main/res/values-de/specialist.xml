@@ -8,7 +8,7 @@
     <string name="specialist_restore">Fehlende Experten ergänzen</string>
     <string name="specialist_no_matches">Keine Treffer</string>
     <string name="specialist_enabled">%1$s aktivieren</string>
-    <string name="specialist_system">Systemrolle für das Board</string>
+    <string name="specialist_system">Experte für Board-Pflege</string>
     <string name="specialist_edit">Bearbeiten</string>
     <string name="specialist_more">Mehr</string>
     <string name="specialist_unlinked">Kein Arbeitsbereich verknüpft. Übergebener Text kann bearbeitet werden. Für Dateien ist eine Verknüpfung erforderlich.</string>
@@ -28,9 +28,9 @@
     <string name="specialist_external">Web und externe Werkzeuge</string>
     <string name="specialist_text_only">Nur Text</string>
     <string name="specialist_legacy">Bisherige Arbeitsbereichsrechte</string>
-    <string name="specialist_system_notice">Die Systemrolle hat feste Rechte. Modell, Anweisungen und Aktivierung sind änderbar. Kopien erhalten keine Systemrechte.</string>
+    <string name="specialist_system_notice">Der Experte für Board-Pflege hat feste Rechte. Du kannst Modell, Anweisungen und Aktivierung ändern. Kopien sind eigene Experten ohne Systemrechte.</string>
     <string name="specialist_command_warning">Erfordert Schreibzugriff. Befehle können Dateien ändern oder löschen.</string>
-    <string name="specialist_memory_warning">Erlaubt Änderungen und Löschungen im eigenen oder globalen Speicher. Im Modus „Nachfragen“ bittet Antigravity jedes Mal um Zustimmung.</string>
+    <string name="specialist_memory_warning">Erlaubt Änderungen und Löschungen in der persönlichen oder globalen Erinnerung. Im Modus „Nachfragen“ bittet Antigravity jedes Mal um Zustimmung.</string>
     <string name="specialist_board_warning">Mit dieser Berechtigung können reguläre Fachkräfte nur verknüpfte, entsperrte Boards nutzen. In Fusion verwaltet die persönliche Assistenz auch das verknüpfte Board. Eine Sperre verhindert Änderungen.</string>
     <string name="external_declared_read_only">Als schreibgeschützt angegeben</string>
     <string name="external_may_modify">Kann Daten ändern</string>
@@ -59,7 +59,7 @@
     <string name="specialist_resumed_from">Fortgesetzt von</string>
     <string name="specialist_waiting">Warten auf Antwort</string>
     <string name="specialist_assistant">Assistenz</string>
-    <string name="specialist_steward">Koordination</string>
+    <string name="specialist_steward">Leitung</string>
     <string name="specialist_working">%1$s arbeitet</string>
     <string name="specialist_delegating">%1$s hat %2$s beauftragt</string>
     <string name="specialist_queued">%1$d in der Warteschlange</string>
@@ -72,8 +72,8 @@
     <string name="specialist_preview_no_request">In dieser Runde kann der Hauptchat keine Hilfe anfordern</string>
     <string name="specialist_memory_review">Prüfen (%1$d)</string>
     <string name="specialist_memory_current">Eigener Speicher des Assistenten</string>
-    <string name="specialist_memory_global">Globaler Speicher</string>
-    <string name="specialist_memory_shared">Diese Änderung betrifft alle Assistenten mit globalem Speicher.</string>
+    <string name="specialist_memory_global">Globale Erinnerung</string>
+    <string name="specialist_memory_shared">Diese Änderung betrifft alle Assistenten mit globaler Erinnerung.</string>
     <string name="specialist_memory_create">Erstellen</string>
     <string name="specialist_memory_overwrite">Überschreiben</string>
     <string name="specialist_memory_delete">Löschen</string>

@@ -29,7 +29,9 @@ internal val settingSearchAliases = mapOf(
     R.string.setting_page_message_display_settings to "界面 聊天样式 聊天樣式 排版 UI",
     R.string.setting_display_page_chat_font_family_title to "字体 字體 字型 换字体 換字體 font",
     R.string.setting_display_page_font_size_title to "字号 字號 文字大小 font size",
-    R.string.setting_page_data_backup to "导出 導出 导入 匯入 恢复 還原 WebDAV S3 backup restore",
+    R.string.setting_page_data_backup to "数据备份 导出 導出 导入 匯入 恢复 還原 WebDAV S3 backup restore",
+    R.string.setting_memory_dream_title to "做梦 做夢 整理记忆",
+    R.string.assistant_page_thinking_budget to "思考预算 思考深度 推理强度",
     R.string.setting_page_chat_storage to "存储管理 儲存空間管理 文件管理 清理 附件 空间 空間 cleanup storage management Speicherverwaltung ストレージ管理 저장 공간 관리 Управление хранилищем",
     R.string.lan_sync_title to "局域网 區域網路 LAN sync",
 )

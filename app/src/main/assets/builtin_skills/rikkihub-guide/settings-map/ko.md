@@ -114,7 +114,7 @@ A path reads: 설정 › <page> › <item>. `##` headings are the groups on the 
   - 대화 제목 자동 생성 [switch]
   - DeepSeek 네이티브 제목 [switch]
   - 채팅 제안 활성화 [switch]
-  - 사고 예산
+  - 사고 강도
   - 제목 모델
 - 번역
   - 스크린샷 문자 인식
@@ -160,8 +160,8 @@ A path reads: 설정 › <page> › <item>. `##` headings are the groups on the 
   - 대화 맥락 포함 [switch]
   - 포함할 메시지 수
 - 전역 기억
-- 꿈꾸기
-  - 자동 꿈꾸기 [switch]
+- 기억 정리
+  - 자동 기억 정리 [switch]
   - 이만큼 멈추면
   - 또는 이만큼 턴이 쌓이면
   - 대화를 떠날 때 [switch]
@@ -186,7 +186,7 @@ A path reads: 설정 › <page> › <item>. `##` headings are the groups on the 
 
 - 작업 공간
 - 파일 관리자
-- 에이전트 스킬
+- 스킬
 - 도구
   - 도구 호출 병렬 실행
   - 기본적으로 작업에서 멘션하면 채팅 자동 시작
@@ -205,7 +205,7 @@ A path reads: 설정 › <page> › <item>. `##` headings are the groups on the 
   - 후보 수
   - 설명
 - 재창작
-  - 추론 수준
+  - 사고 강도
   - 선택 영역 뒤의 글 보내기 [switch]
   - 기본 유형
   - 파일 유형은 퇴고와 함께 씁니다. 퇴고 설정에서 바꾸세요

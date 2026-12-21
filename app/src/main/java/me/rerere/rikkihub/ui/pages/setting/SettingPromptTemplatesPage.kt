@@ -55,6 +55,7 @@ import me.rerere.common.prompt.PromptTemplateCodec
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.MoreVertical
 import me.rerere.rikkihub.R
+import me.rerere.rikkihub.ui.components.ai.assistantNameFallback
 import me.rerere.rikkihub.Screen
 import me.rerere.rikkihub.data.ai.prompts.freePromptTemplateId
 import me.rerere.rikkihub.data.ai.prompts.promptImportState
@@ -512,9 +513,8 @@ fun SettingPromptTemplatesPage(vm: SettingVM = koinViewModel()) {
                             color = MaterialTheme.colorScheme.error,
                         )
                     }
-                    val defaultAssistantName = stringResource(R.string.assistant_page_default_assistant)
                     val users = settings.assistants.filter { it.promptTemplateId == import.template.id }
-                        .map { it.name.ifEmpty { defaultAssistantName } }
+                        .map { it.name.ifEmpty { stringResource(assistantNameFallback(it.id)) } }
                     if (users.isNotEmpty()) Text(users.take(6).joinToString("、"), style = MaterialTheme.typography.bodySmall)
                     if (exists) Text(stringResource(R.string.prompt_tpl_import_exists), style = MaterialTheme.typography.bodySmall)
                     // 覆盖正在用的 id，或重建一个仍被引用的已删除 id，下一次生成就会变

@@ -305,7 +305,7 @@ class WorkspaceSubagentTest {
     }
 
     @Test
-    fun soloRespectsSeparateGenericAndNamedGrantsAndExplicitRedispatch() {
+    fun soloDispatchSwitchControlsMainGrantsWithoutChangingRedispatch() {
         val policy = SubagentPolicy(genericToolEnabled = false)
         val solo = route(CollaborationConfig(mode = CollaborationMode.SOLO, allowRedispatch = false), policy)
         assertFalse(solo.canIssueWorker(false, "main"))
@@ -315,7 +315,7 @@ class WorkspaceSubagentTest {
             CollaborationConfig(mode = CollaborationMode.SOLO, allowRedispatch = true),
             policy.copy(genericToolEnabled = true, specialistOverrides = mapOf(CollaborationMode.SOLO to false)),
         )
-        assertTrue(issued.canIssueWorker(false, "main"))
+        assertFalse(issued.canIssueWorker(false, "main"))
         assertFalse(issued.canIssueSpecialists(false))
         assertTrue(issued.canIssueWorker(false, "expert:judge"))
     }

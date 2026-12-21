@@ -16,6 +16,7 @@ import { ReadingSurface } from "~/components/reading-surface";
 import { Textarea } from "~/components/ui/textarea";
 import { failedStage, readWorkVersion, retryLabel, taskRows, useStopPress, type WorkController, type WorkDetail, type WorkTab, type WorkTask, type WorkVersion, type WorkReview, type Resolution } from "~/hooks/use-work";
 import { copyTextToClipboard } from "~/lib/clipboard";
+import { getAssistantDisplayName } from "~/lib/display";
 import { cn } from "~/lib/utils";
 import { attemptRecords, readWorkContext, readWorkEntry, readWorkLog } from "~/lib/work-records";
 import { useSettingsStore } from "~/stores/settings";
@@ -645,6 +646,8 @@ function DocumentList({ work, view }: { work: WorkController; view: (id: string)
 
 function VersionDialog({ id, work, view, redirect }: { work: WorkController; id: string; view: (id?: string) => void; redirect?: WorkTask }) {
   const { t } = useTranslation("page", { keyPrefix: "work" });
+  const { t: common } = useTranslation("common");
+  const chatLabel = (chat: Chat) => (chat.title.trim() || common("conversation_sidebar.unnamed_conversation")) + " · " + short(chat.id);
   const query = useQuery({
     queryKey: ["work-content", id], enabled: !!id,
     queryFn: ({ signal }) => readWorkVersion(id, signal),
@@ -693,7 +696,7 @@ function VersionDialog({ id, work, view, redirect }: { work: WorkController; id:
     const destination = choices.find(chat => recipientKey(chat) === target);
     if (!destination || !version || (!document && !redirect)) return;
     if (action === "transfer" && !window.confirm(t("confirmSend", {
-      label: destination.title || short(target), role: t(companion ? "companion" : "main"), version: version.version,
+      label: chatLabel(destination), role: t(companion ? "companion" : "main"), version: version.version,
     }))) return;
     void work.execute(async () => {
       if (submission.current?.target !== target || submission.current.companion !== companion || submission.current.anchor !== anchor) {
@@ -758,7 +761,9 @@ function VersionDialog({ id, work, view, redirect }: { work: WorkController; id:
               aria-label={t("assistant")} onChange={event => {
                 setAssistant(event.target.value); setTarget(""); setFilter("");
               }}>
-              {assistants.map(owner => <option key={owner.id} value={owner.id}>{owner.name || short(owner.id)}</option>)}
+              {assistants.map(owner => <option key={owner.id} value={owner.id}>
+                {getAssistantDisplayName(owner)}{!owner.name?.trim() && " · " + short(owner.id)}
+              </option>)}
             </select>}
             <Input className="h-8 min-w-0 flex-1 basis-40" aria-label={t("search")} placeholder={t("search")}
               value={filter} onChange={event => { setFilter(event.target.value); setTarget(""); }} />
@@ -766,7 +771,7 @@ function VersionDialog({ id, work, view, redirect }: { work: WorkController; id:
             <select className={cn(selectClass, "flex-1 basis-48")} value={target}
               aria-label={t("target")} onChange={e => setTarget(e.target.value)}>
               <option value="">{t("target")}</option>
-              {choices.map(chat => <option key={chat.id} value={recipientKey(chat)}>{chat.title || short(chat.id)} · {short(chat.id)}</option>)}
+              {choices.map(chat => <option key={chat.id} value={recipientKey(chat)}>{chatLabel(chat)}</option>)}
             </select>
             {redirect && anchors.data && Object.keys(anchors.data).length > 1 &&
               <select className={cn(selectClass, "w-full")} aria-label={t("anchor")}

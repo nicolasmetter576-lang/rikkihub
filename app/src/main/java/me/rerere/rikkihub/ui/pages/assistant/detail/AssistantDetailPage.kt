@@ -71,6 +71,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import me.rerere.rikkihub.R
+import me.rerere.rikkihub.ui.components.ai.assistantNameFallback
 import me.rerere.rikkihub.Screen
 import me.rerere.rikkihub.data.character.PresetPorting
 import me.rerere.rikkihub.data.model.promptPreviewText
@@ -78,8 +79,7 @@ import me.rerere.rikkihub.data.ai.tools.resolveEnabledSkills
 import me.rerere.rikkihub.data.cli.CliAgent
 import me.rerere.rikkihub.data.datastore.findModelById
 import me.rerere.rikkihub.data.datastore.findProvider
-import me.rerere.rikkihub.data.model.Conversation
-import me.rerere.rikkihub.data.model.allowsGenericSubagent
+import me.rerere.rikkihub.data.model.newChatGenericSubagentEnabled
 import me.rerere.rikkihub.data.model.genericDefaultsFor
 import me.rerere.rikkihub.data.model.isPlainPromptEntry
 import me.rerere.rikkihub.data.model.libraryEnabled
@@ -122,7 +122,7 @@ fun AssistantDetailPage(id: String) {
             value = repository.resolveSharedCliWorkspaceId(settings.sharedCliWorkspaceId) != null
         }.value
     } else false
-    val name = assistant.name.ifBlank { stringResource(R.string.assistant_page_default_assistant) }
+    val name = assistant.name.ifBlank { stringResource(assistantNameFallback(assistant.id)) }
     val promptPreview = remember(assistant.promptPreset) {
         val prompt = assistant.promptPreviewText()
         val preview = prompt.take(100).trim().replace(Regex("\\s+"), " ")
@@ -145,9 +145,6 @@ fun AssistantDetailPage(id: String) {
         }
     }
     val regexes = remember(assistant.promptPreset) { assistant.promptPreset.regexScripts.count { !it.disabled } }
-    val defaultChat = remember(assistant.id) {
-        Conversation(id = assistant.id, assistantId = assistant.id, messageNodes = emptyList())
-    }
     val unavailable = stringResource(R.string.tool_ui_subagent_state_model_unavailable)
     @Composable fun modelName(modelId: Uuid?, effort: String?): String {
         val model = settings.findModelById(modelId) ?: return unavailable
@@ -400,15 +397,16 @@ fun AssistantDetailPage(id: String) {
                             ),
                         )
                         if (!paired) CardGroupDivider()
+                        val genericEnabled = assistant.newChatGenericSubagentEnabled()
                         Link(
                             Glyphs.AssistantTools, Screen.AssistantLocalTool(id),
-                            stringResource(R.string.assistant_detail_active_count, assistant.localTools.distinct().size),
+                            stringResource(R.string.assistant_detail_active_count, assistant.localTools.distinct().size + if (genericEnabled) 1 else 0),
                         )
                         if (!paired) CardGroupDivider()
                         val subagentModel = assistant.subagents.genericDefaultsFor(workspace).modelId
                         Link(
                             Glyphs.AssistantSpecialists, Screen.AssistantGenericSubagent(id),
-                            if (defaultChat.allowsGenericSubagent(assistant)) {
+                            if (genericEnabled) {
                                 stringResource(
                                     R.string.assistant_detail_active_model,
                                     if (subagentModel == null) stringResource(R.string.collab_follow_model)

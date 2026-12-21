@@ -1,9 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="collab_preview_legacy">The current steward only maintains the board. To involve other specialists, tap Enable Trine below, choose the specialists, then confirm.</string>
-    <string name="collab_preview_solo_off">Specialist calls and board requests are off for the main chat. You can turn them on below.</string>
-    <string name="collab_preview_board_off">The board maintainer is disabled. Enable it in the specialist library.</string>
-    <string name="collab_preview_board_only">The board maintainer only handles boards. Choose a different companion.</string>
+    <string name="collab_preview_legacy">The current Steward only maintains the board. To involve other specialists, tap Enable Trine below, choose the specialists, then confirm.</string>
+    <string name="collab_preview_solo_off">The main conversation works independently and delegates no tasks.</string>
+    <string name="collab_preview_board_off">The board maintenance specialist is disabled. Enable it in the specialist library.</string>
+    <string name="collab_preview_board_only">The board maintenance specialist only handles boards. Choose a different dedicated assistant.</string>
     <string name="collab_preview_activate">Enable Trine</string>
     <string name="collab_preview_scope">Choose specialists</string>
     <string name="collab_preview_manual">Custom · %1$d enabled in library</string>
@@ -19,26 +19,32 @@
     <string name="dispatch_hint">Controls one-off tasks. File access is separate.</string>
     <string name="dispatch_paused">Specialist delegation paused.</string>
     <string name="dispatch_generic">General subagent</string>
+    <string name="dispatch_solo_title">Allow task delegation</string>
+    <string name="dispatch_generic_new_chats">Applies only to new conversations with this assistant.</string>
+    <string name="dispatch_generic_model">General subagent model</string>
+    <string name="dispatch_generic_trine">Only available to the main conversation in Solo and Fusion.</string>
+    <string name="dispatch_generic_paused">Paused while task delegation is off.</string>
+    <string name="collab_legacy_board">The Steward only maintains this board.</string>
     <string name="dispatch_repair">Quick fix</string>
     <string name="dispatch_missing">No workspace selected for file access.</string>
     <string name="dispatch_approval">Each read requires approval. Background tasks cannot approve it.</string>
     <string name="dispatch_disabled">No file reading tool is enabled in the workspace.</string>
     <string name="dispatch_denied">This role does not allow file reading.</string>
     <string name="dispatch_workspace">View workspace settings</string>
-    <string name="dispatch_moved">Configure the general subagent under the assistant. Choose specialists in Collaboration mode.</string>
+    <string name="dispatch_moved">Choose the default for new conversations under Local tools. Change the current conversation in Collaboration mode.</string>
     <string name="dispatch_advanced">Advanced · Legacy workspace links</string>
     <string name="dispatch_advanced_hint">These links apply to the legacy workspace subagent tool. Collaboration mode can use roles directly from the library.</string>
     <string name="dispatch_legacy_tool">Legacy workspace subagent tool</string>
     <string name="dispatch_no_approval">Every assistant using “%1$s” with access to %2$s could run it without confirmation. Turn off approval?</string>
-    <string name="dispatch_follow_model">Use parent chat model</string>
+    <string name="dispatch_follow_model">Follow parent model</string>
     <string name="dispatch_context">Allow excerpts</string>
     <string name="dispatch_ask">Ask before starting</string>
     <string name="dispatch_generic_limit">Applies to general tasks for this assistant. Legacy workspace tools still follow workspace excerpt limits and launch approvals.</string>
     <string name="dispatch_confirm_model">Send this task to %1$s?</string>
     <string name="dispatch_task">Task content</string>
-    <string name="dispatch_steward">Steward assigns specialists</string>
+    <string name="dispatch_steward">Allow the Steward to delegate to specialists</string>
     <string name="generic_web_search">Web search</string>
     <string name="generic_web_read">Read web pages</string>
     <string name="generic_external_read">Choose collaborators in the web search, memory and MCP settings for this assistant.</string>
-    <string name="generic_inherit">Only tools enabled by the assistant are available. Text-only models receive text tasks only. These settings apply across all modes.</string>
+    <string name="generic_inherit">The general subagent can only use tools enabled for the assistant. Text-only models receive text tasks only. These settings apply to all conversations with this assistant.</string>
 </resources>

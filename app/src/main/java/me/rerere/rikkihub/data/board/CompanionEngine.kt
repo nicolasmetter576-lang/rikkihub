@@ -489,6 +489,10 @@ class CompanionEngine(
         val settings = settingsStore.settingsFlow.value
         val route = route(conversation, settings) ?: return emptyList()
         val id = conversation.id
+        if (route.mode == CollaborationMode.SOLO && !route.dispatchEnabled) {
+            if (!preview) setDirectoryProblems(route.key, emptyMap())
+            return emptyList()
+        }
         val entries = mutableListOf<MainTool>()
         val texts = settings.promptTexts(route.assistant)
         suspend fun fromMain(message: String): Boolean = message.isNotBlank() &&

@@ -49,7 +49,7 @@ test("120 steps accepted; 121 rejected; role editor follows the workspace and ex
   assert.ok(!html.includes(en.library.capabilities.WORKSPACE_SHELL));
   assert.ok(html.includes(en.library.capabilities.BOARD));
   assert.ok(!html.includes(en.library.workspace_title));
-  assert.ok(html.includes("Save role"));
+  assert.ok(html.includes(en.presets.save));
 });
 
 test("saving locks all editable role fields", () => {
@@ -77,7 +77,7 @@ test("selectors retain disabled assignments, reject locals/corruption/capacity, 
 test("workspace checkbox points to global editor and disabled definitions remain visibly assigned", () => {
   const html = render(createElement(WorkspaceSubagentLibrary, { workspaceId: "ws" }), [{ ...role, enabled: false }]);
   assert.ok(html.includes('checked=""'));
-  assert.ok(html.includes("Globally disabled"));
+  assert.ok(html.includes(en.library.definition_disabled));
   assert.ok(html.includes(en.library.builtin));
   assert.ok(html.includes(role.name));
   assert.ok(html.includes("/settings/subagent-presets?edit=global-role"));
@@ -90,7 +90,7 @@ test("workspace checkbox points to global editor and disabled definitions remain
 
 test("legacy card excludes all shared snapshots rather than exposing old edit/delete actions", () => {
   const html = render(createElement(WorkspaceSubagentPresets, { workspaceId: "ws", workspaceAllowsContext: true }));
-  assert.ok(html.includes("Independent legacy / local roles"));
+  assert.ok(html.includes(en.library.local_title));
   assert.ok(!html.includes("Review role"));
   assert.ok(!html.includes("PRIVATE_GLOBAL_PROMPT"));
   const local = { ...linked, libraryPresetId: null };
@@ -104,12 +104,12 @@ test("global library lists built-ins, targets, edit/delete/clone and corrupt-onl
   assert.ok(html.includes(en.library.builtin));
   assert.ok(html.includes(en.presets.edit));
   assert.ok(html.includes("Workspace One"));
-  assert.ok(html.includes("Clone"));
+  assert.ok(html.includes(en.presets.clone));
   assert.ok(html.includes("Delete"));
   assert.ok(!html.includes("PRIVATE_GLOBAL_PROMPT"));
   const corrupt = render(createElement(LibraryPage), [], [], true);
-  assert.ok(corrupt.includes("global preset library is corrupt"));
-  assert.ok(!corrupt.includes("New role"));
+  assert.ok(corrupt.includes(en.library.corrupt));
+  assert.ok(!corrupt.includes(en.presets.create));
 });
 
 test("global API targets have absent-preserve / empty-clear semantics, exact CAS, no projection metadata", async () => {

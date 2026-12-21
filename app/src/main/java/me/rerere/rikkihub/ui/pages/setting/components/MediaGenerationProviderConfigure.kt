@@ -87,7 +87,7 @@ fun MediaGenerationProviderBasicConfigure(
                 )
             }
 
-            formItem(headlineContent = { Text("API Key") }) {
+            formItem(headlineContent = { Text(stringResource(R.string.setting_provider_page_api_key)) }) {
                 OutlinedTextField(
                     value = setting.apiKey,
                     onValueChange = { onValueChange(setting.copyProvider(apiKey = it.trim())) },
@@ -96,7 +96,7 @@ fun MediaGenerationProviderBasicConfigure(
                 )
             }
 
-            formItem(headlineContent = { Text("Base URL") }) {
+            formItem(headlineContent = { Text(stringResource(R.string.setting_provider_page_api_base_url)) }) {
                 OutlinedTextField(
                     value = setting.baseUrl,
                     onValueChange = { onValueChange(setting.copyProvider(baseUrl = it.trim())) },

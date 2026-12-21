@@ -413,7 +413,7 @@ fun BoardSheets(board: ChatBoard, onOpenSteward: () -> Unit = {}, onOpenCollabor
                 built.onSuccess { (html, omittedFree, missingAssets) ->
                     if (omittedFree.isNotEmpty() || missingAssets.isNotEmpty()) {
                         val parts = buildList {
-                            if (omittedFree.isNotEmpty()) add("已省略 ${omittedFree.size} 个自定义脚本面板")
+                            if (omittedFree.isNotEmpty()) add("已省略 ${omittedFree.size} 个自由面板")
                             if (missingAssets.isNotEmpty()) add("${missingAssets.size} 张图片缺失")
                         }
                         toaster.show(parts.joinToString(" · "), type = ToastType.Info)
@@ -1107,7 +1107,7 @@ private fun BoardSettingsSheet(
                         Text(stringResource(R.string.board_allow_send))
                     }
                     switchItem(view.board.locked, board::setLocked) {
-                        Text(stringResource(if (board.collaborationConfigured) R.string.collab_lock else R.string.board_lock))
+                        Text(stringResource(R.string.board_lock))
                     }
                 }
 

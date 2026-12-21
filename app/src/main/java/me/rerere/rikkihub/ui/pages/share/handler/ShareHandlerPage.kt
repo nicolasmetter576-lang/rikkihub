@@ -32,6 +32,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil3.compose.AsyncImage
 import kotlinx.coroutines.launch
 import me.rerere.rikkihub.R
+import me.rerere.rikkihub.ui.components.ai.assistantNameFallback
 import me.rerere.rikkihub.ui.context.LocalNavController
 import me.rerere.rikkihub.ui.context.LocalTablet
 import me.rerere.rikkihub.utils.base64Encode
@@ -121,7 +122,7 @@ fun ShareHandlerPage(text: String, image: String?) {
                         headlineContent = {
                             Text(
                                 text = assistant.name.ifEmpty {
-                                    stringResource(R.string.assistant_page_default_assistant)
+                                    stringResource(assistantNameFallback(assistant.id))
                                 },
                                 maxLines = 1
                             )

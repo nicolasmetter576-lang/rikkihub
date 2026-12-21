@@ -354,7 +354,7 @@ internal fun ContextJournalPanel(
                         Column(Modifier.weight(1f).padding(vertical = AppSpacing.xxs)) {
                             Text(
                                 if (index < observedStart) step.displayTitle()
-                                else "${index - observedStart + 1}. ${step.kindLabel()} · ${step.title}",
+                                else "${index - observedStart + 1}. ${step.kindLabel()} · ${step.displayTitle()}",
                                 color = if (step.failed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
                                 style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis,
                             )
@@ -398,6 +398,15 @@ internal fun ContextJournalPanel(
 
 @Composable
 private fun ContextEntry.displayTitle(): String {
+    if (bytes == 0L && title.startsWith("未带入 · ")) {
+        val fields = title.split(" · ", limit = 3)
+        if (fields.size == 3) {
+            val reason = omissionLabel(kind, fields[1]) ?: return title
+            val omitted = stringResource(R.string.ctx_omitted)
+            val status = if (reason.startsWith(omitted)) reason else "$omitted · $reason"
+            return "$status · ${fields[2]}"
+        }
+    }
     if (kind != "reconstruction") return title
     val step = title.substringBefore(" · ").removePrefix("#").toIntOrNull() ?: return title
     return when (title.substringAfter(" · ")) {
@@ -413,16 +422,18 @@ private fun ContextEntry.displayTitle(): String {
 private fun ContextEntry.kindLabel(): String = when (kind) {
     "source_text" -> stringResource(R.string.ctx_sources)
     "request" -> stringResource(R.string.ctx_request)
-    "response_status", "status" -> stringResource(R.string.ctx_status)
+    "response_status" -> stringResource(R.string.ctx_response_status)
+    "status" -> stringResource(R.string.ctx_status)
     "template" -> stringResource(R.string.ctx_template)
     "variables" -> stringResource(R.string.tavern_sheet_variables)
     "message" -> stringResource(R.string.ctx_input)
     "tool_input" -> stringResource(R.string.ctx_call)
     "tool_result" -> stringResource(R.string.ctx_result)
-    "tools", "tool" -> stringResource(R.string.ctx_tools)
+    "tools" -> stringResource(R.string.ctx_tool_definitions)
+    "tool" -> stringResource(R.string.ctx_role_tool)
     "world_info" -> stringResource(R.string.regex_script_placement_world_info)
     "history" -> stringResource(R.string.ctx_history)
-    "prompt" -> stringResource(R.string.assistant_page_system_prompt)
+    "prompt" -> stringResource(R.string.setting_model_page_prompt)
     "acp" -> stringResource(R.string.journal_reconstruction_acp)
     "archive" -> stringResource(R.string.journal_archive_title)
     "reconstruction" -> stringResource(R.string.journal_reconstruction_title)

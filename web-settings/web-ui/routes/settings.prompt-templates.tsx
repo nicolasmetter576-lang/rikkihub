@@ -239,7 +239,7 @@ export default function SettingsPromptTemplatesPage() {
               </div>
             )}
             {(preview.affectedAssistants?.length ?? 0) > 0 && (
-              <p className="text-xs">{preview.affectedAssistants?.slice(0, 6).map(getAssistantDisplayName).join("、")}</p>
+              <p className="text-xs">{preview.affectedAssistants?.slice(0, 6).map(name => name.trim() || t("common:unnamed_assistant")).join("、")}</p>
             )}
             {preview.exists && <p className="text-xs">{t("prompt_templates.import_exists")}</p>}
             {preview.affected > 0 && <p className="text-xs">{t("prompt_templates.import_affects", { count: preview.affected })}</p>}
@@ -269,7 +269,7 @@ export default function SettingsPromptTemplatesPage() {
         <div className="divide-y rounded-xl border">
           {state.assistants.map((assistant) => (
             <div key={assistant.id} className="flex items-center justify-between gap-3 p-3">
-              <span className="min-w-0 truncate text-sm">{getAssistantDisplayName(assistant.name)}</span>
+              <span className="min-w-0 truncate text-sm">{getAssistantDisplayName(assistant)}</span>
               <select
                 className="rounded-md border bg-background px-2 py-1 text-sm"
                 value={assistant.promptTemplateId ?? ""}

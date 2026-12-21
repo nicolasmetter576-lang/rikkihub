@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="collab_status_assistant_missing">Select an existing assistant.</string>
-    <string name="collab_status_solo">Solo has no companion chat.</string>
+    <string name="collab_status_solo">Solo has no companion conversation.</string>
     <string name="collab_status_role_missing">This specialist is missing or disabled. Select another.</string>
     <string name="collab_status_choose_model">Select a chat model first.</string>
     <string name="collab_status_model_missing">Model no longer available. Select another.</string>
@@ -13,11 +13,11 @@
     <string name="collab_status_image_missing">Image no longer available. Select it again.</string>
     <string name="collab_status_image_read">Cannot read this image. Select another.</string>
     <string name="collab_status_image_unsupported">This model cannot accept images. Choose a model with image input.</string>
-    <string name="collab_status_target_changed">The recipient or chat changed. Check the destination and resend.</string>
+    <string name="collab_status_target_changed">The recipient or conversation changed. Check the destination and resend.</string>
     <string name="collab_status_paused">Task paused because the recipient, branch or board changed.</string>
     <string name="collab_status_failed">Task failed. Please try again.</string>
     <string name="collab_status_agy_unavailable">Cannot start Antigravity. Check CLI settings.</string>
-    <string name="collab_status_agy_options">Could not apply the main chat settings (%1$s). Nothing was sent. Check the model and options.</string>
+    <string name="collab_status_agy_options">Could not apply the main conversation settings (%1$s). Nothing was sent. Check the model and options.</string>
     <string name="collab_status_agy_images">This Antigravity version cannot accept images. Switch models.</string>
     <string name="collab_status_agy_limit">Antigravity input limit exceeded. Shorten the material or instructions.</string>
     <string name="collab_status_revision_limit">The draft and feedback exceed the Antigravity input limit.</string>
@@ -29,9 +29,9 @@
     <string name="collab_status_board_missing">Board missing. Select another board.</string>
     <string name="collab_status_board_locked">Unlock the board before updating.</string>
     <string name="collab_status_board_unavailable">Board missing or locked. Check the board and retry.</string>
-    <string name="collab_status_board_maintainer">Board specialist unavailable. Check the specialist library.</string>
-    <string name="collab_status_board_fixed">The board specialist needs a new fixed model.</string>
-    <string name="collab_status_board_agy">agy unavailable. Check the workspace or set a board model.</string>
+    <string name="collab_status_board_maintainer">Board maintenance specialist unavailable. Check the specialist library.</string>
+    <string name="collab_status_board_fixed">The board maintenance specialist needs a new fixed model.</string>
+    <string name="collab_status_board_agy">Antigravity unavailable. Check the workspace or set a board model.</string>
     <string name="collab_status_board_model">Choose an enabled chat model that can call board tools.</string>
     <string name="collab_status_board_conflict">Custom model parameters conflict with board tools. Change the model or parameters.</string>
     <string name="collab_status_board_ok">Board updated · %1$d edits</string>
@@ -39,7 +39,7 @@
     <string name="collab_status_board_stopped">Board update stopped.</string>
     <string name="collab_status_board_failed">Board update failed · %1$s</string>
     <string name="collab_status_board_incomplete">Changes were not saved. Check the model and board settings.</string>
-    <string name="collab_status_board_stale">The chat or board changed. Request another update.</string>
+    <string name="collab_status_board_stale">The conversation or board changed. Request another update.</string>
     <string name="collab_status_board_timeout">Board update timed out. No changes saved.</string>
     <string name="collab_status_board_cancelled">Cancelled. Board changes were not saved.</string>
     <string name="collab_status_board_rejected">Some edits failed. The board draft was not saved. Try updating again.</string>
@@ -48,7 +48,7 @@
     <string name="collab_status_board_now_locked">Board locked. No changes saved.</string>
     <string name="collab_status_workspace">Workspace or folder unavailable. Select another.</string>
     <string name="collab_status_codemode">This workspace only allows tools through Codemode.</string>
-    <string name="collab_status_raw">Raw mode cannot use managed specialists. Switch to the assistant profile.</string>
+    <string name="collab_status_raw">Original Antigravity cannot use managed specialists. Select “Use app settings”.</string>
     <string name="collab_status_role_disabled">Specialist disabled.</string>
     <string name="collab_status_role_conflict">A local role has the same name. Rename one of them.</string>
     <string name="collab_status_workspace_access">File tools are unavailable. Check the workspace tools and approval settings.</string>
@@ -58,14 +58,14 @@
     <string name="collab_status_role_model">Specialist model or provider unavailable. Select another.</string>
     <string name="collab_status_role_tools">Choose a model that supports the allowed tools.</string>
     <string name="collab_status_tool_conflict">A custom request body overrides tool settings. Remove the conflicting fields.</string>
-    <string name="collab_status_access_changed">The role, permissions or chat changed. Submit again.</string>
+    <string name="collab_status_access_changed">The collaborator, permissions or conversation changed. Submit again.</string>
     <string name="collab_status_tool_names">Two tools share a name. Rename one.</string>
     <string name="collab_status_approval">Background tasks cannot approve on your behalf.</string>
     <string name="collab_status_busy">The companion is running. Try again later.</string>
-    <string name="collab_status_compress_cli">Could not apply the current agy model and options. No summary was saved.</string>
+    <string name="collab_status_compress_cli">Could not apply the current Antigravity model and options. No summary was saved.</string>
     <string name="collab_status_no_messages">No new messages to compress.</string>
     <string name="collab_status_empty_context">There is no context to clear.</string>
     <string name="collab_status_checkpoint_missing">Context record not found.</string>
-    <string name="collab_status_chat_missing">Chat not found.</string>
+    <string name="collab_status_chat_missing">Conversation not found.</string>
     <string name="collab_status_summary_empty">The model returned an empty summary.</string>
 </resources>

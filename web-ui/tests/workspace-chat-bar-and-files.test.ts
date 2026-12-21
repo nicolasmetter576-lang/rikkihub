@@ -320,6 +320,6 @@ test("new strings exist in both languages", () => {
     assert.ok(key in zhWorkspace.detail && key in enWorkspace.detail, key);
   }
   assert.equal(zhInput.injection.tab_lorebook, "世界书");
-  assert.equal(zhInput.injection.tab_skills, "Skills");
+  assert.equal(zhInput.injection.tab_skills, "技能");
   assert.ok("go_manage" in zhInput.injection && "go_manage" in enInput.injection);
 });

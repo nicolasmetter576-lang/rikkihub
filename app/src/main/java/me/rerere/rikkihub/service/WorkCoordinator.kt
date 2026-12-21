@@ -490,6 +490,7 @@ internal class WorkCoordinator(
         unclaimed: Boolean, source: CompanionRoute,
     ): String {
         val input = if (unclaimed) null else ledger.input(task)
+        val canReply = task.role != "main" || source.mode != CollaborationMode.SOLO || source.dispatchEnabled
         val materials = events.map { event ->
             val sender = event.senderId?.let { ledger.get(it) }
             val version = event.versionId?.let { checkNotNull(ledger.version(it)) }
@@ -513,7 +514,7 @@ internal class WorkCoordinator(
                 put("sender", sender?.label ?: "user")
                 sender?.let { put("task", it.id); put("status", it.status.name) }
                 event.error?.let { put("error", it) }
-                if (event.kind == WorkKind.QUESTION) {
+                if (event.kind == WorkKind.QUESTION && canReply) {
                     put("reply", buildJsonObject {
                         put("action", "reply")
                         put("question", event.id)

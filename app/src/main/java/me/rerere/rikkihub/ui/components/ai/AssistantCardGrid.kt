@@ -266,7 +266,7 @@ private fun AssistantGridCard(
     modifier: Modifier = Modifier,
 ) {
     val assistant = slot.assistant
-    val defaultName = stringResource(R.string.assistant_page_default_assistant)
+    val defaultName = stringResource(assistantNameFallback(assistant.id))
     val displayName = assistant.name.ifBlank { defaultName }
     val trimmedNote = assistant.cardNote.trim()
     val showDisabled = showDisabledBadge && !assistant.enabled
@@ -367,7 +367,7 @@ internal fun AssistantCardConfigDialog(
     onSave: (note: String, cardWide: Boolean) -> Unit,
     onOpenDetail: (() -> Unit)? = null,
 ) {
-    val defaultName = stringResource(R.string.assistant_page_default_assistant)
+    val defaultName = stringResource(assistantNameFallback(assistant.id))
     val displayName = assistant.name.ifBlank { defaultName }
     var note by remember(assistant.id) { mutableStateOf(assistant.cardNote) }
     var cardWide by remember(assistant.id) { mutableStateOf(assistant.cardWide) }

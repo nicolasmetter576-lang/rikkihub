@@ -11,7 +11,7 @@
     <string name="board_catalog_fill">填写下方内容即可预览。</string>
     <string name="board_catalog_invalid">无法生成面板，请检查必填内容和大小限制。</string>
     <string name="board_catalog_limit">已有 %1$d 个面板。请移除一个面板，或另建看板。</string>
-    <string name="board_catalog_loss">历史和图片会一起删除，关联的会话和助手将失去这块看板。</string>
+    <string name="board_catalog_loss">历史和图片会一起删除，关联的对话和助手将失去这块看板。</string>
     <string name="board_catalog_new_profile">新建档案</string>
     <string name="board_catalog_no_results">没有匹配项</string>
     <string name="board_catalog_options">预览设置</string>

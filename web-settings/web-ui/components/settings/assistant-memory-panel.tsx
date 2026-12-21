@@ -17,6 +17,7 @@ import {
 import { Input } from "~/components/ui/input";
 import { Textarea } from "~/components/ui/textarea";
 import { cn } from "~/lib/utils";
+import { getAssistantDisplayName } from "~/lib/display";
 import api, { ApiError } from "~/services/api";
 import { ConfirmDeleteDialog, reportSettingsError } from "@overlay/components/settings/settings-ui";
 
@@ -749,11 +750,11 @@ function MemoryStorePanel({ mode, base, reloadKey, savedUseGlobal, draftUseGloba
                   setMigrateSource({
                     previewUrl: `memories/global/import/${item.id}/preview`,
                     executeUrl: `memories/global/import/${item.id}`,
-                    label: item.name || t("common.unnamed"),
+                    label: getAssistantDisplayName(item),
                   });
                 }}
               >
-                <span className="truncate font-medium">{item.name || t("common.unnamed")}</span>
+                <span className="truncate font-medium">{getAssistantDisplayName(item)}</span>
                 <Badge variant="secondary">{item.fileCount}</Badge>
               </button>
             ))}

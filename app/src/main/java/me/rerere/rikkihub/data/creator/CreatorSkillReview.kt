@@ -27,7 +27,7 @@ internal fun creatorSkillReview(
         ManagementDomain.MODEL_AND_PROMPT_DEFAULTS -> tr("提供商、模型和默认值", "Providers, models and defaults")
         ManagementDomain.SUBAGENT_PRESET -> tr("专家", "Specialist")
         ManagementDomain.USER_SKILL -> tr("技能", "Skill")
-        ManagementDomain.CONVERSATION -> tr("聊天", "Conversation")
+        ManagementDomain.CONVERSATION -> tr("对话", "Conversation")
         ManagementDomain.CHARACTER -> tr("角色卡", "Character")
         ManagementDomain.DICE -> tr("骰子", "Dice")
         ManagementDomain.BOARD_ASSET -> tr("看板模板与皮肤", "Board templates and skins")
@@ -60,12 +60,32 @@ internal fun creatorSkillReview(
         else "$name · #${match.value.take(6)}"
     }
     val labels = mapOf(
-        "title" to tr("名称", "Title"), "name" to tr("名称", "Name"), "content" to tr("内容", "Content"),
-        "systemPrompt" to tr("人设", "System prompt"), "baseUrl" to tr("连接地址", "Endpoint"),
-        "quickMessageIds" to tr("可用快捷消息 · 使用该助手的所有聊天", "Quick messages for all chats using this assistant"),
+        "title" to tr("标题", "Title"), "name" to tr("名称", "Name"), "content" to tr("内容", "Content"),
+        "systemPrompt" to tr(if (proposal.commandDomain == ManagementDomain.SUBAGENT_PRESET) "专家提示词" else "系统提示词", "System prompt"),
+        "baseUrl" to tr("API 基础地址", "Endpoint"),
+        "quickMessageIds" to tr("可用快捷消息 · 使用该助手的所有对话", "Quick messages for all chats using this assistant"),
         "lorebookIds" to tr("世界书", "Lorebooks"), "enabledSkills" to tr("启用的技能", "Enabled skills"),
         "chatModelId" to tr("聊天模型", "Chat model"), "enabled" to tr("启用", "Enabled"),
-        "modelId" to tr("模型名称", "Model ID"), "displayName" to tr("显示名称", "Display name"),
+        "modelId" to tr("模型 ID", "Model ID"), "displayName" to tr("显示名称", "Display name"),
+        "customSystemPrompt" to tr("对话系统提示词", "Conversation system prompt"),
+        "modeInjectionIds" to tr("提示词库", "Prompt library"),
+        "diceIds" to tr("骰子", "Dice"),
+        "workspaceCwd" to tr("工作目录", "Working directory"),
+        "isPinned" to tr("置顶", "Pinned"),
+        "messageTemplate" to tr("消息模板", "Message template"),
+        "temperature" to tr("温度", "Temperature"),
+        "maxTokens" to tr("最大输出 Token 数", "Max output tokens"),
+        "reasoningLevel" to tr("思考强度", "Reasoning effort"),
+        "enableMemory" to tr("启用记忆", "Enable memory"),
+        "enableTimeReminder" to tr("时间提醒", "Time reminder"),
+        "first_mes" to tr("开场白", "Opening message"),
+        "alternate_greetings" to tr("备选开场白", "Alternate greetings"),
+        "mes_example" to tr("对话示例", "Example dialogue"),
+        "system_prompt" to tr("主提示词覆盖", "Main prompt override"),
+        "post_history_instructions" to tr("历史之后的指令", "Post-history instructions"),
+        "modelSelection" to tr("模型选择", "Model selection"),
+        "acceptContext" to tr("接收任务上下文", "Accept task context"),
+        "maxSteps" to tr("最大步数", "Max steps"),
     )
     val rows = buildList {
         for (line in proposal.diffSummary) {
@@ -93,8 +113,8 @@ internal fun creatorSkillReview(
                 val carries = provider != null && (provider.customHeaders.isNotEmpty() ||
                     provider.models.any { it.customHeaders.isNotEmpty() } ||
                     provider.effectiveApiKeyEntries().any { it.key.isNotBlank() })
-                add(DiffLine(tr("凭据去向", "Credential destination"), null, if (carries)
-                    tr("请求将向新地址发送已保存的凭据或请求头，请核对地址。", "Requests will send saved credentials or headers to the new endpoint.")
+                add(DiffLine(tr("凭证去向", "Credential destination"), null, if (carries)
+                    tr("请求将向新地址发送已保存的凭证或请求头，请核对地址。", "Requests will send saved credentials or headers to the new endpoint.")
                 else tr("已更新请求地址。", "Request destination updated.")))
             }
         }

@@ -274,7 +274,11 @@ internal data class ConversationUndo private constructor(
             val message = node.messages.singleOrNull() ?: return false
             node.copy(messages = listOf(message.copy(createdAt = expected.createdAt)))
         }
-        return current.copy(messageNodes = nodes, revision = 0, generation = 0, updateAt = initial.updateAt) == initial
+        // A new conversation carries its initial switch, while subsequent edits advance the policy revision.
+        return current.copy(
+            messageNodes = nodes, revision = 0, generation = 0, updateAt = initial.updateAt,
+            subagents = current.subagents.copy(genericToolEnabled = null),
+        ) == initial
     }
 
     private fun apply(current: Conversation, removed: MessageNode?, confirmed: Boolean): Conversation {

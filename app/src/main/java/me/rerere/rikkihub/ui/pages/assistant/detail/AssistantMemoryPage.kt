@@ -44,6 +44,7 @@ import me.rerere.hugeicons.stroke.FolderTransfer
 import me.rerere.hugeicons.stroke.Globe02
 import me.rerere.hugeicons.stroke.Settings03
 import me.rerere.rikkihub.R
+import me.rerere.rikkihub.ui.components.ai.assistantNameFallback
 import me.rerere.rikkihub.Screen
 import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.data.repository.MemoryMigrationPreview
@@ -245,7 +246,7 @@ fun AssistantMemoryPage(id: String) {
     }
 
     if (showMigrateDialog) {
-        val displayName = assistant.name.ifBlank { stringResource(R.string.assistant_page_default_assistant) }
+        val displayName = assistant.name.ifBlank { stringResource(assistantNameFallback(assistant.id)) }
         MemoryMigrationDialog(
             sourceName = displayName,
             preview = migrationPreview,

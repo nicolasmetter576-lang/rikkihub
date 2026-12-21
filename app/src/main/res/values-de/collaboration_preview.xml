@@ -1,9 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="collab_preview_legacy">Die aktuelle Verwaltung kümmert sich nur um das Board. Tippe unten auf „Trine aktivieren“, wähle die Fachleute aus und bestätige die Auswahl.</string>
-    <string name="collab_preview_solo_off">Anfragen an Fachleute und das Board sind für den Hauptchat deaktiviert. Du kannst sie unten aktivieren.</string>
-    <string name="collab_preview_board_off">Die Board-Pflege ist deaktiviert. Aktiviere die Rolle in der Fachbibliothek.</string>
-    <string name="collab_preview_board_only">Diese Rolle ist nur für die Board-Pflege vorgesehen. Wähle eine andere Assistenz.</string>
+    <string name="collab_preview_solo_off">Der Hauptchat arbeitet allein und delegiert keine Aufgaben.</string>
+    <string name="collab_preview_board_off">Der Experte für Board-Pflege ist deaktiviert. Aktiviere ihn in der Expertenbibliothek.</string>
+    <string name="collab_preview_board_only">Der Experte für Board-Pflege ist nur für das Board zuständig. Wähle eine andere Assistenz.</string>
     <string name="collab_preview_activate">Trine aktivieren</string>
     <string name="collab_preview_scope">Fachleute auswählen</string>
     <string name="collab_preview_manual">Eigene Auswahl · %1$d in der Bibliothek aktiv</string>
@@ -19,13 +19,19 @@
     <string name="dispatch_hint">Gilt für einzelne Aufträge. Dateizugriff wird getrennt gewährt.</string>
     <string name="dispatch_paused">Aufgaben an Experten pausiert.</string>
     <string name="dispatch_generic">Allgemeiner Unteragent</string>
+    <string name="dispatch_solo_title">Aufgaben delegieren</string>
+    <string name="dispatch_generic_new_chats">Gilt nur für neue Chats mit diesem Assistenten.</string>
+    <string name="dispatch_generic_model">Modell des allgemeinen Unteragenten</string>
+    <string name="dispatch_generic_trine">In Trine vergibt der Hauptchat Aufgaben nur an die Leitung.</string>
+    <string name="dispatch_generic_paused">Pausiert, solange die Delegation deaktiviert ist.</string>
+    <string name="collab_legacy_board">Die Leitung verwaltet derzeit nur das Board.</string>
     <string name="dispatch_repair">Schnell beheben</string>
     <string name="dispatch_missing">Kein Arbeitsbereich für den Dateizugriff gewählt.</string>
     <string name="dispatch_approval">Jeder Lesezugriff erfordert eine Bestätigung. Hintergrundaufgaben können diese nicht erteilen.</string>
     <string name="dispatch_disabled">Kein Lesewerkzeug im Arbeitsbereich aktiviert.</string>
     <string name="dispatch_denied">Diese Rolle darf keine Dateien lesen.</string>
     <string name="dispatch_workspace">Arbeitsbereich öffnen</string>
-    <string name="dispatch_moved">Den allgemeinen Unteragenten beim Assistenten konfigurieren. Experten im Zusammenarbeitsmodus auswählen.</string>
+    <string name="dispatch_moved">Lege den allgemeinen Unteragenten für neue Chats unter „Lokale Tools“ des Assistenten fest. Für den aktuellen Chat gilt die Einstellung unter „Zusammenarbeit“.</string>
     <string name="dispatch_advanced">Erweitert · Alte Verknüpfungen</string>
     <string name="dispatch_advanced_hint">Diese Verknüpfungen gelten für das bisherige Subagentenwerkzeug im Arbeitsbereich. Im Kooperationsmodus sind Rollen direkt aus der Bibliothek verfügbar.</string>
     <string name="dispatch_legacy_tool">Bisheriges Unteragentenwerkzeug</string>

@@ -10,12 +10,12 @@
     <string name="review_revise">Revise reply</string>
     <string name="review_next">Use next turn</string>
     <string name="review_log">View run log</string>
-    <string name="review_open">Open companion chat</string>
+    <string name="review_open">Open companion conversation</string>
     <string name="review_ignore">Dismiss</string>
     <string name="review_queued">Selected notes will go with your next message.</string>
     <string name="review_keep_draft">Revising creates another version. The original stays available.</string>
     <string name="review_history">For a previous version. Only the latest reply can be revised.</string>
-    <string name="review_private">Sharing with the main chat is off.</string>
+    <string name="review_private">Sharing with the main conversation is off.</string>
     <string name="review_busy">Wait for the main reply to finish.</string>
     <string name="review_unavailable">Cannot apply now. Check the latest reply, recipient and pending tasks.</string>
     <string name="review_running">%1$s reviewing</string>

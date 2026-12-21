@@ -23,14 +23,14 @@ class SubagentPolicyTest {
     }
 
     @Test
-    fun genericToolIsIndependentOfModeAndExpertOverrides() {
+    fun genericToolDefaultsOffAndSoloRequiresDispatch() {
         for (mode in CollaborationMode.entries) {
             val scoped = chat.copy(
                 collaborationOverride = CollaborationConfig(mode),
                 subagents = SubagentPolicy(specialistOverrides = mapOf(mode to false)),
             )
             assertFalse(scoped.specialistDispatch(owner))
-            assertEquals(mode != CollaborationMode.TRINE, scoped.allowsGenericSubagent(owner))
+            assertFalse(scoped.allowsGenericSubagent(owner))
             val disabled = owner.copy(subagents = SubagentPolicy(genericToolEnabled = false))
             assertFalse(scoped.allowsGenericSubagent(disabled))
             assertTrue(chat.copy(collaborationOverride = CollaborationConfig(mode)).specialistDispatch(disabled))

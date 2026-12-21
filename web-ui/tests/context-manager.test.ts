@@ -199,7 +199,7 @@ test("preview shows localized roles, collapsed segment path summary, three-state
   assert.match(measuredHtml, />助手</);
   assert.match(measuredHtml, /Freehand 工作稿已略去/);
   assert.match(measuredHtml, /上下文预算不足/);
-  assert.match(measuredHtml, /世界书 token 预算不足/);
+  assert.match(measuredHtml, /世界书 Token 预算不足/);
   assert.match(measuredHtml, />压缩历史</);
 
   const estimatedHtml = renderManager({
@@ -273,17 +273,17 @@ test("adjustments tab uses positive tool checkboxes, prefills real prompt, hides
   const html = renderManager(preview, { tab: "adjust" });
   assert.doesNotMatch(html, /data-testid="context-meter"/);
   assert.match(html, /可用工具 · 已启用 1\/2/);
-  assert.match(html, /取消勾选仅在本角色禁用/);
+  assert.match(html, /取消勾选只影响当前对象/);
   // Positive semantics: disabled "bash" is unchecked, enabled "read_file" is checked
   assert.match(html, /<input type="checkbox"\/>bash/);
   assert.match(html, /<input type="checkbox" checked=""\/>read_file/);
   assert.match(html, /data-testid="context-edit-clears-freehand"/);
   assert.match(html, /data-testid="context-reset-keeps-rules"/);
   // Save button uses aria-disabled when no unsaved changes
-  assert.match(html, /aria-disabled="true"[^>]*>保存并预览/);
+  assert.match(html, /aria-disabled="true"[^>]*>应用调整/);
 
   const expertHtml = renderManager({ ...preview, role: "expert:11111111-1111-1111-1111-111111111111" }, { tab: "adjust" });
-  assert.doesNotMatch(expertHtml, /压缩参考值（tokens）/);
+  assert.doesNotMatch(expertHtml, /参考压缩点（Token）/);
   assert.doesNotMatch(expertHtml, /type="number"/);
   assert.doesNotMatch(expertHtml, /data-testid="context-edit-clears-freehand"/);
 
@@ -291,8 +291,8 @@ test("adjustments tab uses positive tool checkboxes, prefills real prompt, hides
     { ...preview, policy: { prompt: null, variables: {}, disabledTools: [], excluded: [], corrections: {}, invalidated: [], compressionHint: null } },
     { tab: "adjust" },
   );
-  assert.match(defaultPolicyHtml, /aria-disabled="true"[^>]*>恢复默认/);
-  assert.match(defaultPolicyHtml, /aria-disabled="true"[^>]*>保存并预览/);
+  assert.match(defaultPolicyHtml, /aria-disabled="true"[^>]*>恢复跟随/);
+  assert.match(defaultPolicyHtml, /aria-disabled="true"[^>]*>应用调整/);
   assert.doesNotMatch(defaultPolicyHtml, /data-testid="context-reset-keeps-rules"/);
 });
 

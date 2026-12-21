@@ -1,6 +1,6 @@
 import { ModelPicker } from "~/components/input/model-list";
 import * as React from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Check, RotateCcw, UsersRound } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Link } from "react-router";
@@ -29,6 +29,36 @@ interface Props {
 
 export function CollaborationSettingsDialog(props: Props) {
   return props.open ? <Editor key={props.scope + props.id} {...props} /> : null;
+}
+
+export function NewConversationDelegation({ assistantId, start }: {
+  assistantId: string;
+  start: (edit: { action: "enabled" | "generic"; value: boolean; revision: string }) => Promise<void>;
+}) {
+  const { t } = useTranslation("workspace");
+  const settings = useCollaboration("assistants", assistantId);
+  const dispatch = useSubagents("assistants", assistantId);
+  const refresh = () => Promise.all([settings.refetch(), dispatch.refetch()]);
+  const save = useMutation({ mutationFn: start, retry: false, onError: refresh });
+  if (settings.isError || dispatch.isError) return <p role="alert" className="text-xs">
+    {t("dispatch.load_failed")}
+    <Button type="button" variant="link" size="sm" onClick={() => void refresh()}>{t("presets.retry")}</Button>
+  </p>;
+  if (!settings.data || !dispatch.data) return <p role="status">{t("list.loading")}</p>;
+  const { boardId, config, effective } = settings.data;
+  const { state } = dispatch.data;
+  const legacy = !!boardId && (!config || !!config.overrideFields && !config.overrideFields.includes("mode"));
+  return <fieldset disabled={save.isPending} className="space-y-2">
+    <legend className="text-sm font-medium">{t("collaboration.title")} · {t(`collaboration.modes.${effective.mode}`)}</legend>
+    <p className="text-xs text-muted-foreground">{t("dispatch.new_conversation")}</p>
+    <SubagentSwitches mode={effective.mode} legacy={legacy} state={state} scope="new"
+      change={({ action, value }) => {
+        if (value !== null && value !== state[action]) save.mutate({ action, value, revision: state.revision });
+      }} />
+    {save.isError && <p role="alert" className="text-xs text-destructive">
+      {t(save.error instanceof ApiError && save.error.code === 409 ? "dispatch.stale" : "dispatch.failed")}
+    </p>}
+  </fieldset>;
 }
 
 function Editor({ scope, id, onOpenChange, onMaterials }: Props) {
@@ -79,7 +109,7 @@ function Editor({ scope, id, onOpenChange, onMaterials }: Props) {
     (config?.mode === "SOLO" ? preview?.problems.main ?? preview?.problems.agy : undefined);
   const companionIssue = config?.mode !== "SOLO" ? preview?.problems.companion ?? preview?.problems.agy : undefined;
   const reason = (code: string) => t(`collaboration.reason.${code}`, { defaultValue: t("collaboration.reason.unavailable") });
-  const mayDiscard = () => !draft || window.confirm(t("presets.discard_confirm"));
+  const mayDiscard = () => !draft || window.confirm(t("collaboration.discard_confirm"));
   const close = () => {
     if (!inFlight.current && mayDiscard()) onOpenChange(false);
   };
@@ -103,7 +133,7 @@ function Editor({ scope, id, onOpenChange, onMaterials }: Props) {
     } catch (failure) {
       const stale = failure instanceof ApiError && failure.code === 409;
       setConflict(stale);
-      setError(stale ? t("collaboration.conflict") : failure instanceof Error ? failure.message : t("presets.save_failed"));
+      setError(t(stale ? "collaboration.conflict" : "collaboration.save_failed"));
     } finally {
       inFlight.current = false;
       setSaving(false);
@@ -192,7 +222,9 @@ function Editor({ scope, id, onOpenChange, onMaterials }: Props) {
           <p className="text-xs text-muted-foreground">{t(base.config ? "collaboration.explicit" :
             scopeIsAssistant ? "collaboration.automatic" : "collaboration.following")}</p>
         </div>
-        {state ? <SubagentSwitches mode={legacy ? "SOLO" : config.mode} state={state} assistant={scopeIsAssistant} change={change} /> :
+        {state ? <fieldset disabled={generating}>
+          <SubagentSwitches mode={config.mode} legacy={legacy} state={state} scope={scope} change={change} />
+        </fieldset> :
           dispatch.isError ? <p className="text-xs" role="status">
             {t("dispatch.load_failed")}
             <Button size="sm" variant="link" onClick={() => void dispatch.refetch()}>{t("presets.retry")}</Button>
@@ -367,7 +399,7 @@ function Editor({ scope, id, onOpenChange, onMaterials }: Props) {
           <Button variant={draft ? "ghost" : "default"} disabled={saving} onClick={close}>
             {t(draft ? "presets.cancel" : "collaboration.done")}
           </Button>
-          {draft ? <Button disabled={saving || conflict} onClick={() => void save(draft.value, false, legacy && draft.value.enabledSpecialistIds !== draft.base.effective.enabledSpecialistIds)}>{t("presets.save")}</Button> : null}
+          {draft ? <Button disabled={saving || conflict} onClick={() => void save(draft.value, false, legacy && draft.value.enabledSpecialistIds !== draft.base.effective.enabledSpecialistIds)}>{t("collaboration.save")}</Button> : null}
         </div>
       </DialogFooter>
     </DialogContent>

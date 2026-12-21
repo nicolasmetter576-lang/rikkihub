@@ -264,7 +264,7 @@ test("the character button sits under favorites and shrinks to a square in the i
   assert.ok(button.includes("group-data-[collapsible=icon]:size-8!"), button);
   assert.match(html, new RegExp(`<span class="group-data-\\[collapsible=icon\\]:hidden">${label}</span>`));
   // New conversation, search, favorites, characters: in that order
-  const order = ["New conversation", "Search conversations", "Favorites", label].map((name) => html.indexOf(`aria-label="${name}`));
+  const order = ["New conversation", "Search messages", "Favorites", label].map((name) => html.indexOf(`aria-label="${name}`));
   assert.ok(order.every((index) => index >= 0), `all four buttons are there: ${order}`);
   assert.deepEqual([...order].sort((a, b) => a - b), order);
 });

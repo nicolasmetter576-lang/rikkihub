@@ -8,7 +8,7 @@
     <string name="specialist_restore">누락된 기본 전문가 추가</string>
     <string name="specialist_no_matches">일치하는 전문가 없음</string>
     <string name="specialist_enabled">%1$s 사용</string>
-    <string name="specialist_system">시스템 보드 담당</string>
+    <string name="specialist_system">보드 유지 관리 전문가</string>
     <string name="specialist_edit">편집</string>
     <string name="specialist_more">더보기</string>
     <string name="specialist_unlinked">연결된 작업 공간이 없습니다. 전달된 텍스트를 처리할 수 있으며 파일 작업에는 작업 공간 연결이 필요합니다.</string>
@@ -28,9 +28,9 @@
     <string name="specialist_external">웹 및 외부 도구</string>
     <string name="specialist_text_only">텍스트만 사용</string>
     <string name="specialist_legacy">기존 작업 공간 권한 유지</string>
-    <string name="specialist_system_notice">시스템 보드 담당은 모델, 지시문, 사용 여부만 변경할 수 있습니다. 복제한 항목은 시스템 권한이 없는 사용자 지정 전문가입니다.</string>
+    <string name="specialist_system_notice">보드 유지 관리 전문가의 권한은 고정되어 있습니다. 모델, 지시문, 사용 여부만 변경할 수 있습니다. 복제한 전문가는 시스템 권한을 갖지 않습니다.</string>
     <string name="specialist_command_warning">읽기 및 쓰기 권한이 필요합니다. 명령으로 파일을 변경하거나 삭제할 수 있습니다.</string>
-    <string name="specialist_memory_warning">개별 또는 전역 메모리를 수정하거나 삭제할 수 있습니다. Antigravity의 묻기 모드에서는 매번 승인이 필요합니다.</string>
+    <string name="specialist_memory_warning">개별 또는 전역 기억을 수정하거나 삭제할 수 있습니다. Antigravity의 묻기 모드에서는 매번 승인이 필요합니다.</string>
     <string name="specialist_board_warning">일반 전문가는 이 권한을 받아야 연결된 잠금 해제 상태의 보드만 사용할 수 있습니다. Fusion에서는 전담 도우미가 연결된 보드도 관리합니다. 잠긴 보드는 수정할 수 없습니다.</string>
     <string name="external_declared_read_only">읽기 전용으로 명시</string>
     <string name="external_may_modify">수정 가능</string>
@@ -72,8 +72,8 @@
     <string name="specialist_preview_no_request">이번에는 기본 채팅에서 도움을 요청할 수 없습니다</string>
     <string name="specialist_memory_review">검토 (%1$d)</string>
     <string name="specialist_memory_current">현재 도우미 메모리</string>
-    <string name="specialist_memory_global">전역 메모리</string>
-    <string name="specialist_memory_shared">전역 메모리를 사용하는 모든 도우미에 영향을 줍니다.</string>
+    <string name="specialist_memory_global">전역 기억</string>
+    <string name="specialist_memory_shared">전역 기억을 사용하는 모든 도우미에 영향을 줍니다.</string>
     <string name="specialist_memory_create">추가</string>
     <string name="specialist_memory_overwrite">덮어쓰기</string>
     <string name="specialist_memory_delete">삭제</string>

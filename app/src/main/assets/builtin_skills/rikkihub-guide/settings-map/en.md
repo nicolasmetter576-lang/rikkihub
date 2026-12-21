@@ -114,7 +114,7 @@ A path reads: Settings › <page> › <item>. `##` headings are the groups on th
   - Auto-generate Conversation Titles [switch]
   - DeepSeek Native Title [switch]
   - Enable Chat Suggestions [switch]
-  - Thinking Budget
+  - Reasoning effort
   - Title model
 - Translation
   - Screenshot Recognition
@@ -152,16 +152,16 @@ A path reads: Settings › <page> › <item>. `##` headings are the groups on th
 - Specialist library
 - Quick Messages
 - Prompt Library
-- Lorebook
+- Lorebooks
 - Dice
 - Board library
 - Polish
   - Enable polish [switch]
   - Include conversation context [switch]
   - Messages to include
-- Global Memory
-- Dreaming
-  - Dream automatically [switch]
+- Global memory
+- Memory consolidation
+  - Automatic memory consolidation [switch]
   - After a pause of
   - Or once this many turns wait
   - When leaving a chat [switch]
@@ -186,7 +186,7 @@ A path reads: Settings › <page> › <item>. `##` headings are the groups on th
 
 - Workspace
 - File manager
-- Agent Skills
+- Skills
 - Tools
   - Run tool calls in parallel
   - Allow task mentions to start chats automatically by default
@@ -205,7 +205,7 @@ A path reads: Settings › <page> › <item>. `##` headings are the groups on th
   - Candidates
   - Explanation
 - Recast
-  - Reasoning level
+  - Reasoning effort
   - Send the text after the selection [switch]
   - Default type
   - File types are shared with Refine; change them in the Refine settings

@@ -114,7 +114,7 @@ A path reads: 設定 › <page> › <item>. `##` headings are the groups on the 
   - 自動生成對話標題 [switch]
   - DeepSeek 原生標題 [switch]
   - 啟用聊天建議 [switch]
-  - 思考預算
+  - 思考強度
   - 標題模型
 - 翻譯
   - 截圖辨識方式
@@ -152,7 +152,7 @@ A path reads: 設定 › <page> › <item>. `##` headings are the groups on the 
 - 專家庫
 - 快速訊息
 - 提示詞庫
-- Lorebook
+- 世界書
 - 骰子
 - 看板庫
 - 潤色
@@ -160,8 +160,8 @@ A path reads: 設定 › <page> › <item>. `##` headings are the groups on the 
   - 帶上對話上下文 [switch]
   - 帶上的訊息條數
 - 全域記憶
-- 做夢
-  - 自動做夢 [switch]
+- 記憶整理
+  - 自動整理記憶 [switch]
   - 閒置多久後整理
   - 累積多少輪立即整理
   - 離開對話時 [switch]
@@ -186,7 +186,7 @@ A path reads: 設定 › <page> › <item>. `##` headings are the groups on the 
 
 - 工作區
 - 檔案管理器
-- 代理人技能
+- 技能
 - 工具
   - 並行執行工具呼叫
   - 預設允許任務留言中的 @ 自動啟動對話
@@ -205,7 +205,7 @@ A path reads: 設定 › <page> › <item>. `##` headings are the groups on the 
   - 候選數量
   - 解釋
 - 再造
-  - 推理等級
+  - 思考強度
   - 傳送後文 [switch]
   - 預設類型
   - 檔案類型與推敲共用，在推敲設定裡修改

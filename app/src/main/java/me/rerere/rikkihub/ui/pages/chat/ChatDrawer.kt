@@ -94,6 +94,7 @@ import me.rerere.hugeicons.stroke.PencilEdit01
 import me.rerere.rikkihub.ui.pages.search.MessageSearchContent
 import me.rerere.rikkihub.ui.pages.search.SearchVM
 import me.rerere.rikkihub.R
+import me.rerere.rikkihub.ui.components.ai.assistantNameFallback
 import me.rerere.rikkihub.Screen
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.datastore.getCurrentAssistant
@@ -604,8 +605,7 @@ private fun ChatDrawerBody(
         }
         CharacterPickerSheet(
             vm = drawerVm,
-            assistantName = settings.getCurrentAssistant().name
-                .ifBlank { stringResource(R.string.assistant_page_default_assistant) },
+            assistantName = settings.getCurrentAssistant().let { it.name.ifBlank { stringResource(assistantNameFallback(it.id)) } },
             onStartChat = {
                 closeCharacterSheet()
                 navigateToChatPage(navController, characterId = it.id)
@@ -651,7 +651,7 @@ private fun ChatDrawerBody(
                     target != null -> stringResource(
                         R.string.chat_batch_move_confirm,
                         count,
-                        target.name.ifBlank { stringResource(R.string.assistant_page_default_assistant) },
+                        target.name.ifBlank { stringResource(assistantNameFallback(target.id)) },
                     )
                     else -> stringResource(R.string.chat_batch_titles_confirm, count)
                 }
@@ -1323,7 +1323,7 @@ private fun AssistantItem(
                 modifier = Modifier.weight(1f)
             ) {
                 Text(
-                    text = assistant.name.ifBlank { stringResource(R.string.assistant_page_default_assistant) },
+                    text = assistant.name.ifBlank { stringResource(assistantNameFallback(assistant.id)) },
                     style = MaterialTheme.typography.titleMedium,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis

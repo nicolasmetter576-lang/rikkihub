@@ -508,7 +508,7 @@ private fun WorkOverview(work: WorkCoordinator, conversation: String?, open: (Sc
                         open(Screen.Work("projects", target = "join", extra = conversation))
                     }
                 }
-                HubRow(Glyphs.Context, stringResource(R.string.chat_page_context_records)) {
+                HubRow(Glyphs.Context, stringResource(R.string.journal_turns)) {
                     open(Screen.Work("context", conversation, "local"))
                 }
             }

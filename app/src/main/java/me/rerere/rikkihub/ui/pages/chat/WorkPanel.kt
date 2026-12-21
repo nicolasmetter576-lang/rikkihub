@@ -506,7 +506,7 @@ internal fun WorkPanel(
     }
     val title = when {
         selected != null -> R.string.work_details
-        documents -> R.string.work_documents
+        documents -> R.string.vault_legacy
         else -> R.string.hub_runs
     }
     @Composable fun scopeButton() {
@@ -557,7 +557,7 @@ internal fun WorkPanel(
                             else openDocuments(if (allChats) null else conversationId)
                         },
                         modifier = Modifier.testTag("work_tab_2"),
-                    ) { Text(stringResource(R.string.wp_files)) }
+                    ) { Text(stringResource(R.string.vault_legacy)) }
                 }
                 val byRole = tab == 1 && sections.isNotEmpty()
                 LazyColumn(Modifier.fillMaxWidth().weight(1f, fill = false).padding(bottom = 12.dp), state = listing) {

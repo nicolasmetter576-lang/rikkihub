@@ -114,7 +114,7 @@ fun EmojiPicker(
                         leadingIcon = {
                             Icon(
                                 imageVector = HugeIcons.Search01,
-                                contentDescription = "Search"
+                                contentDescription = stringResource(R.string.history_page_search)
                             )
                         },
                         modifier = Modifier

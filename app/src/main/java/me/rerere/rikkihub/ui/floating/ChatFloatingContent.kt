@@ -1131,7 +1131,7 @@ private fun CompactPanelHeader(
             horizontalArrangement = Arrangement.spacedBy(5.dp),
         ) {
             Text(
-                text = state.title.ifBlank { stringResource(R.string.chat_page_new_chat) },
+                text = state.title.ifBlank { stringResource(R.string.favorite_page_untitled_conversation) },
                 style = MaterialTheme.typography.labelLarge,
                 color = ink,
                 maxLines = 1,

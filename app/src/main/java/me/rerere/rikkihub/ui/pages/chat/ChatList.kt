@@ -987,7 +987,7 @@ private fun ChatListPreview(
                     IconButton(onClick = { searchQuery = "" }) {
                         Icon(
                             imageVector = HugeIcons.Cancel01,
-                            contentDescription = "Clear",
+                            contentDescription = stringResource(R.string.chat_page_conversation_system_prompt_clear),
                             modifier = Modifier.size(20.dp)
                         )
                     }

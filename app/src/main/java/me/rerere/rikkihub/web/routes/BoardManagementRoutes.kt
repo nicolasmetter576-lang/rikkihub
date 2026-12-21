@@ -107,16 +107,6 @@ private data class LibraryRequest(
 )
 
 @Serializable
-private data class NewChatDraft(
-    val expectedAssistantId: String,
-    val folderId: String? = null,
-    val initialTitle: String? = null,
-    val modeInjectionIds: List<String>? = null,
-    val lorebookIds: List<String>? = null,
-    val diceIds: List<String>? = null,
-)
-
-@Serializable
 private data class MaintenanceModel(val id: String, val name: String, val tools: Boolean)
 
 @Serializable
@@ -507,13 +497,7 @@ internal fun Route.boardHomeRoutes(
         val id = Uuid.random()
         chat.addConversationReference(id)
         try {
-            chat.prepareChat(id, preferredAssistantId = assistant)
-            if (chat.getConversationIfLoaded(id)?.assistantId != assistant) sourceChangedConflict()
-            if (folder != null) chat.updateDraftConversationFolder(id, folder)
-            applyInitialConversationInjections(
-                chat, settingsStore, id, draft.modeInjectionIds, draft.lorebookIds, draft.diceIds,
-            )
-            draft.initialTitle?.trim()?.takeIf { it.isNotEmpty() }?.let { chat.updateDraftConversationTitle(id, it) }
+            draft.prepare(chat, settingsStore, id, assistant, folder, ::sourceChangedConflict)
             val source = access.read(id)
             if (source.conversation.folderId != folder || settingsStore.settingsFlow.value.assistantId != assistant) {
                 sourceChangedConflict()

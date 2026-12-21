@@ -155,7 +155,7 @@ internal class FreehandBashExecutor private constructor(
             ModelAbility.TOOL !in model.abilities -> "本轮模型不支持工具调用。"
             else -> "当前会话未提供命令。"
         }
-        return reason + "可以直接处理收到的资料，按本轮可用工具协作。"
+        return reason + if (tools.isEmpty()) "可以直接处理收到的资料。" else "可以直接处理收到的资料，按本轮可用工具协作。"
     }
 
     private suspend fun verifyAuthorization() {

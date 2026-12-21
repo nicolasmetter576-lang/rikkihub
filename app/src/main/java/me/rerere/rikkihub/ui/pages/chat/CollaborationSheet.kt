@@ -327,15 +327,18 @@ internal fun CollaborationSheet(
                 }
                 Hint(stringResource(when {
                     legacy && enabled -> R.string.collab_preview_legacy
+                    legacy -> R.string.collab_legacy_board
+                    mode == CollaborationMode.SOLO && dispatch?.enabled == false -> R.string.collab_preview_solo_off
                     mode == CollaborationMode.SOLO -> R.string.collab_solo
                     mode == CollaborationMode.FUSION -> R.string.collab_fusion
                     else -> R.string.collab_trine
                 }))
                 when {
-                    dispatch != null -> SubagentSwitches(dispatch, if (legacy) CollaborationMode.SOLO else mode, route == null, editable, ::changeDispatch)
+                    dispatch != null -> SubagentSwitches(dispatch, mode, legacy, route == null, editable && !generating, ::changeDispatch)
                     stateResult == null -> Hint(stringResource(R.string.collab_checking))
                     else -> RepairRow(stringResource(R.string.collab_preview_failed), editable) { refresh++ }
                 }
+                if (generating) Hint(stringResource(R.string.collab_after_reply))
                 if (route?.board != null) {
                     val maintenanceOff = mode != CollaborationMode.FUSION && !route.maintenanceAllowed
                     when {

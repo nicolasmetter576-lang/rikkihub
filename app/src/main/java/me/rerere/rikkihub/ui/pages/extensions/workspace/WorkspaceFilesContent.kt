@@ -539,15 +539,10 @@ fun WorkspaceFilesBrowser(
             onDismiss = { pendingBatchDelete = null },
         ) {
             Column {
-                Text(
-                    buildString {
-                        append("Delete ${pending.paths.size} item(s)")
-                        if (pending.includesDirectories) {
-                            append(", including folders whose contents are removed recursively")
-                        }
-                        append(". This cannot be undone.")
-                    }
-                )
+                Text(stringResource(R.string.workspace_device_files_batch_delete_message, pending.paths.size))
+                if (pending.includesDirectories) {
+                    Text(stringResource(R.string.workspace_device_files_batch_delete_dirs))
+                }
             }
         }
     }
@@ -860,7 +855,7 @@ private fun WorkspaceSelectionBar(
                 onClick = onExportSelection,
                 enabled = selectedCount > 0 && !transferring,
             ) {
-                Text("Export ZIP")
+                Text(stringResource(R.string.workspace_device_files_export_zip))
             }
             IconButton(
                 onClick = onDeleteSelection,
@@ -1006,7 +1001,7 @@ private fun WorkspaceFileCard(
                 if (selectionMode) this.selected = selected
             }
             .combinedClickable(
-                onLongClickLabel = "Select",
+                onLongClickLabel = stringResource(R.string.workspace_device_files_select),
                 onLongClick = { onToggleSelect() },
                 onClick = {
                     // In selection mode taps only toggle the checkbox state and
@@ -1076,7 +1071,7 @@ private fun WorkspaceFileCard(
                         onDismissRequest = { menuExpanded = false },
                     ) {
                         DropdownMenuItem(
-                            text = { Text("Select") },
+                            text = { Text(stringResource(R.string.workspace_device_files_select)) },
                             leadingIcon = {
                                 Icon(
                                     imageVector = HugeIcons.CheckmarkSquare02,
@@ -1123,7 +1118,7 @@ private fun WorkspaceFileCard(
                             // Let users export a whole folder directly without
                             // first entering selection mode.
                             DropdownMenuItem(
-                                text = { Text("Export ZIP") },
+                                text = { Text(stringResource(R.string.workspace_device_files_export_zip)) },
                                 leadingIcon = {
                                     Icon(
                                         imageVector = HugeIcons.FolderZip,

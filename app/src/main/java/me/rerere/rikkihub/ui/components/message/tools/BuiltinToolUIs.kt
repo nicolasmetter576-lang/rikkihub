@@ -431,16 +431,13 @@ object UseSkillToolUI : ToolUIRenderer {
         val skillName = if (name == SkillManager.CONFIGURATION) stringResource(R.string.creator_skill_title)
             else name.removePrefix("user:")
         val path = context.arguments.getStringContent("path")
-        return if (path != null) "Skill: $skillName / $path" else "Skill: $skillName"
+        val label = stringResource(R.string.skills_page_title)
+        return if (path != null) "$label · $skillName / $path" else "$label · $skillName"
     }
 }
 
 internal class ConfigurationRequestToolUI(override val toolName: String) : ToolUIRenderer {
     override val rendersOwnPendingActions = true
-
-    @Composable
-    override fun title(context: ToolUIContext): String =
-        if (context.tool.isPending) stringResource(R.string.creator_skill_title) else super.title(context)
 
     override fun hasSummary(context: ToolUIContext) = context.tool.isPending
 

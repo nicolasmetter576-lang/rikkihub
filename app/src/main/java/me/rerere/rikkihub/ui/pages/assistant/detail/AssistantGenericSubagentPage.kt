@@ -95,13 +95,8 @@ fun AssistantGenericSubagentPage(id: String) {
                 scope.launch { load(SubagentEdit(current.revision, "defaults", defaults = next)) }
             }
             CardGroup {
-                switchItem(
-                    checked = current.generic,
-                    enabled = editable,
-                    onCheckedChange = { scope.launch { load(SubagentEdit(current.revision, "generic", it)) } },
-                ) { Text(stringResource(R.string.assistant_page_enabled)) }
                 formItem {
-                    SubagentModelRow(stringResource(R.string.workspace_detail_subagent_model), defaults.modelId, editable, false, defaults.cliEffort) { id, effort ->
+                    SubagentModelRow(stringResource(R.string.dispatch_generic_model), defaults.modelId, editable, false, defaults.cliEffort) { id, effort ->
                         update(defaults.copy(modelId = id, cliEffort = effort))
                     }
                 }

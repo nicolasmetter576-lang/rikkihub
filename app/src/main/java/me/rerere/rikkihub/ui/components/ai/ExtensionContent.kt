@@ -298,7 +298,7 @@ fun QuickMessagesContent(
         verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
         items(quickMessages, key = { it.id }, contentType = { "quickMessage" }) { quickMessage ->
-            val title = quickMessage.title.ifBlank { stringResource(R.string.extension_content_unnamed) }
+            val title = quickMessage.title.ifBlank { stringResource(R.string.quick_messages_page_untitled) }
             CompactListItem(
                 headlineContent = {
                     Text(title)

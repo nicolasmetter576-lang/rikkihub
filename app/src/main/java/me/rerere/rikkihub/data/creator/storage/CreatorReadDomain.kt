@@ -43,7 +43,8 @@ import me.rerere.rikkihub.data.model.resolveCollaboration
 import me.rerere.rikkihub.data.model.CollaborationMode
 import me.rerere.rikkihub.data.model.SubagentPolicy
 import me.rerere.rikkihub.data.model.specialistDispatch
-import me.rerere.rikkihub.data.model.allowsGenericSubagent
+import me.rerere.rikkihub.data.model.genericSubagentPreference
+import me.rerere.rikkihub.data.model.newChatGenericSubagentEnabled
 import me.rerere.rikkihub.data.repository.BoardRepository
 import me.rerere.rikkihub.data.repository.decodeSettings
 import me.rerere.rikkihub.data.management.adapters.NativeCollections
@@ -482,7 +483,8 @@ class CreatorReadDomain(
             val actual = format.encodeToJsonElement(CollaborationConfig.serializer(), effective).jsonObject
             put("effectiveCollaboration", JsonObject(actual - setOf("mainAware", "activeWake", "autoWake", "peerMessaging", "overrideFields")))
             put("subagentsEnabled", JsonPrimitive(scope.specialistDispatch(owner)))
-            put("genericSubagentEnabled", JsonPrimitive(scope.allowsGenericSubagent(owner)))
+            val generic = if (id == null) owner.newChatGenericSubagentEnabled() else scope.genericSubagentPreference(owner)
+            put("genericSubagentEnabled", JsonPrimitive(generic))
         }
     }
 

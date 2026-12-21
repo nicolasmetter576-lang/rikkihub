@@ -15,8 +15,8 @@
     <string name="review_queued">已选意见会随你的下一条消息发出。</string>
     <string name="review_keep_draft">修订会新增一个回复分支，随时可切回原稿。</string>
     <string name="review_history">这是旧版报告，只能修订当前最后一条回复。</string>
-    <string name="review_private">当前未向主会话开放协作消息。</string>
-    <string name="review_busy">请等主会话回复结束。</string>
+    <string name="review_private">当前未向主对话开放协作消息。</string>
+    <string name="review_busy">请等主对话回复结束。</string>
     <string name="review_unavailable">暂时无法应用，请检查最新回复、接收者和待处理任务。</string>
     <string name="review_running">%1$s 正在巡检</string>
     <string name="review_waiting">排队 %1$d</string>
@@ -28,7 +28,7 @@
     <string name="review_api_limit">仅本次内容就约需 %1$d 个词元，当前模型可用约 %2$d 个。请拆分资料或切换模型。</string>
     <string name="review_continue_request">请查看上轮未完成的任务，先核对已经保存的改动，再继续处理剩余部分。不要重复已完成的操作。请在这里回复。</string>
     <string name="review_incomplete">未完成</string>
-    <string name="review_incomplete_hint">未完成的任务不会用于修订或转交主会话。详情见运行日志。</string>
+    <string name="review_incomplete_hint">未完成的任务不会用于修订或转交主对话。详情见运行日志。</string>
     <string name="review_wrong_target">角色、看板或分支已变化。这份报告仅供查看。</string>
     <string name="review_auto_summaries">生成报告时，待发空间只够放下所有建议和严重问题的摘要。</string>
     <string name="review_auto_full">生成报告时待发空间不足，未将意见排入下轮。</string>

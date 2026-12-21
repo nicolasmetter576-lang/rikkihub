@@ -315,6 +315,7 @@ import me.rerere.rikkihub.data.board.CompanionRoute
 import me.rerere.rikkihub.data.model.CollaborationConfig
 import me.rerere.rikkihub.data.model.mergeCollaborationEdit
 import me.rerere.rikkihub.data.model.SubagentPolicy
+import me.rerere.rikkihub.data.model.newChatGenericSubagentEnabled
 import me.rerere.rikkihub.data.model.specialistDispatch
 import me.rerere.rikkihub.data.model.allowsGenericSubagent
 import me.rerere.rikkihub.data.model.companionVisible
@@ -474,6 +475,7 @@ internal fun createForkConversation(
     characterId = source.characterId.takeIf { HELPER_KEY in source.tavernMetadata },
     tavernMetadata = source.forkScriptMetadata(messageNodes),
     collaborationOverride = source.collaborationOverride,
+    subagents = source.subagents,
     // Freehand 保留原工作区身份，目标不再适用时暂停发送。
     cliSession = if (remoteWorkspace && source.cliSession?.isFreehandAgy != true) null else source.cliSession?.reset(),
 )
@@ -498,6 +500,7 @@ internal fun createCompressedConversation(
     characterId = source.characterId,
     compression = source.compression,
     collaborationOverride = source.collaborationOverride,
+    subagents = source.subagents,
     cliSession = source.cliSession?.takeIf { it.isFreehandAgy }?.reset(),
 )
 
@@ -1830,6 +1833,7 @@ class ChatService(
                 val sharedCliAvailable = assistant.workspaceId == null &&
                     workspaceRepository.resolveSharedCliWorkspaceId(settings.sharedCliWorkspaceId) != null
                 val blank = Conversation.ofId(session.id, assistantId = assistant.id, newConversation = true).copy(
+                    subagents = SubagentPolicy(genericToolEnabled = assistant.newChatGenericSubagentEnabled()),
                     cliSession = resolveInitialCliSession(
                         hasCharacter = character != null,
                         override = override,
@@ -1942,7 +1946,7 @@ class ChatService(
         withConversationSession(id) { session ->
             session.initialize {
                 Conversation.ofId(id, assistantId = assistant.id, newConversation = true)
-                    .copy(cliSession = null)
+                    .copy(subagents = SubagentPolicy(genericToolEnabled = assistant.newChatGenericSubagentEnabled()))
                     .updateCurrentMessages(assistant.presetMessages)
             }
             synchronized(session) {
@@ -6590,7 +6594,8 @@ class ChatService(
                         isProjectionCurrent = {
                             dispatchCurrent() && preparedAgy.isProjectionCurrent?.invoke() != false &&
                                 ContextJournal.policy(conversationId).disabledTools == policy.disabledTools &&
-                                settingsStore.settingsFlow.value.getAssistantById(assistant.id)?.let(policy::assistant) == assistant
+                                settingsStore.settingsFlow.value.getAssistantById(assistant.id)?.let(policy::assistant)
+                                    ?.copy(defaultGenericSubagentEnabled = assistant.defaultGenericSubagentEnabled) == assistant
                         },
                         nativeDispatchAllowed = {
                             allowNativeSubagents && "invoke_subagent" in baseBuiltinTools &&
@@ -10790,13 +10795,19 @@ class ChatService(
         val route = subagentRoute(assistantId, conversationId)
         val (_, next) = chatToolFactory.specialists.subagentState(route, conversationId == null, edit)
         if (conversationId == null) {
-            if (next != route.assistant.subagents) settingsStore.mutate { latest ->
-                if (latest.getAssistantById(assistantId) != route.assistant) {
-                    throw MutationConflictException("Assistant permissions changed")
+            val updated = if (edit.action == "generic") {
+                route.assistant.copy(defaultGenericSubagentEnabled = edit.value)
+            } else route.assistant.copy(subagents = next)
+            if (updated != route.assistant) {
+                settingsStore.mutate { latest ->
+                    if (latest.getAssistantById(assistantId) != route.assistant) {
+                        throw MutationConflictException("Assistant permissions changed")
+                    }
+                    latest.copy(assistants = latest.assistants.map { if (it.id == assistantId) updated else it })
                 }
-                latest.copy(assistants = latest.assistants.map {
-                    if (it.id == assistantId) it.copy(subagents = next) else it
-                })
+                if (next != route.assistant.subagents) {
+                    specialistApprovals.recheckDispatch(assistantId, null, next)
+                }
             }
         } else if (next != route.conversation.subagents) {
             withConversationSession(conversationId) { session ->
@@ -10814,6 +10825,7 @@ class ChatService(
                     session.updateCollaboration(
                         expected, expected.collaborationOverride, conversationRepo::updateCollaboration, next,
                     )
+                    specialistApprovals.recheckDispatch(assistantId, conversationId, next)
                 }
                 revalidateCacheWarm(conversationId)
                 scheduleWorkspacePendingRepair(conversationId, "subagent settings changed")
@@ -11278,8 +11290,11 @@ class ChatService(
                 require(hostIds.conversationId == conversationId.toString())
                 if (conversationRepo.currentVersion(conversationId) != null)
                     throw MutationConflictException("conversation $conversationId already exists")
+                val owner = requireNotNull(settings.getAssistantById(Uuid.parse(command.assistantId)))
                 val created = ConversationCommandApplier.create(command, hostIds,
-                    context(Uuid.parse(command.assistantId), command.folderId))
+                    context(owner.id, command.folderId)).copy(
+                    subagents = SubagentPolicy(genericToolEnabled = owner.newChatGenericSubagentEnabled()),
+                )
                 registry.requireOrdinaryAssistantId(created.assistantId)
                 withConversationSession(conversationId) { session ->
                     session.withPersistence {

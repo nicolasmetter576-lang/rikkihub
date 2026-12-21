@@ -166,7 +166,7 @@ fun ColumnScope.ChatMessageActionButtons(
             if (onTranslate != null) {
                 GlyphIcon(
                     icon = Glyphs.Translate,
-                    contentDescription = stringResource(R.string.translate),
+                    contentDescription = stringResource(R.string.chat_translate_message),
                     modifier = Modifier
                         .clip(CircleShape)
                         .clickable(

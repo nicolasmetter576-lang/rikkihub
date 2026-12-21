@@ -18,7 +18,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.model.MessageNode
 import me.rerere.rikkihub.ui.theme.LocalReadingColors
 
@@ -38,7 +40,7 @@ fun ChatMessageBranchSelector(
 
             GlyphIcon(
                 icon = Glyphs.Previous,
-                contentDescription = "Prev",
+                contentDescription = stringResource(R.string.media_creation_page_previous_version),
                 modifier = Modifier
                     .clip(CircleShape)
                     .alpha(if (node.selectIndex == 0) 0.5f else 1f)
@@ -68,7 +70,7 @@ fun ChatMessageBranchSelector(
 
             GlyphIcon(
                 icon = Glyphs.Next,
-                contentDescription = "Next",
+                contentDescription = stringResource(R.string.media_creation_page_next_version),
                 modifier = Modifier
                     .clip(CircleShape)
                     .alpha(if (node.selectIndex == node.messages.lastIndex) 0.5f else 1f)

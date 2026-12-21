@@ -120,6 +120,7 @@ import me.rerere.ai.ui.UIMessagePart
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Cancel01
 import me.rerere.rikkihub.R
+import me.rerere.rikkihub.ui.components.ai.assistantNameFallback
 import me.rerere.rikkihub.ui.components.message.LocalActiveCharacter
 import me.rerere.rikkihub.ui.components.message.LocalTavernViewEnabled
 import me.rerere.rikkihub.data.ai.tavern.linkedTavernSources
@@ -3181,7 +3182,7 @@ private fun TopBar(
                     onClick = onOpenDrawer,
                     modifier = Modifier.size(40.dp).testTag("chat_drawer_button"),
                 ) {
-                    TitleGlyph(Glyphs.Menu, "Messages")
+                    TitleGlyph(Glyphs.Menu, stringResource(R.string.menu))
                 }
             }
         },
@@ -3217,7 +3218,7 @@ private fun TopBar(
                     val cliAgent = remember(cliAgentId, settings.customCliAgents) {
                         cliAgentId?.let { CliAgent.find(settings, it) }
                     }
-                    val chatTitle = title.ifBlank { stringResource(R.string.chat_page_new_chat) }
+                    val chatTitle = title.ifBlank { stringResource(R.string.favorite_page_untitled_conversation) }
                     Text(
                         text = if (freehandLocation != null && cliAgent != null) "${cliAgent.name} · $chatTitle" else chatTitle,
                         maxLines = 1,
@@ -3235,7 +3236,7 @@ private fun TopBar(
                         )
                     } else if (cliAgent != null) {
                         Text(
-                            text = "${assistant.name.ifBlank { stringResource(R.string.assistant_page_default_assistant) }} / ${cliAgent.name} CLI" +
+                            text = "${assistant.name.ifBlank { stringResource(assistantNameFallback(assistant.id)) }} / ${cliAgent.name} CLI" +
                                 cliModelName?.let { " · $it" }.orEmpty(),
                             overflow = TextOverflow.Ellipsis,
                             maxLines = 1,
@@ -3245,7 +3246,7 @@ private fun TopBar(
                     } else if (model != null && provider != null) {
                         Text(
                             text = (character?.let { "${it.name} · " } ?: "") +
-                                "${assistant.name.ifBlank { stringResource(R.string.assistant_page_default_assistant) }} / ${model.displayName} (${provider.name})",
+                                "${assistant.name.ifBlank { stringResource(assistantNameFallback(assistant.id)) }} / ${model.displayName} (${provider.name})",
                             overflow = TextOverflow.Ellipsis,
                             maxLines = 1,
                             color = LocalContentColor.current.copy(0.65f),
@@ -3293,7 +3294,8 @@ private fun TopBar(
                     onClickMenu()
                 }
             ) {
-                if (previewMode) Icon(HugeIcons.Cancel01, "Chat Options") else GlyphIcon(Glyphs.Options, "Chat Options")
+                if (previewMode) Icon(HugeIcons.Cancel01, stringResource(R.string.chat_page_close_message_overview))
+                else GlyphIcon(Glyphs.Options)
             }
 
             IconButton(
@@ -3302,7 +3304,7 @@ private fun TopBar(
                     onNewChat()
                 }
             ) {
-                GlyphIcon(Glyphs.NewChat, "New Message")
+                GlyphIcon(Glyphs.NewChat, stringResource(R.string.chat_page_new_chat))
             }
         },
         expandedHeight = 50.dp,

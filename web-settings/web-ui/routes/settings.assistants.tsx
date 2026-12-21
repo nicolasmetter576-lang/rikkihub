@@ -358,7 +358,7 @@ export default function SettingsAssistantsPage() {
                 }
               }}
             >
-              {tv(receipt.enabled ? "scripts.off" : "scripts.enable")}
+              {tv(receipt.enabled ? "scripts.off" : "scripts.on")}
             </Button>
           )}
           <Button size="sm" variant="ghost" onClick={() => setReceipt(() => undefined)}>
@@ -399,7 +399,7 @@ export default function SettingsAssistantsPage() {
             <SettingsListCard
               key={assistant.id}
               href={`/settings/assistants/${assistant.id}`}
-              title={getAssistantDisplayName(assistant.name)}
+              title={getAssistantDisplayName(assistant)}
               description={promptPreviewText(assistant.promptPreset).trim() || undefined}
               badges={
                 <>

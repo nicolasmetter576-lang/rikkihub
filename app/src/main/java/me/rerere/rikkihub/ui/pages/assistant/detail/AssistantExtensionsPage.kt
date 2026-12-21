@@ -137,7 +137,7 @@ fun AssistantExtensionsPage(id: String) {
                         if (settings.lorebooks.isEmpty()) {
                             ExtensionEmptyState(
                                 message = stringResource(R.string.assistant_extensions_page_empty_lorebooks),
-                                buttonText = stringResource(R.string.assistant_extensions_page_goto_prompts),
+                                buttonText = stringResource(R.string.assistant_manage_lorebooks),
                                 onAction = { navController.navigate(Screen.Prompts(tab = 1)) },
                             )
                         } else {
@@ -156,7 +156,7 @@ fun AssistantExtensionsPage(id: String) {
                                     onClick = { navController.navigate(Screen.Prompts(tab = 1)) },
                                     modifier = Modifier.fillMaxWidth(),
                                 ) {
-                                    Text(stringResource(R.string.assistant_extensions_page_goto_prompts))
+                                    Text(stringResource(R.string.assistant_manage_lorebooks))
                                 }
                             }
                         }
@@ -166,7 +166,7 @@ fun AssistantExtensionsPage(id: String) {
                         if (settings.dice.isEmpty()) {
                             ExtensionEmptyState(
                                 message = stringResource(R.string.extension_selector_dice_empty),
-                                buttonText = stringResource(R.string.assistant_extensions_page_goto_prompts),
+                                buttonText = stringResource(R.string.assistant_manage_dice),
                                 onAction = { navController.navigate(Screen.Prompts(tab = 2)) },
                             )
                         } else {
@@ -184,7 +184,7 @@ fun AssistantExtensionsPage(id: String) {
                                     onClick = { navController.navigate(Screen.Prompts(tab = 2)) },
                                     modifier = Modifier.fillMaxWidth(),
                                 ) {
-                                    Text(stringResource(R.string.assistant_extensions_page_goto_prompts))
+                                    Text(stringResource(R.string.assistant_manage_dice))
                                 }
                             }
                         }
@@ -194,7 +194,7 @@ fun AssistantExtensionsPage(id: String) {
                         if (skills.isEmpty()) {
                             ExtensionEmptyState(
                                 message = stringResource(R.string.assistant_extensions_page_empty_skills),
-                                buttonText = stringResource(R.string.assistant_extensions_page_goto_extensions),
+                                buttonText = stringResource(R.string.extension_selector_go_to_skills),
                                 onAction = { navController.navigate(Screen.Skills) },
                             )
                         } else {
@@ -208,7 +208,7 @@ fun AssistantExtensionsPage(id: String) {
                                     onClick = { navController.navigate(Screen.Skills) },
                                     modifier = Modifier.fillMaxWidth(),
                                 ) {
-                                    Text(stringResource(R.string.assistant_extensions_page_goto_extensions))
+                                    Text(stringResource(R.string.extension_selector_go_to_skills))
                                 }
                             }
                         }

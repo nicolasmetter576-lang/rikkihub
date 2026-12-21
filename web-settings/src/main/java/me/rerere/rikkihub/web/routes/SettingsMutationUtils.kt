@@ -128,7 +128,8 @@ internal fun parseAssistantUpdate(
     val localTools = parseLocalToolsField(rawBody)
     val incoming = try {
         // Collaboration and file grants have their own versioned editors.
-        JsonInstant.decodeFromJsonElement(Assistant.serializer(), JsonObject(rawBody - "collaboration" - "subagents"))
+        JsonInstant.decodeFromJsonElement(Assistant.serializer(),
+            JsonObject(rawBody - "collaboration" - "subagents" - "defaultGenericSubagentEnabled"))
     } catch (e: IllegalArgumentException) {
         throw BadRequestException("Invalid assistant payload")
     }

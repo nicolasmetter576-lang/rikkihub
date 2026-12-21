@@ -1,15 +1,15 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="specialist_all">全部</string>
-    <string name="specialist_search">搜索名称、标识或用途</string>
+    <string name="specialist_search">搜索专家名称、标识或用途</string>
     <string name="specialist_new">新建专家</string>
     <string name="specialist_missing">缺少内置专家 %1$s。补齐只会添加缺项，不会覆盖已有内容或关联工作区。</string>
-    <string name="specialist_conflicts">以下标识已占用，将跳过 %1$s</string>
+    <string name="specialist_conflicts">以下专家标识已被占用，将跳过 %1$s</string>
     <string name="specialist_restore">补齐内置专家</string>
     <string name="specialist_no_matches">没有匹配的专家</string>
     <string name="specialist_enabled">启用 %1$s</string>
-    <string name="specialist_system">系统看板职责</string>
-    <string name="specialist_edit">编辑</string>
+    <string name="specialist_system">看板维护专家</string>
+    <string name="specialist_edit">编辑专家</string>
     <string name="specialist_more">更多</string>
     <string name="specialist_unlinked">尚未关联工作区。可处理传入的文字，需要文件的任务请先关联工作区。</string>
     <string name="specialist_group">分类</string>
@@ -26,9 +26,9 @@
     <string name="specialist_memory_write">修改记忆</string>
     <string name="specialist_board">看板</string>
     <string name="specialist_external">联网与外部工具</string>
-    <string name="specialist_text_only">仅处理文字</string>
+    <string name="specialist_text_only">纯文字任务</string>
     <string name="specialist_legacy">沿用原工作区权限</string>
-    <string name="specialist_system_notice">系统看板专家的权限固定，可调整模型、提示词和启用状态。克隆后成为自定义专家，不继承系统权限。</string>
+    <string name="specialist_system_notice">看板维护专家的权限固定，可调整模型、提示词和启用状态。复制后成为自定义专家，不继承系统权限。</string>
     <string name="specialist_command_warning">需要工作区读写权限。命令可以修改或删除文件。</string>
     <string name="specialist_memory_warning">可修改或删除助手记忆或全局记忆。Antigravity 在询问模式下逐次请求批准。</string>
     <string name="specialist_board_warning">普通专家获此权限后，只能使用已绑定且未锁定的看板。Fusion 的专属助手兼管已绑定的看板，锁定后无法修改。</string>
@@ -43,13 +43,13 @@
     <string name="external_original">原选择</string>
     <string name="external_restore">恢复原选择</string>
     <string name="specialist_external_warning">按接收者选择。服务启用且助手已授权时才会提供，修改立即保存。</string>
-    <string name="specialist_codemode">此工作区仅允许 Codemode，受控后台工具不可用。</string>
+    <string name="specialist_codemode">此工作区仅允许脚本编排，受控后台工具不可用。</string>
     <string name="specialist_blocked">原工作区工具无法在后台使用，请检查进阶权限和审批。</string>
     <string name="specialist_no_files">后台没有可用的文件工具，请检查工具开关和审批要求。</string>
     <string name="specialist_view">仅查看</string>
     <string name="specialist_available">后台可授权工具：%1$s</string>
     <string name="specialist_book_guard">作品模式下，后台专家不能执行命令，以保护定稿锁和逐处审阅。</string>
-    <string name="specialist_text_model">此模型仅适用于无需工具的文字任务。</string>
+    <string name="specialist_text_model">此模型仅适用于无需工具的纯文字任务。</string>
     <string name="specialist_advanced">生成参数与步数上限</string>
     <string name="specialist_collapse">收起生成设置</string>
     <string name="specialist_timeout">已超时</string>
@@ -68,10 +68,10 @@
     <string name="specialist_preview_sync">可等待当轮答复，也可交给后台处理</string>
     <string name="specialist_context_on">可附带上下文摘录</string>
     <string name="specialist_context_off">不接收额外上下文</string>
-    <string name="specialist_preview_off">主会话本轮没有可直接调用的专家</string>
-    <string name="specialist_preview_no_request">主会话本轮未开放求助</string>
+    <string name="specialist_preview_off">主对话本轮没有可直接调用的专家</string>
+    <string name="specialist_preview_no_request">主对话本轮未开放求助</string>
     <string name="specialist_memory_review">审阅（%1$d）</string>
-    <string name="specialist_memory_current">当前助手记忆</string>
+    <string name="specialist_memory_current">独立记忆</string>
     <string name="specialist_memory_global">全局记忆</string>
     <string name="specialist_memory_shared">此变更会影响所有使用全局记忆的助手。</string>
     <string name="specialist_memory_create">新增</string>

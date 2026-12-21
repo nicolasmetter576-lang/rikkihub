@@ -50,6 +50,7 @@ import me.rerere.hugeicons.stroke.Cancel01
 import me.rerere.hugeicons.stroke.Delete01
 import me.rerere.hugeicons.stroke.Edit01
 import me.rerere.rikkihub.R
+import me.rerere.rikkihub.ui.components.ai.assistantNameFallback
 import me.rerere.rikkihub.data.datastore.getAssistantById
 import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.ui.components.nav.BackButton
@@ -99,7 +100,7 @@ private fun QuickMessageLibrary(
     val settings = vm.settings.collectAsStateWithLifecycle().value
     val ownerId = assistant?.id
     val current = ownerId?.let { settings.getAssistantById(it) }
-    val ownerName = current?.name?.ifBlank { stringResource(R.string.assistant_page_default_assistant) }
+    val ownerName = current?.name?.ifBlank { stringResource(assistantNameFallback(ownerId)) }
     val scope = rememberCoroutineScope()
     val scroll = rememberLazyListState()
     var editing by rememberSaveable(ownerId, stateSaver = targetSaver) {

@@ -151,8 +151,8 @@
     <string name="work_contact_answered">Answered</string>
     <string name="work_contact_raw">View original call and receipt</string>
     <string name="work_hold_notice">Some steps still need review</string>
-    <string name="work_resume_main">Continue in the main chat with this result (new task)</string>
-    <string name="work_resume_request">Send the original request and progress to the main chat (new task)</string>
+    <string name="work_resume_main">Continue in the main conversation with this result (new task)</string>
+    <string name="work_resume_request">Send the original request and progress to the main conversation (new task)</string>
     <string name="work_receipt_pending">%2$s has not confirmed receiving the result from %1$s.</string>
     <string name="work_processing_pending">%2$s received the result from %1$s. Processing is unconfirmed.</string>
     <string name="work_details_copy">Technical details</string>

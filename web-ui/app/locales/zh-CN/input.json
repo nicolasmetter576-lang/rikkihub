@@ -22,12 +22,12 @@
     "deleteTitle": "删除「{{name}}」？",
     "editShared": "修改会同步到所有启用这条消息的助手，包括 {{names}}。",
     "deleteShared": "将从快捷消息库中删除，同时解除以下助手的绑定。{{names}}",
-    "unused": "这条消息保存在共享库中，目前没有助手启用。",
+    "unused": "这条消息保存在快捷消息库中，目前没有助手启用。",
     "changed": "这条消息已被其他操作修改或删除。请取消并重新选择。"
   },
   "injection": {
     "title": "扩展",
-    "description": "为当前助手启用 Skills、提示词库、世界书和骰子",
+    "description": "为当前助手启用技能、提示词库、世界书和骰子",
     "update_failed": "更新扩展设置失败",
     "tab_mode": "提示词库",
     "tab_lorebook": "世界书",
@@ -40,11 +40,11 @@
     "dice_position_USER_BOTTOM": "用户消息尾部",
     "unnamed_mode": "未命名条目",
     "unnamed_lorebook": "未命名世界书",
-    "disabled": "已禁用",
+    "disabled": "已停用",
     "empty_mode": "提示词库是空的",
     "empty_lorebook": "暂无世界书",
-    "tab_skills": "Skills",
-    "empty_skills": "暂无 Skills",
+    "tab_skills": "技能",
+    "empty_skills": "暂无技能",
     "skills_update_failed": "技能更新失败",
     "go_manage": "去管理",
     "place_before_system": "提示词之前",
@@ -52,53 +52,53 @@
     "place_before_history": "聊天之前",
     "place_in_chat": "聊天内 · 深度 {{depth}}",
     "entries_count": "{{count}} 条",
-    "cli_mode_plain_text_hint": "CLI 会话中仅以纯文本拼接生效。"
+    "cli_mode_plain_text_hint": "CLI 对话中仅以纯文本拼接生效。"
   },
   "reasoning": {
-    "title": "推理",
-    "description": "配置当前助手的推理强度和预算",
+    "title": "思考强度",
+    "description": "设置当前助手的思考强度和思考预算",
     "faster": "更快",
     "smarter": "更智能",
-    "update_failed": "更新推理预算失败",
-    "custom_budget": "自定义推理预算",
-    "custom_budget_placeholder": "输入预算 token 数",
+    "update_failed": "更新思考预算失败",
+    "custom_budget": "自定义思考预算",
+    "custom_budget_placeholder": "输入预算 Token 数",
     "invalid_integer": "请输入有效的整数",
     "apply": "应用",
     "examples": "示例：0（关闭）、-1（自动）、1024、16000、32000",
     "presets": {
       "off": {
         "label": "关闭",
-        "description": "关闭推理功能，模型将直接回答问题。"
+        "description": "关闭思考，模型将直接回答问题。"
       },
       "auto": {
         "label": "自动",
-        "description": "让模型自动决定推理级别。"
+        "description": "由模型自动决定思考强度。"
       },
       "low": {
-        "label": "轻度推理",
-        "description": "模型将使用少量推理来回答问题。"
+        "label": "低",
+        "description": "模型会稍作思考再回答。"
       },
       "medium": {
-        "label": "中度推理",
-        "description": "模型将使用更多推理来回答问题。"
+        "label": "中",
+        "description": "模型会花更多时间思考后再回答。"
       },
       "high": {
-        "label": "重度推理",
-        "description": "模型将使用大量推理来回答问题。"
+        "label": "高",
+        "description": "模型会深入思考后再回答。"
       },
       "xhigh": {
         "label": "超高",
-        "description": "模型将使用超高推理强度来回答问题。"
+        "description": "模型会使用超高思考强度回答问题。"
       },
       "max": {
         "label": "最大",
-        "description": "模型将使用最大推理预算来回答问题。"
+        "description": "模型会使用最大思考强度回答问题。"
       }
     }
   },
   "model_list": {
     "ability_tool": "工具",
-    "ability_reasoning": "推理",
+    "ability_reasoning": "思考",
     "select_model": "选择模型",
     "switch_model_failed": "切换模型失败",
     "update_favorites_failed": "更新收藏失败",
@@ -110,41 +110,41 @@
   },
   "search": {
     "default_service_label": "搜索",
-    "update_search_failed": "更新网络搜索失败",
+    "update_search_failed": "更新联网搜索失败",
     "switch_service_failed": "切换搜索服务失败",
-    "update_builtin_failed": "更新内置搜索失败",
-    "title": "网络搜索",
-    "description": "配置联网搜索与搜索服务",
+    "update_builtin_failed": "更新模型内置搜索失败",
+    "title": "联网搜索",
+    "description": "设置联网搜索并选择搜索服务",
     "builtin_title": "模型内置搜索",
-    "builtin_desc": "使用模型原生搜索能力",
-    "web_title": "联网搜索",
+    "builtin_desc": "使用模型自带的联网搜索能力",
+    "web_title": "第三方搜索",
     "status_enabled": "已启用",
     "status_disabled": "已关闭",
     "unknown": "未知",
     "empty": "暂无可用搜索服务",
-    "builtin_notice": "当前已启用模型内置搜索，应用搜索服务设置暂不生效。"
+    "builtin_notice": "已启用模型内置搜索，第三方搜索暂不生效。"
   },
   "chat": {
     "attachment_image": "图片",
     "attachment_video": "视频",
     "attachment_audio": "音频",
     "attachment_file": "附件",
-    "quick_message_default_title": "快捷消息",
+    "quick_message_default_title": "未命名快捷消息",
     "upload_failed": "上传失败",
     "send_failed": "发送失败",
-    "draft_conflict": "消息已发送。新会话中已有草稿，请从会话列表打开查看。",
+    "draft_conflict": "消息已发送。新对话中已有草稿，请从对话列表打开查看。",
     "drop_to_upload": "拖拽文件到这里上传",
-    "editing_tip": "正在编辑消息，发送后会创建新分支",
+    "editing_tip": "正在编辑消息，发送后会新增一个版本。",
     "editing_agy": "编辑正文，保留附件和工具记录",
-    "editing_local": "仅改本地聊天，不连接原设备",
+    "editing_local": "仅修改本地对话，不连接原设备。",
     "cancel_edit": "取消编辑",
     "delete_attachment_failed": "删除附件失败",
     "remove_attachment": "移除附件 {{name}}",
     "upload_image": "上传图片",
     "file_manager": "文件管理器",
-    "upload_document": "上传文档",
-    "export_conversation": "导出会话为 Markdown",
-    "export_conversation_with_reasoning": "导出会话为 Markdown（含推理过程）",
+    "upload_document": "上传文件",
+    "export_conversation": "导出对话为 Markdown",
+    "export_conversation_with_reasoning": "导出对话为 Markdown（含思考过程）",
     "unsupported_file_skipped": "{{count}} 个文件因格式不支持已被跳过",
     "unreadable_file_skipped": "无法识别 {{files}}，已跳过。请检查文件后重试。",
     "legacy_office_unsupported": "不支持 {{files}} 的文件格式，已跳过。",
@@ -153,7 +153,7 @@
     "legacy_word_hint": "若无法提取 {{files}} 的正文，可另存为 DOCX 或 TXT，或交给能访问原件的工作区处理。",
     "legacy_excel_hint": "若无法提取 {{files}} 的表格内容，可另存为 XLSX 或 CSV，或交给能访问原件的工作区处理。",
     "placeholder_ready": "输入消息...",
-    "placeholder_not_ready": "请先选择会话",
+    "placeholder_not_ready": "请先选择对话",
     "send_hint_enter": "按 Enter 发送，Shift + Enter 换行",
     "send_hint_newline": "按 Shift + Enter 发送，Enter 换行",
     "send_more_options": "更多发送方式",
@@ -182,7 +182,7 @@
     "quick_config_failed": "保存失败",
     "cli_app": "应用",
     "cli_create_first": "请先打开顶栏的 CLI 面板，点「创建并配置」，再使用这条命令。",
-    "cli_draft_kept": "新会话已创建，原稿仍留在原处。可从会话列表打开新会话。",
+    "cli_draft_kept": "已新建对话，草稿仍留在原处。可从对话列表打开新对话。",
     "cli_checking": "正在确认新对话的 CLI 设置…",
     "cli_check_failed": "无法确认新对话使用的 CLI。原稿已保留。",
     "cli_send_changed": "另一端已切换，草稿已保留。请核对回答方式后再发送。",
@@ -193,8 +193,8 @@
     "cli_remove_files": "请先移除附件。要压缩后继续，请在 /compact 后写明任务。",
     "cli_sync": "尚未确认当前会话能否压缩。请刷新 CLI 面板。",
     "cli_upload_only": "后续任务只能使用已上传的附件。请重新上传。",
-    "cli_native": "agy 原生压缩仅作用于当前会话",
-    "cli_summary": "RikkiHub 使用当前 agy 模型生成摘要，消耗模型额度，可撤销。",
+    "cli_native": "Antigravity 原生压缩仅作用于当前 CLI 会话。",
+    "cli_summary": "RikkiHub 使用当前 Antigravity 模型生成摘要，消耗模型额度，可撤销。",
     "cli_continue": "摘要后继续",
     "cli_text": "发送原文",
     "cli_context_hint": "命令前若有附加上下文，代理可能只按文字处理。",
@@ -203,9 +203,9 @@
     "cli_command_unsupported": "Web 端暂不支持此 / CLI 控制指令，请在 App 端使用。",
     "cli_shell_busy": "CLI 正在生成中，请等待完成后再执行 ! 命令。",
     "cli_restarted": "CLI 会话已重启",
-    "running": "正在运行，可随时停止本轮",
-    "stopping": "正在停止本轮…",
-    "stop_turn": "停止本轮",
+    "running": "正在生成，可随时停止。",
+    "stopping": "正在停止生成…",
+    "stop_turn": "停止生成",
     "stop_failed": "未能确认停止，请检查当前任务。"
   },
   "workspace_completion": {
@@ -216,7 +216,7 @@
   },
   "workspace": {
     "title": "工作区",
-    "hint": "绑定在当前助手上，该助手的所有会话都会用这个工作区。",
+    "hint": "绑定当前助手后，该助手的所有对话都会使用此工作区。",
     "none": "不绑定",
     "bound_to": "工作区：{{name}}",
     "loading": "正在加载工作区…",

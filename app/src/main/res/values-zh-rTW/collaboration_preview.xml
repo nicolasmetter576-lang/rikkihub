@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="collab_preview_legacy">目前總管只維護看板。需要其他專家時，點下方的「啟用 Trine 協作」，選好專家範圍後確認啟用。</string>
-    <string name="collab_preview_solo_off">主對話已關閉專家呼叫和看板請求。可在下方重新開啟。</string>
+    <string name="collab_preview_solo_off">主對話獨立完成，不派發任務。</string>
     <string name="collab_preview_board_off">看板維護專家已停用。請在專家庫重新啟用。</string>
     <string name="collab_preview_board_only">看板維護專家僅用於看板，請另選專屬助理。</string>
     <string name="collab_preview_activate">啟用 Trine 協作</string>
@@ -19,13 +19,19 @@
     <string name="dispatch_hint">僅控制臨時委託。開啟不會授予檔案權限。</string>
     <string name="dispatch_paused">已暫停派發專家。</string>
     <string name="dispatch_generic">通用子代理</string>
+    <string name="dispatch_solo_title">允許派發任務</string>
+    <string name="dispatch_generic_new_chats">僅影響之後用此助理建立的對話。</string>
+    <string name="dispatch_generic_model">通用子代理模型</string>
+    <string name="dispatch_generic_trine">Trine 的主對話只會將任務交給總管。</string>
+    <string name="dispatch_generic_paused">已關閉派發，目前不生效。</string>
+    <string name="collab_legacy_board">目前總管只維護看板。</string>
     <string name="dispatch_repair">一鍵修復</string>
     <string name="dispatch_missing">尚未選擇工作區，無法讀取目錄</string>
     <string name="dispatch_approval">檔案讀取需要逐次審批，背景工作無法代批。</string>
     <string name="dispatch_disabled">工作區未啟用可用的檔案讀取工具。</string>
     <string name="dispatch_denied">專家權限不含檔案讀取</string>
     <string name="dispatch_workspace">檢視工作區設定</string>
-    <string name="dispatch_moved">請到助手的「通用子代理」設定工具。具名專家在協作模式中選擇。</string>
+    <string name="dispatch_moved">在助理的「本地工具」設定新對話的通用子代理。目前的對話請到「協作模式」設定。</string>
     <string name="dispatch_advanced">進階 · 舊工作區關聯</string>
     <string name="dispatch_advanced_hint">僅用於舊工作區的子代理工具。協作模式可直接呼叫專家庫中的角色。</string>
     <string name="dispatch_legacy_tool">原工作區子代理工具</string>
@@ -39,6 +45,6 @@
     <string name="dispatch_steward">允許總管派發專家</string>
     <string name="generic_web_search">網路搜尋</string>
     <string name="generic_web_read">讀取網頁</string>
-    <string name="generic_external_read">在聊天中的網頁搜尋、助手記憶和 MCP 設定中，分別選擇可使用這些服務的協作者。</string>
+    <string name="generic_external_read">在網路搜尋、助理的記憶和 MCP 設定中，分別選擇可使用這些服務的協作者。</string>
     <string name="generic_inherit">僅使用主助手已開啟的工具。純文字模型只接收文字任務。此設定適用於所有協作模式。</string>
 </resources>

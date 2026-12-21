@@ -254,6 +254,28 @@ function getToolTitle(toolName: string, args: unknown, t: TFunction): string {
 
   if (toolName === TOOL_NAMES.SCRAPE_WEB) return t("tool_part.scrape_web");
   if (toolName === TOOL_NAMES.GET_TIME_INFO) return t("tool_part.get_time_info");
+  if (toolName === "workspace_shell") return t("tool_part.command");
+  switch (toolName) {
+    case "text_to_speech":
+    case "recent_chats":
+    case "conversation_search":
+    case "get_screen_time":
+    case "calendar_query":
+    case "calendar_create":
+    case "workspace_list_files":
+    case "workspace_search":
+    case "workspace_read_file":
+    case "workspace_edit_file":
+    case "use_skill":
+    case "chart_display":
+    case "eval_javascript":
+    case "invoke_specialist":
+    case "dispatch_specialist":
+    case "companion_request":
+    case "board_request":
+    case "board_dispatch":
+      return t(`tool_part.builtin.${toolName}`);
+  }
   if (toolName === "creator_list_objects") return t("configuration.list_title");
   if (toolName === "creator_describe") return t("configuration.describe_title");
   if (toolName === "creator_preview_change") return t("configuration.apply_title");
@@ -1447,7 +1469,7 @@ export function ToolPart({
           ) : isSubagent ? (
             <SubagentLabel meta={subagentMeta} title={subagentTitle} running={subagentRunning} />
           ) : (
-            <span className="text-foreground line-clamp-2 text-sm font-medium">
+            <span className="text-foreground line-clamp-2 text-sm font-medium" title={tool.toolName}>
               {isAcpLocal ? (
                 <span
                   data-acp-local
@@ -1648,7 +1670,7 @@ export function ToolPart({
                         className="inline-flex items-center gap-1 rounded border border-muted bg-muted/30 px-2 py-1 text-muted-foreground text-xs"
                       >
                         <Video className="h-3 w-3" />
-                        video
+                        {t("chat_message.copy_video")}
                       </span>
                     );
                   }
@@ -1659,7 +1681,7 @@ export function ToolPart({
                         className="inline-flex items-center gap-1 rounded border border-muted bg-muted/30 px-2 py-1 text-muted-foreground text-xs"
                       >
                         <AudioLines className="h-3 w-3" />
-                        audio
+                        {t("chat_message.copy_audio")}
                       </span>
                     );
                   }

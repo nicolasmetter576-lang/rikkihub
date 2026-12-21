@@ -7,6 +7,7 @@ import io.ktor.server.response.header
 import io.ktor.server.response.respond
 import io.ktor.server.routing.Route
 import io.ktor.server.routing.get
+import io.ktor.server.routing.post
 import io.ktor.server.routing.put
 import io.ktor.server.routing.route
 import kotlinx.coroutines.CancellationException
@@ -132,6 +133,37 @@ internal fun Route.collaborationRoutes(
         )
     }
 
+    // The Web home page has no conversation id until the first explicit edit.
+    post("/conversations/collaboration/subagents") {
+        val body = call.receive<JsonObject>()
+        val fields = setOf("action", "value", "revision")
+        val draft = JsonObject(body - fields).decodeConversationMutation(NewChatDraft.serializer())
+        val edit = JsonObject(body.filterKeys { it in fields }).subagentEdit()
+        if (edit.action !in setOf("generic", "enabled") || edit.value == null) {
+            throw BadRequestException("Expected a conversation switch")
+        }
+        val owner = draft.expectedAssistantId.toUuid("assistant")
+        val folder = draft.folderId?.toUuid("folder")
+        fun changed(): Nothing = throw ConflictException("Collaboration settings changed")
+        if (settings.settingsFlow.value.assistantId != owner || !assistant(owner).enabled) changed()
+        val id = Uuid.random()
+        chat.addConversationReference(id)
+        try {
+            draft.prepare(chat, settings, id, owner, folder, ::changed)
+            val state = chat.subagentState(owner, id)
+            if (chat.getConversationIfLoaded(id)?.folderId != folder ||
+                settings.settingsFlow.value.assistantId != owner || chat.subagentState(owner, null).revision != edit.revision
+            ) changed()
+            chat.editSubagents(owner, id, edit.copy(revision = state.revision))
+            chat.materializeConversation(id)
+            call.respond(mapOf("conversationId" to id.toString()))
+        } catch (_: MutationConflictException) {
+            changed()
+        } finally {
+            chat.removeConversationReference(id)
+        }
+    }
+
     for (scope in listOf("assistants", "conversations")) {
         route("/$scope/{id}/collaboration") {
             get {
@@ -188,8 +220,8 @@ internal fun Route.collaborationRoutes(
 @Serializable
 private data class WebSubagents(val state: SubagentState, val generating: Boolean)
 
-private suspend fun ApplicationCall.subagentEdit(): SubagentEdit = try {
-    val body = receive<JsonObject>()
+private fun JsonObject.subagentEdit(): SubagentEdit = try {
+    val body = this
     val revision = (body["revision"] as JsonPrimitive).also { require(it.isString && it.content.isNotBlank()) }.content
     val action = (body["action"] as JsonPrimitive).content
     when (action) {
@@ -265,7 +297,7 @@ internal fun Route.subagentRoutes(
         }
         route("/$scope/{id}/collaboration/subagents") {
             get { call.respondSubagents(null) }
-            put { call.respondSubagents(call.subagentEdit()) }
+            put { call.respondSubagents(call.receive<JsonObject>().subagentEdit()) }
         }
     }
 }

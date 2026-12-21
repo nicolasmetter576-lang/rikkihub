@@ -4,7 +4,7 @@
     <string name="hub_archive">已归档</string>
     <string name="hub_attention">待处理</string>
     <string name="hub_blocked">受阻</string>
-    <string name="hub_chats">会话</string>
+    <string name="hub_chats">对话</string>
     <string name="hub_context">上下文</string>
     <string name="hub_created">最近新增</string>
     <string name="hub_filter">筛选与排序</string>
@@ -46,7 +46,7 @@
     <string name="hub_reset_filters">重置筛选与排序</string>
     <string name="hub_device">设备文件</string>
     <string name="hub_restored">从备份恢复</string>
-    <string name="hub_compressed">会话摘要</string>
+    <string name="hub_compressed">对话摘要</string>
     <string name="hub_start_card">任务启动</string>
     <string name="hub_board_card">来自任务留言板</string>
     <string name="hub_original_content">查看发送内容</string>

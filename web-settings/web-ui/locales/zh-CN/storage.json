@@ -1,12 +1,12 @@
 {
   "nav": {
     "back_to_chat": "返回聊天",
-    "title": "存储与附件"
+    "title": "聊天附件"
   },
   "page": {
     "title": "聊天附件",
     "description": "浏览与管理已上传到本机的聊天附件（仅 upload 目录）。",
-    "notice_protected": "会话、队列、头像、背景和活跃草稿等仍在使用的附件会保留。已无引用的附件可以直接清理。",
+    "notice_protected": "对话、消息队列、头像、背景和活跃草稿仍在使用的附件会保留。已无引用的附件可以直接清理。",
     "notice_draft_window": "未发送的草稿附件只在浏览器侧可见：租约有效期 24 小时，长时间离线/关闭页面后草稿文件可能不再受保护，清理前请确认。"
   },
   "list": {
@@ -35,7 +35,7 @@
   },
   "reason": {
     "referenced_db": "消息引用",
-    "referenced_session": "活跃会话",
+    "referenced_session": "活跃对话",
     "referenced_settings": "助手/设置",
     "leased": "草稿租约",
     "new_file": "新上传",

@@ -1,9 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="collab_preview_legacy">Сейчас координатор обслуживает только доску. Чтобы подключить других специалистов, нажмите «Включить Trine» ниже, выберите специалистов и подтвердите выбор.</string>
-    <string name="collab_preview_solo_off">Вызов специалистов и запросы к доске из основного чата отключены. Их можно включить ниже.</string>
-    <string name="collab_preview_board_off">Специалист по обслуживанию доски отключён. Включите его в библиотеке специалистов.</string>
-    <string name="collab_preview_board_only">Эта роль предназначена только для обслуживания доски. Выберите другого помощника.</string>
+    <string name="collab_preview_solo_off">Основной чат выполняет задания сам, без делегирования.</string>
+    <string name="collab_preview_board_off">Эксперт по обслуживанию доски отключён. Включите его в библиотеке экспертов.</string>
+    <string name="collab_preview_board_only">Эксперт по обслуживанию доски работает только с доской. Выберите другого помощника.</string>
     <string name="collab_preview_activate">Включить Trine</string>
     <string name="collab_preview_scope">Выбор специалистов</string>
     <string name="collab_preview_manual">Вручную · включено в библиотеке %1$d</string>
@@ -19,21 +19,27 @@
     <string name="dispatch_hint">Только для разовых задач. Доступ к файлам выдаётся отдельно.</string>
     <string name="dispatch_paused">Вызов экспертов приостановлен.</string>
     <string name="dispatch_generic">Универсальный субагент</string>
+    <string name="dispatch_solo_title">Разрешить делегирование задач</string>
+    <string name="dispatch_generic_new_chats">Только для новых чатов с этим ассистентом.</string>
+    <string name="dispatch_generic_model">Модель универсального субагента</string>
+    <string name="dispatch_generic_trine">В Trine основной чат передаёт задачи только координатору.</string>
+    <string name="dispatch_generic_paused">Не применяется, пока делегирование отключено.</string>
+    <string name="collab_legacy_board">Сейчас координатор обслуживает только доску.</string>
     <string name="dispatch_repair">Исправить</string>
-    <string name="dispatch_missing">Не выбрана рабочая область для чтения файлов.</string>
+    <string name="dispatch_missing">Не выбрано рабочее пространство для чтения файлов.</string>
     <string name="dispatch_approval">Каждое чтение требует подтверждения. Фоновые задачи не могут подтвердить его за вас.</string>
-    <string name="dispatch_disabled">В рабочей области не включено средство чтения файлов.</string>
+    <string name="dispatch_disabled">В рабочем пространстве не включено средство чтения файлов.</string>
     <string name="dispatch_denied">Роль не разрешает чтение файлов.</string>
-    <string name="dispatch_workspace">Настройки рабочей области</string>
-    <string name="dispatch_moved">Настройте универсального субагента на странице ассистента. Экспертов выбирайте в режиме совместной работы.</string>
+    <string name="dispatch_workspace">Настройки рабочего пространства</string>
+    <string name="dispatch_moved">Для новых чатов настройте универсального субагента в локальных инструментах ассистента. Для текущего чата используйте настройки совместной работы.</string>
     <string name="dispatch_advanced">Дополнительно · прежние привязки</string>
-    <string name="dispatch_advanced_hint">Привязки нужны для прежнего инструмента субагентов рабочей области. В режиме совместной работы роли доступны напрямую из библиотеки.</string>
+    <string name="dispatch_advanced_hint">Привязки нужны для прежнего инструмента субагентов рабочего пространства. В режиме совместной работы роли доступны напрямую из библиотеки.</string>
     <string name="dispatch_legacy_tool">Старый инструмент субагентов</string>
-    <string name="dispatch_no_approval">Все ассистенты области «%1$s» с доступом к %2$s смогут запускать инструмент без запроса. Отключить подтверждение?</string>
+    <string name="dispatch_no_approval">Все ассистенты рабочего пространства «%1$s» с доступом к %2$s смогут запускать инструмент без запроса. Отключить подтверждение?</string>
     <string name="dispatch_follow_model">Модель родительского чата</string>
     <string name="dispatch_context">Разрешить передачу отрывков</string>
     <string name="dispatch_ask">Спрашивать перед запуском</string>
-    <string name="dispatch_generic_limit">Только для общих задач этого ассистента. Для прежних инструментов сохраняются ограничения рабочей области на отрывки и подтверждение запуска.</string>
+    <string name="dispatch_generic_limit">Только для общих задач этого ассистента. Для прежних инструментов сохраняются ограничения рабочего пространства на отрывки и подтверждение запуска.</string>
     <string name="dispatch_confirm_model">Передать задачу модели %1$s?</string>
     <string name="dispatch_task">Содержание задачи</string>
     <string name="dispatch_steward">Координатор назначает экспертов</string>

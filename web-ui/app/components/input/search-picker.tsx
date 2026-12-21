@@ -28,8 +28,10 @@ import { PickerErrorAlert } from "./picker-error-alert";
 const SEARCH_TOOL_NAME = "search";
 
 const SEARCH_SERVICE_LABELS: Record<string, string> = {
+  duckduckgo: "DuckDuckGo",
   bing_local: "Bing",
   zhipu: "智谱",
+  doubao: "豆包",
   tavily: "Tavily",
   exa: "Exa",
   searxng: "SearXNG",
@@ -41,7 +43,11 @@ const SEARCH_SERVICE_LABELS: Record<string, string> = {
   firecrawl: "Firecrawl",
   jina: "Jina",
   bocha: "博查",
+  grok: "Grok",
+  tinyfish: "Tinyfish",
+  serper: "Serper",
   deepseek: "DeepSeek",
+  custom_js: "Custom JS",
 };
 
 export interface SearchPickerButtonProps {
@@ -94,6 +100,7 @@ function getServiceType(service: SearchServiceOption): string | null {
 
 function getServiceLabel(service: SearchServiceOption, t: TFunction): string {
   const type = getServiceType(service);
+  if (type === "custom_js" && typeof service.name === "string" && service.name.trim()) return service.name;
   if (!type) {
     return t("search.default_service_label");
   }
@@ -199,8 +206,8 @@ export function SearchPickerButton({ codex, disabled = false, className }: Searc
                 <Search className="size-4" />
               </div>
               <div className="min-w-0 flex-1">
-                <div className="text-sm font-medium">{codex ? "Codex" : t("search.builtin_title")}</div>
-                <div className="text-muted-foreground text-xs">{t("search.builtin_desc")}</div>
+                <div className="text-sm font-medium">{t("search.builtin_title")}</div>
+                <div className="text-muted-foreground text-xs">{codex ? "Codex" : t("search.builtin_desc")}</div>
               </div>
               <Switch
                 checked={builtInSearchEnabled}

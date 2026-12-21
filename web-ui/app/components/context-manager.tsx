@@ -8,7 +8,7 @@ import { Button } from "~/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "~/components/ui/dialog";
 import { Input } from "~/components/ui/input";
 import { Textarea } from "~/components/ui/textarea";
-import { ContextJournal } from "~/components/context-journal";
+import { ContextJournal, omissionLabel } from "~/components/context-journal";
 import { copyTextToClipboard } from "~/lib/clipboard";
 import api, { ApiError } from "~/services/api";
 import type { MessageNodeDto, UIMessagePart } from "~/types";
@@ -797,11 +797,7 @@ function Composition({
                       )}
                       {section.omitted && (
                         <span className="block text-amber-700 dark:text-amber-300">
-                          {section.kind === "tool_group" && section.omitted === "excluded"
-                            ? t("toolGroupExcluded")
-                            : section.omitted === "budget" && section.kind !== "world_info"
-                              ? t("reasons.context_budget")
-                              : t(`reasons.${section.omitted}`, { defaultValue: section.omitted })}
+                          {omissionLabel(section.kind, section.omitted, t)}
                         </span>
                       )}
                       {!isOpen && section.text.trim() && (

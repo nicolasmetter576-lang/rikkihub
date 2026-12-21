@@ -578,7 +578,7 @@ private fun ExportedChatMessage(
                                         .allowHardware(false)
                                         .crossfade(false)
                                         .build(),
-                                    contentDescription = "Image",
+                                    contentDescription = stringResource(R.string.setting_provider_page_image),
                                     modifier = Modifier
                                         .sizeIn(maxHeight = 300.dp)
                                         .clip(RoundedCornerShape(12.dp)),

@@ -35,7 +35,7 @@ A path reads: 设置 › <page> › <item>. `##` headings are the groups on the 
   - 显示模型名称 [switch]
   - 在消息中显示日期和时间 [switch]
   - 显示Token和上下文统计 [switch]
-  - 显示思考内容 [switch]
+  - 显示思考过程 [switch]
   - 自动折叠思考 [switch]
   - 折叠长的用户消息 [switch]
   - 超过多少字折叠
@@ -51,13 +51,13 @@ A path reads: 设置 › <page> › <item>. `##` headings are the groups on the 
   - 消息生成触觉反馈 [switch]
   - 跳过图片编辑 [switch]
   - 粘贴长文本为文件 [switch]
-  - 文本长度阈值
+  - 长文本阈值
   - 音量键翻页 [switch]
   - 滚动幅度
   - 默认播放速度
-  - TTS仅朗读引用内容 [switch]
-  - TTS不朗读括号内的内容 [switch]
-  - 生成后自动播放TTS [switch]
+  - 仅朗读引号内的内容 [switch]
+  - 不朗读括号内的内容 [switch]
+  - 自动朗读回复 [switch]
   - 语音模式回复时继续聆听 [switch]
   - 生成消息后启用通知
   - 实时更新通知 [switch]
@@ -114,13 +114,13 @@ A path reads: 设置 › <page> › <item>. `##` headings are the groups on the 
   - 自动生成对话标题 [switch]
   - DeepSeek 原生标题 [switch]
   - 启用聊天建议 [switch]
-  - 思考预算
+  - 思考强度
   - 标题模型
 - 翻译
   - 截图识别方式
-  - 识图模型
+  - 截图识图模型
   - 离线识别
-  - 截屏途径
+  - 截图途径
   - 自动识图翻译
 - 提供商
 - 搜索服务
@@ -160,8 +160,8 @@ A path reads: 设置 › <page> › <item>. `##` headings are the groups on the 
   - 带上对话上下文 [switch]
   - 带上的消息条数
 - 全局记忆
-- 做梦
-  - 自动做梦 [switch]
+- 记忆整理
+  - 自动整理记忆 [switch]
   - 空闲多久后整理
   - 攒够多少轮立即整理
   - 离开对话时 [switch]
@@ -177,19 +177,19 @@ A path reads: 设置 › <page> › <item>. `##` headings are the groups on the 
   - 压缩模型
   - 带上用户原话
   - 携带条数
-  - 连同当时的回复 [switch]
-  - 最大请求次数
-  - 单次请求超时
+  - 同时带上对应回复 [switch]
+  - 分段压缩请求上限
+  - 分段请求超时
   - 摘要模板
 
 ## 工作区
 
 - 工作区
 - 文件管理器
-- Agent Skills
+- 技能
 - 工具
   - 并行执行工具调用
-  - 默认允许任务留言中的 @ 自动启动会话
+  - 默认允许任务留言中的 @ 自动启动对话
   - 向专属助手或总管求助
   - 协调任务与收发消息
   - 调用专家
@@ -205,7 +205,7 @@ A path reads: 设置 › <page> › <item>. `##` headings are the groups on the 
   - 候选数量
   - 解释
 - 再造
-  - 推理等级
+  - 思考强度
   - 发送后文 [switch]
   - 默认类型
   - 文件类型与推敲共用，在推敲设置里修改
@@ -225,7 +225,7 @@ A path reads: 设置 › <page> › <item>. `##` headings are the groups on the 
 
 ## 数据设置
 
-- 数据备份
+- 备份与恢复
 - 聊天附件
 - 局域网同步
   - 启用局域网同步
@@ -234,7 +234,7 @@ A path reads: 设置 › <page> › <item>. `##` headings are the groups on the 
   - 本机设备 ID
   - 添加设备
 - 请求日志
-- Web服务器
+- Web 服务
   - 端口
   - 仅本地主机 [switch]
   - 局域网 .local 域名广播 (mDNS) [switch]

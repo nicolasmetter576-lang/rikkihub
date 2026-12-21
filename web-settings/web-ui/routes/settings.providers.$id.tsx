@@ -154,6 +154,7 @@ export function connectionDraft(provider: ProviderProfile): ProviderDraft {
 
 export default function SettingsProviderDetailPage() {
   const { t, i18n } = useTranslation("settings");
+  const modelOption = (value: string) => t(`providers.model_options.${value}`, { defaultValue: value });
   const { id } = useParams();
   const location = useLocation();
   const navigate = useNavigate();
@@ -844,7 +845,7 @@ export default function SettingsProviderDetailPage() {
                   {getModelDisplayName(model.displayName, model.modelId)}
                 </p>
                 <p className="truncate text-xs text-muted-foreground">
-                  {model.modelId} · {model.type}
+                  {model.modelId} · {modelOption(model.type)}
                 </p>
               </button>
               <Button type="button" size="icon-sm" variant="ghost" onClick={() => setModelDeleteId(model.id)}>
@@ -875,7 +876,7 @@ export default function SettingsProviderDetailPage() {
               label={t("providers.fields.type")}
               value={modelDraft.type}
               onValueChange={(value) => setModelDraft({ ...modelDraft, type: value as ModelType })}
-              options={MODEL_TYPES.map((item) => ({ value: item, label: item }))}
+              options={MODEL_TYPES.map((item) => ({ value: item, label: modelOption(item) }))}
             />
           </div>
           {modelsDevPanel}
@@ -883,9 +884,9 @@ export default function SettingsProviderDetailPage() {
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
               <span>
                 {t("providers.hints.detected_capabilities", {
-                  input: capabilities.inputModalities.join(", "),
-                  output: capabilities.outputModalities.join(", "),
-                  abilities: capabilities.abilities.join(", ") || "—",
+                  input: capabilities.inputModalities.map(modelOption).join(", "),
+                  output: capabilities.outputModalities.map(modelOption).join(", "),
+                  abilities: capabilities.abilities.map(modelOption).join(", ") || "—",
                 })}
                 {capabilities.contextLength != null
                   ? ` · ${t("providers.fields.context_length")} ${capabilities.contextLength.toLocaleString(i18n.language)}`
@@ -920,7 +921,7 @@ export default function SettingsProviderDetailPage() {
                       });
                     }}
                   />
-                  {item}
+                  {modelOption(item)}
                 </label>
               ))}
             </div>
@@ -938,7 +939,7 @@ export default function SettingsProviderDetailPage() {
                       });
                     }}
                   />
-                  {item}
+                  {modelOption(item)}
                 </label>
               ))}
             </div>
@@ -957,7 +958,7 @@ export default function SettingsProviderDetailPage() {
                     });
                   }}
                 />
-                {item}
+                {modelOption(item)}
               </label>
             ))}
           </div>
