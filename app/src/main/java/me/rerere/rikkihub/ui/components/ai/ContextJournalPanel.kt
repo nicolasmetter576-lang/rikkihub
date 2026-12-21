@@ -347,7 +347,7 @@ internal fun ContextJournalPanel(
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier.fillMaxWidth().clickable {
-                            if (first?.entry?.sequence == step.sequence) baseline = null
+                            if (first?.entry?.sequence == step.sequence || step.partialRequest) baseline = null
                             selected = choice
                         }.padding(start = AppSpacing.xs).testTag("journal_step_${step.sequence}"),
                     ) {
@@ -364,7 +364,7 @@ internal fun ContextJournalPanel(
                                 maxLines = 1, overflow = TextOverflow.Ellipsis,
                             )
                         }
-                        TextButton(
+                        if (!step.partialRequest) TextButton(
                             onClick = {
                                 when (first?.entry?.sequence) {
                                     null -> baseline = choice
@@ -422,6 +422,9 @@ private fun ContextEntry.displayTitle(): String {
 private fun ContextEntry.kindLabel(): String = when (kind) {
     "source_text" -> stringResource(R.string.ctx_sources)
     "request" -> stringResource(R.string.ctx_request)
+    "request_delta" -> stringResource(R.string.ctx_request_delta)
+    "request_part" -> stringResource(R.string.ctx_request_part)
+    "request_complete" -> stringResource(R.string.ctx_request_complete)
     "response_status" -> stringResource(R.string.ctx_response_status)
     "status" -> stringResource(R.string.ctx_status)
     "template" -> stringResource(R.string.ctx_template)

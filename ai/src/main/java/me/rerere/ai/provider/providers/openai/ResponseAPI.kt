@@ -78,7 +78,7 @@ import me.rerere.ai.util.releaseOnFirstChunk
 import me.rerere.ai.util.streamingJsonObjectBody
 import me.rerere.ai.provider.TextRequestCapture.Companion.captureTextRequest
 import me.rerere.ai.util.tagSensitiveIf
-import okhttp3.RequestBody
+import me.rerere.ai.util.StreamingJsonRequestBody
 import me.rerere.ai.util.parseRetryAfterMillis
 import me.rerere.ai.util.stringSafe
 import me.rerere.ai.util.mergeCustomHeaders
@@ -87,7 +87,6 @@ import okhttp3.Call
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.sse.EventSource
 import okhttp3.sse.EventSourceListener
@@ -117,11 +116,12 @@ class ResponseAPI(
             params = params,
             stream = false,
         )
+        val codexHistory = messages.any { it.hasCodexData }
         executeWithDeepSeekTitleFallback(
             autoTitleInjected = autoTitleInjected,
-            primary = { generateTextWithBody(providerSetting, params, body) },
+            primary = { generateTextWithBody(providerSetting, params, body, codexHistory) },
             fallbackWithoutTitle = {
-                generateTextWithBody(providerSetting, params, stripAutoInjectedDeepSeekTitle(body))
+                generateTextWithBody(providerSetting, params, stripAutoInjectedDeepSeekTitle(body), codexHistory)
             },
         )
     }
@@ -130,6 +130,7 @@ class ResponseAPI(
         providerSetting: ProviderSetting.OpenAI,
         params: TextGenerationParams,
         bodyJsonObject: JsonObject,
+        codexHistory: Boolean,
     ): TextGenerationResult {
         val requestBody = json.streamingJsonObjectBody(bodyJsonObject)
 
@@ -146,9 +147,8 @@ class ResponseAPI(
                         tag(CredentialLogTag::class.java, CredentialLogTag(cred.displayLabel))
                     }
                 }
-                .tagSensitiveIf(params.sensitiveContent)
+                .observeResponses(params, requestBody, codexHistory)
                 .tag(GenerationTrace::class.java, currentCoroutineContext()[GenerationTrace])
-                .captureTextRequest(params.requestCapture, "Responses")
                 .url("${providerSetting.baseUrl}${providerSetting.responsesPath}")
                 .headers(providerSetting.mergeCustomHeaders(params.customHeaders))
                 .post(requestBody)
@@ -185,6 +185,7 @@ class ResponseAPI(
             params = params,
             stream = true,
         )
+        val codexHistory = messages.any { it.hasCodexData }
         fun streamForBody(bodyJsonObject: JsonObject): Flow<StreamChunk> {
             val requestBody = json.streamingJsonObjectBody(bodyJsonObject)
             return credentialPool.streamWithFailover(
@@ -193,7 +194,7 @@ class ResponseAPI(
                 candidates = providerSetting.apiKeyCandidates(),
                 strategy = providerSetting.rotationStrategyOrDefault(),
             ) { cred ->
-                streamSingleRequest(providerSetting, params, requestBody, cred.value, cred.displayLabel)
+                streamSingleRequest(providerSetting, params, requestBody, cred.value, cred.displayLabel, codexHistory)
             }.releaseOnFirstChunk(requestBody)
         }
         return streamWithDeepSeekTitleFallback(
@@ -203,12 +204,24 @@ class ResponseAPI(
         )
     }
 
+    private fun Request.Builder.observeResponses(
+        params: TextGenerationParams,
+        body: StreamingJsonRequestBody<JsonObject>,
+        codexHistory: Boolean,
+    ): Request.Builder {
+        tagSensitiveIf(params.sensitiveContent || codexHistory)
+        val capture = params.requestCapture?.takeUnless { params.sensitiveContent } ?: return this
+        if (!codexHistory) return captureTextRequest(capture, "Responses")
+        return captureTextRequest(capture, "Responses") { capture.writeCodexProjection(checkNotNull(body.jsonPayload), it) }
+    }
+
     private fun streamSingleRequest(
         providerSetting: ProviderSetting.OpenAI,
         params: TextGenerationParams,
-        requestBody: RequestBody,
+        requestBody: StreamingJsonRequestBody<JsonObject>,
         apiKey: String,
         credentialLabel: String,
+        codexHistory: Boolean,
     ): Flow<StreamChunk> = callbackFlow {
         val request = Request.Builder()
             .tag(Any::class.java, params.requestTag)
@@ -217,9 +230,8 @@ class ResponseAPI(
                     tag(CredentialLogTag::class.java, CredentialLogTag(credentialLabel))
                 }
             }
-            .tagSensitiveIf(params.sensitiveContent)
+            .observeResponses(params, requestBody, codexHistory)
             .tag(GenerationTrace::class.java, currentCoroutineContext()[GenerationTrace])
-            .captureTextRequest(params.requestCapture, "Responses")
             .url("${providerSetting.baseUrl}${providerSetting.responsesPath}")
             .headers(providerSetting.mergeCustomHeaders(params.customHeaders))
             .post(requestBody)

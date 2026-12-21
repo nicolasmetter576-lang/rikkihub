@@ -404,6 +404,7 @@ fun ChatMessage(
         ProvideTextStyle(textStyle) {
             ChatMessageNerdLine(
                 message = message,
+                loading = loading,
                 color = LocalReadingColors.current?.ink ?: colorScheme.onSurfaceVariant.copy(alpha = .88f),
                 onOpenContextBreakdown = onOpenContextBreakdown,
             )

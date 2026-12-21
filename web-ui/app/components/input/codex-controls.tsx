@@ -5,6 +5,7 @@ import { toast } from "sonner";
 import { useCodexAccounts } from "@overlay/components/settings/codex-accounts";
 import { useCurrentModel } from "~/hooks/use-current-model";
 import api from "~/services/api";
+import type { MessageDto, TokenUsage } from "~/types";
 import { Button } from "~/components/ui/button";
 
 type Dialog = {
@@ -125,33 +126,53 @@ export function CodexNotice({ controls: c }: { controls: CodexControls }) {
   </div>;
 }
 
-export function CodexDetail({ conversation, id }: { conversation: string; id: string }) {
+export function CodexDetail({ conversation, message, generating }: {
+  conversation: string;
+  message: MessageDto;
+  generating: boolean;
+}) {
   const [open, setOpen] = React.useState(false);
   const { t } = useTranslation("settings");
-  const accounts = useCodexAccounts(open);
+  const accounts = useCodexAccounts(open && !generating);
+  const { id, finishedAt, stepCount } = message;
+  // While a reply is being continued with another account the last receipt can still be from the previous step.
   const request = useQuery({
-    queryKey: ["codex", "detail", conversation, id],
-    queryFn: () => api.get<{
+    queryKey: ["codex", "detail", conversation, id, generating ? "active" : finishedAt, generating ? null : stepCount],
+    queryFn: ({ signal }) => api.get<{
       request: {
         account: string; model: string; effort?: string; fast: boolean; transport: string;
         fallback?: string; confirmedTier?: string; confirmedModel?: string;
       };
-      usage?: { promptTokens: number; completionTokens: number; cachedTokens: number };
-      complete?: boolean;
-      contextLength?: number;
-    }>(`codex/dialog/${conversation}/details/${id}`),
-    enabled: open,
+      usage?: TokenUsage | null;
+      complete?: boolean | null;
+      contextLength?: number | null;
+      attribution?: "mixed" | "unknown" | null;
+    }>(`codex/dialog/${conversation}/details/${id}`, { signal }),
+    enabled: open && !generating,
     gcTime: 0,
     retry: false,
   });
-  const data = request.data?.request;
-  const usage = request.data?.usage;
-  return <details className="text-muted-foreground text-xs" onToggle={(e) => setOpen(e.currentTarget.open)}>
+  const detail = request.data;
+  const data = detail?.request;
+  const usage = detail?.usage;
+  const single = stepCount === 1;
+  const cached = !usage || (!single && usage.cachedTokens === 0)
+    ? t("codex.unknown")
+    : usage.cacheReadReported === false ? t("codex.unreported")
+    : usage.cacheReadReported || usage.cachedTokens > 0 ? usage.cachedTokens.toLocaleString() : t("codex.unknown");
+  const count = (value: number) => value > 0 || detail?.complete === true ? value.toLocaleString() : t("codex.unreported");
+  return <details className="text-muted-foreground min-w-0 text-xs wrap-anywhere" onToggle={(e) => setOpen(e.currentTarget.open)}>
     <summary className="cursor-pointer">{t("codex.details")}</summary>
-    {data && <>
-      <div>{accounts.data?.accounts?.find((a) => a.key === data.account)?.label ?? "—"}</div>
+    {generating ? <div role="status">{t("codex.generating")}</div>
+      : request.isError ? <div role="alert">{t("codex.detailError")}</div> : data && <>
+      <div>{!single && t("codex.lastAccount") + " · "}{accounts.data?.accounts?.find((a) => a.key === data.account)?.label ?? "—"}</div>
       <div>{[data.model, data.effort, data.fast && "Fast", data.transport, data.fallback].filter(Boolean).join(" · ")}</div>
-      {usage && <div>↑ {usage.promptTokens} / {request.data?.contextLength ?? "—"} · ↓ {usage.completionTokens} · {t("codex.cached")} {usage.cachedTokens} {request.data?.complete === false && t("codex.pending")}</div>}
+      {detail.attribution ? <div>{t(detail.attribution === "mixed" ? "codex.mixed" : "codex.unconfirmed")}</div>
+        : usage ? <div>
+          {!single && t("codex.totals") + " · "}↑ {count(usage.promptTokens)}
+          {single && !!detail.contextLength && ` / ${detail.contextLength.toLocaleString()}`} · ↓ {count(usage.completionTokens)}
+          {" · "}{t("codex.cached")} {cached}{detail.complete === false && " · " + t("codex.incomplete")}
+        </div> : <div>{t("codex.usageMissing")}</div>}
       <div>{t("codex.reported")} · {[data.confirmedModel, data.confirmedTier].filter(Boolean).join(" · ") || "—"}</div>
     </>}
   </details>;

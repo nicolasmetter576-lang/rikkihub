@@ -44,7 +44,17 @@
     "details": "Request details",
     "reported": "Reported",
     "pending": "Unconfirmed",
-    "cached": "Cached",
+    "cached": "Cache read",
+    "usageMissing": "Usage not reported",
+    "unknown": "Unknown",
+    "unreported": "Not reported",
+    "lastAccount": "Latest Codex account",
+    "mixed": "Multiple sources",
+    "unconfirmed": "Source unconfirmed",
+    "totals": "Reported totals",
+    "generating": "Generating",
+    "incomplete": "Incomplete",
+    "detailError": "Could not load request details",
     "stop": "Stop"
   },
   "nav": {

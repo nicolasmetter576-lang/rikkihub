@@ -560,22 +560,28 @@ class GenerationLoop(
     // Monotonic in production; deterministic clock for final-publication and retry timing tests.
     internal var generationTimeSource: TimeSource = TimeSource.Monotonic
 
-    private fun ContextRun.recordTool(messageId: Uuid, index: Int, part: UIMessagePart, includeInput: Boolean = true) {
-        val origin = "$messageId · #$index"
+    private fun ContextRun.recordTool(message: UIMessage, index: Int, part: UIMessagePart, includeInput: Boolean = true) {
+        val origin = "${message.id} · #$index"
+        val redactCodex = message.hasCodexData
+        fun recorded(text: String) = if (redactCodex) TextRequestCapture.codexToolText(text) else text
         runCatching {
             when (part) {
                 is UIMessagePart.Tool -> {
-                    val source = "$origin · ${part.toolCallId}"
-                    if (includeInput) add("tool_input", part.toolName, part.input, source)
+                    val source = if (redactCodex) origin else "$origin · ${part.toolCallId}"
+                    if (includeInput) add("tool_input", part.toolName, recorded(part.input), source)
                     part.output.forEachIndexed { i, value ->
-                        val text = if (value is UIMessagePart.Text) value.text else json.encodeToString(UIMessagePart.serializer(), value)
+                        val text = when {
+                            value is UIMessagePart.Text -> recorded(value.text)
+                            redactCodex -> "[redacted]"
+                            else -> json.encodeToString(UIMessagePart.serializer(), value)
+                        }
                         add("tool_result", part.toolName, text, "$source · ${i + 1}/${part.output.size}")
                     }
                 }
                 is UIMessagePart.ServerTool -> {
-                    val source = "$origin · ${part.toolCallId}"
-                    part.input?.let { add("tool_input", part.toolName, it.toString(), source) }
-                    part.output?.let { add("tool_result", part.toolName, it.toString(), source) }
+                    val source = if (redactCodex) origin else "$origin · ${part.toolCallId}"
+                    part.input?.let { add("tool_input", part.toolName, if (redactCodex) "[redacted]" else it.toString(), source) }
+                    part.output?.let { add("tool_result", part.toolName, if (redactCodex) "[redacted]" else it.toString(), source) }
                 }
                 else -> Unit
             }
@@ -741,7 +747,7 @@ class GenerationLoop(
 
         // 单个调用完成即回写并发送：先完成的先出结果；停止生成时已完成的调用保留真实结果。
         suspend fun publishToolResult(executed: ToolPartRef) {
-            contextRun?.recordTool(messages[executed.messageIndex].id, executed.partIndex, executed.tool, includeInput = false)
+            contextRun?.recordTool(messages[executed.messageIndex], executed.partIndex, executed.tool, includeInput = false)
             messagesLock.withLock {
                 messages = applyToolResultAt(messages, executed)
                 if (freehand != null) saveFreehandCheckpoint(messages)
@@ -938,7 +944,7 @@ class GenerationLoop(
                 if (changed) send(GenerationChunk.Messages(messages))
                 if (contextRun != null) {
                     val calls = if (hasPendingApproval) gated else refs
-                    calls.forEach { contextRun.recordTool(messages[it.messageIndex].id, it.partIndex, it.tool) }
+                    calls.forEach { contextRun.recordTool(messages[it.messageIndex], it.partIndex, it.tool) }
                 }
                 return gated
             }
@@ -1142,7 +1148,7 @@ class GenerationLoop(
                 val reply = messages.last()
                 val issuedParts = reply.parts.mapIndexed { index, part ->
                     if (index >= newPartsFrom && (part is UIMessagePart.ServerTool || part is UIMessagePart.Tool && part.isExecuted)) {
-                        contextRun?.recordTool(reply.id, index, part)
+                        contextRun?.recordTool(reply, index, part)
                     }
                     if (index < newPartsFrom || part !is UIMessagePart.Tool || part.isExecuted) return@mapIndexed part
                     val identity = issuedSnapshot.collaborationIdentity(part)
@@ -2085,6 +2091,44 @@ class GenerationLoop(
 
         var messages: List<UIMessage> = messages
         val codexTask = currentCoroutineContext()[CodexTask].takeIf { provider is ProviderSetting.Codex }
+        fun UIMessage.withRequestTiming(base: UIMessage?, elapsedMs: Long?): UIMessage {
+            if (provider !is ProviderSetting.Codex && base?.hasCodexData != true) return this
+            val current = codexTask?.receipt
+            val previous = base?.codex
+            val priorTiming = base?.codexTiming
+            val priorModel = previous?.confirmedModel?.takeIf { it.isNotBlank() } ?: priorTiming?.earlierModel
+            val priorTier = previous?.confirmedTier?.takeIf { it.isNotBlank() } ?: priorTiming?.earlierTier
+            val priorEffort = previous?.effort ?: priorTiming?.earlierEffort
+            val first = base == null || (base.parts.isEmpty() && base.stepCount == null &&
+                base.usage == null && base.generationTimeMs == null && !base.hasCodexData)
+            val sameSource = when {
+                provider !is ProviderSetting.Codex || priorTiming?.sameSource == false -> false
+                current == null -> null
+                first -> true
+                // Older Codex builds already recorded step counts before receipts existed.
+                previous == null -> null
+                current.account != previous.account || current.model != previous.model || current.fast != previous.fast -> false
+                priorModel != null && current.confirmedModel != null && priorModel != current.confirmedModel -> false
+                priorTier != null && current.confirmedTier != null && priorTier != current.confirmedTier -> false
+                priorEffort != null && current.effort != null && priorEffort != current.effort -> false
+                priorTiming?.sameSource != true || current.effort != previous.effort -> null
+                priorModel == null || priorTier == null || current.confirmedModel == null || current.confirmedTier == null -> null
+                else -> true
+            }
+            val previousMs = if (first) 0L else priorTiming?.requestMs?.takeIf { it > 0 }
+            val totalMs = if (sameSource == true && usageComplete == true && elapsedMs != null && elapsedMs > 0 &&
+                previousMs != null && previousMs <= Long.MAX_VALUE - elapsedMs
+            ) previousMs + elapsedMs else null
+            return copy(
+                codex = current ?: previous,
+                codexTiming = UIMessage.CodexTiming(
+                    totalMs, sameSource,
+                    earlierModel = priorModel.takeIf { sameSource == null && current?.confirmedModel == null },
+                    earlierTier = priorTier.takeIf { sameSource == null && current?.confirmedTier == null },
+                    earlierEffort = priorEffort.takeIf { sameSource == null && current?.effort == null },
+                ),
+            )
+        }
         val freehand = currentCoroutineContext()[FreehandBashExecutor]
         val requestInputs = ProviderRequestInputs(
             deliverProjects = continuation == null,
@@ -2147,6 +2191,7 @@ class GenerationLoop(
                 var responseBase = if (stepBase != null) {
                     stepBase.copy(
                         usage = null, generationTimeMs = null, lastUsage = null,
+                        codex = null, codexTiming = null,
                         finishedAt = null, usageComplete = false, stopReason = null,
                     )
                 } else {
@@ -2159,17 +2204,15 @@ class GenerationLoop(
                 fun List<UIMessage>.withStepStats(
                     firstChunk: TimeMark?,
                     hasCompleteUsage: Boolean,
-                    stepFinished: Boolean = false,
+                    requestMillis: Long? = null,
                 ): List<UIMessage> = StepMessages(
                     history,
                     last().withStepStats(
                         stepBase = stepBase,
                         stepTimeMillis = firstChunk?.elapsedNow()?.inWholeMilliseconds ?: 0L,
                         hasCompleteUsage = hasCompleteUsage,
-                        stepFinished = stepFinished,
-                    ).withModelSnapshot(model).let { reply ->
-                        codexTask?.receipt?.let { reply.copy(codex = it) } ?: reply
-                    }
+                        stepFinished = requestMillis != null,
+                    ).withRequestTiming(stepBase, requestMillis).withModelSnapshot(model)
                 )
                 var retryCount = 0
                 var rateLimitRetries = 0
@@ -2199,7 +2242,7 @@ class GenerationLoop(
                     var attemptMessages = listOf(responseBase)
                     var attemptFinishReason: String? = null
                     var attemptConversationTitle: String? = null
-                    // TPS 只算模型实际生成的时间：从首个 chunk 到响应结束
+                    // The legacy clock starts at the first decoded chunk, possibly after all hidden reasoning.
                     var firstChunk: TimeMark? = null
                     val flushMutex = Mutex()
                     val previewScopeJob = SupervisorJob(currentCoroutineContext()[Job])
@@ -2240,12 +2283,14 @@ class GenerationLoop(
                     try {
                         attempt.projectDelivery?.record(currentCoroutineContext()[ContextRun])
                         notifyRequestObserver(requestObserver, provider, internalMessages, params, messages)
-                        withProviderObservers(
+                        val requestMillis = withProviderObservers(
                             trace = trace,
                             processingStatus = processingStatus,
                             onSwitched = { credentialSwitched = true },
                         ) {
                             attempt.checkProjectScope()
+                            codexTask?.receipt = null
+                            val started = generationTimeSource.markNow()
                             providerImpl.streamText(
                                 providerSetting = provider,
                                 messages = internalMessages,
@@ -2303,6 +2348,7 @@ class GenerationLoop(
                                     throw StreamChunkHandlingException(error)
                                 }
                             }
+                            started.elapsedNow().inWholeMilliseconds
                         }
                         previewScopeJob.cancel()
                         previewScopeJob.join()
@@ -2321,7 +2367,7 @@ class GenerationLoop(
                         }
                         attempt.projectDelivery?.received()
                         messages = attemptMessages.withStepStats(
-                            firstChunk, streamChunkHandler.hasCompleteUsage, stepFinished = true,
+                            firstChunk, streamChunkHandler.hasCompleteUsage, requestMillis,
                         )
                         stepUsage = streamChunkHandler.usage
                         stepFinishReason = attemptFinishReason
@@ -2385,13 +2431,15 @@ class GenerationLoop(
                         if (effectiveError is StreamedArgumentsFallbackException) {
                             disableStreamedToolArgumentsForStep = true
                         }
-                        if (hasIngested) {
-                            attemptMessages = streamChunkHandler.snapshot()
+                        val interrupted = if (hasIngested) {
+                            streamChunkHandler.snapshot().withStepStats(firstChunk, streamChunkHandler.hasCompleteUsage)
+                        } else null
+                        if (interrupted != null) {
                             // 无论接下来重试还是失败，先把已收到的全部内容按定稿显示：合并缓冲里没发的
                             // 尾巴、节流还没追上的转换结果。等重试（可能好几秒）期间按停止，保存的也是它。
                             try {
                                 onUpdateMessages(
-                                    attemptMessages.withStepStats(firstChunk, streamChunkHandler.hasCompleteUsage),
+                                    interrupted,
                                     attemptSnapshot,
                                     VisualPass.SETTLED_PREVIEW,
                                 )
@@ -2423,14 +2471,7 @@ class GenerationLoop(
                         // 确定要重试了：这次尝试已经显示出来的内容结算成「已中断」留在前一个分支，
                         // 重试写进一条新 id 的助手消息，Conversation.updateCurrentMessages 让它成为当前分支。
                         currentCoroutineContext().ensureActive()
-                        val preserved = onPreserveInterruptedAttempt(
-                            attemptMessages.withStepStats(
-                                firstChunk,
-                                streamChunkHandler.hasCompleteUsage,
-                                stepFinished = true,
-                            ),
-                            attemptSnapshot,
-                        )
+                        val preserved = interrupted != null && onPreserveInterruptedAttempt(interrupted, attemptSnapshot)
                         if (preserved) {
                             val freshId = Uuid.random()
                             stepBase?.let { currentBase ->
@@ -2445,6 +2486,7 @@ class GenerationLoop(
             } else {
                 // 非流式拿不到首 token 时间，只能统计最后一次尝试的整个请求耗时
                 var requestMark = generationTimeSource.markNow()
+                var codexMillis: Long? = null
                 var nonStreamMalformedRetries = 0
                 var nonStreamMalformedHint: String? = null
                 var result: me.rerere.ai.provider.TextGenerationResult
@@ -2481,11 +2523,13 @@ class GenerationLoop(
                             onSwitched = { switched = true },
                         ) {
                             attempt.checkProjectScope()
+                            codexTask?.receipt = null
+                            val started = generationTimeSource.markNow()
                             providerImpl.generateText(
                                 providerSetting = provider,
                                 messages = reqMessages,
                                 params = attempt.params,
-                            )
+                            ).also { codexMillis = started.elapsedNow().inWholeMilliseconds }
                         }.also {
                             if (switched) processingStatus.value = null
                             attempt.projectDelivery?.received()
@@ -2505,6 +2549,7 @@ class GenerationLoop(
                 val stepStart = if (stepBase != null) {
                     messages.dropLast(1) + stepBase.copy(
                         usage = null, generationTimeMs = null, lastUsage = null,
+                        codex = null, codexTiming = null,
                         finishedAt = null, usageComplete = false, stopReason = null,
                     )
                 } else {
@@ -2513,12 +2558,13 @@ class GenerationLoop(
                 // 多步工具调用共用同一条助手消息：本步的文字/思考单独成段，不拼进上一步末尾
                 messages = stepStart.handleTextGenerationResult(result = result, model = model, newStep = true)
                 messages = messages.dropLast(1) + messages.last()
-                    .copy(usage = result.usage, codex = codexTask?.receipt)
+                    .copy(usage = result.usage)
                     .withStepStats(
                         stepBase, requestMillis,
                         hasCompleteUsage = result.hasCompleteUsage == true,
                         stepFinished = true,
                     )
+                    .withRequestTiming(stepBase, codexMillis)
                     .withModelSnapshot(model)
                 stepSnapshot?.let { onUpdateMessages(messages, it, VisualPass.PREVIEW) }
                 stepUsage = result.usage

@@ -70,6 +70,7 @@ interface ChatMessageProps {
   node: MessageNodeDto;
   message: MessageDto;
   loading?: boolean;
+  codexGenerating?: boolean;
   isLastMessage?: boolean;
   confirmRegeneration?: boolean;
   isCliSession?: boolean;
@@ -781,6 +782,7 @@ export const ChatMessage = React.memo(
     node,
     message,
     loading = false,
+    codexGenerating = false,
     result,
     isLastMessage = false,
     confirmRegeneration,
@@ -958,7 +960,9 @@ export const ChatMessage = React.memo(
 
         <ChatMessageAnnotationsRow annotations={message.annotations} alignRight={isUser} />
 
-        {conversationId && message.hasCodexDetails && <CodexDetail conversation={conversationId} id={message.id} />}
+        {conversationId && message.hasCodexDetails && (
+          <CodexDetail conversation={conversationId} message={message} generating={codexGenerating} />
+        )}
         <ChatMessageNerdLineRow
           message={message}
           alignRight={isUser}

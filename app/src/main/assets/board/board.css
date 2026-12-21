@@ -127,8 +127,13 @@ body.updating .rk-updating-bar { opacity: 1; }
     align-items: start;
     gap: 12px;
   }
+  body.mode-focus .rk-panel {
+    grid-area: var(--rk-panel-cell, auto);
+    margin-top: var(--rk-panel-offset, 0px);
+  }
   body.mode-focus .rk-panel.wide,
-  body.mode-focus .rk-panel.bare {
+  body.mode-focus .rk-panel.bare,
+  body.mode-focus .rk-panels > :only-child {
     grid-column: 1 / -1;
   }
 }

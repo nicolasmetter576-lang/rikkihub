@@ -625,7 +625,8 @@ internal object ContextJournal {
     fun finish(run: ContextRun) = enqueue {
         db().write {
             execSQL("""UPDATE runs SET done=1,failed=CASE WHEN NOT EXISTS
-                (SELECT 1 FROM entries WHERE run=? AND kind='request') THEN 1 ELSE failed END WHERE id=?""",
+                (SELECT 1 FROM entries WHERE run=? AND kind IN ('request','request_delta','request_part'))
+                THEN 1 ELSE failed END WHERE id=?""",
                 arrayOf(run.id, run.id))
             trim()
         }
@@ -732,7 +733,13 @@ internal object ContextJournal {
                 execSQL("INSERT INTO chunks VALUES(?,?,?)", arrayOf<Any>(seq, pos, hash))
             }
             execSQL("UPDATE entries SET digest=? WHERE seq=?", arrayOf<Any>(checksum.digest().toHexString(), seq))
-            if (failed) execSQL("UPDATE runs SET failed=1 WHERE id=?", arrayOf(runId))
+            // Another successful POST in this run cannot vouch for this particular attempt.
+            val missingRequest = kind == "request_complete" && !rawQuery(
+                """SELECT 1 FROM entries WHERE run=? AND kind IN ('request','request_delta','request_part')
+                    AND instr(origin, ? || ' · ') = 1 LIMIT 1""",
+                arrayOf(runId, source),
+            ).use { it.moveToFirst() }
+            if (failed || missingRequest) execSQL("UPDATE runs SET failed=1 WHERE id=?", arrayOf(runId))
             if (!trim(allowEviction)) throw CapacityExceeded()
         }
         return sequence

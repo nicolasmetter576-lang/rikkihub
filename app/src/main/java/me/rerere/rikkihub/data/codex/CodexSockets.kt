@@ -2,10 +2,12 @@ package me.rerere.rikkihub.data.codex
 
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.trySendBlocking
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
@@ -17,6 +19,7 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.put
 import me.rerere.ai.provider.GenerationTrace
+import me.rerere.ai.provider.TextRequestCapture
 import me.rerere.ai.provider.providers.openai.CodexEvents
 import me.rerere.ai.util.HttpException
 import okhttp3.Headers
@@ -153,6 +156,7 @@ internal class CodexSockets(
         request: Request,
         body: JsonObject,
         decoder: CodexEvents,
+        capture: TextRequestCapture? = null,
         receive: suspend (String) -> Boolean,
     ): String? {
         if ((request.body?.contentLength() ?: 0) > 12 * 1024 * 1024) return "payload"
@@ -168,15 +172,22 @@ internal class CodexSockets(
             if (status in setOf(401, 403, 429)) throw HttpException("Codex HTTP $status", status)
             if (status != 101) return if (status == 0) "handshake" else "HTTP $status"
             trace?.webSocketOpen()
-            val create = frame(body, connection.next)
+            val previous = connection.next
+            val create = frame(body, previous)
             if (!connection.socket.send(create.toString())) return "closed"
             try {
-                while (true) {
-                    val message = withTimeoutOrNull(600_000) { connection.incoming.receiveCatching() }
-                    if (message == null) trace?.timedOut()
-                    val raw = message?.getOrNull() ?: throw IOException("WebSocket closed before response.completed")
-                    trace?.received()
-                    if (!receive(raw)) break
+                coroutineScope {
+                    // The connection outlives this attempt. Only the current accepted frame belongs in its journal.
+                    if (capture != null) launch(start = CoroutineStart.UNDISPATCHED) {
+                        capture.webSocketFrame(create, reused = previous != null)
+                    }
+                    while (true) {
+                        val message = withTimeoutOrNull(600_000) { connection.incoming.receiveCatching() }
+                        if (message == null) trace?.timedOut()
+                        val raw = message?.getOrNull() ?: throw IOException("WebSocket closed before response.completed")
+                        trace?.received()
+                        if (!receive(raw)) break
+                    }
                 }
             } catch (error: IOException) {
                 throw CodexProvider.DeliveryUncertain(error)
@@ -203,13 +214,20 @@ internal class CodexSockets(
             return JsonArray(input.drop(prefix.size))
         }
 
-        // Reproduce the shapes emitted by ResponseAPI for completed assistant and local tool items.
-        private fun replayed(item: JsonObject): JsonElement {
+        // Compare the exact shapes replayed by ResponseAPI. Unknown fields must still force a full send.
+        private fun replayed(item: JsonObject): JsonElement? {
             val type = (item["type"] as? JsonPrimitive)?.contentOrNull
+            if ("status" in item && item["status"] != JsonPrimitive("completed")) return null
+            if (type == "reasoning" && (item["content"] as? JsonArray)?.isEmpty() == true &&
+                !(item["id"] as? JsonPrimitive)?.contentOrNull.isNullOrBlank() &&
+                !(item["encrypted_content"] as? JsonPrimitive)?.contentOrNull.isNullOrBlank()
+            ) return JsonObject(item - "content")
             if (type == "function_call") return JsonObject(item - "id" - "status")
             if (type != "message" || item["role"] != JsonPrimitive("assistant")) return item
-            val part = (item["content"] as? JsonArray)?.singleOrNull() as? JsonObject ?: return item
-            if (part["type"] != JsonPrimitive("output_text")) return item
+            if (item.keys.any { it !in messageFields }) return null
+            val part = (item["content"] as? JsonArray)?.singleOrNull() as? JsonObject ?: return null
+            if (part["type"] != JsonPrimitive("output_text")) return null
+            if (part.keys.any { it !in textFields } || (part["text"] as? JsonPrimitive)?.isString != true) return null
             return buildJsonObject {
                 put("role", "assistant")
                 item["phase"]?.let {
@@ -222,6 +240,9 @@ internal class CodexSockets(
     }
 
     internal companion object {
+        private val messageFields = setOf("type", "role", "phase", "content", "id", "status")
+        private val textFields = setOf("type", "text", "annotations", "logprobs")
+
         fun frame(body: JsonObject, previous: Continuation?) = buildJsonObject {
             put("type", "response.create")
             val delta = previous?.delta(body)

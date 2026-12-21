@@ -1,11 +1,15 @@
 package me.rerere.ai.provider
 
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.encodeToStream
+import me.rerere.ai.util.ConcatenatedJsonObjects
 import me.rerere.ai.util.SensitiveBodyLogTag
 import me.rerere.ai.util.StreamingJsonRequestBody
 import me.rerere.ai.util.json
@@ -48,8 +52,65 @@ class TextRequestCapture(
         event("error", reason, "API #$attempt.${exchanges.get()}", true)
     }
 
+    fun completed(protocol: String) {
+        event("request_complete", "response.completed", "$protocol #$attempt.${exchanges.get()}")
+    }
+
+    suspend fun webSocketFrame(frame: JsonObject, reused: Boolean) {
+        val incremental = "previous_response_id" in frame
+        val source = "Codex WebSocket #$attempt.${exchanges.incrementAndGet()}" +
+            (if (reused) " · reused" else " · new") + (if (incremental) " · delta" else " · full") + " · 已脱敏"
+        event("status", "response.create · queued", source)
+        try {
+            withContext(Dispatchers.Default) {
+                val parts = Parts(source, codexProjection = true, incremental = incremental)
+                parts.project { writeCodexProjection(frame, it) }
+                parts.finish()
+            }
+        } catch (cancel: CancellationException) {
+            event("error", "请求记录中断", source, true)
+            throw cancel
+        }
+    }
+
+    @OptIn(ExperimentalSerializationApi::class)
+    fun writeCodexProjection(body: JsonObject, sink: BufferedSink) {
+        val projected = JsonObject(body.mapValues { (key, value) ->
+            if (key in protectedFields) hidden else when (key) {
+                "input" -> if (value is JsonArray) JsonArray(value.map { it.codexItem() }) else value.recordText()
+                "tools" -> if (value is JsonArray) JsonArray(value.map { it.codexTool() }) else hidden
+                "reasoning" -> (value as? JsonObject)?.recordFields("effort", "summary", "context") ?: hidden
+                "text" -> (value as? JsonObject)?.recordFields("verbosity") ?: hidden
+                "model", "type", "stream", "store", "instructions", "tool_choice",
+                "service_tier", "max_output_tokens", "parallel_tool_calls" -> value.recordText()
+                else -> hidden
+            }
+        })
+        json.encodeToStream(JsonElement.serializer(), projected, sink.outputStream())
+    }
+
     /** Called only on explicitly tagged generation POSTs, after the regular request logger. */
     companion object : Interceptor {
+        fun codexToolText(text: String): String {
+            if ('\n' !in text || '{' !in text && '[' !in text) return text.projectToolText()
+            // Responses joins MCP results with newlines. A single result can itself span many lines.
+            return buildString {
+                var start = 0
+                while (start < text.length) {
+                    var first = start
+                    while (first < text.length && text[first] != '\n' && text[first].isWhitespace()) first++
+                    val boundary = when (text.getOrNull(first)) {
+                        '{', '[' -> ConcatenatedJsonObjects.findContainerEnd(text, first) ?: text.length
+                        else -> first
+                    }
+                    val end = text.indexOf('\n', boundary).let { if (it < 0) text.length else it }
+                    append(text.substring(start, end).projectToolText())
+                    if (end < text.length) append('\n')
+                    start = end + 1
+                }
+            }
+        }
+
         override fun intercept(chain: Interceptor.Chain): Response {
             val request = chain.request()
             val tag = request.tag(Tag::class.java) ?: return chain.proceed(request)
@@ -81,7 +142,10 @@ class TextRequestCapture(
             check(body is StreamingJsonRequestBody<*> || tag.projection != null)
             check(!body.isDuplex())
             check(redact || tag.projection != null || request.tag(SensitiveBodyLogTag::class.java) == null)
-            val capture = Parts(source)
+            val capture = Parts(
+                source,
+                codexProjection = tag.protocol == "Codex" || tag.protocol == "Responses" && tag.projection != null,
+            )
             val observed = object : RequestBody() {
                 override fun contentType() = body.contentType()
                 override fun contentLength() = body.contentLength()
@@ -122,14 +186,19 @@ class TextRequestCapture(
             throw failure
         }
         if (!wroteBody && outgoing !== request) event("error", "未写入请求正文", source, true)
-        event("response_status", "HTTP ${response.code}", source, !response.isSuccessful)
+        // Codex can refresh a rejected credential. Its terminal error is recorded by the enclosing attempt.
+        event("response_status", "HTTP ${response.code}", source, !response.isSuccessful && tag.protocol != "Codex")
         // OkHttp may reuse the last request body for a follow-up POST. Never let a
         // previous exchange's observer become its input, or run via the HTTP logger.
         if (outgoing === request || response.request.body !== outgoing.body) return response
         return response.newBuilder().request(response.request.newBuilder().post(body).build()).build()
     }
 
-    private inner class Parts(private val source: String) : Sink {
+    private inner class Parts(
+        private val source: String,
+        private val codexProjection: Boolean,
+        private val incremental: Boolean = false,
+    ) : Sink {
         private val pending = Buffer()
         private var next = 1
         private var failed = false
@@ -173,7 +242,12 @@ class TextRequestCapture(
                 last -> " · $next/$next"
                 else -> " · $next/…"
             }
-            event("request", text, source + suffix)
+            val kind = when {
+                codexProjection && suffix.isNotEmpty() -> "request_part"
+                incremental -> "request_delta"
+                else -> "request"
+            }
+            event(kind, text, source + suffix)
             next++
         }
 
@@ -184,6 +258,96 @@ class TextRequestCapture(
 }
 
 private const val PART_BYTES = 1024L * 1024
+
+private val hidden = JsonPrimitive("[redacted]")
+private val secretValue = Regex("""(?i)\bbearer\s+\S+|(?:sk-|AIza)[\w-]{12,}|data:[^\s,]{0,150};base64,""")
+private val assignedField = Regex("""(?:^|[\s{(,;?&"'\\])([\w.-]{1,96})["'\\]*\s*[:=]""")
+private val codexPrivateFields = setOf(
+    "accountid", "chatgptaccountid", "codexaccount", "sessionid", "xsessionid", "threadid",
+    "previousresponseid", "promptcachekey", "encryptedcontent",
+    "filedata", "base64", "blob", "fileurl", "serverurl", "imageurl", "audiourl", "xamzsignature", "xgoogsignature",
+)
+
+private fun protectedCodexField(key: String): Boolean =
+    credentialKey(key) || key.filter(Char::isLetterOrDigit).lowercase() in codexPrivateFields
+
+private fun String.sensitiveValue(): Boolean =
+    secretValue.containsMatchIn(this) || assignedField.findAll(this).any { protectedCodexField(it.groupValues[1]) }
+
+private fun JsonElement.toolRecord(): JsonElement = when (this) {
+    is JsonArray -> JsonArray(map { it.toolRecord() })
+    is JsonObject -> {
+        val media = "mimeType" in this || "mime_type" in this || (get("type") as? JsonPrimitive)?.content in mediaTypes
+        JsonObject(mapValues { (key, value) ->
+            when {
+                protectedCodexField(key) || media && key == "data" -> hidden
+                // CustomHeader and CustomBody carry the protected field name separately.
+                key == "value" && (protectedName("name") || protectedName("key")) -> hidden
+                else -> value.toolRecord()
+            }
+        })
+    }
+    // A file read or an MCP error can wrap another JSON document in a string.
+    is JsonPrimitive -> recordText()
+}
+
+private val mediaTypes = setOf("audio", "image", "video", "input_image", "input_audio", "input_file")
+
+private fun JsonObject.protectedName(key: String): Boolean =
+    (get(key) as? JsonPrimitive)?.content?.let(::protectedCodexField) == true
+
+private fun String.projectToolText(): String {
+    val start = firstOrNull { !it.isWhitespace() }
+    val original = if (start == '{' || start == '[') runCatching { json.parseToJsonElement(this) }.getOrNull() else null
+    if (original == null) return if (sensitiveValue()) hidden.content else this
+    val filtered = original.toolRecord()
+    return if (filtered == original) this else filtered.toString()
+}
+
+private fun JsonElement.recordText(): JsonElement = when {
+    this !is JsonPrimitive -> hidden
+    !isString -> this
+    else -> JsonPrimitive(TextRequestCapture.codexToolText(content))
+}
+
+private fun JsonObject.recordFields(vararg names: String) =
+    JsonObject(filterKeys { it in names }.mapValues { it.value.recordText() })
+
+// Only known textual parts are useful for the reader. In particular never copy opaque server items or URLs.
+private fun JsonElement.codexContent(): JsonElement {
+    if (this !is JsonArray) return recordText()
+    return JsonArray(map { part ->
+        if (part is JsonObject && part["type"] in textParts) part.recordFields("type", "text") else hidden
+    })
+}
+
+private val textParts = setOf(JsonPrimitive("input_text"), JsonPrimitive("output_text"))
+private val messageRoles = setOf(JsonPrimitive("user"), JsonPrimitive("assistant"), JsonPrimitive("developer"), JsonPrimitive("system"))
+
+private fun JsonElement.codexItem(): JsonElement {
+    if (this !is JsonObject) return hidden
+    return when (get("type")) {
+        null, JsonPrimitive("message") -> if (get("role") in messageRoles) JsonObject(
+            recordFields("type", "role", "phase") + ("content" to (get("content")?.codexContent() ?: hidden))
+        ) else hidden
+        JsonPrimitive("reasoning") -> recordFields("type")
+        JsonPrimitive("function_call") -> recordFields("type", "name", "arguments")
+        JsonPrimitive("function_call_output") -> JsonObject(
+            recordFields("type") + ("output" to (get("output")?.codexContent() ?: hidden))
+        )
+        else -> hidden
+    }
+}
+
+private fun JsonElement.codexTool(): JsonElement {
+    if (this !is JsonObject) return hidden
+    return when (get("type")) {
+        JsonPrimitive("function") -> JsonObject(recordFields("type", "name", "description", "strict") +
+            ("parameters" to (get("parameters")?.toolRecord() ?: hidden)))
+        JsonPrimitive("web_search"), JsonPrimitive("image_generation") -> recordFields("type")
+        else -> hidden
+    }
+}
 
 private val credentialNames = setOf(
     "key", "auth", "authentication", "bearer", "basicauth", "cookie", "cookies", "headers", "credential",

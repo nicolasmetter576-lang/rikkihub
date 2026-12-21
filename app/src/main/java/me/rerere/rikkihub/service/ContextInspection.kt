@@ -194,7 +194,9 @@ internal data class ContextEntry(
     val bytes: Long,
     val digest: String,
     val failed: Boolean,
-)
+) {
+    val partialRequest: Boolean get() = kind == "request_delta" || kind == "request_part"
+}
 
 @Serializable
 internal data class ContextRecord(

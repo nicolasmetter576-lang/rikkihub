@@ -584,37 +584,40 @@ private fun sanitizeToolPartsForWeb(parts: List<UIMessagePart>): List<UIMessageP
     return if (changed) mapped else parts
 }
 
-fun UIMessage.toDto() = MessageDto(
-    id = id.toString(),
-    role = role.name,
-    parts = sanitizeToolPartsForWeb(parts).let { sanitized ->
-        if (codex == null) sanitized else sanitized.map { part ->
-            when (part) {
-                is UIMessagePart.Reasoning -> part.copy(metadata = null)
-                is UIMessagePart.ServerTool -> part.copy(metadata = null)
-                else -> part
+fun UIMessage.toDto(): MessageDto {
+    val redactCodex = hasCodexData
+    return MessageDto(
+        id = id.toString(),
+        role = role.name,
+        parts = sanitizeToolPartsForWeb(parts).let { sanitized ->
+            if (!redactCodex) sanitized else sanitized.map { part ->
+                when (part) {
+                    is UIMessagePart.Reasoning -> part.copy(metadata = null)
+                    is UIMessagePart.ServerTool -> part.copy(metadata = null)
+                    else -> part
+                }
             }
-        }
-    },
-    annotations = annotations,
-    createdAt = createdAt.toString(),
-    finishedAt = finishedAt?.toString(),
-    modelId = modelId?.toString(),
-    modelSnapshot = modelSnapshot,
-    contextLength = contextLength,
-    usage = usage.takeIf { codex == null },
-    usageComplete = usageComplete.takeIf { codex == null },
-    stopReason = stopReason,
-    generationTimeMs = generationTimeMs,
-    lastUsage = lastUsage.takeIf { codex == null },
-    stepCount = stepCount,
-    translation = translation,
-    title = title,
-    isContextCheckpoint = isContextCheckpoint,
-    checkpointMeta = checkpointMeta,
-    charts = WebChartProjection.chartsOf(this),
-    companionRevision = me.rerere.rikkihub.data.board.CompanionRevision.of(this),
-    hasCodexDetails = codex != null,
-    cliHistoryStatus = cliHistoryStatus,
-    isSynthetic = isSynthetic,
-)
+        },
+        annotations = annotations,
+        createdAt = createdAt.toString(),
+        finishedAt = finishedAt?.toString(),
+        modelId = modelId?.toString(),
+        modelSnapshot = modelSnapshot,
+        contextLength = contextLength,
+        usage = usage.takeUnless { redactCodex },
+        usageComplete = usageComplete.takeUnless { redactCodex },
+        stopReason = stopReason,
+        generationTimeMs = generationTimeMs,
+        lastUsage = lastUsage.takeUnless { redactCodex },
+        stepCount = stepCount,
+        translation = translation,
+        title = title,
+        isContextCheckpoint = isContextCheckpoint,
+        checkpointMeta = checkpointMeta,
+        charts = WebChartProjection.chartsOf(this),
+        companionRevision = me.rerere.rikkihub.data.board.CompanionRevision.of(this),
+        hasCodexDetails = codex != null,
+        cliHistoryStatus = cliHistoryStatus,
+        isSynthetic = isSynthetic,
+    )
+}

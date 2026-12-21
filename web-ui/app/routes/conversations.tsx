@@ -1567,6 +1567,7 @@ const ConversationTimeline = React.memo(
                       node={node}
                       message={message}
                       loading={isGenerating && index === selectedNodeMessages.length - 1}
+                      codexGenerating={replyMessageId === message.id}
                       isLastMessage={index === selectedNodeMessages.length - 1}
                       isCliSession={isCliSession}
                       canEditAgyHistory={canEditAgyHistory && !isGenerating && !revisionBusy && !awaitingApproval &&
@@ -3407,7 +3408,7 @@ function ConversationsPageInner() {
                 selectedNodeMessages={selectedNodeMessages}
                 refine={refine}
                 isGenerating={!syncing && (detail?.isGenerating ?? false)}
-                replyMessageId={detail?.replyMessageId}
+                replyMessageId={detail?.isGenerating ? detail.replyMessageId : null}
                 revisionBusy={syncing || compressRunning}
                 isCliSession={isCliSession}
                 settings={settings}

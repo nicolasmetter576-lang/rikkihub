@@ -329,7 +329,8 @@ function EntryReader({ path, selection, query, close }: {
             {ordered.map(({ entry, caption, title }, i) => {
               const data = snapshots?.[reverse ? 1 - i : i];
               return [
-                caption, (pair || entry.kind === "acp") && t(`kinds.${entry.kind}`, { defaultValue: entry.kind }), title,
+                caption, (pair || entry.kind === "acp" || entry.kind === "request_part" || entry.kind === "request_delta") &&
+                  t(`kinds.${entry.kind}`, { defaultValue: entry.kind }), title,
                 data?.attempt && t("reconstruction.attempt", { attempt: data.attempt }),
                 entry.source, data?.model, `#${entry.sequence}`,
               ].filter(Boolean).join(" · ");
@@ -559,10 +560,10 @@ export function ContextJournal({ path, initialAnchor, labels, onCheckpoints, onJ
                                 {[t(`kinds.${entry.kind}`, { defaultValue: entry.kind }), entry.source, formatBytes(entry.bytes), entry.digest.slice(0, 10)].filter(Boolean).join(" · ")}
                               </span>
                             </button>
-                            <Button variant={selected ? "secondary" : "outline"} size="xs" aria-pressed={selected}
+                            {entry.kind !== "request_part" && entry.kind !== "request_delta" && <Button variant={selected ? "secondary" : "outline"} size="xs" aria-pressed={selected}
                               onClick={() => selected ? setBase(undefined) : base ? setSelection([base, choice]) : setBase(choice)}>
                               <GitCompare />{t(selected ? "cancel" : base ? "compare" : "selectBase")}
-                            </Button>
+                            </Button>}
                           </div>
                         </React.Fragment>
                       );

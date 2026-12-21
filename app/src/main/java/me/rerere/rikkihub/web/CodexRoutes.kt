@@ -63,6 +63,7 @@ private data class ResponseDetails(
     val usage: me.rerere.ai.core.TokenUsage?,
     val complete: Boolean?,
     val contextLength: Int?,
+    val attribution: String? = null,
 )
 
 @Serializable
@@ -106,7 +107,14 @@ internal fun Route.codexRoutes(
             val reply = entry?.messages?.find { it.id == message } ?: throw NotFoundException("No message")
             val receipt = reply.codex ?: throw NotFoundException("No details")
             call.response.header(HttpHeaders.CacheControl, "no-store")
-            call.respond(ResponseDetails(receipt, reply.usage, reply.usageComplete, reply.contextLength))
+            val timing = reply.codexTiming
+            // Older clients place the whole message's counters directly beside the last account.
+            val details = if (timing == null || timing.sameSource == true) {
+                ResponseDetails(receipt, reply.usage, reply.usageComplete, reply.contextLength)
+            } else {
+                ResponseDetails(receipt, null, null, null, if (timing.sameSource == false) "mixed" else "unknown")
+            }
+            call.respond(details)
         }
         get("/accounts") {
             call.response.header(HttpHeaders.CacheControl, "no-store")

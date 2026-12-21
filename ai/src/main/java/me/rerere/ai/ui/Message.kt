@@ -128,7 +128,30 @@ data class UIMessage(
     val codex: CodexReceipt? = null,
     val cliHistoryStatus: String? = null,
     val cliToolScope: String? = null,
+    val codexTiming: CodexTiming? = null,
 ) {
+    // An absent object predates request timing. A present object can have incomplete measurements.
+    @Serializable
+    data class CodexTiming(
+        val requestMs: Long?,
+        val sameSource: Boolean?,
+        // Retain evidence across a missing field without filling it into the latest receipt.
+        val earlierModel: String? = null,
+        val earlierTier: String? = null,
+        val earlierEffort: String? = null,
+    )
+
+    // Older non-streaming continuations could clear the receipt but keep Codex output items.
+    val hasCodexData: Boolean
+        get() = codex != null || codexTiming != null || parts.any { part ->
+            val metadata = part.metadata ?: return@any false
+            when (part) {
+                is UIMessagePart.Text -> "codex_item" in metadata
+                is UIMessagePart.Reasoning, is UIMessagePart.ServerTool -> "codex_account" in metadata
+                else -> false
+            }
+        }
+
     fun summaryAsText(maxLength: Int = Int.MAX_VALUE): String {
         val text = "[${role.name}]: " + parts.joinToString(separator = "\n") { part ->
             when (part) {

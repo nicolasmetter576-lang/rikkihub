@@ -732,7 +732,12 @@ private fun RecordedRequestView(
         }
     }
     if (request.partial || record.failed) Text(
-        stringResource(if (request.entry?.kind == "acp") R.string.journal_reconstruction_acp else R.string.journal_missing),
+        stringResource(when (request.entry?.kind) {
+            "acp" -> R.string.journal_reconstruction_acp
+            "request_delta" -> R.string.ctx_request_delta
+            "request_part" -> R.string.ctx_request_part
+            else -> R.string.journal_missing
+        }),
         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
     )
     if (mode == R.string.wc_read || mode == R.string.wc_raw) {

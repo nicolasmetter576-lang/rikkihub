@@ -22,20 +22,27 @@ internal data class NerdStats(
 }
 
 internal fun UIMessage.nerdStats(usage: TokenUsage): NerdStats {
-    val last = lastRequestUsage()
+    val involvesCodex = hasCodexData
+    val last = if (involvesCodex) lastUsage else lastRequestUsage()
     val context = last?.takeIf { it.promptTokens >= 0 && it.completionTokens >= 0 }
         ?.let { it.promptTokens.toLong() + it.completionTokens }
         ?.takeIf { it <= Int.MAX_VALUE }?.toInt()
     // Only old messages may estimate from creation/completion. Exact zero/negative never fall back.
     val finishedAt = finishedAt
-    val estimatedMillis = if (usageComplete == null && generationTimeMs == null && finishedAt != null) {
+    val estimatedMillis = if (!involvesCodex && usageComplete == null && generationTimeMs == null && finishedAt != null) {
         runCatching {
             Duration.between(createdAt.toJavaLocalDateTime(), finishedAt.toJavaLocalDateTime()).toMillis()
         }.getOrNull()?.takeIf { it > 0 }
     } else null
-    val durationMillis = if (finishedAt != null) {
-        (generationTimeMs ?: estimatedMillis)?.takeIf { it > 0 }
-    } else null
+    val timing = codexTiming
+    val durationMillis = when {
+        finishedAt == null -> null
+        !involvesCodex -> generationTimeMs ?: estimatedMillis
+        usageComplete != true || codex == null -> null
+        timing != null -> timing.requestMs.takeIf { timing.sameSource == true }
+        stepCount == 1 -> generationTimeMs
+        else -> null
+    }?.takeIf { it > 0 }
     val outputTokens = usage.completionTokens.takeIf { it > 0 || (it == 0 && usageComplete == true) }
     val rate = if (durationMillis != null && usageComplete != false && outputTokens != null && outputTokens > 0) {
         outputTokens.toDouble() / durationMillis * 1000

@@ -44,7 +44,17 @@
     "details": "请求详情",
     "reported": "服务端返回",
     "pending": "待确认",
-    "cached": "缓存",
+    "cached": "缓存读取",
+    "usageMissing": "用量未报告",
+    "unknown": "未知",
+    "unreported": "未报告",
+    "lastAccount": "最近的 Codex 账号",
+    "mixed": "混合来源",
+    "unconfirmed": "来源未确认",
+    "totals": "已报告合计",
+    "generating": "正在生成",
+    "incomplete": "不完整",
+    "detailError": "读取请求详情失败",
     "stop": "停止"
   },
   "nav": {

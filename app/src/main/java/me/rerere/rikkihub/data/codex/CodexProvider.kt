@@ -271,18 +271,26 @@ class CodexProvider internal constructor(
             throw CodexSelectionError(inputs.toList())
         }
         reportUsageAccount("codex:${account.id}")
+        val headers = providerSetting.mergeCustomHeaders(params.customHeaders)
+        val sessionId = params.resolvedSessionId(providerSetting)
+        val capture = params.requestCapture?.takeUnless { params.sensitiveContent }
         for (attempt in 0..1) {
             val delivery = Delivery(account, slot)
             val request = Request.Builder()
                 .url("$CODEX_API_BASE/responses")
-                .headers(providerSetting.mergeCustomHeaders(params.customHeaders))
+                .headers(headers)
                 .codexHeaders(account)
                 .header("Accept", "text/event-stream")
-                .configureSessionHeaders(CODEX_API_BASE, params.resolvedSessionId(providerSetting))
+                .configureSessionHeaders(CODEX_API_BASE, sessionId)
+                .apply {
+                    // ChatGPT routes prompt cache lookups by session-id, including on the upgrade GET.
+                    if (!sessionId.isNullOrBlank() && headers["session-id"] == null && headers["session_id"] == null) {
+                        header("session-id", sessionId)
+                    }
+                }
                 .tag(Delivery::class.java, delivery)
                 .tag(GenerationTrace::class.java, currentCoroutineContext()[GenerationTrace])
                 .tagSensitiveIf(params.sensitiveContent)
-                .captureTextRequest(params.requestCapture, "Codex")
                 .post(json.streamingJsonObjectBody(body))
                 .build()
             val decoder = CodexEvents(account.key, ::FinalAnswerInterruptedException)
@@ -309,13 +317,17 @@ class CodexProvider internal constructor(
                 val session = task?.session
                 val fallback = if (preferSocket && session != null) {
                     task.receipt = task.receipt?.copy(transport = "WebSocket")
-                    sockets.send(session, account.key, request, body, decoder, ::decode)
+                    sockets.send(session, account.key, request, body, decoder, capture, ::decode)
                 } else if (preferSocket) "standalone" else null
                 if (!preferSocket || fallback != null) {
                     task?.receipt = task?.receipt?.copy(transport = "HTTP", fallback = fallback)
-                    httpStream(request, ::decode)
+                    val post = if (capture == null) request else request.newBuilder()
+                        .captureTextRequest(capture, "Codex") { capture.writeCodexProjection(body, it) }
+                        .build()
+                    httpStream(post, ::decode)
                 }
                 decoder.onClosed()
+                capture?.completed(if (preferSocket && fallback == null) "Codex WebSocket" else "Codex POST")
 
                 if (inputs.isNotEmpty() || model in account.deniedModels || capability == null) {
                     repository.verified(account, model, inputs)

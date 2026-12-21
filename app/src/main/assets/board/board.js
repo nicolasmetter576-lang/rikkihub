@@ -2079,6 +2079,43 @@
   // ---------- layout & chrome ----------
   function label(key, fallback) { return (current && current.labels && current.labels[key]) || fallback; }
 
+  var panelObserver = window.ResizeObserver && new window.ResizeObserver(layoutFocusPanels);
+
+  function layoutFocusPanels() {
+    if (!panelObserver || !current || current.mode !== "focus") return;
+    var root = document.querySelector(".rk-panels");
+    var style = window.getComputedStyle(root);
+    if (style.display !== "grid") return;
+
+    // Share one grid row so offsets keep the natural scroll height without moving live iframes.
+    var gap = parseFloat(style.rowGap);
+    var panels = Array.prototype.slice.call(root.children);
+    var heights = panels.map(function (panel) { return panel.getBoundingClientRect().height; });
+    var next = [0, 0];
+    panels.forEach(function (panel, i) {
+      var wide = panel.classList.contains("wide");
+      var column = wide || next[0] <= next[1] ? 0 : 1;
+      var top = wide ? Math.max(next[0], next[1]) : next[column];
+      panel.style.setProperty("--rk-panel-cell", "1 / " + (column + 1));
+      panel.style.setProperty("--rk-panel-offset", top + "px");
+      next[column] = top + heights[i] + gap;
+      if (wide) next[1] = next[0];
+    });
+  }
+
+  function observeFocusPanels(root) {
+    if (!panelObserver) return;
+    panelObserver.disconnect();
+    if (current.mode !== "focus") return;
+    // The host can restore a scroll offset or locate a map before the first resize notification.
+    layoutFocusPanels();
+    Array.prototype.forEach.call(root.children, function (panel) {
+      panelObserver.observe(panel, { box: "border-box" });
+    });
+  }
+
+  window.addEventListener("resize", layoutFocusPanels);
+
   function panelBody(panel, mode) {
     var body = el("div", "rk-panel-body");
     if (panel.type === "FREE") {
@@ -2525,6 +2562,7 @@
     fresh.dataset.sig = isMapEditing ? ("editing:" + id + ":" + current.mode) : ("c" + (++buildCounter));
     unmountSubtree(node);
     node.replaceWith(fresh);
+    observeFocusPanels(fresh.parentElement);
     isolateMapEditor();
   }
 
@@ -2735,6 +2773,7 @@
     }
 
     reconcile(container, items);
+    observeFocusPanels(container);
     Object.keys(frames).forEach(function (k) {
       if (!document.body.contains(frames[k].iframe)) delete frames[k];
       else syncFrame(frames[k].iframe);

@@ -69,7 +69,7 @@ object ConcatenatedJsonObjects {
                 }
                 c == '{' -> {
                     if (ranges.size == MAX_SEGMENTS) return null
-                    val end = findObjectEnd(input, i) ?: return null
+                    val end = findContainerEnd(input, i) ?: return null
                     ranges += i..end
                     commaSinceLast = false
                     i = end + 1
@@ -81,8 +81,8 @@ object ConcatenatedJsonObjects {
         return ranges
     }
 
-    /** 从 [start] 处的 `{` 起找到与之配平的结束下标；未闭合返回 null。 */
-    private fun findObjectEnd(input: String, start: Int): Int? {
+    /** 从 [start] 处的 `{` 或 `[` 起找到与之配平的结束下标，未闭合返回 null。 */
+    internal fun findContainerEnd(input: String, start: Int): Int? {
         var depth = 0
         var inString = false
         var escaped = false

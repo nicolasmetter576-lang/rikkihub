@@ -55,7 +55,8 @@ internal suspend fun readRecordedRequest(id: Uuid, run: String, sequence: Long? 
         val record = ContextJournal.page(id, runId = run, userView = true).records.firstOrNull() ?: return@withContext null
         val entries = record.entries
         val targets = entries.filter {
-            it.kind == "request" || it.kind == "reconstruction" || it.kind == "acp" && it.source == "session/prompt"
+            it.kind == "request" || it.partialRequest || it.kind == "reconstruction" ||
+                it.kind == "acp" && it.source == "session/prompt"
         }
         suspend fun read(entry: ContextEntry) = ContextJournal.read(id, entry.sequence)
         val target = if (sequence != null) {
@@ -65,7 +66,8 @@ internal suspend fun readRecordedRequest(id: Uuid, run: String, sequence: Long? 
         } else targets.lastOrNull()
         val omitted = entries.filter { it.title.startsWith("未带入 · ") }
         val raw = target?.let { read(it) ?: return@withContext null } ?: ""
-        val json = if (raw.isBlank() || raw.length > 4 * 1024 * 1024) null else runCatching { Json.parseToJsonElement(raw) as? JsonObject }.getOrNull()
+        val json = if (target?.kind == "request_part" || raw.isBlank() || raw.length > 4 * 1024 * 1024) null
+            else runCatching { Json.parseToJsonElement(raw) as? JsonObject }.getOrNull()
         val version = if (target?.kind == "reconstruction") {
             (json?.get("templateVersion") as? JsonPrimitive)?.contentOrNull
                 ?: (json?.get("version") as? JsonPrimitive)?.contentOrNull
@@ -100,7 +102,7 @@ internal suspend fun readRecordedRequest(id: Uuid, run: String, sequence: Long? 
             }
         }
         if (grouped.isEmpty()) {
-            if (target?.kind == "request" && raw.isNotBlank()) field(target.title, raw)
+            if (target?.kind == "request" || target?.partialRequest == true) field(target.title, raw)
             else for (item in entries) {
                 if (item in omitted) continue
                 when (item.kind) {
@@ -116,7 +118,8 @@ internal suspend fun readRecordedRequest(id: Uuid, run: String, sequence: Long? 
                 }
             }
         }
-        val links = entries.mapNotNull { entry ->
+        // A repeated phrase cannot identify which message was sent in a fragment or incremental frame.
+        val links = if (target?.partialRequest == true) emptyList() else entries.mapNotNull { entry ->
             if (entry.kind != "source_text") return@mapNotNull null
             val source = runCatching { Json.decodeFromString<ContextSourceLink>(entry.source) }.getOrNull() ?: return@mapNotNull null
             val text = read(entry) ?: return@mapNotNull null
@@ -259,6 +262,7 @@ internal fun changedSources(before: RecordedRequest, after: RecordedRequest): Li
 
 internal suspend fun compareRequests(before: RecordedRequest, after: RecordedRequest): String? =
     withContext(Dispatchers.Default) {
+        if (before.entry?.partialRequest == true || after.entry?.partialRequest == true) return@withContext null
         if (before.parts.isEmpty() || after.parts.isEmpty()) return@withContext null
         fun RecordedRequest.text() = parts.joinToString("\n\n") { part ->
             val tokens = part.tokens?.let { " · ≈ $it Token" }.orEmpty()

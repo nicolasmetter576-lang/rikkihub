@@ -82,7 +82,7 @@ class CodexEvents(
                 val output = (response["output"] as? JsonArray).orEmpty().filterIsInstance<JsonObject>()
                 if (type == "response.completed") {
                     check(response.field("status") in listOf(null, "completed")) { "Codex response not complete" }
-                    responseId = response.field("id")
+                    responseId = (response["id"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.takeIf { it.isNotBlank() }
                     completedOutput = output.ifEmpty { items.values.toList() }
                     output.forEachIndexed { position, value ->
                         if (value.field("id") in done || position in items) return@forEachIndexed
@@ -98,8 +98,8 @@ class CodexEvents(
                     }
                     check(meaningful || chunks.any { it.isOutput() }) { "Codex returned an empty response" }
                 }
-                confirmedModel = response.field("model")
-                confirmedTier = response.field("service_tier")
+                confirmedModel = response.field("model")?.takeIf { it.isNotBlank() }
+                confirmedTier = response.field("service_tier")?.takeIf { it.isNotBlank() }
             }
         }
         val result = delegate.acceptPayload(data)
