@@ -22,6 +22,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.serialization.json.*
 import me.rerere.rikkihub.data.ai.tavern.*
+import me.rerere.rikkihub.data.character.PresetPorting
 import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.datastore.getAssistantById
 import me.rerere.rikkihub.data.repository.ConversationRepository
@@ -234,7 +235,11 @@ internal fun Route.tavernScriptRoutes(
                 }
             }
             // Keep the selected JSON as text all the way to the downloaded file.
-            call.respond(buildJsonObject { put("content", output.toString()) })
+            val shared = PresetPorting.forSharing(output)
+            call.respond(buildJsonObject {
+                put("content", shared.toString())
+                put("removedConnection", shared !== output)
+            })
         }
     }
     route("/tavern/scripts") { scriptLibrary() }
@@ -249,17 +254,23 @@ internal fun Route.tavernScriptRoutes(
                 ?.takeIf { it.assistantId == id } ?: throw NotFoundException("Conversation not found")
             val card = characters?.let { ActiveCharacter.resolve(it, settings, conversation.characterId) }
             val input = TavernScriptInput(owner, settings, card, conversation)
+            val actions = input.activeScripts.flatMap { (key, binding) ->
+                binding.second.visibleButtons.map { name -> input.scriptKeys.getValue(key).trimEnd('/') to name }
+            }.groupingBy { it }.eachCount()
             val buttons = buildJsonArray {
                 for ((key, binding) in input.activeScripts) {
                     val (source, item) = binding
-                    if (item.buttons.isEmpty()) continue
-                    val version = scriptFingerprint(item.raw.getValue("content").jsonPrimitive.content)
-                    for (name in item.buttons) add(buildJsonObject {
+                    val names = item.visibleButtons
+                    if (names.isEmpty()) continue
+                    val version = item.version
+                    for (name in names) add(buildJsonObject {
                         put("script_key", key)
                         put("identity", item.identity)
+                        put("location", item.location)
+                        if (actions.getValue(input.scriptKeys.getValue(key).trimEnd('/') to name) > 1) put("unpinnable", true)
                         put("version", version)
                         put("button_name", name)
-                        put("button_id", "$key/$name")
+                        put("button_id", JsonArray(listOf(JsonPrimitive(key), JsonPrimitive(name))).toString())
                         put("script_name", item.name)
                         put("source", source)
                     })
@@ -275,11 +286,15 @@ internal fun Route.tavernScriptRoutes(
             val live = runtime?.webGenerationResult(key)
             val text = if (live == null || live["missing"] != null)
                 service.webGenerationResults(chat, owner)?.heldEdits?.value?.get("$key.txt") else null
-            call.respond(when {
+            val result = when {
                 text != null -> Json.parseToJsonElement(text).jsonObject
                 live != null -> live
                 else -> buildJsonObject { put("missing", true) }
-            })
+            }
+            val variables = if (call.request.queryParameters["deliver"] == "true" &&
+                "data" in result && "failed" !in result && "cancelled" !in result
+            ) runtime?.webResultVariables(key) else null
+            call.respond(if (variables == null) result else JsonObject(result + ("variables" to variables)))
         }
         get("/running") {
             val id = call.parameters["id"].toUuid("assistantId")
@@ -344,6 +359,18 @@ internal fun Route.tavernScriptRoutes(
             }
             call.respond(buildJsonObject { put("ok", true) })
         }
+        post("/recover-variables") {
+            val owner = call.parameters["id"].toUuid("assistantId")
+            val body = call.receive<JsonObject>()
+            val chat = (body["chat"] as? JsonPrimitive)?.contentOrNull.toUuid("conversationId")
+            val generation = (body["generation"] as? JsonPrimitive)?.longOrNull
+                ?: throw BadRequestException("Missing conversation generation")
+            val before = body["before"] as? JsonObject ?: throw BadRequestException("Missing prior variables")
+            val next = body["next"] as? JsonObject ?: throw BadRequestException("Missing edited variables")
+            service.recoverScriptVariables(chat, owner, generation, before, next)
+            call.respond(JsonPrimitive(true))
+        }
+
         post("/call") {
             val id=call.parameters["id"].toUuid("assistantId")
             val message=call.receive<JsonObject>()
@@ -358,7 +385,12 @@ internal fun Route.tavernScriptRoutes(
             }
             val result = try {
                 val value = service.webScriptAction(target, id, panel, action, data)
-                buildJsonObject { put("data", value) }
+                val requestId = if (action == "generate") data.jsonObject["requestId"]?.jsonPrimitive?.contentOrNull else null
+                val variables = requestId?.let { service.currentTavernChat(target, id)?.webResultVariables(it) }
+                buildJsonObject {
+                    put("data", value)
+                    if (variables != null) put("variables", variables)
+                }
             } catch (cancel: CancellationException) {
                 currentCoroutineContext().ensureActive()
                 if (action != "generate") throw cancel

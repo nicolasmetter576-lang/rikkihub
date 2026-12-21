@@ -1,8 +1,9 @@
 import * as React from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
+import { v5 as uuidv5 } from "uuid";
 
-import api from "~/services/api";
+import api, { ApiError } from "~/services/api";
 import { Button } from "~/components/ui/button";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "~/components/ui/dialog";
 import { extractErrorMessage } from "~/lib/error";
@@ -52,12 +53,31 @@ type ListState = {
 };
 type QuickState = { preset: Entry[]; global: Entry[]; enabled: boolean };
 type Row = { entry: Entry; path: string; enabled: boolean };
+type ButtonStatus = Record<
+  string,
+  { hidden: boolean; names: string[]; error?: string; uncertain?: boolean; pending?: boolean }
+>;
+type ScriptIssue = {
+  id: string;
+  ticket: number;
+  uncertain?: boolean;
+  pendingKey?: string;
+  source: string;
+  name: string;
+  location?: string;
+  error: string;
+};
 type Quick = {
   button_id: string;
   button_name: string;
   script_name: string;
   source: string;
   script_key?: string;
+  origin_key?: string;
+  unavailable?: boolean;
+  unpinnable?: boolean;
+  location?: string;
+  pin?: string;
   duplicate?: boolean;
   content?: string;
   version?: string;
@@ -96,22 +116,68 @@ function quickButtons(data: QuickState): Quick[] {
     for (const { entry } of rows) {
       if (entry.type === "script") counts.set(entry.id, (counts.get(entry.id) ?? 0) + 1);
     }
-    for (const { entry } of rows.filter(runnable)) {
+    const bindings = new Map<string, { pin: string; location: string }>();
+    const walk = (entries: Entry[], parents: string[], labels: string[], prefix: string) => {
+      const byId = new Map<string | undefined, number>();
+      const byName = new Map<string, number>();
+      for (const entry of entries) {
+        if (!entry || typeof entry !== "object") continue;
+        const named = JSON.stringify([entry.id, entry.name]);
+        byId.set(entry.id, (byId.get(entry.id) ?? 0) + 1);
+        byName.set(named, (byName.get(named) ?? 0) + 1);
+      }
+      entries.forEach((entry, index) => {
+        if (!entry || typeof entry !== "object") return;
+        const path = prefix + index;
+        const named = JSON.stringify([entry.id, entry.name]);
+        // Only ambiguous siblings need a content-derived identifier. Script data,
+        // order and the names of unique IDs do not affect the pin.
+        const segment =
+          entry.id && byId.get(entry.id) === 1
+            ? [entry.id]
+            : byName.get(named) === 1
+              ? [entry.id, entry.name]
+              : [entry.id, entry.name, uuidv5(String(entry.content ?? ""), uuidv5.URL)];
+        const chain = [...parents, JSON.stringify(segment)];
+        if (entry.type === "folder" && Array.isArray(entry.scripts)) {
+          walk(entry.scripts, chain, [...labels, entry.name ?? ""], path + ".");
+        } else {
+          const number = path
+            .split(".")
+            .map((i) => Number(i) + 1)
+            .join(".");
+          bindings.set(path, {
+            pin: JSON.stringify(chain),
+            location: [...labels, number].join(" / "),
+          });
+        }
+      });
+    };
+    walk(data[source], [], [], "");
+    const owners = new Map<string, Quick>();
+    for (const { entry, path } of rows.filter(runnable)) {
       let key = source + "/" + (entry.id || source + "-" + keys.size);
       while (keys.has(key)) key += "/";
       keys.add(key);
-      if (entry.button?.enabled === false) continue;
+      if (entry.button?.enabled === false || !Array.isArray(entry.button?.buttons)) continue;
       for (const button of entry.button?.buttons ?? [])
-        if (button?.name && button.visible !== false)
-          result.push({
+        if (button?.name && button.visible !== false) {
+          const action: Quick = {
+            ...bindings.get(path),
             button_name: button.name,
             script_name: entry.name ?? "",
             source,
-            button_id: key + "/" + button.name,
+            button_id: JSON.stringify([key, button.name]),
             script_key: key,
             duplicate: (counts.get(entry.id) ?? 0) > 1,
             content: entry.content,
-          });
+          };
+          const keyForPin = JSON.stringify([action.pin, button.name]);
+          const other = owners.get(keyForPin);
+          if (other) other.unpinnable = action.unpinnable = true;
+          owners.set(keyForPin, action);
+          result.push(action);
+        }
     }
   }
   return result;
@@ -129,6 +195,7 @@ function patch(tree: Entry[], rows: Row[], change: Partial<Entry>) {
 }
 type Draft = { key: string; row?: Row; before: Entry[]; code: string; operation: string };
 const editorDrafts = new Map<string, Draft>();
+type ScriptUndo = { before: Entry[]; after: Entry[] } | { added: string[] };
 type ImportFile = { file: File; operation: string; folders?: { id: string; name: string }[] };
 
 export function ScriptManager({
@@ -137,12 +204,18 @@ export function ScriptManager({
   onChange,
   onShow,
   onPreventFollowups,
+  onRestoreButtons,
+  buttonStatus,
+  undoHistory,
 }: {
   assistantId?: string;
   onClose: () => void;
   onChange?: (state: ListState) => void;
   onShow?: () => void;
   onPreventFollowups?: () => void;
+  onRestoreButtons?: () => void;
+  buttonStatus?: ButtonStatus;
+  undoHistory?: Map<string, ScriptUndo>;
 }) {
   const { t } = useTranslation("tavern");
   const url = assistantId ? "assistants/" + assistantId + "/scripts" : "tavern/scripts";
@@ -160,9 +233,12 @@ export function ScriptManager({
   const [failedFiles, setFailedFiles] = React.useState<ImportFile[]>([]);
   const file = React.useRef<HTMLInputElement>(null);
   const folder = React.useRef<HTMLInputElement>(null);
-  const [undo, setUndo] = React.useState<
-    { before: Entry[]; after: Entry[] } | { added: string[] }
-  >();
+  const [undo, showUndo] = React.useState(() => undoHistory?.get(initialSource));
+  function setUndo(record?: ScriptUndo) {
+    if (record) undoHistory?.set(source, record);
+    else undoHistory?.delete(source);
+    if (shown.current === source) showUndo(record);
+  }
   const [loading, setLoading] = React.useState(false);
   const [attempt, setAttempt] = React.useState(0);
   const pendingWrites = React.useRef(Promise.resolve());
@@ -184,7 +260,7 @@ export function ScriptManager({
             setPicking(false);
             setSelectedOnly(false);
             setSelection([]);
-            setUndo(undefined);
+            showUndo(undoHistory?.get(requested));
             setFailedFiles([]);
             setRetryChange(undefined);
           }
@@ -201,7 +277,7 @@ export function ScriptManager({
     return () => {
       live = false;
     };
-  }, [url, requested, t, attempt]);
+  }, [url, requested, t, attempt, undoHistory]);
   const rows = list(state?.rows ?? []);
   const selected = rows.filter((r) => selection.includes(state!.identities[r.path]));
   function commit(data: ListState) {
@@ -230,9 +306,7 @@ export function ScriptManager({
         );
         if (revision.current.get(source) === seq) {
           commit(latest);
-          if (shown.current === source) {
-            setUndo(remember ? { before: previous, after: next } : undefined);
-          }
+          setUndo(remember ? { before: previous, after: next } : undefined);
         }
         return true;
       } catch (e) {
@@ -309,7 +383,10 @@ export function ScriptManager({
   async function exportRows() {
     try {
       if (picking && !selection.length) return;
-      const { content } = await api.post<{ content: string }>(url + "/export", {
+      const { content, removedConnection } = await api.post<{
+        content: string;
+        removedConnection: boolean;
+      }>(url + "/export", {
         source,
         all: !picking,
         selection,
@@ -318,6 +395,7 @@ export function ScriptManager({
       link.href = URL.createObjectURL(new Blob([content], { type: "application/json" }));
       link.download = "scripts.json";
       link.click();
+      if (removedConnection) toast(t("scripts.removedConnection"));
       setTimeout(() => URL.revokeObjectURL(link.href), 1000);
     } catch (e) {
       setError(extractErrorMessage(e, t("scripts.failed")));
@@ -374,6 +452,11 @@ export function ScriptManager({
         <DialogHeader>
           <DialogTitle>{t(assistantId ? "scripts.title" : "scripts.globalTitle")}</DialogTitle>
         </DialogHeader>
+        {onRestoreButtons && !draft && !picking && (
+          <Button type="button" variant="outline" onClick={onRestoreButtons}>
+            {t("scripts.restoreButtons")}
+          </Button>
+        )}
         {onPreventFollowups && !draft && !picking && (
           <Button type="button" variant="outline" onClick={onPreventFollowups}>
             {t("scripts.preventFollowups")}
@@ -730,6 +813,17 @@ export function ScriptManager({
                     {(selectedOnly ? selected : visible).map((row) => {
                       const { entry, path } = row;
                       const identity = state.identities[path];
+                      const live = buttonStatus?.[source + "/" + identity];
+                      const definitions = Array.isArray(entry.button?.buttons)
+                        ? entry.button.buttons
+                        : [];
+                      const names =
+                        live?.names ??
+                        (entry.button?.enabled === false
+                          ? []
+                          : definitions
+                              .filter((b) => b?.name && b.visible !== false)
+                              .map((b) => b.name));
                       const known =
                         entry.type === "script" ||
                         (entry.type === "folder" && Array.isArray(entry.scripts));
@@ -774,6 +868,30 @@ export function ScriptManager({
                               onPointerLeave={cancelPress}
                             >
                               {entry.name || t("scripts.new")}
+                              {entry.type === "script" && (
+                                <span className="block break-words text-xs text-muted-foreground">
+                                  {names.length
+                                    ? t("scripts.buttonsVisible", { names: names.join(" · ") })
+                                    : live?.error
+                                      ? null
+                                      : (live?.hidden ?? definitions.length > 0)
+                                        ? t("scripts.buttonsHidden")
+                                        : live
+                                          ? t("scripts.buttonsEmpty")
+                                          : t("scripts.buttonsNone")}
+                                  {live?.error && (
+                                    <span className="block text-destructive">
+                                      {live.uncertain
+                                        ? t(
+                                            live.pending
+                                              ? "scripts.pendingStartup"
+                                              : "scripts.uncertainStartup",
+                                          )
+                                        : t("scripts.loadError") + " · " + live.error}
+                                    </span>
+                                  )}
+                                </span>
+                              )}
                             </span>
                           )}
                           {!picking && (!known || entry.type !== "folder") && (
@@ -828,33 +946,83 @@ type TavernButtonProps = {
   reserveScriptChat?: () => string;
 } & { tavernMode: boolean };
 
+type VariableDraft = {
+  text: string;
+  variables: { before: Record<string, unknown>; next: Record<string, unknown> };
+};
+type HeldEdit = string | VariableDraft | { text: string; previousKey: [string, string] };
 type LocalEdits = {
-  heldEdits: Record<string, string>;
-  hold: (id: string, value?: string) => void;
+  heldEdits: Record<string, HeldEdit>;
+  hold: (id: string, value?: string | VariableDraft, previousKey?: [string, string]) => void;
+  recover?: (id: string, draft: VariableDraft) => Promise<void>;
 };
 
 function HeldScriptEdits({
   heldEdits,
   hold,
+  recover,
   unsaved,
   retry,
 }: LocalEdits & { unsaved?: string; retry?: () => void }) {
   const { t } = useTranslation("tavern");
+  const [working, setWorking] = React.useState<string[]>([]);
   if (Object.keys(heldEdits).length === 0) return null;
   return (
     <details className="max-h-44 overflow-y-auto" open={unsaved ? true : undefined}>
       <summary className="cursor-pointer text-sm">
         {t("scripts.held")} · {Object.keys(heldEdits).length}
       </summary>
-      {Object.entries(heldEdits).map(([id, text]) => (
+      {Object.entries(heldEdits).map(([id, edit]) => (
         <div key={id} className="flex items-start gap-2">
-          <p className="min-w-0 flex-1 whitespace-pre-wrap break-words select-text">{text}</p>
-          {id === unsaved && retry && (
+          <div className="min-w-0 flex-1">
+            {typeof edit !== "string" && "previousKey" in edit && (
+              <span className="block text-xs text-muted-foreground select-none">
+                {t("scripts.previousGeneration")}
+              </span>
+            )}
+            <p className="whitespace-pre-wrap break-words select-text">
+              {typeof edit === "string" ? edit : edit.text}
+            </p>
+          </div>
+          {id === unsaved && retry ? (
             <Button type="button" size="sm" variant="outline" onClick={retry}>
               {t("scripts.retry")}
             </Button>
+          ) : (
+            typeof edit !== "string" &&
+            "variables" in edit &&
+            recover && (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                disabled={working.includes(id)}
+                onClick={async () => {
+                  setWorking((current) => [...current, id]);
+                  try {
+                    await recover(id, edit);
+                  } finally {
+                    setWorking((current) => current.filter((item) => item !== id));
+                  }
+                }}
+              >
+                {t("scripts.retry")}
+              </Button>
+            )
           )}
-          <Button type="button" size="sm" variant="ghost" onClick={() => hold(id)}>
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            disabled={working.includes(id)}
+            onClick={() =>
+              hold(
+                id,
+                undefined,
+                typeof edit !== "string" && "previousKey" in edit ? edit.previousKey : undefined,
+              )
+            }
+          >
             {t("scripts.remove")}
           </Button>
         </div>
@@ -867,7 +1035,7 @@ export function TavernButtons(props: TavernButtonProps) {
   const { assistantId, chat, generation, tavernMode } = props;
   const { t } = useTranslation("tavern");
   const latest = React.useRef(new Map<string, IDBTransaction>());
-  const [heldEdits, setHeldEdits] = React.useState<Record<string, string>>({});
+  const [heldEdits, setHeldEdits] = React.useState<Record<string, HeldEdit>>({});
   const owner = JSON.stringify([assistantId, chat, generation ?? 0]);
   const storage = React.useRef<IDBDatabase | undefined>(undefined);
   React.useEffect(() => {
@@ -892,19 +1060,38 @@ export function TavernButtons(props: TavernButtonProps) {
         return;
       }
       storage.current = db;
+      const prefix = JSON.stringify([assistantId, chat]).slice(0, -1) + ",";
       let cursor: IDBRequest<IDBCursorWithValue | null>;
       try {
-        const range = IDBKeyRange.bound([owner, ""], [owner, "\uffff"]);
+        const range = IDBKeyRange.bound([prefix], [prefix + "\uffff"]);
         cursor = db.transaction("edits").objectStore("edits").openCursor(range);
       } catch {
         return;
       }
-      const restored: Record<string, string> = {};
+      const restored: Record<string, HeldEdit> = {};
       cursor.onsuccess = () => {
         if (!active) return;
         if (cursor.result) {
-          const [, key] = cursor.result.key as string[];
-          restored[key] = cursor.result.value;
+          const key = cursor.result.key as [string, string];
+          const [storedOwner, id] = key;
+          const value: string | VariableDraft = cursor.result.value;
+          if (storedOwner === owner) restored[id] = value;
+          else {
+            // Undoing a deletion retains the chat ID but advances its generation.
+            // Keep the old text accessible without giving it a new write target.
+            const previous = Number(storedOwner.slice(prefix.length, -1));
+            if (
+              Number.isSafeInteger(previous) &&
+              previous >= 0 &&
+              previous < (generation ?? 0) &&
+              storedOwner === JSON.stringify([assistantId, chat, previous])
+            ) {
+              restored[JSON.stringify(key)] = {
+                text: typeof value === "string" ? value : value.text,
+                previousKey: key,
+              };
+            }
+          }
           cursor.result.continue();
         } else setHeldEdits((now) => ({ ...restored, ...now }));
       };
@@ -914,10 +1101,10 @@ export function TavernButtons(props: TavernButtonProps) {
       storage.current?.close();
       storage.current = undefined;
     };
-  }, [owner, chat]);
+  }, [owner, chat, assistantId, generation]);
 
   const hold = React.useCallback(
-    (id: string, value?: string) => {
+    (id: string, value?: string | VariableDraft, previousKey?: [string, string]) => {
       // Show an incoming edit immediately. Keep it visible through a failed
       // delete and never let an older transaction erase a newer version.
       if (value !== undefined) setHeldEdits((current) => ({ ...current, [id]: value }));
@@ -947,7 +1134,7 @@ export function TavernButtons(props: TavernButtonProps) {
             });
         };
         const store = tx.objectStore("edits");
-        if (value === undefined) store.delete([owner, id]);
+        if (value === undefined) store.delete(previousKey ?? [owner, id]);
         else store.put(value, [owner, id]);
       } catch {
         latest.current.delete(id);
@@ -956,8 +1143,29 @@ export function TavernButtons(props: TavernButtonProps) {
     },
     [owner, t],
   );
-  if (!tavernMode) return <HeldScriptEdits heldEdits={heldEdits} hold={hold} />;
-  return <TavernControls {...props} heldEdits={heldEdits} hold={hold} />;
+  const recover = chat
+    ? async (id: string, edit: VariableDraft) => {
+        try {
+          await api.post(
+            "assistants/" + assistantId + "/scripts/recover-variables",
+            {
+              chat,
+              generation: generation ?? 0,
+              before: edit.variables.before,
+              next: edit.variables.next,
+            },
+            { retry: 0 },
+          );
+          hold(id);
+        } catch (error) {
+          if (error instanceof ApiError && error.code === 409)
+            toast.error(t("scripts.variableConflict"));
+          else toast.error(extractErrorMessage(error, t("scripts.failed")));
+        }
+      }
+    : undefined;
+  if (!tavernMode) return <HeldScriptEdits heldEdits={heldEdits} hold={hold} recover={recover} />;
+  return <TavernControls {...props} heldEdits={heldEdits} hold={hold} recover={recover} />;
 }
 
 function TavernControls({
@@ -977,6 +1185,7 @@ function TavernControls({
   isGenerating,
   heldEdits,
   hold,
+  recover,
 }: TavernButtonProps & LocalEdits) {
   const { t } = useTranslation("tavern");
   const frame = React.useRef<HTMLIFrameElement>(null);
@@ -984,10 +1193,39 @@ function TavernControls({
   const [open, setOpen] = React.useState(false);
   const [dynamic, setDynamic] = React.useState<Quick[]>();
   const [allButtons, setAllButtons] = React.useState(false);
-  const [collapsed, setCollapsed] = React.useState(false);
-  function buttonOrigin(action: Quick) {
-    const source = action.source ?? action.button_id.split("/")[0];
-    const name = source.startsWith("worldbook:")
+  const [buttonStatus, setButtonStatus] = React.useState<ButtonStatus>();
+  const undoHistory = React.useMemo(() => new Map<string, ScriptUndo>(), [assistantId, chat]);
+  const preferenceKey = "rikkihub:tavern:shortcuts:" + assistantId;
+  const [preferences, setPreferences] = React.useState<{ collapsed: boolean; pins: string[] }>(
+    () => {
+      try {
+        const saved = JSON.parse(localStorage.getItem(preferenceKey) ?? "null");
+        if (Array.isArray(saved?.pins))
+          return { collapsed: saved.collapsed === true, pins: saved.pins };
+      } catch {
+        /* Keep shortcuts usable without persistent storage. */
+      }
+      return { collapsed: false, pins: [] };
+    },
+  );
+  const { pins, collapsed } = preferences;
+  function changeShortcuts(next: typeof preferences) {
+    setPreferences(next);
+    try {
+      localStorage.setItem(preferenceKey, JSON.stringify(next));
+    } catch {
+      /* The current conversation retains its layout. */
+    }
+  }
+  function pinKey(action: Quick) {
+    return JSON.stringify([
+      action.source === "character" ? "character:" + characterId : action.source,
+      action.pin ?? action.identity ?? action.origin_key ?? action.script_key,
+      action.button_name,
+    ]);
+  }
+  function sourceName(source: string) {
+    return source.startsWith("worldbook:")
       ? (books?.find((entry) => "worldbook:" + entry.id === source)?.name ?? t("scripts.worldbook"))
       : t(
           source === "global"
@@ -996,7 +1234,24 @@ function TavernControls({
               ? "scripts.character"
               : "scripts.preset",
         );
-    return name + " · " + action.script_name;
+  }
+  function buttonLabel(action: Quick) {
+    return action.unavailable
+      ? action.button_name + " · " + t("scripts.loadError")
+      : action.button_name;
+  }
+  function buttonOrigin(action: Quick) {
+    const name = sourceName(action.source);
+    const repeated = actions.some(
+      (other) =>
+        other !== action &&
+        other.source === action.source &&
+        other.script_name === action.script_name &&
+        other.button_name === action.button_name,
+    );
+    const place =
+      action.location && (repeated || action.location.includes("/")) ? action.location : undefined;
+    return [name, place, action.script_name].filter(Boolean).join(" · ");
   }
   const [bound, setBound] = React.useState<Quick[]>();
   const [changes, setChanges] = React.useState(0);
@@ -1022,6 +1277,7 @@ function TavernControls({
   }, [assistantId, chat, characterId, sources, changes, preset, enabled, globalScripts]);
   const [busy, setBusy] = React.useState(false);
   const [failure, setFailure] = React.useState<string>();
+  const [scriptIssue, setScriptIssue] = React.useState<ScriptIssue>();
   const [html, setHtml] = React.useState("");
   const target = React.useRef<string | Quick | undefined>(undefined);
   const pressed = React.useRef<Quick | undefined>(undefined);
@@ -1035,19 +1291,36 @@ function TavernControls({
   };
   const message = React.useRef<MessageView | undefined>(undefined);
   const source = React.useMemo(() => (Array.isArray(preset) ? (preset as Entry[]) : []), [preset]);
-  const actions = React.useMemo(
-    () =>
-      dynamic ??
-      bound ??
-      quickButtons(
-        config ?? {
-          preset: source,
-          enabled,
-          global: Array.isArray(globalScripts) ? globalScripts : [],
-        },
-      ),
-    [dynamic, bound, config, source, enabled, globalScripts],
-  );
+  const actions = React.useMemo(() => {
+    const declared = quickButtons(
+      config ?? {
+        preset: source,
+        enabled,
+        global: Array.isArray(globalScripts) ? globalScripts : [],
+      },
+    );
+    const running = dynamic ?? bound;
+    if (!running) return declared;
+    const origins = new Map(declared.map((item) => [item.script_key, item]));
+    return running.map((action) => {
+      const original = origins.get(action.origin_key ?? action.script_key);
+      if (!original || action.script_name !== original.script_name) return action;
+      return {
+        ...action,
+        pin: original.pin,
+        unpinnable: action.unpinnable,
+        location: action.location ?? original.location,
+      };
+    });
+  }, [dynamic, bound, config, source, enabled, globalScripts]);
+  const ordered = React.useMemo(() => {
+    const rank = (action: Quick) => {
+      if (action.unpinnable) return pins.length;
+      const position = pins.indexOf(pinKey(action));
+      return position === -1 ? pins.length : position;
+    };
+    return pins.length ? [...actions].sort((a, b) => rank(a) - rank(b)) : actions;
+  }, [actions, pins, characterId]);
   const url = "assistants/" + assistantId + "/scripts/call";
   type Panel = { id: string; conversation: string; controller: AbortController; opened: boolean };
   const panel = React.useRef<Panel | undefined>(undefined);
@@ -1058,6 +1331,7 @@ function TavernControls({
   >([]);
   type GenerationResult = {
     data?: string;
+    variables?: unknown;
     cancelled?: boolean;
     missing?: boolean;
     failed?: boolean;
@@ -1218,7 +1492,7 @@ function TavernControls({
   const resultOf = React.useCallback(
     (target: string, requestId: string, signal?: AbortSignal) =>
       api.get<GenerationResult>("assistants/" + assistantId + "/scripts/result", {
-        searchParams: { chat: target, requestId },
+        searchParams: { chat: target, requestId, ...(signal && { deliver: true }) },
         signal,
         timeout: false,
         retry: 0,
@@ -1233,7 +1507,7 @@ function TavernControls({
   );
   const invoke = React.useCallback(
     (p: Panel, action: string, data: unknown = {}) =>
-      api.post<{ data: unknown; cancelled?: boolean }>(
+      api.post<{ data: unknown; cancelled?: boolean; variables?: unknown }>(
         url,
         { chat: p.conversation, draft: !chat, panel: p.id, action, data },
         {
@@ -1294,6 +1568,8 @@ function TavernControls({
     setOpen(false);
     setPending([]);
     setDynamic(undefined);
+    setButtonStatus(undefined);
+    setScriptIssue(undefined);
     setSurface(false);
   }
   React.useEffect(() => {
@@ -1317,6 +1593,10 @@ function TavernControls({
         setOpen(false);
         return;
       }
+      if (kind === "buttonStatus") {
+        setButtonStatus(data);
+        return;
+      }
       if (kind === "buttons") {
         setDynamic(data);
         return;
@@ -1325,8 +1605,13 @@ function TavernControls({
         setSurface(!!data);
         return;
       }
+      if (kind === "problemCleared") {
+        setScriptIssue((issue) => (issue?.ticket === data ? undefined : issue));
+        return;
+      }
       if (kind === "problem") {
-        setFailure([data.name, data.error].filter(Boolean).join(" · "));
+        if (data.ticket) setScriptIssue(data);
+        else setFailure([data.name, data.error].filter(Boolean).join(" · "));
         return;
       }
       if (kind === "received") {
@@ -1343,7 +1628,10 @@ function TavernControls({
         if (typeof data === "string") hold(createId(), data);
         else {
           setUnsaved(data.id);
-          hold(data.id, data.text);
+          hold(
+            data.id,
+            data.variables ? { text: data.text, variables: data.variables } : data.text,
+          );
         }
         return;
       }
@@ -1428,6 +1716,7 @@ function TavernControls({
             data: response.data,
             cancelled: response.cancelled,
             receipt: generation && !response.cancelled ? generation : undefined,
+            variables: response.variables,
           });
         })
         .catch((err) =>
@@ -1459,12 +1748,14 @@ function TavernControls({
         if (
           previous &&
           (previous.button_id !== action.button_id ||
+            (previous.script_key !== undefined && previous.pin !== action.pin) ||
             ((previous.duplicate || action.duplicate) &&
               previous.script_name !== action.script_name) ||
             previous.content !== action.content ||
             previous.version !== action.version ||
             previous.identity !== action.identity)
         ) {
+          if (panel.current?.opened) send("history", null);
           toast(t("scripts.buttonChanged"));
           return;
         }
@@ -1787,7 +2078,7 @@ function TavernControls({
           {t("scripts.preventFollowups")}
         </Button>
       )}
-      {(actions.length > 0 || surface) && (
+      {!collapsed && (actions.length > 0 || surface) && (
         <div className="flex min-w-0 items-center gap-1">
           <div className="flex min-w-0 flex-1 gap-1 overflow-x-auto">
             {surface && !actions.length && (
@@ -1800,20 +2091,19 @@ function TavernControls({
                 {t("scripts.showSurface")}
               </Button>
             )}
-            {!collapsed &&
-              actions.map((action) => (
-                <Button
-                  key={action.button_id}
-                  size="sm"
-                  variant="ghost"
-                  type="button"
-                  className="max-w-[70vw] shrink-0"
-                  title={buttonOrigin(action)}
-                  {...pressHandlers(action)}
-                >
-                  <span className="truncate">{action.button_name}</span>
-                </Button>
-              ))}
+            {ordered.map((action) => (
+              <Button
+                key={action.button_id}
+                size="sm"
+                variant="ghost"
+                type="button"
+                className="max-w-[70vw] shrink-0"
+                title={buttonOrigin(action)}
+                {...pressHandlers(action)}
+              >
+                <span className="truncate">{buttonLabel(action)}</span>
+              </Button>
+            ))}
           </div>
           {!!actions.length && (
             <Button
@@ -1823,7 +2113,7 @@ function TavernControls({
               className="shrink-0"
               onClick={() => setAllButtons(true)}
             >
-              {t(collapsed ? "scripts.title" : "scripts.all")}
+              {t("scripts.all")}
             </Button>
           )}
         </div>
@@ -1843,18 +2133,41 @@ function TavernControls({
                 {t("scripts.preventFollowups")}
               </Button>
             )}
-            {actions.map((action) => (
-              <Button
-                key={action.button_id}
-                type="button"
-                variant="ghost"
-                className="h-auto flex-col items-start whitespace-normal break-words text-left"
-                {...pressHandlers(action, true)}
-              >
-                <span>{action.button_name}</span>
-                <span className="text-xs text-muted-foreground">{buttonOrigin(action)}</span>
-              </Button>
-            ))}
+            {ordered.map((action) => {
+              const key = pinKey(action);
+              const pinned = pins.includes(key);
+              return (
+                <div key={action.button_id} className="flex items-center gap-2">
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    className="h-auto min-w-0 flex-1 flex-col items-start whitespace-normal break-words text-left"
+                    {...pressHandlers(action, true)}
+                  >
+                    <span className="max-w-full">{buttonLabel(action)}</span>
+                    <span className="max-w-full text-xs text-muted-foreground">
+                      {buttonOrigin(action)}
+                    </span>
+                  </Button>
+                  {!action.unpinnable && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      aria-pressed={pinned}
+                      onClick={() =>
+                        changeShortcuts({
+                          ...preferences,
+                          pins: pinned ? pins.filter((id) => id !== key) : [key, ...pins],
+                        })
+                      }
+                    >
+                      {t(pinned ? "scripts.unpin" : "scripts.pin")}
+                    </Button>
+                  )}
+                </div>
+              );
+            })}
             {surface && (
               <Button
                 type="button"
@@ -1872,10 +2185,10 @@ function TavernControls({
               variant="outline"
               onClick={() => {
                 setAllButtons(false);
-                setCollapsed(!collapsed);
+                changeShortcuts({ ...preferences, collapsed: true });
               }}
             >
-              {t(collapsed ? "scripts.expand" : "scripts.collapse")}
+              {t("scripts.collapse")}
             </Button>
           </DialogContent>
         </Dialog>
@@ -1883,23 +2196,54 @@ function TavernControls({
       <HeldScriptEdits
         heldEdits={heldEdits}
         hold={hold}
+        recover={recover}
         unsaved={unsaved}
         retry={() => send("flush", null)}
       />
-      {failure && (
+      {(failure || scriptIssue) && (
         <div
           role="alert"
-          className="flex items-center justify-between gap-2 text-xs text-destructive select-text"
+          className="flex items-center justify-between gap-1 text-xs text-destructive select-text"
         >
-          {failure}
+          <span className="min-w-0 flex-1 max-h-24 overflow-y-auto break-words">
+            {failure ||
+              (scriptIssue &&
+                [
+                  sourceName(scriptIssue.source),
+                  scriptIssue.location,
+                  scriptIssue.name,
+                  scriptIssue.uncertain
+                    ? t(
+                        scriptIssue.pendingKey
+                          ? "scripts.pendingStartup"
+                          : "scripts.uncertainStartup",
+                      )
+                    : scriptIssue.error,
+                ]
+                  .filter(Boolean)
+                  .join(" · "))}
+          </span>
+          {!failure && scriptIssue && (
+            <Button
+              variant="outline"
+              type="button"
+              size="sm"
+              onClick={() =>
+                send("retry", {
+                  id: scriptIssue.id,
+                  ticket: scriptIssue.ticket,
+                  restart: scriptIssue.uncertain,
+                })
+              }
+            >
+              {t(scriptIssue.uncertain ? "scripts.runAgain" : "scripts.retry")}
+            </Button>
+          )}
           <Button
             variant="ghost"
             type="button"
             size="sm"
-            onClick={() => {
-              setFailure(undefined);
-              stop();
-            }}
+            onClick={() => (failure ? setFailure(undefined) : setScriptIssue(undefined))}
           >
             {t("scripts.back")}
           </Button>
@@ -1910,6 +2254,16 @@ function TavernControls({
           assistantId={assistantId}
           onClose={() => onManage(false)}
           onPreventFollowups={preventFollowups}
+          buttonStatus={buttonStatus}
+          undoHistory={undoHistory}
+          onRestoreButtons={
+            collapsed
+              ? () => {
+                  changeShortcuts({ ...preferences, collapsed: false });
+                  onManage(false);
+                }
+              : undefined
+          }
           onShow={
             activeSource
               ? () => {

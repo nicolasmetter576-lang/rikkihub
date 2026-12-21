@@ -272,6 +272,8 @@ import me.rerere.rikkihub.data.ai.tavern.TavernRegexOutputTransformer
 import me.rerere.rikkihub.data.ai.tavern.TavernRuntime
 import me.rerere.rikkihub.data.ai.tavern.TavernGeneration
 import me.rerere.rikkihub.data.ai.tavern.TavernScriptInput
+import me.rerere.rikkihub.data.ai.tavern.TavernConversationState
+import me.rerere.rikkihub.data.ai.tavern.mergeVariableEdit
 import me.rerere.rikkihub.data.ai.tavern.withScriptChanges
 import me.rerere.rikkihub.data.ai.tavern.inheritScriptState
 import me.rerere.rikkihub.data.ai.tavern.HELPER_KEY
@@ -9394,7 +9396,7 @@ class ChatService(
                 }
             }
             if (action == "generate" && data is JsonObject && data["requestId"] != null) {
-                return runtime.startWebGeneration(data)
+                return runtime.startWebGeneration(panelId, data)
             }
             return if (action == "save") {
                 runtime.saveState(data as JsonObject)
@@ -9498,7 +9500,13 @@ class ChatService(
         val session = getOrCreateSession(id)
         synchronized(session) {
             page.requireCurrent(token)
-            check(session.getJob()?.isActive != true) { "Reply still in progress" }
+            val running = session.getJob()
+            if (running?.isActive == true) {
+                // A manual /continue and a timer can both target the same live
+                // continuation. Keep the original job and its stop control.
+                if (continueReply && session.tavernContinuation === running && session.tavernChat?.page === page) return
+                error("Reply still in progress")
+            }
             val job = launchGenerationJob(conversationId = id, keepAliveInBackground = true, scriptVisit = page.visitFor(token)) {
                 try {
                     page.requireCurrent(token)
@@ -9510,6 +9518,7 @@ class ChatService(
                     addError(error, id)
                 }
             }
+            if (continueReply) session.tavernContinuation = job
             session.setJob(job)
         }
     }
@@ -11167,6 +11176,43 @@ class ChatService(
         update = { it.copy(tavernMetadata = transform(it.tavernMetadata)) },
         persist = { if (!it.newConversation) conversationRepo.updateTavernMetadata(conversationId, it.tavernMetadata) },
     )
+
+    internal suspend fun recoverScriptVariables(
+        id: Uuid, owner: Uuid, generation: Long, before: JsonObject, next: JsonObject,
+    ) {
+        fun applyDraft(metadata: JsonObject): JsonObject {
+            val current = metadata[TavernConversationState.VARIABLES] ?: JsonObject(emptyMap())
+            val merged = try {
+                mergeVariableEdit(before, next, current) as JsonObject
+            } catch (_: IllegalStateException) {
+                throw MutationConflictException("The same variable changed in another editor")
+            }
+            return TavernConversationState.writeVariables(metadata, merged)
+        }
+
+        withConversationSession(id) { session ->
+            initializeSession(session)
+            session.withMetadataPersistence {
+                val chat = session.state.value
+                if (chat.assistantId != owner || chat.generation != generation || chat.newConversation)
+                    throw MutationConflictException("The original conversation has changed")
+                withContext(NonCancellable) {
+                    val (stored, revision) = conversationRepo.recoverTavernMetadata(chat, ::applyDraft)
+                    session.updateState { latest ->
+                        val metadata = if (latest.tavernMetadata == chat.tavernMetadata) stored
+                            else applyDraft(latest.tavernMetadata)
+                        latest.copy(tavernMetadata = metadata, revision = revision)
+                    }
+                    revalidateCacheWarm(id)
+                }
+            }
+        }
+        // Notify an existing page only. Starting scripts here could repeat a model request.
+        currentTavernChat(id, owner)?.page?.signal("rebase", buildJsonObject {
+            putJsonObject("before") { put("variables", before) }
+            putJsonObject("next") { put("variables", next) }
+        })
+    }
 
     /** Web merge-patch: only touched columns are saved; streamed nodes are never rewritten. */
     suspend fun updateConversationMetadata(

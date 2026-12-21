@@ -2,6 +2,7 @@ package me.rerere.rikkihub.service
 
 import android.content.Context
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
@@ -16,6 +17,7 @@ import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import me.rerere.rikkihub.data.character.PresetPorting
 import kotlinx.serialization.json.*
 import me.rerere.ai.core.MessageRole
@@ -57,10 +59,14 @@ internal class TavernChat(
     @Volatile private var bindings = emptyMap<String, Pair<String, ScriptItem>>()
 
     suspend fun sync(input:TavernScriptInput) {
+        bind(input)
+        page.sync(input)
+    }
+
+    private fun bind(input: TavernScriptInput) {
         books = input.books.mapTo(mutableSetOf()) { it.id }
         characterId = input.character?.id
-        bindings = input.activeScripts
-        page.sync(input)
+        bindings = input.activeScripts.mapKeys { input.scriptKeys.getValue(it.key) }
     }
 
     suspend fun historyChanged(name: String, target: Uuid) {
@@ -89,13 +95,15 @@ internal class TavernChat(
     }
 
     private val tasks = ConcurrentHashMap<String, Job>()
-    private class WebGeneration(val label: String, val response: Deferred<JsonElement>) {
+    private class WebGeneration(val panel: Uuid, val source: String, val label: String, val response: Deferred<JsonElement>) {
         @Volatile var partial = ""
+        val applied = CompletableDeferred<Unit>()
     }
+    private val delivering = ConcurrentHashMap<String, WebGeneration>()
     private val webGenerations = ConcurrentHashMap<String, WebGeneration>()
 
     // Losing the HTTP response must not replay the generation or discard its result.
-    suspend fun startWebGeneration(spec: JsonObject): JsonElement {
+    suspend fun startWebGeneration(panel: Uuid, spec: JsonObject): JsonElement {
         val key = spec.getValue("requestId").jsonPrimitive.content
         val stored = checkNotNull(service.webGenerationResults(session.id, assistantId))
         stored.heldEdits.value["$key.txt"]?.let { entry ->
@@ -133,7 +141,7 @@ internal class TavernChat(
                     session.release()
                 }
             }
-            WebGeneration(label, response)
+            WebGeneration(panel, spec["source"]?.jsonPrimitive?.contentOrNull.orEmpty(), label, response)
         }
         return task.response.await()
     }
@@ -161,8 +169,23 @@ internal class TavernChat(
         }
     }
 
+    // Only order the short result handoff for the same script. Requests still
+    // run concurrently. A disconnected recipient cannot hold up later answers.
+    suspend fun webResultVariables(key: String): JsonElement? {
+        val task = webGenerations[key] ?: return null
+        val previous = delivering.put(task.source, task)
+        // A handler may itself start and await another generation in its own panel.
+        if (previous != null && previous.panel != task.panel) {
+            withTimeoutOrNull(1_500L) { previous.applied.await() }
+        }
+        return session.state.value.tavernMetadata["variables"] ?: JsonObject(emptyMap())
+    }
+
     fun acknowledgeGeneration(key: String) {
-        webGenerations[key]?.takeIf { it.response.isCompleted }?.let { webGenerations.remove(key, it) }
+        val task = webGenerations[key]?.takeIf { it.response.isCompleted } ?: return
+        task.applied.complete(Unit)
+        delivering.remove(task.source, task)
+        webGenerations.remove(key, task)
     }
 
     private val cancelledBeforeStart = mutableSetOf<String>()
@@ -280,8 +303,8 @@ internal class TavernChat(
     fun presetViews(): JsonObject {
         val saved = assistant()
         return buildJsonObject {
-            put("saved", PresetPorting.export(saved))
-            put("current", PresetPorting.export(current(saved)))
+            put("saved", PresetPorting.scriptView(saved))
+            put("current", PresetPorting.scriptView(current(saved)))
         }
     }
     val page = TavernScriptPage(context, scope, ::action, ::saveState,
@@ -316,7 +339,7 @@ internal class TavernChat(
         val empty = JsonObject(emptyMap())
         fun changed(key: String) = oldState[key] != newState[key]
         fun merge(key: String, latest: JsonElement?) =
-            checkNotNull(mergeScriptEdit(oldState[key] ?: empty, newState[key] ?: empty, latest ?: empty)).jsonObject
+            checkNotNull(mergeVariableEdit(oldState[key] ?: empty, newState[key] ?: empty, latest ?: empty)).jsonObject
         if (changed("global") || changed("preset") || changed("storage") || changed("extensions")) {
             settings.update { s ->
                 val shared = s.tavern.scriptState.toMutableMap()
@@ -357,7 +380,7 @@ internal class TavernChat(
                 ScriptSource(assistantId, origin).edit(settings, characters) { latest ->
                     val row = latest.scriptItems().single { it.identity == item.identity }
                     check(row.raw["content"] == item.raw["content"]) { "The script changed during this operation" }
-                    val merged = checkNotNull(mergeScriptEdit(before, value, row.raw["data"] ?: empty))
+                    val merged = checkNotNull(mergeVariableEdit(before, value, row.raw["data"] ?: empty))
                     latest.changeScript(row, "data", merged)
                 }
             }
@@ -367,10 +390,10 @@ internal class TavernChat(
             val payload = latest.toMutableMap()
             for ((key,value) in newState) {
                 if (key in setOf("global", "preset", "character", "storage", "extensions", "scripts") || oldState[key] == value) continue
-                val changed = mergeScriptEdit(oldState[key] ?: empty,value,latest[key] ?: empty)
+                val changed = mergeVariableEdit(oldState[key] ?: empty,value,latest[key] ?: empty)
                 if(changed==null)payload.remove(key) else payload[key]=changed
             }
-            val variables = mergeScriptEdit(previous["variables"],updated["variables"], metadata["variables"] ?: empty)!!.jsonObject
+            val variables = mergeVariableEdit(previous["variables"],updated["variables"], metadata["variables"] ?: empty)!!.jsonObject
             TavernConversationState.writeVariables(JsonObject(metadata+(HELPER_KEY to JsonObject(payload))),variables)
         }
     }
@@ -398,8 +421,15 @@ internal class TavernChat(
                     }
                 }
                 ScriptSource(assistantId, origin).edit(settings, characters, change = ::merged)
+                val latest = settings.settingsFlow.value
+                val conversation = session.state.value
+                val card = characters?.let { ActiveCharacter.resolve(it, latest, conversation.characterId) }
+                val input = TavernScriptInput(assistant(), latest, card, conversation)
+                bind(input)
+                return input.scriptSnapshot()
             }
             "book" -> return updateBook(data.jsonObject)
+            "restart" -> return page.call("restart", data)
             "review" -> return page.requestReview(data.jsonObject)
             "count" -> return JsonPrimitive(TokenCounter.count(data.jsonPrimitive.content))
             "stop" -> {
@@ -680,7 +710,8 @@ internal class TavernChat(
 
     override fun close() {
         tasks.values.forEach { it.cancel() }
-        webGenerations.values.forEach { it.response.cancel() }
+        webGenerations.values.forEach { it.response.cancel(); it.applied.complete(Unit) }
+        delivering.clear()
         page.close()
     }
 }

@@ -134,6 +134,16 @@
   <string name="tavern_script_preset">Пресет</string>
   <string name="tavern_script_global">Общие</string>
   <string name="tavern_global_scripts">Глобальные скрипты</string>
+  <string name="tavern_shared_without_connection">Копия не содержит закрытых данных подключения. Чтобы сохранить их, сделайте личную резервную копию.</string>
+  <string name="tavern_pending_startup">Предыдущий запрос мог дойти. Проверьте результат перед повторным запуском.</string>
+  <string name="tavern_uncertain_startup">Скрипт уже мог отправить запрос. Проверьте результат перед повторным запуском.</string>
+  <string name="tavern_run_again">Запустить снова</string>
+  <string name="tavern_script_load_error">Не удалось загрузить скрипт</string>
+  <string name="tavern_restore_buttons">Вернуть быстрые кнопки</string>
+  <string name="tavern_buttons_hidden">Кнопки скрыты</string>
+  <string name="tavern_buttons_none">Нет заданных кнопок</string>
+  <string name="tavern_buttons_visible">Кнопки · %1$s</string>
+  <string name="tavern_buttons_empty">Сейчас кнопок нет</string>
   <string name="tavern_button_changed">Кнопка обновлена. Нажмите ещё раз.</string>
   <string name="tavern_recover_draft">Вернуть предыдущий черновик</string>
   <string name="tavern_recover_insert">Вернуть в поле ввода</string>

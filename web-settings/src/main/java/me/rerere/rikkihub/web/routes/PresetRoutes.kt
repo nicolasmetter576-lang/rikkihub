@@ -97,14 +97,17 @@ fun Route.assistantPresetRoutes(settingsStore: SettingsStore, conversations: Con
             call.respond(HttpStatusCode.OK,buildJsonObject { put("ok",true) })
         }
 
-        get("/{id}/export-preset") {
+        tavernDownload("/{id}/export-preset") {
             val id = call.parameters["id"].toUuid("assistantId")
             val assistant = settingsStore.settingsFlow.value.assistants.find { it.id == id }
                 ?: throw NotFoundException("Assistant not found")
             val name = assistant.name.replace(Regex("[\\\\/:*?\"<>|\\p{Cntrl}]"), "_").trim().trim('.').ifEmpty { "preset" }.take(80) + ".json"
             call.response.header(HttpHeaders.ContentDisposition, attachmentHeader(name))
+            var removed = false
+            val export = PresetPorting.export(assistant) { removed = true }
+            call.reportTavernExport(removed)
             call.respondOutputStream(ContentType.Application.Json) {
-                JsonInstant.encodeToStream(JsonObject.serializer(), PresetPorting.export(assistant), this)
+                JsonInstant.encodeToStream(JsonObject.serializer(), export, this)
             }
         }
     }

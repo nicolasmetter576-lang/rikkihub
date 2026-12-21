@@ -4,6 +4,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import me.rerere.rikkihub.data.ai.tavern.ActiveCharacter
 import me.rerere.rikkihub.data.board.BoardCharacterPackBridge
@@ -250,10 +251,11 @@ class CharacterService(
         boardExportOption: CharacterBoardExportOption = CharacterBoardExportOption.KeepExisting,
         boardRepository: BoardRepository? = this.boardRepository,
         boardPresetRegistry: BoardPresetRegistry? = this.boardPresetRegistry,
+        onConnectionRemoved: () -> Unit = {},
         onBookReadFailure: () -> Unit = {},
     ): String = withContext(Dispatchers.IO) {
         val record = repository.get(id) ?: throw NoSuchElementException("No character with id $id")
-        val baseCard = cardForExport(record, onBookReadFailure)
+        val baseCard = cardForExport(record, onConnectionRemoved, onBookReadFailure)
         val card = when (boardExportOption) {
             CharacterBoardExportOption.KeepExisting -> baseCard
             CharacterBoardExportOption.Remove -> BoardCharacterPackBridge.removeBoardPack(baseCard)
@@ -303,7 +305,11 @@ class CharacterService(
     }
 
     /** 导出用的那张卡（也给 Web 预览用）。 */
-    fun cardForExport(record: CharacterRecord, onBookReadFailure: () -> Unit = {}): CharacterCard {
+    fun cardForExport(
+        record: CharacterRecord,
+        onConnectionRemoved: () -> Unit = {},
+        onBookReadFailure: () -> Unit = {},
+    ): CharacterCard {
         var card = record.card.withExtension("fav", JsonPrimitive(false))
         val book = record.local.embeddedBookId?.let { bid -> readSettings().lorebooks.firstOrNull { it.id == bid } }
         if (book != null) {
@@ -314,7 +320,11 @@ class CharacterService(
             card = card.withData("character_book", CharacterBooks.fromWorldInfo(worldInfo, book.name, repository.originalBook(record, onBookReadFailure)))
                 .withExtension("world", JsonPrimitive(book.name))
         }
-        return card
+        val data = PresetPorting.forSharing(card.data) as JsonObject
+        val extra = PresetPorting.forSharing(card.extra) as JsonObject
+        if (data === card.data && extra === card.extra) return card
+        onConnectionRemoved()
+        return CharacterCard(card.spec, card.specVersion, data, extra)
     }
 
     /** 这个角色在聊天里生效的世界书（卡内的在前，已删除或已停用的跳过）。 */

@@ -119,17 +119,27 @@ object PresetPorting {
         return value.takeUnless { privateUrl }
     }
 
-    private fun publicParameters(value: JsonElement): JsonElement? = when (value) {
+    private val schemaMaps = setOf("properties", "patternProperties", "\$defs", "definitions")
+    private val schemaKeys = setOf("type", "required", "additionalProperties", "\$schema")
+    private fun schemaNames(key: Any?, parent: Map<*, *>): Boolean =
+        key in schemaMaps &&
+            (parent.keys.any { it in schemaKeys } ||
+                (parent[key] as? Map<*, *>)?.values?.all { it is Map<*, *> || it is Boolean ||
+                    it is JsonPrimitive && it.booleanOrNull != null } == true)
+
+    private fun publicParameters(value: JsonElement, fieldNames: Boolean = false): JsonElement? = when (value) {
         is JsonObject -> {
             val name = (value["name"] as? JsonPrimitive)?.contentOrNull
             if (name?.lowercase() in privateNames && "value" in value) null
             else JsonObject(buildMap {
                 for ((key, child) in value) {
-                    if (key.lowercase() !in privateNames) publicParameters(child)?.let { put(key, it) }
+                    if (fieldNames || key.lowercase() !in privateNames) {
+                        publicParameters(child, schemaNames(key, value))?.let { put(key, it) }
+                    }
                 }
             })
         }
-        is JsonArray -> JsonArray(value.mapNotNull(::publicParameters))
+        is JsonArray -> JsonArray(value.mapNotNull { publicParameters(it) })
         is JsonPrimitive -> value
     }
 
@@ -145,24 +155,26 @@ object PresetPorting {
         val yaml = Yaml(SafeConstructor(LoaderOptions()))
         val tree = runCatching { yaml.load<Any?>(text) }.getOrElse { return null }
         val visited = java.util.IdentityHashMap<Any, Any>()
+        val fieldMaps = java.util.IdentityHashMap<Any, Any>()
         var changed = false
-        fun project(node: Any?): Any? {
+        fun project(node: Any?, fieldNames: Boolean = false): Any? {
             if (node !is Map<*, *> && node !is List<*>) return node
-            visited[node]?.let { return it }
+            val seen = if (fieldNames) fieldMaps else visited
+            seen[node]?.let { return it }
             if (node is List<*>) {
                 val projected = mutableListOf<Any?>()
-                visited[node] = projected
-                node.mapTo(projected, ::project)
+                seen[node] = projected
+                node.mapTo(projected) { project(it) }
                 return projected
             }
             val values = node as Map<*, *>
             val projected = linkedMapOf<Any?, Any?>()
-            visited[node] = projected
+            seen[node] = projected
             val sensitivePair = (values["name"] as? String)?.lowercase() in privateNames
             for ((key, item) in values) {
-                if ((key as? String)?.lowercase() in privateNames || sensitivePair && key == "value") {
+                if (!fieldNames && ((key as? String)?.lowercase() in privateNames || sensitivePair && key == "value")) {
                     changed = true
-                } else projected[key] = project(item)
+                } else projected[key] = project(item, schemaNames(key, values))
             }
             return projected
         }
@@ -243,8 +255,66 @@ object PresetPorting {
         return preset.copy(promptOrder = preset.promptOrder.filter { it.characterIdString != globalId } + copy)
     }
 
-    /** 助手 → 酒馆预设 JSON：去掉 rikkihub 自己的上下文标记，采样参数放回预设键，其余原样。 */
-    fun export(assistant: Assistant): JsonObject {
+    private fun shareConnection(api: JsonObject): JsonObject {
+        val url = (api["apiurl"] as? JsonPrimitive)?.contentOrNull
+        val proxy = (api["proxy_preset"] as? JsonPrimitive)?.contentOrNull
+        val explicit = !url.isNullOrBlank() || !proxy.isNullOrBlank()
+        var output: MutableMap<String, JsonElement>? = null
+        for ((name, value) in api) {
+            val safe = when (name) {
+                "key" -> if (explicit && value is JsonPrimitive && value.isString && value.content.isNotBlank()) null else value
+                "apiurl" -> publicConnectionValue("custom_url", value)
+                "custom_include_headers", "custom_include_body" -> publicInclude(value)
+                else -> value
+            }
+            if (safe != value) {
+                if (output == null) output = api.toMutableMap()
+                if (safe == null) output.remove(name) else output[name] = safe
+            }
+        }
+        return output?.let(::JsonObject) ?: api
+    }
+
+    // Project a copy only at the file boundary. A script can store a connection
+    // anywhere in its data, alongside e.g. a dictionary with an ordinary "key".
+    fun forSharing(value: JsonElement): JsonElement = when (value) {
+        is JsonObject -> {
+            var output: MutableMap<String, JsonElement>? = null
+            for ((name, child) in value) {
+                var next = forSharing(child)
+                if (name == "custom_api" && next is JsonObject) next = shareConnection(next)
+                if (child !== next) {
+                    if (output == null) output = value.toMutableMap()
+                    output[name] = next
+                }
+            }
+            output?.let(::JsonObject) ?: value
+        }
+        is JsonArray -> {
+            var output: MutableList<JsonElement>? = null
+            value.forEachIndexed { index, child ->
+                val next = forSharing(child)
+                if (child !== next) {
+                    if (output == null) output = value.toMutableList()
+                    output[index] = next
+                }
+            }
+            output?.let(::JsonArray) ?: value
+        }
+        is JsonPrimitive -> value
+    }
+
+    fun export(assistant: Assistant, onConnectionRemoved: () -> Unit = {}): JsonObject {
+        val view = scriptView(assistant)
+        val shared = forSharing(view) as JsonObject
+        if (shared !== view || assistant.localPresetFields.isNotEmpty()) onConnectionRemoved()
+        return shared
+    }
+
+    fun personalCopy(assistant: Assistant) = JsonObject(scriptView(assistant) + assistant.localPresetFields)
+
+    /** 去掉应用的上下文标记，采样参数放回预设键，保留本机脚本所需的配置。 */
+    fun scriptView(assistant: Assistant): JsonObject {
         val preset = assistant.promptPreset
         val stripped = preset.copy(
             prompts = preset.prompts.filter { it.identifier != PromptMarkers.RIKKIHUB_CONTEXT },

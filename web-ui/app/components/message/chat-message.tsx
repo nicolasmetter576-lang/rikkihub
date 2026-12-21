@@ -228,8 +228,8 @@ export function getNerdStats(
   if (status) items.push({ key: "status", icon: null, label: status });
 
   const exact = (value: number) => value.toLocaleString();
-  const reported = (value: number) => {
-    const count = reportedTokenCount(value, stats.usageComplete);
+  const reported = (value: number, supplied = stats.usageComplete) => {
+    const count = reportedTokenCount(value, supplied);
     return count !== null ? exact(count) : unknown;
   };
   const lines: string[] = status ? [status] : [];
@@ -245,7 +245,7 @@ export function getNerdStats(
         : t("chat_message.usage_detail_context", { tokens: exact(contextTokens) }),
       t("chat_message.usage_detail_last", {
         input: exact(last.promptTokens),
-        cached: reportedTokenCount(last.cachedTokens, stats.usageComplete) !== null ? exact(last.cachedTokens) : unknown,
+        cached: reported(last.cachedTokens, last.cacheReadReported ?? stats.usageComplete),
         output: stats.usageComplete !== null ? exact(last.completionTokens) : reported(last.completionTokens),
       }),
     );
@@ -255,7 +255,7 @@ export function getNerdStats(
   if (steps > 1) lines.push(t("chat_message.usage_detail_steps", { count: steps }));
   lines.push(t("chat_message.usage_detail_total", {
     input: reported(usage.promptTokens),
-    cached: reported(usage.cachedTokens),
+    cached: reported(usage.cachedTokens, usage.cacheReadReported ?? stats.usageComplete),
     output: reported(usage.completionTokens),
   }));
   if (reportedTokenCount(usage.totalTokens, stats.usageComplete) !== null) {

@@ -1,5 +1,11 @@
 package me.rerere.rikkihub.web.routes
 
+import io.ktor.http.Cookie
+import io.ktor.server.application.ApplicationCall
+import io.ktor.server.response.header
+import io.ktor.server.routing.Route
+import io.ktor.server.routing.RoutingContext
+import io.ktor.server.routing.get
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
@@ -142,6 +148,31 @@ internal fun imageContentType(fileName: String): String = when (fileName.substri
     "webp" -> "image/webp"
     "gif" -> "image/gif"
     else -> "application/octet-stream"
+}
+
+// Browser attachment downloads stream directly to disk. Return just the two
+// notices to the initiating tab, without buffering or downloading a second copy.
+internal fun Route.tavernDownload(path: String, download: suspend RoutingContext.() -> Unit) {
+    get(path) {
+        try {
+            download()
+        } catch (failure: Exception) {
+            if (!call.response.isCommitted) call.exportReceipt("failed")
+            throw failure
+        }
+    }
+}
+
+internal fun ApplicationCall.reportTavernExport(removed: Boolean, partialBook: Boolean = false) {
+    if (removed) response.header("X-RikkiHub-Export", "private-connection-omitted")
+    val status = (if (removed) 1 else 0) + (if (partialBook) 2 else 0)
+    exportReceipt(status.toString())
+}
+
+private fun ApplicationCall.exportReceipt(status: String) {
+    val token = request.queryParameters["receipt"]?.let(kotlin.uuid.Uuid::parseOrNull) ?: return
+    response.cookies.append(Cookie("rk_export_$token", status, path = "/", maxAge = 120,
+        extensions = mapOf("SameSite" to "Strict")))
 }
 
 /** 下载文件名：ASCII 兜底写法加 UTF-8 的 `filename*`，文件名里有中文也能正确保存。 */

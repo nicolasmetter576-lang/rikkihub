@@ -9,6 +9,7 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.decodeFromStream
 import kotlinx.serialization.json.encodeToJsonElement
+import me.rerere.rikkihub.data.character.PresetPorting
 import me.rerere.rikkihub.data.datastore.migration.TavernSettingsMigration
 import me.rerere.rikkihub.data.model.Dice
 import me.rerere.rikkihub.data.model.DiceRules
@@ -18,6 +19,8 @@ import me.rerere.tavern.prompt.PromptEntry
 import me.rerere.tavern.worldinfo.WorldInfoBook
 import me.rerere.tavern.worldinfo.WorldInfoCodec
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.encodeToStream
+import java.io.OutputStream
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import me.rerere.rikkihub.utils.toLocalString
@@ -123,15 +126,35 @@ object LorebookSerializer : ExportSerializer<Lorebook> {
         return "${data.name.ifEmpty { type }}.json"
     }
 
-    override fun export(data: Lorebook): ExportData {
-        return ExportData(version = 2, type = type, data = ExportSerializer.DefaultJson.encodeToJsonElement(data))
+    override fun export(data: Lorebook): ExportData =
+        ExportData(version = 2, type = type, data = sharedData(data, native = true))
+
+    private fun sharedData(data: Lorebook, native: Boolean, onConnectionRemoved: () -> Unit = {}): JsonElement {
+        val tree = if (native) ExportSerializer.DefaultJson.encodeToJsonElement(data)
+        else WorldInfoBook(
+            entries = data.entries, name = data.name.ifEmpty { null }, description = data.description.ifEmpty { null },
+            extra = data.extra, entryOrigins = data.entryOrigins,
+        ).toJson()
+        val shared = PresetPorting.forSharing(tree)
+        if (shared !== tree) onConnectionRemoved()
+        return shared
+    }
+
+    internal fun fileData(book: Lorebook, native: Boolean, onConnectionRemoved: () -> Unit): JsonElement {
+        val data = sharedData(book, native, onConnectionRemoved)
+        return if (native) ExportSerializer.DefaultJson.encodeToJsonElement(ExportData(2, type, data)) else data
+    }
+
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    internal fun writeTo(book: Lorebook, native: Boolean, output: OutputStream): Boolean {
+        var removed = false
+        val file = fileData(book, native) { removed = true }
+        ExportSerializer.DefaultJson.encodeToStream(JsonElement.serializer(), file, output)
+        return removed
     }
 
     /** 酒馆世界书文件（`entries` 是以 uid 为键的对象），可以直接放进酒馆。 */
-    fun exportSillyTavern(data: Lorebook): String = WorldInfoBook(
-        entries = data.entries, name = data.name.ifEmpty { null }, description = data.description.ifEmpty { null },
-        extra = data.extra, entryOrigins = data.entryOrigins,
-    ).toJson().toString()
+    fun exportSillyTavern(data: Lorebook): String = sharedData(data, native = false).toString()
 
     override fun import(context: Context, uri: Uri): Result<Lorebook> {
         return runCatching {
@@ -155,22 +178,6 @@ object LorebookSerializer : ExportSerializer<Lorebook> {
             entryOrigins = book.entryOrigins,
         )
     }
-}
-
-/**
- * 把世界书导出成酒馆的世界书文件（`entries` 以 uid 为键的对象），可以直接放进酒馆；导入仍认 [LorebookSerializer] 的全部格式。
- * 导出对话框用它给「导出为酒馆世界书」一个入口。
- */
-object SillyTavernLorebookSerializer : ExportSerializer<Lorebook> {
-    override val type get() = LorebookSerializer.type
-
-    override fun getExportFileName(data: Lorebook): String = LorebookSerializer.getExportFileName(data)
-
-    override fun export(data: Lorebook): ExportData = LorebookSerializer.export(data)
-
-    override fun exportToJson(data: Lorebook, json: Json): String = LorebookSerializer.exportSillyTavern(data)
-
-    override fun import(context: Context, uri: Uri): Result<Lorebook> = LorebookSerializer.import(context, uri)
 }
 
 /**

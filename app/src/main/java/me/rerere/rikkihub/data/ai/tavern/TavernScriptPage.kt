@@ -92,11 +92,11 @@ internal class TavernScriptPage(
     private var version: JsonObject? = null
     @Volatile var closed = false
         private set
-    var failedScript: String? = null
-        private set
+    val scriptIssue = MutableStateFlow<JsonObject?>(null)
     var view: WebView? = null
         private set
     val buttons = MutableStateFlow(emptyScripts)
+    val buttonStatus = MutableStateFlow(JsonObject(emptyMap()))
     val hasSurface = MutableStateFlow(false)
     val lastUsage = MutableStateFlow<JsonObject?>(null)
     @Volatile var lastScriptChanges: me.rerere.rikkihub.service.ContextPreview.ScriptChanges? = null
@@ -125,10 +125,7 @@ internal class TavernScriptPage(
         val item = JsonObject(data + ("id" to JsonPrimitive(id)))
         reviewEdits.value = emptyMap()
         review.value = item
-        if (item["owner"] == failedScript?.let(::JsonPrimitive)) {
-            failedScript = null
-            problem.value = null
-        }
+        scriptIssue.update { issue -> issue?.takeUnless { it["id"] == item["owner"] } }
         try {
             return reply.await()
         } finally {
@@ -224,6 +221,7 @@ internal class TavernScriptPage(
                 }
             }
             "buttons" -> buttons.value = data.jsonArray
+            "buttonStatus" -> buttonStatus.value = data.jsonObject
             "surface" -> hasSurface.value = data == JsonPrimitive(true)
             "unapplied" -> pending.value = data.jsonObject
             "heldEdit" -> if (data is JsonObject) {
@@ -232,14 +230,15 @@ internal class TavernScriptPage(
             "savedEdit" -> {
                 edits.removeEdit(data.jsonPrimitive.content + ".txt")
                 pending.value = null
-                if (failedScript == null) problem.value = null
+                problem.value = null
             }
             "problem" -> {
                 val issue = data.jsonObject
                 if (issue["id"] != null && issue["id"] == review.value?.get("owner")) return
-                failedScript = issue["id"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotEmpty() }
-                problem.value = listOfNotNull(issue["name"],issue["error"]).joinToString(" · ") { it.jsonPrimitive.content }
+                if ("ticket" in issue) scriptIssue.value = issue
+                else problem.value = issue.getValue("error").jsonPrimitive.content
             }
+            "problemCleared" -> scriptIssue.update { issue -> issue?.takeUnless { it["ticket"] == data } }
             "notice" -> notice.value = data.jsonObject["message"]?.jsonPrimitive?.content
             "request" -> {
                 val request = data.jsonObject
@@ -299,14 +298,18 @@ internal class TavernScriptPage(
         }
     }
 
-    suspend fun retry() {
-        val key = failedScript
-        failedScript = null
-        problem.value = null
-        if (key == null || pending.value != null) {
+    suspend fun retry(issue: JsonObject?) {
+        if (issue != null) {
+            call("retry", buildJsonObject {
+                put("id", issue.getValue("id"))
+                put("ticket", issue.getValue("ticket"))
+                put("restart", issue["uncertain"] == JsonPrimitive(true))
+            })
+        } else {
             call("flush")
             pending.value = null
-        } else call("retry", JsonPrimitive(key))
+            problem.value = null
+        }
     }
 
     fun signal(command: String, data: JsonElement = JsonNull) {

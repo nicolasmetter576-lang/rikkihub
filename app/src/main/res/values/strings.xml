@@ -134,6 +134,16 @@
   <string name="tavern_script_preset">Preset</string>
   <string name="tavern_script_global">Global</string>
   <string name="tavern_global_scripts">Global scripts</string>
+  <string name="tavern_shared_without_connection">Private connection details are left out of this copy. Use a personal backup to keep them.</string>
+  <string name="tavern_pending_startup">The earlier request may have arrived. Check its result before trying again.</string>
+  <string name="tavern_uncertain_startup">This script may have already sent a request. Check the result before running it again.</string>
+  <string name="tavern_run_again">Run again</string>
+  <string name="tavern_script_load_error">Couldn’t load script</string>
+  <string name="tavern_restore_buttons">Restore shortcuts</string>
+  <string name="tavern_buttons_hidden">Shortcuts hidden</string>
+  <string name="tavern_buttons_none">No preset shortcuts</string>
+  <string name="tavern_buttons_visible">Shortcuts · %1$s</string>
+  <string name="tavern_buttons_empty">No shortcuts right now</string>
   <string name="tavern_button_changed">This button has changed. Tap again to use the new action.</string>
   <string name="tavern_recover_draft">Recover previous draft</string>
   <string name="tavern_recover_insert">Restore to input</string>

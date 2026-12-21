@@ -191,7 +191,7 @@ function AssistantEditor({ id }: { id?: string }) {
         description={assistant.id}
         actions={
           <>
-            <Button type="button" variant="outline" onClick={() => startDownload(presetExportHref(assistant.id))}>
+            <Button type="button" variant="outline" onClick={() => startDownload(presetExportHref(assistant.id), (key) => t("tavern:" + key))}>
               <Download className="size-4" />
               {t("assistants.export_preset")}
             </Button>

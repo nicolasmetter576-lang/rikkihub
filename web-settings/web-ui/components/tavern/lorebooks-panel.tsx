@@ -9,7 +9,7 @@ import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
 import { Switch } from "~/components/ui/switch";
 import api from "~/services/api";
-import { downloadJson } from "../../lib/lorebook-files";
+import { startDownload } from "../../lib/characters";
 import type { Lorebook, LorebookSummary } from "../../types/tavern";
 import { ConfirmDeleteDialog, SettingsList, reportSettingsError } from "../settings/settings-ui";
 
@@ -156,8 +156,11 @@ export async function exportBook(
   t: (key: string) => string,
 ) {
   try {
-    const data = await api.getBytes(`lorebooks/${book.id}/export`, { searchParams: { format } });
-    downloadJson(`${book.name.trim() || t("worldinfo.unnamedBook")}.json`, data);
+    startDownload(
+      `/api/lorebooks/${encodeURIComponent(book.id)}/export?format=${format}`,
+      t,
+      `${book.name.trim() || t("worldinfo.unnamedBook")}.json`,
+    );
   } catch (error) {
     reportSettingsError(error, t("worldinfo.exportFailed"));
   }

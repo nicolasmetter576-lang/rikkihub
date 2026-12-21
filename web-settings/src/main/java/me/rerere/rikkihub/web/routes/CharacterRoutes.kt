@@ -150,7 +150,7 @@ fun Route.characterRoutes(
             call.respond(updated.webJson(settingsStore.settingsFlow.value))
         }
 
-        get("/{id}/export") {
+        tavernDownload("/{id}/export") {
             val id = characterId(call)
             val format = when (call.request.queryParameters["format"]?.lowercase()) {
                 null, "png" -> CharacterExportFormat.PNG
@@ -162,15 +162,20 @@ fun Route.characterRoutes(
             var deleteOnExit = true
             try {
                 var partialBook = false
+                var removedConnection = false
                 val fileName = try {
                     withContext(Dispatchers.IO) {
-                        temp.outputStream().use { service.exportTo(id, format, it, onBookReadFailure = { partialBook = true }) }
+                        temp.outputStream().use {
+                            service.exportTo(id, format, it, onConnectionRemoved = { removedConnection = true },
+                                onBookReadFailure = { partialBook = true })
+                        }
                     }
                 } catch (e: NoSuchElementException) {
                     throw NotFoundException("Character not found")
                 }
                 val length = temp.length()
                 if (partialBook) call.response.header("X-RikkiHub-Book-Export", "active-entries-only")
+                call.reportTavernExport(removedConnection, partialBook)
                 val downloadName = if (partialBook) "recovered-$fileName" else fileName
                 call.response.header(HttpHeaders.ContentDisposition, attachmentHeader(downloadName))
                 deleteOnExit = false

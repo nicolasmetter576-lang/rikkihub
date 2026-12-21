@@ -4,7 +4,8 @@ import io.ktor.http.ContentType
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.request.receive
 import io.ktor.server.response.respond
-import io.ktor.server.response.respondText
+import io.ktor.server.response.respondOutputStream
+import kotlinx.serialization.json.encodeToStream
 import io.ktor.server.routing.Route
 import io.ktor.server.routing.delete
 import io.ktor.server.routing.get
@@ -102,15 +103,20 @@ fun Route.tavernLibraryRoutes(settingsStore: SettingsStore) {
         }
 
         // 导出：?format=native（本应用格式，默认）或 st（酒馆世界书文件）
-        get("/{id}/export") {
+        tavernDownload("/{id}/export") {
             val id = call.parameters["id"].toUuid("lorebookId")
             val book = settingsStore.settingsFlow.value.lorebooks.find { it.id == id } ?: throw NotFoundException("Lorebook not found")
-            val text = when (call.request.queryParameters["format"]) {
-                null, "native" -> LorebookSerializer.exportToJson(book, ExportSerializer.DefaultJson)
-                "st" -> LorebookSerializer.exportSillyTavern(book)
+            val native = when (call.request.queryParameters["format"]) {
+                null, "native" -> true
+                "st" -> false
                 else -> throw BadRequestException("format must be native or st")
             }
-            call.respondText(text, ContentType.Application.Json)
+            var removed = false
+            val data = LorebookSerializer.fileData(book, native) { removed = true }
+            call.reportTavernExport(removed)
+            call.respondOutputStream(ContentType.Application.Json) {
+                ExportSerializer.DefaultJson.encodeToStream(JsonElement.serializer(), data, this)
+            }
         }
 
         // 只改书自己的字段（名称、说明、总开关），条目不动

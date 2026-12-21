@@ -209,6 +209,16 @@
   <string name="tavern_script_preset">Vorlage</string>
   <string name="tavern_script_global">Global</string>
   <string name="tavern_global_scripts">Globale Skripte</string>
+  <string name="tavern_shared_without_connection">Diese Kopie enthält keine privaten Verbindungsdaten. Eine persönliche Sicherung behält sie.</string>
+  <string name="tavern_pending_startup">Die vorherige Anfrage ist möglicherweise angekommen. Prüfe das Ergebnis vor dem erneuten Start.</string>
+  <string name="tavern_uncertain_startup">Dieses Skript hat möglicherweise schon eine Anfrage gesendet. Prüfe das Ergebnis vor dem erneuten Start.</string>
+  <string name="tavern_run_again">Erneut starten</string>
+  <string name="tavern_script_load_error">Skript konnte nicht geladen werden</string>
+  <string name="tavern_restore_buttons">Schnellzugriff wieder einblenden</string>
+  <string name="tavern_buttons_hidden">Schaltflächen ausgeblendet</string>
+  <string name="tavern_buttons_none">Keine voreingestellten Schaltflächen</string>
+  <string name="tavern_buttons_visible">Schnellzugriff · %1$s</string>
+  <string name="tavern_buttons_empty">Zurzeit keine Schaltflächen</string>
   <string name="tavern_button_changed">Die Schaltfläche wurde geändert. Zum Ausführen erneut tippen.</string>
   <string name="tavern_recover_draft">Vorherigen Entwurf wiederherstellen</string>
   <string name="tavern_recover_insert">In Eingabefeld übernehmen</string>

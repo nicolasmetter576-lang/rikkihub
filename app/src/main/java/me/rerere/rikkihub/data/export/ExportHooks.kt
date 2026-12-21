@@ -12,92 +12,122 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import androidx.core.content.FileProvider
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import androidx.lifecycle.viewmodel.compose.viewModel
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import me.rerere.rikkihub.R
+import me.rerere.rikkihub.ui.context.LocalToaster
 import java.io.File
+import java.io.OutputStream
+import kotlin.uuid.Uuid
 
 @Stable
-class ExporterState<T>(
-    private val data: T,
-    private val serializer: ExportSerializer<T>,
-    private val context: Context,
-    private val scope: CoroutineScope,
-    private val createDocumentLauncher: ManagedActivityResultLauncher<String, Uri?>,
-) {
-    val value: String
-        get() = serializer.exportToJson(data)
+class ExporterState internal constructor(
+    val exportToFile: () -> Unit,
+    val exportAndShare: () -> Unit,
+)
 
-    val fileName: String
-        get() = serializer.getExportFileName(data)
+private class ExportSelection : ViewModel() {
+    // Capture the chosen data and format, never the Activity or its launcher.
+    val pending = mutableMapOf<String, (OutputStream) -> Boolean>()
+}
 
-    fun exportToFile(fileName: String = this.fileName) {
-        createDocumentLauncher.launch(fileName)
-    }
-
-    fun exportAndShare(fileName: String = this.fileName) {
-        scope.launch {
-            val file = withContext(Dispatchers.IO) {
-                val cacheDir = File(context.cacheDir, "export")
-                cacheDir.mkdirs()
-                val file = File(cacheDir, fileName)
-                file.writeText(value)
-                file
-            }
-            val uri = FileProvider.getUriForFile(
-                context,
-                "${context.packageName}.fileprovider",
-                file
-            )
-            val intent = Intent(Intent.ACTION_SEND).apply {
-                type = "application/json"
-                putExtra(Intent.EXTRA_STREAM, uri)
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            }
-            context.startActivity(Intent.createChooser(intent, null))
-        }
-    }
-
-    internal fun writeToUri(uri: Uri) {
-        scope.launch(Dispatchers.IO) {
-            context.contentResolver.openOutputStream(uri)?.use { output ->
-                output.write(value.toByteArray())
-            }
-        }
+@Composable
+fun <T> rememberExporter(data: T, serializer: ExportSerializer<T>): ExporterState {
+    val destination = rememberExportDestination()
+    return destination(serializer.getExportFileName(data)) { out ->
+        out.write(serializer.exportToJson(data).toByteArray())
+        false
     }
 }
 
 @Composable
-fun <T> rememberExporter(
-    data: T,
-    serializer: ExportSerializer<T>,
-): ExporterState<T> {
+internal fun rememberExportDestination(): (String, (OutputStream) -> Boolean) -> ExporterState {
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
+    val toaster = LocalToaster.current
+    val selection = viewModel { ExportSelection() }
+    val key = rememberSaveable { Uuid.random().toString() }
 
-    var pendingState by remember { mutableStateOf<ExporterState<T>?>(null) }
-
-    val createDocumentLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.CreateDocument("application/json")
-    ) { uri ->
-        uri?.let { pendingState?.writeToUri(it) }
+    fun save(action: suspend () -> Unit) {
+        selection.viewModelScope.launch {
+            try {
+                action()
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                toaster.show(context.getString(R.string.chat_page_export_failed))
+            }
+        }
     }
 
-    val state = remember(data, serializer) {
+    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
+        val write = selection.pending.remove(key)
+        if (uri != null) {
+            if (write == null) toaster.show(context.getString(R.string.chat_page_export_failed))
+            else save {
+                val omitted = withContext(Dispatchers.IO) {
+                    checkNotNull(context.contentResolver.openOutputStream(uri, "wt")).buffered().use(write)
+                }
+                toaster.show(context.getString(
+                    if (omitted) R.string.tavern_shared_without_connection else R.string.character_export_done
+                ))
+            }
+        }
+    }
+    return { name, write ->
         ExporterState(
-            data = data,
-            serializer = serializer,
-            context = context,
-            scope = scope,
-            createDocumentLauncher = createDocumentLauncher,
-        ).also { pendingState = it }
+            exportToFile = {
+                selection.pending[key] = write
+                try {
+                    launcher.launch(name)
+                } catch (_: android.content.ActivityNotFoundException) {
+                    selection.pending.remove(key)
+                    toaster.show(context.getString(R.string.chat_page_export_failed))
+                }
+            },
+            exportAndShare = {
+                save {
+                    val (file, omitted) = withContext(Dispatchers.IO) { prepareShare(context.cacheDir, name, write) }
+                    if (omitted) toaster.show(context.getString(R.string.tavern_shared_without_connection))
+                    val stream = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+                    val intent = Intent(Intent.ACTION_SEND).apply {
+                        type = "application/json"
+                        putExtra(Intent.EXTRA_STREAM, stream)
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                    context.startActivity(Intent.createChooser(intent, null))
+                }
+            },
+        )
     }
+}
 
-    return state
+// A recipient may open the first URI after a second share with the same name.
+private fun prepareShare(cache: File, name: String, write: (OutputStream) -> Boolean): Pair<File, Boolean> {
+    // Some Android choosers show the last URI segment even with a display name.
+    val stem = name.removeSuffix(".json").replace(Regex("""[\\/:*?"<>|\p{Cntrl}]"""), "_")
+        .trim().trim('.').ifBlank { "export" }
+    val label = if (stem.length <= 80 || stem.encodeToByteArray().size <= 250) stem
+        else stem.take(80).dropLastWhile { it.isHighSurrogate() }
+    val directory = File(cache, "export/${Uuid.random()}")
+    check(directory.mkdirs())
+    val file = File(directory, "$label.json")
+    return try {
+        file to file.outputStream().buffered().use(write)
+    } catch (failure: Exception) {
+        file.delete()
+        directory.delete()
+        throw failure
+    }
 }
 
 @Stable

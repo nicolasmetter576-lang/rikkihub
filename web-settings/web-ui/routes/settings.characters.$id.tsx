@@ -197,7 +197,7 @@ export default function SettingsCharacterDetailPage() {
                 type="button"
                 size="sm"
                 variant="outline"
-                onClick={() => startDownload(characterExportHref(id, format))}
+                onClick={() => startDownload(characterExportHref(id, format), t)}
               >
                 <Download className="size-3.5" />
                 {t(key)}

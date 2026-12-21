@@ -54,8 +54,7 @@ import me.rerere.hugeicons.stroke.Settings03
 import me.rerere.hugeicons.stroke.Share03
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.export.LorebookSerializer
-import me.rerere.rikkihub.data.export.SillyTavernLorebookSerializer
-import me.rerere.rikkihub.data.export.rememberExporter
+import me.rerere.rikkihub.data.export.rememberExportDestination
 import me.rerere.rikkihub.data.export.rememberImporter
 import me.rerere.rikkihub.data.model.Lorebook
 import me.rerere.rikkihub.ui.components.ui.AlertDialog
@@ -83,6 +82,8 @@ internal fun LorebookTab(
     onOpen: (Lorebook) -> Unit,
     onOpenGlobalSettings: () -> Unit,
 ) {
+    var exportBook by remember { mutableStateOf<Lorebook?>(null) }
+    LorebookExportDialog(exportBook) { exportBook = null }
     var expanded by rememberSaveable { mutableStateOf(true) }
     val lazyListState = rememberLazyListState()
     val toaster = LocalToaster.current
@@ -178,6 +179,7 @@ internal fun LorebookTab(
                                     }
                                 },
                             onOpen = { onOpen(book) },
+                            onExport = { exportBook = book },
                             onDelete = { onUpdate { list -> list.filter { it.id != book.id } } },
                             onToggleEnabled = { enabled ->
                                 onUpdate { list -> list.map { if (it.id == book.id) it.copy(enabled = enabled) else it } }
@@ -220,12 +222,12 @@ private fun LorebookCard(
     divider: Boolean,
     modifier: Modifier = Modifier,
     onOpen: () -> Unit,
+    onExport: () -> Unit,
     onDelete: () -> Unit,
     onToggleEnabled: (Boolean) -> Unit,
 ) {
     val swipeState = rememberSwipeToDismissBoxState()
     val scope = rememberCoroutineScope()
-    var showExport by remember { mutableStateOf(false) }
 
     SwipeToDismissBox(
         state = swipeState,
@@ -286,26 +288,29 @@ private fun LorebookCard(
                         }
                     }
                 }
-                IconButton(onClick = { showExport = true }) {
+                IconButton(onClick = onExport) {
                     Icon(HugeIcons.Share03, stringResource(R.string.export_title))
                 }
                 Switch(checked = book.enabled, onCheckedChange = onToggleEnabled)
             }
         }
     }
-
-    if (showExport) LorebookExportDialog(book = book, onDismiss = { showExport = false })
 }
 
-/** 导出世界书：先选格式（本应用格式 / 酒馆世界书文件），再走通用的保存或分享。 */
+/** The document picker outlives the format and destination dialogs. */
 @Composable
-internal fun LorebookExportDialog(book: Lorebook, onDismiss: () -> Unit) {
-    var choice by rememberSaveable { mutableStateOf<String?>(null) }
-    val native = rememberExporter(book, LorebookSerializer)
-    val tavern = rememberExporter(book, SillyTavernLorebookSerializer)
+internal fun LorebookExportDialog(book: Lorebook?, onDismiss: () -> Unit) {
+    val destination = rememberExportDestination()
+    if (book == null) return
+    var choice by rememberSaveable(book.id) { mutableStateOf<String?>(null) }
     when (choice) {
-        "native" -> ExportDialog(exporter = native, onDismiss = onDismiss)
-        "tavern" -> ExportDialog(exporter = tavern, onDismiss = onDismiss)
+        "native", "tavern" -> {
+            val native = choice == "native"
+            val exporter = destination(LorebookSerializer.getExportFileName(book)) { out ->
+                LorebookSerializer.writeTo(book, native, out)
+            }
+            ExportDialog(exporter = exporter, onDismiss = onDismiss)
+        }
         else -> AlertDialog(
             onDismissRequest = onDismiss,
             title = { Text(stringResource(R.string.worldinfo_export_format)) },

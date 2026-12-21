@@ -1975,6 +1975,32 @@ class ConversationRepository(
         conversationDAO.updateTavernMetadata(id = conversationId.toString(), tavernMetadata = JsonInstant.encodeToString(metadata))
     }
 
+    internal suspend fun recoverTavernMetadata(
+        current: Conversation,
+        edit: (JsonObject) -> JsonObject,
+    ): Pair<JsonObject, Long> {
+        val id = current.id.toString()
+        val owner = current.assistantId.toString()
+        var missedRevision: Long? = null
+        while (true) {
+            val row = conversationDAO.getConversationByIdIncludingDeleted(id)
+            if (row == null || row.deletedAt != null || row.assistantId != owner ||
+                row.generation != current.generation || row.revision == missedRevision
+            ) throw MutationConflictException("The original conversation has changed")
+
+            val stored = JsonInstant.parseToJsonElement(row.tavernMetadata) as? JsonObject
+                ?: throw MutationConflictException("The original conversation metadata has changed")
+            val updated = edit(stored)
+            if (updated == stored) return stored to row.revision
+            val changed = conversationDAO.recoverTavernMetadata(
+                id, owner, current.generation, row.revision, JsonInstant.encodeToString(updated),
+            )
+            if (changed == 1) return updated to row.revision + 1
+            // Another write won. Reapply only this draft's changes to the newer row.
+            missedRevision = row.revision
+        }
+    }
+
     /** 单列更新会话的 CLI 状态；不碰消息节点。null = 关闭 CLI。 */
     suspend fun updateCliSession(conversationId: Uuid, cliSession: me.rerere.rikkihub.data.cli.ConversationCliSession?) {
         conversationDAO.updateCliSession(

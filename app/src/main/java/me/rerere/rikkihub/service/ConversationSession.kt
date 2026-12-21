@@ -50,6 +50,7 @@ class ConversationSession(
     // 会话状态
     val state = MutableStateFlow(initial)
     internal var tavernChat: TavernChat? = null
+    internal var tavernContinuation: Job? = null
     internal var webResults: Pair<String, me.rerere.rikkihub.data.ai.tavern.TavernScriptEdits>? = null
     internal val leftScriptVisits = java.util.concurrent.ConcurrentHashMap.newKeySet<Uuid>()
     internal val acceptedWebSends = java.util.concurrent.ConcurrentHashMap.newKeySet<Uuid>()
@@ -430,6 +431,7 @@ class ConversationSession(
         job?.invokeOnCompletion { cause ->
             synchronized(this) {
                 activeJobs.remove(job)
+                if (tavernContinuation === job) tavernContinuation = null
                 // Also propagate cancellation when a queued coroutine never entered its body.
                 if (!cancelPrevious && cause is CancellationException) previous?.cancel()
                 // A replaced job must not clear or advance its successor.

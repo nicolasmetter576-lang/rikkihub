@@ -50,8 +50,11 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.*
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.ui.components.ui.AlertDialog
+import me.rerere.rikkihub.ui.hooks.rememberSharedPreferenceBoolean
+import me.rerere.rikkihub.ui.hooks.rememberSharedPreferenceString
 import me.rerere.rikkihub.data.ai.tavern.*
 import me.rerere.rikkihub.data.datastore.SettingsStore
+import me.rerere.rikkihub.data.character.PresetPorting
 import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.data.model.Conversation
 import me.rerere.tavern.core.writeTavernJson
@@ -117,7 +120,27 @@ internal fun TavernScriptControls(assistant: Assistant, conversation: Conversati
     val lastProblem by page.problem.collectAsStateWithLifecycle()
     val pending by page.pending.collectAsStateWithLifecycle()
     val review by page.review.collectAsStateWithLifecycle()
-    val problem = lastProblem.takeIf { review == null }
+    @Composable
+    fun sourceName(source: String) = when (source) {
+        "preset" -> stringResource(R.string.tavern_script_preset)
+        "global" -> stringResource(R.string.tavern_script_global)
+        "character" -> stringResource(R.string.character_page_title)
+        else -> settings.lorebooks.find { "worldbook:${it.id}" == source }?.name
+            ?: stringResource(R.string.prompt_page_lorebook_tab)
+    }
+    val activeIssue by page.scriptIssue.collectAsStateWithLifecycle()
+    val issue = activeIssue.takeIf { pending == null && lastProblem == null && review == null }
+    val uncertain = issue?.get("uncertain") == JsonPrimitive(true)
+    val retryLabel = stringResource(if (uncertain) R.string.tavern_run_again else R.string.chat_page_voice_retry)
+    val problem = lastProblem.takeIf { review == null } ?: issue?.let {
+        listOfNotNull(sourceName(it.getValue("source").jsonPrimitive.content),
+            it["location"]?.jsonPrimitive?.content, it["name"]?.jsonPrimitive?.content,
+            when {
+                "pendingKey" in it -> stringResource(R.string.tavern_pending_startup)
+                uncertain -> stringResource(R.string.tavern_uncertain_startup)
+                else -> it["error"]?.jsonPrimitive?.content
+            }).joinToString(" · ")
+    }
     val notice by page.notice.collectAsStateWithLifecycle()
     val jobs by current.extraGenerations.collectAsStateWithLifecycle()
     val followups by page.followups.collectAsStateWithLifecycle()
@@ -133,7 +156,23 @@ internal fun TavernScriptControls(assistant: Assistant, conversation: Conversati
         }
     }
     val scope = rememberCoroutineScope()
-    var collapsed by rememberSaveable(conversation.id, assistant.id) { mutableStateOf(false) }
+    var collapsed by key(assistant.id) { rememberSharedPreferenceBoolean("tavern-collapse:${assistant.id}") }
+    var pinnedData by key(assistant.id) { rememberSharedPreferenceString("tavern-pins:${assistant.id}") }
+    val pinned = remember(pinnedData) {
+        pinnedData?.let { Json.parseToJsonElement(it).jsonArray.map { value -> value.jsonPrimitive.content } }.orEmpty()
+    }
+    fun pinKey(button: JsonObject): String = buildJsonArray {
+        val source = button.getValue("source").jsonPrimitive.content
+        add(if (source == "character") "character:${conversation.characterId}" else source)
+        add(button["identity"] ?: button.getValue("origin_key"))
+        add(button.getValue("button_name"))
+    }.toString()
+    val ordered = remember(buttons, pinned, conversation.characterId) {
+        buttons.map { it.jsonObject }.sortedBy {
+            if (it["unpinnable"] == JsonPrimitive(true)) Int.MAX_VALUE
+            else pinned.indexOf(pinKey(it)).takeIf { pos -> pos >= 0 } ?: Int.MAX_VALUE
+        }
+    }
     var panelAvailable by remember(current) { mutableStateOf(false) }
     var manage by rememberSaveable { mutableStateOf(false) }
     fun perform(block: suspend () -> Unit) {
@@ -151,7 +190,7 @@ internal fun TavernScriptControls(assistant: Assistant, conversation: Conversati
         if (page.closed) {
             runtime = null
             restart++
-        } else perform { page.retry() }
+        } else perform { page.retry(issue) }
     }
     val presetEdit by current.presetReceipt.collectAsStateWithLifecycle()
     var responding by remember(current) { mutableStateOf<String?>(null) }
@@ -251,6 +290,11 @@ internal fun TavernScriptControls(assistant: Assistant, conversation: Conversati
     }
     if (buttons.isNotEmpty() || jobs.isNotEmpty() || problem != null || notice != null || pending != null || panelAvailable || surface) {
         var showAll by remember(current) { mutableStateOf(false) }
+        val failedLabel = stringResource(R.string.tavern_script_load_error)
+        fun label(button: JsonObject): String {
+            val name = button.getValue("button_name").jsonPrimitive.content
+            return if (button["unavailable"] == JsonPrimitive(true)) "$name · $failedLabel" else name
+        }
         fun press(button: JsonObject) {
             showAll = false
             perform {
@@ -262,14 +306,13 @@ internal fun TavernScriptControls(assistant: Assistant, conversation: Conversati
                 }
             }
         }
-        if (buttons.isNotEmpty()) {
+        if (buttons.isNotEmpty() && !collapsed) {
             Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                 Row(Modifier.weight(1f).horizontalScroll(rememberScrollState())) {
-                    if (!collapsed) for (element in buttons) {
-                        val button = element.jsonObject
+                    for (button in ordered) {
                         key(button["button_id"]) {
                             TextButton(onClick = { press(button) }) {
-                                Text(button.getValue("button_name").jsonPrimitive.content, maxLines = 1,
+                                Text(label(button), maxLines = 1,
                                     modifier = Modifier.widthIn(max = 220.dp), overflow = TextOverflow.Ellipsis)
                             }
                         }
@@ -277,29 +320,37 @@ internal fun TavernScriptControls(assistant: Assistant, conversation: Conversati
                 }
                 Box {
                     TextButton(onClick = { showAll = true }) {
-                        Text(stringResource(if (collapsed) R.string.tavern_scripts else R.string.tavern_script_all))
+                        Text(stringResource(R.string.tavern_script_all))
                     }
                     DropdownMenu(expanded = showAll, onDismissRequest = { showAll = false }) {
                         followups?.let { token ->
                             DropdownMenuItem(text = { Text(stringResource(R.string.tavern_no_followups)) },
                                 onClick = { showAll = false; page.preventFollowups(token) })
                         }
-                        for (element in buttons) {
-                            val button = element.jsonObject
+                        for (button in ordered) {
                             val source = button["source"]?.jsonPrimitive?.content.orEmpty()
-                            val title = when (source) {
-                                "preset" -> stringResource(R.string.tavern_script_preset)
-                                "global" -> stringResource(R.string.tavern_script_global)
-                                "character" -> stringResource(R.string.character_page_title)
-                                else -> settings.lorebooks.find { "worldbook:${it.id}" == source }?.name
-                                    ?: stringResource(R.string.prompt_page_lorebook_tab)
-                            }
+                            val title = sourceName(source)
+                            val name = button["script_name"]?.jsonPrimitive?.content.orEmpty()
+                            val repeated = ordered.any { other -> other !== button &&
+                                other["source"] == button["source"] && other["script_name"] == button["script_name"] &&
+                                other["button_name"] == button["button_name"] }
+                            val location = button["location"]?.jsonPrimitive?.content?.takeIf { repeated || "/" in it }
                             key(button["button_id"]) {
                                 DropdownMenuItem(text = {
                                     Column {
-                                        Text(button.getValue("button_name").jsonPrimitive.content)
-                                        Text(title + " · " + button["script_name"]?.jsonPrimitive?.content.orEmpty(),
+                                        Text(label(button))
+                                        Text(listOfNotNull(title, location, name).joinToString(" · "),
                                             style = MaterialTheme.typography.bodySmall)
+                                    }
+                                }, trailingIcon = {
+                                    if (button["unpinnable"] == JsonPrimitive(true)) return@DropdownMenuItem
+                                    val id = pinKey(button)
+                                    val fixed = id in pinned
+                                    TextButton(onClick = {
+                                        val next = if (fixed) pinned - id else listOf(id) + pinned
+                                        pinnedData = JsonArray(next.map { JsonPrimitive(it) }).toString()
+                                    }) {
+                                        Text(stringResource(if (fixed) R.string.history_page_unpin else R.string.history_page_pin))
                                     }
                                 }, onClick = { press(button) })
                             }
@@ -309,12 +360,12 @@ internal fun TavernScriptControls(assistant: Assistant, conversation: Conversati
                         DropdownMenuItem(text = { Text(stringResource(R.string.tavern_scripts)) },
                             onClick = { showAll = false; manage = true })
                         DropdownMenuItem(text = {
-                            Text(stringResource(if (collapsed) R.string.prompt_layout_expand else R.string.prompt_layout_collapse))
-                        }, onClick = { showAll = false; collapsed = !collapsed })
+                            Text(stringResource(R.string.prompt_layout_collapse))
+                        }, onClick = { showAll = false; collapsed = true })
                     }
                 }
             }
-        } else if (surface && !opened) TextButton(onClick = { opened = true }) {
+        } else if (surface && !opened && !collapsed) TextButton(onClick = { opened = true }) {
             Text(stringResource(R.string.tavern_script_material))
         }
         if (jobs.isNotEmpty() || problem != null || notice != null || pending != null) {
@@ -330,13 +381,20 @@ internal fun TavernScriptControls(assistant: Assistant, conversation: Conversati
                 val status = if (pending != null) stringResource(R.string.tavern_script_not_saved) else problem ?: notice
                 if (status != null) {
                     SelectionContainer {
-                        Text(status, maxLines = 3, overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.widthIn(max = 220.dp).padding(horizontal = 8.dp))
+                        Text(status, modifier = Modifier.widthIn(max = 220.dp).heightIn(max = 96.dp)
+                            .verticalScroll(rememberScrollState()).padding(horizontal = 8.dp))
                     }
                     if (problem != null || pending != null) TextButton(onClick = ::retry) {
-                        Text(stringResource(R.string.chat_page_voice_retry))
+                        Text(retryLabel)
                     }
-                    TextButton(onClick = { page.notice.value = null; page.problem.value = null; page.pending.value = null }) {
+                    TextButton(onClick = {
+                        when {
+                            pending != null -> page.pending.compareAndSet(pending, null)
+                            issue != null -> page.scriptIssue.compareAndSet(issue, null)
+                            lastProblem != null -> page.problem.compareAndSet(lastProblem, null)
+                            else -> page.notice.compareAndSet(notice, null)
+                        }
+                    }) {
                         Text(stringResource(R.string.chat_page_compress_hide))
                     }
                 }
@@ -385,7 +443,7 @@ internal fun TavernScriptControls(assistant: Assistant, conversation: Conversati
                     }
                 }
                 if (problem != null || pending != null) TextButton(onClick = ::retry) {
-                    Text(stringResource(R.string.chat_page_voice_retry))
+                    Text(retryLabel)
                 }
                 TextButton(onClick = { opened=false;page.notice.value=null }) { Text(stringResource(R.string.back)) }
             }
@@ -526,6 +584,9 @@ internal fun TavernScriptSheet(assistant: Assistant?, onDismiss: () -> Unit, con
     }
     val scripts = rows ?: emptyScripts
     val items = remember(scripts) { scripts.scriptItems() }
+    val activePage = if (owner != null && conversationId != null)
+        koinInject<ChatService>().currentTavernChat(conversationId, owner.id)?.page else null
+    val buttonStatus = activePage?.buttonStatus?.collectAsStateWithLifecycle()?.value
     var chooseSource by remember { mutableStateOf(false) }
     val draft = editor.editing?.let(editor.drafts::get)
     val repairing = draft?.item?.let { it.raw["type"] != JsonPrimitive("script") } == true
@@ -671,11 +732,14 @@ internal fun TavernScriptSheet(assistant: Assistant?, onDismiss: () -> Unit, con
     val writer = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
         val selection = editor.export
         if (uri != null && selection != null) editor.run(origin) {
-            withContext(Dispatchers.IO) {
+            val reduced = withContext(Dispatchers.IO) {
+                val shared = PresetPorting.forSharing(selection)
                 checkNotNull(context.contentResolver.openOutputStream(uri)).buffered().use {
-                    selection.writeTavernJson(it)
+                    shared.writeTavernJson(it)
                 }
+                shared !== selection
             }
+            if (reduced) editor.status[origin] = context.getString(R.string.tavern_shared_without_connection)
             editor.export = null
         }
     }
@@ -708,8 +772,12 @@ internal fun TavernScriptSheet(assistant: Assistant?, onDismiss: () -> Unit, con
                     Text(stringResource(if (editor.selecting) R.string.tavern_script_exit_selection else R.string.back))
                 }
             }
-            conversationId?.let { id ->
-                koinInject<ChatService>().currentTavernChat(id, checkNotNull(owner).id)?.page?.let { active ->
+            if (conversationId != null && owner != null && !editor.selecting && draft == null) {
+                var hidden by key(owner.id) { rememberSharedPreferenceBoolean("tavern-collapse:${owner.id}") }
+                if (hidden) TextButton(onClick = { hidden = false; onDismiss() }) {
+                    Text(stringResource(R.string.tavern_restore_buttons))
+                }
+                activePage?.let { active ->
                     val token by active.followups.collectAsStateWithLifecycle()
                     token?.let { key ->
                         TextButton(onClick = { active.preventFollowups(key) }) { Text(stringResource(R.string.tavern_no_followups)) }
@@ -844,6 +912,28 @@ internal fun TavernScriptSheet(assistant: Assistant?, onDismiss: () -> Unit, con
                             Text(item.name.ifBlank { stringResource(R.string.tavern_script_file) },
                                 maxLines = 2, overflow = TextOverflow.Ellipsis)
                             if (!known) Text(stringResource(R.string.tavern_script_unavailable), style = MaterialTheme.typography.bodySmall)
+                            else if (!item.folder && !editor.selecting) {
+                                val status = buttonStatus?.get("$origin/${item.identity}")?.jsonObject
+                                val names = status?.get("names")?.jsonArray?.map { it.jsonPrimitive.content } ?: item.visibleButtons
+                                val hidden = status?.get("hidden")?.jsonPrimitive?.boolean ?: !item.definedButtons.isNullOrEmpty()
+                                val label = when {
+                                    names.isNotEmpty() -> stringResource(R.string.tavern_buttons_visible, names.joinToString(" · "))
+                                    status?.get("error") != null -> null
+                                    hidden -> stringResource(R.string.tavern_buttons_hidden)
+                                    status != null -> stringResource(R.string.tavern_buttons_empty)
+                                    else -> stringResource(R.string.tavern_buttons_none)
+                                }
+                                if (label != null) Text(label, style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                status?.get("error")?.let {
+                                    Text(when {
+                                        status["pending"] == JsonPrimitive(true) -> stringResource(R.string.tavern_pending_startup)
+                                        status["uncertain"] == JsonPrimitive(true) -> stringResource(R.string.tavern_uncertain_startup)
+                                        else -> stringResource(R.string.tavern_script_load_error) + " · " + it.jsonPrimitive.content
+                                    },
+                                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                                }
+                            }
                         }
                         if (known && !editor.selecting) Switch(checked = item.raw["enabled"] == JsonPrimitive(true),
                             onCheckedChange = { toggle(listOf(item), it) })

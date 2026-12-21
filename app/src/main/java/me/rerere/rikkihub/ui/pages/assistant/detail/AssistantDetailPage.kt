@@ -169,13 +169,15 @@ fun AssistantDetailPage(id: String) {
         val personal = includeLocal
         scope.launch {
             try {
+                var removed = false
                 withContext(Dispatchers.IO) {
                     val out = context.contentResolver.openOutputStream(uri, "wt") ?: error("Cannot open the file for writing")
-                    val public = PresetPorting.export(snapshot)
-                    val data = if (personal) kotlinx.serialization.json.JsonObject(public + snapshot.localPresetFields) else public
+                    val data = if (personal) PresetPorting.personalCopy(snapshot) else PresetPorting.export(snapshot) { removed = true }
                     out.bufferedWriter().use { it.write(data.toString()) }
                 }
-                toaster.show(context.getString(R.string.character_export_done))
+                toaster.show(context.getString(
+                    if (removed) R.string.tavern_shared_without_connection else R.string.character_export_done
+                ))
             } catch (e: Exception) {
                 toaster.show(e.message ?: context.getString(R.string.assistant_importer_import_failed), type = ToastType.Error)
             }
@@ -200,7 +202,11 @@ fun AssistantDetailPage(id: String) {
                                 exportPreset.launch(presetFileName(assistant.name))
                             },
                         )
-                        if (assistant.localPresetFields.isNotEmpty()) DropdownMenuItem(
+                        val hasPrivate = remember(assistant.promptPreset.extra, assistant.localPresetFields) {
+                            assistant.localPresetFields.isNotEmpty() ||
+                                PresetPorting.forSharing(assistant.promptPreset.extra) !== assistant.promptPreset.extra
+                        }
+                        if (hasPrivate) DropdownMenuItem(
                             text = { Text(stringResource(R.string.tavern_export_private_copy)) },
                             onClick = {
                                 menuOpen = false

@@ -134,6 +134,16 @@
   <string name="tavern_script_preset">预设</string>
   <string name="tavern_script_global">全局</string>
   <string name="tavern_global_scripts">全局脚本</string>
+  <string name="tavern_shared_without_connection">副本已排除私密连接信息。原件仍在本机，换设备请使用个人备份。</string>
+  <string name="tavern_pending_startup">上次请求的结果尚未确认。请先核对，重新运行可能再次发送这次请求。</string>
+  <string name="tavern_uncertain_startup">旧请求无法确定归属，已保留记录。请先核对结果，重新运行可能再次发送。</string>
+  <string name="tavern_run_again">重新运行</string>
+  <string name="tavern_script_load_error">脚本加载出错</string>
+  <string name="tavern_restore_buttons">恢复快捷按钮</string>
+  <string name="tavern_buttons_hidden">快捷按钮已隐藏</string>
+  <string name="tavern_buttons_none">未预设快捷按钮</string>
+  <string name="tavern_buttons_visible">快捷按钮 · %1$s</string>
+  <string name="tavern_buttons_empty">运行中暂无按钮</string>
   <string name="tavern_button_changed">按钮已更新，请重新点按</string>
   <string name="tavern_recover_draft">找回上一稿</string>
   <string name="tavern_recover_insert">放回输入框</string>

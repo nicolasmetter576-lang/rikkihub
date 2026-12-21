@@ -1,4 +1,6 @@
 import api from "~/services/api";
+import { toast } from "sonner";
+import { createId } from "./id";
 import type {
   CharacterDetail,
   CharacterExportFormat,
@@ -81,13 +83,47 @@ export const characterExportHref = (id: string, format: CharacterExportFormat) =
   `/api/characters/${encodeURIComponent(id)}/export?format=${format}`;
 
 /** Start a download of [href] (same origin, the session cookie goes along). */
-export function startDownload(href: string): void {
+export function startDownload(href: string, t: (key: string) => string, filename?: string): void {
   const link = document.createElement("a");
-  link.href = href;
+  const receipt = createId();
+  const url = new URL(href, location.href);
+  url.searchParams.set("receipt", receipt);
+  link.href = url.href;
+  link.download = (filename ?? "").replace(/[\\/:*?"<>|]/g, "_");
   link.rel = "noopener";
   document.body.appendChild(link);
   link.click();
   link.remove();
+
+  // A normal attachment download never exposes its response headers to this
+  // page. Read only the short-lived, per-download status set by the phone.
+  const key = "rk_export_" + receipt + "=";
+  const start = Date.now();
+  let waiting = false;
+  function readStatus() {
+    let status;
+    try {
+      status = document.cookie.split("; ").find((item) => item.startsWith(key))?.slice(key.length);
+      if (status !== undefined) document.cookie = key + "; Max-Age=0; Path=/; SameSite=Strict";
+    } catch {
+      toast(t("scripts.downloadUnconfirmed"));
+      return;
+    }
+    if (status !== undefined) {
+      if (waiting) toast.dismiss(receipt);
+      if (status === "failed") toast.error(t("scripts.downloadFailed"));
+      if (Number(status) & 1) toast(t("scripts.removedConnection"));
+      if (Number(status) & 2) toast(t("scripts.partialBook"));
+      return;
+    }
+    const elapsed = Date.now() - start;
+    if (!waiting && (elapsed > 6500 || !navigator.onLine)) {
+      waiting = true;
+      toast(t("scripts.downloadUnconfirmed"), { id: receipt });
+    }
+    if (elapsed < 120000) setTimeout(readStatus, elapsed < 3000 ? 250 : 1500);
+  }
+  setTimeout(readStatus, 150);
 }
 
 /** The tag box shows comma separated text; the server takes the same text or an array. */

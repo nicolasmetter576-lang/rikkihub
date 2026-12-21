@@ -9,11 +9,11 @@ data class TokenUsage(
     val cachedTokens: Int = 0,
     val totalTokens: Int = 0,
 ) {
-    // Wire provenance is only needed for the live response. Keep the persisted
-    // counters and their existing equality and pricing semantics unchanged.
-    @kotlinx.serialization.Transient
-    var reportedCacheRead: Int? = cachedTokens
+    // Null belongs to older records without field-presence information.
+    // Keep the numeric counters, equality and billing rules unchanged.
+    var cacheReadReported: Boolean? = null
         internal set
+    val reportedCacheRead: Int? get() = cachedTokens.takeUnless { cacheReadReported == false }
     @kotlinx.serialization.Transient
     var reportedCacheWrite: Int? = null
         internal set
@@ -60,7 +60,7 @@ class UsageAccumulator {
                 cachedTokens = cachedTokens ?: 0,
                 totalTokens = totalTokens ?: ((promptTokens ?: 0) + (completionTokens ?: 0)),
             ).also {
-                it.reportedCacheRead = cachedTokens
+                it.cacheReadReported = cachedTokens != null
                 it.reportedCacheWrite = cacheWriteTokens
             }
         }
@@ -95,7 +95,11 @@ fun TokenUsage?.sum(other: TokenUsage?): TokenUsage? {
         cachedTokens = cachedTokens + other.cachedTokens,
         totalTokens = totalTokens + other.totalTokens,
     ).also { sum ->
-        sum.reportedCacheRead = sum.cachedTokens.takeIf { reportedCacheRead != null || other.reportedCacheRead != null }
+        sum.cacheReadReported = when {
+            cacheReadReported == null && other.cacheReadReported == null -> null
+            sum.cachedTokens > 0 -> true
+            else -> reportedCacheRead != null && other.reportedCacheRead != null
+        }
         if (reportedCacheWrite != null || other.reportedCacheWrite != null) {
             sum.reportedCacheWrite = (reportedCacheWrite ?: 0) + (other.reportedCacheWrite ?: 0)
         }

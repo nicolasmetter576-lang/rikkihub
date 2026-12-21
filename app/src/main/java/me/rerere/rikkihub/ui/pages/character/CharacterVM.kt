@@ -212,6 +212,7 @@ class CharacterVM(
         viewModelScope.launch {
             try {
                 var partialBook = false
+                var removedConnection = false
                 withContext(Dispatchers.IO) {
                     context.contentResolver.openOutputStream(uri)?.use { out ->
                         cardEdits.withLock {
@@ -222,12 +223,18 @@ class CharacterVM(
                                 boardExportOption = boardExportOption,
                                 boardRepository = boardRepository,
                                 boardPresetRegistry = boardPresetRegistry,
+                                onConnectionRemoved = { removedConnection = true },
                                 onBookReadFailure = { partialBook = true },
                             )
                         }
                     } ?: error("Cannot write the file")
                 }
-                _messages.tryEmit(context.getString(if (partialBook) R.string.tavern_partial_book else R.string.character_export_done))
+                val notices = buildList {
+                    if (partialBook) add(context.getString(R.string.tavern_partial_book))
+                    if (removedConnection) add(context.getString(R.string.tavern_shared_without_connection))
+                    if (isEmpty()) add(context.getString(R.string.character_export_done))
+                }
+                _messages.tryEmit(notices.joinToString("\n"))
             } catch (e: Exception) {
                 _messages.tryEmit(e.message ?: e.javaClass.simpleName)
             }

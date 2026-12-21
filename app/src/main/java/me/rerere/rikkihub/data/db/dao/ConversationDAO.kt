@@ -260,6 +260,15 @@ interface ConversationDAO {
     @Query("UPDATE conversationentity SET tavern_metadata = :tavernMetadata, revision=revision+1 WHERE id = :id AND deleted_at IS NULL")
     suspend fun updateTavernMetadata(id: String, tavernMetadata: String)
 
+    @Query(
+        "UPDATE conversationentity SET tavern_metadata=:tavernMetadata, revision=revision+1 " +
+            "WHERE id=:id AND assistant_id=:assistantId AND generation=:expectedGeneration " +
+            "AND revision=:expectedRevision AND deleted_at IS NULL"
+    )
+    suspend fun recoverTavernMetadata(
+        id: String, assistantId: String, expectedGeneration: Long, expectedRevision: Long, tavernMetadata: String,
+    ): Int
+
     @Query("UPDATE conversationentity SET cli_session = :cliSession, revision=revision+1 WHERE id = :id AND deleted_at IS NULL")
     suspend fun updateCliSession(id: String, cliSession: String)
 

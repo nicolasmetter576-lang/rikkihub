@@ -106,15 +106,19 @@ internal data class ScriptItem(
     val raw: JsonObject,
     val enabled: Boolean,
     val identity: String,
+    val location: String,
+    val folderPath: String,
 ) {
+    val version by lazy { scriptFingerprint(raw.getValue("content").jsonPrimitive.content) }
     val name get() = (raw["name"] as? JsonPrimitive)?.contentOrNull.orEmpty()
     val folder get() = raw["type"] == JsonPrimitive("folder") && raw["scripts"] is JsonArray
     val runnable get() = enabled && raw["type"] == JsonPrimitive("script") && (raw["content"] as? JsonPrimitive)?.isString == true
     val id get() = (raw["id"] as? JsonPrimitive)?.contentOrNull
-    val buttons: List<String> get() {
+    val definedButtons get() = (raw["button"] as? JsonObject)?.get("buttons") as? JsonArray
+    val visibleButtons: List<String> get() {
         val button = raw["button"] as? JsonObject ?: return emptyList()
-        if (!enabled || button["enabled"] == JsonPrimitive(false)) return emptyList()
-        return (button["buttons"] as? JsonArray)?.mapNotNull {
+        if (button["enabled"] == JsonPrimitive(false)) return emptyList()
+        return definedButtons?.mapNotNull {
             val item = it as? JsonObject ?: return@mapNotNull null
             if (item["visible"] == JsonPrimitive(false)) null else (item["name"] as? JsonPrimitive)?.contentOrNull
         }.orEmpty()
@@ -122,7 +126,7 @@ internal data class ScriptItem(
 }
 
 internal fun JsonArray.scriptItems(): List<ScriptItem> = buildList {
-    fun walk(items: JsonArray, ancestors: List<Int>, parent: String, enabled: Boolean) {
+    fun walk(items: JsonArray, ancestors: List<Int>, parent: String, enabled: Boolean, folders: List<String>) {
         val groups = items.filterIsInstance<JsonObject>().groupBy { it["id"] }
         val occurrences = mutableMapOf<String, Int>()
         items.forEachIndexed { i, value ->
@@ -132,19 +136,21 @@ internal fun JsonArray.scriptItems(): List<ScriptItem> = buildList {
             val identity = when {
                 peers.size == 1 && row["id"] != null -> row.getValue("id")
                 sameName.size == 1 -> JsonArray(listOfNotNull(row["id"], row["name"]))
-                else -> JsonObject(row - "enabled" - "scripts")
+                else -> JsonObject(row - "enabled" - "scripts" - "data")
             }
             val digest = scriptFingerprint("$parent/$identity")
             val occurrence = occurrences.getOrDefault(digest, 0)
             occurrences[digest] = occurrence + 1
             val key = if (occurrence == 0) digest else "$digest-$occurrence"
             val known = row["type"] == JsonPrimitive("script") || row["type"] == JsonPrimitive("folder")
-            val item = ScriptItem(ancestors + i, row, known && enabled && row["enabled"] == JsonPrimitive(true), key)
+            val path = ancestors + i
+            val location = (folders + path.joinToString(".") { (it + 1).toString() }).joinToString(" / ")
+            val item = ScriptItem(path, row, known && enabled && row["enabled"] == JsonPrimitive(true), key, location, parent)
             add(item)
-            if (item.folder) walk(row.getValue("scripts").jsonArray, item.path, key, item.enabled)
+            if (item.folder) walk(row.getValue("scripts").jsonArray, item.path, key, item.enabled, folders + item.name)
         }
     }
-    walk(this@scriptItems, emptyList(), "", true)
+    walk(this@scriptItems, emptyList(), "", true, emptyList())
 }
 
 internal fun scriptFingerprint(value: String): String =
@@ -474,11 +480,13 @@ internal class TavernScriptInput(
         }
     }
 
+    private val scriptRows by lazy { trees.mapValues { it.value.jsonArray.scriptItems() } }
+
     val activeScripts by lazy {
         buildMap<String, Pair<String, ScriptItem>> {
-            for ((source, tree) in trees) {
+            for ((source, rows) in scriptRows) {
                 var index = 0
-                for (item in tree.jsonArray.scriptItems()) {
+                for (item in rows) {
                     if (!item.runnable) continue
                     val id = item.id?.ifEmpty { null } ?: "$source-$index"
                     var key = "$source/$id"
@@ -487,6 +495,20 @@ internal class TavernScriptInput(
                     index++
                 }
             }
+        }
+    }
+
+    // A shortcut can refer to a position in the active list. Persistent state
+    // must still belong to the same entry when a sibling is moved or disabled.
+    val scriptKeys by lazy {
+        val used = mutableSetOf<String>()
+        activeScripts.mapValues { (_, binding) ->
+            val (source, item) = binding
+            val owner = JsonArray(listOf(JsonPrimitive(item.folderPath), JsonPrimitive(item.id),
+                JsonPrimitive(item.name), JsonPrimitive(item.version)))
+            var slot = "@$source/" + scriptFingerprint(owner)
+            while (!used.add(slot)) slot += "/"
+            slot
         }
     }
 
@@ -503,7 +525,8 @@ internal class TavernScriptInput(
         val prior = state["scripts"] as? JsonObject
         state["scripts"] = buildJsonObject {
             for ((key, binding) in activeScripts) {
-                put(key, binding.second.raw["data"] as? JsonObject ?: prior?.get(key) ?: JsonObject(emptyMap()))
+                val slot = scriptKeys.getValue(key)
+                put(slot, binding.second.raw["data"] as? JsonObject ?: prior?.get(slot) ?: prior?.get(key) ?: JsonObject(emptyMap()))
             }
         }
         put("state", JsonObject(state))
@@ -535,9 +558,12 @@ internal class TavernScriptInput(
 
     fun scriptSnapshot() = buildJsonObject {
         put("trees", trees)
+        put("scriptCharacter", character?.id?.toString()?.let(::JsonPrimitive) ?: JsonNull)
+        put("scriptKeys", JsonObject(scriptKeys.mapValues { JsonPrimitive(it.value) }))
         put("identities", JsonObject(activeScripts.mapValues { JsonPrimitive(it.value.second.identity) }))
+        put("buttonLocations", JsonObject(activeScripts.mapValues { JsonPrimitive(it.value.second.location) }))
         put("versions", JsonObject(activeScripts.mapValues {
-            JsonPrimitive(scriptFingerprint(it.value.second.raw.getValue("content").jsonPrimitive.content))
+            JsonPrimitive(it.value.second.version)
         }))
     }
 
@@ -548,7 +574,7 @@ internal class TavernScriptInput(
         put("char",char)
         card?.let { put("character",it.toJson()) }
         for ((key, value) in scriptSnapshot()) put(key, value)
-        put("preset",PresetPorting.export(assistant))
+        put("preset",PresetPorting.scriptView(assistant))
         put("chat",chat(conversation.currentMessages))
         put("books",JsonArray(books.map(::bookJson)))
         put("characterBooks",JsonArray(character?.books.orEmpty().map { JsonPrimitive(it.name) }))
@@ -566,52 +592,106 @@ internal fun UIMessage.textForScript() = parts.filterIsInstance<UIMessagePart.Te
 
 // The browser only edits a projection: preserve untouched values from the latest
 // native JSON, including numbers that lost precision on their way into JavaScript.
-internal fun mergeScriptEdit(before: JsonElement?, next: JsonElement?, latest: JsonElement?): JsonElement? {
+internal fun mergeScriptEdit(before: JsonElement?, next: JsonElement?, latest: JsonElement?): JsonElement? =
+    mergeFields(before, next, latest, ::mergeScriptRows)
+
+internal fun mergeVariableEdit(before: JsonElement?, next: JsonElement?, latest: JsonElement?): JsonElement? =
+    mergeFields(before, next, latest, ::mergeOrderedValues)
+
+private fun mergeFields(
+    before: JsonElement?, next: JsonElement?, latest: JsonElement?,
+    mergeArray: (JsonArray, JsonArray, JsonArray) -> JsonArray,
+): JsonElement? {
     if (before == next || next == latest) return latest
     if (latest == before) return next
     if (before is JsonObject && next is JsonObject && latest is JsonObject) {
         val merged = latest.toMutableMap()
         for (key in before.keys + next.keys) {
             if (before[key] == next[key]) continue
-            val changed = mergeScriptEdit(before[key], next[key], latest[key])
+            val changed = if (key == "scripts" && before["type"] == JsonPrimitive("folder")) {
+                mergeFields(before[key], next[key], latest[key], mergeArray)
+            } else mergeVariableEdit(before[key], next[key], latest[key])
             if (changed == null) merged.remove(key) else merged[key] = changed
         }
         return JsonObject(merged)
     }
-    if (before is JsonArray && next is JsonArray && latest is JsonArray) {
-        val requested = matchScriptRows(before,next)
-        val current = matchScriptRows(before,latest)
-        val merged = mutableMapOf<Int,JsonElement>()
-        for (i in before.indices) {
-            val changed = mergeScriptEdit(before[i],requested[i],current[i])
-            if (changed != null) merged[i] = changed
-        }
-        val editedOrder = requested.keys.filter { it in merged }
-        val latestOrder = current.keys.filter { it in merged }
-        val originalOrder = merged.keys.sorted()
-        val order = when {
-            editedOrder == originalOrder -> latestOrder
-            latestOrder == originalOrder || latestOrder == editedOrder -> editedOrder
-            else -> error("Script order changed in both editors")
-        }
-        // Insert additions next to their surviving neighbour, never inside another row.
-        val additions = mutableMapOf<Int?,MutableList<JsonElement>>()
-        for (changes in listOf(current,requested)) {
-            var anchor: Int? = null
-            for ((index,row) in changes) {
-                if (index in merged) anchor = index
-                else if (index < 0) additions.getOrPut(anchor) { mutableListOf() }.add(row)
+    if (before is JsonArray && next is JsonArray && latest is JsonArray) return mergeArray(before, next, latest)
+    error("The same value changed in another editor")
+}
+
+// Ordinary lists use positions. Identifiable records follow the record across a
+// reorder. A retry can encounter an already appended record after a lost reply.
+private fun mergeOrderedValues(before: JsonArray, next: JsonArray, latest: JsonArray): JsonArray {
+    fun id(item: JsonElement): JsonPrimitive? {
+        val row = item as? JsonObject ?: return null
+        return ((row["id"] ?: row["uid"]) as? JsonPrimitive)?.takeIf { !it.contentOrNull.isNullOrBlank() }
+    }
+    if (before.any { id(it) != null } || (before.isEmpty() && next.any { id(it) != null })) {
+        val original = before.map(::id).toSet()
+        val requested = next.associateBy(::id)
+        val current = latest.associateBy(::id)
+        check(null !in original && null !in requested && null !in current &&
+            original.size == before.size && requested.size == next.size && current.size == latest.size
+        ) { "Variable records are ambiguous" }
+        val changes = next.filter { value ->
+            val key = id(value)
+            if (key in original || key !in current) true else {
+                check(value == current[key]) { "The same record was added differently" }
+                false
             }
         }
-        return JsonArray(buildList {
-            addAll(additions[null].orEmpty())
-            for (index in order) {
-                add(merged.getValue(index))
-                addAll(additions[index].orEmpty())
-            }
+        return mergeScriptRows(before, JsonArray(changes), latest)
+    }
+    val size = before.size
+    if (next.size == size && latest.size == size) {
+        return JsonArray(before.indices.map { i ->
+            checkNotNull(mergeVariableEdit(before[i], next[i], latest[i]))
         })
     }
-    error("The same value changed in another editor")
+    if (next.size == size && latest.size > size) {
+        if (latest.take(size) == next) return latest
+        if (latest.take(size) == before) return JsonArray(next + latest.drop(size))
+    }
+    if (next.size > size && next.take(size) == before && latest.size >= size) {
+        val additions = next.drop(size)
+        if (java.util.Collections.indexOfSubList(latest.drop(size), additions) >= 0) return latest
+        if (latest.size == size || latest.take(size) == before) return JsonArray(latest + additions)
+    }
+    error("The variable array changed in both editors")
+}
+
+private fun mergeScriptRows(before: JsonArray, next: JsonArray, latest: JsonArray): JsonArray {
+    val requested = matchScriptRows(before,next)
+    val current = matchScriptRows(before,latest)
+    val merged = mutableMapOf<Int,JsonElement>()
+    for (i in before.indices) {
+        val changed = mergeScriptEdit(before[i],requested[i],current[i])
+        if (changed != null) merged[i] = changed
+    }
+    val editedOrder = requested.keys.filter { it in merged }
+    val latestOrder = current.keys.filter { it in merged }
+    val originalOrder = merged.keys.sorted()
+    val order = when {
+        editedOrder == originalOrder -> latestOrder
+        latestOrder == originalOrder || latestOrder == editedOrder -> editedOrder
+        else -> error("Script order changed in both editors")
+    }
+    // Insert additions next to their surviving neighbour, never inside another row.
+    val additions = mutableMapOf<Int?,MutableList<JsonElement>>()
+    for (changes in listOf(current,requested)) {
+        var anchor: Int? = null
+        for ((index,row) in changes) {
+            if (index in merged) anchor = index
+            else if (index < 0) additions.getOrPut(anchor) { mutableListOf() }.add(row)
+        }
+    }
+    return JsonArray(buildList {
+        addAll(additions[null].orEmpty())
+        for (index in order) {
+            add(merged.getValue(index))
+            addAll(additions[index].orEmpty())
+        }
+    })
 }
 
 private fun matchScriptRows(base: JsonArray, rows: JsonArray): Map<Int,JsonElement> {

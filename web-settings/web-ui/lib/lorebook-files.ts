@@ -7,16 +7,3 @@ export async function readJsonFile(file: File): Promise<unknown> {
     throw new Error("Not a JSON file");
   }
 }
-
-/** Offer [data] as a downloaded .json file. */
-export function downloadJson(fileName: string, data: ArrayBuffer): void {
-  const blob = new Blob([data], { type: "application/json" });
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = fileName.replace(/[\\/:*?"<>|]/g, "_");
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
-}

@@ -134,6 +134,16 @@
   <string name="tavern_script_preset">預設</string>
   <string name="tavern_script_global">全域</string>
   <string name="tavern_global_scripts">全域腳本</string>
+  <string name="tavern_shared_without_connection">副本已排除私密連線資訊。原件仍在本機，更換裝置請使用個人備份。</string>
+  <string name="tavern_pending_startup">上次請求的結果尚未確認。請先核對，重新執行可能再次傳送這次請求。</string>
+  <string name="tavern_uncertain_startup">無法確認舊請求的來源，已保留記錄。請先核對結果，重新執行可能再次傳送。</string>
+  <string name="tavern_run_again">重新執行</string>
+  <string name="tavern_script_load_error">指令碼載入出錯</string>
+  <string name="tavern_restore_buttons">恢復快捷按鈕</string>
+  <string name="tavern_buttons_hidden">快捷按鈕已隱藏</string>
+  <string name="tavern_buttons_none">未預設快捷按鈕</string>
+  <string name="tavern_buttons_visible">快捷按鈕 · %1$s</string>
+  <string name="tavern_buttons_empty">執行中暫無按鈕</string>
   <string name="tavern_button_changed">按鈕已更新，請重新點按</string>
   <string name="tavern_recover_draft">找回上一稿</string>
   <string name="tavern_recover_insert">放回輸入框</string>

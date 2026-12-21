@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -67,7 +68,6 @@ import me.rerere.rikkihub.ui.components.ui.CommitOnDoneTextField
 import me.rerere.rikkihub.ui.components.ui.ModalBottomSheet
 import me.rerere.rikkihub.ui.components.ui.RikkaConfirmDialog
 import me.rerere.rikkihub.ui.theme.compactSheetTitle
-import me.rerere.rikkihub.utils.plus
 import me.rerere.tavern.worldinfo.WorldInfoEntry
 import org.koin.androidx.compose.koinViewModel
 import kotlin.uuid.Uuid
@@ -83,7 +83,8 @@ fun LorebookDetailPage(id: String, vm: PromptVM = koinViewModel()) {
     val book = settings.lorebooks.firstOrNull { it.id == bookId }
     val scrollBehavior = TopAppBarDefaults.pinnedScrollBehavior()
     var editingUid by rememberSaveable { mutableStateOf<Int?>(null) }
-    var showExport by remember { mutableStateOf(false) }
+    var exportBook by remember { mutableStateOf<Lorebook?>(null) }
+    LorebookExportDialog(exportBook) { exportBook = null }
 
     fun updateBook(transform: (Lorebook) -> Lorebook) {
         vm.updateSettings { latest ->
@@ -104,7 +105,7 @@ fun LorebookDetailPage(id: String, vm: PromptVM = koinViewModel()) {
                 },
                 actions = {
                     if (book != null) {
-                        IconButton(onClick = { showExport = true }) {
+                        IconButton(onClick = { exportBook = book }) {
                             Icon(HugeIcons.Share03, stringResource(R.string.export_title))
                         }
                     }
@@ -112,18 +113,24 @@ fun LorebookDetailPage(id: String, vm: PromptVM = koinViewModel()) {
                 scrollBehavior = scrollBehavior,
             )
         },
-        floatingActionButton = {
+        bottomBar = {
             if (book != null) {
-                Button(
-                    onClick = {
-                        val (_, entry) = book.withNewEntry()
-                        updateBook { it.withNewEntry().first }
-                        editingUid = entry.uid
-                    },
+                Row(
+                    modifier = Modifier.fillMaxWidth().navigationBarsPadding().imePadding()
+                        .padding(horizontal = 16.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.End,
                 ) {
-                    Icon(HugeIcons.Add01, null)
-                    Spacer(Modifier.width(6.dp))
-                    Text(stringResource(R.string.prompt_page_add_entry))
+                    Button(
+                        onClick = {
+                            val (_, entry) = book.withNewEntry()
+                            updateBook { it.withNewEntry().first }
+                            editingUid = entry.uid
+                        },
+                    ) {
+                        Icon(HugeIcons.Add01, null)
+                        Spacer(Modifier.width(6.dp))
+                        Text(stringResource(R.string.prompt_page_add_entry))
+                    }
                 }
             }
         },
@@ -149,9 +156,8 @@ fun LorebookDetailPage(id: String, vm: PromptVM = koinViewModel()) {
         LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(innerPadding)
-                .imePadding(),
-            contentPadding = PaddingValues(AppSpacing.sm) + PaddingValues(bottom = 96.dp),
+                .padding(innerPadding),
+            contentPadding = PaddingValues(AppSpacing.sm),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             item(key = "header") {
@@ -232,7 +238,6 @@ fun LorebookDetailPage(id: String, vm: PromptVM = koinViewModel()) {
                 },
             )
         }
-        if (showExport) LorebookExportDialog(book = book, onDismiss = { showExport = false })
     }
 }
 

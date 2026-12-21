@@ -21,8 +21,8 @@ import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.export.ExporterState
 
 @Composable
-fun <T> ExportDialog(
-    exporter: ExporterState<T>,
+fun ExportDialog(
+    exporter: ExporterState,
     title: String? = null,
     onDismiss: () -> Unit
 ) {

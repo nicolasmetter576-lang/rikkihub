@@ -635,6 +635,7 @@ function ChatInputInner({
   // 与 App 一致：生成中有输入 → 发送（消息进入队列）；生成中无输入 → 停止
   const canStop = ready && Boolean(onStop) && isGenerating && isEmpty && !disabled;
   const canSend = ready && !disabled && !resolvingCli && !removingPart && !isEmpty && (!planUnavailable || isEditing);
+  const hasScriptMenu = !!scriptOwner?.tavernMode && !isCliSession;
   const canUpload = ready && !disabled && !isGenerating && !uploading && !submitting && !(isCliSession && isEditing);
   const canSwitchModel = ready && !disabled && !isGenerating && !uploading && !submitting;
   const canUseQuickMessage = ready && !disabled && !uploading && !submitting && !polishing;
@@ -649,11 +650,17 @@ function ChatInputInner({
 
   React.useEffect(() => {
     if (!canUpload) {
-      setUploadMenuOpen(false);
+      if (!hasScriptMenu) setUploadMenuOpen(false);
       setDragActive(false);
       dragDepthRef.current = 0;
     }
-  }, [canUpload]);
+  }, [canUpload, hasScriptMenu]);
+
+  // The chat already identifies its owner while the assistant list is still loading.
+  const menuOwnerId = conversation?.assistantId ?? currentAssistant?.id;
+  React.useEffect(() => {
+    setUploadMenuOpen(false);
+  }, [menuOwnerId, conversation?.id]);
 
   const uploadFiles = React.useCallback(
     async (fileList: FileList | globalThis.File[] | null) => {
@@ -1243,7 +1250,7 @@ function ChatInputInner({
           {scriptOwner && (scriptOwner.tavernMode || conversation?.id) && !isCliSession && (
             <TavernButtons
               tavernMode={scriptOwner.tavernMode === true}
-              key={scriptOwner.id+":"+(conversation?.id??draftKey??"new")}
+              key={scriptOwner.id+":"+(conversation?.id??draftKey??"new")+":"+(conversation?.generation??0)}
               history={conversation?.messages}
               generation={conversation?.generation}
               books={settings?.lorebooks}
@@ -1386,7 +1393,7 @@ function ChatInputInner({
                   <Button
                     variant="ghost"
                     size="icon"
-                    disabled={!canUpload}
+                    disabled={!canUpload && !(hasScriptMenu && ready && !disabled)}
                     aria-label={t("chat.more_options")}
                     data-testid="chat-more"
                     className="size-8 rounded-full text-muted-foreground hover:text-foreground"
@@ -1398,11 +1405,11 @@ function ChatInputInner({
                 </PopoverTrigger>
                 <PopoverContent className="w-[min(92vw,24rem)] space-y-2 p-3" side="top" align="start">
                   <div className="grid grid-cols-4 gap-2" data-testid="chat-more-grid">
-                    <Button variant="ghost" className={MORE_TILE_CLASS} onClick={() => imageInputRef.current?.click()}>
+                    <Button variant="ghost" className={MORE_TILE_CLASS} disabled={!canUpload} onClick={() => imageInputRef.current?.click()}>
                       <AppearanceIcon slot="tool/image" fallback={Image} className="size-6" />
                       <span className="max-w-full truncate">{t("chat.upload_image")}</span>
                     </Button>
-                    <Button variant="ghost" className={MORE_TILE_CLASS} onClick={() => fileInputRef.current?.click()}>
+                    <Button variant="ghost" className={MORE_TILE_CLASS} disabled={!canUpload} onClick={() => fileInputRef.current?.click()}>
                       <AppearanceIcon slot="tool/file_text" fallback={File} className="size-6" />
                       <span className="max-w-full truncate">{t("chat.upload_document")}</span>
                     </Button>
@@ -1410,6 +1417,7 @@ function ChatInputInner({
                       variant="ghost"
                       className={MORE_TILE_CLASS}
                       data-testid="chat-more-file-manager"
+                      disabled={!canUpload}
                       onClick={() => {
                         setUploadMenuOpen(false);
                         setFileManagerOpen(true);
@@ -1421,7 +1429,7 @@ function ChatInputInner({
                     {!isCliSession ? <ReasoningPickerButton disabled={!canSwitchModel} /> : null}
                     {!isCliSession ? (
                       <CacheKeepAliveTile
-                        disabled={!ready || disabled}
+                        disabled={!canUpload}
                         onOpenSettings={() => {
                           setUploadMenuOpen(false);
                           navigate("/settings/cache-keep-alive");
@@ -1430,7 +1438,7 @@ function ChatInputInner({
                     ) : null}
                     {!isCliSession ? (
                       <QubaguTile
-                        disabled={!ready || disabled}
+                        disabled={!canUpload}
                         onOpenSettings={() => {
                           setUploadMenuOpen(false);
                           navigate("/settings/qubagu");
@@ -1441,7 +1449,7 @@ function ChatInputInner({
                       icon="tool/prompt"
                       label={t("chat.prompt_menu")}
                       testId="chat-more-prompt"
-                      disabled={!ready || disabled || !currentAssistant}
+                      disabled={!canUpload || !currentAssistant}
                       onClick={() => {
                         setUploadMenuOpen(false);
                         setPromptSwitchesOpen(true);
@@ -1451,9 +1459,9 @@ function ChatInputInner({
                         navigate(`/settings/assistants/${currentAssistant?.id}`);
                       }}
                     />
-                    {scriptOwner?.tavernMode&&!isCliSession&&(
+                    {hasScriptMenu && scriptOwner && (
                       <MoreTile icon="tool/prompt" label={tTavern("scripts.title")} testId="chat-more-scripts"
-                        disabled={false} onClick={()=>{
+                        disabled={!ready || disabled} onClick={()=>{
                           setUploadMenuOpen(false);
                           setScriptManager(scriptOwner.id);
                         }}/>
@@ -1463,7 +1471,7 @@ function ChatInputInner({
                         icon="tool/compress"
                         label={t("chat.compress_conversation")}
                         testId="chat-more-compress"
-                        disabled={false}
+                        disabled={!canUpload}
                         onClick={() => {
                           setUploadMenuOpen(false);
                           onCompressConversation();
@@ -1475,7 +1483,7 @@ function ChatInputInner({
                         icon="tool/usage"
                         label={t("chat.context_breakdown")}
                         testId="chat-input-context-breakdown"
-                        disabled={false}
+                        disabled={!ready || disabled}
                         onClick={() => {
                           setUploadMenuOpen(false);
                           onOpenContextBreakdown();
@@ -1484,7 +1492,7 @@ function ChatInputInner({
                     )}
                   </div>
                   {onExportConversation && (
-                    <Button variant="ghost" className="w-full justify-start"
+                    <Button variant="ghost" className="w-full justify-start" disabled={!canUpload}
                       onClick={() => {
                         setUploadMenuOpen(false);
                         onExportConversation(false);
@@ -1495,7 +1503,7 @@ function ChatInputInner({
                     </Button>
                   )}
                   {onExportConversation && (
-                    <Button variant="ghost" className="w-full justify-start"
+                    <Button variant="ghost" className="w-full justify-start" disabled={!canUpload}
                       onClick={() => {
                         setUploadMenuOpen(false);
                         onExportConversation(true);

@@ -34,6 +34,18 @@
     retired = new WeakSet();
   const mirrored = { mirrored: true };
   const rendering = new Map();
+  const callbacks = new Set();
+  let invoking;
+  function resultHandler(owner) {
+    if (invoking) return invoking;
+    let found;
+    for (const active of callbacks) {
+      if (active.owner !== owner) continue;
+      if (found) return;
+      found = active;
+    }
+    return found;
+  }
   let renderingHistory = false;
   function originFor(owner = null) {
     if (renderingHistory || rendering.has(owner)) return mirrored;
@@ -179,21 +191,62 @@
   let initializing;
   const initialCalls = new Map();
   const replaying = new Set();
-  function prepareStartup(key) {
-    const version = session.versions?.[key];
+  function prepareStartup({ key, family, generatedId, version, ambiguousVersion }) {
     const state = session.state.startup;
+    // An older receipt names the active position, not the entry. Match the
+    // original source, identifier and code before using its answer.
+    if (version && !state[key]) {
+      const taken = new Set([
+        ...scriptOrder,
+        ...Object.values(state).map((entry) => entry.migratedFrom),
+      ]);
+      const matches = Object.entries(state).filter(([previous, record]) => {
+        if (taken.has(previous) || record.version !== version) return false;
+        if (record.family) return record.family === family;
+        if (!previous.startsWith(family)) return false;
+        const suffix = previous.slice(family.length);
+        return generatedId ? /^\d+\/*$/.test(suffix) : /^\/*$/.test(suffix);
+      });
+      if (matches.length === 1 && !ambiguousVersion) {
+        const [previous, record] = matches[0];
+        const actions = {};
+        const prefix = "[" + JSON.stringify(previous) + ",";
+        for (const [name, result] of Object.entries(record.actions)) {
+          if (name.startsWith(prefix))
+            actions["[" + JSON.stringify(key) + "," + name.slice(prefix.length)] = copy(result);
+        }
+        state[key] = {
+          family,
+          version,
+          actions,
+          migratedFrom: previous,
+          uncertain: record.uncertain,
+        };
+      } else if (
+        matches.some(([, record]) => Object.keys(record.actions).length || record.uncertain)
+      ) {
+        state[key] = { family, version, actions: {}, uncertain: true };
+      }
+    }
     if (version && state[key]?.version === version) replaying.add(key);
     else {
       replaying.delete(key);
-      state[key] = { version, actions: {} };
+      state[key] = { family, version, actions: {} };
     }
     for (const name of initialCalls.keys())
       if (JSON.parse(name)[0] === key) initialCalls.delete(name);
   }
   const restored = (owner = null) =>
     originFor(owner)?.mirrored || (initializing && (replaying.has(initializing) || session.mirror));
-  function oldResult(action, outcome) {
-    if (outcome.pending) throw Error("The earlier request is still unconfirmed");
+  function unconfirmed(key, attempt) {
+    return Object.assign(Error("The earlier request is still unconfirmed"), {
+      uncertain: true,
+      pendingKey: key,
+      attempt: attempt ?? 0,
+    });
+  }
+  function oldResult(action, outcome, key) {
+    if (outcome.pending) throw unconfirmed(key, outcome.attempt);
     if (outcome.error) throw Error(outcome.error);
     if (action === "append") return copy(ctx.chat);
     return copy(outcome.data);
@@ -213,29 +266,46 @@
     const index = initialCalls.get(name) || 0;
     initialCalls.set(name, index + 1);
     const key = name + ":" + index;
-    const record = session.state.startup[owner].actions;
+    const startup = session.state.startup[owner];
+    if (startup.uncertain && ["generate", "continue", "reply", "append"].includes(action)) {
+      const error = Error("The previous request could not be matched to this script");
+      error.uncertain = true;
+      throw error;
+    }
+    const record = startup.actions;
     const prior = session.mirror?.[key] || record[key];
     if (prior) {
       initialization.set(key, prior);
-      return oldResult(action, prior);
+      return oldResult(action, prior, key);
     }
     if (session.mirror) throw Error("This script has since changed. Reopen its panel.");
     // Record the intent before dispatch. Reopening the page can replay a
     // completed result or report an unconfirmed request without resending.
     const external = ["generate", "continue", "reply", "append"].includes(action);
     if (external) {
-      record[key] = { pending: true };
-      await flush();
+      record[key] = { pending: true, attempt: startup.interrupted?.[key]?.length ?? 0 };
+      try {
+        await flush();
+      } catch (error) {
+        delete record[key];
+        throw error;
+      }
     }
     try {
       const result = await invoke(action, data, timed);
+      // Cached steps before a resumed request have already written their
+      // changes. The new reply belongs to the unfinished part of the script.
+      if (external) replaying.delete(owner);
       const done = { data: action === "append" ? true : copy(result) };
       initialization.set(key, done);
       record[key] = done;
       if (external) await flush();
       return result;
     } catch (e) {
-      initialization.set(key, { error: String(e.message || e) });
+      if (record[key]?.pending) {
+        initialization.set(key, record[key]);
+        if (e?.name !== "AbortError") throw unconfirmed(key, record[key].attempt);
+      } else if (!record[key]) initialization.set(key, { error: String(e.message || e) });
       throw e;
     }
   }
@@ -249,17 +319,26 @@
         if (task) task.dispatched = true;
       }
       const id = ++sequence;
-      pending.set(id, { resolve, reject });
+      const before =
+        action === "generate" && session.mirror ? copy(saved?.variables ?? {}) : undefined;
+      const handler = before && tasks.get(data.options.generation_id)?.handler;
+      pending.set(id, { resolve, reject, before, handler });
       post("request", { id, action, data, turn: turn?.token });
     });
   function report(owner, stage, e) {
     if (e?.name === "AbortError" && e?.message === "Script request cancelled") return;
+    if (owner && retired.has(owner)) return;
+    const entry = owner && frames.get(owner.key);
     const issue = {
       id: owner?.key || owner?.id || "",
       name: owner?.name || "",
       stage,
       error: String(e?.message || e),
+      ...(e?.uncertain && { uncertain: true, pendingKey: e.pendingKey, attempt: e.attempt }),
+      ...(entry?.script === owner &&
+        owner && { ticket: entry.ticket, source: owner.source, location: owner.location }),
     };
+    if (stage === "load" && entry?.script === owner) entry.loadProblem = issue;
     problems.set(issue.id, issue);
     post("problem", issue);
   }
@@ -310,7 +389,7 @@
     return revision(
       JSON.stringify([
         owner.key,
-        session.versions?.[owner.key] ?? owner.content,
+        owner.version ?? owner.content,
         owner.data,
         session.state.scripts[owner.key],
         session.state.storage,
@@ -419,8 +498,8 @@
           owner: owner.key,
           items,
           model: session.model,
-          identity: session.identities?.[owner.key],
-          version: session.versions?.[owner.key],
+          identity: owner.identity,
+          version: owner.version,
         });
         const choice = response?.choice ?? response;
         if (choice === "cancel" || current !== generation) return false;
@@ -466,6 +545,8 @@
           : null;
       const beforeOwner = initializing;
       if (loading && entry.owner?.key) initializing = entry.owner.key;
+      const handler = session.mirror && !renderOnly ? { owner: entry.owner } : undefined;
+      if (handler) callbacks.add(handler);
       const field =
         event === events.CHAT_COMPLETION_PROMPT_READY
           ? "chat"
@@ -478,10 +559,13 @@
         const previousRender = renderingHistory;
         if (renderOnly) rendering.set(entry.owner, (rendering.get(entry.owner) ?? 0) + 1);
         let result;
+        const previousHandler = invoking;
         try {
+          invoking = handler;
           renderingHistory = renderOnly || previousRender;
           result = entry.fn(...args);
         } finally {
+          invoking = previousHandler;
           renderingHistory = previousRender;
         }
         await result;
@@ -500,6 +584,10 @@
           const depth = rendering.get(entry.owner) - 1;
           if (depth) rendering.set(entry.owner, depth);
           else rendering.delete(entry.owner);
+        }
+        if (handler) {
+          callbacks.delete(handler);
+          handler.finish?.();
         }
         initializing = beforeOwner;
       }
@@ -579,6 +667,7 @@
       }
     };
     collect(before.variables, next.variables, []);
+    const chatFields = fields.length;
     for (const field of [
       "messages",
       "info",
@@ -593,7 +682,22 @@
     }
     if (fields.length) {
       failedWrite ??= crypto.randomUUID?.() || Date.now().toString(36) + "-" + ++sequence;
-      post("heldEdit", { id: failedWrite, text: fields.join("\n") });
+      const draft = { id: failedWrite, text: fields.join("\n") };
+      // Only a pure chat-variable edit can be retried without reactivating
+      // a script. Keep the changed variables and their comparison values.
+      if (session.mirror && fields.length === chatFields) {
+        const keys = [
+          ...new Set([...Object.keys(before.variables), ...Object.keys(next.variables)]),
+        ].filter(
+          (key) => JSON.stringify(before.variables[key]) !== JSON.stringify(next.variables[key]),
+        );
+        const select = (data) =>
+          Object.fromEntries(
+            keys.filter((key) => Object.hasOwn(data, key)).map((key) => [key, data[key]]),
+          );
+        draft.variables = { before: select(before.variables), next: select(next.variables) };
+      }
+      post("heldEdit", draft);
     }
     post("unapplied", { chatId: session.id, reason });
   }
@@ -603,14 +707,18 @@
   }
   function flush() {
     clearTimeout(dirtyTimer);
-    const next = copy(snapshot());
-    const changedBy = [...writers];
-    writers.clear();
     const work = writing.then(async () => {
+      // Pair the edits with their baseline when this write starts. Waiting for
+      // another save may have brought in fields from another window.
+      const before = saved;
+      const next = copy(snapshot());
+      const changedBy = [...writers];
+      writers.clear();
       try {
-        if (JSON.stringify(next) !== JSON.stringify(saved)) {
-          await request("save", { before: saved, next, writers: changedBy });
-          saved = next;
+        if (JSON.stringify(next) !== JSON.stringify(before)) {
+          await request("save", { before, next, writers: changedBy });
+          // A result or another editor may have advanced other fields in flight.
+          saved = before === saved ? next : copy(mergeEdit(before, next, saved, []));
         }
         if (failedWrite) {
           post("savedEdit", failedWrite);
@@ -618,7 +726,7 @@
         }
       } catch (e) {
         for (const key of changedBy) writers.add(key);
-        saveDraft(saved, next, e.message);
+        saveDraft(before, next, e.message);
         throw e;
       }
     });
@@ -684,6 +792,85 @@
       JSON.stringify(current) === JSON.stringify(edited)
     )
       return edited;
+    if ([before, edited, current].every(Array.isArray)) {
+      const n = before.length;
+      const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+      const recordId = (row) => (row && typeof row === "object" ? (row.id ?? row.uid) : undefined);
+      if (
+        before.some((row) => recordId(row) != null) ||
+        (!n && edited.some((row) => recordId(row) != null))
+      ) {
+        const keys = [before, edited, current].map((rows) => rows.map(recordId));
+        const [baseIds, nextIds, lastIds] = keys;
+        const collision = () => {
+          conflicts.push({ path, edited, current });
+          return current;
+        };
+        if (
+          keys.some(
+            (ids) => ids.some((id) => id == null || id === "") || new Set(ids).size !== ids.length,
+          )
+        )
+          return collision();
+        const original = new Map(before.map((row) => [recordId(row), row]));
+        const requested = new Map(edited.map((row) => [recordId(row), row]));
+        const latest = new Map(current.map((row) => [recordId(row), row]));
+        const shared = (id) => original.has(id) && requested.has(id) && latest.has(id);
+        const order = baseIds.filter(shared),
+          changed = nextIds.filter(shared),
+          recent = lastIds.filter(shared);
+        if (!same(order, changed) && !same(order, recent) && !same(changed, recent))
+          return collision();
+        for (const [id, row] of original) {
+          if (!requested.has(id) && latest.has(id) && !same(row, latest.get(id)))
+            return collision();
+          if (!latest.has(id) && requested.has(id) && !same(row, requested.get(id)))
+            return collision();
+        }
+        const additions = new Map();
+        for (const items of [current, edited]) {
+          let anchor;
+          for (const row of items) {
+            const id = recordId(row);
+            if (shared(id)) anchor = id;
+            else if (!original.has(id)) {
+              if (items === edited && latest.has(id)) {
+                if (!same(row, latest.get(id))) return collision();
+                continue;
+              }
+              if (!additions.has(anchor)) additions.set(anchor, []);
+              additions.get(anchor).push(row);
+            }
+          }
+        }
+        const result = [...(additions.get(undefined) ?? [])];
+        for (const id of same(changed, order) ? recent : changed) {
+          result.push(
+            mergeEdit(original.get(id), requested.get(id), latest.get(id), conflicts, [
+              ...path,
+              result.length,
+            ]),
+          );
+          result.push(...(additions.get(id) ?? []));
+        }
+        return result;
+      }
+      if (edited.length === n && current.length === n)
+        return before.map((v, i) => mergeEdit(v, edited[i], current[i], conflicts, [...path, i]));
+      const head = current.slice(0, n);
+      if (edited.length === n && current.length > n) {
+        if (same(head, edited)) return current;
+        if (same(head, before)) return [...edited, ...current.slice(n)];
+      }
+      if (edited.length > n && same(edited.slice(0, n), before) && current.length >= n) {
+        const added = edited.slice(n);
+        if (
+          current.slice(n).some((_, i) => same(current.slice(n + i, n + i + added.length), added))
+        )
+          return current;
+        if (current.length === n || same(head, before)) return [...current, ...added];
+      }
+    }
     if ([before, edited, current].every((v) => v && typeof v === "object" && !Array.isArray(v))) {
       const merged = Object.create(null);
       const keys = new Set([
@@ -1290,8 +1477,9 @@
     const type = option.type;
     const previous = trees(option);
     if (JSON.stringify(next) === JSON.stringify(previous)) return;
-    await request("scripts", { type, previous, next });
-    session.trees[type] = copy(next);
+    const updated = await request("scripts", { type, previous, next });
+    if (updated?.trees) Object.assign(session, updated);
+    else session.trees[type] = copy(next);
     await reconcile();
   }
 
@@ -1384,7 +1572,13 @@
     const selected = copyOptions(options.custom_api);
     const from = destination(selected);
     if (tasks.has(id)) throw Error("Generation already in progress");
+    const handler = resultHandler(owner);
+    if (handler && !handler.done)
+      handler.done = new Promise((resolve) => {
+        handler.finish = resolve;
+      });
     const task = {
+      handler,
       text: "",
       events: Promise.resolve(),
       requestId: crypto.randomUUID?.() ?? crypto.getRandomValues(new Uint32Array(4)).join("-"),
@@ -1817,6 +2011,8 @@
       ]),
     );
   }
+  // Both IDs and names can contain slashes, including leading and trailing ones.
+  const buttonEvent = (key, name) => JSON.stringify([key, name]);
   const buttonTargets = new Map();
   let scriptOrder = [];
   function buttons(s, eventNames = false) {
@@ -1824,10 +2020,15 @@
     return s.button.buttons
       .filter((b) => b?.name && b.visible !== false)
       .map((b) => {
-        const event = (s.key || s.source + "/" + s.id) + "/" + b.name;
+        const event = buttonEvent(s.key || s.source + "/" + s.id, b.name);
         let target = buttonTargets.get(event);
-        if (!eventNames && target?.owner !== s) {
-          target = { owner: s, id: "@button:" + ++sequence + ":" + event };
+        if (!eventNames && (target?.owner !== s || target.wire !== s.wire)) {
+          target = {
+            owner: s,
+            wire: s.wire,
+            name: b.name,
+            id: "@button:" + ++sequence + ":" + event,
+          };
           buttonTargets.set(event, target);
         }
         return {
@@ -1835,6 +2036,13 @@
           button_name: b.name,
           script_name: s.name,
           source: s.source,
+          ...(frames.get(s.key)?.loadProblem &&
+            !listeners.get(event)?.length && { unavailable: true }),
+          ...(!eventNames && {
+            origin_key: s.wire,
+            identity: s.identity,
+            location: s.location,
+          }),
         };
       });
   }
@@ -1846,7 +2054,37 @@
     for (const [event, target] of buttonTargets) {
       if (!ids.has(target.id)) buttonTargets.delete(event);
     }
+    const pinOwners = new Map();
+    for (const button of shown) {
+      const slot = session.scriptKeys?.[button.origin_key];
+      if (!slot) continue;
+      const pin = buttonEvent(slot.replace(/\/+$/, ""), button.button_name);
+      const previous = pinOwners.get(pin);
+      if (previous) previous.unpinnable = button.unpinnable = true;
+      pinOwners.set(pin, button);
+    }
     post("buttons", shown);
+    const status = {};
+    for (const { script, loadProblem } of frames.values()) {
+      const identity = script.identity;
+      if (!identity) continue;
+      const source =
+        script.source === "character" ? "character:" + session.scriptCharacter : script.source;
+      const names = buttons(script, true)
+        .filter((button) => !button.unavailable)
+        .map((button) => button.button_name);
+      status[source + "/" + identity] = {
+        hidden:
+          !names.length &&
+          Array.isArray(script.button?.buttons) &&
+          script.button.buttons.length > 0,
+        names,
+        error: loadProblem?.error,
+        uncertain: loadProblem?.uncertain,
+        pending: !!loadProblem?.pendingKey,
+      };
+    }
+    post("buttonStatus", status);
   }
   function resolveButton(input) {
     if (typeof input === "string") {
@@ -1857,18 +2095,19 @@
     }
     // The browser can offer a button before its first iframe exists.
     const key = input.script_key,
-      current = frames.get(key);
+      current = frames.get(scriptSlots.get(key));
     if (
       !current ||
       (input.duplicate && input.script_name !== (current.script.name ?? "")) ||
       (input.content !== undefined && current.script.content !== input.content) ||
-      (input.version && input.version !== session.versions?.[key]) ||
-      (input.identity && input.identity !== session.identities?.[key])
+      (input.version && input.version !== current.script.version) ||
+      (input.identity && input.identity !== current.script.identity)
     )
       return null;
-    return buttons(current.script, true).some((b) => b.button_id === input.button_id)
-      ? input.button_id
-      : null;
+    return (
+      buttons(current.script, true).find((b) => buttonEvent(key, b.button_name) === input.button_id)
+        ?.button_id ?? null
+    );
   }
   function api(owner) {
     const owned = eventAPI(owner);
@@ -1905,7 +2144,7 @@
       triggerSlash: (command) => triggerSlash(command, originFor(owner)),
       getScriptId: () => owner.id,
       getScriptName: () => owner.name,
-      getButtonEvent: (name) => owner.key + "/" + name,
+      getButtonEvent: (name) => buttonEvent(owner.key, name),
       getScriptButtons: () => copy(owner.button?.buttons || []),
       replaceScriptButtons: (next) => {
         owner.button = { enabled: true, buttons: copy(next) };
@@ -1920,9 +2159,45 @@
       if (!s || s.enabled !== true) continue;
       if (s.type === "folder" && Array.isArray(s.scripts)) list(s.scripts, result, source);
       else if (s.type === "script" && typeof s.content === "string")
-        result.push({ ...s, source, id: s.id || source + "-" + result.length });
+        result.push({ ...s, source, generatedId: !s.id, id: s.id || source + "-" + result.length });
     }
     return result;
+  }
+  async function runModule(w, code, scope) {
+    const token = "__tavern_module_" + ++sequence;
+    const bindings = new Set(Object.keys(scope ?? {}));
+    let entered = false;
+    if (scope)
+      Object.defineProperty(w, token, {
+        configurable: true,
+        get() {
+          entered = true;
+          return scope;
+        },
+      });
+    try {
+      const evaluate = w.Function("url", "return import(url)");
+      for (;;) {
+        const prefix = scope ? "const {" + [...bindings].join(",") + "}=" + token + ";\n" : "";
+        const url = w.URL.createObjectURL(new w.Blob([prefix, code], { type: "text/javascript" }));
+        try {
+          await evaluate(url);
+          break;
+        } catch (error) {
+          // A local declaration takes precedence over an injected global. We
+          // only retry a parse, never a module that has started executing.
+          if (!scope || entered || error.name !== "SyntaxError") throw error;
+          const clash = error.message.match(
+            /Identifier '([\w$]+)' has already been declared|redeclaration of (?:const|let|var|function|import|class) ([\w$]+)/,
+          );
+          if (!clash || !bindings.delete(clash[1] || clash[2])) throw error;
+        } finally {
+          w.URL.revokeObjectURL(url);
+        }
+      }
+    } finally {
+      if (scope) delete w[token];
+    }
   }
   async function load(script, key) {
     const frame = document.createElement("iframe");
@@ -1930,8 +2205,7 @@
     frame.id = frame.name = "TH-script--" + script.name + "--" + script.id;
     document.body.appendChild(frame);
     let w = frame.contentWindow;
-    let prefix = "",
-      cleanup = () => {},
+    let scope,
       realm = w;
     const globals = api(script);
     if (session.mirror) {
@@ -1939,12 +2213,11 @@
       // share API objects, so give each module its own lexical scope here.
       const host = window;
       const events = new EventTarget();
-      const scope = {
+      scope = {
         ...globals,
         parent: host,
         top: host,
         frameElement: frame,
-        name: frame.name,
         localStorage: storage(session.state.storage, script),
         setTimeout: host.setTimeout.bind(host),
         clearTimeout: host.clearTimeout.bind(host),
@@ -1981,12 +2254,7 @@
         },
       });
       scope.window = scope.self = scope.globalThis = proxy;
-      const token = "__tavern_module_" + ++sequence;
-      Object.defineProperty(host, token, { configurable: true, value: scope });
-      prefix = "const {" + Object.keys(scope).join(",") + "}=" + token + ";\n";
-      cleanup = () => {
-        delete host[token];
-      };
+      scope.name = frame.name;
       realm = events;
       w = host;
     } else {
@@ -1999,26 +2267,29 @@
       w.addEventListener("error", (e) => report(script, "script", e.error || e.message));
       w.addEventListener("unhandledrejection", (e) => report(script, "callback", e.reason));
     }
-    frames.set(key, { script, frame, realm, identity: session.identities?.[key] });
+    frames.set(key, { script, frame, realm, declared: script.button, ticket: ++sequence });
     if (!Object.hasOwn(session.state.scripts, key))
       session.state.scripts[key] = copy(script.data || {});
     const code = script.content.replace(/^\s*\x60{3}[^\n]*\n([\s\S]*)\n\x60{3}\s*$/, "$1");
-    const url = w.URL.createObjectURL(new w.Blob([prefix, code], { type: "text/javascript" }));
     try {
       initializing = key;
-      prepareStartup(key);
-      await w.Function("url", "return import(url)")(url);
+      prepareStartup(script);
+      await runModule(w, code, scope);
     } catch (e) {
       report(script, "load", e);
     } finally {
       initializing = undefined;
-      cleanup();
-      w.URL.revokeObjectURL(url);
     }
   }
   function unload(key, drain = false) {
-    const { script, frame, realm } = frames.get(key);
+    const { script, frame, realm, ticket } = frames.get(key);
     retired.add(script);
+    if (problems.delete(key)) post("problemCleared", ticket);
+    for (const handler of callbacks) {
+      if (handler.owner !== script) continue;
+      callbacks.delete(handler);
+      handler.finish?.();
+    }
     remove(script);
     const dispose = () => {
       realm.dispatchEvent(new Event("pagehide"));
@@ -2038,27 +2309,65 @@
       }
     frames.delete(key);
   }
+  const scriptSlots = new Map();
   async function reconcile() {
-    const scripts = [];
-    for (const [source, items] of Object.entries(session.trees))
-      scripts.push(...list(items, [], source));
     const current = new Map();
-    for (const script of scripts) {
-      let key = script.source + "/" + script.id;
-      while (current.has(key)) key += "/";
-      script.key = key;
-      current.set(key, script);
+    scriptSlots.clear();
+    for (const [source, items] of Object.entries(session.trees)) {
+      const entries = list(items, [], source);
+      const counts = new Map();
+      if (!session.scriptKeys && !session.identities) {
+        const count = (rows) => {
+          for (const row of rows) {
+            if (row?.type === "folder" && Array.isArray(row.scripts)) count(row.scripts);
+            else if (row?.type === "script") counts.set(row.id, (counts.get(row.id) ?? 0) + 1);
+          }
+        };
+        count(items);
+      }
+      for (const script of entries) {
+        let wire = source + "/" + script.id;
+        while (scriptSlots.has(wire)) wire += "/";
+        const identity = session.identities?.[wire];
+        let key = session.scriptKeys?.[wire] ?? (identity ? "@" + source + "/" + identity : wire);
+        if (counts.get(script.id) > 1) key = JSON.stringify([source, script.id, script.name]);
+        while (current.has(key)) key += "/";
+        scriptSlots.set(wire, key);
+        Object.assign(script, {
+          key,
+          wire,
+          identity,
+          family: source + "/" + (script.generatedId ? source + "-" : script.id),
+          version: session.versions?.[wire],
+          location: session.buttonLocations?.[wire],
+        });
+        current.set(key, script);
+      }
     }
     scriptOrder = [...current.keys()];
+    const versions = new Map();
+    for (const script of current.values()) {
+      const group = JSON.stringify([script.family, script.version]);
+      const previous = versions.get(group);
+      script.ambiguousVersion = !!previous;
+      if (previous) previous.ambiguousVersion = true;
+      versions.set(group, script);
+    }
     for (const [key, old] of frames) {
       const script = current.get(key);
       if (
         !script ||
         script.content !== old.script.content ||
-        old.identity !== session.identities?.[key]
-      )
+        (!session.scriptKeys && old.script.identity !== script.identity)
+      ) {
         unload(key);
-      else Object.assign(old.script, script);
+      } else {
+        const declared = script.button;
+        if (JSON.stringify(old.declared) === JSON.stringify(declared))
+          script.button = old.script.button;
+        old.declared = declared;
+        Object.assign(old.script, script);
+      }
     }
     for (const [key, s] of current) if (!frames.has(key)) await load(s, key);
     notifyButtons();
@@ -2433,30 +2742,17 @@
               "__handlers[" + i + "].node." + key + "=function(event){" + handler + "\n};",
           )
           .join("\n");
-        for (const tag of tags)
-          if (tag.src || tag.type === "module") {
-            const token = "__floor_" + ++sequence;
-            Object.defineProperty(window, token, { value: scope, configurable: true });
-            const url =
-              tag.src ||
-              URL.createObjectURL(
-                new Blob([declarations.replace("__scope", token), tag.textContent], {
-                  type: "text/javascript",
-                }),
-              );
-            try {
-              await Function("url", "return import(url)")(url);
-            } finally {
-              delete window[token];
-              if (!tag.src) URL.revokeObjectURL(url);
-            }
-          }
+        for (const tag of tags) {
+          if (tag.src) await Function("url", "return import(url)")(tag.src);
+          else if (tag.type === "module") await runModule(window, tag.textContent, scope);
+        }
         if (item !== activeMessage) return false;
-        Function("__scope", "__handlers", declarations + code + "\n;" + wire).call(
-          child,
-          scope,
-          handlers,
+        const run = Function(
+          "__scope",
+          "__handlers",
+          declarations + "return function(){\n" + code + "\n;" + wire + "\n}",
         );
+        run(scope, handlers).call(child);
         root.dispatchEvent(new Event("DOMContentLoaded"));
         lifetime.dispatchEvent(new Event("load"));
       }
@@ -2585,9 +2881,37 @@
     flush,
     event: async ({ name, args }) => emit(name, ...args),
     button: async (input) => {
+      const pressed =
+        typeof input === "string" ? buttonTargets.get(resolveButton(input)) : undefined;
       if (session.mirror && !rendering.size) await followHistory();
-      const id = resolveButton(input);
+      let id = resolveButton(input);
+      // Renaming a unique script preserves its source identity and code. A
+      // duplicate, a move to a different slot or new code must not inherit the tap.
+      if (id === null && pressed?.owner.identity && pressed.owner.version) {
+        const { wire, owner, name } = pressed;
+        const current = frames.get(scriptSlots.get(wire))?.script;
+        if (
+          current &&
+          current.name !== owner.name &&
+          current.id === owner.id &&
+          current.source === owner.source &&
+          current.location === owner.location
+        ) {
+          id = resolveButton({
+            script_key: wire,
+            button_id: buttonEvent(wire, name),
+            identity: owner.identity,
+            version: owner.version,
+          });
+        }
+      }
       if (id === null) return { changed: true };
+      const target = buttonTargets.get(id);
+      const failure = target && frames.get(target.owner.key)?.loadProblem;
+      if (failure && !listeners.get(id)?.length) {
+        post("problem", failure);
+        return { unavailable: true };
+      }
       if (session.mirror) {
         const script = listeners.get(id)?.[0]?.owner;
         if (script && (rendering.has(script) || followupTasks.get(script)?.turn === mirrored)) {
@@ -2623,12 +2947,57 @@
       else visiblePanels.delete(id);
       return { visible: panels.length > 0 };
     },
-    retry: async (key) => {
-      const entry = frames.get(key);
-      if (!entry) throw Error("Script no longer available");
-      unload(key);
-      problems.delete(key);
-      await load({ ...entry.script }, key);
+    restart: async ({ id, version, pendingKey, attempt }) => {
+      const entry = frames.get(id);
+      if (!entry || entry.script.version !== version) return { changed: true };
+      const receipt = session.state.startup[id];
+      const previous = receipt.actions[pendingKey];
+      if (receipt.uncertain || (previous?.pending && (previous.attempt ?? 0) === attempt)) {
+        if (previous?.pending) {
+          const history = (receipt.interrupted ??= {});
+          (history[pendingKey] ??= []).push(previous);
+          delete receipt.actions[pendingKey];
+          initialization.delete(pendingKey);
+        }
+        delete receipt.uncertain;
+        unload(id);
+        await load({ ...entry.script, button: entry.declared }, id);
+        await flush();
+        notifyButtons();
+      }
+      return { actions: receipt.actions };
+    },
+    retry: async ({ id, ticket, restart }) => {
+      const entry = frames.get(id);
+      const issue = problems.get(id);
+      if (!entry || entry.ticket !== ticket || !issue || entry.retrying) return { changed: true };
+      if (issue.uncertain) {
+        if (!restart) return { changed: true };
+        const selection = {
+          id,
+          version: entry.script.version,
+          pendingKey: issue.pendingKey,
+          attempt: issue.attempt,
+        };
+        if (!session.mirror) return commands.restart(selection);
+        entry.retrying = true;
+        let outcome;
+        try {
+          outcome = await invoke("restart", selection);
+        } finally {
+          entry.retrying = false;
+        }
+        if (frames.get(id) !== entry || !outcome?.actions) return { changed: true };
+        const receipt = session.state.startup[id];
+        delete receipt.uncertain;
+        receipt.actions = copy(outcome.actions);
+        Object.assign(session.mirror, outcome.actions);
+        saved.state.startup[id] = copy(receipt);
+        await followHistory();
+        if (frames.get(id) !== entry) return { changed: true };
+      }
+      unload(id);
+      await load({ ...entry.script, button: entry.declared }, id);
       notifyButtons();
     },
     stream: async (text) => emit(events.STREAM_TOKEN_RECEIVED, text),
@@ -2640,8 +3009,11 @@
     },
     reload: async (input) => {
       if (input.mirror) session.mirror = input.mirror;
+      session.scriptKeys = input.scriptKeys;
       session.versions = input.versions;
       session.identities = input.identities;
+      session.scriptCharacter = input.scriptCharacter;
+      session.buttonLocations = input.buttonLocations;
       session.trees = input.trees;
       session.preset = input.preset;
       savedPreset = presetView(input.preset);
@@ -2655,6 +3027,8 @@
       surfaces?.disconnect();
       visiblePanels.clear();
       buttonTargets.clear();
+      for (const handler of callbacks) handler.finish?.();
+      callbacks.clear();
       if (generation) generation.stopped = true;
       await flush();
       for (const key of [...frames.keys()]) unload(key);
@@ -2672,14 +3046,30 @@
         post("result", { id, error: String(e.message || e) });
       }
     },
-    reply({ id, data, error, cancelled, receipt }) {
+    async reply({ id, data, error, cancelled, receipt, variables }) {
       const job = pending.get(id);
       if (!job) return;
       pending.delete(id);
-      if (receipt) post("received", receipt);
+      if (receipt && variables && job.before) {
+        // Apply only fields which have not been changed locally since dispatch.
+        // Keep pending writes distinct from the baseline used by flush().
+        const current = ctx.chatMetadata.variables;
+        const remote = mergeEdit(job.before, variables, saved.variables, []);
+        const latest = mergeEdit(saved.variables, remote, current, []);
+        saved = { ...saved, variables: copy(mergeEdit(current, latest, saved.variables, [])) };
+        ctx.chatMetadata.variables = copy(latest);
+      }
       if (cancelled) job.reject(cancelledRequest());
       else if (error) job.reject(Error(error));
       else job.resolve(data);
+      if (receipt && variables) {
+        // A button handler may await other APIs before it updates variables.
+        // A detached promise has no enclosing listener to join.
+        if (job.handler?.done) await job.handler.done;
+        else await new Promise((resolve) => setTimeout(resolve, 0));
+        await flush().catch((e) => report(null, "save", e));
+      }
+      if (receipt) post("received", receipt);
     },
   };
 })();
