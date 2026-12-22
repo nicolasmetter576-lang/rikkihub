@@ -18,11 +18,13 @@ export function useAssistantSkills(assistant: AssistantProfile | null | undefine
   const { t } = useTranslation("input");
   const client = useQueryClient();
   const id = assistant?.id;
-  const { data: skills } = useQuery({
+  const list = useQuery({
     queryKey: skillsQueryKey,
     queryFn: skillsApi.list,
     enabled: !!id,
+    retry: false,
   });
+  const skills = list.data;
   const mutationKey = ["assistant-skills", id];
   const pending = useMutationState({
     filters: { mutationKey, status: "pending" },
@@ -53,5 +55,5 @@ export function useAssistantSkills(assistant: AssistantProfile | null | undefine
     (names, { name, enabled }) => toggleSkillName(names, available, name, enabled),
     safeStringArray(assistant?.enabledSkills).filter((name) => available.has(name)),
   );
-  return { skills, selected, toggle: (name: string, enabled: boolean) => update.mutate({ assistantId: id!, name, enabled }) };
+  return { skills, list, selected, toggle: (name: string, enabled: boolean) => update.mutate({ assistantId: id!, name, enabled }) };
 }

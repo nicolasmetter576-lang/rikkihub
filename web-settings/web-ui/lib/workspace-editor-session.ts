@@ -50,12 +50,13 @@ export class WorkspaceEditorSession {
     if (this.inFlight) return this.inFlight;
     if (!this.canSave) return false;
     if (!this.dirty) return true; // no-op saves do not re-encode original bytes
-    const { path, source, revision, generation } = this;
+    const { path, source, revision, generation, writer } = this;
     this.status = "saving"; this.errorKey = null; this.notify();
     const request = (async () => {
       try {
         await Promise.resolve(); // inFlight must be assigned even when a writer throws synchronously
-        const result = await this.writer(path, source, revision!, keepalive);
+        if (generation !== this.generation) return false;
+        const result = await writer(path, source, revision!, keepalive);
         if (generation !== this.generation) return false;
         if (!validFileRevision(result.revision)) { this.status = "unknown"; return false; }
         this.original = source; this.revision = result.revision; this.savedAt = new Date();

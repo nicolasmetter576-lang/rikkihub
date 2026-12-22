@@ -1,3 +1,6 @@
+import { useQuery } from "@tanstack/react-query";
+import { useSettingsDraft, queueSetting } from "@overlay/hooks/use-settings-draft";
+import { useSettingsRead } from "@overlay/hooks/use-settings-read";
 import * as React from "react";
 
 import { Copy, Laptop, Plus } from "lucide-react";
@@ -8,7 +11,6 @@ import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
 import {
   Dialog,
-  DialogContent,
   DialogDescription,
   DialogFooter,
   DialogHeader,
@@ -21,7 +23,9 @@ import {
   SettingsField,
   SettingsList,
   SettingsListCard,
+  SettingsDialogContent,
   SettingsPageHeader,
+  SettingsReadStatus,
   SettingsSwitchRow,
   reportSettingsError,
 } from "@overlay/components/settings/settings-ui";
@@ -31,10 +35,8 @@ import {
   parseAddresses,
   type LanSyncDevice,
   type LanSyncPendingFolder,
-  type LanSyncState,
 } from "@overlay/lib/lansync";
-import { workspaceApi } from "@overlay/lib/workspace";
-import type { Workspace } from "@overlay/types/workspace";
+import { workspaceApi, workspaceQueryKeys } from "@overlay/lib/workspace";
 
 type DeviceDraft = {
   id: string;
@@ -70,59 +72,31 @@ async function copyText(text: string): Promise<boolean> {
 
 export default function SettingsLanSyncPage() {
   const { t } = useTranslation("settings");
-  const [state, setState] = React.useState<LanSyncState | null>(null);
-  const [workspaces, setWorkspaces] = React.useState<Workspace[]>([]);
-  const [deviceName, setDeviceName] = React.useState("");
+  const { config: state, setConfig: setState, error, retry } = useSettingsRead("lan-sync", lanSyncApi.getState);
+  const workspaceList = useQuery({ queryKey: workspaceQueryKeys.list, queryFn: workspaceApi.list, retry: false });
+  const workspaces = workspaceList.data ?? [];
+  const [nameDraft, setDeviceName] = useSettingsDraft<string | undefined>("lan-device-name", undefined);
   const [editing, setEditing] = React.useState<DeviceDraft | null>(null);
   const [removing, setRemoving] = React.useState<LanSyncDevice | null>(null);
   const [accepting, setAccepting] = React.useState<LanSyncPendingFolder | null>(null);
   const [busy, setBusy] = React.useState(false);
 
-  const reload = React.useCallback(async () => {
-    try {
-      const next = await lanSyncApi.getState();
-      setState(next);
-      setDeviceName(next.settings.deviceName);
-    } catch (error) {
-      reportSettingsError(error, t("lan_sync.load_failed"));
-    }
-  }, [t]);
-
+  const reload = () => retry();
   React.useEffect(() => {
-    let active = true;
     const controller = new AbortController();
-    void lanSyncApi
-      .getState()
-      .then((next) => {
-        if (!active) return;
-        setState(next);
-        setDeviceName(next.settings.deviceName);
-      })
-      .catch((error) => {
-        if (active) reportSettingsError(error, t("lan_sync.load_failed"));
-      });
-    void workspaceApi
-      .list()
-      .then((list) => {
-        if (active) setWorkspaces(list);
-      })
-      .catch(() => {});
-    void lanSyncApi.events((next) => {
-      if (active) setState(next);
+    void lanSyncApi.events(next => {
+      if (!controller.signal.aborted) setState(next);
     }, controller.signal);
-    return () => {
-      active = false;
-      controller.abort();
-    };
-  }, [t]);
+    return () => controller.abort();
+  }, [setState]);
 
   const updateSettings = async (
     patch: Partial<{ enabled: boolean; keepAlive: boolean; deviceName: string }>,
   ) => {
     try {
-      const next = await lanSyncApi.updateSettings(patch);
+      const next = await queueSetting("lan-sync", () => lanSyncApi.updateSettings(patch));
       setState(next);
-      if (patch.deviceName !== undefined) setDeviceName(next.settings.deviceName);
+      if (patch.deviceName !== undefined) setDeviceName(current => current === nameDraft ? undefined : current);
     } catch (error) {
       reportSettingsError(error, t("common.save_failed"));
     }
@@ -142,12 +116,13 @@ export default function SettingsLanSyncPage() {
     return (
       <div className="space-y-6">
         <SettingsPageHeader title={t("lan_sync.title")} description={t("lan_sync.description")} />
-        <p className="text-sm text-muted-foreground">{t("common.loading")}</p>
+        <SettingsReadStatus error={error} retry={retry} />
       </div>
     );
   }
 
   const { settings } = state;
+  const deviceName = nameDraft ?? settings.deviceName;
   const onlineCount = state.devices.filter((device) => device.online).length;
   const statusText = !settings.enabled
     ? t("lan_sync.status_off")
@@ -166,6 +141,7 @@ export default function SettingsLanSyncPage() {
     <div className="space-y-6" data-testid="settings-lan-sync-page">
       <SettingsPageHeader title={t("lan_sync.title")} description={t("lan_sync.description")} />
 
+      <SettingsReadStatus error={error} retry={retry} stale />
       <section className="space-y-3 rounded-xl border p-3">
         <SettingsSwitchRow
           label={t("lan_sync.enable")}
@@ -194,29 +170,29 @@ export default function SettingsLanSyncPage() {
         <SettingsField label={t("lan_sync.device_name")}>
           <Input
             value={deviceName}
+            aria-invalid={nameDraft !== undefined && !deviceName.trim()}
             onChange={(event) => setDeviceName(event.target.value)}
             onBlur={() => {
+              if (nameDraft === undefined) return;
               const trimmed = deviceName.trim();
-              if (trimmed && trimmed !== settings.deviceName) {
+              if (trimmed === settings.deviceName) setDeviceName(undefined);
+              else if (trimmed) {
                 void updateSettings({ deviceName: trimmed });
               }
             }}
-            onKeyDown={(event) => {
-              if (event.key === "Enter") {
-                const trimmed = deviceName.trim();
-                if (trimmed && trimmed !== settings.deviceName) {
-                  void updateSettings({ deviceName: trimmed });
-                }
-              }
+            onKeyDown={event => {
+              if (event.key === "Enter" && !event.nativeEvent.isComposing) event.currentTarget.blur();
+              if (event.key === "Escape") setDeviceName(undefined);
             }}
             data-testid="lan-sync-device-name-input"
           />
+          {nameDraft !== undefined && !deviceName.trim() && <span role="alert" className="text-xs text-destructive">{t("lan_sync.empty_name")}</span>}
         </SettingsField>
       </section>
 
       <section className="space-y-2 rounded-xl border p-3" data-testid="lan-sync-my-id-card">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <h2 className="text-sm font-medium">{t("lan_sync.my_device_id")}</h2>
+          <h2 className="text-sm font-medium">{t("lan_sync.my_device_id")} · {settings.deviceName}</h2>
           <Button
             type="button"
             size="sm"
@@ -438,13 +414,14 @@ export default function SettingsLanSyncPage() {
             if (!open) setAccepting(null);
           }}
         >
-          <DialogContent>
+          <SettingsDialogContent>
             <DialogHeader>
               <DialogTitle>{t("lan_sync.choose_workspace")}</DialogTitle>
               <DialogDescription>{t("lan_sync.choose_workspace_desc")}</DialogDescription>
             </DialogHeader>
-            {freeWorkspaces.length === 0 ? (
-              <p className="text-sm text-muted-foreground">{t("lan_sync.no_free_workspace")}</p>
+            <SettingsReadStatus error={workspaceList.error} stale={!!workspaceList.data} retry={() => void workspaceList.refetch()} />
+            {!workspaceList.data ? null : freeWorkspaces.length === 0 ? (
+              <p className="text-sm text-muted-foreground">{t(workspaces.length ? "lan_sync.all_shared" : "lan_sync.no_free_workspace")}</p>
             ) : (
               <div className="flex max-h-72 flex-col gap-1 overflow-y-auto">
                 {freeWorkspaces.map((workspace) => (
@@ -478,7 +455,7 @@ export default function SettingsLanSyncPage() {
                 {t("common.cancel")}
               </Button>
             </DialogFooter>
-          </DialogContent>
+          </SettingsDialogContent>
         </Dialog>
       ) : null}
     </div>
@@ -510,13 +487,13 @@ function DeviceDialog({
         if (!open) onClose();
       }}
     >
-      <DialogContent>
+      <SettingsDialogContent>
         <DialogHeader>
           <DialogTitle>
             {draft.isNew ? t("lan_sync.add_device") : t("lan_sync.edit_device")}
           </DialogTitle>
         </DialogHeader>
-        <div className="space-y-3">
+        <div className="min-h-0 space-y-3 overflow-y-auto px-1">
           <SettingsField label={t("lan_sync.device_id")}>
             <Input
               value={value.id}
@@ -532,7 +509,7 @@ function DeviceDialog({
             ) : null}
           </SettingsField>
 
-          <SettingsField label={t("lan_sync.device_name")}>
+          <SettingsField label={t("lan_sync.peer_name")}>
             <Input
               value={value.name}
               onChange={(event) => setValue((prev) => ({ ...prev, name: event.target.value }))}
@@ -558,7 +535,7 @@ function DeviceDialog({
             />
           ) : null}
         </div>
-        <DialogFooter className="flex flex-wrap items-center gap-2">
+        <DialogFooter className="flex shrink-0 flex-row flex-wrap items-center gap-2">
           {onRemove ? (
             <Button
               type="button"
@@ -581,7 +558,7 @@ function DeviceDialog({
             {busy ? t("common.saving") : t("common.save")}
           </Button>
         </DialogFooter>
-      </DialogContent>
+      </SettingsDialogContent>
     </Dialog>
   );
 }

@@ -1,3 +1,4 @@
+import { formatEpochMillis } from "@overlay/lib/storage-utils";
 import { WorkspaceEditorRouterGuard } from "@overlay/components/workspace/use-workspace-editor-session";
 import { useWorkspaceFilePane, WorkspaceFilePaneBody } from "@overlay/components/workspace/workspace-file-pane";
 import type { EditorSaveStatus } from "@overlay/lib/workspace-editor-session";
@@ -47,7 +48,7 @@ import {
 import { cn } from "~/lib/utils";
 import { copyTextToClipboard } from "~/lib/clipboard";
 import {
-  useWorkspaceFileSelection,
+  useWorkspaceDirectory,
   WorkspaceEntryCheckbox,
   WorkspaceSelectionBar,
 } from "@overlay/components/workspace/workspace-file-selection";
@@ -60,11 +61,10 @@ import {
   isWorkspaceAbortError,
   isWorkspaceArchiveName,
   parentWorkspacePath,
-  pruneWorkspaceSelection,
   saveBlobAs,
-  sortWorkspaceEntries,
   workspaceApi,
   workspaceFileUrl,
+  workspaceFileBrowserKey,
   workspaceGuestPath,
 } from "@overlay/lib/workspace";
 import { reportSettingsError } from "@overlay/components/settings/settings-ui";
@@ -76,15 +76,6 @@ function formatClock(date: Date): string {
   const hh = String(date.getHours()).padStart(2, "0");
   const mm = String(date.getMinutes()).padStart(2, "0");
   return `${hh}:${mm}`;
-}
-
-function formatEntryTime(updatedAt: number): string {
-  return new Date(updatedAt).toLocaleString(undefined, {
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-  });
 }
 
 function SyncBadge({
@@ -125,7 +116,7 @@ function SyncBadge({
       </span>
     );
   }
-  if (["conflict", "unknown", "missingRevision"].includes(status)) return <span role="status" className={cn(baseClass, "text-destructive")}>{t(`editor_state.${status}`)}</span>;
+  if (["conflict", "unknown", "missingRevision"].includes(status)) return null;
   return (
     <button
       type="button"
@@ -145,6 +136,7 @@ export interface WorkspaceChatPanelProps {
    * （聊天页最右侧的面板）。编辑器始终留在本组件里、不重新挂载，撤销历史/推敲/自动保存都保留。
    */
   focus?: boolean;
+  compact?: boolean;
   listContainer?: HTMLElement | null;
   /** 给了才显示「专注」按钮、响应 Ctrl/⌘+Shift+F 与 Esc（手机抽屉不给）。 */
   onFocusChange?: (focus: boolean) => void;
@@ -158,25 +150,21 @@ const otherPane = (index: PaneIndex): PaneIndex => (index === 0 ? 1 : 0);
 export function WorkspaceChatPanel({
   workspaceId,
   focus = false,
+  compact = false,
   listContainer = null,
   onFocusChange,
   onSplitChange,
 }: WorkspaceChatPanelProps): React.JSX.Element {
-  const { t } = useTranslation("workspace");
-
+  const { t, i18n } = useTranslation("workspace");
   const [workspace, setWorkspace] = React.useState<Workspace | null>(null);
   const [workspaceError, setWorkspaceError] = React.useState(false);
   const [path, setPath] = React.useState("");
-  const [entries, setEntries] = React.useState<WorkspaceFileEntry[]>([]);
-  const [listLoading, setListLoading] = React.useState(true);
-  const [listError, setListError] = React.useState(false);
-
   // 两栏各自一个文件与编辑会话。单栏时只显示 [primary] 那一栏，另一栏保持空着；
   // 两栏始终按 0 左 1 右的固定位置渲染，开关双栏、进出专注模式都不重建已打开的编辑器。
   const paneA = useWorkspaceFilePane(workspaceId);
   const paneB = useWorkspaceFilePane(workspaceId);
   const panes = [paneA, paneB] as const;
-  const splittable = onSplitChange !== undefined;
+  const splittable = !compact && onSplitChange !== undefined;
   const [split, setSplit] = React.useState(false);
   const [primary, setPrimary] = React.useState<PaneIndex>(0);
   const [active, setActive] = React.useState<PaneIndex>(0);
@@ -194,12 +182,13 @@ export function WorkspaceChatPanel({
     splitReported.current = true;
     onSplitChangeRef.current?.(split);
   }, [split]);
-  // 换工作区（本组件按 key 重建）或切到手机布局时，两栏随之消失：告诉聊天页恢复布局。
+  // 换工作区时告诉聊天页恢复布局。
   React.useEffect(() => () => { if (splitRef.current) onSplitChangeRef.current?.(false); }, []);
 
   // 文件列表显示在哪一栏（普通模式）、点文件打开到哪一栏。专注模式列表在最右侧面板，打开到活动栏。
   const listPane: PaneIndex | null = !split
     ? (focus || !main.openFile ? primary : null)
+    : compact ? (picking === active || !panes[active].openFile ? active : null)
     : focus ? active
     : picking ?? (!paneA.openFile ? 0 : !paneB.openFile ? 1 : null);
   const listTarget: PaneIndex = listPane ?? active;
@@ -221,33 +210,13 @@ export function WorkspaceChatPanel({
   }, [loadWorkspace]);
 
   const [batchBusy, setBatchBusy] = React.useState(false);
-  const selection = useWorkspaceFileSelection(
-    `${workspaceId}:FILES:${path}:${listVisible ? "list" : main.openFile?.path ?? "list"}`,
-  );
-  // loadEntries 里修剪已消失的选中项（用 ref 避免 stale deps）
-  const selectionRef = React.useRef(selection);
-  selectionRef.current = selection;
-  const setSelectedPrune = React.useCallback((entries: WorkspaceFileEntry[]) => {
-    selectionRef.current.setSelected((prev) => pruneWorkspaceSelection(prev, entries));
-  }, []);
-
-  const loadEntries = React.useCallback(async () => {
-    setListLoading(true);
-    setListError(false);
-    try {
-      const result = await workspaceApi.listFiles(workspaceId, "FILES", path);
-      setEntries(result.entries);
-      setSelectedPrune(result.entries);
-    } catch {
-      setListError(true);
-    } finally {
-      setListLoading(false);
-    }
-  }, [workspaceId, path, setSelectedPrune]);
-
-  React.useEffect(() => {
-    void loadEntries();
-  }, [loadEntries]);
+  const topology = workspace ? workspaceFileBrowserKey(workspace) : undefined;
+  const { directoryKey, entries: sortedEntries, selection, reload: loadEntries, loading: listLoading, error: listError } =
+    useWorkspaceDirectory(workspaceId, "FILES", path, {
+      enabled: !!workspace,
+      topology,
+      view: listVisible ? "list" : main.openFile?.path,
+    });
 
   const { dragActive, uploadRef, dragHandlers, handleFileInputChange } = useWorkspaceDragUpload({
     workspaceId,
@@ -273,24 +242,25 @@ export function WorkspaceChatPanel({
     workspaceId,
     area: "FILES",
     path,
+    directoryKey,
+    entries: sortedEntries,
     reload: loadEntries,
     onCreated: (content, snapshot) => {
       setActive(listTarget);
       setPicking(null);
-      panes[listTarget].openCreated(content, snapshot);
+      void panes[listTarget].open(snapshot, false, content);
     },
   });
 
   const batchPending = batchBusy || batchDeleting || batchMoving;
 
-  const sortedEntries = React.useMemo(() => sortWorkspaceEntries(entries), [entries]);
   const selectedEntries = React.useMemo(
     () => sortedEntries.filter((entry) => selection.selected.has(entry.path)),
     [selection.selected, sortedEntries],
   );
 
   const handleArchive = React.useCallback(async () => {
-    const paths = [...selection.selected];
+    const paths = selectedEntries.map((entry) => entry.path);
     if (paths.length === 0 || batchPending) return;
     setBatchBusy(true);
     try {
@@ -304,7 +274,7 @@ export function WorkspaceChatPanel({
     } finally {
       setBatchBusy(false);
     }
-  }, [batchPending, selection.selected, t, workspaceId]);
+  }, [batchPending, selectedEntries, t, workspaceId]);
 
   const handleBatchDelete = React.useCallback(() => {
     if (batchPending || selectedEntries.length === 0) return;
@@ -403,7 +373,8 @@ export function WorkspaceChatPanel({
 
   const refresh = () => {
     void loadEntries();
-    for (const pane of split ? panes : [main]) pane.reload();
+    const skipped = (split ? panes : [main]).filter((pane) => !pane.reload()).map((pane) => pane.openFile?.name);
+    if (skipped.length) toast.info(t("editor_state.skipped_refresh", { names: skipped.join(", ") }));
   };
 
   // 快捷键：Ctrl/⌘+Shift+F 切换专注（有打开的文件时），Esc 退出专注（不在弹窗里、没被别处处理时），
@@ -457,7 +428,8 @@ export function WorkspaceChatPanel({
     );
   }
 
-  const segments = path ? path.split("/") : [];
+  const breadcrumb = !listBesideEditor && main.openFile ? parentWorkspacePath(main.openFile.path) : path;
+  const segments = breadcrumb ? breadcrumb.split("/") : [];
 
   const focusButton = onFocusChange && (focus || canFocus) ? (
     <Button
@@ -546,7 +518,7 @@ export function WorkspaceChatPanel({
           {fileCrumb && main.openFile ? (
             <>
               <span className="shrink-0 text-muted-foreground">/</span>
-              <span className="truncate px-1 py-0.5 font-medium">{main.openFile.name}</span>
+              <span className="truncate px-1 py-0.5 font-medium" title={main.openFile.path}>{main.openFile.name}</span>
             </>
           ) : null}
         </nav>
@@ -580,7 +552,7 @@ export function WorkspaceChatPanel({
   );
 
   const selectionBarNode = (
-    !listLoading && sortedEntries.length > 0 ? (
+    !listLoading && !listError && sortedEntries.length > 0 ? (
         <WorkspaceSelectionBar
           compact
           className="mx-2 mt-2"
@@ -589,6 +561,7 @@ export function WorkspaceChatPanel({
           busy={listLoading}
           pending={batchPending}
           onToggleAll={(all) => selection.setAll(sortedEntries, all)}
+          onSelectPaths={selection.replace}
           onClear={selection.clear}
           onArchive={() => void handleArchive()}
           onDelete={handleBatchDelete}
@@ -655,14 +628,14 @@ export function WorkspaceChatPanel({
                           entry.isDirectory ? "text-primary" : "text-muted-foreground",
                         )}
                       />
-                      <span className="min-w-0 flex-1 truncate text-sm">{entry.name}</span>
+                      <span className="min-w-0 flex-1 break-all text-sm">{entry.name}</span>
                       {!entry.isDirectory && (
                         <span className="hidden shrink-0 text-xs text-muted-foreground @min-[18rem]:inline">
                           {formatWorkspaceBytes(entry.sizeBytes)}
                         </span>
                       )}
                       <span className="hidden shrink-0 text-xs text-muted-foreground @min-[26rem]:inline">
-                        {formatEntryTime(entry.updatedAt)}
+                        {formatEpochMillis(entry.updatedAt, i18n.language)}
                       </span>
                     </button>
                     <DropdownMenu>
@@ -673,7 +646,7 @@ export function WorkspaceChatPanel({
                           variant="ghost"
                           className="shrink-0 text-muted-foreground"
                           title={t("files.more")}
-                          aria-label={t("files.more")}
+                          aria-label={t("files.more_for", { name: entry.name })}
                           onClick={(event) => event.stopPropagation()}
                         >
                           <MoreVertical className="size-4" />
@@ -837,6 +810,7 @@ export function WorkspaceChatPanel({
             pane={pane}
             workspaceId={workspaceId}
             centered={focus}
+            topologyKey={topology}
             onBackToList={() => pane.close(() => { if (split) setPicking(index); })}
             onOpenFile={file => void openInto(index, { path: file, name: file.slice(file.lastIndexOf("/") + 1) })}
           />
@@ -861,9 +835,22 @@ export function WorkspaceChatPanel({
       {!split && main.openFile ? main.notice : null}
       {split ? (
         <div className="flex items-center gap-1 border-b px-3 py-1.5" data-testid="workspace-split-header">
-          <span className="min-w-0 flex-1 truncate text-xs font-medium">
-            {focus ? t("split.title") : workspace?.name ?? t("chat_panel.root")}
-          </span>
+          {compact ? panes.map((pane, index) => (
+            <Button
+              key={index}
+              size="sm"
+              className="min-w-0 flex-1"
+              variant={active === index ? "secondary" : "ghost"}
+              aria-pressed={active === index}
+              onClick={() => setActive(index as PaneIndex)}
+            >
+              <span className="truncate">{index + 1} · {pane.openFile?.name ?? t("split.empty")}</span>
+            </Button>
+          )) : (
+            <span className="min-w-0 flex-1 truncate text-xs font-medium">
+              {focus ? t("split.title") : workspace?.name ?? t("chat_panel.root")}
+            </span>
+          )}
           {refreshButton}
           {splitButton}
           {focusButton}
@@ -898,7 +885,14 @@ export function WorkspaceChatPanel({
       })}
 
       <div className="relative min-h-0 flex-1">
-        <ResizablePanelGroup orientation="horizontal" groupRef={paneGroupRef}>
+        <ResizablePanelGroup
+          orientation="horizontal"
+          groupRef={paneGroupRef}
+          className={cn(compact && split && [
+            "[&>[data-panel]]:flex-1! [&>[data-separator]]:hidden!",
+            active === 0 ? "[&>[data-panel]:last-child]:hidden!" : "[&>[data-panel]:first-child]:hidden!",
+          ])}
+        >
           {split || primary === 0 ? (
             <ResizablePanel key="pane-0" id="pane-0" defaultSize={split ? "50%" : "100%"} minSize="20%" className="flex min-h-0 flex-col">
               {paneFrame(0)}

@@ -121,6 +121,9 @@ export function SearchPickerButton({ codex, disabled = false, className }: Searc
   const searchEnabled = override ? override === "local" : currentAssistant?.enableWebSearch ?? false;
   const currentService = settings?.searchServices?.[settings.searchServiceSelected] ?? null;
   const checked = searchEnabled || builtInSearchEnabled;
+  const scope = codex?.enabled ? t(override ? "search.chat_scope" : "search.chat_follow") : null;
+  const builtinName = [t("search.builtin_title"), scope ?? t("search.model_scope")].join(" · ");
+  const webName = [t("search.web_title"), scope ?? t("search.assistant_scope")].join(" · ");
 
   React.useEffect(() => {
     if (!canUse) {
@@ -201,15 +204,16 @@ export function SearchPickerButton({ codex, disabled = false, className }: Searc
           {codex && override && <Button variant="ghost" size="sm"
             onClick={() => codex.change({action: "default"})}>{codex.t("codex.reset")}</Button>}
           {codex || isGeminiModel(currentModel) ? (
-            <div className="flex items-center gap-3 py-1">
+            <label className="flex cursor-pointer items-center gap-3 py-1">
               <div className="flex size-8 shrink-0 items-center justify-center rounded-full bg-muted">
                 <Search className="size-4" />
               </div>
               <div className="min-w-0 flex-1">
-                <div className="text-sm font-medium">{t("search.builtin_title")}</div>
+                <div className="text-sm font-medium">{builtinName}</div>
                 <div className="text-muted-foreground text-xs">{codex ? "Codex" : t("search.builtin_desc")}</div>
               </div>
               <Switch
+                aria-label={builtinName}
                 checked={builtInSearchEnabled}
                 disabled={disabled || loading}
                 onCheckedChange={(nextChecked) => {
@@ -218,22 +222,23 @@ export function SearchPickerButton({ codex, disabled = false, className }: Searc
                   else toggleBuiltInSearchMutation.mutate({ modelId: currentModel.id, enabled: nextChecked });
                 }}
               />
-            </div>
+            </label>
           ) : null}
 
           {!builtInSearchEnabled ? (
             <>
-              <div className="flex items-center gap-3 py-1">
+              <label className="flex cursor-pointer items-center gap-3 py-1">
                 <div className="flex size-8 shrink-0 items-center justify-center rounded-full bg-muted">
                   <AppearanceIcon slot="tool/globe" fallback={Earth} className="size-4" />
                 </div>
                 <div className="min-w-0 flex-1">
-                  <div className="text-sm font-medium">{t("search.web_title")}</div>
+                  <div className="text-sm font-medium">{webName}</div>
                   <div className="text-muted-foreground text-xs">
                     {searchEnabled ? t("search.status_enabled") : t("search.status_disabled")}
                   </div>
                 </div>
                 <Switch
+                  aria-label={webName}
                   checked={searchEnabled}
                   disabled={disabled || loading}
                   onCheckedChange={(nextChecked) => {
@@ -242,9 +247,10 @@ export function SearchPickerButton({ codex, disabled = false, className }: Searc
                     else toggleSearchEnabledMutation.mutate({ enabled: nextChecked });
                   }}
                 />
-              </div>
+              </label>
 
               <div className="max-h-64 overflow-y-auto">
+                <p className="mb-1 text-xs text-muted-foreground">{t("search.service_scope")}</p>
                 {settings?.searchServices?.length ? (
                   <div className="space-y-1">
                     {settings.searchServices.map((service, index) => {
@@ -257,6 +263,8 @@ export function SearchPickerButton({ codex, disabled = false, className }: Searc
                         <button
                           key={service.id}
                           type="button"
+                          aria-pressed={selected}
+                          aria-label={t("search.service_scope") + " · " + getServiceLabel(service, t)}
                           className={cn(
                             "hover:bg-muted flex w-full items-center gap-2 rounded-lg px-2 py-2 text-left transition",
                             selected && "bg-primary/5",

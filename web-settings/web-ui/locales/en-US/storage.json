@@ -4,27 +4,28 @@
     "title": "Chat attachments"
   },
   "page": {
-    "title": "Chat attachments",
-    "description": "Browse and manage uploaded chat attachments (upload folder only).",
-    "notice_protected": "Files used by conversations, message queues, avatars, backgrounds and active drafts are kept. You can remove unused files right away.",
-    "notice_draft_window": "Unsent draft attachments are only visible to this browser: their lease lasts 24 hours. Drafts left offline or closed longer than that may lose protection—double-check before cleaning."
+    "notice_protected": "Attachments used by conversations, queued messages, avatars, backgrounds and active drafts are kept.",
+    "notice_draft_window": "Unsent drafts stay in this browser. Attachment protection lasts 24 hours from the last renewal and can expire while the page is closed or offline."
   },
   "list": {
     "refresh": "Refresh",
     "cancel": "Cancel",
     "retry": "Retry",
     "load_failed": "Failed to load files",
-    "search_placeholder": "Search by name / MIME…",
+    "search_placeholder": "File name or type",
     "apply": "Search",
     "total": "{{count}} files · {{size}}",
     "filtered": "Filtered {{count}} · {{size}}",
     "selected": "{{count}} selected",
     "clear_selection": "Clear selection",
     "delete_selected": "Delete selected",
-    "select_all": "Select deletable on this page",
+    "select_all": "Select all loaded items eligible for deletion",
     "load_more": "Load more ({{loaded}}/{{total}})",
     "empty": "No uploaded attachments",
-    "no_matches": "No attachments match the current filters."
+    "no_matches": "No attachments match the current filters.",
+    "loading": "Loading attachments…",
+    "reset": "Clear search and date filter",
+    "showing": "Still showing {{scope}}"
   },
   "col": {
     "name": "Name",
@@ -34,41 +35,47 @@
     "protection": "Protection"
   },
   "reason": {
-    "referenced_db": "Referenced",
-    "referenced_session": "Active conversation",
-    "referenced_settings": "Assistant/settings",
-    "leased": "Draft lease",
+    "referenced_db": "Used in a conversation",
+    "referenced_session": "In an active conversation or queue",
+    "referenced_settings": "Used by an assistant or settings",
+    "leased": "In use by a draft",
     "new_file": "Recently uploaded",
     "check_failed": "Check failed",
     "retained": "In retention window",
     "protected": "Protected",
     "gone": "Gone",
-    "orphaned_row": "Missing on disk",
+    "orphaned_row": "Original file missing",
     "none": "No reference found"
   },
   "action": {
     "preview": "Preview",
-    "download": "Download"
+    "download": "Download",
+    "recheck": "Recheck"
   },
   "delete": {
     "title": "Delete selected attachments",
-    "description": "Delete {{count}} file(s). The server re-verifies references before each deletion; still-referenced or protected items are skipped.",
-    "warning": "Deletion is permanent. Files referenced by messages, assistant settings, or active drafts will not be removed."
+    "description": "Permanently delete {{count}} items and free about {{size}}. If the original file is missing, only its record is removed.",
+    "warning": "Files are checked again before deletion. Protected files and files in use will be skipped.",
+    "progress": "Processing {{index}} / {{total}}",
+    "stop": "Stop after this file",
+    "stopping": "Finishing current file",
+    "selected_from": "Selected from {{scope}}"
   },
   "cleanup": {
     "title": "Clean by age",
-    "description": "Applies to all chat attachments, regardless of the list search and filters.",
+    "description": "This covers all uploaded chat attachments, regardless of the current search and date filters.",
     "older_than": "Older than {{days}} days",
     "confirm_description": "Permanently delete eligible attachments older than {{days}} days. Protection is checked again, so actual space freed may differ.",
     "confirm_action": "Permanently delete {{count}} · ~{{size}}",
-    "failed": "Cleanup failed",
+    "failed": "Could not confirm the cleanup result. Refresh to check.",
     "truncated": "Reached the limit. Processed {{count}} items in this run.",
     "estimate": "{{count}} eligible · {{size}}",
     "protected": "{{count}} protected items will be skipped",
     "invalid": "{{count}} other items could not be checked safely",
     "limit": "Only the first 2,000 candidates are included in this estimate and cleanup.",
     "none": "Nothing to clean",
-    "estimate_failed": "Could not estimate cleanup"
+    "estimate_failed": "Could not estimate cleanup",
+    "all": "Clean all attachments by age"
   },
   "result": {
     "title": "Results",
@@ -76,7 +83,9 @@
     "status": {
       "deleted": "Deleted",
       "skipped": "Skipped",
-      "failed": "Failed"
+      "failed": "Failed",
+      "pending": "Not processed",
+      "unconfirmed": "Unconfirmed"
     },
     "error": {
       "disk_delete_failed": "Could not delete the file from disk",
@@ -86,10 +95,12 @@
       "internal_no_outcome": "Could not confirm deletion",
       "not_found": "Attachment record not found"
     },
-    "all_deleted": "All deletions completed"
+    "all_deleted": "All deletions completed",
+    "unconfirmed": "Could not confirm the result for {{count}} items. Refresh the list to check.",
+    "pending": "Stopped with {{count}} items left to process."
   },
   "draft": {
-    "lease_failed": "Draft attachment lease renewal failed; protection may expire after 24 hours"
+    "lease_failed": "Could not extend protection for draft attachments. It may expire after 24 hours."
   },
   "common": {
     "cancel": "Cancel",
@@ -98,6 +109,8 @@
   },
   "filter": {
     "age_all": "All dates",
-    "age_days": "Older than {{days}} days"
+    "age_days": "Older than {{days}} days",
+    "label": "Filter by upload date",
+    "all_names": "All file names and types"
   }
 }

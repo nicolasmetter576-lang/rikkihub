@@ -15,6 +15,7 @@ import { useTranslation } from "react-i18next";
 import { BoardToolBar } from "~/components/board/board-tools";
 import { BoardRuntimeFrame } from "~/components/board/board-runtime-frame";
 import { Button } from "~/components/ui/button";
+import { Dialog, DialogContent, DialogTitle } from "~/components/ui/dialog";
 import { Sheet, SheetContent, SheetTitle } from "~/components/ui/sheet";
 import type { BoardController } from "~/hooks/use-board";
 import type { BoardPaneMode } from "~/lib/board-bridge";
@@ -56,6 +57,7 @@ export function BoardToggle({ controller }: { controller: BoardController }) {
   const label = paneOpen ? t("closeBoard") : t("openBoard");
   return (
     <Button
+      ref={controller.boardToggle}
       type="button"
       variant={paneOpen ? "secondary" : "ghost"}
       size="sm"
@@ -165,6 +167,15 @@ export function BoardPaneContent({
       className={cn("flex h-full min-h-0 flex-1 flex-col bg-background", className)}
       style={surfaceBg ? { backgroundColor: surfaceBg } : undefined}
       data-testid="board-pane"
+      onKeyDown={(event) => {
+        if (
+          event.key === "Escape" && !event.defaultPrevented && !event.nativeEvent.isComposing &&
+          controller.mapEditorBack && !fullscreen && canFullscreen
+        ) {
+          event.preventDefault();
+          controller.dismissBoardLayer();
+        }
+      }}
     >
       <div className="flex h-[45px] shrink-0 items-center gap-1 border-b px-2">
         <div className="flex min-w-0 flex-1 items-center gap-1.5">
@@ -242,6 +253,7 @@ export function BoardPaneContent({
 
         {canFullscreen ? (
           <Button
+            ref={controller.fullscreenButton}
             type="button"
             variant="ghost"
             size="icon-sm"
@@ -360,6 +372,11 @@ export function BoardPaneContent({
             pendingMapEdit={controller.pendingMapEdit}
             onMapEditHandled={controller.clearPendingMapEdit}
             onMapEditorChange={controller.setMapEditorBack}
+            onEscape={
+              fullscreen || !canFullscreen || controller.floatPanelId
+                ? controller.dismissBoardLayer
+                : undefined
+            }
             pendingFocusEntityId={pendingFocusEntityId}
             onFocusEntityHandled={clearPendingFocusEntity}
             pendingMapTarget={pendingMapTarget}
@@ -409,54 +426,43 @@ export function BoardFullscreenOverlay({
   onStopMaintain,
   maintainBusy,
 }: Omit<BoardPaneProps, "canFullscreen" | "className">) {
-  const {
-    board,
-    paneOpen,
-    fullscreen,
-    setFullscreen,
-    activeEntity,
-    activeLightbox,
-    pendingLink,
-    floatPanelId,
-  } = controller;
-
-  React.useEffect(() => {
-    if (!paneOpen || !fullscreen) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || event.defaultPrevented || controller.tool) return;
-      if (activeLightbox || activeEntity || pendingLink || floatPanelId) return;
-      event.preventDefault();
-      if (controller.mapEditorBack) controller.mapEditorBack.back();
-      else setFullscreen(false);
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [
-    paneOpen,
-    fullscreen,
-    activeLightbox,
-    activeEntity,
-    pendingLink,
-    floatPanelId,
-    setFullscreen,
-    controller.tool,
-    controller.mapEditorBack,
-  ]);
-
+  const { t } = useTranslation("board");
+  const { board, paneOpen, fullscreen, fullscreenButton, boardToggle } = controller;
   if (!board || !paneOpen || !fullscreen) return null;
 
   return (
-    <div
-      className="fixed inset-0 z-40 flex flex-col bg-background"
-      data-testid="board-fullscreen-overlay"
-    >
-      <BoardPaneContent
-        controller={controller}
-        canFullscreen
-        onMaintain={onMaintain}
-        onStopMaintain={onStopMaintain}
-        maintainBusy={maintainBusy}
-      />
-    </div>
+    <Dialog open onOpenChange={(open) => { if (!open) controller.dismissBoardLayer(); }}>
+      <DialogContent
+        ref={controller.setFullscreenHost}
+        showCloseButton={false}
+        aria-describedby={undefined}
+        className="flex h-dvh w-full max-w-none flex-col gap-0 rounded-none border-0 p-0 sm:max-w-none"
+        data-testid="board-fullscreen-overlay"
+        onOpenAutoFocus={(event) => {
+          event.preventDefault();
+          fullscreenButton.current?.focus({ preventScroll: true });
+        }}
+        onCloseAutoFocus={(event) => {
+          event.preventDefault();
+          // The split pane and its button are mounted again when leaving fullscreen.
+          if (document.activeElement === document.body) {
+            (fullscreenButton.current ?? boardToggle.current)?.focus({ preventScroll: true });
+          }
+        }}
+        onEscapeKeyDown={(event) => { if (event.isComposing) event.preventDefault(); }}
+        onKeyDown={(event) => {
+          if (event.ctrlKey || event.metaKey) event.stopPropagation();
+        }}
+      >
+        <DialogTitle className="sr-only">{board.name || t("title")}</DialogTitle>
+        <BoardPaneContent
+          controller={controller}
+          canFullscreen
+          onMaintain={onMaintain}
+          onStopMaintain={onStopMaintain}
+          maintainBusy={maintainBusy}
+        />
+      </DialogContent>
+    </Dialog>
   );
 }

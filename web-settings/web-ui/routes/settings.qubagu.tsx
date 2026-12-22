@@ -1,3 +1,7 @@
+import { usePanelDraft } from "~/hooks/use-panel-draft";
+import { useSettingsRead } from "@overlay/hooks/use-settings-read";
+import { useSettingsDraft, queueSetting } from "@overlay/hooks/use-settings-draft";
+import { SettingsReadStatus } from "@overlay/components/settings/settings-ui";
 import { ModelField } from "@overlay/components/settings/model-field";
 import { chatChoice } from "~/lib/cli-models";
 import * as React from "react";
@@ -63,13 +67,14 @@ function SwitchLine({
   testId?: string;
   disabled?: boolean;
 }) {
+  const id = React.useId();
   return (
     <div className="flex items-center justify-between gap-4">
       <div className="min-w-0">
-        <p className="text-sm">{label}</p>
+        <label htmlFor={id} className="cursor-pointer text-sm">{label}</label>
         {hint ? <p className="text-xs text-muted-foreground">{hint}</p> : null}
       </div>
-      <Switch checked={checked} onCheckedChange={onChange} data-testid={testId} disabled={disabled} />
+      <Switch id={id} aria-label={label} checked={checked} onCheckedChange={onChange} data-testid={testId} disabled={disabled} />
     </div>
   );
 }
@@ -164,6 +169,7 @@ function PackCard({
         </button>
         <div className="flex items-center gap-1">
           <Switch
+            aria-label={pack.name || pack.id}
             checked={pack.enabled}
             data-testid={`qubagu-pack-switch-${pack.id}`}
             onCheckedChange={enabled => setPacks(packs => mapPack(packs, pack.id, item => ({ ...item, enabled })))}
@@ -200,6 +206,7 @@ function PackCard({
                   <span className="block truncate text-xs text-muted-foreground"><RuleSummary rule={rule} /></span>
                 </button>
                 <Switch
+                  aria-label={ruleTitle(rule)}
                   checked={rule.enabled}
                   disabled={!pack.enabled}
                   onCheckedChange={enabled =>
@@ -227,12 +234,14 @@ function PackCard({
 
 /** 编辑的是草稿，点保存才发请求；正则写错由服务端报回来。 */
 function RuleDialog({
+  packId,
   rule,
   isNew,
   onSave,
   onDelete,
   onClose,
 }: {
+  packId: string;
   rule: QubaguRule;
   isNew: boolean;
   onSave: (rule: QubaguRule) => Promise<boolean>;
@@ -240,16 +249,21 @@ function RuleDialog({
   onClose: () => void;
 }) {
   const { t } = useTranslation("settings");
-  const [draft, setDraft] = React.useState(rule);
-  const [list, setList] = React.useState(rule.kind === "replace" ? rule.replacements.join(" / ") : rule.words.join("、"));
+  const [edit, remember, current] = usePanelDraft<{ draft: QubaguRule; list: string }>(JSON.stringify(["qubagu-rule", packId, rule.id]));
+  const draft = edit?.draft ?? rule;
+  const list = edit?.list ?? (rule.kind === "replace" ? rule.replacements.join(" / ") : rule.words.join("、"));
+  const setDraft = (next: QubaguRule) => remember({ draft: next, list });
+  const setList = (next: string) => remember({ draft, list: next });
+  const close = () => { remember(undefined); onClose(); };
   const [saving, setSaving] = React.useState(false);
+  const savingRef = React.useRef(false);
   const cleaned: QubaguRule =
     draft.kind === "replace"
       ? { ...draft, name: draft.name.trim(), refinePrompt: draft.refinePrompt.trim(), find: draft.regex ? draft.find.trim() : draft.find, replacements: parseReplacements(list) }
       : { ...draft, name: draft.name.trim(), refinePrompt: draft.refinePrompt.trim(), words: parseQuotaWords(list) };
   const incomplete = cleaned.kind === "replace" ? cleaned.find.trim() === "" : cleaned.words.length === 0;
   return (
-    <Dialog open onOpenChange={open => { if (!open) onClose(); }}>
+    <Dialog open onOpenChange={open => { if (!open) close(); }}>
       <DialogContent className="max-h-[90svh] overflow-y-auto">
         <DialogHeader>
           <DialogTitle>{t(isNew ? "qubagu.custom_add" : "qubagu.custom_edit")}</DialogTitle>
@@ -300,19 +314,23 @@ function RuleDialog({
               {t("common.delete")}
             </Button>
           )}
-          <Button variant="outline" onClick={onClose}>{t("common.cancel")}</Button>
+          <Button variant="outline" onClick={close}>{t("common.cancel")}</Button>
           <Button
             disabled={saving || incomplete}
             data-testid="qubagu-rule-save"
             onClick={() => {
+              if (savingRef.current || incomplete) return;
+              savingRef.current = true;
               setSaving(true);
-              void onSave(cleaned).then(ok => {
-                setSaving(false);
-                if (ok) onClose();
-              });
+              void onSave(cleaned)
+                .then(ok => { if (ok && current()) close(); })
+                .finally(() => {
+                  savingRef.current = false;
+                  setSaving(false);
+                });
             }}
           >
-            {t("common.save")}
+            {saving ? t("common.saving") : t("common.save")}
           </Button>
         </DialogFooter>
       </DialogContent>
@@ -332,30 +350,45 @@ function PackDialog({
   onClose: () => void;
 }) {
   const { t } = useTranslation("settings");
-  const [name, setName] = React.useState(pack.name);
-  const [description, setDescription] = React.useState(pack.description);
+  const [edit, remember, current] = usePanelDraft<{ name: string; description: string }>(`qubagu-pack:${pack.id}`);
+  const { name, description } = edit ?? pack;
+  const [saving, setSaving] = React.useState(false);
+  const savingRef = React.useRef(false);
+  const close = () => { remember(undefined); onClose(); };
+  const submit = () => {
+    const trimmedName = name.trim();
+    if (!trimmedName || savingRef.current) return;
+    savingRef.current = true;
+    setSaving(true);
+    void onSave(trimmedName, description.trim())
+      .then(ok => { if (ok && current()) close(); })
+      .finally(() => {
+        savingRef.current = false;
+        setSaving(false);
+      });
+  };
   return (
-    <Dialog open onOpenChange={open => { if (!open) onClose(); }}>
+    <Dialog open onOpenChange={open => { if (!open) close(); }}>
       <DialogContent>
         <DialogHeader>
           <DialogTitle>{t(isNew ? "qubagu.pack_new" : "qubagu.pack_edit")}</DialogTitle>
         </DialogHeader>
         <div className="space-y-3">
           <SettingsField label={t("qubagu.pack_name")}>
-            <Input value={name} maxLength={QUBAGU_LIMITS.nameChars} data-testid="qubagu-pack-name" onChange={event => setName(event.target.value)} />
+            <Input value={name} maxLength={QUBAGU_LIMITS.nameChars} data-testid="qubagu-pack-name" onChange={event => remember({ name: event.target.value, description })} />
           </SettingsField>
           <SettingsField label={t("qubagu.pack_description")}>
-            <Textarea value={description} rows={3} maxLength={QUBAGU_LIMITS.descriptionChars} onChange={event => setDescription(event.target.value)} />
+            <Textarea value={description} rows={3} maxLength={QUBAGU_LIMITS.descriptionChars} onChange={event => remember({ name, description: event.target.value })} />
           </SettingsField>
         </div>
         <DialogFooter>
-          <Button variant="outline" onClick={onClose}>{t("common.cancel")}</Button>
+          <Button variant="outline" onClick={close}>{t("common.cancel")}</Button>
           <Button
-            disabled={name.trim() === ""}
+            disabled={saving || name.trim() === ""}
             data-testid="qubagu-pack-save"
-            onClick={() => void onSave(name.trim(), description.trim()).then(ok => { if (ok) onClose(); })}
+            onClick={submit}
           >
-            {t("common.save")}
+            {saving ? t("common.saving") : t("common.save")}
           </Button>
         </DialogFooter>
       </DialogContent>
@@ -404,24 +437,59 @@ function ImportConflictDialog({
 
 function TestBox({ config }: { config: QubaguConfig }) {
   const { t } = useTranslation("settings");
-  const [input, setInput] = React.useState("");
+  const [input, setInput] = useSettingsDraft("qubagu-test", "");
+  const revision = React.useRef(0);
+  const requestId = React.useRef(0);
+  const inFlightRevision = React.useRef<number | null>(null);
   const [result, setResult] = React.useState<QubaguTestResult | null>(null);
   const [running, setRunning] = React.useState(false);
+  React.useEffect(() => () => {
+    requestId.current++;
+    inFlightRevision.current = null;
+  }, []);
+  React.useEffect(() => {
+    if (inFlightRevision.current === null) return;
+    requestId.current++;
+    inFlightRevision.current = null;
+    setRunning(false);
+  }, [config]);
   return (
     <section className="space-y-3 rounded-xl border p-3">
       <h2 className="text-base font-semibold">{t("qubagu.test_section")}</h2>
       <Textarea value={input} rows={5} placeholder={t("qubagu.test_input")} data-testid="qubagu-test-input"
-        onChange={event => { setInput(event.target.value); setResult(null); }} />
+        onChange={event => {
+          revision.current++;
+          requestId.current++;
+          inFlightRevision.current = null;
+          setRunning(false);
+          setInput(event.target.value);
+          setResult(null);
+        }} />
       <Button
         size="sm"
         disabled={running || input.trim() === ""}
         data-testid="qubagu-test-run"
         onClick={() => {
+          const version = revision.current;
+          if (inFlightRevision.current === version || input.trim() === "") return;
+          const id = ++requestId.current;
+          inFlightRevision.current = version;
           setRunning(true);
           testQubagu(input)
-            .then(setResult)
-            .catch(error => toast.error(extractErrorMessage(error, t("common.save_failed"))))
-            .finally(() => setRunning(false));
+            .then(value => {
+              if (requestId.current === id && revision.current === version) setResult(value);
+            })
+            .catch(error => {
+              if (requestId.current === id && revision.current === version) {
+                toast.error(extractErrorMessage(error, t("common.save_failed")));
+              }
+            })
+            .finally(() => {
+              if (requestId.current === id) {
+                inFlightRevision.current = null;
+                setRunning(false);
+              }
+            });
         }}
       >
         {t("qubagu.test_run")}
@@ -456,29 +524,21 @@ function TestBox({ config }: { config: QubaguConfig }) {
 export default function SettingsQubaguPage() {
   const { t } = useTranslation("settings");
   const settings = useSettingsStore(s => s.settings);
-  const [source, setSource] = React.useState<{ config: QubaguConfig; defaults: { refinePrompt: string } } | null>(null);
-  const [editingRule, setEditingRule] = React.useState<{ packId: string; rule: QubaguRule; isNew: boolean } | null>(null);
-  const [editingPack, setEditingPack] = React.useState<{ pack: QubaguRulePack; isNew: boolean } | null>(null);
+  const { config: source, setConfig: setSource, error, retry, latest } = useSettingsRead("qubagu", fetchQubaguConfig);
+  const [editingRule, setEditingRule] = useSettingsDraft<{ packId: string; rule: QubaguRule; isNew: boolean } | null>("qubagu-rule-editor", null);
+  const [editingPack, setEditingPack] = useSettingsDraft<{ pack: QubaguRulePack; isNew: boolean } | null>("qubagu-pack-editor", null);
   const [deletingPack, setDeletingPack] = React.useState<QubaguRulePack | null>(null);
   const [pendingImport, setPendingImport] = React.useState<{ text: string; preview: QubaguImportResult } | null>(null);
   const [invalidRules, setInvalidRules] = React.useState<string[]>([]);
-  const [promptDraft, setPromptDraft] = React.useState<string | undefined>(undefined);
+  const [promptDraft, setPromptDraft] = useSettingsDraft<string | undefined>("qubagu-prompt", undefined);
   const fileInput = React.useRef<HTMLInputElement>(null);
-
-  React.useEffect(() => {
-    let mounted = true;
-    fetchQubaguConfig()
-      .then(value => { if (mounted) setSource(value); })
-      .catch(error => toast.error(extractErrorMessage(error, t("common.save_failed"))));
-    return () => { mounted = false; };
-  }, [t]);
 
   const apply = React.useCallback(
     (patch: QubaguConfigPatch) =>
-      updateQubaguConfig(patch)
+      queueSetting("qubagu", () => updateQubaguConfig(patch))
         .then(next => { setSource(next); return true; })
         .catch(error => { toast.error(extractErrorMessage(error, t("common.save_failed"))); return false; }),
-    [t],
+    [t, setSource],
   );
 
   const finishImport = (text: string, choices: Record<string, QubaguImportChoice>) =>
@@ -505,14 +565,20 @@ export default function SettingsQubaguPage() {
     return (
       <div className="space-y-6">
         <SettingsPageHeader title={t("qubagu.title")} />
-        <p className="text-sm text-muted-foreground">{t("common.loading")}</p>
+        <SettingsReadStatus error={error} retry={retry} />
       </div>
     );
   }
 
   const { config, defaults } = source;
   const fire = (patch: QubaguConfigPatch) => void apply(patch);
-  const setPacks = (transform: (packs: QubaguRulePack[]) => QubaguRulePack[]) => apply({ packs: transform(config.packs) });
+  const setPacks = (transform: (packs: QubaguRulePack[]) => QubaguRulePack[], readLatest = false) =>
+    queueSetting("qubagu", async () => {
+      const base = readLatest ? await fetchQubaguConfig() : latest()!;
+      const packs = transform(base.config.packs);
+      return updateQubaguConfig({ packs });
+    }).then(next => { setSource(next); return true; })
+      .catch(error => { toast.error(extractErrorMessage(error, t("common.save_failed"))); return false; });
   const savedPrompt = config.refinePrompt ?? defaults.refinePrompt;
   const promptValue = promptDraft ?? savedPrompt;
   const ruleCount = config.packs.reduce((sum, pack) => sum + pack.rules.length, 0);
@@ -520,6 +586,7 @@ export default function SettingsQubaguPage() {
   return (
     <div className="space-y-6">
       <SettingsPageHeader title={t("qubagu.title")} description={t("qubagu.description")} />
+      <SettingsReadStatus error={error} retry={retry} stale />
 
       <section className="space-y-3 rounded-xl border p-3">
         <SwitchLine label={t("qubagu.enabled")} hint={t("qubagu.enabled_hint")} checked={config.enabled}
@@ -619,12 +686,12 @@ export default function SettingsQubaguPage() {
             onChange={event => setPromptDraft(event.target.value)} />
           <div className="flex justify-end gap-2">
             {config.refinePrompt ? (
-              <Button variant="ghost" size="sm" onClick={() => void apply({ refinePrompt: null }).then(ok => { if (ok) setPromptDraft(undefined); })}>
+              <Button variant="ghost" size="sm" onClick={() => void apply({ refinePrompt: null }).then(ok => { if (ok) setPromptDraft(current => current === promptDraft ? undefined : current); })}>
                 {t("qubagu.reset")}
               </Button>
             ) : null}
             <Button size="sm" disabled={promptDraft === undefined || promptDraft === savedPrompt}
-              onClick={() => void apply({ refinePrompt: promptValue }).then(ok => { if (ok) setPromptDraft(undefined); })}>
+              onClick={() => void apply({ refinePrompt: promptValue }).then(ok => { if (ok) setPromptDraft(current => current === promptDraft ? undefined : current); })}>
               {t("common.save")}
             </Button>
           </div>
@@ -636,6 +703,7 @@ export default function SettingsQubaguPage() {
       {editingRule ? (
         <RuleDialog
           key={editingRule.rule.id}
+          packId={editingRule.packId}
           rule={editingRule.rule}
           isNew={editingRule.isNew}
           onSave={rule =>
@@ -647,10 +715,29 @@ export default function SettingsQubaguPage() {
             )
           }
           onDelete={() => {
-            void setPacks(packs => mapPack(packs, editingRule.packId, pack => ({ ...pack, rules: pack.rules.filter(item => item.id !== editingRule.rule.id) })));
-            setEditingRule(null);
+            const { rule, packId } = editingRule;
+            let removed: QubaguRule | undefined;
+            let index = -1;
+            void setPacks(packs => mapPack(packs, packId, pack => {
+              index = pack.rules.findIndex(item => item.id === rule.id);
+              removed = pack.rules[index];
+              return { ...pack, rules: pack.rules.filter(item => item.id !== rule.id) };
+            }), true)
+              .then(ok => {
+                if (!ok || !removed) return;
+                setEditingRule(current => current === editingRule ? null : current);
+                toast.success(t("common.deleted"), { action: {
+                  label: t("common.undo"),
+                  onClick: () => void setPacks(packs => mapPack(packs, packId, pack => {
+                    if (pack.rules.some(item => item.id === rule.id)) return pack;
+                    const rules = [...pack.rules];
+                    rules.splice(index, 0, removed!);
+                    return { ...pack, rules };
+                  }), true),
+                } });
+              });
           }}
-          onClose={() => setEditingRule(null)}
+          onClose={() => setEditingRule(current => current === editingRule ? null : current)}
         />
       ) : null}
       {editingPack ? (
@@ -660,12 +747,12 @@ export default function SettingsQubaguPage() {
           isNew={editingPack.isNew}
           onSave={(name, description) =>
             setPacks(packs =>
-              editingPack.isNew
-                ? [...packs, { ...editingPack.pack, name, description }]
-                : mapPack(packs, editingPack.pack.id, pack => ({ ...pack, name, description })),
+              packs.some(pack => pack.id === editingPack.pack.id)
+                ? mapPack(packs, editingPack.pack.id, pack => ({ ...pack, name, description }))
+                : [...packs, { ...editingPack.pack, name, description }],
             )
           }
-          onClose={() => setEditingPack(null)}
+          onClose={() => setEditingPack(current => current === editingPack ? null : current)}
         />
       ) : null}
       {deletingPack ? (

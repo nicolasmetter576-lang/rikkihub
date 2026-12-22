@@ -1033,3 +1033,14 @@
     flex-shrink: 1;
   }
 }
+
+@media (prefers-reduced-motion: reduce) {
+  [data-slot="dialog-overlay"], [data-slot="dialog-content"],
+  [data-slot="sheet-overlay"], [data-slot="sheet-content"],
+  [data-slot="sidebar"][data-mobile="true"],
+  [data-slot="sidebar-gap"], [data-slot="sidebar-container"],
+  [data-slot="sidebar-container"] [data-sidebar] {
+    animation: none;
+    transition: none;
+  }
+}

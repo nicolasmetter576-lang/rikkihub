@@ -9,7 +9,7 @@
 
 import { createId } from "./id";
 import { cliPath } from "~/lib/cli-models";
-import api, { ApiError } from "~/services/api";
+import api, { ApiError, dispatchWebAuthRequired, webLoginGeneration } from "~/services/api";
 import type { ProviderProfile, Settings } from "@overlay/types/settings";
 
 export const TRANSLATOR_MAX_TEXT_BYTES = 32 * 1024;
@@ -17,8 +17,6 @@ export const TRANSLATOR_MAX_LANGUAGE_TAG_LENGTH = 64;
 export const COMMON_LANGUAGE_TAGS: readonly string[] = [
   "en", "zh-CN", "zh-TW", "ja", "ko", "fr", "de", "es", "ru", "pt", "it", "ar", "th", "vi", "id",
 ];
-
-const WEB_AUTH_REQUIRED_EVENT = "rikkihub:web-auth-required";
 
 // ---------- 请求 / 事件类型（与 TranslatorRoutes.kt 的 DTO 一一对应） ----------
 
@@ -29,10 +27,58 @@ export interface TranslatorTranslateRequest extends LongTask {
   editorFormat?: "MARKDOWN" | "PLAIN";
 }
 
+export type TranslatorStreamErrorCode = "incomplete_stream" | "unreadable_stream";
+
+const TRANSLATOR_STREAM_ERROR_MESSAGES: Record<TranslatorStreamErrorCode, string> = {
+  incomplete_stream: "Stream ended early",
+  unreadable_stream: "Response body is not readable",
+};
+
+const BACKEND_INCOMPLETE_STREAM_MESSAGE = "Translation stopped before completion";
+
+const MODEL_UNAVAILABLE_PATTERN =
+  /^(Default translation model|Model not found|Invalid 'modelId'|Model is not a chat model|The provider of the selected model|The selected model does not support text translation)/i;
+
+export class TranslatorStreamError extends Error {
+  readonly code: TranslatorStreamErrorCode;
+
+  constructor(code: TranslatorStreamErrorCode, message = TRANSLATOR_STREAM_ERROR_MESSAGES[code]) {
+    super(message);
+    this.name = "TranslatorStreamError";
+    this.code = code;
+  }
+}
+
 export type TranslatorStreamEvent =
   | { type: "text"; text: string }
   | { type: "done"; text: string; keepsMarkup?: boolean }
-  | { type: "error"; message: string };
+  | { type: "error"; message: string; code?: TranslatorStreamErrorCode };
+
+export type TranslatorErrorInput = Error | Extract<TranslatorStreamEvent, { type: "error" }>;
+
+export type ClassifiedTranslatorError =
+  | { code: TranslatorStreamErrorCode; message: string }
+  | { code: "model_unavailable"; message: string }
+  | { code: "unknown"; message: string };
+
+function parseTranslatorStreamErrorCode(code: unknown, message: string): TranslatorStreamErrorCode | undefined {
+  if (code === "incomplete_stream" || code === "unreadable_stream") return code;
+  if (message === BACKEND_INCOMPLETE_STREAM_MESSAGE) return "incomplete_stream";
+  return undefined;
+}
+
+export function classifyTranslatorError(error: TranslatorErrorInput): ClassifiedTranslatorError {
+  if (error instanceof TranslatorStreamError) {
+    return { code: error.code, message: error.message };
+  }
+  if (!(error instanceof Error) && error.code) {
+    return { code: error.code, message: error.message };
+  }
+  if (MODEL_UNAVAILABLE_PATTERN.test(error.message)) {
+    return { code: "model_unavailable", message: error.message };
+  }
+  return { code: "unknown", message: error.message };
+}
 
 export interface TranslatorStreamCallbacks {
   onEvent: (event: TranslatorStreamEvent) => void;
@@ -78,10 +124,11 @@ export function parseTranslatorEventData(event: string, data: string): Translato
         return typeof parsed.keepsMarkup === "boolean"
           ? { type: "done", text: parsed.text, keepsMarkup: parsed.keepsMarkup }
           : { type: "done", text: parsed.text };
-      case "error":
-        return typeof parsed.message === "string"
-          ? { type: "error", message: parsed.message }
-          : { type: "error", message: "" };
+      case "error": {
+        const message = typeof parsed.message === "string" ? parsed.message : "";
+        const code = parseTranslatorStreamErrorCode(parsed.code, message);
+        return code ? { type: "error", message, code } : { type: "error", message };
+      }
       default:
         return undefined;
     }
@@ -256,13 +303,6 @@ export function createRequestEpoch(): {
 
 // ---------- POST SSE 流 ----------
 
-function dispatchAuthRequired(message: string): void {
-  if (typeof window === "undefined") return;
-  window.dispatchEvent(
-    new CustomEvent(WEB_AUTH_REQUIRED_EVENT, { detail: { message, code: 401 } }),
-  );
-}
-
 async function readErrorMessage(response: Response): Promise<string> {
   try {
     const data = (await response.json()) as { error?: unknown; code?: unknown };
@@ -334,7 +374,7 @@ async function readTask<E extends { type: string }>(
   let lastSnapshot = "";
   let backoff = 300;
   while (!signal?.aborted) {
-    if (deadline && Date.now() >= deadline) throw new Error("Stream ended early");
+    if (deadline && Date.now() >= deadline) throw new TranslatorStreamError("incomplete_stream");
     let replay = delivered;
     let attachedAt = 0;
     let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
@@ -343,16 +383,17 @@ async function readTask<E extends { type: string }>(
     signal?.addEventListener("abort", abort, { once: true });
     const timer = deadline ? setTimeout(() => connection.abort(), Math.max(0, deadline - Date.now())) : undefined;
     try {
+      const generation = webLoginGeneration;
       const response = await fetchImpl(url, {
         method: "POST", headers: { "Content-Type": "application/json", Accept: "text/event-stream" }, body,
         signal: connection.signal,
       });
       if (!response.ok) {
         const message = await readErrorMessage(response);
-        if (response.status === 401) dispatchAuthRequired(message);
+        if (response.status === 401) dispatchWebAuthRequired({ message, code: 401 }, generation);
         throw new ApiError(message, response.status);
       }
-      if (!response.body) throw new Error("Response body is not readable");
+      if (!response.body) throw new TranslatorStreamError("unreadable_stream");
       onOpen?.();
       reader = response.body.getReader();
       const parser = createTranslatorSseParser();
@@ -362,7 +403,7 @@ async function readTask<E extends { type: string }>(
       const decoder = new TextDecoder();
       while (!signal?.aborted) {
         const { done, value } = await reader.read();
-        if (done) throw new Error("Stream ended early");
+        if (done) throw new TranslatorStreamError("incomplete_stream");
         for (const block of parser.feed(decoder.decode(value, { stream: true }))) {
           if (signal?.aborted) return;
           if (block.event === "progress") {
@@ -457,18 +498,20 @@ export const TRANSLATOR_HISTORY_PAGE_SIZE = 20;
 export function fetchTranslatorHistory(
   offset = 0,
   limit = TRANSLATOR_HISTORY_PAGE_SIZE,
+  signal?: AbortSignal,
 ): Promise<TranslatorHistoryPage> {
   return api.get<TranslatorHistoryPage>("translator/history", {
     searchParams: { offset, limit },
+    signal,
   });
 }
 
 export function deleteTranslatorHistoryItem(id: string): Promise<unknown> {
-  return api.delete(`translator/history/${encodeURIComponent(id)}`);
+  return api.delete(`translator/history/${encodeURIComponent(id)}`, { retry: 0 });
 }
 
 export function clearTranslatorHistory(): Promise<unknown> {
-  return api.delete("translator/history");
+  return api.delete("translator/history", { retry: 0 });
 }
 
 /** 合并新取回的一页：按 id 去重，保持新的在前（服务端已按时间倒序） */

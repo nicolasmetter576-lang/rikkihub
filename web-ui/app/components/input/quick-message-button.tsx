@@ -3,6 +3,7 @@ import { Pencil, Plus, Trash2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 
+import { usePanelDraft } from "~/hooks/use-panel-draft";
 import { createLongPress } from "@overlay/lib/long-press";
 import { newQuickMessage } from "@overlay/lib/settings";
 import { reportSettingsError, SettingsField } from "@overlay/components/settings/settings-ui";
@@ -160,9 +161,31 @@ function QuickMessageDrawer({ assistant, settings, create, close }: {
 }) {
   const { t } = useTranslation("input");
   const { t: label } = useTranslation("settings");
-  const [draft, setDraft] = React.useState<Draft | null>(() => create ? { value: newQuickMessage() } : null);
+  const [target, setTarget] = usePanelDraft<string>(`quick-edit/${assistant.id}`);
+  const [stored, remember, isCurrent] = usePanelDraft<Draft>(`quick/${assistant.id}/${target}`);
+  const [fresh, setFresh] = React.useState<Draft>(() => ({ value: newQuickMessage() }));
+  const item = settings.quickMessages?.find(entry => entry.id === target);
+  const draft = stored ?? (target === "new" ? fresh : item && { value: item, original: item });
+  const [saving, setSaving, isCurrentSave] = usePanelDraft<boolean>(
+    `quick-save/${assistant.id}/${draft?.value.id}`,
+  );
+  React.useLayoutEffect(() => {
+    if (create) setTarget("new");
+  }, [create, setTarget]);
+  function setDraft(value: Draft | null) {
+    if (value) remember(value);
+    else {
+      remember(undefined);
+      setTarget(current => current === target ? undefined : current);
+    }
+  }
+  function edit(id: string) {
+    if (id === "new") setFresh({ value: newQuickMessage() });
+    setTarget(id);
+  }
   const [confirm, setConfirm] = React.useState<Confirmation | null>(null);
-  const [busy, setBusy] = React.useState(false);
+  const [updating, setUpdating] = React.useState(false);
+  const busy = updating || saving;
   const items = settings.quickMessages ?? [];
   const enabled = new Set(assistant.quickMessageIds);
   const name = (item: QuickMessage) => item.title?.trim() || t("chat.quick_message_default_title");
@@ -171,18 +194,21 @@ function QuickMessageDrawer({ assistant, settings, create, close }: {
   const changed = confirm && (!original || original.title !== confirm.item.title || original.content !== confirm.item.content);
 
   async function update(action: () => Promise<unknown>, fallback: string, success?: string) {
-    setBusy(true);
+    if (busy || (draft && (!isCurrent() || !isCurrentSave()))) return;
+    if (draft) setSaving(true);
+    else setUpdating(true);
     try {
       await action();
       if (success) {
         toast.success(success);
-        setDraft(null);
+        if (draft && isCurrent()) setDraft(null);
         setConfirm(null);
       }
     } catch (error) {
       reportSettingsError(error, fallback);
     } finally {
-      setBusy(false);
+      if (draft) setSaving(undefined);
+      else setUpdating(false);
     }
   }
 
@@ -199,7 +225,7 @@ function QuickMessageDrawer({ assistant, settings, create, close }: {
           <div className="flex items-center justify-between gap-2">
             <SheetTitle className="text-base">{t("quick.title")}</SheetTitle>
             {!draft && <Button type="button" size="sm" variant="outline" disabled={busy}
-              onClick={() => setDraft({ value: newQuickMessage() })}>
+              onClick={() => edit("new")}>
               <Plus />{label("common.create")}
             </Button>}
           </div>
@@ -250,7 +276,7 @@ function QuickMessageDrawer({ assistant, settings, create, close }: {
                 )} />
               <Button type="button" variant="ghost" size="icon-sm" disabled={busy || !!draft}
                 aria-label={t("quick.edit", { name: name(item) })}
-                onClick={() => setDraft({ value: item, original: item })}><Pencil /></Button>
+                onClick={() => edit(item.id)}><Pencil /></Button>
               <Button type="button" variant="ghost" size="icon-sm" disabled={busy || !!draft}
                 aria-label={t("quick.delete", { name: name(item) })}
                 onClick={() => setConfirm({ kind: "delete", item })}><Trash2 /></Button>

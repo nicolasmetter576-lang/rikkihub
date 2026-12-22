@@ -29,7 +29,10 @@ import { takeReveal } from "@overlay/lib/editor-reveal";
 import type { WorkspaceEditorSession } from "@overlay/lib/workspace-editor-session";
 
 
+const sourcePositions = new Map<string, { revision: string; anchor: number; head: number; first: number }>();
+
 export interface WorkspaceSourceEditorProps {
+  readingKey?: string;
   readingScene?: "edit" | "preview";
   workspaceSession?: WorkspaceEditorSession;
   value: string;
@@ -132,6 +135,7 @@ export function WorkspaceSourceEditor({
   readOnly: readOnlyProp = false,
   readingScene,
   workspaceSession,
+  readingKey,
   fileName,
   className,
   semantic = true,
@@ -184,22 +188,29 @@ export function WorkspaceSourceEditor({
       room: rect.width - left - 8,
     });
   }, [tuiqiaoEnabled, translateEnabled]);
+  const rememberPosition = useCallback((view: EditorView) => {
+    if (!readingKey || !workspaceSession?.revision || workspaceSession.dirty || !view.scrollDOM.clientHeight) return;
+    const { anchor, head } = view.state.selection.main;
+    const first = view.lineBlockAtHeight(view.scrollDOM.scrollTop).from;
+    sourcePositions.set(readingKey, { revision: workspaceSession.revision, anchor, head, first });
+  }, [readingKey, workspaceSession]);
   const selectionListener = useRef(onSelectionChange);
   selectionListener.current = onSelectionChange;
   const onEditorUpdate = useCallback((update: ViewUpdate) => {
     if (update.selectionSet || update.docChanged || update.geometryChanged || update.focusChanged) trackSelection(update.view);
+    if (update.selectionSet && !update.docChanged) rememberPosition(update.view);
     if (update.selectionSet || update.docChanged) {
       const range = update.state.selection.main;
       selectionListener.current?.(range.empty ? null : { from: range.from, to: range.to });
     }
-  }, [trackSelection]);
+  }, [trackSelection, rememberPosition]);
   useEffect(() => {
     const view = viewRef.current;
     if (!view) return;
-    const onScroll = () => trackSelection(view);
+    const onScroll = () => { trackSelection(view); rememberPosition(view); };
     view.scrollDOM.addEventListener("scroll", onScroll, { passive: true });
     return () => view.scrollDOM.removeEventListener("scroll", onScroll);
-  }, [trackSelection]);
+  }, [trackSelection, rememberPosition]);
   const openTuiqiao = () => {
     const view = viewRef.current;
     const range = view?.state.selection.main;
@@ -424,7 +435,18 @@ export function WorkspaceSourceEditor({
       editable={!readOnly}
       theme="none"
       className="h-full overflow-hidden"
-      onCreateEditor={view => { viewRef.current = view; trackSelection(view); revealPassage(view); }}
+      onCreateEditor={view => {
+        viewRef.current = view;
+        const saved = readingKey ? sourcePositions.get(readingKey) : undefined;
+        if (saved && saved.revision === workspaceSession?.revision && !workspaceSession.dirty) {
+          view.dispatch({
+            selection: { anchor: saved.anchor, head: saved.head },
+            effects: EditorView.scrollIntoView(saved.first, { y: "start", yMargin: 0 }),
+          });
+        }
+        trackSelection(view);
+        revealPassage(view);
+      }}
       onUpdate={onEditorUpdate}
       height="100%"
       basicSetup={{

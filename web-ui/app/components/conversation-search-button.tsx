@@ -12,7 +12,8 @@ import {
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from "~/components/ui/dropdown-menu";
-import { useChatInputStore } from "~/stores";
+import { usePanelDraft } from "~/hooks/use-panel-draft";
+import { loadPickerResults, usePickerResults, type LoadedResults } from "~/hooks/use-picker-results";
 import { ToggleGroup, ToggleGroupItem } from "~/components/ui/toggle-group";
 import {
   SIDEBAR_ICON_MODE_BUTTON_CLASS,
@@ -39,6 +40,10 @@ export interface ConversationSearchButtonProps {
    * When omitted, that scope is unavailable.
    */
   assistantId?: string | null;
+}
+
+function resultId(item: MessageSearchResultDto) {
+  return JSON.stringify([item.conversationId, item.messageId]);
 }
 
 function SnippetText({ snippet }: { snippet: string }) {
@@ -90,80 +95,86 @@ export function ConversationSearchButton({
   assistantId = null,
 }: ConversationSearchButtonProps) {
   const { t, i18n } = useTranslation();
-  const [open, setOpen] = React.useState(false);
-  const saved = useChatInputStore.getState().search;
-  const [query, setQuery] = React.useState(saved?.query ?? "");
-  const scrollTop = React.useRef(saved?.scrollTop ?? 0);
-  const viewport = React.useRef<HTMLDivElement>(null);
+  const { open, setOpen, query, setQuery, viewport, onScroll, restore } =
+    usePickerResults(`messages/${assistantId}`);
+  const [saved, saveFilters] = usePanelDraft<{ scope: ConversationSearchScope; sort: ConversationSearchSort }>(
+    `searchFilters/${assistantId}`,
+  );
   const [scope, setScope] = React.useState<ConversationSearchScope>(
     saved?.scope ?? (assistantId ? "current" : "all"),
   );
   const [sort, setSort] = React.useState<ConversationSearchSort>(saved?.sort ?? "RELEVANCE");
   const [searching, setSearching] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
-  const [results, setResults] = React.useState<MessageSearchResultDto[]>([]);
-  const requestIdRef = React.useRef(0);
-
+  const [page, setPage] = usePanelDraft<LoadedResults<MessageSearchResultDto> & { key: string }>(
+    `matches/${assistantId}`,
+  );
+  const [request, setRequest] = React.useState<{ more?: typeof page }>();
   const canScopeCurrent = Boolean(assistantId);
-  const close = (next: boolean) => {
-    if (!next) useChatInputStore.setState({ search: { query, scope, sort, scrollTop: scrollTop.current } });
-    setOpen(next);
+  const keyword = query.trim();
+  const key = JSON.stringify([keyword, scope, sort, assistantId]);
+  const current = page?.key === key ? page : undefined;
+  const results = current?.items ?? [];
+  const latest = React.useRef(current);
+  latest.current = current;
+  const close = (value: boolean) => {
+    if (!value) {
+      saveFilters({ scope, sort });
+      setRequest(undefined);
+    }
+    setOpen(value);
   };
+  function reset(value: string) {
+    setRequest(undefined);
+    setQuery(value);
+  }
   React.useLayoutEffect(() => {
-    if (open && !searching && viewport.current) viewport.current.scrollTop = scrollTop.current;
-  }, [open, results, searching]);
+    if (open && current) restore();
+  }, [open, current, restore]);
 
   React.useEffect(() => {
-    if (!open) {
-      setError(null);
-      setSearching(false);
-      return;
-    }
-
-    const keyword = query.trim();
-    const wantsCurrent = scope === "current" && canScopeCurrent;
-    if (!keyword || (scope === "current" && !canScopeCurrent)) {
-      setResults([]);
-      setError(null);
-      setSearching(false);
-      return;
-    }
-
-    const requestId = ++requestIdRef.current;
-    setSearching(true);
     setError(null);
-    const timer = window.setTimeout(() => {
-      api
-        .get<MessageSearchResultDto[]>("conversations/search", {
-          searchParams: {
-            query: keyword,
-            sort,
-            ...(wantsCurrent && assistantId ? { assistantId } : {}),
-          },
-        })
-        .then((data) => {
-          if (requestId !== requestIdRef.current) return;
-          setResults(data);
-        })
-        .catch((searchError) => {
-          if (requestId !== requestIdRef.current) return;
-          if (searchError instanceof Error) {
-            setError(searchError.message);
-          } else {
-            setError(t("conversation_search.search_failed"));
-          }
-        })
-        .finally(() => {
-          if (requestId !== requestIdRef.current) return;
-          setSearching(false);
+    if (!open || !keyword || (scope === "current" && !canScopeCurrent)) {
+      setSearching(false);
+      return;
+    }
+    const source = request?.more?.key === key ? request.more : undefined;
+    const cached = source ?? latest.current;
+    const controller = new AbortController();
+    const { signal } = controller;
+    setSearching(true);
+    const timer = window.setTimeout(async () => {
+      try {
+        const data = await loadPickerResults(cached, source ? "more" : "open", signal, resultId, async offset => {
+          const items = await api.get<MessageSearchResultDto[]>("conversations/search", {
+            signal,
+            retry: 0,
+            searchParams: {
+              query: keyword,
+              sort,
+              ...(offset ? { offset } : {}),
+              ...(scope === "current" && assistantId ? { assistantId } : {}),
+            },
+          });
+          return { items, truncated: items.length === 50 };
         });
-    }, 250);
+        if (!signal.aborted) setPage({ ...data, key });
+      } catch (error) {
+        if (!signal.aborted) setError(error instanceof Error ? error.message : t("conversation_search.search_failed"));
+      } finally {
+        if (!signal.aborted) setSearching(false);
+      }
+    }, source ? 0 : 250);
 
     return () => {
-      ++requestIdRef.current;
+      controller.abort();
       window.clearTimeout(timer);
     };
-  }, [open, query, scope, sort, assistantId, canScopeCurrent, t]);
+  }, [open, key, keyword, scope, sort, assistantId, canScopeCurrent, t, request, setPage]);
+
+  function loadMore() {
+    setRequest({ more: current });
+  }
 
   return (
     <Dialog open={open} onOpenChange={close}>
@@ -183,7 +194,7 @@ export function ConversationSearchButton({
           </Button>
         </DialogTrigger>
       </SidebarIconTooltip>
-      <DialogContent className="max-h-[80svh] max-w-xl overflow-hidden p-0">
+      <DialogContent className="flex max-h-[80dvh] max-w-xl flex-col gap-1 overflow-y-auto p-0">
         <DialogTitle className="sr-only">
           {t("conversation_search.search_conversations")}
         </DialogTitle>
@@ -191,18 +202,17 @@ export function ConversationSearchButton({
         <div className="flex items-center gap-2 border-b px-4 py-3">
           <Search className="size-4 shrink-0 text-muted-foreground" />
           <input
-            className="flex-1 bg-transparent text-sm outline-none placeholder:text-muted-foreground"
+            className="min-w-0 flex-1 bg-transparent text-sm outline-none placeholder:text-muted-foreground"
             value={query}
             onChange={(event) => {
-              scrollTop.current = 0;
-              setQuery(event.target.value);
+              reset(event.target.value);
             }}
             placeholder={t("conversation_search.input_placeholder")}
             autoFocus
           />
         </div>
 
-        <div className="flex items-center justify-between gap-2 border-b px-4 py-2">
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b px-4 py-2">
           <ToggleGroup
             type="single"
             variant="outline"
@@ -210,7 +220,7 @@ export function ConversationSearchButton({
             value={scope}
             onValueChange={(value) => {
               if (value === "current" || value === "all") {
-                scrollTop.current = 0;
+                if (scope !== value) reset(query);
                 setScope(value);
               }
             }}
@@ -242,7 +252,7 @@ export function ConversationSearchButton({
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end" className="w-44">
               {SORT_OPTIONS.map((option) => (
-                <DropdownMenuItem key={option.value} onClick={() => { scrollTop.current = 0; setSort(option.value); }}>
+                <DropdownMenuItem key={option.value} onClick={() => { if (option.value !== sort) reset(query); setSort(option.value); }}>
                   <span className="flex-1">{t(option.labelKey)}</span>
                   <Check className={option.value === sort ? "size-4" : "size-4 opacity-0"} />
                 </DropdownMenuItem>
@@ -251,17 +261,23 @@ export function ConversationSearchButton({
           </DropdownMenu>
         </div>
 
-        <div ref={viewport} className="max-h-[min(420px,50svh)] overflow-y-auto"
-          onScroll={event => { if (!searching && results.length) scrollTop.current = event.currentTarget.scrollTop; }}>
+        {!!results.length && <div className="flex shrink-0 flex-wrap items-center justify-between px-4 text-xs text-muted-foreground">
+          <span>{t("conversation_search.range", { count: results.length })}</span>
+          {current?.truncated && <Button size="xs" variant="ghost" disabled={searching}
+            onClick={loadMore}>{t("conversation_search.more")}</Button>}
+        </div>}
+        <div ref={viewport} className="min-h-0 max-h-[420px] overflow-y-auto overscroll-contain" onScroll={onScroll}>
           <div className="p-2">
-            {searching ? (
+            {searching && !results.length ? (
               <div className="px-2 py-6 text-center text-sm text-muted-foreground">
                 {t("conversation_search.searching")}
               </div>
             ) : null}
 
             {!searching && error ? (
-              <div className="px-2 py-6 text-center text-sm text-destructive">{error}</div>
+              <div role="alert" className="px-2 py-3 text-center text-sm text-destructive">{error}
+                <Button size="sm" variant="ghost" onClick={() => setRequest({ ...request })}>{t("workbench.retry")}</Button>
+              </div>
             ) : null}
 
             {!searching && !error && query.trim().length === 0 ? (
@@ -270,17 +286,17 @@ export function ConversationSearchButton({
               </div>
             ) : null}
 
-            {!searching && !error && query.trim().length > 0 && results.length === 0 ? (
+            {!searching && !error && current && results.length === 0 ? (
               <div className="px-2 py-6 text-center text-sm text-muted-foreground">
                 {t("conversation_search.no_results")}
               </div>
             ) : null}
 
-            {!searching &&
-              !error &&
-              results.map((item) => (
+            {results.map((item) => {
+              const id = resultId(item);
+              return (
                 <button
-                  key={`${item.conversationId}-${item.messageId}`}
+                  key={id} data-result-id={id}
                   type="button"
                   className="flex w-full items-start gap-3 rounded-md px-2 py-2 text-left transition hover:bg-muted"
                   onClick={() => {
@@ -302,7 +318,11 @@ export function ConversationSearchButton({
                     </p>
                   </div>
                 </button>
-              ))}
+              );
+            })}
+            {current?.truncated && <Button variant="ghost" className="w-full" disabled={searching} onClick={loadMore}>
+              {t(searching ? "conversation_search.searching" : "conversation_search.more")}
+            </Button>}
           </div>
         </div>
       </DialogContent>

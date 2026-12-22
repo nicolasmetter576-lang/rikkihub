@@ -1,8 +1,9 @@
+import { useSettingsDraft } from "@overlay/hooks/use-settings-draft";
 import * as React from "react";
 
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "react-router";
-import { AlertTriangle, Github, Plus, RefreshCw, Search, Trash2, Upload } from "lucide-react";
+import { AlertTriangle, Github, Plus, RefreshCw, Search, Trash2, Upload, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import type { TFunction } from "i18next";
 import { toast } from "sonner";
@@ -156,11 +157,17 @@ export default function SettingsSkillsPage() {
   });
   const [deleteDir, setDeleteDir] = React.useState<InvalidSkillDir | null>(null);
   const [deletingDir, setDeletingDir] = React.useState(false);
-  const [query, setQuery] = React.useState("");
+  const [query, setQuery] = useSettingsDraft<string | null>("skill-search", null);
   const [createOpen, setCreateOpen] = React.useState(false);
   const [githubOpen, setGithubOpen] = React.useState(false);
   const [busy, setBusy] = React.useState(false);
   const fileInputRef = React.useRef<HTMLInputElement>(null);
+  const searchButton = React.useRef<HTMLButtonElement>(null);
+  const searchInput = React.useRef<HTMLInputElement>(null);
+  const closeSearch = () => {
+    setQuery(null);
+    searchButton.current?.focus();
+  };
 
   const refresh = () => {
     void queries.invalidateQueries({ queryKey: skillsQueryKey });
@@ -216,9 +223,31 @@ export default function SettingsSkillsPage() {
         description={t("skills.description")}
         actions={
           <div className="flex flex-wrap gap-2">
-            <Button type="button" onClick={() => setCreateOpen(true)} disabled={busy}>
-              <Plus className="size-4" />
-              {t("skills.new")}
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon-sm"
+          aria-label={t("skills.refresh")}
+          title={t("skills.refresh")}
+          disabled={skills.isFetching}
+          onClick={refresh}
+        >
+          <RefreshCw className={cn("size-4", skills.isFetching && "animate-spin")} />
+        </Button>
+            <Button
+              ref={searchButton}
+              type="button"
+              variant="ghost"
+              size="icon-sm"
+              aria-label={query === null ? t("skills.search_placeholder") : t("tavern:common.closeSearch")}
+              aria-expanded={query !== null}
+              onClick={() => {
+                if (query !== null) return closeSearch();
+                setQuery("");
+                requestAnimationFrame(() => searchInput.current?.focus());
+              }}
+            >
+              {query === null ? <Search /> : <X />}
             </Button>
             <Button
               type="button"
@@ -239,6 +268,10 @@ export default function SettingsSkillsPage() {
               <Github className="size-4" />
               {t("skills.import_github")}
             </Button>
+            <Button type="button" onClick={() => setCreateOpen(true)} disabled={busy}>
+              <Plus className="size-4" />
+              {t("skills.new")}
+            </Button>
           </div>
         }
       />
@@ -251,32 +284,28 @@ export default function SettingsSkillsPage() {
         onChange={(event) => void onFilePicked(event)}
       />
 
-      <div className="flex items-center gap-2">
+      {query !== null && <div className="flex items-center gap-2">
         <div className="relative flex-1">
           <Search className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
           <Input
+            ref={searchInput}
+            id="skill-search"
+            autoFocus={!query}
+            type="search"
             value={query}
             onChange={(event) => setQuery(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Escape" && !event.nativeEvent.isComposing) closeSearch();
+            }}
             placeholder={t("skills.search_placeholder")}
             aria-label={t("skills.search_placeholder")}
             className="pl-8"
           />
         </div>
-        <Button
-          type="button"
-          variant="ghost"
-          size="icon-sm"
-          aria-label={t("skills.refresh")}
-          title={t("skills.refresh")}
-          disabled={skills.isFetching}
-          onClick={refresh}
-        >
-          <RefreshCw className={cn("size-4", skills.isFetching && "animate-spin")} />
-        </Button>
-      </div>
+      </div>}
 
       {skills.isPending ? (
-        <p className="text-sm text-muted-foreground">{t("common.loading")}</p>
+        <p data-settings-read-status="loading" role="status" className="text-sm text-muted-foreground">{t("common.loading")}</p>
       ) : null}
       {skills.isError ? (
         <div role="alert" className="flex items-center gap-2 text-sm text-destructive">
@@ -286,9 +315,9 @@ export default function SettingsSkillsPage() {
           </Button>
         </div>
       ) : null}
-      {skills.data ? <SkillListView skills={skills.data} query={query} /> : null}
+      {skills.data ? <SkillListView skills={skills.data} query={query ?? ""} /> : null}
       {invalidDirs.data ? (
-        <InvalidSkillDirsView dirs={invalidDirs.data} query={query} onDelete={setDeleteDir} />
+        <InvalidSkillDirsView dirs={invalidDirs.data} query={query ?? ""} onDelete={setDeleteDir} />
       ) : null}
 
       <ConfirmDeleteDialog
@@ -335,6 +364,7 @@ function CreateSkillDialog({
   const [name, setName] = React.useState("");
   const [description, setDescription] = React.useState("");
   const [saving, setSaving] = React.useState(false);
+  const savingRef = React.useRef(false);
   const formId = React.useId();
 
   React.useEffect(() => {
@@ -345,10 +375,12 @@ function CreateSkillDialog({
   }, [open]);
 
   const submit = async () => {
+    if (savingRef.current) return;
     if (!name.trim() || !description.trim()) {
       toast.error(t("skills.create_required"));
       return;
     }
+    savingRef.current = true;
     setSaving(true);
     try {
       const created = await skillsApi.create(name.trim(), description.trim());
@@ -358,6 +390,7 @@ function CreateSkillDialog({
     } catch (error) {
       toast.error(skillErrorMessage(t, error, t("common.create_failed")));
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
   };
@@ -422,11 +455,23 @@ function GitHubImportDialog({
 }) {
   const { t } = useTranslation("settings");
   const [url, setUrl] = React.useState("");
+  const submittingRef = React.useRef(false);
   const formId = React.useId();
 
   React.useEffect(() => {
     if (open) setUrl("");
   }, [open]);
+
+  const submit = async () => {
+    const trimmed = url.trim();
+    if (!trimmed || busy || submittingRef.current) return;
+    submittingRef.current = true;
+    try {
+      await onImport(trimmed);
+    } finally {
+      submittingRef.current = false;
+    }
+  };
 
   return (
     <Dialog open={open} onOpenChange={(next) => (busy ? undefined : onOpenChange(next))}>
@@ -439,7 +484,7 @@ function GitHubImportDialog({
           id={formId}
           onSubmit={(event) => {
             event.preventDefault();
-            if (url.trim()) void onImport(url.trim());
+            void submit();
           }}
         >
           <label className="flex flex-col gap-1.5 text-sm">

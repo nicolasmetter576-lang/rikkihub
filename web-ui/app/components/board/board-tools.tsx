@@ -43,10 +43,9 @@ export function BoardToolBar({ controller }: { controller: BoardController }) {
 
 export function BoardTools({ controller }: { controller: BoardController }) {
   const { t } = useTranslation("board");
-  const { conversationId, board, tool, setTool } = controller;
+  const { conversationId, board, tool, setTool, draftScope: scope } = controller;
   const scroller = React.useRef<HTMLDivElement>(null);
   const position = React.useRef<Record<string, number>>({});
-  const scope = JSON.stringify([conversationId, board?.id, board?.settings.revealHidden]);
   React.useLayoutEffect(() => {
     position.current = {};
   }, [scope]);

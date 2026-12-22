@@ -323,7 +323,7 @@ export function WorkspaceZaizaoPanel({
                     data-testid="zaizao-input"
                     onChange={event => entry?.setDraftText(event.target.value)}
                     onKeyDown={event => {
-                      if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
+                      if (!event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229 && event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
                         event.preventDefault();
                         if (entry && !busy && !tooLong) reportSend(entry.send(entry.getState().draftText));
                       }
@@ -413,6 +413,7 @@ function DraftCard({ draft, isBase, busy, errorText, onRetry, onContinue, onCopy
   const { t } = useTranslation("workspace");
   const [planOpen, setPlanOpen] = React.useState(false);
   const [thinkingOpen, setThinkingOpen] = React.useState(false);
+  const [selecting, setSelecting] = React.useState(false);
   const [pressing, setPressing] = React.useState(false);
   const usable = zaizaoUsable(draft);
   const latest = React.useRef({ onClick: onCopy, onLongPress: onReplace, onPressingChange: setPressing });
@@ -422,7 +423,7 @@ function DraftCard({ draft, isBase, busy, errorText, onRetry, onContinue, onCopy
   const status = draft.status;
   const canContinue = usable && !isBase;
   const canRetry = !busy && (status.kind === "error" || status.kind === "stopped");
-  const hasActions = canContinue || canRetry || draft.plan !== "" || draft.reasoning !== "";
+  const hasActions = usable || canRetry || draft.plan !== "" || draft.reasoning !== "";
   const note = status.kind === "loading"
     ? t(draft.result ? "zaizao.status.writing" : draft.plan ? "zaizao.status.planning" : draft.reasoning ? "zaizao.status.thinking" : "zaizao.status.writing")
     : status.kind === "stopped" ? t("zaizao.status.stopped")
@@ -448,7 +449,7 @@ function DraftCard({ draft, isBase, busy, errorText, onRetry, onContinue, onCopy
         <LongProgressView progress={draft.progress} retry={canRetry ? onRetry : undefined} />
       </div>}
       {draft.progress && status.kind !== "done" ? null : draft.result ? (
-        // 点按复制、长按替换：屏蔽系统长按菜单与文字选择；键盘 Enter 复制、Shift+Enter 替换。
+        selecting ? <p className="rw-body select-text whitespace-pre-wrap break-words px-3 pt-1 text-sm">{draft.result}</p> :
         <button
           type="button"
           disabled={!usable}
@@ -473,6 +474,11 @@ function DraftCard({ draft, isBase, busy, errorText, onRetry, onContinue, onCopy
       ) : null}
       {!hasActions ? <div className="h-2" /> : (
       <div className="flex flex-wrap items-center gap-1 px-2 pb-1.5 pt-1">
+        {usable && <>
+          <Button size="sm" variant={selecting ? "secondary" : "ghost"} className="h-6 px-2 text-xs"
+            aria-pressed={selecting} onClick={() => setSelecting(!selecting)}>{t("writing.select_text")}</Button>
+          <Button size="sm" variant="ghost" className="h-6 px-2 text-xs text-primary" onClick={onReplace}>{t("writing.replace")}</Button>
+        </>}
         {canContinue ? (
           <Button variant="ghost" size="sm" className="h-6 px-2 text-xs" data-testid="zaizao-continue" onClick={onContinue}>{t("zaizao.continue_this")}</Button>
         ) : null}

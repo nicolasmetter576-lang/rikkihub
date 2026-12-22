@@ -1,3 +1,6 @@
+import { useSettingsRead } from "@overlay/hooks/use-settings-read";
+import { useSettingsDraft, queueSetting } from "@overlay/hooks/use-settings-draft";
+import { SettingsReadStatus } from "@overlay/components/settings/settings-ui";
 import { ModelField } from "@overlay/components/settings/model-field";
 import { chatChoice } from "~/lib/cli-models";
 import * as React from "react";
@@ -12,6 +15,7 @@ import { Input } from "~/components/ui/input";
 import { Switch } from "~/components/ui/switch";
 import { Textarea } from "~/components/ui/textarea";
 import { extractErrorMessage } from "~/lib/error";
+import { cn } from "~/lib/utils";
 import { useSettingsStore } from "~/stores";
 import { SettingsField, SettingsPageHeader, SettingsSegmented, SettingsSelectField } from "@overlay/components/settings/settings-ui";
 import {
@@ -32,16 +36,8 @@ import {
 export default function SettingsZaizaoPage() {
   const { t } = useTranslation("settings");
   const settings = useSettingsStore(s => s.settings);
-  const [config, setConfig] = React.useState<ZaizaoConfig | null>(null);
-  const [promptDrafts, setPromptDrafts] = React.useState<Partial<Record<ZaizaoType, string>>>({});
-
-  React.useEffect(() => {
-    let mounted = true;
-    fetchZaizaoConfig()
-      .then(value => { if (mounted) setConfig(value); })
-      .catch(error => toast.error(extractErrorMessage(error, t("common.save_failed"))));
-    return () => { mounted = false; };
-  }, [t]);
+  const { config, setConfig, error, retry } = useSettingsRead("zaizao", fetchZaizaoConfig);
+  const [promptDrafts, setPromptDrafts] = useSettingsDraft<Partial<Record<ZaizaoType, string>>>("zaizao-prompts", {});
 
   // Recent requirements also change from the editor (each sent round): follow the live settings.
   const liveRecent = settings?.zaizao?.recentRequirements;
@@ -51,17 +47,17 @@ export default function SettingsZaizaoPage() {
 
   const apply = React.useCallback(
     (patch: ZaizaoConfigPatch) =>
-      updateZaizaoConfig(patch)
+      queueSetting("zaizao", () => updateZaizaoConfig(patch))
         .then(next => { setConfig(next); return true; })
         .catch(error => { toast.error(extractErrorMessage(error, t("common.save_failed"))); return false; }),
-    [t],
+    [t, setConfig],
   );
 
   if (!config) {
     return (
       <div className="space-y-6">
         <SettingsPageHeader title={t("zaizao.title")} />
-        <p className="text-sm text-muted-foreground">{t("common.loading")}</p>
+        <SettingsReadStatus error={error} retry={retry} />
       </div>
     );
   }
@@ -69,6 +65,7 @@ export default function SettingsZaizaoPage() {
   return (
     <div className="space-y-6">
       <SettingsPageHeader title={t("zaizao.title")} description={t("zaizao.description")} />
+      <SettingsReadStatus error={error} retry={retry} stale />
 
       <section className="space-y-3 rounded-xl border p-3">
         <h2 className="text-base font-semibold">{t("zaizao.model_section")}</h2>
@@ -80,7 +77,7 @@ export default function SettingsZaizaoPage() {
             onValueChange={value => void apply({ reasoningLevel: value as ZaizaoConfig["reasoningLevel"] })}
             options={ZAIZAO_REASONING_LEVELS.map(level => ({ value: level, label: t(`reasoning.${level}`) }))}
           />
-          <div className="grid gap-3 sm:grid-cols-3">
+          <div className="grid gap-x-6 gap-y-3 lg:grid-cols-2 xl:grid-cols-3">
             <NumberField label={t("zaizao.temperature")} value={config.temperature} min={0} max={2} step={0.1} testId="zaizao-temperature"
               valid={value => value >= 0 && value <= 2} onCommit={temperature => apply({ temperature })} />
             <NumberField label={t("zaizao.top_p")} value={config.topP} min={0} max={1} step={0.05} testId="zaizao-top-p"
@@ -99,10 +96,10 @@ export default function SettingsZaizaoPage() {
         <h2 className="text-base font-semibold">{t("zaizao.context_section")}</h2>
         <div className="flex items-center justify-between gap-4">
           <div>
-            <p className="text-sm">{t("zaizao.include_after")}</p>
+            <label htmlFor="zaizao-after" className="cursor-pointer text-sm">{t("zaizao.include_after")}</label>
             <p className="text-xs text-muted-foreground">{t("zaizao.include_after_hint")}</p>
           </div>
-          <Switch checked={config.includeAfter} data-testid="zaizao-include-after-default"
+          <Switch id="zaizao-after" aria-label={t("zaizao.include_after")} checked={config.includeAfter} data-testid="zaizao-include-after-default"
             onCheckedChange={includeAfter => void apply({ includeAfter })} />
         </div>
       </section>
@@ -132,12 +129,12 @@ export default function SettingsZaizaoPage() {
               <div className="flex justify-end gap-2">
                 {config.prompts[type] ? (
                   <Button variant="ghost" size="sm" onClick={() => void apply({ prompts: { [type]: null } }).then(ok => {
-                    if (ok) setPromptDrafts(drafts => ({ ...drafts, [type]: undefined }));
+                    if (ok) setPromptDrafts(drafts => drafts[type] === promptDrafts[type] ? { ...drafts, [type]: undefined } : drafts);
                   })}>{t("zaizao.reset_prompt")}</Button>
                 ) : null}
                 <Button size="sm" disabled={!dirty} data-testid={`zaizao-prompt-save-${type}`}
                   onClick={() => void apply({ prompts: { [type]: value } }).then(ok => {
-                    if (ok) setPromptDrafts(drafts => ({ ...drafts, [type]: undefined }));
+                    if (ok) setPromptDrafts(drafts => drafts[type] === promptDrafts[type] ? { ...drafts, [type]: undefined } : drafts);
                   })}>{t("common.save")}</Button>
               </div>
             </SettingsField>
@@ -189,20 +186,30 @@ function NumberField({ label, value, min, max, step, valid, onCommit, testId }: 
   onCommit: (value: number | null) => Promise<boolean>;
   testId: string;
 }) {
-  const [text, setText] = React.useState(value === null ? "" : String(value));
-  React.useEffect(() => { setText(value === null ? "" : String(value)); }, [value]);
+  const { t } = useTranslation("settings");
+  const [draft, setText] = useSettingsDraft<string | undefined>(testId, undefined);
+  const text = draft ?? (value === null ? "" : String(value));
   const parsed = text.trim() === "" ? null : Number(text);
   const invalid = parsed !== null && (!Number.isFinite(parsed) || !valid(parsed));
+  const errorId = React.useId();
   const commit = () => {
-    if (invalid || parsed === value) return;
-    void onCommit(parsed);
+    if (invalid || draft === undefined) return;
+    if (parsed === value) setText(undefined);
+    else void onCommit(parsed).then(ok => {
+      if (ok) setText(current => current === draft ? undefined : current);
+    });
   };
   return (
-    <SettingsField label={label}>
-      <Input type="number" inputMode="decimal" value={text} min={min} max={max} step={step} aria-invalid={invalid}
-        className={invalid ? "border-destructive" : undefined} data-testid={testId}
-        onChange={event => setText(event.target.value)} onBlur={commit}
-        onKeyDown={event => { if (event.key === "Enter") commit(); }} />
-    </SettingsField>
+    <div className="flex flex-col gap-1">
+      <label className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5">
+        <span className="min-w-0 flex-[1_1_9rem] text-sm font-medium">{label}</span>
+        <Input inputMode="decimal" value={text} min={min} max={max} step={step} aria-invalid={invalid}
+          aria-describedby={invalid ? errorId : undefined}
+          className={cn("h-8 w-24 shrink-0 text-right tabular-nums", invalid && "border-destructive")} data-testid={testId}
+          onChange={event => setText(event.target.value)} onBlur={commit}
+          onKeyDown={event => { if (event.key === "Enter" && !event.nativeEvent.isComposing) event.currentTarget.blur(); }} />
+      </label>
+      {invalid && <p id={errorId} role="alert" className="text-xs text-destructive">{t("common.invalid_range", { label })}</p>}
+    </div>
   );
 }

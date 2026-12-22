@@ -151,7 +151,9 @@
     "mode_badge": {
       "freehand": "Freehand"
     },
-    "mode_title": "Mode"
+    "mode_title": "Mode",
+    "delete_for": "Delete workspace {{name}}",
+    "load_failed": "Could not load workspaces."
   },
   "remote": {
     "card_title": "Direct PC connection (SSH)",
@@ -218,7 +220,12 @@
     "validation_secret": "Enter a password or import a private key.",
     "validation_path": "Enter a remote directory path.",
     "trusted_badge": "Fingerprint pinned",
-    "shell_approval_hint": "Command and subagent tools require approval by default in direct PC mode."
+    "shell_approval_hint": "Command and subagent tools require approval by default in direct PC mode.",
+    "previous": "Back",
+    "changed": "Settings changed. Test again to verify this configuration.",
+    "browse_failed": "Could not open {{path}}",
+    "browse_loading": "Opening {{path}}",
+    "stay_here": "Stay in current folder"
   },
   "local_transfer": {
     "convert_btn": "Convert to local",
@@ -282,7 +289,14 @@
     "reason_local_changed": "changed on the phone after the preview",
     "reason_remote_changed": "changed on the PC after the preview",
     "reason_locked": "locked by a final-draft lock, not synced",
-    "local_files_notice": "While bound you see the PC folder; the files on the phone are not uploaded and are still there after you unlink."
+    "local_files_notice": "While bound you see the PC folder; the files on the phone are not uploaded and are still there after you unlink.",
+    "stop_requested": "Requesting stop…",
+    "stop_sent": "Stop requested. Waiting for confirmation.",
+    "stop_unknown": "Could not confirm the stop request. The task may still be running.",
+    "retry_stop": "Request stop again",
+    "configure_sync": "Set up LAN sync",
+    "review_issues": "View all conflicts and failures",
+    "stop_confirmed": "Stopped"
   },
   "status": {
     "DISABLED": "Files ready · No Linux",
@@ -405,7 +419,8 @@
     "first_message_snapshot_depth_value_one": "{{count}} level",
     "first_message_snapshot_depth_value_other": "{{count}} levels",
     "settings": "Settings",
-    "retired_files": "Book tools were retired. Your files remain in this workspace."
+    "retired_files": "Book tools were retired. Your files remain in this workspace.",
+    "load_failed": "Could not load this workspace."
   },
   "files": {
     "upload_folder": "Import folder",
@@ -532,7 +547,11 @@
       "no_space": "not enough storage space",
       "name_taken": "the name was just taken, try again",
       "failed": "failed"
-    }
+    },
+    "created_kept": "Created {{name}}. Your previous draft is still open.",
+    "more_for": "More actions for {{name}}",
+    "save_close": "Save and close",
+    "target_changed": "The folder or file changed. Check the current list and select it again."
   },
   "selection": {
     "select_all": "Select all",
@@ -543,7 +562,10 @@
     "too_many": "Max {{max}} items per batch",
     "select_entry": "Select {{name}}",
     "move": "Move",
-    "copy": "Copy"
+    "copy": "Copy",
+    "batch": "Select batch",
+    "path_long": "{{count}} paths are too long. Show files",
+    "exclude_long": "Exclude these items"
   },
   "markdown_preview": {
     "title": "Markdown view",
@@ -558,9 +580,11 @@
     "title": "Terminal",
     "connecting": "Connecting to the workspace terminal…",
     "not_ready": "This workspace has no rootfs yet; install it to use the terminal.",
-    "disconnected": "Terminal disconnected",
-    "reconnect": "Reconnect",
-    "connect_failed": "Failed to connect terminal"
+    "disconnected": "Terminal connection lost",
+    "reconnect": "Open new terminal",
+    "connect_failed": "Failed to connect terminal",
+    "exited": "Shell exited",
+    "output": "Previous terminal output · {{index}}"
   },
   "chat_panel": {
     "title": "Workspace files",
@@ -625,7 +649,8 @@
     "badge_disabled": "Disabled",
     "browse_files": "Files",
     "files_title": "Device · {{alias}}",
-    "files_inactive_hint": "\"{{alias}}\" is not active. Enable and activate it to read/write files."
+    "files_inactive_hint": "\"{{alias}}\" is not active. Enable and activate it to read/write files.",
+    "mounts_failed": "Unable to load device folders."
   },
   "dispatch": {
     "enabled": "Allow specialist delegation",
@@ -847,10 +872,10 @@
     "unsaved": "Unsaved changes",
     "saving": "Saving…",
     "saved": "Saved",
-    "conflict": "Conflict: the file was changed or deleted elsewhere. Your draft is retained. Discard and reopen to read the latest version; no automatic overwrite or retry.",
-    "unknown": "Save result unknown. Your draft is retained and automatic saving has stopped. Check the file separately; discard and reopen before editing again.",
+    "conflict": "File changed or deleted elsewhere. Your draft is intact.",
+    "unknown": "Save unconfirmed. Draft kept and autosave paused.",
     "error": "Save rejected. Your draft is retained; automatic saving has stopped.",
-    "missingRevision": "Read-only: the server did not return a valid file revision. Update the server and reopen; unsafe legacy saving is disabled.",
+    "missingRevision": "Version unavailable. Read-only.",
     "leave_title": "Unsaved changes",
     "leave_desc": "Save, discard your draft, or cancel to continue editing. Failed or unconfirmed saves do not close the editor.",
     "discard": "Discard draft",
@@ -858,7 +883,13 @@
     "not_text": "This file contains non-text data and cannot be edited as text.",
     "atomic_unsupported": "This device volume cannot safely replace the file atomically. The original file and your draft are retained.",
     "too_large": "The file exceeds the text editing limit.",
-    "permission_denied": "File access was denied. Check permission and reopen."
+    "permission_denied": "File access was denied. Check permission and reopen.",
+    "copy_draft": "Copy draft",
+    "save_copy": "Save a copy",
+    "compare": "View current file",
+    "draft": "Your draft",
+    "skipped_refresh": "Kept your draft of {{names}} without reloading it.",
+    "merge": "Compare both versions and edit your draft. Saving the merge replaces the version shown here."
   },
   "extract": {
     "menu": "Extract",
@@ -918,7 +949,8 @@
     "cancelled": "Cancelled",
     "empty": "No translation received. Try again.",
     "interrupted": "The translation is incomplete. Try again.",
-    "markup_changed": "Markdown formatting or links changed. Copy the preview or retry before applying."
+    "markup_changed": "Markdown formatting or links changed. Copy the preview or retry before applying.",
+    "partial": "Partial translation"
   },
   "tuiqiao": {
     "title": "Refine",
@@ -1083,7 +1115,8 @@
     "stats_selection": "Selected {{selChars}} / {{chars}} chars · {{selWords}} / {{words}} words",
     "auto_pair": "Auto-close pairs",
     "auto_pair_hint": "Typing an opening symbol such as ( “ 《 adds its closer and marks the gap with a fill box; Enter inside the box jumps past the closer.",
-    "auto_pair_failed": "\"Auto-close pairs\" was not saved"
+    "auto_pair_failed": "\"Auto-close pairs\" was not saved",
+    "select_text": "Select text"
   },
   "codemode": {
     "title": "Script orchestration (Codemode)",
@@ -1172,8 +1205,8 @@
     "conflicts": "Conflict copies",
     "conflicts_count": "{{count}} files",
     "no_conflicts": "No conflicts",
-    "conflict_keep_original": "Keep original",
-    "conflict_use_copy": "Use this copy",
+    "conflict_keep_original": "Keep original and delete copy",
+    "conflict_use_copy": "Replace current file with this version",
     "ignore_rules": "Ignore rules (.stignore)",
     "ignore_rules_desc": "Syncthing patterns; this file itself is not synced",
     "ignore_rules_placeholder": "One pattern per line, // for comments, ! to negate, e.g.:\nnode_modules\n*.tmp",
@@ -1192,6 +1225,26 @@
     "cancel": "Cancel",
     "close": "Close",
     "loading": "Loading…",
-    "action_failed": "Action failed"
+    "action_failed": "Action failed",
+    "unavailable": "Unable to load at the moment.",
+    "unconfirmed": "Could not confirm the changes.",
+    "saved_earlier": "The submitted version was saved. Your newer changes are still in the draft.",
+    "read_current": "Read again",
+    "new_rules": "No rules file yet. Saving will create it.",
+    "merge_rules": "The current file is shown here. Merge the lines you want to keep into the draft below.",
+    "save_merged": "Save merged draft",
+    "previous": "View rules before saving",
+    "file_empty": "Empty file",
+    "file_missing": "File missing",
+    "spare": "Saved copy",
+    "keep_both": "Keep both",
+    "kept_copy": "Kept {{path}}",
+    "changed": "The file changed. Reload to compare the latest versions.",
+    "undo": "Undo",
+    "current": "Current file",
+    "compare": "Compare versions",
+    "resolved": "Conflict resolved",
+    "legacy_rules": "No file version is available. Saving will recheck and keep a copy of the previous rules, but cannot prevent a concurrent edit.",
+    "legacy_save": "Recheck and save without a version"
   }
 }

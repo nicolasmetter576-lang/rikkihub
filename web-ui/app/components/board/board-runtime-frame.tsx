@@ -44,6 +44,7 @@ export interface BoardRuntimeFrameProps {
   pendingMapEdit?: BoardMapEditTarget | null;
   onMapEditHandled?: () => void;
   onMapEditorChange?: (editor: { back: () => void } | null) => void;
+  onEscape?: () => void;
   pendingPanelId?: string | null;
   onPanelIdHandled?: () => void;
   onMessage?: (message: BoardBridgeMessage) => void;
@@ -118,6 +119,7 @@ function BoardRuntimeSession({
   pendingMapEdit = null,
   onMapEditHandled,
   onMapEditorChange,
+  onEscape,
   pendingPanelId = null,
   onPanelIdHandled,
   onMessage,
@@ -218,19 +220,22 @@ function BoardRuntimeSession({
   React.useEffect(() => {
     if (!editorOpen) return;
     const back = () => postCommand({ op: "handleMapEditorBack" });
-    const onEscape = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || event.defaultPrevented) return;
-      event.preventDefault();
-      event.stopImmediatePropagation();
-      back();
-    };
     onMapEditorChange?.({ back });
-    window.addEventListener("keydown", onEscape, true);
-    return () => {
-      onMapEditorChange?.(null);
-      window.removeEventListener("keydown", onEscape, true);
-    };
+    return () => onMapEditorChange?.(null);
   }, [editorOpen, onMapEditorChange, postCommand]);
+
+  // Key events stay inside the runtime document. Its map editor handles Escape first.
+  React.useEffect(() => {
+    if (!booted || authLocked || !onEscape) return;
+    const frame = iframeRef.current!.contentWindow!;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented || event.isComposing) return;
+      event.preventDefault();
+      onEscape();
+    };
+    frame.addEventListener("keydown", onKeyDown);
+    return () => frame.removeEventListener("keydown", onKeyDown);
+  }, [booted, authLocked, onEscape]);
 
   const receiveMessage = React.useEffectEvent(
     async (message: BoardBridgeMessage, stale: boolean) => {

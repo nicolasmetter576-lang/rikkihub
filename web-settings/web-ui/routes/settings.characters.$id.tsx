@@ -9,6 +9,7 @@ import { toast } from "sonner";
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
 import { Checkbox } from "~/components/ui/checkbox";
+import { Textarea } from "~/components/ui/textarea";
 import {
   Dialog,
   DialogContent,
@@ -19,17 +20,20 @@ import {
 } from "~/components/ui/dialog";
 import { cn } from "~/lib/utils";
 import { extractErrorMessage } from "~/lib/error";
+import { ApiError } from "~/services/api";
 import { useSettingsStore } from "~/stores";
-import { reportSettingsError, SettingsSelectField } from "@overlay/components/settings/settings-ui";
+import { reportSettingsError, SettingsReadStatus, SettingsSelectField } from "@overlay/components/settings/settings-ui";
 import { CommitInput, CommitInt, CommitTextarea } from "@overlay/components/settings/commit-fields";
 import { CharacterAvatar } from "@overlay/components/tavern/character-avatar";
 import { FieldLabel, Hint, SwitchField } from "@overlay/components/tavern/tavern-ui";
+import { queueSetting, useSettingsDraft } from "@overlay/hooks/use-settings-draft";
 import {
   characterExportHref,
   characterQueryKey,
   charactersApi,
   charactersQueryKey,
   checkAvatarFile,
+  publishCharacter,
   startDownload,
   tagsToText,
   textToTags,
@@ -42,16 +46,23 @@ const ROLES: readonly DepthPromptRole[] = ["system", "user", "assistant"];
 /** One character: every card field, the world books tied to it, the card's own regex scripts, export and chat. */
 /** A fixed fallback: a fresh `[]` in the selector makes the store hook re-render forever while settings are still loading. */
 const NO_BOOKS: never[] = [];
+type Edit = { patch: CharacterPatch & { tags?: string[] }; failed?: boolean };
 
 export default function SettingsCharacterDetailPage() {
-  const { t } = useTranslation("tavern");
   const { id = "" } = useParams();
+  return <CharacterPage key={id} id={id} />;
+}
+
+function CharacterPage({ id }: { id: string }) {
+  const { t } = useTranslation("tavern");
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const lorebooks = useSettingsStore((state) => state.settings?.lorebooks) ?? NO_BOOKS;
   const [deleteOpen, setDeleteOpen] = React.useState(false);
   const [starting, setStarting] = React.useState(false);
   const avatarInput = React.useRef<HTMLInputElement>(null);
+  const [greetingDraft, setGreetingDraft] = useSettingsDraft<string[] | undefined>(`character:${id}:greetings`, undefined);
+  const [edits, setEdits] = useSettingsDraft<Record<string, Edit>>(`character:${id}`, {});
 
   const query = useQuery({
     queryKey: characterQueryKey(id),
@@ -59,63 +70,102 @@ export default function SettingsCharacterDetailPage() {
     enabled: id !== "",
     retry: false,
   });
-  const detail = query.data;
-
-  const publish = (next: CharacterDetail) => {
-    queryClient.setQueryData(characterQueryKey(next.id), next);
-    void queryClient.invalidateQueries({ queryKey: charactersQueryKey, exact: false });
-  };
-
   /** Each edit names only what it changes, so an edit from the app to another field is not overwritten. */
   const run = async (action: () => Promise<CharacterDetail>) => {
     try {
-      publish(await action());
+      publishCharacter(queryClient, await action());
     } catch (error) {
       reportSettingsError(error, t("common.saveFailed"));
-      void query.refetch();
     }
   };
-  const save = (patch: CharacterPatch) => run(() => charactersApi.patch(id, patch));
 
-  if (query.isError || (!query.isLoading && !detail)) {
+  // A greeting edit replaces the array. Depth edits share the queue but send only the changed subfield.
+  const save = (patch: Edit["patch"]) => {
+    const field = Object.keys(patch)[0];
+    const key = patch.depth_prompt ? `depth_prompt.${Object.keys(patch.depth_prompt)[0]}` : field;
+    const edit = { patch };
+    setEdits((current) => ({ ...current, [key]: edit }));
+    void queueSetting(`character:${id}:${field}`, () => charactersApi.patch(id, patch)).then(
+      (saved) => {
+        publishCharacter(queryClient, saved);
+        setEdits((current) => {
+          if (current[key] !== edit) return current;
+          const next = { ...current };
+          delete next[key];
+          return next;
+        });
+      },
+      (error: unknown) => {
+        setEdits((current) => current[key] === edit ? { ...current, [key]: { patch, failed: true } } : current);
+        reportSettingsError(error, t("common.saveFailed"));
+      },
+    );
+  };
+
+  const detail = query.data;
+  const missing = query.error instanceof ApiError && query.error.code === 404;
+  const readStatus = missing ? (
+    <div role="alert" className="flex items-center gap-2 text-sm text-muted-foreground">
+      {t("characters.notFound")}
+      <Button variant="outline" size="sm" onClick={() => void query.refetch()}>{t("common.retry")}</Button>
+    </div>
+  ) : <SettingsReadStatus error={query.error} retry={query.refetch} stale={!!detail} />;
+  if (!detail) {
     return (
       <div className="space-y-4">
         <BackLink />
-        <p className="text-sm text-muted-foreground">{t("characters.notFound")}</p>
+        {readStatus}
       </div>
     );
   }
-  if (!detail) return null;
 
-  const fields = detail.fields;
-  const textField = (key: CharacterTextField, label: string, rows: number, hint?: string) => (
-    <div className="flex flex-col gap-1.5">
+  const fields = { ...detail.fields, fav: detail.fav, tags: detail.tags };
+  const failed = Object.values(edits).filter((edit) => edit.failed);
+  for (const { patch } of Object.values(edits)) {
+    if (patch.depth_prompt) fields.depth_prompt = { ...fields.depth_prompt, ...patch.depth_prompt };
+    else Object.assign(fields, patch);
+  }
+  const { fav: favorite, tags } = fields;
+  const textField = (key: CharacterTextField, label: string, rows: number) => (
+    <label className="flex flex-col gap-1.5">
       <FieldLabel>{label}</FieldLabel>
       <CommitTextarea
         rows={rows}
         value={fields[key]}
         onCommit={(value) => void save({ [key]: value })}
       />
-      {hint ? <Hint>{hint}</Hint> : null}
-    </div>
+    </label>
   );
   const lineField = (key: CharacterTextField, label: string) => (
-    <div className="flex flex-col gap-1.5">
+    <label className="flex flex-col gap-1.5">
       <FieldLabel>{label}</FieldLabel>
       <CommitInput value={fields[key]} onCommit={(value) => void save({ [key]: value })} />
-    </div>
+    </label>
   );
 
   const attached = new Set([...(detail.embeddedBookId ? [detail.embeddedBookId] : []), ...detail.extraBookIds]);
   const availableBooks = lorebooks.filter((book) => !attached.has(book.id));
-  const greetings = fields.alternate_greetings;
+  const greetings = greetingDraft ?? fields.alternate_greetings;
+  const saveGreetings = (next: string[]) => {
+    save({ alternate_greetings: next });
+    setGreetingDraft(undefined);
+  };
   const depth = fields.depth_prompt;
 
   return (
-    <div className="space-y-6">
+    <div className="max-w-3xl space-y-3">
       <BackLink />
+      {readStatus}
+      {failed.length > 0 && (
+        <div role="alert" className="flex flex-wrap items-center gap-2 text-sm">
+          {t("common.unsaved")}
+          <Button type="button" size="sm" variant="outline" onClick={() => failed.forEach(({ patch }) => save(patch))}>
+            {t("common.retry")}
+          </Button>
+        </div>
+      )}
 
-      <div className="flex flex-wrap items-start gap-4">
+      <div className="flex items-center gap-3">
         <input
           ref={avatarInput}
           type="file"
@@ -140,79 +190,82 @@ export default function SettingsCharacterDetailPage() {
           className="rounded-full transition hover:opacity-80"
           onClick={() => avatarInput.current?.click()}
         >
-          <CharacterAvatar name={detail.name} avatarUrl={detail.avatarUrl} className="size-24" />
+          <CharacterAvatar name={detail.name} avatarUrl={detail.avatarUrl} className="size-16 sm:size-20" />
         </button>
-        <div className="min-w-0 flex-1 space-y-2">
-          <h2 className="truncate text-lg font-semibold">{detail.name || t("characters.fieldName")}</h2>
+        <div className="min-w-0 flex-1 space-y-1 [overflow-wrap:anywhere]">
+          <h1 className="text-lg font-semibold">{fields.name || t("characters.fieldName")}</h1>
           {detail.sourceName ? (
             <p className="text-xs text-muted-foreground">{t("characters.source", { name: detail.sourceName })}</p>
           ) : null}
           {detail.assetCount > 0 ? (
             <p className="text-xs text-muted-foreground">{t("characters.assets", { count: detail.assetCount })}</p>
           ) : null}
-          <div className="flex flex-wrap gap-2">
-            <Button
-              type="button"
-              disabled={starting}
-              onClick={async () => {
-                setStarting(true);
-                try {
-                  const chat = await charactersApi.startChat(id);
-                  void navigate(`/c/${chat.conversationId}`);
-                } catch (error) {
-                  toast.error(extractErrorMessage(error, t("characters.startFailed")));
-                } finally {
-                  setStarting(false);
-                }
-              }}
-            >
-              <MessageSquare className="size-4" />
-              {t("characters.startChat")}
-            </Button>
-            <Button
-              type="button"
-              variant="outline"
-              aria-pressed={detail.fav}
-              onClick={() => void save({ fav: !detail.fav })}
-            >
-              <Star className={cn("size-4", detail.fav ? "fill-primary text-primary" : undefined)} />
-              {detail.fav ? t("characters.unfavorite") : t("characters.favorite")}
-            </Button>
-            <Button type="button" variant="destructive" onClick={() => setDeleteOpen(true)}>
-              <Trash2 className="size-4" />
-              {t("characters.delete")}
-            </Button>
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="text-xs text-muted-foreground">{t("characters.export")}</span>
-            {(
-              [
-                ["png", "characters.exportPng"],
-                ["json", "characters.exportJson"],
-                ["charx", "characters.exportCharx"],
-              ] as Array<[CharacterExportFormat, string]>
-            ).map(([format, key]) => (
-              <Button
-                key={format}
-                type="button"
-                size="sm"
-                variant="outline"
-                onClick={() => startDownload(characterExportHref(id, format), t)}
-              >
-                <Download className="size-3.5" />
-                {t(key)}
-              </Button>
-            ))}
-          </div>
         </div>
       </div>
+      <div className="flex flex-wrap items-center gap-1.5">
+        <Button
+          type="button"
+          size="sm"
+          disabled={starting}
+          onClick={async () => {
+            setStarting(true);
+            try {
+              const chat = await charactersApi.startChat(id);
+              void navigate(`/c/${chat.conversationId}`);
+            } catch (error) {
+              toast.error(extractErrorMessage(error, t("characters.startFailed")));
+            } finally {
+              setStarting(false);
+            }
+          }}
+        >
+          <MessageSquare className="size-4" />
+          {t("characters.startChat")}
+        </Button>
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          aria-pressed={favorite}
+          onClick={() => save({ fav: !favorite })}
+        >
+          <Star className={cn("size-4", favorite ? "fill-primary text-primary" : undefined)} />
+          {favorite ? t("characters.unfavorite") : t("characters.favorite")}
+        </Button>
+        <Button type="button" size="icon-sm" variant="ghost" className="ml-auto text-destructive hover:text-destructive"
+          title={t("characters.delete")} aria-label={`${t("characters.delete")} ${detail.name}`} onClick={() => setDeleteOpen(true)}>
+          <Trash2 className="size-4" />
+        </Button>
+      </div>
+      <div className="flex flex-wrap items-center gap-1" role="group" aria-label={t("characters.export")}>
+        <span className="mr-1 text-xs text-muted-foreground">{t("characters.export")}</span>
+        {(
+          [
+            ["png", "characters.exportPng"],
+            ["json", "characters.exportJson"],
+            ["charx", "characters.exportCharx"],
+          ] as Array<[CharacterExportFormat, string]>
+        ).map(([format, key]) => (
+          <Button
+            key={format}
+            type="button"
+            size="sm"
+            variant="ghost"
+            aria-label={`${t("characters.export")} ${t(key)}`}
+            onClick={() => startDownload(characterExportHref(id, format), t)}
+          >
+            <Download className="size-3.5" />
+            {format.toUpperCase()}
+          </Button>
+        ))}
+      </div>
 
-      <div className="grid max-w-3xl gap-5">
+      <div className="grid gap-4">
         {lineField("name", t("characters.fieldName"))}
-        <div className="flex flex-col gap-1.5">
+        <label className="flex flex-col gap-1.5">
           <FieldLabel>{t("characters.fieldTags")}</FieldLabel>
-          <CommitInput value={tagsToText(detail.tags)} onCommit={(value) => void save({ tags: textToTags(value) })} />
-        </div>
+          <CommitInput value={tagsToText(tags)} onCommit={(value) => save({ tags: textToTags(value) })} />
+        </label>
         {textField("description", t("characters.fieldDescription"), 6)}
         {textField("personality", t("characters.fieldPersonality"), 3)}
         {textField("scenario", t("characters.fieldScenario"), 3)}
@@ -222,20 +275,26 @@ export default function SettingsCharacterDetailPage() {
           <FieldLabel>{t("characters.fieldAlternateGreetings")}</FieldLabel>
           {greetings.map((greeting, index) => (
             <div key={index} className="flex items-start gap-2">
-              <CommitTextarea
+              <Textarea
                 rows={3}
+                aria-label={t("characters.greeting", { index: index + 1 })}
                 className="flex-1"
                 value={greeting}
-                onCommit={(value) =>
-                  void save({ alternate_greetings: greetings.map((item, at) => (at === index ? value : item)) })
-                }
+                onChange={(event) => {
+                  const value = event.target.value;
+                  setGreetingDraft(greetings.map((item, at) => at === index ? value : item));
+                }}
+                onBlur={() => {
+                  if (greetingDraft) saveGreetings(greetingDraft);
+                }}
               />
               <Button
                 type="button"
                 size="icon-sm"
                 variant="ghost"
-                aria-label={t("characters.removeGreeting")}
-                onClick={() => void save({ alternate_greetings: greetings.filter((_, at) => at !== index) })}
+                aria-label={t("characters.removeGreeting", { index: index + 1 })}
+                className="text-destructive hover:text-destructive"
+                onClick={() => saveGreetings(greetings.filter((_, at) => at !== index))}
               >
                 <X className="size-4" />
               </Button>
@@ -246,7 +305,7 @@ export default function SettingsCharacterDetailPage() {
               type="button"
               size="sm"
               variant="outline"
-              onClick={() => void save({ alternate_greetings: [...greetings, ""] })}
+              onClick={() => saveGreetings([...greetings, ""])}
             >
               <Plus className="size-3.5" />
               {t("characters.fieldAddGreeting")}
@@ -264,23 +323,24 @@ export default function SettingsCharacterDetailPage() {
           <FieldLabel>{t("characters.fieldDepthPrompt")}</FieldLabel>
           <CommitTextarea
             rows={3}
+            aria-label={t("characters.fieldDepthPrompt")}
             value={depth.prompt}
-            onCommit={(value) => void save({ depth_prompt: { ...depth, prompt: value } })}
+            onCommit={(prompt) => save({ depth_prompt: { prompt } })}
           />
-          <div className="grid gap-3 sm:grid-cols-2">
-            <div className="flex flex-col gap-1.5">
+          <div className="grid grid-cols-[6rem_minmax(0,1fr)] gap-3">
+            <label className="flex flex-col gap-1.5">
               <FieldLabel>{t("characters.fieldDepth")}</FieldLabel>
               <CommitInt
                 value={depth.depth}
                 min={0}
                 max={10000}
-                onCommit={(value) => void save({ depth_prompt: { ...depth, depth: value } })}
+                onCommit={(value) => save({ depth_prompt: { depth: value } })}
               />
-            </div>
+            </label>
             <SettingsSelectField
               label={t("characters.fieldDepthRole")}
               value={depth.role}
-              onValueChange={(value) => void save({ depth_prompt: { ...depth, role: value as DepthPromptRole } })}
+              onValueChange={(value) => save({ depth_prompt: { role: value as DepthPromptRole } })}
               options={ROLES.map((role) => ({
                 value: role,
                 label: t(`characters.role${role[0].toUpperCase()}${role.slice(1)}`),
@@ -306,7 +366,7 @@ export default function SettingsCharacterDetailPage() {
                     type="button"
                     size="icon-sm"
                     variant="ghost"
-                    aria-label={t("characters.bookRemove")}
+                    aria-label={`${t("characters.bookRemove")} ${book.name}`}
                     title={t("characters.bookRemove")}
                     onClick={() =>
                       void run(() =>
@@ -379,6 +439,8 @@ export default function SettingsCharacterDetailPage() {
         onConfirm={async (deleteBook) => {
           try {
             await charactersApi.remove(id, deleteBook);
+            setEdits({});
+            setGreetingDraft(undefined);
             queryClient.removeQueries({ queryKey: characterQueryKey(id) });
             void queryClient.invalidateQueries({ queryKey: charactersQueryKey });
             void navigate("/settings/characters");

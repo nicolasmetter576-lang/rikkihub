@@ -158,7 +158,8 @@ export function ExtensionPickerButton({
 
   const canUse = Boolean(settings && currentAssistant && !disabled);
   const { error, setError, popoverProps } = usePickerPopover(canUse);
-  const { skills = [], selected: selectedSkillNames, toggle } = useAssistantSkills(currentAssistant);
+  const { list: skillList, selected: selectedSkillNames, toggle } = useAssistantSkills(currentAssistant);
+  const skills = skillList.data ?? [];
 
   const modeInjections = React.useMemo(
     () => getLibraryItems(settings?.promptLibrary),
@@ -373,6 +374,7 @@ export function ExtensionPickerButton({
             <AppearanceIcon slot="tool/box" fallback={PackageIcon}
               className="size-4 motion-safe:transition-transform motion-safe:group-active/extensions:scale-90" />
           )}
+          <span className="hidden text-xs @3xl/composer:inline">{t("injection.title")}</span>
           {selectedCount > 0 ? (
             <span className="rounded-full bg-primary/10 px-1.5 py-0.5 text-[10px] text-primary">
               {selectedCount}
@@ -427,6 +429,13 @@ export function ExtensionPickerButton({
           </div>
 
           <div ref={tabContent} className="max-h-64 overflow-y-auto">
+            {currentTab === "skills" && skillList.isLoading && <p role="status" className="p-2 text-xs">
+              {t("common:conversation_favorites.loading")}
+            </p>}
+            {currentTab === "skills" && skillList.isError && <div role="alert" className="p-2 text-xs">
+              {t("injection.skills_load_failed")}
+              <Button size="xs" variant="ghost" onClick={() => void skillList.refetch()}>{t("common:workbench.retry")}</Button>
+            </div>}
             {currentTab === "skills" ? (
               skills.length > 0 ? (
                 <div className="space-y-2">
@@ -461,7 +470,7 @@ export function ExtensionPickerButton({
                     );
                   })}
                 </div>
-              ) : (
+              ) : !skillList.isSuccess ? null : (
                 <ExtensionEmptyState
                   message={t("injection.empty_skills")}
                   to={EXTENSION_MANAGE_LINKS.skills}

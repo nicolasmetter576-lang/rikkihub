@@ -96,22 +96,23 @@ function LibraryEntryCard({ entry, onDelete }: { entry: PromptEntry; onDelete: (
   );
   const title = value.name?.trim() ? value.name : t("library.unnamed");
   return (
-    <div className="rounded-xl border" data-library-entry={value.identifier}>
+    <div role="group" aria-label={title} className="rounded-xl border" data-library-entry={value.identifier}>
       <div className="flex items-center gap-2 px-4 py-3">
-        <button type="button" className="min-w-0 flex-1 text-left" onClick={() => setExpanded((open) => !open)}>
+        <button type="button" aria-expanded={expanded} className="min-w-0 flex-1 text-left" onClick={() => setExpanded((open) => !open)}>
           <p className="truncate font-medium">{title}</p>
           <p className="truncate text-xs text-muted-foreground">{librarySummary(value, t)}</p>
         </button>
         <Switch
           checked={libraryEnabled(value)}
-          aria-label={title}
+          aria-label={`${t("common.enabled")} ${title}`}
           onCheckedChange={(enabled) => change((current) => withLibraryMeta(current, { enabled }))}
         />
         <Button
           type="button"
           size="icon-sm"
           variant="ghost"
-          aria-label={t(expanded ? "layout.collapse" : "layout.expand")}
+          aria-expanded={expanded}
+          aria-label={`${t(expanded ? "layout.collapse" : "layout.expand")} ${title}`}
           onClick={() => setExpanded((open) => !open)}
         >
           {expanded ? <ChevronUp className="size-4" /> : <ChevronDown className="size-4" />}
@@ -121,7 +122,8 @@ function LibraryEntryCard({ entry, onDelete }: { entry: PromptEntry; onDelete: (
         <div className="flex flex-col gap-3 px-4 pb-4">
           <PromptEntryFields entry={value} scope="library" onChange={change} />
           <div>
-            <Button type="button" size="sm" variant="ghost" onClick={onDelete}>
+            <Button type="button" size="sm" variant="ghost" aria-label={`${t("layout.delete")} ${title}`}
+              className="text-destructive hover:text-destructive" onClick={onDelete}>
               <Trash2 className="size-4" />
               {t("layout.delete")}
             </Button>

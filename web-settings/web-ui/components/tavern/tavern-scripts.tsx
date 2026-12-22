@@ -492,6 +492,7 @@ export function ScriptManager({
               <div>{draft.row?.entry.name || t("scripts.paste")}</div>
               <textarea
                 autoFocus
+                aria-label={draft.row?.entry.name || t("scripts.paste")}
                 className="max-h-[46dvh] w-full rounded-md border p-2 font-mono text-sm"
                 rows={15}
                 value={draft.code}
@@ -800,6 +801,7 @@ export function ScriptManager({
                   {!!rows.length && (
                     <input
                       type="search"
+                      aria-label={t("scripts.search")}
                       className="rounded-md border p-2 text-sm"
                       placeholder={t("scripts.search")}
                       value={query}
@@ -896,7 +898,7 @@ export function ScriptManager({
                             </span>
                           )}
                           {!picking && (!known || entry.type !== "folder") && (
-                            <Button size="sm" variant="ghost" onClick={() => openEditor(row)}>
+                            <Button size="sm" variant="ghost" aria-label={`${t("scripts.edit")} ${entryLabel}`} onClick={() => openEditor(row)}>
                               {t("scripts.edit")}
                             </Button>
                           )}

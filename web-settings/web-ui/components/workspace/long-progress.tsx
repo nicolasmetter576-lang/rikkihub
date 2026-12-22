@@ -1,3 +1,4 @@
+import { formatEpochMillis } from "@overlay/lib/storage-utils";
 import * as React from "react";
 import { useTranslation } from "react-i18next";
 import { useQuery } from "@tanstack/react-query";
@@ -41,7 +42,7 @@ interface Checkpoint { taskId: string; stage: string; completed: number; total: 
 export function Checkpoints({ kind, onResume }: {
   kind: string; onResume: (id: string) => void;
 }) {
-  const { t } = useTranslation("cli");
+  const { t, i18n } = useTranslation("cli");
   const { data, refetch } = useQuery({
     queryKey: [cliPath, "tasks"],
     queryFn: () => api.get<Checkpoint[]>(cliPath + "/tasks"),
@@ -53,7 +54,7 @@ export function Checkpoints({ kind, onResume }: {
     <summary className="cursor-pointer">{t("saved")}</summary>
     <p className="py-1">{t("sameSource")}</p>
     {tasks.map(task => <div className="flex flex-wrap items-center gap-2" key={task.taskId}>
-      <span>{new Date(task.updatedAt).toLocaleString()}</span>
+      <span>{formatEpochMillis(task.updatedAt, i18n.language)}</span>
       <button type="button" className="py-1 text-primary" onClick={() => onResume(task.taskId)}>
         {t("checkpoint", { current: task.completed, total: task.total })}</button>
       <button type="button" onClick={() => { discardTask(task.taskId)?.then(() => refetch()); }}>{t("discard")}</button>

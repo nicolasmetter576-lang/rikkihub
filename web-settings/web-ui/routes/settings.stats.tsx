@@ -1,3 +1,4 @@
+import { formatEpochMillis } from "@overlay/lib/storage-utils";
 import * as React from "react";
 
 import { ChevronDown, ChevronRight, RefreshCw, Trash2 } from "lucide-react";
@@ -7,7 +8,7 @@ import { Button } from "~/components/ui/button";
 import { Spinner } from "~/components/ui/spinner";
 import { cn } from "~/lib/utils";
 import { useSettingsStore } from "~/stores";
-import { ConfirmDeleteDialog, SettingsPageHeader, reportSettingsError } from "@overlay/components/settings/settings-ui";
+import { ConfirmDeleteDialog, SettingsPageHeader, SettingsReadStatus, reportSettingsError } from "@overlay/components/settings/settings-ui";
 import {
   USAGE_RANGES,
   cacheHitRate,
@@ -34,8 +35,10 @@ const MIN_DROP_FOR_ESTIMATE = 0.05;
 export default function StatsPage() {
   const { t } = useTranslation("settings");
   const [range, setRange] = React.useState<UsageRange>("D30");
+  const [trendPinned, setTrendPinned] = React.useState<string>();
   const [data, setData] = React.useState<StatsResponse | null>(null);
   const [loading, setLoading] = React.useState(true);
+  const [readError, setReadError] = React.useState<unknown>();
   const pending = React.useRef<AbortController | null>(null);
   const providers = useSettingsStore((state) => state.settings?.providers);
 
@@ -47,14 +50,14 @@ export default function StatsPage() {
       setLoading(true);
       try {
         const result = await statsApi.get(next, controller.signal, refreshQuota);
-        if (!controller.signal.aborted) setData(result);
+        if (!controller.signal.aborted) { setData(result); setReadError(undefined); }
       } catch (error) {
-        if (!controller.signal.aborted) reportSettingsError(error, t("stats.load_failed"));
+        if (!controller.signal.aborted) setReadError(error);
       } finally {
         if (!controller.signal.aborted) setLoading(false);
       }
     },
-    [t],
+    [],
   );
 
   React.useEffect(() => {
@@ -120,14 +123,15 @@ export default function StatsPage() {
         ))}
       </div>
 
-      {!report ? (
+      {readError ? <SettingsReadStatus error={readError} retry={() => void load(range)} stale={!!report} /> : null}
+      {!report ? loading ? (
         <div className="flex justify-center py-12">
           <Spinner />
         </div>
-      ) : (
+      ) : null : (
         <>
           <SummaryCard report={report} />
-          <TrendCard report={report} />
+          <TrendCard report={report} pinned={trendPinned} onPin={setTrendPinned} />
           {report.providers.length > 0 ? <ProvidersCard report={report} onDelete={setDeletion} /> : null}
           {report.models.length > 0 ? <ModelsCard report={report} onDelete={setDeletion} /> : null}
           {report.sources.length > 0 ? <SourcesCard report={report} /> : null}
@@ -244,13 +248,117 @@ function OverviewCell({ label, value }: { label: string; value: string }) {
   );
 }
 
-function TrendCard({ report }: { report: UsageStatsReport }) {
+const DAY_BUCKET_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+const MONTH_BUCKET_RE = /^(\d{4})-(\d{2})$/;
+
+function parseBucketSpan(bucket: string): [number, number] | null {
+  const day = DAY_BUCKET_RE.exec(bucket);
+  if (day) {
+    const year = Number(day[1]);
+    const month = Number(day[2]);
+    const date = Number(day[3]);
+    const ms = Date.UTC(year, month - 1, date);
+    const check = new Date(ms);
+    if (check.getUTCFullYear() !== year || check.getUTCMonth() !== month - 1 || check.getUTCDate() !== date) {
+      return null;
+    }
+    return [ms, ms];
+  }
+  const monthMatch = MONTH_BUCKET_RE.exec(bucket);
+  if (monthMatch) {
+    const year = Number(monthMatch[1]);
+    const month = Number(monthMatch[2]);
+    if (month < 1 || month > 12) return null;
+    return [Date.UTC(year, month - 1, 1), Date.UTC(year, month, 0)];
+  }
+  return null;
+}
+
+export function resolveActiveDate(dates: readonly string[], pinned?: string): string | undefined {
+  if (dates.length === 0) return undefined;
+  if (!pinned) return dates[dates.length - 1];
+  if (dates.includes(pinned)) return pinned;
+
+  const target = parseBucketSpan(pinned);
+  if (!target) return dates[dates.length - 1];
+
+  let bestDate: string | undefined;
+  let bestDistance = Infinity;
+  let bestEnd = -Infinity;
+  for (const date of dates) {
+    const span = parseBucketSpan(date);
+    if (!span) continue;
+    const distance =
+      target[1] < span[0] ? span[0] - target[1] :
+      span[1] < target[0] ? target[0] - span[1] :
+      0;
+    if (distance < bestDistance || (distance === bestDistance && span[1] > bestEnd)) {
+      bestDistance = distance;
+      bestEnd = span[1];
+      bestDate = date;
+    }
+  }
+  return bestDate ?? dates[dates.length - 1];
+}
+
+function useDateSelection(
+  dates: string[],
+  columns: number,
+  controlled?: { pinned?: string; onPin: (date: string) => void },
+) {
+  const [localPinned, setLocalPinned] = React.useState<string>();
+  const rangeKey = `${dates.length}:${dates[0] ?? ""}:${dates[dates.length - 1] ?? ""}`;
+  const [preview, setPreview] = React.useState<{ key: string; date: string }>();
+  const pinned = controlled ? controlled.pinned : localPinned;
+  const setPinned = controlled ? controlled.onPin : setLocalPinned;
+  const active = resolveActiveDate(dates, pinned);
+  const activePreview = preview && preview.key === rangeKey && dates.includes(preview.date) ? preview.date : undefined;
+  const selected = activePreview ?? active;
+  const buttons = React.useRef(new Map<string, HTMLButtonElement>());
+  const props = (date: string) => ({
+    ref: (button: HTMLButtonElement | null) => {
+      if (button) buttons.current.set(date, button);
+      else buttons.current.delete(date);
+    },
+    tabIndex: date === active ? 0 : -1,
+    "aria-pressed": date === active,
+    onClick: () => { setPreview(undefined); setPinned(date); },
+    onPointerEnter: (event: React.PointerEvent) => { if (event.pointerType === "mouse") setPreview({ key: rangeKey, date }); },
+    onPointerLeave: () => setPreview((current) => (current?.date === date ? undefined : current)),
+    onKeyDown: (event: React.KeyboardEvent) => {
+      const index = dates.indexOf(date);
+      if (index < 0) return;
+      const targets: Record<string, number> = {
+        ArrowLeft: index - columns, ArrowRight: index + columns,
+        ArrowUp: index - 1, ArrowDown: index + 1,
+        Home: 0, End: dates.length - 1,
+      };
+      const next = targets[event.key];
+      if (next === undefined) return;
+      event.preventDefault();
+      const target = dates[Math.min(dates.length - 1, Math.max(0, next))];
+      setPreview(undefined);
+      setPinned(target);
+      buttons.current.get(target)?.focus();
+    },
+  });
+  return { selected, props };
+}
+
+function TrendCard({
+  report,
+  pinned,
+  onPin,
+}: {
+  report: UsageStatsReport;
+  pinned?: string;
+  onPin: (date: string) => void;
+}) {
   const { t } = useTranslation("settings");
   const buckets = report.trend;
-  const [selected, setSelected] = React.useState(buckets.length - 1);
-  React.useEffect(() => setSelected(buckets.length - 1), [buckets]);
+  const { selected, props } = useDateSelection(buckets.map((item) => item.bucket), 1, { pinned, onPin });
   const max = Math.max(0, ...buckets.map((b) => b.amount.totalTokens));
-  const current = buckets[selected];
+  const current = buckets.find(item => item.bucket === selected);
   return (
     <Section title={t("stats.trend")}>
       {max === 0 ? (
@@ -258,7 +366,7 @@ function TrendCard({ report }: { report: UsageStatsReport }) {
       ) : (
         <>
           {current ? (
-            <div className="flex items-baseline justify-between gap-2 text-sm">
+            <div role="status" className="flex items-baseline justify-between gap-2 text-sm">
               <span className="text-muted-foreground">{current.bucket}</span>
               <span className="font-medium tabular-nums">
                 {formatTokens(current.amount.totalTokens)}
@@ -268,7 +376,7 @@ function TrendCard({ report }: { report: UsageStatsReport }) {
             </div>
           ) : null}
           <div className="flex h-32 items-end gap-px" data-testid="stats-trend">
-            {buckets.map((bucket, index) => {
+            {buckets.map(bucket => {
               const value = bucket.amount.totalTokens;
               const height = value > 0 ? Math.max(2, (value / max) * 100) : 0;
               return (
@@ -276,12 +384,12 @@ function TrendCard({ report }: { report: UsageStatsReport }) {
                   key={bucket.bucket}
                   type="button"
                   title={`${bucket.bucket}: ${formatTokens(value)}`}
-                  onClick={() => setSelected(index)}
-                  onMouseEnter={() => setSelected(index)}
+                  aria-label={`${bucket.bucket} · ${formatTokens(value)}`}
+                  {...props(bucket.bucket)}
                   className="flex h-full min-w-0 flex-1 items-end rounded-sm bg-muted"
                 >
                   <span
-                    className={cn("block w-full rounded-sm", index === selected ? "bg-primary" : "bg-primary/40")}
+                    className={cn("block w-full rounded-sm", bucket.bucket === selected ? "bg-primary" : "bg-primary/40")}
                     style={{ height: `${height}%` }}
                   />
                 </button>
@@ -388,10 +496,10 @@ function quotaTitle(quota: QuotaEstimate, t: (key: string, options?: Record<stri
 }
 
 function QuotaBlock({ quota }: { quota: QuotaEstimate }) {
-  const { t } = useTranslation("settings");
+  const { t, i18n } = useTranslation("settings");
   const meta = [t("stats.quota_remaining", { percent: formatPercent(quota.remaining) })];
   if (quota.stale) meta.push(t("stats.quota_stale"));
-  if (quota.resetAt) meta.push(t("stats.quota_reset", { time: new Date(quota.resetAt).toLocaleString() }));
+  if (quota.resetAt) meta.push(t("stats.quota_reset", { time: formatEpochMillis(quota.resetAt, i18n.language) }));
   if (quota.accounts > 1) meta.push(t("stats.quota_accounts", { count: quota.accounts }));
 
   const full: string[] = [];
@@ -516,6 +624,7 @@ function SourcesCard({ report }: { report: UsageStatsReport }) {
 function HeatmapCard({ requestsPerDay }: { requestsPerDay: Record<string, number> }) {
   const { t } = useTranslation("settings");
   const weeks = React.useMemo(() => buildHeatmapWeeks(new Date()), []);
+  const { selected, props } = useDateSelection(weeks.flat().filter(day => !day.future).map(day => day.key), 7);
   const counts = Object.values(requestsPerDay).filter((c) => c > 0).sort((a, b) => a - b);
   const q = (p: number, fallback: number) => counts[Math.floor(counts.length * p)] ?? fallback;
   const [q1, q2, q3] = [q(0.25, 1), q(0.5, 2), q(0.75, 3)];
@@ -526,7 +635,10 @@ function HeatmapCard({ requestsPerDay }: { requestsPerDay: Record<string, number
   }, []);
   return (
     <Section title={t("stats.heatmap")}>
-      <div ref={scrollRef} className="overflow-x-auto">
+      {selected && <div role="status" className="text-sm tabular-nums">
+        {selected} · {t("stats.requests_count", { count: formatCount(requestsPerDay[selected] ?? 0) })}
+      </div>}
+      <div ref={scrollRef} tabIndex={-1} className="overflow-x-auto py-1">
         <div className="flex gap-[2px]">
           {weeks.map((week, wi) => (
             <div key={wi} className="flex flex-col gap-[2px]">
@@ -534,11 +646,16 @@ function HeatmapCard({ requestsPerDay }: { requestsPerDay: Record<string, number
                 const count = day.future ? 0 : (requestsPerDay[day.key] ?? 0);
                 const lv = day.future ? -1 : level(count);
                 return (
-                  <div
+                  <button
+                    type="button"
                     key={day.key}
+                    disabled={day.future}
+                    aria-label={day.future ? undefined : `${day.key} · ${t("stats.requests_count", { count: formatCount(count) })}`}
+                    {...(day.future ? {} : props(day.key))}
                     title={day.future ? undefined : `${day.key}: ${count}`}
                     className={cn(
                       "size-[11px] rounded-[2px]",
+                      day.key === selected && "ring-1 ring-foreground",
                       lv < 0 && "bg-muted/30",
                       lv === 0 && "bg-muted",
                       lv === 1 && "bg-primary/25",

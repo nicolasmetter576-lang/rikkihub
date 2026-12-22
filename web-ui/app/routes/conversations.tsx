@@ -5,6 +5,7 @@ import { saveModelSlot } from "~/components/input/cli-catalog";
 import { diceResultsOfParts } from "@overlay/lib/dice";
 import { requestWorkspaceEditorLeave } from "@overlay/components/workspace/use-workspace-editor-session";
 import * as React from "react";
+import { createPortal } from "react-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { workspaceApi, workspaceQueryKeys } from "@overlay/lib/workspace";
 
@@ -29,13 +30,11 @@ import { copyTextToClipboard } from "~/lib/clipboard";
 
 import {
   ConversationQuickJump,
-  MAX_QUICK_JUMP_ITEMS,
   getConversationMessageAnchorId,
   scrollToConversationMessage,
   scrollToMatch,
 } from "~/components/conversation-quick-jump";
 import { ConversationQueuePanel } from "~/components/conversation-queue-panel";
-import { PreviousDrafts } from "~/components/previous-drafts";
 import {
   AgySpecialistPreview, CompanionDraftProvider, CompanionFrame, CompanionReports, CompanionRevisionLabel, CompanionToggle,
 } from "~/components/companion-panel";
@@ -55,7 +54,7 @@ import {
 } from "~/components/extended/conversation";
 import { ChatInput } from "~/components/input/chat-input";
 import { CliPicker } from "~/components/cli-picker";
-import { CompressDialog, CompressReviewDialog, compressErrorKey, formatCompressResultMeta } from "~/components/compress-dialog";
+import { CompressDialog, CompressReviewDialog, compressErrorKey, compressionRunKey, formatCompressResultMeta } from "~/components/compress-dialog";
 import { ContextRecordsDialog } from "~/components/context-records-dialog";
 import { ContextUsageDialog } from "~/components/context-usage-dialog";
 import { ContextManager, type ContextTarget } from "~/components/context-manager";
@@ -641,12 +640,13 @@ function useDraftInputController({
 
   const handleAddInputParts = React.useCallback(
     (parts: UIMessagePart[]) => {
-      if (!draftKey || parts.length === 0) return;
+      if (!draftKey || parts.length === 0) return false;
       // A late upload still belongs to its original assistant, unless that draft was discarded.
       const store = useChatInputStore.getState();
-      if (editKey && !store.drafts[editKey]) return;
-      if (!activeId && currentAssistantId && (store.homeDraftKeys[currentAssistantId] ?? `home-${currentAssistantId}`) !== draftKey) return;
+      if (editKey && !store.drafts[editKey]) return false;
+      if (!activeId && currentAssistantId && (store.homeDraftKeys[currentAssistantId] ?? `home-${currentAssistantId}`) !== draftKey) return false;
       addDraftParts(draftKey, parts);
+      return true;
     },
     [activeId, addDraftParts, currentAssistantId, draftKey, editKey],
   );
@@ -1362,15 +1362,18 @@ export function CliSessionBadge({
   );
 }
 
-function ReadingPosition({ id }: { id: string }) {
+function ReadingPosition({ id, branch }: { id: string; branch: string }) {
   const { scrollRef, stopScroll } = useStickToBottomContext();
   React.useLayoutEffect(() => {
     const viewport = scrollRef.current;
     if (!viewport) return;
-    const saved = useChatInputStore.getState().readingPosition;
+    const saved = useChatInputStore.getState().readingPositions[branch];
     const jumping = useChatInputStore.getState().jump?.id === id;
+    if (saved || jumping) stopScroll();
+    let rendered = false;
     const frame = requestAnimationFrame(() => {
-      if (jumping || saved?.conversationId !== id) return;
+      rendered = true;
+      if (jumping || !saved) return;
       const anchor = document.getElementById(saved.anchorId);
       if (anchor && viewport.contains(anchor)) {
         stopScroll();
@@ -1379,23 +1382,26 @@ function ReadingPosition({ id }: { id: string }) {
     });
     return () => {
       cancelAnimationFrame(frame);
+      if (!rendered) return;
       const top = viewport.getBoundingClientRect().top;
       const atEnd = viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop < 4;
       const anchor = !atEnd && Array.from(viewport.querySelectorAll('[id^="message-anchor-"]'))
         .find(element => element.getBoundingClientRect().bottom > top);
-      useChatInputStore.setState({
-        readingPosition: anchor
-          ? { conversationId: id, anchorId: anchor.id, offset: anchor.getBoundingClientRect().top - top }
-          : null,
+      useChatInputStore.setState(state => {
+        const readingPositions = { ...state.readingPositions };
+        if (anchor) readingPositions[branch] = { anchorId: anchor.id, offset: anchor.getBoundingClientRect().top - top };
+        else delete readingPositions[branch];
+        return { readingPositions };
       });
     };
-  }, [id, scrollRef, stopScroll]);
+  }, [id, branch, scrollRef, stopScroll]);
   return null;
 }
 
 const ConversationTimeline = React.memo(
   ({
     activeId,
+    readingKey,
     isHomeRoute,
     detailLoading,
     detailError,
@@ -1426,6 +1432,7 @@ const ConversationTimeline = React.memo(
     ambientBackground,
   }: {
     activeId: string | null;
+    readingKey?: string;
     isHomeRoute: boolean;
     detailLoading: boolean;
     detailError: string | null;
@@ -1467,7 +1474,7 @@ const ConversationTimeline = React.memo(
     const { t } = useTranslation("page");
     const visible = Boolean(activeId) && !detailLoading && !detailError;
     const results = useConfigurationResults(activeId);
-    const canQuickJump = visible && selectedNodeMessages.length > 1 && selectedNodeMessages.length <= MAX_QUICK_JUMP_ITEMS;
+    const canQuickJump = visible && selectedNodeMessages.length > 1;
     const assistant = React.useMemo(() => {
       if (!settings || !conversationAssistantId) return null;
       return settings.assistants.find((item) => item.id === conversationAssistantId) ?? null;
@@ -1514,7 +1521,7 @@ const ConversationTimeline = React.memo(
 
     return (
       <ReadingSurface scene="chat" className="flex min-h-0 flex-1 flex-col" ambient={ambientBackground}>
-      <Conversation className="relative z-10 flex-1 min-h-0">
+      <Conversation key={readingKey ?? activeId} className="relative z-10 flex-1 min-h-0">
         <ConversationContent
           className={cn("mx-auto w-full max-w-3xl gap-4 px-4 py-6", contentClassName)}
         >
@@ -1608,7 +1615,7 @@ const ConversationTimeline = React.memo(
           )}
         </ConversationContent>
 
-        {visible && activeId && <ReadingPosition id={activeId} />}
+        {visible && activeId && readingKey && <ReadingPosition id={activeId} branch={readingKey} />}
         {visible && refine && <RefineAnchor key={refine.messageId} messageId={getConversationMessageAnchorId(refine.messageId)}
           version={selectedNodeMessages.find(({ message }) => message.id === refine.messageId)?.message} />}
         {canQuickJump ? (
@@ -2169,20 +2176,42 @@ function ConversationsPageInner() {
 
   // Background compression: banners while running / after a failure seen on this page.
   const compressRunning = compressState?.status === "running";
-  const [compressDialogOpen, setCompressDialogOpen] = React.useState(false);
-  const [contextRecordsOpen, setContextRecordsOpen] = React.useState(false);
-  const [contextUsageOpen, setContextUsageOpen] = React.useState(false);
-  const [contextTarget, setContextTarget] = React.useState<ContextTarget | null>(null);
+  const [compressDialogFor, setCompressDialogFor] = React.useState<string | null>(null);
+  const compressOperation = compressState && compressionRunKey(compressState);
+  const [contextRecordsFor, setContextRecordsFor] = React.useState<string | null>(null);
+  const [contextUsageFor, setContextUsageFor] = React.useState<string | null>(null);
+  const [contextTargetState, setContextTargetState] = React.useState<{
+    conversationId: string;
+    target: ContextTarget;
+  } | null>(null);
+  const contextTarget =
+    activeId && contextTargetState?.conversationId === activeId ? contextTargetState.target : null;
+  const setContextTarget = React.useCallback(
+    (next: ContextTarget | null) =>
+      setContextTargetState(next && activeId ? { conversationId: activeId, target: next } : null),
+    [activeId],
+  );
+  const setContextRecordsOpen = React.useCallback(
+    (open: boolean) => setContextRecordsFor(open ? activeId : null),
+    [activeId],
+  );
+  const setContextUsageOpen = React.useCallback(
+    (open: boolean) => setContextUsageFor(open ? activeId : null),
+    [activeId],
+  );
   const contextAvailable = !isCliSession || cliAgent === "builtin:agy";
   const canCompress = detail && !isCliSession && detail.messages.length >= 2 && !compressRunning;
   const canCompact = cliAgent === "builtin:agy" && cliSnapshot?.compactSupported && !compressRunning;
-  const inspectReply = React.useCallback((anchor: string) => setContextTarget({ tab: "records", anchor }), []);
+  const inspectReply = React.useCallback(
+    (anchor: string) => setContextTarget({ tab: "records", anchor }),
+    [setContextTarget],
+  );
 
   function openContextCompression() {
-    setContextTarget(null);
     if (isCliSession) {
+      setContextTarget(null);
       void compactCli(false).catch(error => toast.error(extractErrorMessage(error, t("conversations.cli.control_failed"))));
-    } else setCompressDialogOpen(true);
+    } else setCompressDialogFor(activeId);
   }
   const [clearConfirmOpen, setClearConfirmOpen] = React.useState(false);
   const [clearingContext, setClearingContext] = React.useState(false);
@@ -2210,10 +2239,10 @@ function ConversationsPageInner() {
   } | null>(null);
   const [staleActionBusy, setStaleActionBusy] = React.useState(false);
   const [compressFailure, setCompressFailure] = React.useState<CompressStateDto | null>(null);
-  const [cancellingCompress, setCancellingCompress] = React.useState(false);
+  const [cancellingCompress, setCancellingCompress] = React.useState<string | null>(null);
   const [sizeWarningDismissedFor, setSizeWarningDismissedFor] = React.useState<string | null>(null);
   const lastCompressRef = React.useRef<CompressStateDto | null>(null);
-  const [reviewOpen, setReviewOpen] = React.useState(false);
+  const [reviewFor, setReviewFor] = React.useState<string | null>(null);
 
   React.useEffect(() => {
     const previous = lastCompressRef.current;
@@ -2226,20 +2255,15 @@ function ConversationsPageInner() {
       setCompressFailure(null);
       return;
     }
+    const sameRun = previous && compressionRunKey(previous) === compressOperation;
     if (compressState.status === "awaiting_review") {
       // Opens once for a run started here; otherwise the banner offers it.
-      if (previous?.status === "running" && previous.conversationId === compressState.conversationId &&
-          previous.startedAt === compressState.startedAt && compressState.origin === "web") setReviewOpen(true);
+      if (sameRun && previous.status === "running" && compressState.origin === "web") setReviewFor(compressOperation);
       return;
     }
-    setReviewOpen(false);
+    setReviewFor(null);
     // Only a running → finished transition of the same run is news; a replay on reconnect is not.
-    const sameRun =
-      (previous?.status === "running" || previous?.status === "awaiting_review") &&
-      previous.conversationId === compressState.conversationId &&
-      previous.cliOperationId === compressState.cliOperationId &&
-      previous.startedAt === compressState.startedAt;
-    if (!sameRun) {
+    if (!sameRun || (previous.status !== "running" && previous.status !== "awaiting_review")) {
       if (compressState.status === "failed" && compressState.cliOperationId) setCompressFailure(compressState);
       return;
     }
@@ -2256,22 +2280,25 @@ function ConversationsPageInner() {
     } else if (compressState.status === "cancelled") {
       toast.info(t("conversations.compress.cancelled"));
     } else setCompressFailure(compressState);
-  }, [activeId, compressState, navigate, refreshList, setActiveId, t]);
+  }, [activeId, compressState, compressOperation, navigate, refreshList, setActiveId, t]);
 
   const handleCancelCompression = React.useCallback(async () => {
     if (!activeId) return;
-    setCancellingCompress(true);
+    setCancellingCompress(compressOperation);
     try {
       const operation = compressState?.cliOperationId;
       const suffix = operation ? `?operationId=${encodeURIComponent(operation)}` : "";
       await api.delete(`conversations/${activeId}/compress${suffix}`, { retry: 0 });
     } catch (error) {
-      if (!(error instanceof ApiError && error.code === 404)) toast.error(t("conversations.cli.control_failed"));
       // 404: it already finished; the SSE state is authoritative.
+      const current = lastCompressRef.current;
+      if (current && compressionRunKey(current) === compressOperation && !(error instanceof ApiError && error.code === 404)) {
+        toast.error(t("conversations.cli.control_failed"));
+      }
     } finally {
-      setCancellingCompress(false);
+      setCancellingCompress(current => current === compressOperation ? null : current);
     }
-  }, [activeId, compressState?.cliOperationId, t]);
+  }, [activeId, compressState?.cliOperationId, compressOperation, t]);
 
   const sizeInfo = React.useMemo(
     () => conversationSizeInfo(detail?.messages ?? []),
@@ -2351,11 +2378,13 @@ function ConversationsPageInner() {
     setPendingCascadeCheckpoint(null);
     setDiscardDraft(null);
     setPreview(null);
-    setContextTarget(null);
-    setContextUsageOpen(false);
-    setContextRecordsOpen(false);
+    setCompressDialogFor(null);
+    setReviewFor(null);
+    setContextTargetState(null);
+    setContextUsageFor(null);
+    setContextRecordsFor(null);
     setClearConfirmOpen(false);
-    requestWorkspaceEditorLeave(() => setWorkspaceDrawerOpen(false));
+    setWorkspaceDrawerOpen(false);
     clearTranslating();
   }, [activeId, clearTranslating]);
 
@@ -2385,9 +2414,15 @@ function ConversationsPageInner() {
     }
   }, [detail, translatingIds, clearTranslating]);
 
+  const location = useLocation();
+  const assistantSwitch = React.useRef(0);
+  React.useLayoutEffect(() => () => { assistantSwitch.current++; }, [location.key]);
+
   const handleAssistantChange = React.useCallback(
     async (assistantId: string) => {
+      const attempt = ++assistantSwitch.current;
       await api.post<{ status: string }>("settings/assistant", { assistantId });
+      if (attempt !== assistantSwitch.current) return;
       setActiveId(null);
       if (routeId) {
         navigate("/", { replace: true });
@@ -3038,7 +3073,10 @@ function ConversationsPageInner() {
       if (!detail) return;
       const content = convertConversationToMarkdown(detail, includeReasoning);
       const filename = `${detail.title || "conversation"}.md`;
-      downloadMarkdown(content, filename);
+      const snapshot = detail.isGenerating
+        ? i18n.t("input:chat.partial_export", { time: new Date().toLocaleString() }) + "\n\n"
+        : "";
+      downloadMarkdown(snapshot + content, filename);
     },
     [detail],
   );
@@ -3047,7 +3085,10 @@ function ConversationsPageInner() {
   const configuredWorkspaceId = currentAssistant?.workspaceId ?? null;
   const [workspaceId, setEditorWorkspaceId] = React.useState(configuredWorkspaceId);
   React.useEffect(() => {
-    if (configuredWorkspaceId !== workspaceId) requestWorkspaceEditorLeave(() => setEditorWorkspaceId(configuredWorkspaceId));
+    if (configuredWorkspaceId !== workspaceId) requestWorkspaceEditorLeave(() => {
+      setEditorWorkspaceId(configuredWorkspaceId);
+      setWorkspaceHost(null);
+    });
   }, [configuredWorkspaceId, workspaceId]);
 
   // 专注模式：聊天 | 编辑器（居中）| 文件列表。只改面板尺寸、不重挂编辑器；
@@ -3058,6 +3099,19 @@ function ConversationsPageInner() {
   const workspaceSplitRef = React.useRef(workspaceSplit);
   workspaceSplitRef.current = workspaceSplit;
   const workspacePanelElRef = React.useRef<HTMLDivElement | null>(null);
+  // Keep the portal target (and both editor instances) when the surrounding layout changes.
+  const [workspaceHost, setWorkspaceHost] = React.useState<HTMLDivElement | null>(null);
+  const attachWorkspace = React.useCallback((container: HTMLDivElement | null) => {
+    if (!container || !workspaceId) return;
+    const host = workspaceHost ?? document.createElement("div");
+    host.className = "h-full min-h-0";
+    if (host.parentNode !== container) container.replaceChildren(host);
+    if (!workspaceHost) setWorkspaceHost(host);
+  }, [workspaceId, workspaceHost]);
+  const attachDesktopWorkspace = React.useCallback((container: HTMLDivElement | null) => {
+    workspacePanelElRef.current = container;
+    attachWorkspace(container);
+  }, [attachWorkspace]);
   const [focusListEl, setFocusListEl] = React.useState<HTMLDivElement | null>(null);
   const focusActive = focusMode && !isMobile && Boolean(workspaceId);
   const focusRestoreRef = React.useRef<{ layout: Record<string, number>; sidebarOpen: boolean } | null>(null);
@@ -3206,7 +3260,6 @@ function ConversationsPageInner() {
     onOpenPane: handleBoardOpenPane,
   });
 
-  const location = useLocation();
   const openedCli = React.useRef<string | null>(null);
   React.useEffect(() => {
     if (cliAgent && activeId === routeId && location.state?.configureCli === cliAgent && openedCli.current !== location.key) {
@@ -3402,6 +3455,7 @@ function ConversationsPageInner() {
             <ActiveCharacterContext.Provider value={activeCharacter}>
               <ConversationTimeline
                 activeId={activeId}
+                readingKey={mainKey}
                 isHomeRoute={isHomeRoute}
                 detailLoading={detailLoading}
                 detailError={detailError}
@@ -3461,19 +3515,19 @@ function ConversationsPageInner() {
         {activeId && !isNewChat ? (
           <ConversationNotices
             compressState={compressState}
-            compressFailure={compressFailure}
+            compressFailure={compressFailure?.conversationId === activeId ? compressFailure : null}
             generationErrors={generationErrors.filter(e => !retryMessageId || !recoveryErrors.some(cli => cli.id === e.id))}
             sizeInfo={sizeInfo}
             sizeWarningDismissed={sizeWarningDismissedFor === activeId}
             isCliSession={isCliSession}
-            cancelling={cancellingCompress}
+            cancelling={cancellingCompress !== null && cancellingCompress === compressOperation}
             onCancelCompression={() => void handleCancelCompression()}
-            onOpenCompress={() => setCompressDialogOpen(true)}
+            onOpenCompress={() => setCompressDialogFor(activeId)}
             compressSuggestion={compressSuggestion}
             onDismissSuggestion={() => void api.delete(`conversations/${activeId}/compress/suggestion`).catch(() => undefined)}
             onDismissGenerationError={handleDismissGenerationError}
             onCompressAndRetry={handleCompressAndRetry}
-            onOpenReview={() => setReviewOpen(true)}
+            onOpenReview={() => setReviewFor(compressOperation)}
             onDismissFailure={() => setCompressFailure(null)}
             onDismissSizeWarning={() => setSizeWarningDismissedFor(activeId)}
             onNewConversation={handleCreateConversation}
@@ -3497,17 +3551,16 @@ function ConversationsPageInner() {
         </>}
         {activeId ? (
           <ConversationQueuePanel
-            key={activeId}
+            key={`queue/${activeId}`}
             draftKey={mainKey}
             conversationId={activeId}
             queue={queue}
-            queueSize={detail?.queueSize ?? 0}
-            queuePaused={detail?.queuePaused ?? false}
+            queueSize={detail?.id === activeId ? (detail.queueSize ?? 0) : 0}
+            queuePaused={detail?.id === activeId ? (detail.queuePaused ?? false) : false}
             disabled={syncing}
             className="pb-2"
           />
         ) : null}
-        {draftKey && !editingSession && <PreviousDrafts key={draftKey} draftKey={draftKey} />}
         <WorkProgress work={work} composerStop={!!activeId && !!detail?.isGenerating} />
         {!companion.open && <SpecialistMemoryReviews c={companion} />}
         {isNewChat && pendingFirstSend && (
@@ -3583,7 +3636,6 @@ function ConversationsPageInner() {
           onValueChange={handleInputTextChange}
           onAddParts={handleAddInputParts}
           suggestions={editingSession ? EMPTY_SUGGESTIONS : displaySuggestions}
-          onSuggestionClick={handleInputTextChange}
           isEditing={Boolean(editingSession)}
           onCancelEdit={editingSession ? handleCancelEdit : undefined}
           shouldDeleteFileOnRemove={shouldDeleteAttachmentFileOnRemove}
@@ -3613,31 +3665,11 @@ function ConversationsPageInner() {
           }
           adaptiveToolbar={!isMobile}
         />
-        {activeId && !isCliSession ? (
-          <CompressDialog
-            conversationId={activeId}
-            open={compressDialogOpen}
-            onOpenChange={setCompressDialogOpen}
-            contextTokens={contextTokens}
-            contextLength={currentModel?.contextLength ?? null}
-            nodes={detail?.messages ?? []}
-            override={detail?.compression ?? null}
-          />
-        ) : null}
-        {activeId && compressState?.status === "awaiting_review" && compressState.reviewSummary ? (
-          <CompressReviewDialog
-            key={compressState.cliOperationId ?? compressState.startedAt}
-            conversationId={activeId}
-            summary={compressState.reviewSummary}
-            compressState={compressState}
-            open={reviewOpen}
-            onOpenChange={setReviewOpen}
-          />
-        ) : null}
         {activeId && detail?.id === activeId && contextAvailable && contextTarget && (
           <ContextManager
-            key={activeId}
+            key={`context/${activeId}`}
             conversationId={activeId}
+            branch={branch}
             target={contextTarget}
             nodes={detail.messages}
             draft={editingSession || isCliAction ? [] : getCurrentSubmitParts()}
@@ -3650,8 +3682,8 @@ function ConversationsPageInner() {
             close={() => setContextTarget(null)}
             onSend={editingSession || isCliAction ? undefined : token => handleSubmit(true, token)}
             onCompress={canCompress || canCompact ? openContextCompression : undefined}
-            onCheckpoints={() => { setContextTarget(null); setContextRecordsOpen(true); }}
-            onUsage={isCliSession ? undefined : () => { setContextTarget(null); setContextUsageOpen(true); }}
+            onCheckpoints={() => setContextRecordsOpen(true)}
+            onUsage={isCliSession ? undefined : () => setContextUsageOpen(true)}
             onJump={id => {
               if (!selectedNodeMessages.some(({ message }) => message.id === id)) {
                 toast.info(t("context.otherVersion"));
@@ -3662,26 +3694,52 @@ function ConversationsPageInner() {
             }}
           />
         )}
-        {activeId && contextAvailable ? (
-          <ContextRecordsDialog
+        {activeId && !isCliSession ? (
+          <CompressDialog
+            key={`compression/${activeId}`}
+            state={compressState}
             conversationId={activeId}
-            open={contextRecordsOpen}
+            open={compressDialogFor === activeId && detail?.id === activeId}
+            onOpenChange={open => setCompressDialogFor(open ? activeId : null)}
+            contextTokens={contextTokens}
+            contextLength={currentModel?.contextLength ?? null}
+            nodes={detail?.messages ?? []}
+            override={detail?.compression}
+          />
+        ) : null}
+        {activeId && compressState?.status === "awaiting_review" && compressState.reviewSummary ? (
+          <CompressReviewDialog
+            key={`compression-review/${compressOperation}`}
+            conversationId={activeId}
+            summary={compressState.reviewSummary}
+            compressState={compressState}
+            open={reviewFor === compressOperation}
+            onOpenChange={open => setReviewFor(open ? compressOperation : null)}
+          />
+        ) : null}
+        {activeId && contextAvailable && contextRecordsFor === activeId && detail?.id === activeId ? (
+          <ContextRecordsDialog
+            key={`context-records/${activeId}`}
+            conversationId={activeId}
+            open
             onOpenChange={setContextRecordsOpen}
-            refreshKey={detail?.messages.length ?? 0}
-            isBusy={Boolean(detail?.isGenerating) || compressRunning}
+            refreshKey={detail.messages.length}
+            isBusy={Boolean(detail.isGenerating) || compressRunning}
             onJumpToMessage={(_nodeId, messageId) => {
+              setContextTarget(null);
               scrollToConversationMessage(messageId);
             }}
           />
         ) : null}
-        {activeId && !isCliSession ? (
+        {activeId && !isCliSession && contextUsageFor === activeId && detail?.id === activeId ? (
           <ContextUsageDialog
+            key={`context-usage/${activeId}`}
             conversationId={activeId}
-            open={contextUsageOpen}
+            open
             onOpenChange={setContextUsageOpen}
             draftText={inputText}
             draftImageCount={inputAttachments.filter((part) => part.type === "image").length}
-            onOpenCompress={() => setCompressDialogOpen(true)}
+            onOpenCompress={() => setCompressDialogFor(activeId)}
           />
         ) : null}
         <Dialog open={clearConfirmOpen} onOpenChange={setClearConfirmOpen}>
@@ -4243,18 +4301,7 @@ function ConversationsPageInner() {
                   minSize="20%"
                   className="flex min-h-0 flex-col"
                 >
-                  <div ref={workspacePanelElRef} className="h-full min-h-0 overflow-hidden border-l">
-                    <React.Suspense fallback={null}>
-                      <WorkspaceChatPanel
-                        key={workspaceId}
-                        workspaceId={workspaceId}
-                        focus={focusActive}
-                        listContainer={focusListEl}
-                        onFocusChange={setFocusMode}
-                        onSplitChange={setWorkspaceSplit}
-                      />
-                    </React.Suspense>
-                  </div>
+                  <div ref={attachDesktopWorkspace} className="h-full min-h-0 overflow-hidden border-l" />
                 </ResizablePanel>
                 <ResizableHandle
                   withHandle
@@ -4316,21 +4363,31 @@ function ConversationsPageInner() {
           </Drawer>
         ) : null}
 
+        {workspaceId && workspaceHost ? createPortal(
+          <React.Suspense fallback={null}>
+            <WorkspaceChatPanel
+              key={workspaceId}
+              workspaceId={workspaceId}
+              focus={focusActive}
+              compact={isMobile}
+              listContainer={focusListEl}
+              onFocusChange={isMobile ? undefined : setFocusMode}
+              onSplitChange={setWorkspaceSplit}
+            />
+          </React.Suspense>,
+          workspaceHost,
+        ) : null}
         {isMobile && workspaceId ? (
           <Drawer
             open={workspaceDrawerOpen}
-            onOpenChange={open => { if (open) setWorkspaceDrawerOpen(true); else requestWorkspaceEditorLeave(() => setWorkspaceDrawerOpen(false)); }}
+            onOpenChange={setWorkspaceDrawerOpen}
             direction="bottom"
           >
             <DrawerContent className="h-[92svh] max-h-[92svh]">
               <DrawerTitle className="sr-only">
                 {t("conversations.header.open_workspace")}
               </DrawerTitle>
-              <div className="min-h-0 flex-1 overflow-hidden">
-                <React.Suspense fallback={null}>
-                  <WorkspaceChatPanel key={workspaceId} workspaceId={workspaceId} />
-                </React.Suspense>
-              </div>
+              <div ref={attachWorkspace} className="min-h-0 flex-1 overflow-hidden" />
             </DrawerContent>
           </Drawer>
         ) : null}

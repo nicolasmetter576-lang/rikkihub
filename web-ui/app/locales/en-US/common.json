@@ -2,6 +2,26 @@
   "default_assistant": "Default assistant",
   "unnamed_assistant": "Unnamed assistant",
   "unnamed_model": "Unnamed model",
+  "web_navigation": {
+    "close": "Close",
+    "sidebar": "Sidebar",
+    "sidebar_description": "Browse conversations and switch assistants",
+    "skip_to_content": "Skip to main content",
+    "assistant_details": "Assistant details",
+    "provider_details": "Provider details",
+    "character_details": "Character details",
+    "skill_details": "Skill details",
+    "workspace_details": "Workspace details",
+    "settings_loading": "Loading settings…",
+    "settings_interrupted": "Settings sync interrupted. Retrying automatically.",
+    "settings_retrying": "Retrying settings sync…",
+    "retry": "Retry now",
+    "settings_not_found": "This settings page could not be found",
+    "page_not_found": "Page not found",
+    "unexpected_error": "An unexpected error occurred",
+    "try_again": "Try reopening the page or return home.",
+    "back_home": "Back to home"
+  },
   "appearance": {
     "title": "Interface and icons",
     "design": "Interface",
@@ -81,7 +101,7 @@
     "moved_to_folder_none": "Removed from folder",
     "folder_all": "Unfiled",
     "folder_create": "New folder",
-    "folder_actions": "Folder actions",
+    "folder_actions": "Manage folder “{{name}}”",
     "folder_rename": "Rename",
     "folder_delete": "Delete",
     "folder_name_prompt": "Folder name",
@@ -135,6 +155,8 @@
     "manage_assistants": "Manage"
   },
   "conversation_search": {
+    "range": "Showing {{count}} matching messages",
+    "more": "Load more matches",
     "search_conversations": "Search messages",
     "search_failed": "Search failed",
     "input_placeholder": "Search message content...",
@@ -145,13 +167,16 @@
     "scope_current_assistant": "Current assistant",
     "scope_all_assistants": "All assistants",
     "sort_relevance": "Relevance",
-    "sort_newest": "Newest first",
-    "sort_oldest": "Oldest first"
+    "sort_newest": "Recently updated chats",
+    "sort_oldest": "Least recently updated chats"
   },
   "quick_jump": {
     "role_user": "user",
     "role_assistant": "assistant",
     "role_message": "message",
+    "bottom": "Jump to the end of the chat",
+    "range": "Browse messages {{first}} to {{last}}",
+    "navigation": "Navigate messages",
     "jump_to_message": "Jump to message {{index}} ({{role}})",
     "message_title": "Message {{index}} ({{role}})",
     "no_preview": "No preview available"
@@ -173,11 +198,20 @@
   },
   "custom_theme_dialog": {
     "title": "Custom theme CSS",
-    "description": "Only CSS variable declarations are extracted and applied (for example, --primary: ...;), with both Light and Dark variants supported.",
+    "description": "Use :root for light variables and .dark or :root.dark for dark variables. Saving keeps the full source. Reopen this editor to undo the last save.",
     "theme_variables": "Theme variables",
+    "light": "Light variables · {{count}}",
+    "dark": "Dark variables · {{count}}",
+    "unused": "Unused or overridden · {{count}}",
+    "no_variables": "No theme variables found. Saving only the source keeps the current colors.",
+    "save_source": "Save source only",
+    "source_saved": "Source saved. Colors are unchanged.",
+    "reset": "Restore saved source",
+    "undo": "Undo last save",
+    "undone": "Last save undone",
     "theme_placeholder": ":root {\n  --background: ...;\n  --primary: ...;\n}\n\n:root.dark {\n  --background: ...;\n  --primary: ...;\n}",
     "tip": "You can download more themes from",
-    "cancel": "Cancel",
+    "cancel": "Close",
     "save_and_apply": "Save and apply"
   },
   "infinite_scroll": {
@@ -210,10 +244,13 @@
     "remove_failed": "Failed to remove favorite",
     "undo": "Undo",
     "restore_failed": "Undo failed",
-    "truncated": "Showing the latest {{count}} favorites",
+    "range": "Filtering titles and previews of {{count}} loaded favorites",
+    "older": "Load older favorites",
+    "partial": "No match in loaded favorites. Load older favorites to continue.",
     "refresh": "Refresh"
   },
   "character_picker": {
+    "load_failed": "Could not load characters",
     "cli_http_notice": "Characters use ordinary conversations without the workspace CLI."
   }
 }

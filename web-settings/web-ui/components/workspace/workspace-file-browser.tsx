@@ -1,5 +1,5 @@
 import { workspaceEditorErrorKey } from "@overlay/lib/workspace-editor-errors";
-import { useWorkspaceEditorSession } from "@overlay/components/workspace/use-workspace-editor-session";
+import { useEditorDialogViewport, useWorkspaceEditorSession, WorkspaceEditorDialogFooter } from "@overlay/components/workspace/use-workspace-editor-session";
 import * as React from "react";
 
 import {
@@ -32,7 +32,6 @@ import {
 import {
   Dialog,
   DialogContent,
-  DialogFooter,
   DialogHeader,
   DialogTitle,
 } from "~/components/ui/dialog";
@@ -47,7 +46,7 @@ import { copyTextToClipboard } from "~/lib/clipboard";
 import { useWorkspaceDragUpload } from "@overlay/components/workspace/use-workspace-drag-upload";
 import { useWorkspaceFileDialogs } from "@overlay/components/workspace/workspace-file-dialogs";
 import {
-  useWorkspaceFileSelection,
+  useWorkspaceDirectory,
   WorkspaceEntryCheckbox,
   WorkspaceSelectionBar,
 } from "@overlay/components/workspace/workspace-file-selection";
@@ -60,9 +59,7 @@ import {
   workspaceGuestPath,
   joinWorkspacePath,
   parentWorkspacePath,
-  pruneWorkspaceSelection,
   saveBlobAs,
-  sortWorkspaceEntries,
   workspaceApi,
   workspaceFileUrl,
 } from "@overlay/lib/workspace";
@@ -73,6 +70,17 @@ import type {
   WorkspaceStorageArea,
 } from "@overlay/types/workspace";
 
+export function splitWorkspaceDisplayPath(path: string): { prefix: string; leaf: string } {
+  const normalized = path.replace(/^\/+|\/+$/g, "");
+  if (!normalized) return { prefix: "/", leaf: "" };
+  const slash = normalized.lastIndexOf("/");
+  if (slash < 0) return { prefix: "/", leaf: normalized };
+  return {
+    prefix: `/${normalized.slice(0, slash + 1)}`,
+    leaf: normalized.slice(slash + 1),
+  };
+}
+
 export function WorkspaceFileBrowser({
   workspaceId,
   remoteEnabled = false,
@@ -82,6 +90,7 @@ export function WorkspaceFileBrowser({
   isSharedRuntime = false,
   initialFile = null,
   onInitialFileClosed,
+  scrollContainerRef,
 }: {
   workspaceId: string;
   /** 远程直连模式下不显示本机 Linux rootfs 区域 */
@@ -98,6 +107,8 @@ export function WorkspaceFileBrowser({
   initialFile?: string | null;
   /** 关掉 initialFile 的编辑器之后 */
   onInitialFileClosed?: () => void;
+  /** 所属页签的独立滚动容器（切目录时按真实路径隔离并恢复滚动位置） */
+  scrollContainerRef?: React.RefObject<HTMLDivElement | null>;
 }) {
   const { t } = useTranslation("workspace");
   const [area, setArea] = React.useState<WorkspaceStorageArea>("FILES");
@@ -107,17 +118,31 @@ export function WorkspaceFileBrowser({
       setPath("");
     }
   }, [area, remoteEnabled]);
+  const lastDirectory = React.useRef({ FILES: "", LINUX: "" });
   const [path, setPath] = React.useState(() => (initialFile ? parentWorkspacePath(initialFile) : ""));
-  const [entries, setEntries] = React.useState<WorkspaceFileEntry[]>([]);
-  const [loading, setLoading] = React.useState(true);
-  const [reloadNonce, setReloadNonce] = React.useState(0);
+  const dirScrollOffsets = React.useRef(new Map<string, number>());
+  const pendingDirScroll = React.useRef<string | null>(null);
+  const dirScopeKey = `${topologyKey ?? ""}|${linuxTopologyKey ?? ""}|${area}|${path}`;
+  const navigateDirectory = (nextArea: WorkspaceStorageArea, nextPath: string) => {
+    const container = scrollContainerRef?.current;
+    if (container && container.clientHeight > 0) {
+      dirScrollOffsets.current.set(dirScopeKey, container.scrollTop);
+    }
+    pendingDirScroll.current = `${topologyKey ?? ""}|${linuxTopologyKey ?? ""}|${nextArea}|${nextPath}`;
+    if (nextArea !== area) {
+      lastDirectory.current[area] = path;
+      setArea(nextArea);
+    }
+    setPath(nextPath);
+  };
   const [mkdirOpen, setMkdirOpen] = React.useState(false);
   const [creating, setCreating] = React.useState(false);
   const [editor, setEditor] = React.useState<WorkspaceFileContent | null>(null);
   const [staleEditorTopology, setStaleEditorTopology] = React.useState(false);
   const staleEditorTopologyRef = React.useRef(false);
   staleEditorTopologyRef.current = staleEditorTopology;
-  const { session, requestLeave, notice, guard } = useWorkspaceEditorSession((filePath, source, revision) => {
+  const viewport = useEditorDialogViewport(editor !== null);
+  const { session, requestLeave, guard } = useWorkspaceEditorSession((filePath, source, revision) => {
     if (staleEditorTopologyRef.current) {
       return Promise.reject(new Error(t("files.topology_changed_readonly")));
     }
@@ -126,7 +151,8 @@ export function WorkspaceFileBrowser({
   const editorDraft = session.source;
   const setEditorDraft = (value: string) => session.change(value);
   const initialOpened = React.useRef(false);
-  const loadSeqRef = React.useRef(0);
+  const openSeq = React.useRef(0);
+  React.useLayoutEffect(() => () => { ++openSeq.current; }, [workspaceId, area, path, topologyKey, linuxTopologyKey]);
   const prevTopologyKeyRef = React.useRef(topologyKey);
   const prevLinuxTopologyKeyRef = React.useRef(linuxTopologyKey);
   const [saving, setSaving] = React.useState(false);
@@ -135,34 +161,16 @@ export function WorkspaceFileBrowser({
 
   const isLinuxNotReady = area === "LINUX" && !shellReady;
 
-  const load = React.useCallback(async () => {
-    const seq = ++loadSeqRef.current;
-    if (isLinuxNotReady) {
-      setEntries([]);
-      selection.clear();
-      setLoading(false);
-      return;
-    }
-    setLoading(true);
-    try {
-      const result = await workspaceApi.listFiles(workspaceId, area, path);
-      if (loadSeqRef.current !== seq) return;
-      setEntries(result.entries);
-      // 刷新后修剪已不存在的项；批删失败保留等语义由调用方维护
-      selection.setSelected((prev) => pruneWorkspaceSelection(prev, result.entries));
-    } catch (error) {
-      if (loadSeqRef.current !== seq) return;
-      toast.error(t(workspaceEditorErrorKey(error, "files.load_failed")));
-    } finally {
-      if (loadSeqRef.current === seq) setLoading(false);
-    }
-    // selection.setSelected 是稳定引用
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [area, isLinuxNotReady, path, reloadNonce, t, workspaceId]);
+  const { directoryKey, entries: sortedEntries, selection, reload: load, loading, error: directoryError } =
+    useWorkspaceDirectory(workspaceId, area, path, {
+      enabled: !isLinuxNotReady,
+      topology: area === "LINUX" ? linuxTopologyKey : topologyKey,
+    });
 
   React.useEffect(() => {
     if (linuxTopologyKey === undefined || linuxTopologyKey === prevLinuxTopologyKeyRef.current) return;
     prevLinuxTopologyKeyRef.current = linuxTopologyKey;
+    lastDirectory.current.LINUX = "";
     if (editor?.area === "LINUX") {
       if (session.dirty || session.status === "saving") setStaleEditorTopology(true);
       else {
@@ -172,9 +180,7 @@ export function WorkspaceFileBrowser({
     }
     if (area === "LINUX") {
       setPath("");
-      setEntries([]);
       selection.clear();
-      setReloadNonce((n) => n + 1);
     }
     // selection.clear 稳定
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -183,11 +189,10 @@ export function WorkspaceFileBrowser({
   React.useEffect(() => {
     if (topologyKey === undefined || topologyKey === prevTopologyKeyRef.current) return;
     prevTopologyKeyRef.current = topologyKey;
+    lastDirectory.current.FILES = "";
     if (remoteEnabled) setArea("FILES");
     setPath("");
-    setEntries([]);
     selection.clear();
-    setReloadNonce((n) => n + 1);
     setEditor((currentEditor) => {
       if (!currentEditor) {
         setStaleEditorTopology(false);
@@ -219,8 +224,9 @@ export function WorkspaceFileBrowser({
       return;
     }
     try {
+      const seq = ++openSeq.current;
       const content = await workspaceApi.readFile(workspaceId, "FILES", targetPath);
-      if (session.load(content)) {
+      if (seq === openSeq.current && session.load(content)) {
         setStaleEditorTopology(false);
         setEditor(content);
       }
@@ -229,20 +235,17 @@ export function WorkspaceFileBrowser({
     }
   };
 
-  React.useEffect(() => {
-    void load();
-  }, [load]);
-
   const openEntry = async (entry: WorkspaceFileEntry) => {
+    const seq = ++openSeq.current;
     if (entry.isDirectory) {
-      setPath(entry.path);
+      navigateDirectory(area, entry.path);
       return;
     }
     const kind = detectWorkspaceFileKind(entry.name);
     if (kind === "text") {
       try {
         const content = await workspaceApi.readFile(workspaceId, area, entry.path);
-        if (session.load(content)) {
+        if (seq === openSeq.current && session.load(content)) {
           setStaleEditorTopology(false);
           setEditor(content);
         }
@@ -260,10 +263,11 @@ export function WorkspaceFileBrowser({
 
   React.useEffect(() => {
     if (!initialFile) return;
+    const seq = ++openSeq.current;
     void (async () => {
       try {
         const content = await workspaceApi.readFile(workspaceId, "FILES", initialFile);
-        if (session.load(content)) {
+        if (seq === openSeq.current && session.load(content)) {
           initialOpened.current = true;
           setEditor(content);
         }
@@ -280,6 +284,13 @@ export function WorkspaceFileBrowser({
     initialOpened.current = false;
     onInitialFileClosed?.();
   }, [editor, onInitialFileClosed]);
+
+  const closeEditor = () => requestLeave(() => {
+    ++openSeq.current;
+    session.discard();
+    setStaleEditorTopology(false);
+    setEditor(null);
+  });
 
   // 上传对两个区都开放，但未安装 Linux 环境时禁用 LINUX 区拖拽上传
   const { dragActive, uploadRef, dragHandlers, handleFileInputChange } = useWorkspaceDragUpload({
@@ -308,6 +319,8 @@ export function WorkspaceFileBrowser({
     workspaceId,
     area,
     path,
+    directoryKey,
+    entries: sortedEntries,
     reload: load,
     onCreated: (content) => {
       if (session.load(content)) setEditor(content);
@@ -315,17 +328,13 @@ export function WorkspaceFileBrowser({
   });
 
   const busy = batchBusy || batchDeleting || batchMoving;
-  const selection = useWorkspaceFileSelection(`${workspaceId}:${area}:${path}`);
-
-  const sortedEntries = React.useMemo(() => sortWorkspaceEntries(entries), [entries]);
-
   const selectedEntries = React.useMemo(
     () => sortedEntries.filter((entry) => selection.selected.has(entry.path)),
     [selection.selected, sortedEntries],
   );
 
   const handleArchive = React.useCallback(async () => {
-    const paths = [...selection.selected];
+    const paths = selectedEntries.map((entry) => entry.path);
     if (paths.length === 0 || busy) return;
     setBatchBusy(true);
     try {
@@ -338,7 +347,7 @@ export function WorkspaceFileBrowser({
     } finally {
       setBatchBusy(false);
     }
-  }, [area, busy, selection.selected, t, workspaceId]);
+  }, [area, busy, selectedEntries, t, workspaceId]);
 
   const handleBatchDelete = React.useCallback(() => {
     if (busy || selectedEntries.length === 0) return;
@@ -367,10 +376,21 @@ export function WorkspaceFileBrowser({
     }
   };
 
+  const displayPath = React.useMemo(() => splitWorkspaceDisplayPath(path), [path]);
+  const showSelectionBar = !loading && !directoryError && sortedEntries.length > 0;
+
+  React.useLayoutEffect(() => {
+    if (pendingDirScroll.current !== dirScopeKey || loading) return;
+    const container = scrollContainerRef?.current;
+    if (!container || container.clientHeight === 0) return;
+    pendingDirScroll.current = null;
+    container.scrollTop = dirScrollOffsets.current.get(dirScopeKey) ?? 0;
+  }, [dirScopeKey, loading, sortedEntries.length, scrollContainerRef]);
+
   return (
     <div
       className={cn(
-        "relative space-y-4",
+        "@container relative space-y-2",
         dragActive && "rounded-xl border-primary/40 bg-primary/5 ring-2 ring-primary/30",
       )}
       {...dragHandlers}
@@ -385,8 +405,7 @@ export function WorkspaceFileBrowser({
           <SettingsSegmented
             value={area}
             onChange={(next) => {
-              setArea(next);
-              setPath("");
+              navigateDirectory(next, lastDirectory.current[next]);
             }}
             options={[
               { value: "FILES", label: t("files.area_files") },
@@ -394,12 +413,12 @@ export function WorkspaceFileBrowser({
             ]}
           />
         )}
-        <div className="ml-auto flex flex-wrap items-center gap-2">
-          <Button type="button" size="sm" variant="outline" onClick={() => void load()}>
+        <div className="ml-auto flex flex-wrap items-center gap-1 max-sm:[&_button]:size-8 max-sm:[&_button]:p-0">
+          <Button aria-label={t("detail.refresh")} title={t("detail.refresh")} type="button" size="sm" variant="outline" onClick={() => void load()}>
             <RefreshCw className="size-4" />
-            {t("detail.refresh")}
+            <span className="hidden sm:inline">{t("detail.refresh")}</span>
           </Button>
-          <Button
+          <Button aria-label={t("files.new_folder")} title={t("files.new_folder")}
             type="button"
             size="sm"
             variant="outline"
@@ -411,22 +430,22 @@ export function WorkspaceFileBrowser({
             }}
           >
             <FolderPlus className="size-4" />
-            {t("files.new_folder")}
+            <span className="hidden sm:inline">{t("files.new_folder")}</span>
           </Button>
           {area === "FILES" ? (
-            <Button type="button" size="sm" variant="outline" onClick={openCreateFile}>
+            <Button aria-label={t("files.new_file")} title={t("files.new_file")} type="button" size="sm" variant="outline" onClick={openCreateFile}>
               <FilePlus className="size-4" />
-              {t("files.new_file")}
+              <span className="hidden sm:inline">{t("files.new_file")}</span>
             </Button>
           ) : null}
-          <Button
+          <Button aria-label={t("files.upload")} title={t("files.upload")}
             type="button"
             size="sm"
             disabled={isLinuxNotReady}
             onClick={() => uploadRef.current?.click()}
           >
             <Upload className="size-4" />
-            {t("files.upload")}
+            <span className="hidden sm:inline">{t("files.upload")}</span>
           </Button>
           <input
             ref={uploadRef}
@@ -438,34 +457,73 @@ export function WorkspaceFileBrowser({
         </div>
       </div>
 
-      <div className="flex items-center gap-2 text-sm text-muted-foreground">
-        <Button
-          type="button"
-          size="sm"
-          variant="ghost"
-          disabled={!path}
-          onClick={() => setPath(parentWorkspacePath(path))}
-        >
-          <ArrowUp className="size-4" />
-          {t("files.up")}
-        </Button>
-        <span className="truncate font-mono">/{path}</span>
-      </div>
+      <div
+        className="sticky top-0 z-10 border-y bg-background"
+        data-testid="workspace-file-sticky-bar"
+      >
+        <div className="flex min-h-9 items-center gap-1.5 px-1 py-1 text-xs text-muted-foreground sm:text-sm">
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            className="h-7 shrink-0 px-2"
+            disabled={!path}
+            onClick={() => navigateDirectory(area, parentWorkspacePath(path))}
+          >
+            <ArrowUp className="size-3.5" />
+            {t("files.up")}
+          </Button>
+          {!remoteEnabled && area === "LINUX" ? (
+            <span className="max-w-24 shrink-0 truncate rounded bg-muted px-1.5 py-0.5 text-[11px] font-medium text-foreground/80">
+              {t("files.area_linux")}
+            </span>
+          ) : null}
+          <span
+            className="flex min-w-0 flex-1 items-baseline font-mono"
+            title={`/${path}`}
+            data-testid="workspace-current-path"
+          >
+            <span
+              className={
+                displayPath.leaf
+                  ? displayPath.prefix.length > 1
+                    ? "min-w-0 truncate"
+                    : "shrink-0"
+                  : "font-medium text-foreground"
+              }
+            >
+              {displayPath.prefix}
+            </span>
+            {displayPath.leaf ? (
+              <span
+                className={cn(
+                  "truncate font-medium text-foreground",
+                  displayPath.prefix.length > 1 ? "max-w-[65%] shrink-0" : "min-w-0 flex-1",
+                )}
+              >
+                {displayPath.leaf}
+              </span>
+            ) : null}
+          </span>
+        </div>
 
-      {!loading && entries.length > 0 ? (
-        <WorkspaceSelectionBar
-          entries={sortedEntries}
-          selected={selection.selected}
-          busy={loading}
-          pending={busy}
-          onToggleAll={(all) => selection.setAll(sortedEntries, all)}
-          onClear={selection.clear}
-          onArchive={() => void handleArchive()}
-          onDelete={handleBatchDelete}
-          onMove={area === "FILES" ? handleBatchMove : undefined}
-          onCopy={area === "FILES" ? handleBatchCopy : undefined}
-        />
-      ) : null}
+        {showSelectionBar ? (
+          <WorkspaceSelectionBar
+            className="static top-auto z-auto border-b-0"
+            entries={sortedEntries}
+            selected={selection.selected}
+            busy={loading}
+            pending={busy}
+            onToggleAll={(all) => selection.setAll(sortedEntries, all)}
+            onSelectPaths={selection.replace}
+            onClear={selection.clear}
+            onArchive={() => void handleArchive()}
+            onDelete={handleBatchDelete}
+            onMove={area === "FILES" ? handleBatchMove : undefined}
+            onCopy={area === "FILES" ? handleBatchCopy : undefined}
+          />
+        ) : null}
+      </div>
 
       {area === "LINUX" && shellReady && isSharedRuntime ? (
         <div
@@ -483,7 +541,12 @@ export function WorkspaceFileBrowser({
           </p>
         ) : loading ? (
           <p className="px-4 py-10 text-center text-sm text-muted-foreground">{t("list.loading")}</p>
-        ) : entries.length === 0 ? (
+        ) : directoryError ? (
+          <div className="space-y-2 p-4 text-center text-sm" role="alert">
+            <p>{t(workspaceEditorErrorKey(directoryError, "files.load_failed"))}</p>
+            <Button variant="outline" size="sm" onClick={() => void load()}>{t("chat_panel.retry")}</Button>
+          </div>
+        ) : sortedEntries.length === 0 ? (
           <p className="px-4 py-10 text-center text-sm text-muted-foreground">{t("files.empty")}</p>
         ) : (
           <ul>
@@ -491,7 +554,11 @@ export function WorkspaceFileBrowser({
               const kind = detectWorkspaceFileKind(entry.name);
               const Icon = entry.isDirectory ? Folder : kind === "image" ? ImageIcon : FileText;
               return (
-                <li key={`${entry.path}:${entry.isDirectory ? "dir" : "file"}`} className="border-b last:border-b-0">
+                <li
+                  key={`${entry.path}:${entry.isDirectory ? "dir" : "file"}`}
+                  data-entry-path={entry.path}
+                  className="border-b last:border-b-0"
+                >
                   <div className="flex items-center gap-3 px-3 py-2">
                     <WorkspaceEntryCheckbox
                       path={entry.path}
@@ -506,21 +573,23 @@ export function WorkspaceFileBrowser({
                       onClick={() => void openEntry(entry)}
                     >
                       <Icon className={cn("size-4 shrink-0", entry.isDirectory ? "text-primary" : "text-muted-foreground")} />
-                      <span className="min-w-0 flex-1 truncate text-sm">{entry.name}</span>
+                      <span className="min-w-0 flex-1 break-all text-sm">{entry.name}</span>
                       <span className="hidden text-xs text-muted-foreground sm:inline">
                         {entry.isDirectory ? "" : formatWorkspaceBytes(entry.sizeBytes)}
                       </span>
                     </button>
                     <DropdownMenu>
                       <DropdownMenuTrigger asChild>
-                        <Button type="button" size="icon-sm" variant="ghost">
+                        <Button type="button" size="icon-sm" variant="ghost" aria-label={t("files.more_for", { name: entry.name })}>
                           <MoreHorizontal className="size-4" />
                         </Button>
                       </DropdownMenuTrigger>
                       <DropdownMenuContent align="end">
-                        <DropdownMenuItem onClick={() => void openEntry(entry)}>
-                          {entry.isDirectory ? t("files.open") : kind === "text" ? t("files.edit") : t("files.preview")}
-                        </DropdownMenuItem>
+                        {entry.isDirectory || kind !== "other" ? (
+                          <DropdownMenuItem onClick={() => void openEntry(entry)}>
+                            {entry.isDirectory ? t("files.open") : kind === "text" ? t("files.edit") : t("files.preview")}
+                          </DropdownMenuItem>
+                        ) : null}
                         {area === "FILES" ? (
                           <>
                             <DropdownMenuItem onClick={() => openRename(entry)}>
@@ -600,46 +669,60 @@ export function WorkspaceFileBrowser({
 
       {fileDialogs}
 
+      {guard}
       <Dialog
         open={editor != null}
         onOpenChange={(open) => {
-          if (!open) requestLeave(() => { session.discard(); setStaleEditorTopology(false); setEditor(null); });
+          if (!open) closeEditor();
         }}
       >
-        <DialogContent className="max-h-[85svh] sm:max-w-3xl">
-          <DialogHeader>
-            <DialogTitle>{editor?.path}</DialogTitle>
+        <DialogContent style={viewport} className="flex h-[90dvh] max-h-[90dvh] min-w-0 flex-col gap-2 overflow-hidden p-3 sm:max-w-3xl">
+          <DialogHeader className="shrink-0 pr-7">
+            <details className="max-h-[15dvh] overflow-y-auto">
+              <summary className="cursor-pointer truncate">
+                <DialogTitle asChild><span className="text-sm">{editor?.path.split("/").pop()}</span></DialogTitle>
+              </summary>
+              <span className="break-all font-mono text-xs">{editor?.path}</span>
+            </details>
           </DialogHeader>
-          {editor && !editor.editable ? (
-            <p className="text-xs text-muted-foreground">{t("files.linux_readonly")}</p>
-          ) : null}
-          {staleEditorTopology ? (
-            <p className="text-xs text-destructive">{t("files.topology_changed_readonly")}</p>
-          ) : null}
-          {notice}
-          {guard}
-          <WorkspaceTextEditor
-            workspaceSession={session}
-            readingScene={session.editable && !staleEditorTopology ? "edit" : "preview"}
-            key={`${workspaceId}:${editor?.area}:${editor?.path}`}
-            value={editorDraft}
-            onChange={setEditorDraft}
-            readOnly={!session.editable || !session.revision || staleEditorTopology}
-            fileName={editor?.path}
-            tuiqiaoKey={`${workspaceId}:${editor?.area}:${editor?.path}`}
-            onOpenFile={file => void openEditorFile(file)}
-            className="h-[55svh]"
-            previewContext={
-              editor
-                ? {
-                    workspaceId,
-                    area: editor.area,
-                    baseDir: parentWorkspacePath(editor.path),
-                  }
-                : null
+          <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
+            <WorkspaceTextEditor
+              workspaceSession={session}
+              readingKey={JSON.stringify([workspaceId, editor?.area === "LINUX" ? linuxTopologyKey : topologyKey, editor?.area, editor?.path])}
+              readingScene={session.editable && !staleEditorTopology ? "edit" : "preview"}
+              key={`${workspaceId}:${editor?.area}:${editor?.path}`}
+              value={editorDraft}
+              onChange={setEditorDraft}
+              readOnly={!session.editable || !session.revision || staleEditorTopology}
+              fileName={editor?.path}
+              tuiqiaoKey={`${workspaceId}:${editor?.area}:${editor?.path}`}
+              onOpenFile={file => void openEditorFile(file)}
+              className="min-h-56 flex-1 has-[[data-testid=find-panel]]:min-h-80"
+              previewContext={
+                editor
+                  ? {
+                      workspaceId,
+                      area: editor.area,
+                      baseDir: parentWorkspacePath(editor.path),
+                    }
+                  : null
+              }
+            />
+          </div>
+          <WorkspaceEditorDialogFooter
+            session={session}
+            recoveryKey={editor ? `${editor.area}:${editor.path}` : undefined}
+            read={editor && !staleEditorTopology ? () => workspaceApi.readFile(workspaceId, editor.area, editor.path) : undefined}
+            extraNotice={
+              staleEditorTopology ? (
+                <p role="status" className="min-w-0 text-xs leading-snug text-destructive">{t("files.topology_changed_readonly")}</p>
+              ) : editor && !editor.editable ? (
+                <p className="min-w-0 text-xs leading-snug text-muted-foreground">{t("files.linux_readonly")}</p>
+              ) : null
             }
-          />
-          <DialogFooter>
+            onSaved={() => void load()}
+          >
+            <Button variant="outline" onClick={closeEditor}>{t("files.cancel")}</Button>
             {editor?.editable ? (
               <Button
                 type="button"
@@ -650,8 +733,7 @@ export function WorkspaceFileBrowser({
                   try {
                     if (!await session.save()) return;
                     toast.success(t("files.saved"));
-                    setStaleEditorTopology(false);
-                    setEditor(null);
+                    closeEditor();
                     await load();
                   } catch (error) {
                     reportSettingsError(error, t("files.save_failed"));
@@ -660,10 +742,10 @@ export function WorkspaceFileBrowser({
                   }
                 }}
               >
-                {saving ? t("files.saving") : t("files.save")}
+                {saving ? t("files.saving") : t("files.save_close")}
               </Button>
             ) : null}
-          </DialogFooter>
+          </WorkspaceEditorDialogFooter>
         </DialogContent>
       </Dialog>
 

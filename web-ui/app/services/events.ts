@@ -1,4 +1,4 @@
-import api, { ApiError, sse } from "~/services/api";
+import api, { ApiError, onWebAuthRequired, sse, WEB_SESSION_CHANGED_EVENT } from "~/services/api";
 
 /**
  * Multiplexed SSE client for `/api/events`.
@@ -12,6 +12,7 @@ import api, { ApiError, sse } from "~/services/api";
 
 export const EVENT_WORK_CHANGED = "work_changed";
 export const EVENT_SETTINGS = "settings";
+export const EVENT_SETTINGS_STATUS = "settings_status";
 export const EVENT_CONVERSATION_LIST_INVALIDATE = "conversation_list_invalidate";
 export const EVENT_FOLDERS = "folders";
 export const EVENT_WORKSPACE_UPDATE = "workspace_update";
@@ -43,6 +44,20 @@ let reconnectAttempts = 0;
 let authFailed = false;
 let visibilityListenerInstalled = false;
 let settingsSubscribed: (() => void) | undefined;
+let retrySnapshot: (() => void) | undefined;
+
+if (typeof window !== "undefined") {
+  onWebAuthRequired(() => {
+    authFailed = true;
+    stopConnection();
+  });
+  window.addEventListener(WEB_SESSION_CHANGED_EVENT, () => {
+    // A dirty editor can keep this document alive after login or logout requests a reload.
+    stopConnection();
+    authFailed = false;
+    startConnection();
+  });
+}
 
 function hasListeners(): boolean {
   for (const set of listeners.values()) {
@@ -65,13 +80,13 @@ function dispatch(event: string, data: unknown) {
 
 function handleVisibilityChange() {
   if (document.visibilityState === "visible" && hasListeners() && !running && !authFailed) {
-    // Reconnect immediately instead of waiting out a pending backoff timer.
-    if (reconnectTimer !== null) {
-      clearTimeout(reconnectTimer);
-      reconnectTimer = null;
-    }
     startConnection();
   }
+}
+
+export function retrySettings() {
+  if (running) retrySnapshot?.();
+  else startConnection();
 }
 
 function ensureVisibilityListener() {
@@ -112,8 +127,13 @@ function startConnection() {
     }
     return;
   }
+  if (reconnectTimer !== null) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
   running = true;
   ensureVisibilityListener();
+  dispatch(EVENT_SETTINGS_STATUS, "loading");
 
   const controller = new AbortController();
   abortController = controller;
@@ -132,6 +152,7 @@ function startConnection() {
     changed = true;
     if (reading || snapshotTimer !== undefined) return;
     reading = true;
+    dispatch(EVENT_SETTINGS_STATUS, "loading");
     try {
       while (current() && changed) {
         changed = false;
@@ -145,7 +166,10 @@ function startConnection() {
         });
         if (!current()) return;
         failures = 0;
-        if (listeners.get(EVENT_SETTINGS) === subscribers) dispatch(EVENT_SETTINGS, snapshot);
+        if (listeners.get(EVENT_SETTINGS) === subscribers) {
+          dispatch(EVENT_SETTINGS, snapshot);
+          if (!changed) dispatch(EVENT_SETTINGS_STATUS, "ready");
+        }
       }
     } catch (error) {
       if (!current()) return;
@@ -155,16 +179,23 @@ function startConnection() {
         return;
       }
       const wait = Math.min(RECONNECT_DELAY_MAX_MS, RECONNECT_DELAY_MIN_MS * 2 ** failures++);
-      snapshotTimer = setTimeout(() => {
+      retrySnapshot = () => {
+        clearTimeout(snapshotTimer);
         snapshotTimer = undefined;
+        retrySnapshot = undefined;
         void readSettings();
-      }, wait);
+      };
+      snapshotTimer = setTimeout(retrySnapshot, wait);
+      dispatch(EVENT_SETTINGS_STATUS, "interrupted");
     } finally {
       reading = false;
     }
   }
   settingsSubscribed = () => { if (announced) void readSettings(); };
-  controller.signal.addEventListener("abort", () => clearTimeout(snapshotTimer), { once: true });
+  controller.signal.addEventListener("abort", () => {
+    clearTimeout(snapshotTimer);
+    retrySnapshot = undefined;
+  }, { once: true });
 
   void sse<unknown>(
     "events",
@@ -174,15 +205,16 @@ function startConnection() {
         if (event === "settings_changed") {
           announced = true;
           void readSettings();
-        } else dispatch(event, data);
+        } else {
+          dispatch(event, data);
+          if (event === EVENT_SETTINGS) dispatch(EVENT_SETTINGS_STATUS, "ready");
+        }
       },
       onOpen: () => {
         if (current()) reconnectAttempts = 0;
       },
       onError: (error) => {
         if (!current()) return;
-        // 401 is terminal for this page session: the token was cleared and the
-        // auth gate will reload once the user re-authenticates.
         if (error instanceof ApiError && error.code === 401) {
           authFailed = true;
         }
@@ -196,6 +228,7 @@ function startConnection() {
         settingsSubscribed = undefined;
         controller.abort();
         if (reconnect) {
+          dispatch(EVENT_SETTINGS_STATUS, "interrupted");
           scheduleReconnect();
         }
       },
@@ -204,8 +237,7 @@ function startConnection() {
   );
 }
 
-function stopIfIdle() {
-  if (hasListeners()) return;
+function stopConnection() {
   if (reconnectTimer !== null) {
     clearTimeout(reconnectTimer);
     reconnectTimer = null;
@@ -214,7 +246,6 @@ function stopIfIdle() {
   abortController = null;
   settingsSubscribed = undefined;
   running = false;
-  authFailed = false;
   reconnectAttempts = 0;
   removeVisibilityListener();
 }
@@ -238,6 +269,6 @@ export function subscribeToEvent<T>(eventType: string, listener: (data: T) => vo
   return () => {
     set.delete(wrapped);
     if (!set.size && listeners.get(eventType) === set) listeners.delete(eventType);
-    stopIfIdle();
+    if (!hasListeners()) stopConnection();
   };
 }

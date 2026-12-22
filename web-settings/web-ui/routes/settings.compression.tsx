@@ -1,3 +1,7 @@
+import { createId } from "@overlay/lib/id";
+import { useSettingsRead } from "@overlay/hooks/use-settings-read";
+import { useSettingsDraft, queueSetting } from "@overlay/hooks/use-settings-draft";
+import { SettingsReadStatus, SettingsInteger } from "@overlay/components/settings/settings-ui";
 import { ModelField } from "@overlay/components/settings/model-field";
 import { chatChoice } from "~/lib/cli-models";
 import * as React from "react";
@@ -8,7 +12,6 @@ import { toast } from "sonner";
 import { Button } from "~/components/ui/button";
 import {
   Dialog,
-  DialogContent,
   DialogFooter,
   DialogHeader,
   DialogTitle,
@@ -20,6 +23,7 @@ import { extractErrorMessage } from "~/lib/error";
 import { useSettingsStore } from "~/stores";
 import type { AutoCompressMode, CarryOriginalsMode } from "~/types";
 import {
+  SettingsDialogContent,
   SettingsPageHeader,
   SettingsSegmented,
   SettingsSelectField,
@@ -43,7 +47,7 @@ const CHUNK_TIMEOUT_PRESETS = ["60", "120", "180", "300"] as const;
 export default function SettingsCompressionPage() {
   const { t } = useTranslation("settings");
   const settings = useSettingsStore((s) => s.settings);
-  const [config, setConfig] = React.useState<CompressionConfig | null>(null);
+  const { config, setConfig, error, retry } = useSettingsRead("compression", fetchCompressionConfig);
   const [drafts, setDrafts] = React.useState<{
     trigger?: number;
     target?: number;
@@ -52,29 +56,31 @@ export default function SettingsCompressionPage() {
     maxRequests?: number;
   }>({});
   const [viewing, setViewing] = React.useState<string | null>(null);
-  const [editing, setEditing] = React.useState<CompressionTemplate | null>(null);
-
-  React.useEffect(() => {
-    let mounted = true;
-    fetchCompressionConfig()
-      .then((value) => { if (mounted) setConfig(value); })
-      .catch((error) => toast.error(extractErrorMessage(error, t("common.save_failed"))));
-    return () => { mounted = false; };
-  }, [t]);
+  const [editing, setEditing] = useSettingsDraft<CompressionTemplate | null>("compression-template", null);
 
   const apply = React.useCallback(
     (patch: CompressionConfigPatch) =>
-      updateCompressionConfig(patch)
+      queueSetting("compression", () => updateCompressionConfig(patch))
         .then((next) => { setConfig(next); return true; })
         .catch((error) => { toast.error(extractErrorMessage(error, t("common.save_failed"))); return false; }),
-    [t],
+    [t, setConfig],
+  );
+
+  const commitDraft = React.useCallback(
+    (key: keyof typeof drafts, value: number, patch: CompressionConfigPatch) => {
+      setDrafts((d) => ({ ...d, [key]: value }));
+      void apply(patch).finally(() => {
+        setDrafts((d) => (d[key] === value ? { ...d, [key]: undefined } : d));
+      });
+    },
+    [apply],
   );
 
   if (!config) {
     return (
       <div className="space-y-6">
         <SettingsPageHeader title={t("compression.title")} />
-        <p className="text-sm text-muted-foreground">{t("common.loading")}</p>
+        <SettingsReadStatus error={error} retry={retry} />
       </div>
     );
   }
@@ -82,14 +88,31 @@ export default function SettingsCompressionPage() {
   const trigger = drafts.trigger ?? config.triggerPercent;
   const target = Math.min(drafts.target ?? config.targetPercent, trigger - 5);
   const keep = drafts.keep ?? config.keepRecent;
-  const carryCount = drafts.carryCount ?? Math.min(30, config.carryOriginalsCount);
+  const carryCount = drafts.carryCount ?? config.carryOriginalsCount;
   const maxRequests = drafts.maxRequests ?? config.maxChunkRequests;
-  const saveTemplates = (templates: CompressionTemplate[], makeDefault?: string) =>
-    apply({ customTemplates: templates, ...(makeDefault ? { templateId: makeDefault } : {}) });
+  const updateTemplates = (
+    transform: (items: CompressionTemplate[], base: CompressionConfig) => CompressionTemplate[],
+    makeDefault?: (base: CompressionConfig) => string | undefined,
+  ) =>
+    queueSetting("compression", async () => {
+      const base = await fetchCompressionConfig();
+      const customTemplates = transform(base.customTemplates, base);
+      const templateId = makeDefault?.(base);
+      const next = await updateCompressionConfig({
+        customTemplates,
+        ...(templateId && { templateId }),
+      });
+      setConfig(next);
+      return next;
+    }).catch(reason => {
+      toast.error(extractErrorMessage(reason, t("common.save_failed")));
+      return undefined;
+    });
 
   return (
     <div className="space-y-6">
       <SettingsPageHeader title={t("compression.title")} description={t("compression.description")} />
+      <SettingsReadStatus error={error} retry={retry} stale />
 
       <section className="space-y-3 rounded-xl border p-3">
         <h2 className="text-base font-semibold">{t("compression.mode")}</h2>
@@ -103,48 +126,42 @@ export default function SettingsCompressionPage() {
       </section>
 
       <section className="space-y-4 rounded-xl border p-3">
-        <PercentSlider
+        <PercentSlider scale={100}
           label={t("compression.trigger", { percent: trigger })}
           min={config.minTriggerPercent}
           max={config.maxTriggerPercent}
           value={trigger}
           onDraft={(value) => setDrafts((d) => ({ ...d, trigger: value }))}
           onCommit={(value) => {
-            setDrafts((d) => ({ ...d, trigger: undefined }));
             const patch: CompressionConfigPatch = { triggerPercent: value };
-            if (config.targetPercent > value - 5) patch.targetPercent = value - 5;
-            void apply(patch);
+            if ((drafts.target ?? config.targetPercent) > value - 5) patch.targetPercent = value - 5;
+            commitDraft("trigger", value, patch);
           }}
           testId="compression-trigger"
         />
-        <PercentSlider
+        <PercentSlider scale={100}
           label={t("compression.target", { percent: target })}
           hint={t("compression.target_desc")}
           min={config.minTargetPercent}
-          max={config.triggerPercent - 5}
+          max={trigger - 5}
           value={target}
           onDraft={(value) => setDrafts((d) => ({ ...d, target: value }))}
-          onCommit={(value) => {
-            setDrafts((d) => ({ ...d, target: undefined }));
-            void apply({ targetPercent: value });
-          }}
+          onCommit={(value) => commitDraft("target", value, { targetPercent: value })}
           testId="compression-target"
         />
         <PercentSlider
           label={t("compression.keep_recent", { count: keep })}
           hint={t("compression.keep_recent_desc")}
           min={0}
-          max={30}
+          max={config.maxKeepRecent}
           value={keep}
           onDraft={(value) => setDrafts((d) => ({ ...d, keep: value }))}
-          onCommit={(value) => {
-            setDrafts((d) => ({ ...d, keep: undefined }));
-            void apply({ keepRecent: value });
-          }}
+          onCommit={(value) => commitDraft("keep", value, { keepRecent: value })}
           testId="compression-keep-recent"
         />
         <div className="space-y-2">
-          <p className="text-sm">{t("compression.summary_tokens")}</p>
+          <SettingsInteger label={t("compression.summary_tokens")} value={config.summaryTokens}
+            min={config.minSummaryTokens} max={config.maxSummaryTokens} onCommit={summaryTokens => void apply({ summaryTokens })} />
           <SettingsSegmented<string>
             value={String(config.summaryTokens)}
             onChange={(value) => void apply({ summaryTokens: Number(value) })}
@@ -176,14 +193,11 @@ export default function SettingsCompressionPage() {
         <PercentSlider
           label={t("compression.carry_count", { count: carryCount })}
           min={config.minCarryCount}
-          max={Math.min(30, config.maxCarryCount)}
+          max={config.maxCarryCount}
           value={carryCount}
           disabled={config.carryOriginalsMode !== "recent"}
           onDraft={(value) => setDrafts((d) => ({ ...d, carryCount: value }))}
-          onCommit={(value) => {
-            setDrafts((d) => ({ ...d, carryCount: undefined }));
-            void apply({ carryOriginalsCount: value });
-          }}
+          onCommit={(value) => commitDraft("carryCount", value, { carryOriginalsCount: value })}
           testId="compression-carry-count"
         />
         <div className="space-y-1">
@@ -209,10 +223,7 @@ export default function SettingsCompressionPage() {
           max={config.maxMaxChunkRequests}
           value={maxRequests}
           onDraft={(value) => setDrafts((d) => ({ ...d, maxRequests: value }))}
-          onCommit={(value) => {
-            setDrafts((d) => ({ ...d, maxRequests: undefined }));
-            void apply({ maxChunkRequests: value });
-          }}
+          onCommit={(value) => commitDraft("maxRequests", value, { maxChunkRequests: value })}
           testId="compression-max-requests"
         />
         <SettingsSelectField
@@ -261,7 +272,7 @@ export default function SettingsCompressionPage() {
         })}
         {config.customTemplates.length < config.maxCustomTemplates ? (
           <Button variant="outline" size="sm" data-testid="compression-template-add"
-            onClick={() => setEditing({ id: crypto.randomUUID(), name: "", prompt: "" })}>
+            onClick={() => setEditing({ id: createId(), name: "", prompt: "" })}>
             {t("compression.template_add")}
           </Button>
         ) : null}
@@ -269,14 +280,14 @@ export default function SettingsCompressionPage() {
 
       {viewing ? (
         <Dialog open onOpenChange={(open) => { if (!open) setViewing(null); }}>
-          <DialogContent className="max-w-2xl">
+          <SettingsDialogContent className="sm:max-w-2xl">
             <DialogHeader>
               <DialogTitle>{templateName(config, viewing, t)}</DialogTitle>
             </DialogHeader>
             <pre className="max-h-96 overflow-auto whitespace-pre-wrap text-xs">
               {config.builtInTemplates.find((item) => item.id === viewing)?.prompt}
             </pre>
-            <DialogFooter>
+            <DialogFooter className="shrink-0 flex-row flex-wrap">
               {config.templateId !== viewing ? (
                 <Button variant="outline" onClick={() => void apply({ templateId: viewing }).then(() => setViewing(null))}>
                   {t("compression.set_default")}
@@ -285,10 +296,10 @@ export default function SettingsCompressionPage() {
               <Button onClick={() => {
                 const prompt = config.builtInTemplates.find((item) => item.id === viewing)?.prompt ?? "";
                 setViewing(null);
-                setEditing({ id: crypto.randomUUID(), name: "", prompt });
+                setEditing({ id: createId(), name: "", prompt });
               }}>{t("compression.template_copy")}</Button>
             </DialogFooter>
-          </DialogContent>
+          </SettingsDialogContent>
         </Dialog>
       ) : null}
 
@@ -299,16 +310,35 @@ export default function SettingsCompressionPage() {
           isDefault={config.templateId === editing.id}
           maxName={config.maxTemplateName}
           maxPrompt={config.maxTemplatePrompt}
+          onChange={setEditing}
           onSave={(saved, makeDefault) => {
-            const exists = config.customTemplates.some((item) => item.id === saved.id);
-            const templates = exists
-              ? config.customTemplates.map((item) => (item.id === saved.id ? saved : item))
-              : [...config.customTemplates, saved];
-            void saveTemplates(templates, makeDefault ? saved.id : undefined).then((ok) => { if (ok) setEditing(null); });
+            void updateTemplates(items => items.some(item => item.id === saved.id)
+              ? items.map(item => item.id === saved.id ? { ...item, ...saved } : item)
+              : [...items, saved], () => makeDefault ? saved.id : undefined)
+              .then(ok => { if (ok) setEditing(current => current === editing ? null : current); });
           }}
           onDelete={() => {
-            void saveTemplates(config.customTemplates.filter((item) => item.id !== editing.id))
-              .then((ok) => { if (ok) setEditing(null); });
+            let index = -1;
+            let removed: CompressionTemplate | undefined;
+            let wasDefault = false;
+            void updateTemplates((items, base) => {
+              wasDefault = base.templateId === editing.id;
+              index = items.findIndex(item => item.id === editing.id);
+              removed = items[index];
+              return items.filter(item => item.id !== editing.id);
+            }).then(next => {
+              if (!next || !removed) return;
+              setEditing(current => current === editing ? null : current);
+              toast.success(t("common.deleted"), { action: {
+                label: t("common.undo"),
+                onClick: () => void updateTemplates(items => {
+                  if (items.some(item => item.id === removed!.id)) return items;
+                  const restored = [...items];
+                  restored.splice(index, 0, removed!);
+                  return restored;
+                }, base => wasDefault && base.templateId === next.templateId ? editing.id : undefined),
+              } });
+            });
           }}
           onClose={() => setEditing(null)}
         />
@@ -318,6 +348,7 @@ export default function SettingsCompressionPage() {
 }
 
 function PercentSlider({
+  scale,
   label,
   hint,
   min,
@@ -328,6 +359,7 @@ function PercentSlider({
   onCommit,
   testId,
 }: {
+  scale?: number;
   label: string;
   hint?: string;
   min: number;
@@ -340,8 +372,13 @@ function PercentSlider({
 }) {
   return (
     <div className="space-y-2" data-testid={testId}>
-      <p className={disabled ? "text-sm text-muted-foreground" : "text-sm"}>{label}</p>
-      <Slider
+      <SettingsInteger label={label} value={value} min={min} max={max} disabled={disabled} onCommit={onCommit} />
+      <div className="relative flex h-5 items-center">
+        {scale && <div className="absolute inset-x-0 h-1.5 rounded-full bg-muted" />}
+        <Slider
+        className={scale ? "[&_[data-slot=slider-track]]:bg-primary/20" : undefined}
+        style={scale ? { marginInlineStart: `${min / scale * 100}%`, width: `${(max - min) / scale * 100}%` } : undefined}
+        aria-label={label}
         min={min}
         max={max}
         step={1}
@@ -350,6 +387,7 @@ function PercentSlider({
         onValueChange={(values) => onDraft(values[0] ?? value)}
         onValueCommit={(values) => onCommit(values[0] ?? value)}
       />
+      </div>
       {hint ? <p className="text-xs text-muted-foreground">{hint}</p> : null}
     </div>
   );
@@ -361,6 +399,7 @@ function TemplateEditor({
   isDefault,
   maxName,
   maxPrompt,
+  onChange,
   onSave,
   onDelete,
   onClose,
@@ -370,30 +409,30 @@ function TemplateEditor({
   isDefault: boolean;
   maxName: number;
   maxPrompt: number;
+  onChange: (template: CompressionTemplate) => void;
   onSave: (template: CompressionTemplate, makeDefault: boolean) => void;
   onDelete: () => void;
   onClose: () => void;
 }) {
   const { t } = useTranslation("settings");
-  const [name, setName] = React.useState(template.name);
-  const [prompt, setPrompt] = React.useState(template.prompt);
+  const { name, prompt } = template;
   const valid = name.trim().length > 0 && prompt.trim().length > 0;
   const saved = () => ({ ...template, name: name.trim(), prompt: prompt.trim() });
   return (
     <Dialog open onOpenChange={(open) => { if (!open) onClose(); }}>
-      <DialogContent className="max-w-2xl">
+      <SettingsDialogContent className="sm:max-w-2xl">
         <DialogHeader>
-          <DialogTitle>{isNew ? t("compression.template_add") : template.name}</DialogTitle>
+          <DialogTitle className="truncate pr-7">{isNew ? t("compression.template_add") : template.name}</DialogTitle>
         </DialogHeader>
-        <div className="space-y-3">
-          <Input value={name} maxLength={maxName} placeholder={t("compression.template_name")}
-            onChange={(event) => setName(event.target.value)} data-testid="compression-template-name" />
-          <Textarea value={prompt} maxLength={maxPrompt} rows={12} className="font-mono text-xs"
+        <div className="min-h-0 space-y-3 overflow-y-auto px-1">
+          <Input aria-label={t("compression.template_name")} value={name} maxLength={maxName} placeholder={t("compression.template_name")}
+            onChange={(event) => onChange({ ...template, name: event.target.value })} data-testid="compression-template-name" />
+          <Textarea aria-label={t("compression.template_prompt")} value={prompt} maxLength={maxPrompt} rows={12} className="font-mono text-xs"
             placeholder={t("compression.template_prompt")}
-            onChange={(event) => setPrompt(event.target.value)} data-testid="compression-template-prompt" />
+            onChange={(event) => onChange({ ...template, prompt: event.target.value })} data-testid="compression-template-prompt" />
           <p className="text-xs text-muted-foreground">{t("compression.template_prompt_hint")}</p>
         </div>
-        <DialogFooter className="gap-2">
+        <DialogFooter className="shrink-0 flex-row flex-wrap gap-2">
           {!isNew ? (
             <Button variant="ghost" className="text-destructive" onClick={onDelete}>{t("common.delete")}</Button>
           ) : null}
@@ -406,7 +445,7 @@ function TemplateEditor({
             {t("common.save")}
           </Button>
         </DialogFooter>
-      </DialogContent>
+      </SettingsDialogContent>
     </Dialog>
   );
 }

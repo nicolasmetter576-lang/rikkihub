@@ -1,8 +1,11 @@
 package me.rerere.rikkihub.web.routes
 
+import io.ktor.http.ContentType
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.request.receive
+import io.ktor.server.response.header
 import io.ktor.server.response.respond
+import io.ktor.server.response.respondOutputStream
 import io.ktor.server.routing.Route
 import io.ktor.server.routing.RoutingContext
 import io.ktor.server.routing.delete
@@ -23,6 +26,10 @@ import me.rerere.rikkihub.data.repository.WorkspaceRepository
 import me.rerere.rikkihub.utils.JsonInstant
 import me.rerere.rikkihub.web.BadRequestException
 import me.rerere.rikkihub.web.NotFoundException
+import me.rerere.rikkihub.web.guessWebFileMime
+import me.rerere.workspace.LanSyncVersions
+import java.net.URLEncoder
+import java.nio.charset.StandardCharsets
 import kotlin.time.Duration.Companion.seconds
 
 @Serializable
@@ -94,6 +101,7 @@ internal data class LanSyncWorkspaceDto(
     val folder: LanSyncFolderDto?,
     val status: LanSyncFolderStatusDto?,
     val conflicts: Int,
+    val supportsResolve: Boolean,
 )
 
 @Serializable
@@ -117,6 +125,14 @@ internal data class LanSyncVersionDto(val path: String, val savedAt: Long, val s
 @Serializable
 private data class LanSyncRestoreRequest(val name: String)
 
+@Serializable
+private data class LanSyncResolveRequest(
+    val action: LanSyncVersions.Action,
+    val name: String,
+    val expectedRevision: String? = null,
+    val sourceRevision: String? = null,
+)
+
 /**
  * LAN sync (Syncthing BEP), the same [LanSyncManager] the App's pages use. Paths are under `/api`.
  *
@@ -137,7 +153,9 @@ private data class LanSyncRestoreRequest(val name: String)
  *   POST   /workspaces/{id}/lansync/sync-now  {result: complete | scanned | no_peer | timeout | disabled | busy}
  *   GET    /workspaces/{id}/lansync/conflicts conflict copies, as workspace paths
  *   GET    /workspaces/{id}/lansync/versions  sync backups, newest first
+ *   GET    /workspaces/{id}/lansync/versions/content?name=...  raw bytes and X-File-Revision
  *   POST   /workspaces/{id}/lansync/versions/restore {name}
+ *   POST   /workspaces/{id}/lansync/resolve   {action: keep | replace | restore, name, expectedRevision?, sourceRevision?}
  */
 internal fun Route.lanSyncRoutes(manager: LanSyncManager, workspaceRepository: WorkspaceRepository) {
     suspend fun RoutingContext.workspace(): WorkspaceEntity {
@@ -255,11 +273,35 @@ internal fun Route.lanSyncRoutes(manager: LanSyncManager, workspaceRepository: W
             val ws = workspace()
             call.respond(manager.versions(ws.id).map { LanSyncVersionDto(it.path, it.savedAt, it.size, it.name) })
         }
+        get("/versions/content") {
+            val ws = workspace()
+            val name = call.request.queryParameters["name"] ?: throw BadRequestException("Missing version name")
+            workspaceFileApiOperation {
+                manager.withVersionContent(ws.id, name) { version, input, revision ->
+                    val fileName = version.path.substringAfterLast('/')
+                    val encoded = URLEncoder.encode(fileName, StandardCharsets.UTF_8).replace("+", "%20")
+                    call.response.header("Content-Disposition", "attachment; filename*=UTF-8''$encoded")
+                    call.response.header("Cache-Control", "no-store")
+                    call.response.header("X-File-Revision", revision)
+                    call.respondOutputStream(ContentType.parse(guessWebFileMime(fileName)), contentLength = version.size) {
+                        input.copyTo(this)
+                    }
+                }
+            }
+        }
         post("/versions/restore") {
             val ws = workspace()
             val request = call.receive<LanSyncRestoreRequest>()
             badRequestOn { manager.restoreVersion(ws.id, request.name) }
             call.respond(HttpStatusCode.NoContent)
+        }
+        post("/resolve") {
+            val ws = workspace()
+            val request = call.receive<LanSyncResolveRequest>()
+            val result = workspaceFileApiOperation {
+                manager.resolve(ws.id, request.action, request.name, request.expectedRevision, request.sourceRevision)
+            }
+            call.respond(result)
         }
     }
 }
@@ -317,5 +359,6 @@ private suspend fun workspaceDto(manager: LanSyncManager, ws: WorkspaceEntity): 
             )
         },
         conflicts = if (folder == null) 0 else manager.conflicts(ws.id).size,
+        supportsResolve = true,
     )
 }

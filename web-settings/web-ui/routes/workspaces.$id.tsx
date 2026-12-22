@@ -150,6 +150,7 @@ function WorkspaceDetail({ id }: { id: string }) {
     queryKey: workspaceQueryKeys.detail(id),
     queryFn: () => workspaceApi.get(id),
     enabled: id.length > 0,
+    retry: false,
     refetchInterval: (query) =>
       query.state.data?.shellStatus === "INSTALLING" ? 2000 : false,
   });
@@ -164,14 +165,44 @@ function WorkspaceDetail({ id }: { id: string }) {
       ? requestedTab
       : defaultTab;
 
+  const settingsPaneRef = React.useRef<HTMLDivElement | null>(null);
+  const filesPaneRef = React.useRef<HTMLDivElement | null>(null);
+  const devicePaneRef = React.useRef<HTMLDivElement | null>(null);
+  const terminalPaneRef = React.useRef<HTMLDivElement | null>(null);
+  const paneRefFor = (target: string) =>
+    target === "files"
+      ? filesPaneRef
+      : target === "device"
+        ? devicePaneRef
+        : target === "settings"
+          ? settingsPaneRef
+          : terminalPaneRef;
+  const tabOffsets = React.useRef(new Map<string, number>());
+  const locationKey = workspace ? tab + workspaceFileBrowserKey(workspace) : null;
+  const recordPaneScroll = (targetTab: string, node: HTMLDivElement | null) => {
+    if (!workspace || !node || node.clientHeight === 0 || tab !== targetTab) return;
+    tabOffsets.current.set(targetTab + workspaceFileBrowserKey(workspace), node.scrollTop);
+  };
+  React.useLayoutEffect(() => {
+    if (!locationKey) return;
+    const node = paneRefFor(tab).current;
+    if (!node) return;
+    const top = tabOffsets.current.get(locationKey);
+    if (top !== undefined) node.scrollTop = top;
+  }, [locationKey, tab]);
+
   const terminalKey = workspace && isWorkspaceShellReady(workspace)
     ? workspaceLinuxBrowserKey(workspace) + (remoteEnabled ? workspaceFileBrowserKey(workspace) : "")
     : null;
+  const [filesVisited, setFilesVisited] = React.useState(false);
+  const [deviceVisited, setDeviceVisited] = React.useState(false);
   const [settingsVisited, setSettingsVisited] = React.useState(false);
   const [syncTarget, setSyncTarget] = React.useState<string | null>(null);
   const [connectedKey, setConnectedKey] = React.useState<string | null>(null);
   React.useEffect(() => {
     if (tab === "settings") setSettingsVisited(true);
+    if (tab === "files") setFilesVisited(true);
+    if (tab === "device") setDeviceVisited(true);
     if (tab === "terminal") setConnectedKey(terminalKey);
     else if (connectedKey !== terminalKey) setConnectedKey(null);
   }, [tab, terminalKey, connectedKey]);
@@ -210,7 +241,11 @@ function WorkspaceDetail({ id }: { id: string }) {
   if (workspaceQuery.isError && !workspace) {
     return (
       <div className="space-y-4">
-        <p className="text-sm text-muted-foreground">{t("detail.not_found")}</p>
+        <p role="alert" className="text-sm text-destructive">
+          {t(workspaceQuery.error instanceof ApiError && workspaceQuery.error.code === 404 ? "detail.not_found"
+            : workspaceQuery.error instanceof ApiError && workspaceQuery.error.code === 403 ? "editor_state.permission_denied" : "detail.load_failed")}
+        </p>
+        <Button variant="outline" onClick={() => void workspaceQuery.refetch()}>{t("chat_panel.retry")}</Button>
         <Button asChild variant="outline">
           <Link to="/workspaces">{t("nav.title")}</Link>
         </Button>
@@ -379,9 +414,9 @@ function WorkspaceDetail({ id }: { id: string }) {
   );
 
   return (
-    <div className="space-y-3">
+    <div className="flex min-h-0 flex-1 flex-col gap-3">
       {workspaceQuery.isRefetchError && (
-        <div role="alert" className="flex items-center gap-2 text-sm text-destructive">
+        <div role="alert" className="flex shrink-0 items-center gap-2 text-sm text-destructive">
           <span>{t("detail.refresh_failed")}</span>
           <Button type="button" variant="outline" size="sm" disabled={workspaceQuery.isFetching}
             onClick={() => void workspaceQuery.refetch()}>
@@ -389,7 +424,7 @@ function WorkspaceDetail({ id }: { id: string }) {
           </Button>
         </div>
       )}
-      <div className="flex flex-wrap items-center justify-between gap-2">
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2">
         <div className="space-y-1">
           <div className="flex flex-wrap items-center gap-2">
             <h1 className="text-lg font-semibold [overflow-wrap:anywhere]">{workspace.name}</h1>
@@ -406,11 +441,14 @@ function WorkspaceDetail({ id }: { id: string }) {
         </div>
         <SettingsSegmented
           value={tab}
-          onChange={next => next !== tab && requestWorkspaceEditorLeave(() => setSearchParams(current => {
-            current.set("tab", next);
-            current.delete("file");
-            return current;
-          }, { replace: true }))}
+          onChange={next => next !== tab && requestWorkspaceEditorLeave(() => {
+            recordPaneScroll(tab, paneRefFor(tab).current);
+            setSearchParams(current => {
+              current.set("tab", next);
+              current.delete("file");
+              return current;
+            }, { replace: true });
+          })}
           options={[
             { value: "files", label: t("detail.files") },
             { value: "terminal", label: t("detail.terminal") },
@@ -420,11 +458,16 @@ function WorkspaceDetail({ id }: { id: string }) {
         />
       </div>
 
-      {(modeConflict || !currentMode) && modeSelector}
+      {(modeConflict || !currentMode) && <div className="shrink-0">{modeSelector}</div>}
       {/* Preserve unsaved role drafts while suspending the hidden settings panels' subscriptions. */}
       {(tab === "settings" || settingsVisited) && (
         <React.Activity mode={tab === "settings" ? "visible" : "hidden"}>
-          <div className="rk-workspace-config space-y-3">
+          <div
+            ref={settingsPaneRef}
+            data-workspace-tab-pane="settings"
+            onScroll={(e) => recordPaneScroll("settings", e.currentTarget)}
+            className="rk-workspace-config min-h-0 flex-1 space-y-3 overflow-y-auto"
+          >
             <p className="font-mono text-xs text-muted-foreground">{workspace.id}</p>
             {remoteEnabled ? null : <WorkspaceRootfsInstall workspace={workspace} />}
             <WorkspaceRuntimeModeCard workspace={workspace} />
@@ -576,6 +619,7 @@ function WorkspaceDetail({ id }: { id: string }) {
                     <p className="text-xs text-muted-foreground">{t("detail.first_message_snapshot_desc")}</p>
                   </div>
                   <Switch
+                    aria-label={t("detail.first_message_snapshot")}
                     checked={workspace.firstMessageFileSnapshot === true}
                     onCheckedChange={(checked) => {
                       applyPatch({ firstMessageFileSnapshot: checked });
@@ -617,6 +661,7 @@ function WorkspaceDetail({ id }: { id: string }) {
                     <p className="text-xs text-muted-foreground">{t("detail.compatibility_mode_desc")}</p>
                   </div>
                   <Switch
+                    aria-label={t("detail.compatibility_mode")}
                     checked={workspace.shellCompatibilityMode === true}
                     onCheckedChange={(checked) => {
                       applyPatch({ shellCompatibilityMode: checked });
@@ -692,6 +737,7 @@ function WorkspaceDetail({ id }: { id: string }) {
                         <p className="text-xs text-muted-foreground">{t(`detail.mount_desc.${field}`)}</p>
                       </div>
                       <Switch
+                        aria-label={target}
                         checked={workspace[field] === true}
                         onCheckedChange={(checked) => {
                           applyPatch(toPatch(checked));
@@ -740,6 +786,7 @@ function WorkspaceDetail({ id }: { id: string }) {
                               </p>
                             </div>
                             <Switch
+                              aria-label={t(`detail.tool_names.${toolId}`)}
                               checked={enabled}
                               onCheckedChange={(next) => {
                                 applyPatch({ toolEnablement: { [toolId]: next } });
@@ -789,6 +836,7 @@ function WorkspaceDetail({ id }: { id: string }) {
                           <p className="truncate font-mono text-xs text-muted-foreground">{toolName}</p>
                         </div>
                         <Switch
+                          aria-label={t(`detail.tool_names.${toolName}`)}
                           checked={checked}
                           onCheckedChange={(next) => {
                             applyPatch({ toolApprovals: { [toolName]: next } });
@@ -804,29 +852,55 @@ function WorkspaceDetail({ id }: { id: string }) {
         </React.Activity>
       )}
 
-      {tab === "files" ? (
-        <WorkspaceFileBrowser
-          workspaceId={workspace.id}
-          remoteEnabled={remoteEnabled}
-          topologyKey={workspaceFileBrowserKey(workspace)}
-          linuxTopologyKey={workspaceLinuxBrowserKey(workspace)}
-          shellReady={isWorkspaceShellReady(workspace)}
-          isSharedRuntime={isWorkspaceSharedRuntime(workspace)}
-          initialFile={searchParams.get("file")}
-          onInitialFileClosed={() =>
-            setSearchParams((current) => {
-              current.delete("tab");
-              current.delete("file");
-              return current;
-            })
-          }
-        />
-      ) : tab === "device" ? (
-        <WorkspaceDevicePanel workspaceId={workspace.id} />
-      ) : null}
+      {(tab === "files" || filesVisited) && (
+        <React.Activity mode={tab === "files" ? "visible" : "hidden"}>
+          <div
+            ref={filesPaneRef}
+            data-workspace-tab-pane="files"
+            onScroll={(e) => recordPaneScroll("files", e.currentTarget)}
+            className="min-h-0 flex-1 overflow-y-auto"
+          >
+            <WorkspaceFileBrowser
+              workspaceId={workspace.id}
+              remoteEnabled={remoteEnabled}
+              topologyKey={workspaceFileBrowserKey(workspace)}
+              linuxTopologyKey={workspaceLinuxBrowserKey(workspace)}
+              shellReady={isWorkspaceShellReady(workspace)}
+              isSharedRuntime={isWorkspaceSharedRuntime(workspace)}
+              initialFile={searchParams.get("file")}
+              scrollContainerRef={filesPaneRef}
+              onInitialFileClosed={() =>
+                setSearchParams((current) => {
+                  current.delete("tab");
+                  current.delete("file");
+                  return current;
+                })
+              }
+            />
+          </div>
+        </React.Activity>
+      )}
+      {!remoteEnabled && (tab === "device" || deviceVisited) && (
+        <React.Activity mode={tab === "device" ? "visible" : "hidden"}>
+          <div
+            ref={devicePaneRef}
+            data-workspace-tab-pane="device"
+            onScroll={(e) => recordPaneScroll("device", e.currentTarget)}
+            className="min-h-0 flex-1 overflow-y-auto"
+          >
+            <WorkspaceDevicePanel workspaceId={workspace.id} scrollContainerRef={devicePaneRef} />
+          </div>
+        </React.Activity>
+      )}
 
       {(tab === "terminal" || (terminalKey && terminalKey === connectedKey)) && (
-        <div hidden={tab !== "terminal"}>
+        <div
+          ref={terminalPaneRef}
+          data-workspace-tab-pane="terminal"
+          hidden={tab !== "terminal"}
+          onScroll={(e) => recordPaneScroll("terminal", e.currentTarget)}
+          className="min-h-0 flex-1 overflow-y-auto"
+        >
           <WorkspaceTerminal
             key={terminalKey}
             workspaceId={workspace.id}

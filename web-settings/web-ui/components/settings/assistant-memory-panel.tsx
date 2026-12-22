@@ -1,3 +1,5 @@
+import { formatEpochMillis } from "@overlay/lib/storage-utils";
+import { useSettingsDraft } from "@overlay/hooks/use-settings-draft";
 import * as React from "react";
 import { ArrowRightLeft, ChevronDown, ChevronRight, History, Moon, Pencil, Plus, RefreshCw, Square, Trash2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
@@ -136,7 +138,7 @@ interface AssistantMemoryPanelProps {
   draftUseGlobal: boolean;
 }
 
-type Editing = { path: string; version: string; content: string } | null;
+type Editing = { path: string; version: string; content: string };
 
 /**
  * Memory store of an assistant: Markdown files the model reads in chat and the background
@@ -146,6 +148,7 @@ type Editing = { path: string; version: string; content: string } | null;
 export function AssistantMemoryPanel({ assistantId, savedUseGlobal, draftUseGlobal }: AssistantMemoryPanelProps) {
   return (
     <MemoryStorePanel
+      key={`${assistantId}:${savedUseGlobal}`}
       mode="assistant"
       base={`assistants/${assistantId}/memories`}
       reloadKey={`${assistantId}:${savedUseGlobal}`}
@@ -177,12 +180,17 @@ interface MemoryStorePanelProps {
 }
 
 function MemoryStorePanel({ mode, base, reloadKey, savedUseGlobal, draftUseGlobal }: MemoryStorePanelProps) {
-  const { t } = useTranslation("settings");
+  const { t, i18n } = useTranslation("settings");
   const [data, setData] = React.useState<MemoryFilesResponse | null>(null);
   const [loading, setLoading] = React.useState(false);
   const [expanded, setExpanded] = React.useState<Record<string, MemoryFileDetail | "loading">>({});
-  const [editing, setEditing] = React.useState<Editing>(null);
-  const [creating, setCreating] = React.useState<{ path: string; content: string } | null>(null);
+  const scope = data?.scope ?? (savedUseGlobal ? "global" : "assistant");
+  const library = scope === "global" ? "global" : base;
+  const [edits, setEdits] = useSettingsDraft<Record<string, Editing>>(`memory:${library}`, {});
+  const [creating, setCreating] = useSettingsDraft<{ path: string; content: string } | null>(`memory:new:${library}`, null);
+  const newPath = React.useRef<HTMLInputElement>(null);
+  const newContent = React.useRef<HTMLTextAreaElement>(null);
+  const editors = React.useRef(new Map<string, HTMLTextAreaElement>());
   const [busy, setBusy] = React.useState(false);
   const [deleteTarget, setDeleteTarget] = React.useState<MemoryFileSummary | null>(null);
 
@@ -327,13 +335,17 @@ function MemoryStorePanel({ mode, base, reloadKey, savedUseGlobal, draftUseGloba
   };
 
   const startEdit = async (path: string) => {
-    const current = expanded[path];
-    const detail = current && current !== "loading" ? current : await fetchFile(path);
-    if (detail) setEditing({ path: detail.path, version: detail.version, content: detail.content });
+    if (!edits[path]) {
+      const current = expanded[path];
+      const detail = current && current !== "loading" ? current : await fetchFile(path);
+      if (detail) setEdits(previous => previous[path] ? previous : {
+        ...previous, [path]: { path, version: detail.version, content: detail.content },
+      });
+    }
+    requestAnimationFrame(() => editors.current.get(path)?.focus());
   };
 
-  const save = async () => {
-    if (!editing) return;
+  const save = async (editing: Editing) => {
     if (memoryContentError(editing.content, maxBytes)) {
       toast.error(t("assistants.memory.error_too_large", { max: Math.floor(maxBytes / 1024) }));
       return;
@@ -346,7 +358,12 @@ function MemoryStorePanel({ mode, base, reloadKey, savedUseGlobal, draftUseGloba
         ifVersion: editing.version,
       });
       setExpanded((current) => ({ ...current, [saved.path]: saved }));
-      setEditing(null);
+      setEdits(previous => {
+        const next = { ...previous };
+        if (next[saved.path] === editing) delete next[saved.path];
+        else if (next[saved.path]) next[saved.path] = { ...next[saved.path], version: saved.version };
+        return next;
+      });
       load();
     } catch (error) {
       // Keep the draft open so nothing typed is lost; the user can copy it and retry.
@@ -369,8 +386,15 @@ function MemoryStorePanel({ mode, base, reloadKey, savedUseGlobal, draftUseGloba
     }
     setBusy(true);
     try {
-      await api.put(`${base}/file`, { path, content: creating.content, ifVersion: NEW_FILE_VERSION });
-      setCreating(null);
+      const saved = await api.put<MemoryFileDetail>(`${base}/file`, { path, content: creating.content, ifVersion: NEW_FILE_VERSION });
+      let continued: Editing | undefined;
+      setCreating(current => {
+        if (current && current !== creating && normalizeMemoryPath(current.path) === path) {
+          continued = { path, version: saved.version, content: current.content };
+        }
+        return current === creating || continued ? null : current;
+      });
+      if (continued) setEdits(current => ({ ...current, [path]: continued! }));
       load();
     } catch (error) {
       if (error instanceof ApiError && error.code === 409) {
@@ -465,7 +489,6 @@ function MemoryStorePanel({ mode, base, reloadKey, savedUseGlobal, draftUseGloba
     }
   };
 
-  const scope = data?.scope ?? (savedUseGlobal ? "global" : "assistant");
   const files = data?.files ?? [];
   const dream = data?.dream ?? null;
   const privateFileCount = data?.privateFileCount ?? 0;
@@ -494,11 +517,11 @@ function MemoryStorePanel({ mode, base, reloadKey, savedUseGlobal, draftUseGloba
         <div className="space-y-0.5">
           <div className="flex items-center gap-2">
             <h2 className="text-sm font-semibold">
-              {mode === "global" ? t("assistants.memory.global_title") : t("assistants.memory.title")}
+              {mode === "global" ? t("assistants.memory.files_title") : t("assistants.memory.title")}
             </h2>
-            <Badge variant="secondary">
+            {mode === "assistant" && <Badge variant="secondary">
               {scope === "global" ? t("assistants.memory.scope_global") : t("assistants.memory.scope_assistant")}
-            </Badge>
+            </Badge>}
           </div>
           <p className="text-xs text-muted-foreground">
             {mode === "global"
@@ -532,7 +555,11 @@ function MemoryStorePanel({ mode, base, reloadKey, savedUseGlobal, draftUseGloba
             size="icon-sm"
             aria-label={t("assistants.memory.add")}
             title={t("assistants.memory.add")}
-            onClick={() => setCreating({ path: "/topics/", content: "" })}
+            onClick={() => {
+              if (creating) {
+                (creating.content ? newContent : newPath).current?.focus();
+              } else setCreating({ path: "/topics/", content: "" });
+            }}
           >
             <Plus className="size-4" />
           </Button>
@@ -604,12 +631,16 @@ function MemoryStorePanel({ mode, base, reloadKey, savedUseGlobal, draftUseGloba
       {creating ? (
         <div className="space-y-2 rounded-lg border p-3">
           <Input
+            ref={newPath}
+            autoFocus
             value={creating.path}
             onChange={(event) => setCreating({ ...creating, path: event.target.value })}
             placeholder="/topics/food.md"
             aria-label={t("assistants.memory.path")}
           />
           <Textarea
+            ref={newContent}
+            aria-label={t("common.content")}
             value={creating.content}
             onChange={(event) => setCreating({ ...creating, content: event.target.value })}
             placeholder={t("assistants.memory.add_placeholder")}
@@ -634,7 +665,7 @@ function MemoryStorePanel({ mode, base, reloadKey, savedUseGlobal, draftUseGloba
           const directory = memoryDirectoryOf(file.path);
           const showDirectory = index === 0 || memoryDirectoryOf(files[index - 1].path) !== directory;
           const detail = expanded[file.path];
-          const isEditing = editing?.path === file.path;
+          const editing = edits[file.path];
           return (
             <React.Fragment key={file.path}>
               {showDirectory ? (
@@ -658,7 +689,7 @@ function MemoryStorePanel({ mode, base, reloadKey, savedUseGlobal, draftUseGloba
                         <span className="block text-xs break-words text-muted-foreground">{file.description}</span>
                       ) : null}
                       <span className="block text-xs text-muted-foreground">
-                        {t("assistants.memory.updated_at", { time: new Date(file.updatedAt).toLocaleString() })}
+                        {t("assistants.memory.updated_at", { time: formatEpochMillis(file.updatedAt, i18n.language) })}
                       </span>
                     </span>
                   </button>
@@ -666,7 +697,7 @@ function MemoryStorePanel({ mode, base, reloadKey, savedUseGlobal, draftUseGloba
                     type="button"
                     variant="ghost"
                     size="icon-sm"
-                    aria-label={t("assistants.memory.edit")}
+                    aria-label={`${t("assistants.memory.edit")} ${file.path}`}
                     title={t("assistants.memory.edit")}
                     onClick={() => void startEdit(file.path)}
                   >
@@ -676,28 +707,32 @@ function MemoryStorePanel({ mode, base, reloadKey, savedUseGlobal, draftUseGloba
                     type="button"
                     variant="ghost"
                     size="icon-sm"
-                    aria-label={t("common.delete")}
+                    aria-label={`${t("common.delete")} ${file.path}`}
                     title={t("common.delete")}
                     onClick={() => setDeleteTarget(file)}
                   >
                     <Trash2 className="size-4" />
                   </Button>
                 </div>
-                {isEditing ? (
+                {editing ? (
                   <div className="mt-2 space-y-2">
                     <p className="text-xs text-muted-foreground">{t("assistants.memory.edit_warning")}</p>
                     <Textarea
+                      ref={field => {
+                        if (field) editors.current.set(file.path, field);
+                        else editors.current.delete(file.path);
+                      }}
+                      aria-label={file.path}
                       value={editing.content}
-                      onChange={(event) => setEditing({ ...editing, content: event.target.value })}
+                      onChange={event => setEdits(current => ({ ...current, [file.path]: { ...editing, content: event.target.value } }))}
                       rows={12}
                       className="font-mono text-xs"
-                      autoFocus
                     />
                     <div className="flex gap-2">
-                      <Button type="button" size="sm" disabled={busy} onClick={() => void save()}>
+                      <Button type="button" size="sm" disabled={busy} onClick={() => void save(editing)}>
                         {busy ? t("common.saving") : t("common.save")}
                       </Button>
-                      <Button type="button" size="sm" variant="outline" onClick={() => setEditing(null)}>
+                      <Button type="button" size="sm" variant="outline" onClick={() => setEdits(({ [file.path]: _, ...rest }) => rest)}>
                         {t("common.cancel")}
                       </Button>
                     </div>

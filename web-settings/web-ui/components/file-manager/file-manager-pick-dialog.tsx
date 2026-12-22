@@ -19,18 +19,16 @@ export function FileManagerPickDialog({
   const { t } = useTranslation("fileManager");
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="flex h-[85svh] flex-col gap-0 p-0 sm:max-w-6xl">
-        <DialogHeader className="border-b px-4 py-3">
+      <DialogContent className="flex h-[94dvh] max-w-[calc(100%-0.75rem)] flex-col gap-0 p-0 sm:max-w-6xl">
+        <DialogHeader className="gap-1 border-b py-2 pr-10 pl-3 text-left">
           <DialogTitle>{t("title")}</DialogTitle>
-          <DialogDescription>{t("pick_hint")}</DialogDescription>
+          <DialogDescription className="text-xs">{t("pick_hint")}</DialogDescription>
         </DialogHeader>
         {open ? (
           <FileManagerPanes
             className="min-h-0 flex-1"
-            onSend={(files) => {
-              onPicked(files);
-              onOpenChange(false);
-            }}
+            onPicked={onPicked}
+            onDone={() => onOpenChange(false)}
           />
         ) : null}
       </DialogContent>

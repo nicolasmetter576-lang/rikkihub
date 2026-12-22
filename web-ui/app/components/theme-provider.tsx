@@ -16,6 +16,7 @@ export const COLOR_THEMES: ColorTheme[] = [
 const COLOR_THEME_STORAGE_SUFFIX = "-color";
 const CUSTOM_THEME_LIGHT_STORAGE_SUFFIX = "-custom-light";
 const CUSTOM_THEME_DARK_STORAGE_SUFFIX = "-custom-dark";
+const CUSTOM_THEME_SOURCE_STORAGE_SUFFIX = "-custom-source";
 const CUSTOM_THEME_STYLE_ID = "rikkihub-custom-theme";
 
 type ThemeProviderProps = {
@@ -28,6 +29,7 @@ type ThemeProviderProps = {
 export type CustomThemeCss = {
   light: string;
   dark: string;
+  source?: string;
 };
 
 export const iconPacks = ["line", "physical"] as const;
@@ -168,6 +170,7 @@ export function ThemeProvider({
   const colorThemeStorageKey = `${storageKey}${COLOR_THEME_STORAGE_SUFFIX}`;
   const customThemeLightStorageKey = `${storageKey}${CUSTOM_THEME_LIGHT_STORAGE_SUFFIX}`;
   const customThemeDarkStorageKey = `${storageKey}${CUSTOM_THEME_DARK_STORAGE_SUFFIX}`;
+  const customThemeSourceStorageKey = `${storageKey}${CUSTOM_THEME_SOURCE_STORAGE_SUFFIX}`;
 
   const appearanceKey = storageKey + "-appearance";
   const [appearance, updateAppearance] = useState(() => readAppearance(appearanceKey));
@@ -197,6 +200,7 @@ export function ThemeProvider({
   const [customThemeCss, setCustomThemeCss] = useState<CustomThemeCss>(() => ({
     light: readThemeValue(customThemeLightStorageKey) ?? "",
     dark: readThemeValue(customThemeDarkStorageKey) ?? "",
+    source: readThemeValue(customThemeSourceStorageKey) ?? undefined,
   }));
 
   useEffect(() => {
@@ -275,11 +279,31 @@ export function ThemeProvider({
 
   const setCustomThemeCssValue = useCallback(
     (themeCss: CustomThemeCss) => {
-      localStorage.setItem(customThemeLightStorageKey, themeCss.light);
-      localStorage.setItem(customThemeDarkStorageKey, themeCss.dark);
+      const changes = [
+        [customThemeLightStorageKey, themeCss.light],
+        [customThemeDarkStorageKey, themeCss.dark],
+        [customThemeSourceStorageKey, themeCss.source],
+      ] as const;
+      const previous = changes.map(([key]) => localStorage.getItem(key));
+      let written = 0;
+      try {
+        for (const [key, value] of changes) {
+          if (value === undefined) localStorage.removeItem(key);
+          else localStorage.setItem(key, value);
+          written++;
+        }
+      } catch (error) {
+        for (let i = written - 1; i >= 0; i--) {
+          const [key] = changes[i];
+          const value = previous[i];
+          if (value === null) localStorage.removeItem(key);
+          else localStorage.setItem(key, value);
+        }
+        throw error;
+      }
       setCustomThemeCss(themeCss);
     },
-    [customThemeDarkStorageKey, customThemeLightStorageKey],
+    [customThemeDarkStorageKey, customThemeLightStorageKey, customThemeSourceStorageKey],
   );
 
   const value = useMemo<ThemeProviderState>(

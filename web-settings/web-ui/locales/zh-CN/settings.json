@@ -114,17 +114,30 @@
     "name": "名称",
     "description": "描述",
     "content": "内容",
-    "optional": "可选"
+    "optional": "可选",
+    "retry": "重试",
+    "load_failed": "读取失败",
+    "refresh_failed": "刷新失败，仍显示上次读取的内容",
+    "undo": "撤销",
+    "save_copy": "另存为新项目",
+    "unsaved": "未保存",
+    "invalid_range": "请按「{{label}}」的范围填写",
+    "copied": "已复制",
+    "integer_range": "请输入 {{range}} 范围内的整数",
+    "manage": "管理",
+    "discard": "放弃修改",
+    "position": "移动「{{name}}」到第几位"
   },
   "assistants": {
     "title": "助手",
-    "description": "管理助手配置。改动会立刻同步到聊天页。",
+    "description": "保存助手后同步到对话。技能和自动续写等开关即时生效。",
     "new": "新建助手",
     "empty": "还没有助手",
     "default_badge": "默认",
     "disabled_badge": "已停用",
     "delete_confirm": "确定删除助手「{{name}}」吗？其对话和记忆也会被删除。",
     "cannot_delete_default": "默认助手不能删除",
+    "rename": "修改助手名称",
     "create_name_placeholder": "助手名称（可选）",
     "move_up": "上移",
     "move_down": "下移",
@@ -206,7 +219,7 @@
       },
       "chart_display": {
         "label": "原生图表",
-        "desc": "让 AI 在 Android App 中显示折线、柱状和散点图及数据表格。图片导出须在 App 中手动操作；网页开关不会保存图片，也不新增浏览器图表渲染。"
+        "desc": "网页可查看图表并导出图片，App 内导出需手动操作。此开关只启用助手工具，不新增浏览器图表渲染方式。"
       },
       "pseudo_io": {
         "label": "伪工具读写",
@@ -214,20 +227,21 @@
       }
     },
     "hints": {
-      "temperature": "0–2，留空使用提供商默认值",
-      "top_p": "0–1，留空使用提供商默认值",
+      "temperature": "0–2",
+      "top_p": "0–1",
       "context_limit": "0 表示不限制",
       "max_tokens": "留空表示不限制",
-      "top_k": "1–100000，留空表示不发送",
-      "frequency_penalty": "−2 到 2，留空表示不发送",
-      "presence_penalty": "−2 到 2，留空表示不发送",
-      "repetition_penalty": "0.01–3，留空表示不发送",
-      "min_p": "0–1，留空表示不发送",
-      "top_a": "0–1，留空表示不发送",
-      "seed": "0 或更大，留空表示不发送",
+      "top_k": "1–100000",
+      "frequency_penalty": "−2 到 2",
+      "presence_penalty": "−2 到 2",
+      "repetition_penalty": "0.01–3",
+      "min_p": "0–1",
+      "top_a": "0–1",
+      "seed": "0 或更大",
       "sampling_desc": "不填就不发送（酒馆预设会带进来）。各服务只取自己认识的：OpenAI 兼容服务全部，Claude 只取 Top K，Gemini 取 Top K、两个惩罚和种子。",
       "time_reminder_interval": "至少 1 分钟",
-      "message_template": "默认 {{ '{{ message }}' }}"
+      "message_template": "默认 {{ '{{ message }}' }}",
+      "sampling_defaults": "温度和 Top P 留空时使用提供商默认值。"
     },
     "memory": {
       "title": "记忆",
@@ -300,7 +314,8 @@
       "dream_last_changed": "上次记忆整理修改了 {{count}} 个文件",
       "dream_last_nothing": "上次记忆整理未发现新内容",
       "dream_failed": "整理记忆失败 · {{error}}",
-      "dream_failed_to_start": "无法开始整理记忆"
+      "dream_failed_to_start": "无法开始整理记忆",
+      "files_title": "记忆文件"
     },
     "skills": {
       "title": "技能",
@@ -313,7 +328,21 @@
     "importing_preset": "导入中…",
     "export_preset": "导出为酒馆预设",
     "preset_imported": "预设已导入，共 {{prompts}} 条提示词，{{regex}} 个正则脚本原本已关闭，跳过 {{skipped}} 项敏感连接设置。",
-    "import_preset_failed": "无法导入预设"
+    "import_preset_failed": "无法导入预设",
+    "access": {
+      "web": "联网搜索",
+      "memory": "记忆",
+      "mcp": "MCP"
+    },
+    "save": "保存助手",
+    "use_saved": "使用已保存版本",
+    "save_continue": "保存助手并继续",
+    "source_choice": "{{action}}使用哪个版本？",
+    "immediate": "即时生效",
+    "workspace_missing": "原工作区已不可用",
+    "workspace_unknown": "保留当前绑定",
+    "search": "搜索助手",
+    "no_match": "没有匹配的助手"
   },
   "providers": {
     "model_options": {
@@ -336,7 +365,11 @@
     "interactions_hint": "为文本请求启用 Gemini Interactions。默认关闭，仅在保存后生效。",
     "interactions_vertex_hint": "Vertex AI 不支持 Interactions API，已保存的选择会保留。",
     "stream_function_call_arguments_hint": "工具参数（如正在写入的文件正文）边生成边显示。仅支持 Vertex 上的 Gemini 3 及以后的模型；模型不接受时会自动退回原来的方式。",
-    "save_config": "保存配置",
+    "save_config": "保存连接",
+    "connection_conflict": "这次修改涉及的设置也在别处改过。请核对连接后选择要保留的内容。",
+    "keep_changes": "保留本页修改",
+    "restore_conflicts": "仅还原冲突项",
+    "save_model": "保存模型",
     "models_title": "模型",
     "models_dev": {
       "title": "models.dev 模型能力与参考价",
@@ -348,14 +381,31 @@
       "status_failed": "暂时无法读取更新状态，可继续编辑模型。"
     },
     "add_model": "添加模型",
-    "fetch_remote": "拉取远程模型",
-    "fetching_remote": "拉取中...",
+    "fetch_remote": "获取远程模型",
+    "fetching_remote": "正在获取模型…",
+    "save_fetch": "保存并获取",
+    "fetch_saved": "用已保存的连接获取",
+    "catalog_source": "{{time}} 获取 · 已保存的连接 · {{source}}",
+    "catalog_older": "连接已更改，下方是之前获取的目录",
+    "catalog_saved_only": "未使用当前草稿",
+    "kept_catalog": "下方仍显示上次获取的目录。",
+    "filter_models": "搜索模型名称或 ID",
+    "no_matching_model": "没有匹配的模型",
+    "already_added": "已添加",
+    "all_added": "已添加全部型号",
+    "selected_count": "已选 {{count}} 个",
     "import_selected": "导入选中",
-    "import_failed_count": "{{count}} 个模型导入失败",
-    "no_remote_models": "没有可导入的远程模型",
-    "remote_error": "拉取失败：{{error}}",
+    "import_progress": "正在导入 · 已处理 {{done}} / {{total}}",
+    "import_result": "本次导入成功 {{added}} 个，失败 {{failed}} 个",
+    "no_remote_models": "远程目录没有返回模型",
+    "remote_error": "获取远程模型失败 · {{error}}",
+    "delete_provider": "删除提供商「{{name}}」",
+    "delete_model": "删除模型「{{name}}」",
     "delete_model_confirm": "确定删除模型「{{name}}」吗？",
-    "model_json_invalid": "自定义头/请求体的 JSON 格式无效",
+    "model_json_invalid": "「{{field}}」的 JSON 语法有误，请检查引号、逗号和括号。",
+    "model_json_array": "「{{field}}」需要 JSON 数组。没有条目时填 []。",
+    "restore_headers": "还原请求头",
+    "restore_bodies": "还原请求体",
     "headers": {
       "title": "提供商自定义请求头",
       "json_label": "请求头（JSON 数组）",
@@ -363,7 +413,7 @@
       "choose_name": "选择名称",
       "format_hint": "格式为 [{\"name\":\"X-Header\",\"value\":\"\"}]。名称和值必须是字面字符串。空白名称会被忽略，其他名称必须是 RFC7230 token。值只允许可打印 ASCII 和 TAB，不允许 CR/LF、DEL 或 Unicode。保存时不裁剪值，OkHttp 在传输时可能裁剪。",
       "priority_hint": "请求参数／模型／助手的同名请求头覆盖提供商（不区分大小写）。提供商请求头不能替代适配器或 OAuth 凭证。原有请求级认证头行为不变，请避免重复设置同名认证头。手工提供商 session 请求头优先于独立请求生成的默认值，但显式对话 ID 优先。",
-      "save_hint": "点击「保存配置」才会应用请求头。空输入或 [] 清空提供商请求头。设置更新不会覆盖未保存草稿。值可能包含密钥，请勿分享。常用选项只提供名称，不预填值或凭证。",
+      "save_hint": "点击「保存连接」应用请求头。留空或填 [] 可清空提供商请求头。设置更新不会覆盖未保存草稿。值可能包含密钥，请勿分享。常用选项只提供名称，不预填值或凭证。",
       "errors": {
         "json": "请求头必须是有效 JSON。",
         "shape": "请求头必须是对象数组，每项 name 和 value 均为字面字符串。",
@@ -427,8 +477,10 @@
       "title": "消费上限",
       "desc": "该提供商的模型花费达到这个数（美元，按模型价格估算；没填价格的模型不计）时提醒你，并停用它的模型，直到在这里手动解除。从设置上限或解除限制的那一刻开始累计。",
       "none": "未设置",
+      "stale": "刷新失败，上次读取 · {{status}}",
+      "discard": "撤销输入",
       "status": "已用 {{spent}} / 上限 {{limit}}",
-      "blocked": "已达上限 {{limit}}，提供商已停用",
+      "blocked": "已达上限 {{limit}}，模型暂停使用",
       "input": "上限（美元）",
       "lift": "解除限制",
       "remove": "取消上限",
@@ -442,7 +494,7 @@
       "rotation_hint": "轮询会在可用凭证间均匀轮换；主备顺延优先固定使用第一条健康凭证（适合缓存命中）。",
       "api_key_pool_title": "API 密钥池（已启用 {{enabled}}/{{total}}）",
       "sa_pool_title": "服务账号池（已启用 {{enabled}}/{{total}}）",
-      "save_required_hint": "修改凭证或策略后，请保存连接配置。",
+      "save_required_hint": "修改凭证或策略后，点击「保存连接」应用。",
       "reset_cooldown": "重置冷却",
       "reset_done": "已清除冷却与异常状态",
       "batch_paste": "批量粘贴",
@@ -458,13 +510,14 @@
       "import": "导入",
       "empty_sas": "尚未配置服务账号。",
       "label_placeholder": "备注名称（可选）",
+      "sa_item": "服务账号 {{index}}",
       "sa_location_optional": "区域（可选，留空继承提供商默认）",
       "default_location_hint": "服务账号未单独填写区域时，使用默认区域（如 us-central1 / global）。",
       "inherited_location": "继承默认",
       "duplicate": "复制",
       "test": "测试",
       "test_ok": "凭证测试成功",
-      "target_unsaved": "连接设置与已保存的配置不一致。请先核对并保存，再测试凭证。",
+      "target_unsaved": "连接有改动。可用已保存的连接获取模型，也可直接「保存并获取」。单独测试凭证时只使用已核对的地址。",
       "target_changed": "测试目标已更改，未发送凭证。请重新打开提供商并核对连接设置。",
       "test_inconclusive": "未获取到模型，暂时无法确认凭证是否有效。",
       "test_failed": "凭证测试失败：{{error}}",
@@ -476,6 +529,7 @@
       "status_empty": "未配置"
     },
     "search": "搜索名称、类型或模型",
+    "close_search": "清除并关闭提供商搜索",
     "no_matches": "没有匹配的提供商",
     "unsaved": "连接配置有未保存修改"
   },
@@ -503,7 +557,19 @@
     "transports": {
       "sse": "SSE",
       "streamable_http": "Streamable HTTP"
-    }
+    },
+    "changed": "其他设备刚刚更新了这项设置，草稿已保留。请核对变更后再保存。",
+    "conflict": "「{{field}}」也在其他设备上改过",
+    "remote": "采用设备上的值",
+    "local": "保留我的修改",
+    "preserve": "保留原值",
+    "clear": "清空值",
+    "cleared": "保存后清空",
+    "no_value": "值为空",
+    "renamed": "改名后保留 {{name}} 的原值",
+    "new_url": "将沿用已保存的请求头访问 {{url}}",
+    "keep_headers": "保存并沿用请求头",
+    "header_changed": "原请求头已变动。请填写新值，或选择清空。"
   },
   "cache_keep_alive": {
     "title": "缓存保活",
@@ -519,7 +585,19 @@
     "error_max_duration": "上限必须是正整数",
     "error_max_le_interval": "保活上限必须大于保活间隔",
     "note": "重放失败、上下文改变、迟到超过 15 秒或达到上限时停止，等待下一次请求重新开始。",
-    "menu_item": "缓存保活"
+    "menu_item": "缓存保活",
+    "save_times": "保存时间设置",
+    "unknown": "当前已保存的保活状态和时间设置未知。",
+    "status_unknown": "当前状态未知",
+    "turn_on": "开启保活",
+    "turn_off": "关闭保活",
+    "switch_only_hint": "直接开启或关闭仅更新总开关，不会更改已保存的时间设置。",
+    "timing_unknown_hint": "当前已保存的时间设置未知，输入框占位符仅为建议默认值。填写两项后提交仅更新时间，不会更改启停开关。",
+    "interval_placeholder": "示例：270",
+    "max_duration_placeholder": "示例：30",
+    "saved_interval": "当前已保存 {{value}} 秒",
+    "saved_max_duration": "当前已保存 {{value}} 分钟",
+    "reset_draft": "恢复已保存值"
   },
   "reasoning": {
     "off": "关闭",
@@ -584,7 +662,8 @@
     "error_not_template": "这不是 RikkiHub 提示词模板。",
     "error_newer": "这个模板由更新版本的应用生成。",
     "error_too_large": "模板太大，无法导入。",
-    "error_invalid": "模板的 id、名称、基础模板或语言不合法。"
+    "error_invalid": "模板的 id、名称、基础模板或语言不合法。",
+    "copy_all": "复制完整清单"
   },
   "tool_execution": {
     "title": "工具执行",
@@ -691,10 +770,13 @@
       "deleted_revealed": "已删除，已恢复为内置版本。",
       "unsaved": "有未保存的修改",
       "discard_confirm": "放弃未保存的修改？",
-      "conflict": "文件已在别处修改。重新载入可查看最新版本（你的修改会丢失）。",
+      "conflict": "文件已在别处修改。可先载入最新版本，再决定是否换稿。",
       "reload": "重新载入",
       "select_file": "选择一个文件",
-      "not_found": "找不到这个技能"
+      "not_found": "找不到这个技能",
+      "copy_draft": "复制本地稿",
+      "use_remote": "换成最新版本",
+      "file_gone": "此文件已不在列表中，仍可复制本地稿。"
     }
   },
   "tuiqiao": {
@@ -743,7 +825,8 @@
     "extension_invalid": "编辑器不能把 .{{ext}} 当文本打开",
     "prompts": "默认改写提示词",
     "prompts_hint": "变量：{count} 候选数量，{explanation} 解释要求。文档上下文和输出格式会自动附加。",
-    "reset_prompt": "恢复默认"
+    "reset_prompt": "恢复默认",
+    "removed": "原角色已删除，仍可另存这份草稿。"
   },
   "zaizao": {
     "title": "再造",
@@ -755,8 +838,8 @@
     "model_hint": "选「助手模型」时使用当前助手的对话模型。",
     "reasoning": "思考强度",
     "temperature": "温度（0–2）",
-    "top_p": "Top P（0–1）",
-    "max_tokens": "最大输出 Token 数",
+    "top_p": "Top P（大于 0，最多 1）",
+    "max_tokens": "最大 Token 数（正整数）",
     "params_hint": "留空 = 使用模型的默认值。",
     "context_section": "上下文",
     "include_after": "发送后文",
@@ -1050,8 +1133,8 @@
     "enable": "启用局域网同步",
     "keep_alive": "后台保持同步",
     "keep_alive_desc": "只对「自动」方式的工作区起作用，开着时通知栏常驻。",
-    "device_name": "本机设备名",
-    "my_device_id": "本机设备 ID",
+    "device_name": "运行 RikkiHub 的设备名称",
+    "my_device_id": "RikkiHub 服务设备 ID",
     "my_device_id_desc": "在电脑的 Syncthing 里点「添加远程设备」，粘贴这个 ID。",
     "copy": "复制",
     "copied": "已复制",
@@ -1084,6 +1167,9 @@
     "pause_device": "暂停这台设备",
     "remove_device": "取消配对",
     "remove_device_confirm": "取消和 {{name}} 的配对？所有工作区都不再和它同步，文件保留。",
-    "load_failed": "加载局域网同步状态失败"
+    "load_failed": "加载局域网同步状态失败",
+    "peer_name": "对方设备名称",
+    "empty_name": "请填写设备名称",
+    "all_shared": "没有尚未共享的本地工作区"
   }
 }

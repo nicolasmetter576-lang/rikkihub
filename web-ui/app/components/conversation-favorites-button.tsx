@@ -12,12 +12,14 @@ import {
 } from "~/components/sidebar-icon-mode";
 import { Button } from "~/components/ui/button";
 import { Dialog, DialogContent, DialogTitle, DialogTrigger } from "~/components/ui/dialog";
-import { ScrollArea } from "~/components/ui/scroll-area";
+import { usePanelDraft } from "~/hooks/use-panel-draft";
+import { loadPickerResults, usePickerResults, type LoadedResults } from "~/hooks/use-picker-results";
 import { cn } from "~/lib/utils";
 import api from "~/services/api";
 import type { FavoriteItemDto, FavoriteListResponse, FavoriteRecordDto } from "~/types";
 
 export interface ConversationFavoritesButtonProps {
+  assistantId?: string | null;
   onSelect: (id: string, nodeId?: string) => void;
 }
 
@@ -31,90 +33,100 @@ export function filterFavorites(items: FavoriteItemDto[], query: string): Favori
   );
 }
 
-export function ConversationFavoritesButton({ onSelect }: ConversationFavoritesButtonProps) {
+export function ConversationFavoritesButton({ onSelect, assistantId }: ConversationFavoritesButtonProps) {
   const { t, i18n } = useTranslation();
-  const [open, setOpen] = React.useState(false);
-  const [query, setQuery] = React.useState("");
-  const [loading, setLoading] = React.useState(false);
+  const { open, setOpen, query, setQuery, viewport, onScroll, restore: restorePosition } =
+    usePickerResults(`favorites/${assistantId}`);
+  const [request, load] = React.useState<"open" | "more" | "refresh" | null>(null);
+  const loading = request !== null;
   const [error, setError] = React.useState<string | null>(null);
-  const [data, setData] = React.useState<FavoriteListResponse | null>(null);
-  const [removingId, setRemovingId] = React.useState<string | null>(null);
-  const requestIdRef = React.useRef(0);
+  const [data, setData, isCurrent] = usePanelDraft<LoadedResults<FavoriteItemDto>>(`favoriteList/${assistantId}`);
+  const [removing, setRemoving] = usePanelDraft<string[]>(`favoriteRemoving/${assistantId}`);
+  const items = data?.items ?? [];
+  const visible = filterFavorites(items, query);
 
-  const load = React.useCallback(() => {
-    const requestId = ++requestIdRef.current;
-    setLoading(true);
-    setError(null);
-    api
-      .get<FavoriteListResponse>("favorites")
-      .then((result) => {
-        if (requestId === requestIdRef.current) setData(result);
-      })
-      .catch((loadError) => {
-        if (requestId !== requestIdRef.current) return;
-        setError(
-          loadError instanceof Error ? loadError.message : t("conversation_favorites.load_failed"),
-        );
-      })
-      .finally(() => {
-        if (requestId === requestIdRef.current) setLoading(false);
-      });
-  }, [t]);
+  function changeOpen(next: boolean) {
+    setOpen(next);
+    load(next ? "open" : null);
+  }
 
   React.useEffect(() => {
-    if (open) {
-      load();
-    } else {
-      requestIdRef.current += 1;
-      setQuery("");
-      setError(null);
-    }
-  }, [open, load]);
+    if (!request) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    setError(null);
+    void loadPickerResults(data, request, signal, item => item.id, offset =>
+      api.get<FavoriteListResponse>("favorites", {
+        signal,
+        searchParams: offset ? { offset } : {},
+        retry: 0,
+      }),
+    ).then(
+      result => {
+        if (signal.aborted || !isCurrent()) return;
+        load(null);
+        setData(result);
+      },
+      error => {
+        if (signal.aborted || !isCurrent()) return;
+        load(null);
+        setError(error instanceof Error ? error.message : t("conversation_favorites.load_failed"));
+      },
+    );
+    // A delete or undo changes the offset. Resume the same read against the updated list.
+    return () => controller.abort();
+  }, [request, data, setData, t]);
+  React.useLayoutEffect(() => {
+    if (open && data) restorePosition();
+  }, [open, data, restorePosition]);
 
   const restore = React.useCallback(
-    async (record: FavoriteRecordDto) => {
+    async (record: FavoriteRecordDto, item: FavoriteItemDto, nextId: string | undefined) => {
       try {
         await api.post("favorites/restore", record);
-        load();
+        setData(current => {
+          if (!current || current.items.some(other => other.id === item.id ||
+            (other.conversationId === item.conversationId && other.nodeId === item.nodeId))) return current;
+          const restored = [...current.items];
+          const index = restored.findIndex(other => other.id === nextId || other.createdAt < item.createdAt);
+          restored.splice(index < 0 ? restored.length : index, 0, item);
+          return { ...current, items: restored, offset: current.offset + 1 };
+        });
       } catch {
         toast.error(t("conversation_favorites.restore_failed"));
       }
     },
-    [load, t],
+    [setData, t],
   );
 
-  const remove = React.useCallback(
-    async (item: FavoriteItemDto) => {
-      setRemovingId(item.id);
-      try {
-        const record = await api.delete<FavoriteRecordDto>(
-          `favorites/${encodeURIComponent(item.id)}`,
-        );
-        setData((current) =>
-          current
-            ? { ...current, items: current.items.filter((it) => it.id !== item.id) }
-            : current,
-        );
-        toast.success(t("conversation_favorites.removed"), {
-          action: {
-            label: t("conversation_favorites.undo"),
-            onClick: () => void restore(record),
-          },
-        });
-      } catch {
-        toast.error(t("conversation_favorites.remove_failed"));
-      } finally {
-        setRemovingId(null);
-      }
-    },
-    [restore, t],
-  );
-
-  const items = data?.items ?? [];
-  const visible = filterFavorites(items, query);
+  async function remove(item: FavoriteItemDto) {
+    const nextId = items[items.indexOf(item) + 1]?.id;
+    setRemoving(ids => [...(ids ?? []), item.id]);
+    try {
+      const record = await api.delete<FavoriteRecordDto>(
+        `favorites/${encodeURIComponent(item.id)}`,
+      );
+      setData(current => {
+        if (!current) return current;
+        const remaining = current.items.filter(other => other.id !== item.id);
+        if (remaining.length === current.items.length) return current;
+        return { ...current, items: remaining, offset: current.offset - 1 };
+      });
+      toast.success(t("conversation_favorites.removed"), {
+        action: {
+          label: t("conversation_favorites.undo"),
+          onClick: () => void restore(record, item, nextId),
+        },
+      });
+    } catch {
+      toast.error(t("conversation_favorites.remove_failed"));
+    } finally {
+      setRemoving(ids => ids?.filter(id => id !== item.id));
+    }
+  }
 
   return (
-    <Dialog open={open} onOpenChange={setOpen}>
+    <Dialog open={open} onOpenChange={changeOpen}>
       <SidebarIconTooltip label={t("conversation_favorites.title")} collapsedOnly>
         <DialogTrigger asChild>
           <Button
@@ -131,13 +143,13 @@ export function ConversationFavoritesButton({ onSelect }: ConversationFavoritesB
           </Button>
         </DialogTrigger>
       </SidebarIconTooltip>
-      <DialogContent className="max-h-[80svh] max-w-xl overflow-hidden p-0">
+      <DialogContent className="flex max-h-[80dvh] max-w-xl flex-col gap-1 overflow-y-auto p-0">
         <DialogTitle className="sr-only">{t("conversation_favorites.title")}</DialogTitle>
 
         <div className="flex items-center gap-2 border-b px-4 py-3 pr-12">
           <Star className="size-4 shrink-0 text-muted-foreground" />
           <input
-            className="flex-1 bg-transparent text-sm outline-none placeholder:text-muted-foreground"
+            className="min-w-0 flex-1 bg-transparent text-sm outline-none placeholder:text-muted-foreground"
             value={query}
             onChange={(event) => setQuery(event.target.value)}
             placeholder={t("conversation_favorites.filter_placeholder")}
@@ -150,13 +162,18 @@ export function ConversationFavoritesButton({ onSelect }: ConversationFavoritesB
             aria-label={t("conversation_favorites.refresh")}
             title={t("conversation_favorites.refresh")}
             disabled={loading}
-            onClick={load}
+            onClick={() => load("refresh")}
           >
             <RefreshCw className={cn("size-4", loading && "animate-spin")} />
           </Button>
         </div>
 
-        <ScrollArea className="h-[420px]">
+        {data && <div className="flex shrink-0 flex-wrap items-center justify-between gap-1 px-4 text-xs text-muted-foreground">
+          <span>{t("conversation_favorites.range", { count: items.length })}</span>
+          {data.truncated && <Button type="button" size="xs" variant="ghost" disabled={loading}
+            onClick={() => load("more")}>{t("conversation_favorites.older")}</Button>}
+        </div>}
+        <div ref={viewport} onScroll={onScroll} className="min-h-0 max-h-[420px] overflow-y-auto overscroll-contain">
           <div className="p-2">
             {loading && !data ? (
               <div className="px-2 py-6 text-center text-sm text-muted-foreground">
@@ -173,15 +190,14 @@ export function ConversationFavoritesButton({ onSelect }: ConversationFavoritesB
             ) : null}
             {!error && items.length > 0 && visible.length === 0 ? (
               <div className="px-2 py-6 text-center text-sm text-muted-foreground">
-                {t("conversation_favorites.no_match")}
+                {t(data?.truncated ? "conversation_favorites.partial" : "conversation_favorites.no_match")}
               </div>
             ) : null}
-            {!error &&
-              visible.map((item) => {
+            {visible.map((item) => {
                 const deleted = item.status === "conversation_deleted";
                 return (
                   <div
-                    key={item.id}
+                    key={item.id} data-result-id={item.id}
                     className="group/fav flex items-start gap-1 rounded-md transition hover:bg-muted"
                   >
                     <button
@@ -195,7 +211,7 @@ export function ConversationFavoritesButton({ onSelect }: ConversationFavoritesB
                         } else {
                           onSelect(item.conversationId, item.nodeId);
                         }
-                        setOpen(false);
+                        changeOpen(false);
                       }}
                     >
                       <div className="min-w-0 flex-1">
@@ -226,7 +242,7 @@ export function ConversationFavoritesButton({ onSelect }: ConversationFavoritesB
                       className="mt-1.5 mr-1 shrink-0 opacity-60 group-hover/fav:opacity-100"
                       aria-label={t("conversation_favorites.remove")}
                       title={t("conversation_favorites.remove")}
-                      disabled={removingId === item.id}
+                      disabled={removing?.includes(item.id)}
                       onClick={() => void remove(item)}
                     >
                       <Trash2 className="size-4" />
@@ -235,12 +251,13 @@ export function ConversationFavoritesButton({ onSelect }: ConversationFavoritesB
                 );
               })}
             {data?.truncated ? (
-              <div className="px-2 py-3 text-center text-xs text-muted-foreground">
-                {t("conversation_favorites.truncated", { count: items.length })}
-              </div>
+              <Button type="button" variant="ghost" className="w-full" disabled={loading}
+                onClick={() => load("more")}>
+                {t(loading ? "conversation_favorites.loading" : "conversation_favorites.older")}
+              </Button>
             ) : null}
           </div>
-        </ScrollArea>
+        </div>
       </DialogContent>
     </Dialog>
   );

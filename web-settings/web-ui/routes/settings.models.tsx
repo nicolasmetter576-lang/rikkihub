@@ -1,3 +1,4 @@
+import { SettingsPending } from "~/components/settings-pending";
 import * as React from "react";
 import { useTranslation } from "react-i18next";
 import { SettingsPageHeader } from "@overlay/components/settings/settings-ui";
@@ -8,7 +9,7 @@ import { saveModelSlot } from "~/components/input/cli-catalog";
 export default function SettingsModels() {
   const { t } = useTranslation("cli");
   const settings = useSettingsStore(s => s.settings);
-  if (!settings) return null;
+  if (!settings) return <SettingsPending />;
   const translate = { modelId: settings.translateModeId, cliEffort: settings.translateCliEffort };
   return <div className="space-y-4">
     <SettingsPageHeader title={t("settings:nav.models")} />

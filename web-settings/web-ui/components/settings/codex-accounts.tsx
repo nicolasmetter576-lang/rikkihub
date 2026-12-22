@@ -1,3 +1,4 @@
+import { formatEpochMillis } from "@overlay/lib/storage-utils";
 import { useQuery, useMutation } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
@@ -42,7 +43,7 @@ export function useCodexAccounts(enabled = true) {
 }
 
 export function CodexAccounts() {
-  const { t } = useTranslation("settings");
+  const { t, i18n } = useTranslation("settings");
   const query = useCodexAccounts();
   const login = query.data?.login;
   const action = useMutation({
@@ -113,7 +114,7 @@ export function CodexAccounts() {
           <div className="flex flex-wrap items-center gap-2">
             <strong className="break-all">{label}</strong>
             <span className="text-muted-foreground">{t(`codex.${status}`)}</span>
-            {stale && <span>{t("codex.pending")} {catalogAt ? new Date(catalogAt).toLocaleString() : ""}</span>}
+            {stale && <span>{t("codex.pending")} {catalogAt ? formatEpochMillis(catalogAt, i18n.language) : ""}</span>}
             <Switch className="ml-auto" checked={enabled} disabled={action.isPending} aria-label={label}
               onCheckedChange={(checked) => action.mutate({ action: checked ? "enable" : "disable", key })}/>
           </div>
@@ -121,9 +122,9 @@ export function CodexAccounts() {
             {[usage.primary, usage.secondary].map((reading, index) => reading && (
               <span key={index}>{reading.windowMinutes && `${reading.windowMinutes / 60}h · `}
                 {t("codex.remaining")} {Math.round(100 - reading.usedPercent)}%
-                {reading.resetsAt && ` ↻ ${new Date(reading.resetsAt * 1000).toLocaleString()}`}</span>
+                {reading.resetsAt && ` ↻ ${formatEpochMillis(reading.resetsAt * 1000, i18n.language)}`}</span>
             ))}
-            <span>{t("codex.updated")} {new Date(usage.updatedAt).toLocaleString()}</span>
+            <span>{t("codex.updated")} {formatEpochMillis(usage.updatedAt, i18n.language)}</span>
           </div>}
           <div className="flex flex-wrap gap-2">
             <Button variant="outline" size="sm" disabled={action.isPending}

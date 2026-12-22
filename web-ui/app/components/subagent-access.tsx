@@ -89,13 +89,14 @@ type Source = "memory" | "web" | "mcp";
 export function WorkerSourceAccess({ id, source }: { id: string; source: Source }) {
   const { t } = useTranslation("workspace");
   const [open, setOpen] = React.useState(false);
+  const title = t(`settings:assistants.access.${source}`) + " · " + t("dispatch.sourceAccess");
   return <Dialog open={open} onOpenChange={setOpen}>
-    <Button variant="outline" className="self-start" type="button" onClick={() => setOpen(true)}>
-      {t("dispatch.sourceAccess")}
+    <Button variant="outline" className="h-auto min-h-9 max-w-full self-start whitespace-normal" type="button" onClick={() => setOpen(true)}>
+      {title}
     </Button>
     <DialogContent className="max-h-[85dvh] overflow-y-auto">
       <DialogHeader>
-        <DialogTitle>{t("dispatch.sourceAccess")}</DialogTitle>
+        <DialogTitle>{title}</DialogTitle>
         <DialogDescription>{t("dispatch.sourceHelp")}</DialogDescription>
         {source === "web" && <p className="text-sm text-muted-foreground">{t("dispatch.searchScope")}</p>}
       </DialogHeader>

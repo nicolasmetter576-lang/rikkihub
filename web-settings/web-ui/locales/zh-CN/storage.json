@@ -1,30 +1,31 @@
 {
   "nav": {
-    "back_to_chat": "返回聊天",
+    "back_to_chat": "返回对话",
     "title": "聊天附件"
   },
   "page": {
-    "title": "聊天附件",
-    "description": "浏览与管理已上传到本机的聊天附件（仅 upload 目录）。",
-    "notice_protected": "对话、消息队列、头像、背景和活跃草稿仍在使用的附件会保留。已无引用的附件可以直接清理。",
-    "notice_draft_window": "未发送的草稿附件只在浏览器侧可见：租约有效期 24 小时，长时间离线/关闭页面后草稿文件可能不再受保护，清理前请确认。"
+    "notice_protected": "对话、消息队列、头像、背景和活跃草稿仍在使用的附件会保留。",
+    "notice_draft_window": "未发送的草稿仅保存在当前浏览器。附件自上次续期起受保护 24 小时，长时间离线或关闭网页后可能被清理。"
   },
   "list": {
     "refresh": "刷新",
     "cancel": "取消",
     "retry": "重试",
     "load_failed": "加载文件列表失败",
-    "search_placeholder": "按文件名 / MIME 搜索…",
+    "search_placeholder": "文件名或类型",
     "apply": "搜索",
     "total": "共 {{count}} 个文件 · {{size}}",
     "filtered": "筛选 {{count}} 个 · {{size}}",
     "selected": "已选 {{count}} 项",
     "clear_selection": "清除选择",
     "delete_selected": "删除所选",
-    "select_all": "全选本页可删项",
+    "select_all": "全选已加载可删项",
     "load_more": "加载更多（{{loaded}}/{{total}}）",
     "empty": "没有已上传的附件",
-    "no_matches": "没有符合当前筛选条件的附件"
+    "no_matches": "没有符合当前筛选条件的附件",
+    "loading": "正在读取附件…",
+    "reset": "清空搜索和时间筛选",
+    "showing": "当前列表仍显示 {{scope}}"
   },
   "col": {
     "name": "文件名",
@@ -34,41 +35,47 @@
     "protection": "保护状态"
   },
   "reason": {
-    "referenced_db": "消息引用",
-    "referenced_session": "活跃对话",
-    "referenced_settings": "助手/设置",
-    "leased": "草稿租约",
+    "referenced_db": "仍被对话引用",
+    "referenced_session": "对话或队列正在使用",
+    "referenced_settings": "助手或设置正在使用",
+    "leased": "草稿暂时占用",
     "new_file": "新上传",
     "check_failed": "检查失败",
     "retained": "保留期内",
     "protected": "受保护",
     "gone": "已不存在",
-    "orphaned_row": "盘上缺失",
+    "orphaned_row": "找不到原文件",
     "none": "未检出引用"
   },
   "action": {
     "preview": "预览",
-    "download": "下载"
+    "download": "下载",
+    "recheck": "重新检查"
   },
   "delete": {
     "title": "删除所选附件",
-    "description": "将删除 {{count}} 个文件。删除前服务端会重新核对引用；仍被引用或受保护的项会被跳过。",
-    "warning": "删除不可恢复。被消息、助手设置或活跃草稿引用的文件不会被删除。"
+    "description": "将永久删除 {{count}} 项，预计释放 {{size}}。找不到原文件时只清理登记记录。",
+    "warning": "删除前会再次检查，仍在使用或受保护的附件将跳过。",
+    "progress": "正在处理 {{index}} / {{total}}",
+    "stop": "停止后续删除",
+    "stopping": "正在等当前结果",
+    "selected_from": "所选附件来自 {{scope}}"
   },
   "cleanup": {
     "title": "按时间清理",
-    "description": "清理所有聊天附件，列表的搜索与筛选不会缩小清理范围。",
+    "description": "清理范围包含所有已上传的聊天附件，搜索和时间筛选不影响清理范围。",
     "older_than": "{{days}} 天前",
     "confirm_description": "将永久删除早于 {{days}} 天的可删附件。执行时重新核对保护状态，实际释放空间可能变化。",
     "confirm_action": "永久删除 {{count}} 项 · 约 {{size}}",
-    "failed": "清理失败",
+    "failed": "未能确认清理结果，请刷新核对。",
     "truncated": "已达到上限，本次仅处理 {{count}} 项。",
     "estimate": "可删 {{count}} 项 · {{size}}",
     "protected": "预计跳过 {{count}} 项受保护的附件",
     "invalid": "另有 {{count}} 项无法安全读取",
     "limit": "符合条件的附件超过上限。本次仅预估和处理前 2000 项。",
     "none": "无可清理附件",
-    "estimate_failed": "无法预估可清理附件"
+    "estimate_failed": "无法预估可清理附件",
+    "all": "按时间清理全部附件"
   },
   "result": {
     "title": "处理结果",
@@ -76,7 +83,9 @@
     "status": {
       "deleted": "已删",
       "skipped": "跳过",
-      "failed": "失败"
+      "failed": "失败",
+      "pending": "尚未处理",
+      "unconfirmed": "未能确认"
     },
     "error": {
       "disk_delete_failed": "未能从磁盘删除文件",
@@ -86,10 +95,12 @@
       "internal_no_outcome": "未能确认删除结果",
       "not_found": "未找到附件记录"
     },
-    "all_deleted": "已完成全部删除"
+    "all_deleted": "已完成全部删除",
+    "unconfirmed": "{{count}} 项未能确认结果，请先刷新列表核对。",
+    "pending": "已停止后续删除，{{count}} 项尚未处理。"
   },
   "draft": {
-    "lease_failed": "草稿附件租约续期失败，附件保护可能在 24 小时后失效"
+    "lease_failed": "未能延长草稿附件的保护时间，保护可能在 24 小时后失效"
   },
   "common": {
     "cancel": "取消",
@@ -98,6 +109,8 @@
   },
   "filter": {
     "age_all": "全部时间",
-    "age_days": "早于 {{days}} 天"
+    "age_days": "早于 {{days}} 天",
+    "label": "按上传时间筛选",
+    "all_names": "所有文件名和类型"
   }
 }

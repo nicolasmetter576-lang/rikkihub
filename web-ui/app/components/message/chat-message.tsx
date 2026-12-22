@@ -6,6 +6,7 @@ import { useTranslation } from "react-i18next";
 
 import {
   AlertCircle,
+  Check,
   ChevronLeft,
   ChevronRight,
   Copy,
@@ -39,12 +40,14 @@ import { convertMessageToMarkdown, downloadMarkdown } from "~/lib/export-markdow
 import { cn } from "~/lib/utils";
 import { messageUsageStats, reportedTokenCount, type UsageMessage } from "~/lib/message-usage";
 import { Button } from "~/components/ui/button";
+import { Textarea } from "~/components/ui/textarea";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "~/components/ui/dialog";
 import api from "~/services/api";
 import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
+  DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "~/components/ui/dropdown-menu";
 import { qubaguRecordsOfParts, type QubaguPartRecord } from "@overlay/lib/qubagu";
@@ -148,6 +151,51 @@ function buildCopyText(parts: UIMessagePart[], t: TFunction): string {
     .filter((value): value is string => Boolean(value && value.trim().length > 0))
     .join("\n\n")
     .trim();
+}
+
+const nonBodyContent = 'button, [role="button"], [role="alert"], [hidden], [inert], script, style, .code-block-header, .katex-mathml';
+
+// Read the rendered text without moving the user's selection. A range can span several
+// text parts with tool calls in between, and either end may fall inside a Markdown node.
+function readBodyText(parts: HTMLElement[], range?: Range): string {
+  let result = "";
+  let separator = "";
+  const append = (text: string) => {
+    if (!text) return;
+    result += separator + text;
+    separator = "";
+  };
+  const visit = (node: Node) => {
+    if (range && !range.intersectsNode(node)) return;
+    if (node instanceof Text) {
+      append(node.data.slice(
+        node === range?.startContainer ? range.startOffset : 0,
+        node === range?.endContainer ? range.endOffset : undefined,
+      ));
+      return;
+    }
+    if (!(node instanceof HTMLElement) || node.matches(nonBodyContent)) return;
+    const style = getComputedStyle(node);
+    if (style.display === "none" || style.visibility === "hidden") return;
+    if (node.tagName === "BR") {
+      append("\n");
+      return;
+    }
+    const block = !style.display.startsWith("inline") && style.display !== "contents";
+    if (block && result) separator = "\n";
+    const clipped = range && (node.contains(range.startContainer) || node.contains(range.endContainer));
+    if (node instanceof HTMLDetailsElement && !node.open) {
+      const summary = node.querySelector(":scope > summary");
+      if (summary) visit(summary);
+    } else if (!clipped && !node.querySelector(nonBodyContent)) {
+      append(node.innerText);
+    } else {
+      node.childNodes.forEach(visit);
+    }
+    if (block && result) separator = "\n";
+  };
+  parts.forEach(visit);
+  return result;
 }
 
 function hasEditableContent(parts: UIMessagePart[]): boolean {
@@ -371,33 +419,46 @@ const ChatMessageActionsRow = React.memo(
     const [forking, setForking] = React.useState(false);
     const [favoriting, setFavoriting] = React.useState(false);
     const quoting = React.useRef(false);
-    const [citation, setCitation] = React.useState<{ text: string; selected: boolean } | null>(null);
+    const [menuText, setMenuText] = React.useState<{ body: string; selected?: string }>({ body: "" });
+    const citation = menuText.selected ?? menuText.body;
+    const [copied, setCopied] = React.useState(false);
+    const copyTimer = React.useRef(0);
+    const [manualCopy, setManualCopy] = React.useState<{ title: string; text: string }>();
+    React.useEffect(() => () => window.clearTimeout(copyTimer.current), []);
 
     const captureSelection = (event: React.SyntheticEvent<HTMLButtonElement>) => {
-      if (!onQuote) return;
-      const selection = window.getSelection();
-      const bubble = event.currentTarget.closest("[data-message-role]")?.querySelector("[data-message-bubble]");
+      const container = event.currentTarget.closest("[data-message-role]");
+      const bubble = container?.querySelector("[data-message-bubble]");
       const parts = Array.from(bubble?.querySelectorAll<HTMLElement>(':scope > [data-part="text"]') ?? []);
-      if (selection && !selection.isCollapsed && parts.some(part =>
-        part.contains(selection.anchorNode) && part.contains(selection.focusNode))) {
-        const text = selection.toString();
-        setCitation(text.trim() ? { text, selected: true } : null);
-        return;
+      const selection = window.getSelection();
+      let selected: string | undefined;
+      if (selection && !selection.isCollapsed) {
+        const range = selection.getRangeAt(0);
+        if (container?.contains(range.commonAncestorContainer)) {
+          const part = parts.find(part => part.contains(range.commonAncestorContainer));
+          selected = part && !part.querySelector(nonBodyContent)
+            ? selection.toString()
+            : readBodyText(parts, range);
+        }
       }
-      const text = parts.map(part => part.innerText).join("\n");
-      setCitation(text.trim() ? { text, selected: false } : null);
+      setMenuText({ body: readBodyText(parts), selected });
     };
 
-    const handleCopy = React.useCallback(async () => {
-      const text = buildCopyText(stripTitleFromParts(message.parts, message.role), t);
-      if (!text) return;
-
+    const handleCopy = async (text: string, title: string) => {
+      if (!text) {
+        toast.info(t("chat_message.copy_empty"));
+        return;
+      }
       try {
         await copyTextToClipboard(text);
+        window.clearTimeout(copyTimer.current);
+        setCopied(true);
+        copyTimer.current = window.setTimeout(() => setCopied(false), 2000);
       } catch {
-        // Ignore copy failures to keep action row interaction uninterrupted.
+        setCopied(false);
+        setManualCopy({ title, text });
       }
-    }, [message.parts, t]);
+    };
 
     const handleRegenerate = React.useCallback(async () => {
       if (!onRegenerate) return;
@@ -497,100 +558,142 @@ const ChatMessageActionsRow = React.memo(
     );
     const actionDisabled =
       loading || switchingBranch || regenerating || deleting || forking || favoriting;
+    const canReview = !isCliSession && message.role === "ASSISTANT";
+    const hasReviewActions = Boolean(activations || canReview);
+    const hasReplyActions = Boolean(onToggleFavorite || onRegenerate);
+    const hasResultVersion = canSwitchBranch && resultVersion >= 0;
+    const rowRef = React.useRef<HTMLDivElement>(null);
+    const [compact, setCompact] = React.useState(false);
+
+    React.useLayoutEffect(() => {
+      const row = rowRef.current;
+      if (!row || !hasReviewActions) return;
+      const groups = Array.from(row.children);
+      // The review group keeps its intrinsic width even when moved out of the flex flow.
+      const measure = () => {
+        const gap = parseFloat(getComputedStyle(row).columnGap);
+        const width = groups.reduce((sum, item) => sum + item.getBoundingClientRect().width, 0);
+        setCompact(width + gap * (groups.length - 1) > row.getBoundingClientRect().width);
+      };
+      const observer = new ResizeObserver(measure);
+      observer.observe(row);
+      groups.forEach(group => observer.observe(group));
+      measure();
+      return () => observer.disconnect();
+    }, [hasReviewActions, hasReplyActions, canSwitchBranch, hasResultVersion]);
+
+    const reviewActions = (inMenu: boolean) => (
+      <>
+        {activations && (
+          <ActivationsButton summary={activations} disabled={actionDisabled} alignRight={alignRight} inMenu={inMenu} />
+        )}
+        {canReview && (
+          <QubaguButton messageId={message.id} records={qubaguRecords} disabled={actionDisabled} alignRight={alignRight} inMenu={inMenu} />
+        )}
+      </>
+    );
 
     return (
       <div
+        ref={rowRef}
         className={cn(
-          "flex w-full items-center gap-1",
-          resultVersion >= 0 && "flex-wrap",
+          "relative flex w-full flex-wrap items-center gap-x-2 gap-y-1",
           alignRight ? "justify-end" : "justify-start",
         )}
       >
-        <Button
-          aria-label={t("chat_message.copy_message")}
-          disabled={actionDisabled}
-          onClick={() => {
-            void handleCopy();
-          }}
-          size="icon-xs"
-          title={t("chat_message.copy")}
-          type="button"
-          variant="ghost"
-        >
-          <AppearanceIcon slot="action/copy" fallback={Copy} className="size-3.5" />
-        </Button>
-
-        {canEdit && (
+        <span className="flex shrink-0 items-center gap-0.5 text-foreground/75">
           <Button
-            aria-label={t("chat_message.edit_message")}
+            aria-label={t("chat_message.copy_message")}
             disabled={actionDisabled}
             onClick={() => {
-              void onEdit?.(message);
+              const text = buildCopyText(stripTitleFromParts(message.parts, message.role), t);
+              void handleCopy(text, t("chat_message.copy_message"));
             }}
             size="icon-xs"
-            title={t("chat_message.edit")}
+            title={t("chat_message.copy_message")}
             type="button"
             variant="ghost"
           >
-            <AppearanceIcon slot="action/edit" className="size-3.5" />
+            {copied ? <Check className="size-3.5 text-primary" /> :
+              <AppearanceIcon slot="action/copy" fallback={Copy} className="size-3.5" />}
           </Button>
+
+          {canEdit && (
+            <Button
+              aria-label={t("chat_message.edit_message")}
+              disabled={actionDisabled}
+              onClick={() => {
+                void onEdit?.(message);
+              }}
+              size="icon-xs"
+              title={t("chat_message.edit")}
+              type="button"
+              variant="ghost"
+            >
+              <AppearanceIcon slot="action/edit" className="size-3.5" />
+            </Button>
+          )}
+
+          {canTranslate && onTranslate ? (
+            <TranslateActionsButton
+              hasTranslation={Boolean(message.translation?.trim())}
+              disabled={actionDisabled}
+              alignRight={alignRight}
+              onTranslate={onTranslate}
+              onClearTranslation={onClearTranslation ?? (() => {})}
+            />
+          ) : null}
+        </span>
+
+        {hasReviewActions && (
+          <div inert={compact} className={cn("flex w-max shrink-0 items-center gap-0.5", compact && "invisible absolute left-0")}>
+            {reviewActions(false)}
+          </div>
         )}
 
-        {canTranslate && onTranslate ? (
-          <TranslateActionsButton
-            hasTranslation={Boolean(message.translation?.trim())}
-            disabled={actionDisabled}
-            alignRight={alignRight}
-            onTranslate={onTranslate}
-            onClearTranslation={onClearTranslation ?? (() => {})}
-          />
-        ) : null}
+        {hasReplyActions && (
+          <div className="flex shrink-0 items-center gap-0.5">
+            {onToggleFavorite ? (
+              <Button
+                aria-label={
+                  node.isFavorite ? t("chat_message.remove_favorite") : t("chat_message.add_favorite")
+                }
+                aria-pressed={node.isFavorite}
+                disabled={actionDisabled}
+                onClick={() => {
+                  void handleToggleFavorite();
+                }}
+                size="icon-xs"
+                title={
+                  node.isFavorite ? t("chat_message.remove_favorite") : t("chat_message.add_favorite")
+                }
+                type="button"
+                variant="ghost"
+              >
+                <Star className={cn("size-3.5", node.isFavorite && "fill-amber-400 text-amber-400")} />
+              </Button>
+            ) : null}
 
-        {activations ? <ActivationsButton summary={activations} disabled={actionDisabled} alignRight={alignRight} /> : null}
-
-        {!isCliSession && message.role === "ASSISTANT" ? (
-          <QubaguButton messageId={message.id} records={qubaguRecords} disabled={actionDisabled} alignRight={alignRight} />
-        ) : null}
-
-        {onToggleFavorite ? (
-          <Button
-            aria-label={
-              node.isFavorite ? t("chat_message.remove_favorite") : t("chat_message.add_favorite")
-            }
-            aria-pressed={node.isFavorite}
-            disabled={actionDisabled}
-            onClick={() => {
-              void handleToggleFavorite();
-            }}
-            size="icon-xs"
-            title={
-              node.isFavorite ? t("chat_message.remove_favorite") : t("chat_message.add_favorite")
-            }
-            type="button"
-            variant="ghost"
-          >
-            <Star className={cn("size-3.5", node.isFavorite && "fill-amber-400 text-amber-400")} />
-          </Button>
-        ) : null}
-
-        {onRegenerate && (
-          <Button
-            aria-label={t("chat_message.regenerate")}
-            disabled={actionDisabled}
-            onClick={() => {
-              void handleRegenerate();
-            }}
-            size="icon-xs"
-            title={t("chat_message.regenerate")}
-            type="button"
-            variant="ghost"
-          >
-            <AppearanceIcon slot="action/rotate_cw" fallback={RefreshCw} className={cn("size-3.5", regenerating && "animate-spin")} />
-          </Button>
+            {onRegenerate && (
+              <Button
+                aria-label={t("chat_message.regenerate")}
+                disabled={actionDisabled}
+                onClick={() => {
+                  void handleRegenerate();
+                }}
+                size="icon-xs"
+                title={t("chat_message.regenerate")}
+                type="button"
+                variant="ghost"
+              >
+                <AppearanceIcon slot="action/rotate_cw" fallback={RefreshCw} className={cn("size-3.5", regenerating && "animate-spin")} />
+              </Button>
+            )}
+          </div>
         )}
 
         {canSwitchBranch && (
-          <>
+          <div className="flex shrink-0 items-center gap-0.5 tabular-nums">
             <Button
               aria-label={t("chat_message.previous_branch")}
               disabled={actionDisabled || node.selectIndex <= 0}
@@ -620,7 +723,7 @@ const ChatMessageActionsRow = React.memo(
             >
               <AppearanceIcon slot="action/chevron_right" fallback={ChevronRight} className="size-3.5" />
             </Button>
-          </>
+          </div>
         )}
 
         <DropdownMenu>
@@ -628,7 +731,9 @@ const ChatMessageActionsRow = React.memo(
             <Button
               aria-label={t("chat_message.more_actions")}
               onPointerDownCapture={captureSelection}
-              onKeyDownCapture={captureSelection}
+              onKeyDownCapture={event => {
+                if (["Enter", " ", "ArrowDown"].includes(event.key)) captureSelection(event);
+              }}
               disabled={actionDisabled}
               size="icon-xs"
               title={t("chat_message.more_actions")}
@@ -642,11 +747,23 @@ const ChatMessageActionsRow = React.memo(
             if (quoting.current) event.preventDefault();
             quoting.current = false;
           }}>
-            {onQuote && citation && (
-              <DropdownMenuItem onSelect={() => { quoting.current = true; onQuote(citation.text); }}>
+            {onQuote && citation.trim() && (
+              <DropdownMenuItem onSelect={() => { quoting.current = true; onQuote(citation); }}>
                 <Quote className="size-3.5" />
-                {t(citation.selected ? "configuration.quote_selection" : "configuration.quote_message")}
+                {t(menuText.selected ? "configuration.quote_selection" : "configuration.quote_message")}
               </DropdownMenuItem>
+            )}
+            {menuText.body.trim() && (
+              <DropdownMenuItem onSelect={() => void handleCopy(menuText.body, t("chat_message.copy_visible"))}>
+                <AppearanceIcon slot="action/copy" fallback={Copy} className="size-3.5" />
+                {t("chat_message.copy_visible")}
+              </DropdownMenuItem>
+            )}
+            {compact && hasReviewActions && (
+              <>
+                {reviewActions(true)}
+                <DropdownMenuSeparator />
+              </>
             )}
             {onOpenContextUsage && <DropdownMenuItem onSelect={() => onOpenContextUsage(message.id)}>
               <AppearanceIcon slot="action/layers" fallback={Layers} className="size-3.5" />
@@ -695,8 +812,25 @@ const ChatMessageActionsRow = React.memo(
             )}
           </DropdownMenuContent>
         </DropdownMenu>
-        {canSwitchBranch && resultVersion >= 0 && (
-          <Button type="button" size="sm" variant="ghost" className="text-primary" disabled={actionDisabled}
+        {manualCopy && (
+          <Dialog open onOpenChange={open => { if (!open) setManualCopy(undefined); }}>
+            <DialogContent className="max-h-[90dvh] overflow-y-auto">
+              <DialogHeader>
+                <DialogTitle>{manualCopy.title}</DialogTitle>
+                <DialogDescription>{t("chat_message.copy_failed")}</DialogDescription>
+              </DialogHeader>
+              <Textarea
+                readOnly
+                aria-label={manualCopy.title}
+                value={manualCopy.text}
+                onFocus={event => event.currentTarget.select()}
+                className="max-h-[55dvh] select-text"
+              />
+            </DialogContent>
+          </Dialog>
+        )}
+        {hasResultVersion && (
+          <Button type="button" size="sm" variant="ghost" className="h-auto min-h-8 max-w-full whitespace-normal text-primary" disabled={actionDisabled}
             onClick={() => void handleSwitchBranch(resultVersion)}>
             {t("configuration.view_reply", { version: resultVersion + 1 })}
           </Button>
@@ -928,7 +1062,7 @@ export const ChatMessage = React.memo(
 
         {showActions && (
           // Offset half the difference between the 24px button and its 14px icon.
-          <div data-message-actions className={isUser ? "-mr-1.25" : "-ml-1.25"}>
+          <div data-message-actions className={cn("w-full min-w-0 text-muted-foreground", isUser ? "-mr-1.25" : "-ml-1.25")}>
             <ChatMessageActionsRow
               conversationId={conversationId}
               node={node}

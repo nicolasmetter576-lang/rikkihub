@@ -126,8 +126,34 @@ fun Route.tavernSettingsRoutes(settingsStore: SettingsStore, tavernRuntime: Tave
         }
 
         delete("/world-info") {
-            settingsStore.update { settings -> settings.copy(tavern = settings.tavern.copy(worldInfo = WorldInfoSettings())) }
-            call.respond(HttpStatusCode.NoContent)
+            lateinit var previous: WorldInfoSettings
+            val defaults = WorldInfoSettings()
+            settingsStore.update { settings ->
+                previous = settings.tavern.worldInfo
+                settings.copy(tavern = settings.tavern.copy(worldInfo = defaults))
+            }
+            if (call.request.queryParameters["returnPrevious"] == "true") {
+                call.respond(HttpStatusCode.OK, buildJsonObject {
+                    put("previous", JsonInstant.encodeToJsonElement(WorldInfoSettings.serializer(), previous))
+                    put("current", JsonInstant.encodeToJsonElement(WorldInfoSettings.serializer(), defaults))
+                })
+            } else call.respond(HttpStatusCode.NoContent)
+        }
+
+        post("/world-info/undo-reset") {
+            val previous = requireJsonObject(call.receive<JsonElement>(), "Previous world info settings")
+            val serializer = WorldInfoSettings.serializer()
+            val defaults = JsonInstant.encodeToJsonElement(serializer, WorldInfoSettings()) as JsonObject
+            lateinit var next: WorldInfoSettings
+            settingsStore.update { settings ->
+                val current = JsonInstant.encodeToJsonElement(serializer, settings.tavern.worldInfo) as JsonObject
+                val restore = previous.filter { (key, value) ->
+                    key in defaults && value != defaults[key] && current[key] == defaults[key]
+                }
+                next = mergeWorldInfoSettings(settings.tavern.worldInfo, JsonObject(restore))
+                settings.copy(tavern = settings.tavern.copy(worldInfo = next))
+            }
+            call.respond(HttpStatusCode.OK, JsonInstant.encodeToJsonElement(serializer, next))
         }
 
         // 用户设定：昵称（进 `{{user}}`）和设定描述（进提示词的 personaDescription 标记，宏 `{{persona}}` 也读它）

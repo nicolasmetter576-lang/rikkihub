@@ -1,3 +1,5 @@
+import { copyTextToClipboard } from "~/lib/clipboard";
+import { usePanelDraft } from "~/hooks/use-panel-draft";
 import * as React from "react";
 
 import {
@@ -59,49 +61,100 @@ function fromAbsoluteWorkspacePath(absolutePath: string | null | undefined): str
 }
 
 interface SystemPromptDialogProps {
+  conversationId: string;
   open: boolean;
   initialPrompt: string;
   onOpenChange: (open: boolean) => void;
   onSave: (prompt: string | null) => Promise<void>;
 }
 
+interface SystemPromptDraft {
+  base: string;
+  text: string;
+  pending?: string[];
+}
+
 function SystemPromptDialog({
+  conversationId,
   open,
   initialPrompt,
   onOpenChange,
   onSave,
 }: SystemPromptDialogProps) {
   const { t } = useTranslation("page");
-  const [text, setText] = React.useState(initialPrompt);
-  const [saving, setSaving] = React.useState(false);
-
+  const [draft, setDraft, isCurrentDraft] = usePanelDraft<SystemPromptDraft>(`system/${conversationId}`);
+  const text = draft?.text ?? initialPrompt;
+  const [savingTarget, setSavingTarget] = React.useState<string | null>(null);
+  const saving = savingTarget !== null;
+  const savingRef = React.useRef(false);
+  const initialPromptRef = React.useRef(initialPrompt);
+  initialPromptRef.current = initialPrompt;
+  const [previous, setPrevious] = React.useState<string>();
+  const isKnownBase =
+    draft != null &&
+    (initialPrompt === draft.base ||
+      draft.pending?.includes(initialPrompt) === true ||
+      (savingTarget !== null && initialPrompt === savingTarget));
+  const conflict = Boolean(draft && !isKnownBase && initialPrompt !== text);
+  const mounted = React.useRef(false);
+  React.useLayoutEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
   React.useEffect(() => {
-    if (open) {
-      setText(initialPrompt);
-    }
-  }, [initialPrompt, open]);
-
+    if (saving || !draft?.pending?.length) return;
+    if (!draft.pending.includes(initialPrompt)) return;
+    setDraft((current) => {
+      if (!current?.pending?.length) return current;
+      const idx = current.pending.lastIndexOf(initialPrompt);
+      if (idx === -1) return current;
+      const nextPending = current.pending.slice(idx + 1);
+      if (nextPending.length === 0 && current.text === initialPrompt) return undefined;
+      return {
+        base: initialPrompt,
+        text: current.text,
+        ...(nextPending.length > 0 ? { pending: nextPending } : {}),
+      };
+    });
+  }, [draft?.pending, initialPrompt, saving, setDraft]);
   const submit = React.useCallback(
     async (prompt: string | null) => {
-      if (saving) return;
-      setSaving(true);
+      if (savingRef.current) return;
+      const target = prompt ?? "";
+      savingRef.current = true;
+      setSavingTarget(target);
       try {
         await onSave(prompt);
-        onOpenChange(false);
+        if (isCurrentDraft()) {
+          setDraft(undefined);
+          if (mounted.current) onOpenChange(false);
+        } else {
+          setDraft((current) => {
+            if (!current) return current;
+            if (initialPromptRef.current === target) {
+              return current.text === target ? undefined : { base: target, text: current.text };
+            }
+            const pending = current.pending?.includes(target)
+              ? current.pending
+              : [...(current.pending ?? []), target];
+            return { base: current.base, pending, text: current.text };
+          });
+        }
       } catch (saveError) {
         toast.error(
           saveError instanceof Error ? saveError.message : t("conversations.settings.save_failed"),
         );
       } finally {
-        setSaving(false);
+        savingRef.current = false;
+        if (mounted.current) setSavingTarget(null);
       }
     },
-    [onOpenChange, onSave, saving, t],
+    [onOpenChange, onSave, isCurrentDraft, setDraft, t],
   );
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-w-lg">
+      <DialogContent className="max-h-[90dvh] max-w-lg overflow-y-auto">
         <DialogHeader>
           <DialogTitle>{t("conversations.settings.system_prompt_title")}</DialogTitle>
           <DialogDescription>
@@ -110,10 +163,42 @@ function SystemPromptDialog({
         </DialogHeader>
         <Textarea
           value={text}
-          onChange={(event) => setText(event.target.value)}
+          onChange={event => {
+            const value = event.target.value;
+            setDraft(
+              value === initialPrompt && !saving && !draft?.pending?.length
+                ? undefined
+                : {
+                    base: draft?.base ?? initialPrompt,
+                    ...(draft?.pending?.length ? { pending: draft.pending } : {}),
+                    text: value,
+                  },
+            );
+          }}
           placeholder={t("conversations.settings.system_prompt_placeholder")}
           className="max-h-[50vh] min-h-32 resize-none"
         />
+        {conflict && <div className="space-y-1 text-sm">
+          <p role="status">{t("conversations.settings.prompt_changed")}</p>
+          <pre className="max-h-32 overflow-y-auto rounded-md bg-muted p-2 whitespace-pre-wrap break-words select-text">
+            {initialPrompt || t("conversations.settings.prompt_default")}
+          </pre>
+          <div className="flex flex-wrap gap-1">
+            <Button variant="outline" size="sm" onClick={() => {
+              setPrevious(text);
+              setDraft(undefined);
+            }}>{t("conversations.settings.prompt_accept")}</Button>
+            <Button variant="outline" size="sm" onClick={() => void copyTextToClipboard(text)
+              .then(() => toast.success(t("conversations.settings.prompt_copied")))
+              .catch(() => toast.error(t("conversations.settings.prompt_copy_failed")))}>
+              {t("conversations.settings.prompt_copy")}
+            </Button>
+          </div>
+        </div>}
+        {previous !== undefined && <Button size="sm" variant="outline" onClick={() => {
+          setDraft({ base: initialPrompt, text: previous });
+          setPrevious(undefined);
+        }}>{t("conversations.settings.prompt_undo")}</Button>}
         <DialogFooter className="sm:justify-between">
           <Button
             type="button"
@@ -141,7 +226,8 @@ function SystemPromptDialog({
                 void submit(trimmed.length > 0 ? trimmed : null);
               }}
             >
-              {saving ? t("conversations.settings.saving") : t("conversations.settings.save")}
+              {saving ? t("conversations.settings.saving") :
+                t(conflict ? "conversations.settings.prompt_replace" : "conversations.settings.save")}
             </Button>
           </div>
         </DialogFooter>
@@ -508,8 +594,10 @@ export function ConversationSettingsMenu({
       <CollaborationSettingsDialog scope="conversations" id={conversation.id}
         open={collaborationOpen} onMaterials={onMaterials} onOpenChange={setCollaborationOpen} />
 
-      {allowSystemPrompt ? (
+      {allowSystemPrompt && promptDialogOpen ? (
         <SystemPromptDialog
+          key={conversation.id}
+          conversationId={conversation.id}
           open={promptDialogOpen}
           initialPrompt={conversation.customSystemPrompt ?? ""}
           onOpenChange={setPromptDialogOpen}

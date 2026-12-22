@@ -147,6 +147,7 @@ export function McpPickerButton({ disabled = false, className }: McpPickerButton
           ) : (
             <AppearanceIcon slot="tool/mcp" className="size-4" />
           )}
+          <span className="hidden text-xs @3xl/composer:inline">{t("mcp.title")}</span>
           {selectedEnabledCount > 0 ? (
             <span className="rounded-full bg-primary/10 px-1 py-0.5 text-[9px] text-primary">
               {selectedEnabledCount}
@@ -172,10 +173,10 @@ export function McpPickerButton({ disabled = false, className }: McpPickerButton
                   const tools = getEnabledToolsCount(server.commonOptions?.tools);
 
                   return (
-                    <div
+                    <label
                       key={server.id}
                       className={cn(
-                        "flex items-center gap-2 rounded-lg px-2 py-2 transition hover:bg-muted",
+                        "flex cursor-pointer items-center gap-2 rounded-lg px-2 py-2 transition hover:bg-muted",
                         selected && "bg-primary/5",
                       )}
                     >
@@ -201,13 +202,14 @@ export function McpPickerButton({ disabled = false, className }: McpPickerButton
 
                       <Switch
                         size="sm"
+                        aria-label={t("mcp.enable", { name: getDisplayName(server.commonOptions?.name, t("mcp.unnamed_server")) })}
                         checked={selected}
                         disabled={disabled || updateMcpMutation.isPending}
                         onCheckedChange={(nextChecked) => {
                           handleToggleServer(server.id, nextChecked);
                         }}
                       />
-                    </div>
+                    </label>
                   );
                 })}
               </div>

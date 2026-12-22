@@ -70,6 +70,7 @@ interface TofuPromptState {
 export function WorkspaceRemoteDialog({
   open,
   onOpenChange,
+  onBack,
   workspaceId,
   initialRemote,
   remoteEnabled = false,
@@ -81,6 +82,7 @@ export function WorkspaceRemoteDialog({
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  onBack?: () => void;
   workspaceId?: string;
   initialRemote?: WorkspaceRemoteDto | null;
   remoteEnabled?: boolean;
@@ -110,6 +112,12 @@ export function WorkspaceRemoteDialog({
   const [browseState, setBrowseState] = React.useState<WorkspaceRemoteProbeResponse | null>(null);
   const [tofuPrompt, setTofuPrompt] = React.useState<TofuPromptState | null>(null);
   const [unbindOpen, setUnbindOpen] = React.useState(false);
+  const [browseTarget, setBrowseTarget] = React.useState<string | null>(null);
+  const [changed, setChanged] = React.useState(false);
+  const probe = React.useRef<AbortController | null>(null);
+  const writingRef = React.useRef(false);
+  const initialized = React.useRef(false);
+  const returning = React.useRef(false);
 
   const hasExistingSecret = Boolean(workspaceId && initialRemote?.hasSecret);
   const canKeepExistingSecret = hasExistingSecret && initialRemote?.authType === authType;
@@ -121,18 +129,33 @@ export function WorkspaceRemoteDialog({
     return { endpointKey: key, fingerprint: fp, keyType: initialRemote?.trustedKeyType?.trim() || null };
   }, [initialRemote]);
 
+  React.useEffect(() => () => probe.current?.abort(), []);
   React.useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      initialized.current = false;
+      probe.current?.abort();
+      setPassword("");
+      setPrivateKey("");
+      setPassphrase("");
+      return;
+    }
+    if (initialized.current) return;
+    initialized.current = true;
     const initHost = initialRemote?.host ?? "";
     const initPort = initialRemote?.port ?? 22;
-    setHost(initHost);
-    setPortText(String(initPort));
-    setUsername(initialRemote?.username ?? "");
-    setAuthType(initialRemote?.authType === "PRIVATE_KEY" ? "PRIVATE_KEY" : "PASSWORD");
+    if (!returning.current) {
+      setHost(initHost);
+      setPortText(String(initPort));
+      setUsername(initialRemote?.username ?? "");
+      setAuthType(initialRemote?.authType === "PRIVATE_KEY" ? "PRIVATE_KEY" : "PASSWORD");
+      setRemotePath(initialRemote?.remotePath || "~");
+    }
+    returning.current = false;
+    setChanged(false);
+    setBrowseTarget(null);
     setPassword("");
     setPrivateKey("");
     setPassphrase("");
-    setRemotePath(initialRemote?.remotePath || "~");
     setVerifiedPin(initialPin);
     setBusyAction(null);
     setStatusMessage(null);
@@ -143,6 +166,32 @@ export function WorkspaceRemoteDialog({
   }, [open, initialRemote, initialPin]);
 
   const busy = busyAction !== null;
+  const writing = busyAction === "save" || busyAction === "unbind";
+  const abortProbe = () => {
+    probe.current?.abort();
+    probe.current = null;
+    setBusyAction((current) => (current === "test" || current === "browse" ? null : current));
+    setBrowseTarget(null);
+  };
+  const cancelProbe = () => {
+    abortProbe();
+    setBrowseState(null);
+    setErrorMessage(null);
+    setTofuPrompt(null);
+  };
+  const exit = () => {
+    cancelProbe();
+    if (onBack) {
+      returning.current = true;
+      onBack();
+    } else onOpenChange(false);
+  };
+  const markChanged = () => {
+    abortProbe();
+    if (statusMessage) setChanged(true);
+    setStatusMessage(null);
+    setErrorMessage(null);
+  };
 
   const parsePort = (raw: string = portText): number | null => {
     const trimmed = raw.trim();
@@ -194,15 +243,15 @@ export function WorkspaceRemoteDialog({
     };
   };
 
-  const invokeProbe = (kind: "test" | "browse", payload: WorkspaceRemoteProbePayload) => {
+  const invokeProbe = (kind: "test" | "browse", payload: WorkspaceRemoteProbePayload, signal?: AbortSignal) => {
     if (workspaceId) {
       return kind === "browse"
-        ? workspaceApi.browseWorkspaceRemote(workspaceId, payload)
-        : workspaceApi.testWorkspaceRemote(workspaceId, payload);
+        ? workspaceApi.browseWorkspaceRemote(workspaceId, payload, signal)
+        : workspaceApi.testWorkspaceRemote(workspaceId, payload, signal);
     }
     return kind === "browse"
-      ? workspaceApi.browseRemote(payload)
-      : workspaceApi.testRemote(payload);
+      ? workspaceApi.browseRemote(payload, signal)
+      : workspaceApi.testRemote(payload, signal);
   };
 
   const runProbe = async (
@@ -211,6 +260,7 @@ export function WorkspaceRemoteDialog({
     acceptChangedFingerprint?: string | null,
     payloadSnapshot?: WorkspaceRemoteProbePayload,
   ) => {
+    if (writingRef.current) return;
     let payload: WorkspaceRemoteProbePayload;
     if (payloadSnapshot) {
       payload = {
@@ -229,11 +279,19 @@ export function WorkspaceRemoteDialog({
       });
     }
     const endpointKey = normalizeEndpointKey(payload.host, payload.port);
+    probe.current?.abort();
+    const controller = new AbortController();
+    probe.current = controller;
     setBusyAction(kind);
     setErrorMessage(null);
-    if (kind === "test") setStatusMessage(null);
+    setBrowseTarget(kind === "browse" ? payload.browsePath ?? payload.remotePath ?? "~" : null);
+    if (kind === "test") {
+      setStatusMessage(null);
+      setChanged(false);
+    }
     try {
-      const result = await invokeProbe(kind, payload);
+      const result = await invokeProbe(kind, payload, controller.signal);
+      if (controller.signal.aborted) return;
       if (endpointKey) {
         setVerifiedPin({
           endpointKey,
@@ -246,8 +304,10 @@ export function WorkspaceRemoteDialog({
         setStatusMessage(t("remote.test_success", { path: result.resolvedPath || payload.remotePath }));
       } else {
         setBrowseState(result);
+        setBrowseTarget(null);
       }
     } catch (error) {
+      if (controller.signal.aborted) return;
       const conflict = parseRemoteHostKeyConflict(error);
       if (conflict) {
         setTofuPrompt({
@@ -262,7 +322,10 @@ export function WorkspaceRemoteDialog({
         setErrorMessage(extractErrorMessage(error, t("remote.test_failed")));
       }
     } finally {
-      setBusyAction(null);
+      if (probe.current === controller) {
+        probe.current = null;
+        setBusyAction(null);
+      }
     }
   };
 
@@ -273,6 +336,7 @@ export function WorkspaceRemoteDialog({
       endpointKey: string;
     },
   ) => {
+    if (writingRef.current) return;
     let probePayload: WorkspaceRemoteProbePayload;
     let endpointKey: string;
     if (snapshot) {
@@ -294,6 +358,10 @@ export function WorkspaceRemoteDialog({
         acceptChangedFingerprint,
       });
     }
+    probe.current?.abort();
+    probe.current = null;
+    setBrowseTarget(null);
+    writingRef.current = true;
     setBusyAction("save");
     setErrorMessage(null);
     try {
@@ -351,6 +419,7 @@ export function WorkspaceRemoteDialog({
         setErrorMessage(extractErrorMessage(error, t("remote.save_failed")));
       }
     } finally {
+      writingRef.current = false;
       setBusyAction(null);
     }
   };
@@ -361,7 +430,8 @@ export function WorkspaceRemoteDialog({
     if (!file) return;
     try {
       const text = await file.text();
-      if (text.trim()) {
+      if (text.trim() && initialized.current) {
+        markChanged();
         setPrivateKey(text.trim());
         setErrorMessage(null);
       }
@@ -377,7 +447,7 @@ export function WorkspaceRemoteDialog({
       <Dialog
         open={open}
         onOpenChange={(next) => {
-          if (!busy) onOpenChange(next);
+          if (!next && !writing) exit();
         }}
       >
         <DialogContent className="max-h-[88svh] overflow-y-auto sm:max-w-lg">
@@ -388,8 +458,8 @@ export function WorkspaceRemoteDialog({
             <DialogDescription>{t("remote.card_desc_unconnected")}</DialogDescription>
           </DialogHeader>
 
-          <div className="space-y-4">
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+          <div className="space-y-4" onInputCapture={markChanged}>
+            <div className="grid grid-cols-[minmax(0,1fr)_6rem] gap-3 sm:grid-cols-3">
               <SettingsField label={t("remote.host")} className="sm:col-span-2">
                 <Input
                   value={host}
@@ -403,7 +473,6 @@ export function WorkspaceRemoteDialog({
                     setHost(next);
                   }}
                   placeholder={t("remote.host_placeholder")}
-                  disabled={busy}
                   data-testid="remote-host-input"
                 />
               </SettingsField>
@@ -420,7 +489,6 @@ export function WorkspaceRemoteDialog({
                     setPortText(next);
                   }}
                   inputMode="numeric"
-                  disabled={busy}
                   data-testid="remote-port-input"
                 />
               </SettingsField>
@@ -431,26 +499,24 @@ export function WorkspaceRemoteDialog({
                 value={username}
                 onChange={(event) => setUsername(event.target.value)}
                 placeholder={t("remote.username_placeholder")}
-                disabled={busy}
                 data-testid="remote-username-input"
               />
             </SettingsField>
 
             <div className="space-y-1.5">
               <span className="text-sm font-medium">{t("remote.auth_type")}</span>
-              <div>
-                <SettingsSegmented
-                  value={authType}
-                  onChange={(next) => {
-                    setAuthType(next);
-                    setErrorMessage(null);
-                  }}
-                  options={[
-                    { value: "PASSWORD", label: t("remote.auth_password") },
-                    { value: "PRIVATE_KEY", label: t("remote.auth_private_key") },
-                  ]}
-                />
-              </div>
+              <SettingsSegmented
+                value={authType}
+                onChange={(next) => {
+                  markChanged();
+                  setAuthType(next);
+                  setErrorMessage(null);
+                }}
+                options={[
+                  { value: "PASSWORD", label: t("remote.auth_password") },
+                  { value: "PRIVATE_KEY", label: t("remote.auth_private_key") },
+                ]}
+              />
             </div>
 
             {authType === "PASSWORD" ? (
@@ -463,7 +529,6 @@ export function WorkspaceRemoteDialog({
                   value={password}
                   onChange={(event) => setPassword(event.target.value)}
                   placeholder={t("remote.password_placeholder")}
-                  disabled={busy}
                   data-testid="remote-password-input"
                 />
               </SettingsField>
@@ -479,7 +544,6 @@ export function WorkspaceRemoteDialog({
                     placeholder={t("remote.private_key_placeholder")}
                     rows={4}
                     className="font-mono text-xs"
-                    disabled={busy}
                     data-testid="remote-key-textarea"
                   />
                 </SettingsField>
@@ -488,7 +552,6 @@ export function WorkspaceRemoteDialog({
                     type="button"
                     size="sm"
                     variant="outline"
-                    disabled={busy}
                     onClick={() => keyFileInputRef.current?.click()}
                   >
                     <Upload className="size-4" />
@@ -508,7 +571,6 @@ export function WorkspaceRemoteDialog({
                     value={passphrase}
                     onChange={(event) => setPassphrase(event.target.value)}
                     placeholder={t("remote.passphrase_placeholder")}
-                    disabled={busy}
                   />
                 </SettingsField>
               </div>
@@ -520,7 +582,6 @@ export function WorkspaceRemoteDialog({
                 onChange={(event) => setRemotePath(event.target.value)}
                 placeholder={t("remote.remote_path_placeholder")}
                 className="font-mono text-sm"
-                disabled={busy}
                 data-testid="remote-path-input"
               />
             </SettingsField>
@@ -530,7 +591,7 @@ export function WorkspaceRemoteDialog({
                 type="button"
                 size="sm"
                 variant="outline"
-                disabled={busy}
+                disabled={writing || busyAction === "test"}
                 onClick={() => void runProbe("test", null)}
                 data-testid="remote-test-btn"
               >
@@ -545,7 +606,7 @@ export function WorkspaceRemoteDialog({
                 type="button"
                 size="sm"
                 variant="outline"
-                disabled={busy}
+                disabled={writing || busyAction === "browse"}
                 onClick={() => void runProbe("browse", remotePath.trim() || "~")}
                 data-testid="remote-browse-btn"
               >
@@ -564,6 +625,7 @@ export function WorkspaceRemoteDialog({
               ) : null}
             </div>
 
+            {changed && <p role="status" className="text-xs text-muted-foreground">{t("remote.changed")}</p>}
             {statusMessage ? (
               <p className="rounded-lg border border-primary/30 bg-primary/5 px-3 py-2 text-xs text-primary">
                 {statusMessage}
@@ -585,8 +647,11 @@ export function WorkspaceRemoteDialog({
                   type="button"
                   size="sm"
                   variant="destructive"
-                  disabled={busy}
-                  onClick={() => setUnbindOpen(true)}
+                  disabled={writing}
+                  onClick={() => {
+                    abortProbe();
+                    setUnbindOpen(true);
+                  }}
                 >
                   <Unlink className="size-4" />
                   {t("remote.unbind_btn")}
@@ -597,14 +662,14 @@ export function WorkspaceRemoteDialog({
               <Button
                 type="button"
                 variant="outline"
-                disabled={busy}
-                onClick={() => onOpenChange(false)}
+                disabled={writing}
+                onClick={exit}
               >
-                {t("remote.cancel")}
+                {t(onBack ? "remote.previous" : "remote.cancel")}
               </Button>
               <Button
                 type="button"
-                disabled={busy}
+                disabled={writing}
                 onClick={() => void performSave()}
                 data-testid="remote-save-btn"
               >
@@ -623,13 +688,13 @@ export function WorkspaceRemoteDialog({
       <Dialog
         open={browseState != null}
         onOpenChange={(next) => {
-          if (!next && busyAction !== "browse") setBrowseState(null);
+          if (!next) cancelProbe();
         }}
       >
         <DialogContent className="sm:max-w-md">
           <DialogHeader>
             <DialogTitle>{t("remote.browse_title")}</DialogTitle>
-            <DialogDescription className="truncate font-mono text-xs">
+            <DialogDescription className="break-all font-mono text-xs">
               {browseState?.resolvedPath}
             </DialogDescription>
           </DialogHeader>
@@ -653,6 +718,16 @@ export function WorkspaceRemoteDialog({
                 <LoaderCircle className="size-4 animate-spin text-muted-foreground" />
               ) : null}
             </div>
+            {browseTarget && (
+              <div role={errorMessage ? "alert" : "status"} className="space-y-1 break-all text-sm">
+                <p>{t(errorMessage ? "remote.browse_failed" : "remote.browse_loading", { path: browseTarget })}</p>
+                {errorMessage && <>
+                  <p className="text-destructive">{errorMessage}</p>
+                  <Button size="sm" variant="outline" onClick={() => void runProbe("browse", browseTarget)}>{t("chat_panel.retry")}</Button>
+                  <Button size="sm" variant="ghost" onClick={() => { setBrowseTarget(null); setErrorMessage(null); }}>{t("remote.stay_here")}</Button>
+                </>}
+              </div>
+            )}
             <div className="max-h-64 divide-y overflow-y-auto rounded-lg border">
               {browseState?.directories.length ? (
                 browseState.directories.map((dir) => (
@@ -664,7 +739,7 @@ export function WorkspaceRemoteDialog({
                     onClick={() => void runProbe("browse", dir.path)}
                   >
                     <Folder className="size-4 shrink-0 text-primary" />
-                    <span className="truncate">{dir.name}</span>
+                    <span className="break-all">{dir.name}</span>
                   </button>
                 ))
               ) : (
@@ -678,17 +753,19 @@ export function WorkspaceRemoteDialog({
             <Button
               type="button"
               variant="outline"
-              onClick={() => setBrowseState(null)}
+              onClick={cancelProbe}
             >
               {t("remote.cancel")}
             </Button>
             <Button
               type="button"
+              disabled={!!browseTarget}
               onClick={() => {
                 if (browseState?.resolvedPath) {
+                  if (remotePath !== browseState.resolvedPath) markChanged();
                   setRemotePath(browseState.resolvedPath);
                 }
-                setBrowseState(null);
+                cancelProbe();
               }}
             >
               {t("remote.browse_use_current")}
@@ -700,7 +777,7 @@ export function WorkspaceRemoteDialog({
       <Dialog
         open={tofuPrompt != null}
         onOpenChange={(next) => {
-          if (!next) setTofuPrompt(null);
+          if (!next) { setTofuPrompt(null); setBrowseTarget(null); }
         }}
       >
         <DialogContent className="sm:max-w-md" data-testid="remote-tofu-dialog">
@@ -742,7 +819,7 @@ export function WorkspaceRemoteDialog({
             </div>
           ) : null}
           <DialogFooter>
-            <Button type="button" variant="outline" onClick={() => setTofuPrompt(null)}>
+            <Button type="button" variant="outline" onClick={() => { setTofuPrompt(null); setBrowseTarget(null); }}>
               {t("remote.cancel")}
             </Button>
             <Button
@@ -766,7 +843,11 @@ export function WorkspaceRemoteDialog({
         description={t("remote.unbind_desc")}
         loading={busyAction === "unbind"}
         onConfirm={async () => {
-          if (!onUnbind) return;
+          if (!onUnbind || writingRef.current) return;
+          probe.current?.abort();
+          probe.current = null;
+          setBrowseTarget(null);
+          writingRef.current = true;
           setBusyAction("unbind");
           try {
             await onUnbind();
@@ -776,6 +857,7 @@ export function WorkspaceRemoteDialog({
             setErrorMessage(extractErrorMessage(error, t("remote.unbind_failed")));
             setUnbindOpen(false);
           } finally {
+            writingRef.current = false;
             setBusyAction(null);
           }
         }}

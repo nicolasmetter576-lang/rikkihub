@@ -42,6 +42,8 @@ export class ApiError extends Error {
 }
 
 export const WEB_LOGOUT_EVENT = "rikkihub:web-logout";
+export const WEB_SESSION_CHANGED_EVENT = "rikkihub:web-session-changed";
+export let webLoginGeneration = 0;
 const WEB_AUTH_REQUIRED_EVENT = "rikkihub:web-auth-required";
 /**
  * 后端 fail-closed 的稳定 errorCode（WebApiPolicy 契约；只认机器码，
@@ -58,8 +60,14 @@ function isBrowser(): boolean {
   return typeof window !== "undefined";
 }
 
-function dispatchWebAuthRequired(detail: WebAuthRequiredEventDetail) {
-  if (!isBrowser()) return;
+function webSessionChanged() {
+  webLoginGeneration++;
+  if (isBrowser()) window.dispatchEvent(new Event(WEB_SESSION_CHANGED_EVENT));
+}
+
+export function dispatchWebAuthRequired(detail: WebAuthRequiredEventDetail, generation: number) {
+  // A delayed 401 from before unlock must not lock the new session or erase its drafts.
+  if (!isBrowser() || generation !== webLoginGeneration) return;
   window.dispatchEvent(
     new CustomEvent<WebAuthRequiredEventDetail>(WEB_AUTH_REQUIRED_EVENT, { detail }),
   );
@@ -70,6 +78,9 @@ const kyInstance = ky.create({
   prefixUrl: "/api",
   timeout: 30000,
   credentials: "same-origin",
+  hooks: {
+    beforeRequest: [(_request, { context }) => { context.webLoginGeneration = webLoginGeneration; }],
+  },
 });
 
 async function handleError(error: unknown): Promise<never> {
@@ -83,15 +94,15 @@ async function handleError(error: unknown): Promise<never> {
     }
     const code = errorData?.code ?? response.status;
     const message = errorData?.error ?? error.message;
-    const isAuthTokenEndpoint = response.url.includes("/api/auth/token");
+    const isAuthTokenEndpoint = new URL(error.request.url).pathname.endsWith("/api/auth/token");
     const isAuthDisabled =
       typeof errorData?.errorCode === "string" &&
       WEB_AUTH_CLOSED_ERROR_CODES.has(errorData.errorCode);
-    if (isAuthDisabled && !isAuthTokenEndpoint) {
-      // 禁匿名 fail-closed：不是密码错误，不弹登录框，转"不可用"状态
-      dispatchWebAuthRequired({ message, code, disabled: true });
-    } else if (code === 401 && !isAuthTokenEndpoint) {
-      dispatchWebAuthRequired({ message, code });
+    if (!isAuthTokenEndpoint && (isAuthDisabled || code === 401)) {
+      dispatchWebAuthRequired(
+        { message, code, disabled: isAuthDisabled },
+        error.options.context.webLoginGeneration as number,
+      );
     }
     throw new ApiError(
       message,
@@ -143,6 +154,7 @@ export async function requestWebAuthTicket(
 export async function logoutWebAuth(): Promise<void> {
   if (isBrowser()) window.dispatchEvent(new Event(WEB_LOGOUT_EVENT));
   await api.post("auth/logout");
+  webSessionChanged();
 }
 
 /**
@@ -222,7 +234,9 @@ const api = {
 
 /** Log in; the server answers with the session cookie. */
 export async function requestWebAuthToken(password: string): Promise<WebAuthTokenResponse> {
-  return api.post<WebAuthTokenResponse>("auth/token", { password });
+  const response = await api.post<WebAuthTokenResponse>("auth/token", { password });
+  webSessionChanged();
+  return response;
 }
 
 export interface SSEEvent<T> {

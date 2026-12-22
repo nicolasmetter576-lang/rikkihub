@@ -81,6 +81,7 @@ export interface TuiqiaoConfig {
   candidateCount: number;
   explanation: TuiqiaoExplanation;
   roles: TuiqiaoRole[];
+  rolesRevision?: string;
   extensions: string[];
   extensionsCustomized: boolean;
   /** 自定义的三档提示词；null = 内置默认。 */
@@ -103,6 +104,7 @@ export interface TuiqiaoConfigPatch {
   /** 整表替换；新角色可不带 id。 */
   roles?: Array<Omit<TuiqiaoRole, "id" | "modelMissing"> & { id?: string }>;
   /** null = 恢复默认清单。 */
+  rolesRevision?: string;
   extensions?: string[] | null;
   prompts?: Partial<Record<TuiqiaoMode, string | null>>;
 }

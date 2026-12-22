@@ -71,6 +71,7 @@ import me.rerere.rikkihub.web.dto.TransferWorkspaceFilesResponse
 import me.rerere.rikkihub.web.dto.WorkspaceTransferItemDto
 import me.rerere.rikkihub.data.repository.WorkspaceTransferWorkspaceNotFoundException
 import me.rerere.workspace.WorkspaceFileOperationException
+import me.rerere.workspace.WorkspaceFileSystem
 import me.rerere.workspace.WorkspaceTransferMode
 import me.rerere.rikkihub.web.dto.WorkspaceBatchDeleteFailureDto
 import me.rerere.rikkihub.web.dto.WorkspaceBatchDeleteResponse
@@ -100,6 +101,7 @@ import me.rerere.workspace.ssh.SshOperationException
 import me.rerere.workspace.ssh.SshSecret
 import me.rerere.rikkihub.utils.JsonInstant
 import me.rerere.workspace.WorkspaceStorageArea
+import java.io.File
 import java.io.IOException
 import java.io.InputStream
 import java.io.PushbackInputStream
@@ -963,17 +965,42 @@ fun Route.workspaceRoutes(
 
         get("/{id}/files/download") {
             val id = call.parameters["id"] ?: throw BadRequestException("Missing workspace id")
-            requireWorkspace(workspaceRepository, id)
+            val workspace = requireWorkspace(workspaceRepository, id)
             val area = parseArea(call.request.queryParameters["area"])
             val path = call.request.queryParameters["path"].orEmpty()
             if (path.isBlank()) throw BadRequestException("Missing file path")
+            val fileName = path.substringAfterLast('/').ifBlank { "file" }
+            val encodedName = URLEncoder.encode(fileName, StandardCharsets.UTF_8).replace("+", "%20")
+            val disposition = "attachment; filename*=UTF-8''$encodedName"
+            if (
+                area == WorkspaceStorageArea.FILES && !workspace.remoteEnabled &&
+                call.request.queryParameters["withRevision"]?.toBooleanStrictOrNull() == true
+            ) {
+                workspaceFileApiOperation {
+                    withContext(Dispatchers.IO) {
+                        val root = checkNotNull(workspaceRepository.localFilesDir(id))
+                        archiveTempDir.mkdirs()
+                        val snapshot = File.createTempFile("workspace-download-", ".tmp", archiveTempDir)
+                        try {
+                            val revision = snapshot.outputStream().use { output ->
+                                WorkspaceFileSystem().copyWithRevision(root, path, output)
+                            }
+                            call.response.header(HttpHeaders.ContentDisposition, disposition)
+                            call.response.header(HttpHeaders.CacheControl, "no-store")
+                            call.response.header("X-File-Revision", revision)
+                            call.respond(LocalFileContent(snapshot, ContentType.parse(guessContentType(fileName))))
+                        } finally {
+                            snapshot.delete()
+                        }
+                    }
+                }
+                return@get
+            }
             // 先校验存在且为文件再写响应头, 否则错误只会在 body 输出流里才暴露
             workspaceFileApiOperation {
                 workspaceRepository.fileSize(id, area, path)
             }
-            val fileName = path.substringAfterLast('/').ifBlank { "file" }
-            val encodedName = URLEncoder.encode(fileName, StandardCharsets.UTF_8).replace("+", "%20")
-            call.response.header("Content-Disposition", "attachment; filename*=UTF-8''$encodedName")
+            call.response.header("Content-Disposition", disposition)
             call.response.header("Content-Type", guessContentType(fileName))
             call.respondOutputStream {
                 // Streamed from the backend; it closes its stream, not Ktor's.

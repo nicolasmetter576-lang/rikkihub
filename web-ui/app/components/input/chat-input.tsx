@@ -1,3 +1,5 @@
+import { v4 as uuidv4 } from "uuid";
+import { PreviousDrafts } from "~/components/previous-drafts";
 import { isCliModel } from "~/lib/cli-models";
 import { newTask, discardTask, type LongProgress } from "@overlay/lib/translator";
 import { LongProgressView } from "@overlay/components/workspace/long-progress";
@@ -27,6 +29,7 @@ import { useNavigate } from "react-router";
 import { toast } from "sonner";
 
 import { useCurrentAssistant } from "~/hooks/use-current-assistant";
+import { sendOnEnterSetting } from "~/hooks/use-submit-key";
 import { AssistantQuickConfigDialog } from "./assistant-quick-config";
 import { useCurrentModel } from "~/hooks/use-current-model";
 import { useCodexControls, CodexNotice } from "./codex-controls";
@@ -108,7 +111,7 @@ export interface ChatInputProps {
   cacheWarm?: CacheWarmState | null;
   isEditing?: boolean;
   onValueChange: (value: string) => void;
-  onAddParts: (parts: UIMessagePart[]) => void;
+  onAddParts: (parts: UIMessagePart[]) => void | boolean;
   shouldDeleteFileOnRemove?: (part: UIMessagePart) => boolean;
   onRemovePart: (index: number, part: UIMessagePart) => Promise<void> | void;
   onSend: () => Promise<void> | void;
@@ -118,7 +121,6 @@ export interface ChatInputProps {
   onStop?: () => Promise<void> | void;
   stopTree?: { key: string; preview?: () => void };
   onCancelEdit?: () => void;
-  onSuggestionClick?: (suggestion: string) => void;
   onExportConversation?: (includeReasoning: boolean) => void;
   /** Opens the compress-history dialog; absent when not applicable. */
   onCompressConversation?: () => void;
@@ -371,6 +373,57 @@ function hasFilesInDataTransfer(dataTransfer: DataTransfer | null): boolean {
   return Array.from(dataTransfer.items).some((item) => item.kind === "file");
 }
 
+export interface ScrollMenuItemTarget {
+  getBoundingClientRect(): { top: number; bottom: number; height: number };
+}
+
+export interface ScrollMenuContainer<T extends ScrollMenuItemTarget = ScrollMenuItemTarget>
+  extends ScrollMenuItemTarget {
+  scrollTop: number;
+  readonly scrollHeight: number;
+  readonly clientHeight: number;
+  readonly clientTop?: number;
+  readonly offsetHeight?: number;
+  contains?(node: NoInfer<T>): boolean;
+}
+
+export function scrollFocusedItemIntoMenu<T extends ScrollMenuItemTarget>(
+  container: ScrollMenuContainer<T>,
+  target: T,
+  margin = 8,
+): boolean {
+  if (Object.is(target, container)) return false;
+  if (container.contains && !container.contains(target)) return false;
+  const viewHeight = container.clientHeight;
+  const maxScrollTop = container.scrollHeight - viewHeight;
+  if (viewHeight <= 0 || maxScrollTop <= 0) return false;
+
+  const containerRect = container.getBoundingClientRect();
+  const targetRect = target.getBoundingClientRect();
+  const scaleY =
+    container.offsetHeight && container.offsetHeight > 0 && containerRect.height > 0
+      ? containerRect.height / container.offsetHeight
+      : 1;
+  const visibleTop = containerRect.top + (container.clientTop ?? 0) * scaleY;
+  const topOffset = (targetRect.top - visibleTop) / scaleY;
+  const bottomOffset = (targetRect.bottom - visibleTop) / scaleY;
+  const itemHeight = bottomOffset - topOffset;
+  const pad = Math.min(margin, Math.max(0, (viewHeight - itemHeight) / 2));
+
+  let delta = 0;
+  if (topOffset < pad) {
+    delta = topOffset - pad;
+  } else if (bottomOffset > viewHeight - pad) {
+    delta = itemHeight >= viewHeight ? topOffset : bottomOffset - (viewHeight - pad);
+  }
+  if (delta === 0) return false;
+
+  const nextScrollTop = Math.min(maxScrollTop, Math.max(0, container.scrollTop + delta));
+  if (Math.abs(nextScrollTop - container.scrollTop) < 0.5) return false;
+  container.scrollTop = nextScrollTop;
+  return true;
+}
+
 function ChatInputInner({
   quoteRef,
   value,
@@ -402,7 +455,6 @@ function ChatInputInner({
   onStop,
   stopTree,
   onCancelEdit,
-  onSuggestionClick,
   onExportConversation,
   onCompressConversation,
   onOpenContextBreakdown,
@@ -411,9 +463,6 @@ function ChatInputInner({
 }: ChatInputProps) {
   const { t } = useTranslation("input");
   const navigate = useNavigate();
-  const sendOnEnter = useSettingsStore(
-    (state) => state.settings?.displaySetting.sendOnEnter ?? true,
-  );
   const pasteLongTextAsFile = useSettingsStore(
     (state) => state.settings?.displaySetting.pasteLongTextAsFile ?? false,
   );
@@ -421,6 +470,7 @@ function ChatInputInner({
     (state) => state.settings?.displaySetting.pasteLongTextThreshold ?? 1000,
   );
   const { currentAssistant, settings } = useCurrentAssistant();
+  const sendOnEnter = sendOnEnterSetting(settings);
   const scriptOwner = conversation?.assistantId
     ? settings?.assistants.find(item => item.id === conversation.assistantId)
     : currentAssistant;
@@ -464,8 +514,12 @@ function ChatInputInner({
   }, [draftKey, draftPosition]);
   const [submitting, setSubmitting] = React.useState(false);
   const [removingPart, setRemovingPart] = React.useState<UIMessagePart | null>(null);
-  const [uploading, setUploading] = React.useState(false);
+  const [uploads, setUploads] = React.useState<ReadonlySet<string | null>>(() => new Set());
+  const uploading = uploads.has(draftKey);
+  const currentDraftKey = React.useRef(draftKey);
+  currentDraftKey.current = draftKey;
   const [uploadMenuOpen, setUploadMenuOpen] = React.useState(false);
+  const uploadMenuPointerDownRef = React.useRef(false);
   const [scriptManager,setScriptManager]=React.useState<string>();
   const {t: tTavern}=useTranslation("tavern");
   const [fileManagerOpen, setFileManagerOpen] = React.useState(false);
@@ -650,11 +704,11 @@ function ChatInputInner({
 
   React.useEffect(() => {
     if (!canUpload) {
-      if (!hasScriptMenu) setUploadMenuOpen(false);
+      if (!hasScriptMenu && !onExportConversation) setUploadMenuOpen(false);
       setDragActive(false);
       dragDepthRef.current = 0;
     }
-  }, [canUpload, hasScriptMenu]);
+  }, [canUpload, hasScriptMenu, onExportConversation]);
 
   // The chat already identifies its owner while the assistant list is still loading.
   const menuOwnerId = conversation?.assistantId ?? currentAssistant?.id;
@@ -669,7 +723,7 @@ function ChatInputInner({
       }
 
       const allFiles = Array.from(fileList);
-      setUploading(true);
+      setUploads(active => new Set(active).add(draftKey));
       setError(null);
       try {
         const results = await Promise.allSettled(allFiles.map(detectUploadFile));
@@ -715,16 +769,20 @@ function ChatInputInner({
           const names = rejected.filter((item) => item.reason === reason).map((item) => item.fileName);
           if (names.length) toast.warning(t(`chat.legacy_office_${reason}`, { files: names.join(", ") }));
         }
-        if (parts.length) onAddParts(parts);
+        return parts.length > 0 && onAddParts(parts) !== false;
       } catch (uploadError) {
         const message =
           uploadError instanceof Error ? uploadError.message : t("chat.upload_failed");
-        setError(message);
+        if (currentDraftKey.current === draftKey) setError(message);
       } finally {
-        setUploading(false);
+        setUploads(active => {
+          const remaining = new Set(active);
+          remaining.delete(draftKey);
+          return remaining;
+        });
       }
     },
-    [onAddParts, ready, t],
+    [draftKey, onAddParts, ready, t],
   );
 
   const candidates = !isEditing && !composing && conversation?.cliSession && dismissedCommand !== value
@@ -892,26 +950,44 @@ function ChatInputInner({
     [completion, error, onValueChange, pickedCommand],
   );
 
-  const handleSuggestionSelect = React.useCallback(
-    (suggestion: string) => {
-      if (!canUseQuickMessage || !suggestion) {
-        return;
-      }
+  const suggestionUndo = useChatInputStore(state => draftKey ? state.drafts[draftKey]?.suggestionUndo : undefined);
+  function handleSuggestionSelect(suggestion: string) {
+    const input = textareaRef.current;
+    if (!canUseQuickMessage || !input || !suggestion) return;
+    const { selectionStart: start, selectionEnd: end, scrollTop: offset } = input;
+    const next = value.slice(0, start) + suggestion + value.slice(end);
+    replaceTextareaWithUndo(input, value, next, text => flushSync(() => onValueChange(text)));
+    input.setSelectionRange(start + suggestion.length, start + suggestion.length);
+    rememberPosition(input);
+    if (draftKey && next !== value) useChatInputStore.setState(({ drafts }) => ({
+      drafts: { ...drafts, [draftKey]: { ...drafts[draftKey], suggestionUndo: { text: value, start, end, offset } } },
+    }));
+    setError(null);
+  }
 
-      onSuggestionClick?.(suggestion);
-      if (error) {
-        setError(null);
-      }
-      textareaRef.current?.focus();
-    },
-    [canUseQuickMessage, error, onSuggestionClick],
-  );
+  const undoSuggestion = React.useCallback(() => {
+    if (!suggestionUndo) return;
+    const { text, start, end, offset } = suggestionUndo;
+    flushSync(() => onValueChange(text));
+    const input = textareaRef.current!;
+    input.focus();
+    input.setSelectionRange(start, end);
+    input.scrollTop = offset;
+    rememberPosition(input);
+  }, [suggestionUndo, onValueChange, draftKey]);
 
   const handleKeyDown = React.useCallback(
     (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
       // IME composition（中文输入等）期间不触发补全、不发送
       if (event.key === "Escape" && composition.current) composition.current.cancelled = true;
       if (event.nativeEvent.isComposing || composition.current || event.nativeEvent.keyCode === 229) return;
+
+      if (suggestionUndo && canUseQuickMessage && (event.ctrlKey || event.metaKey) &&
+        !event.shiftKey && event.key.toLowerCase() === "z") {
+        event.preventDefault();
+        undoSuggestion();
+        return;
+      }
 
       // 补全弹层优先消费 ↑↓ / Tab / Enter / Escape；候选就绪时 Enter 只插入选项不发送；
       // stopPropagation 防止 Escape 冒泡到外层 Drawer/Dialog 将其一起关掉
@@ -928,7 +1004,7 @@ function ChatInputInner({
         else setDismissedCommand(value);
         return;
       }
-      if (event.key !== "Enter") return;
+      if (event.key !== "Enter" || sendOnEnter == null) return;
 
       // 镜像逻辑：
       // sendOnEnter = true: Enter 发送，Shift+Enter 换行
@@ -937,9 +1013,9 @@ function ChatInputInner({
       if (!shouldSend) return;
 
       event.preventDefault();
-      void handlePrimaryAction();
+      if (!event.repeat && canSend) void handlePrimaryAction();
     },
-    [completion, handlePrimaryAction, sendOnEnter, candidates, pickCommand, value],
+    [completion, canSend, suggestionUndo, canUseQuickMessage, undoSuggestion, handlePrimaryAction, sendOnEnter, candidates, pickCommand, value],
   );
 
   const handleUploadInputChange = React.useCallback(
@@ -955,6 +1031,20 @@ function ChatInputInner({
     [uploadFiles],
   );
 
+  const uploadText = React.useCallback(async (text: string, previousId?: string) => {
+    const file = new globalThis.File([text], "pasted_text.txt", { type: "text/plain" });
+    const success = await uploadFiles([file]);
+    const store = useChatInputStore.getState();
+    if (success) {
+      if (previousId) store.clearDraft(previousId);
+      toast.success(t("chat.long_text_as_file"));
+    } else if (draftKey) {
+      if (!previousId) store.keepPrevious(draftKey, uuidv4(), { text, parts: [] }, "paste");
+      toast.error(t("chat.paste_retained"));
+    }
+    return Boolean(success);
+  }, [draftKey, uploadFiles, t]);
+
   const handlePaste = React.useCallback(
     async (event: React.ClipboardEvent<HTMLTextAreaElement>) => {
       if (!canUpload) return;
@@ -964,11 +1054,7 @@ function ChatInputInner({
         const text = event.clipboardData.getData("text/plain");
         if (text.length > pasteLongTextThreshold) {
           event.preventDefault();
-          const file = new globalThis.File([text], "pasted_text.txt", {
-            type: "text/plain",
-          });
-          toast.info(t("chat.long_text_as_file"));
-          void uploadFiles([file]);
+          void uploadText(text);
           return;
         }
       }
@@ -985,7 +1071,7 @@ function ChatInputInner({
       event.preventDefault();
       void uploadFiles(files);
     },
-    [canUpload, pasteLongTextAsFile, pasteLongTextThreshold, t, uploadFiles],
+    [canUpload, pasteLongTextAsFile, pasteLongTextThreshold, uploadText, uploadFiles],
   );
 
   const handleDragEnter = React.useCallback(
@@ -1034,7 +1120,8 @@ function ChatInputInner({
     [canUpload, uploadFiles],
   );
 
-  const sendHint = sendOnEnter ? t("chat.send_hint_enter") : t("chat.send_hint_newline");
+  const sendHint = sendOnEnter == null ? t("chat.send")
+    : sendOnEnter ? t("chat.send_hint_enter") : t("chat.send_hint_newline");
   let placeholder: string;
   if (!ready) {
     placeholder = t("chat.placeholder_not_ready");
@@ -1062,6 +1149,7 @@ function ChatInputInner({
           adaptiveToolbar ? "px-2 py-3 @md/composer:px-4 @md/composer:py-4" : "px-4 py-4",
         )}
       >
+        {draftKey && <PreviousDrafts key={draftKey} draftKey={draftKey} retryPaste={canUpload ? uploadText : undefined} />}
         <div
           className={cn(
             "rk-composer relative flex flex-col gap-1 p-2.5 transition-colors",
@@ -1151,8 +1239,10 @@ function ChatInputInner({
               setPolishProgress(undefined);
             }}>{t("cli:discard")}</button>}
           </div>}
-          {suggestions.length > 0 ? (
+          {suggestions.length > 0 || suggestionUndo ? (
             <div className="flex gap-2 overflow-x-auto rounded-lg px-1 py-1">
+              {suggestionUndo && <Button type="button" variant="outline" size="xs" disabled={!canUseQuickMessage}
+                onClick={undoSuggestion}><Undo2 />{t("chat.undo_suggestion")}</Button>}
               {suggestions.map((suggestion, index) => (
                 <button
                   key={`${suggestion}-${index}`}
@@ -1393,7 +1483,7 @@ function ChatInputInner({
                   <Button
                     variant="ghost"
                     size="icon"
-                    disabled={!canUpload && !(hasScriptMenu && ready && !disabled)}
+                    disabled={!onExportConversation && !canUpload && !(hasScriptMenu && ready && !disabled)}
                     aria-label={t("chat.more_options")}
                     data-testid="chat-more"
                     className="size-8 rounded-full text-muted-foreground hover:text-foreground"
@@ -1403,7 +1493,31 @@ function ChatInputInner({
                     />
                   </Button>
                 </PopoverTrigger>
-                <PopoverContent className="w-[min(92vw,24rem)] space-y-2 p-3" side="top" align="start">
+                <PopoverContent className="max-h-[var(--radix-popover-content-available-height)] w-[min(92vw,24rem)] space-y-2 overflow-y-auto overscroll-contain p-3"
+                  side="top" align="start" collisionPadding={8}
+                  onPointerDown={() => {
+                    uploadMenuPointerDownRef.current = true;
+                    const release = () => {
+                      uploadMenuPointerDownRef.current = false;
+                      window.removeEventListener("pointerup", release);
+                      window.removeEventListener("pointercancel", release);
+                    };
+                    window.addEventListener("pointerup", release, { once: true });
+                    window.addEventListener("pointercancel", release, { once: true });
+                  }}
+                  onKeyDownCapture={() => {
+                    uploadMenuPointerDownRef.current = false;
+                  }}
+                  onFocus={(event) => {
+                    if (uploadMenuPointerDownRef.current) return;
+                    scrollFocusedItemIntoMenu(event.currentTarget, event.target);
+                  }}
+                  onCloseAutoFocus={event => {
+                    if (document.activeElement === document.body || document.activeElement?.closest("[data-slot=popover-content]")) {
+                      event.preventDefault();
+                      textareaRef.current?.focus({ preventScroll: true });
+                    }
+                  }}>
                   <div className="grid grid-cols-4 gap-2" data-testid="chat-more-grid">
                     <Button variant="ghost" className={MORE_TILE_CLASS} disabled={!canUpload} onClick={() => imageInputRef.current?.click()}>
                       <AppearanceIcon slot="tool/image" fallback={Image} className="size-6" />
@@ -1492,7 +1606,7 @@ function ChatInputInner({
                     )}
                   </div>
                   {onExportConversation && (
-                    <Button variant="ghost" className="w-full justify-start" disabled={!canUpload}
+                    <Button variant="ghost" className="h-auto w-full justify-start whitespace-normal text-left"
                       onClick={() => {
                         setUploadMenuOpen(false);
                         onExportConversation(false);
@@ -1503,7 +1617,7 @@ function ChatInputInner({
                     </Button>
                   )}
                   {onExportConversation && (
-                    <Button variant="ghost" className="w-full justify-start" disabled={!canUpload}
+                    <Button variant="ghost" className="h-auto w-full justify-start whitespace-normal text-left"
                       onClick={() => {
                         setUploadMenuOpen(false);
                         onExportConversation(true);

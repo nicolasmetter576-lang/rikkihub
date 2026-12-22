@@ -19,6 +19,7 @@ import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
@@ -45,6 +46,7 @@ import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.datastore.findModelById
 import me.rerere.rikkihub.utils.JsonInstant
 import me.rerere.rikkihub.web.BadRequestException
+import me.rerere.rikkihub.web.ConflictException
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 import kotlin.uuid.Uuid
@@ -131,6 +133,7 @@ data class TuiqiaoConfigDto(
     val defaultModelId: String? = null,
     val defaultCliEffort: String? = null,
     val roles: List<TuiqiaoRoleDto> = emptyList(),
+    val rolesRevision: String? = null,
     val extensions: List<String> = TuiqiaoConfig.DEFAULT_EXTENSIONS,
     val extensionsCustomized: Boolean = false,
     /** 自定义的三档提示词（null = 内置默认）。 */
@@ -151,6 +154,8 @@ private fun TuiqiaoConfig.customPrompt(mode: TuiqiaoMode): String? = when (mode)
     TuiqiaoMode.PARAGRAPH -> paragraphPrompt
 }
 
+private fun TuiqiaoConfig.rolesRevision() = longTextKey(JsonInstant.encodeToString(roles))
+
 internal fun projectTuiqiaoConfig(settings: Settings): TuiqiaoConfigDto {
     val config = settings.tuiqiao
     return TuiqiaoConfigDto(
@@ -158,6 +163,7 @@ internal fun projectTuiqiaoConfig(settings: Settings): TuiqiaoConfigDto {
         defaultModelId = config.defaultModelId?.toString(),
         defaultCliEffort = config.defaultCliEffort,
         explanation = config.explanation.name,
+        rolesRevision = config.rolesRevision(),
         roles = config.roles.map { role ->
             TuiqiaoRoleDto(
                 id = role.id.toString(),
@@ -214,7 +220,7 @@ internal fun prepareTuiqiaoRequest(settings: Settings, body: TuiqiaoHttpRequest)
     return prepared.only(slot) ?: throw BadRequestException("Unknown 'slot'")
 }
 
-private val TUIQIAO_CONFIG_KEYS = setOf("defaultModelId", "defaultCliEffort", "candidateCount", "explanation", "roles", "extensions", "prompts")
+private val TUIQIAO_CONFIG_KEYS = setOf("defaultModelId", "defaultCliEffort", "candidateCount", "explanation", "roles", "rolesRevision", "extensions", "prompts")
 
 internal fun mergeTuiqiaoConfig(config: TuiqiaoConfig, body: JsonObject, settings: Settings): TuiqiaoConfig {
     val unknown = body.keys - TUIQIAO_CONFIG_KEYS
@@ -237,6 +243,9 @@ internal fun mergeTuiqiaoConfig(config: TuiqiaoConfig, body: JsonObject, setting
         result = result.copy(explanation = explanation)
     }
     body["roles"]?.let { value ->
+        body["rolesRevision"]?.let { expected ->
+            if ((expected as? JsonPrimitive)?.content != config.rolesRevision()) throw ConflictException("Roles changed")
+        }
         val array = value as? JsonArray ?: throw BadRequestException("'roles' must be an array")
         if (array.size > TuiqiaoConfig.MAX_ROLES) throw BadRequestException("At most ${TuiqiaoConfig.MAX_ROLES} roles")
         val roles = array.map { parseTuiqiaoRole(it, config, settings) }

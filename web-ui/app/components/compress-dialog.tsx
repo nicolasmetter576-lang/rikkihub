@@ -4,6 +4,7 @@ import { Minus, Pencil, Plus, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 
+import { usePanelDraft } from "~/hooks/use-panel-draft";
 import { Button } from "~/components/ui/button";
 import {
   Dialog,
@@ -108,16 +109,25 @@ export function formatCompressResultMeta(
   return parts.join(" · ");
 }
 
+export function compressionRunKey(state: CompressStateDto) {
+  return JSON.stringify([state.conversationId, state.startedAt, state.cliOperationId]);
+}
+
+interface CompressDraft {
+  additionalPrompt: string;
+  keepRecent: number | "";
+  operation?: string;
+}
+
 interface CompressDialogProps {
   conversationId: string;
-  open: boolean;
   onOpenChange: (open: boolean) => void;
   /** Context used by the latest reply; null when unknown or already compressed after it. */
   contextTokens?: number | null;
   /** Context window of the conversation's chat model. */
   contextLength?: number | null;
   /** The conversation's message nodes, for the local preview of what gets summarized. */
-  nodes?: MessageNodeDto[];
+  nodes: MessageNodeDto[];
   /** The conversation's own compression settings (null = follow global). */
   override?: ConversationCompressionDto | null;
 }
@@ -169,32 +179,89 @@ export function compressBlockedKey(
  * Starts a background compression; progress and the result arrive over the conversation SSE.
  * The server inserts a summary checkpoint at the end; nothing is deleted.
  */
-export function CompressDialog({
+export function CompressDialog({ state, open, ...props }: CompressDialogProps & {
+  state: CompressStateDto | null;
+  open: boolean;
+}) {
+  const [draft, setDraft, isCurrentDraft] = usePanelDraft<CompressDraft>(`compression/${props.conversationId}`);
+  // The success event can precede the POST receipt or arrive after the form closes.
+  const succeeded = React.useRef<string | null>(null);
+  React.useLayoutEffect(() => {
+    if (state?.status !== "succeeded" || state.conversationId !== props.conversationId) return;
+    succeeded.current = compressionRunKey(state);
+    if (draft?.operation === succeeded.current) {
+      setDraft(current => current === draft ? undefined : current);
+    }
+  }, [draft, state, props.conversationId, setDraft]);
+
+  if (!open) return null;
+  function onAccepted(receipt: CompressStateDto | null) {
+    if (!isCurrentDraft() || (receipt && receipt.conversationId !== props.conversationId)) return false;
+    if (draft && receipt) {
+      const operation = compressionRunKey(receipt);
+      setDraft(receipt.status === "succeeded" || operation === succeeded.current
+        ? undefined : { ...draft, operation });
+    }
+    return true;
+  }
+  return <CompressForm {...props} draft={draft} setDraft={setDraft} onAccepted={onAccepted} />;
+}
+
+function CompressForm({
   conversationId,
-  open,
+  draft,
+  setDraft,
+  onAccepted,
   onOpenChange,
   contextTokens,
   contextLength,
-  nodes = [],
+  nodes,
   override = null,
-}: CompressDialogProps) {
+}: CompressDialogProps & {
+  draft?: CompressDraft;
+  setDraft: (draft: CompressDraft) => void;
+  onAccepted: (state: CompressStateDto | null) => boolean;
+}) {
   const { t } = useTranslation("page");
   const hasCheckpoint = React.useMemo(
     () => nodes.some((node) => (node.messages[node.selectIndex] ?? node.messages[0])?.isContextCheckpoint),
     [nodes],
   );
-  const [additionalPrompt, setAdditionalPrompt] = React.useState("");
-  // 0 compresses everything, which keeps the request identical to the chat's and reuses its cache.
-  const [keepRecent, setKeepRecent] = React.useState(0);
+  const additionalPrompt = draft?.additionalPrompt ?? "";
+  const keepRecentField = draft?.keepRecent ?? 0;
+  const keepRecent = Number(keepRecentField);
+  const setKeepRecent = (value: number | "") => setDraft({ additionalPrompt, keepRecent: value });
+  const mounted = React.useRef(false);
+  React.useLayoutEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
   const [starting, setStarting] = React.useState(false);
   const [config, setConfig] = React.useState<CompressionConfig | null>(null);
-  const [templateId, setTemplateId] = React.useState<string | null>(null);
-  const [review, setReview] = React.useState(false);
+  const [configError, setConfigError] = React.useState(false);
+  const [reload, setReload] = React.useState(0);
+  const [chosenTemplate, setTemplateId] = React.useState<string>();
+  const templateId = chosenTemplate ?? (config && override?.templateId && templateIds(config).includes(override.templateId)
+    ? override.templateId : config?.templateId ?? null);
+  const [reviewChoice, setReview] = React.useState<boolean>();
+  const [saveReview, setSaveReview] = React.useState(false);
+  const review = reviewChoice ?? config?.reviewBeforeApply ?? true;
   const [createNewConversation, setCreateNewConversation] = React.useState(false);
   const [fromOriginal, setFromOriginal] = React.useState(false);
-  const [carryMode, setCarryMode] = React.useState<CarryOriginalsMode>("off");
-  const [carryCount, setCarryCount] = React.useState(3);
-  const [carryIncludeReplies, setCarryIncludeReplies] = React.useState(false);
+  const [chosenMode, setCarryMode] = React.useState<CarryOriginalsMode>();
+  const carryMode = chosenMode ?? config?.carryOriginalsMode;
+  const [chosenCount, setCarryCount] = React.useState<number | "">();
+  const carryField = chosenCount ?? config?.carryOriginalsCount ?? "";
+  const carryCount = carryField === "" ? COMPRESS_MIN_CARRY_COUNT : carryField;
+  const [chosenReplies, setCarryIncludeReplies] = React.useState<boolean>();
+  const carryIncludeReplies = chosenReplies ?? config?.carryIncludeReplies;
+  const requestCount = chosenCount == null && !config ? undefined : carryCount;
+  const followReview = !config && reviewChoice == null;
+  const preferenceOptions = [
+    { value: FOLLOW, label: t("conversations.compress.use_saved") },
+    { value: "true", label: t("conversations.compress.yes") },
+    { value: "false", label: t("conversations.compress.no") },
+  ];
   const [carryExcludedNodeIds, setCarryExcludedNodeIds] = React.useState<string[]>([]);
   const [carryEdits, setCarryEdits] = React.useState<Record<string, CarriedOriginalEditDto>>({});
   const [editingCarried, setEditingCarried] = React.useState<CarriedOriginalPreviewDto | null>(null);
@@ -206,34 +273,18 @@ export function CompressDialog({
   );
 
   React.useEffect(() => {
-    if (!open) return;
     let alive = true;
-    setFromOriginal(false);
-    setCreateNewConversation(false);
-    setCarryExcludedNodeIds([]);
-    setCarryEdits({});
-    fetchCompressionConfig()
-      .then((value) => {
-        if (!alive) return;
-        setConfig(value);
-        setReview(value.reviewBeforeApply);
-        setCarryMode(value.carryOriginalsMode);
-        setCarryCount(value.carryOriginalsCount);
-        setCarryIncludeReplies(value.carryIncludeReplies);
-        const conversationTemplate = override?.templateId && templateIds(value).includes(override.templateId)
-          ? override.templateId
-          : null;
-        setTemplateId(conversationTemplate ?? value.templateId);
-      })
-      .catch(() => undefined);
-    return () => {
-      alive = false;
-    };
-  }, [open, override?.templateId]);
+    setConfigError(false);
+    fetchCompressionConfig().then(
+      value => { if (alive) setConfig(value); },
+      () => { if (alive) setConfigError(true); },
+    );
+    return () => { alive = false; };
+  }, [reload]);
 
-  React.useEffect(() => {
-    if (!open) return;
+  React.useLayoutEffect(() => {
     let alive = true;
+    setEstimate(null);
     const timer = setTimeout(() => {
       fetchCompressEstimate(conversationId, {
         additionalPrompt,
@@ -241,7 +292,7 @@ export function CompressDialog({
         templateId,
         fromOriginal,
         carryMode,
-        carryCount,
+        carryCount: requestCount,
         carryIncludeReplies,
         carryExcludedNodeIds,
         carryEdits,
@@ -254,13 +305,12 @@ export function CompressDialog({
       clearTimeout(timer);
     };
   }, [
-    open,
     conversationId,
     keepRecent,
-    nodes.length,
+    nodes,
     fromOriginal,
     carryMode,
-    carryCount,
+    requestCount,
     carryIncludeReplies,
     carryExcludedNodeIds,
     carryEdits,
@@ -271,24 +321,32 @@ export function CompressDialog({
   const start = async () => {
     setStarting(true);
     try {
-      if (config && review !== config.reviewBeforeApply) {
-        await updateCompressionConfig({ reviewBeforeApply: review }).catch(() => undefined);
+      if (config && saveReview && review !== config.reviewBeforeApply) {
+        void updateCompressionConfig({ reviewBeforeApply: review }).then(
+          saved => {
+            setConfig(saved);
+            toast.success(t("conversations.compress.preference_saved"));
+          },
+          () => toast.error(t("conversations.compress.preference_failed")),
+        );
       }
-      await api.post<CompressStateResponse>(`conversations/${conversationId}/compress`, {
+      const response = await api.post<CompressStateResponse>(`conversations/${conversationId}/compress`, {
         additionalPrompt,
         keepRecent,
         templateId,
         review,
+        ...(followReview && { followReview: true }),
         fromOriginal,
         createNewConversation,
         carryMode,
-        carryCount,
+        carryCount: requestCount,
         carryIncludeReplies,
         carryExcludedNodeIds,
         carryEdits,
       });
-      onOpenChange(false);
+      if (onAccepted(response.state) && mounted.current) onOpenChange(false);
     } catch (error) {
+      if (!mounted.current) return;
       const code = error instanceof ApiError ? error.errorCode : undefined;
       toast.error(t(compressErrorKey(code)), {
         description: error instanceof Error && !code ? error.message : undefined,
@@ -305,7 +363,7 @@ export function CompressDialog({
   };
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open onOpenChange={onOpenChange}>
       <DialogContent className="max-h-[90vh] max-w-lg overflow-y-auto">
         <DialogHeader>
           <DialogTitle>{t("conversations.compress.title")}</DialogTitle>
@@ -339,7 +397,7 @@ export function CompressDialog({
             <Textarea
               value={additionalPrompt}
               maxLength={COMPRESS_MAX_ADDITIONAL_PROMPT}
-              onChange={(event) => setAdditionalPrompt(event.target.value)}
+              onChange={(event) => setDraft({ additionalPrompt: event.target.value, keepRecent: keepRecentField })}
               placeholder={t("conversations.compress.additional_prompt_hint")}
               rows={3}
             />
@@ -356,20 +414,22 @@ export function CompressDialog({
                 size="icon-sm"
                 aria-label={t("conversations.compress.keep_recent_decrease")}
                 disabled={keepRecent <= 0}
-                onClick={() => setKeepRecent((value) => stepKeepRecent(value, -1))}
+                onClick={() => setKeepRecent(stepKeepRecent(keepRecent, -1))}
               >
                 <Minus className="size-4" />
               </Button>
-              <span className="min-w-10 text-center text-sm font-medium tabular-nums" data-keep-recent>
-                {keepRecent}
-              </span>
+              <input type="number" inputMode="numeric" data-keep-recent min={0} max={COMPRESS_MAX_KEEP_RECENT}
+                aria-label={t("conversations.compress.keep_recent")} value={keepRecentField}
+                className="w-20 rounded-md border bg-transparent px-1 py-1 text-center text-sm tabular-nums"
+                onChange={({ currentTarget: field }) => setKeepRecent(field.value === "" ? "" : stepKeepRecent(Math.trunc(field.valueAsNumber), 0))}
+                onBlur={() => { if (keepRecentField === "") setKeepRecent(0); }} />
               <Button
                 type="button"
                 variant="outline"
                 size="icon-sm"
                 aria-label={t("conversations.compress.keep_recent_increase")}
                 disabled={keepRecent >= COMPRESS_MAX_KEEP_RECENT}
-                onClick={() => setKeepRecent((value) => stepKeepRecent(value, 1))}
+                onClick={() => setKeepRecent(stepKeepRecent(keepRecent, 1))}
               >
                 <Plus className="size-4" />
               </Button>
@@ -381,27 +441,36 @@ export function CompressDialog({
 
           {hasCheckpoint ? (
             <div className="space-y-1">
-              <div className="flex items-center justify-between gap-4">
+              <label className="flex cursor-pointer items-center justify-between gap-4">
                 <span className="text-sm font-medium">{t("conversations.compress.from_original")}</span>
-                <Switch
+                <Switch aria-label={t("conversations.compress.from_original")}
                   checked={fromOriginal}
                   onCheckedChange={setFromOriginal}
                   data-testid="compress-from-original"
                 />
-              </div>
+              </label>
               <p className="text-xs text-muted-foreground">{t("conversations.compress.from_original_desc")}</p>
             </div>
           ) : null}
 
+          {!config && <div role="status" className="flex flex-wrap items-center gap-2 text-sm">
+            <span>{t(configError ? "conversations.compress.config_failed" : "conversations.compress.config_loading")}</span>
+            {configError && <Button variant="outline" size="sm" onClick={() => setReload(value => value + 1)}>
+              {t("conversations.compress.retry")}
+            </Button>}
+          </div>}
           <div className="space-y-2.5 border-t pt-3">
             <LabeledSelect
               label={t("conversations.compress.carry_title")}
-              value={carryMode}
-              onValueChange={(value) => setCarryMode(value as CarryOriginalsMode)}
-              options={(["off", "recent", "auto"] as const).map((mode) => ({
-                value: mode,
-                label: t(`settings:compression.carry_modes.${mode}`),
-              }))}
+              value={carryMode ?? FOLLOW}
+              onValueChange={value => setCarryMode(value === FOLLOW ? undefined : value as CarryOriginalsMode)}
+              options={[
+                ...(!config ? [preferenceOptions[0]] : []),
+                ...(["off", "recent", "auto"] as const).map(mode => ({
+                  value: mode,
+                  label: t(`settings:compression.carry_modes.${mode}`),
+                })),
+              ]}
               testId="compress-carry-mode"
             />
             {carryMode === "recent" ? (
@@ -412,32 +481,44 @@ export function CompressDialog({
                   variant="outline"
                   size="icon-sm"
                   disabled={carryCount <= COMPRESS_MIN_CARRY_COUNT}
-                  onClick={() => setCarryCount((value) => stepCarryCount(value, -1))}
+                  aria-label={t("conversations.compress.carry_decrease")}
+                  onClick={() => setCarryCount(stepCarryCount(carryCount, -1))}
                 >
                   <Minus className="size-4" />
                 </Button>
-                <span className="min-w-8 text-center text-sm font-medium tabular-nums">{carryCount}</span>
+                <input type="number" inputMode="numeric" min={COMPRESS_MIN_CARRY_COUNT} max={COMPRESS_MAX_CARRY_COUNT}
+                  aria-label={t("conversations.compress.carry_count")} value={carryField}
+                  placeholder={t("conversations.compress.use_saved")}
+                  className="w-16 rounded-md border bg-transparent px-1 py-1 text-center text-sm tabular-nums"
+                  onChange={({ currentTarget: field }) => setCarryCount(field.value === "" ? "" : stepCarryCount(Math.trunc(field.valueAsNumber), 0))}
+                  onBlur={() => { if (chosenCount === "") setCarryCount(COMPRESS_MIN_CARRY_COUNT); }} />
                 <Button
                   type="button"
                   variant="outline"
                   size="icon-sm"
                   disabled={carryCount >= COMPRESS_MAX_CARRY_COUNT}
-                  onClick={() => setCarryCount((value) => stepCarryCount(value, 1))}
+                  aria-label={t("conversations.compress.carry_increase")}
+                  onClick={() => setCarryCount(stepCarryCount(carryCount, 1))}
                 >
                   <Plus className="size-4" />
                 </Button>
               </div>
             ) : null}
-            {carryMode !== "off" ? (
+            {carryMode && carryMode !== "off" ? (
               <>
-                <div className="flex items-center justify-between gap-4">
+                {!config ? <LabeledSelect
+                  label={t("conversations.compress.carry_replies")}
+                  value={chosenReplies == null ? FOLLOW : String(chosenReplies)}
+                  onValueChange={value => setCarryIncludeReplies(value === FOLLOW ? undefined : value === "true")}
+                  options={preferenceOptions} testId="compress-carry-replies"
+                /> : <label className="flex cursor-pointer items-center justify-between gap-4">
                   <span className="text-sm">{t("conversations.compress.carry_replies")}</span>
-                  <Switch
+                  <Switch aria-label={t("conversations.compress.carry_replies")}
                     checked={carryIncludeReplies}
                     onCheckedChange={setCarryIncludeReplies}
                     data-testid="compress-carry-replies"
                   />
-                </div>
+                </label>}
                 {!nothingKey && estimate ? (
                   <div className="space-y-1.5">
                     <div className="flex items-center justify-between gap-2 text-xs font-medium">
@@ -537,22 +618,32 @@ export function CompressDialog({
             </>
           )}
 
-          <div className="flex items-center justify-between gap-4">
-            <span className="text-sm">{t("conversations.compress.review_toggle")}</span>
-            <Switch checked={review} onCheckedChange={setReview} data-testid="compress-review-toggle" />
-          </div>
+          {!config ? <LabeledSelect
+            label={t("conversations.compress.review_once")}
+            value={reviewChoice == null ? FOLLOW : String(reviewChoice)}
+            onValueChange={value => setReview(value === FOLLOW ? undefined : value === "true")}
+            options={preferenceOptions} testId="compress-review-toggle"
+          /> : <label className="flex cursor-pointer items-center justify-between gap-4">
+            <span className="text-sm">
+              {t("conversations.compress.review_toggle")}
+              <span className="block text-xs text-muted-foreground">
+                {t(!saveReview && reviewChoice != null ? "conversations.compress.review_once" : "conversations.compress.preference")}
+              </span>
+            </span>
+            <Switch aria-label={t("conversations.compress.review_toggle")} checked={review} onCheckedChange={value => { setSaveReview(true); setReview(value); }} data-testid="compress-review-toggle" />
+          </label>}
 
-          <div className="flex items-start justify-between gap-4">
+          <label className="flex cursor-pointer items-start justify-between gap-4">
             <div className="space-y-0.5">
               <span className="text-sm">{t("conversations.compress.new_conversation_toggle")}</span>
               <p className="text-xs text-muted-foreground">{t("conversations.compress.new_conversation_hint")}</p>
             </div>
-            <Switch
+            <Switch aria-label={t("conversations.compress.new_conversation_toggle")}
               checked={createNewConversation}
               onCheckedChange={setCreateNewConversation}
               data-testid="compress-new-conversation-toggle"
             />
-          </div>
+          </label>
 
           {config ? (
             <div className="space-y-2 border-t pt-3">
@@ -670,48 +761,61 @@ function EditCarriedDialog({
 export function CompressReviewDialog({
   conversationId,
   summary,
-  compressState = null,
+  compressState,
   onResolve,
   open,
   onOpenChange,
 }: {
   conversationId: string;
   summary: string;
-  compressState?: CompressStateDto | null;
+  compressState: CompressStateDto;
   onResolve?: (value: string | null) => Promise<void>;
   open: boolean;
   onOpenChange: (open: boolean) => void;
 }) {
   const { t } = useTranslation("page");
-  const [text, setText] = React.useState(summary);
+  const operation = compressionRunKey(compressState);
+  const [edit, setEdit, isCurrentEdit] = usePanelDraft<{ operation: string; text: string }>(
+    `compression-review/${onResolve ? "companion" : "main"}/${conversationId}`,
+  );
+  const text = edit?.operation === operation ? edit.text : summary;
   const [busy, setBusy] = React.useState(false);
+  const resolvingHere = React.useRef(false);
+  React.useLayoutEffect(() => () => {
+    resolvingHere.current = false;
+  }, [open, conversationId, operation]);
   const meta = formatCompressResultMeta(compressState, t);
   const resolve = async (value: string | null) => {
     setBusy(true);
+    resolvingHere.current = true;
     try {
       if (onResolve) await onResolve(value);
       else await api.post(`conversations/${conversationId}/compress/review`, {
         summary: value,
-        operationId: compressState?.cliOperationId ?? undefined,
+        operationId: compressState.cliOperationId ?? undefined,
       }, { retry: 0 });
-      onOpenChange(false);
+      if (isCurrentEdit()) {
+        if (edit?.operation === operation) setEdit(undefined);
+        if (resolvingHere.current) onOpenChange(false);
+      }
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : t("conversations.compress.error_failed"));
+      if (resolvingHere.current) toast.error(error instanceof Error ? error.message : t("conversations.compress.error_failed"));
     } finally {
       setBusy(false);
     }
   };
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-w-2xl">
-        <DialogHeader>
+      <DialogContent className="flex max-h-[94dvh] flex-col gap-2 overflow-y-auto p-4 sm:max-w-2xl">
+        <DialogHeader className="shrink-0 pr-7">
           <DialogTitle>{t("conversations.compress.review_title")}</DialogTitle>
           <DialogDescription>{t("conversations.compress.review_desc")}</DialogDescription>
         </DialogHeader>
         {meta ? <p className="text-xs font-medium text-primary" data-testid="compress-review-meta">{meta}</p> : null}
-        <Textarea value={text} onChange={(event) => setText(event.target.value)} rows={16}
-          className="font-mono text-xs" data-testid="compress-review-text" />
-        <DialogFooter>
+        <Textarea value={text} onChange={(event) => setEdit({ operation, text: event.target.value })} rows={16}
+          aria-label={t("conversations.compress.review_title")} readOnly={busy}
+          className="min-h-16 flex-1 resize-none field-sizing-fixed overflow-y-auto font-mono text-xs" data-testid="compress-review-text" />
+        <DialogFooter className="shrink-0 flex-row flex-wrap">
           <Button type="button" variant="outline" disabled={busy} onClick={() => void resolve(null)}
             data-testid="compress-review-discard">
             {t("conversations.compress.review_discard")}
@@ -719,7 +823,7 @@ export function CompressReviewDialog({
           <Button type="button" disabled={busy || !text.trim()} onClick={() => void resolve(text)}
             data-testid="compress-review-apply">
             {t(
-              compressState?.createNewConversation
+              compressState.createNewConversation
                 ? "conversations.compress.review_apply_new"
                 : "conversations.compress.review_apply",
             )}
@@ -747,7 +851,7 @@ function LabeledSelect({
     <div className="flex items-center justify-between gap-3">
       <span className="text-sm">{label}</span>
       <Select value={value} onValueChange={onValueChange}>
-        <SelectTrigger className="w-48" data-testid={testId}>
+        <SelectTrigger aria-label={label} className="w-48" data-testid={testId}>
           <SelectValue />
         </SelectTrigger>
         <SelectContent>
@@ -822,21 +926,25 @@ function EstimatePanel({ estimate }: { estimate: CompressEstimateDto }) {
 /** First and last two messages that would be summarized, with the rest folded into a count. */
 function CompressionPreview({ messages }: { messages: MessageDto[] }) {
   const { t } = useTranslation("page");
-  const folded = messages.length > 4;
+  const [expanded, setExpanded] = React.useState(false);
+  const folded = !expanded && messages.length > 4;
   const shown = folded ? [...messages.slice(0, 2), ...messages.slice(-2)] : messages;
   return (
-    <div className="space-y-0.5 text-xs" data-testid="compress-preview">
+    <div className="max-h-[45dvh] min-w-0 space-y-0.5 overflow-auto text-xs" data-testid="compress-preview">
       {shown.map((message, index) => (
         <React.Fragment key={message.id}>
           {folded && index === 2 ? (
-            <p className="text-muted-foreground">
+            <button type="button" className="w-full py-1 text-primary underline" onClick={() => setExpanded(true)}>
               {t("conversations.compress.preview_more", { count: messages.length - 4 })}
-            </p>
+            </button>
           ) : null}
-          <p className="truncate">
-            {message.role === "USER" ? "👤 " : "🤖 "}
-            {messageText(message).replace(/\s+/g, " ").slice(0, 80)}
-          </p>
+          <details>
+            <summary className="cursor-pointer truncate py-1">
+              {message.role === "USER" ? "👤 " : message.role === "ASSISTANT" ? "🤖 " : message.role + " · "}
+              {messageText(message).replace(/\s+/g, " ").slice(0, 80)}
+            </summary>
+            <p className="whitespace-pre-wrap break-words rounded-md bg-muted p-2">{messageText(message)}</p>
+          </details>
         </React.Fragment>
       ))}
     </div>
@@ -844,7 +952,18 @@ function CompressionPreview({ messages }: { messages: MessageDto[] }) {
 }
 
 function messageText(message: MessageDto): string {
-  return message.parts.map((part) => (part.type === "text" ? part.text : "")).join(" ");
+  return message.parts.map(part => {
+    switch (part.type) {
+      case "text": return part.text;
+      case "document": return "📄 " + part.fileName;
+      case "tool":
+      case "server_tool": return "🛠 " + part.toolName;
+      case "reasoning": return "💭 " + part.reasoning;
+      case "audio": return "🎵 " + part.type;
+      case "video": return "🎬 " + part.type;
+      case "image": return "🖼 " + part.type;
+    }
+  }).join("\n");
 }
 
 /** Context usage bar, turning warning colours near the window like the app's ring. */

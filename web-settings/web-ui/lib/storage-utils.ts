@@ -102,11 +102,23 @@ export function formatBytes(bytes: number): string {
   return `${value.toFixed(1)} ${units[unit]}`;
 }
 
+const timeFormats = new Map<string, Intl.DateTimeFormat>();
+
 /** epoch millis → 本地时间文本；非法值返回 "-"。 */
-export function formatEpochMillis(epochMillis: number | null | undefined): string {
+export function formatEpochMillis(epochMillis: number | null | undefined, locale?: string): string {
   if (epochMillis == null || !Number.isFinite(epochMillis) || epochMillis <= 0) return "-";
   const date = new Date(epochMillis);
   if (Number.isNaN(date.getTime())) return "-";
+  if (locale) {
+    let format = timeFormats.get(locale);
+    if (!format) {
+      format = new Intl.DateTimeFormat(locale, {
+        year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit",
+      });
+      timeFormats.set(locale, format);
+    }
+    return format.format(date);
+  }
   const pad = (n: number) => String(n).padStart(2, "0");
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }

@@ -263,6 +263,7 @@ export function SharedRuntimeBanner({
   const sharedQuery = useQuery({
     queryKey: workspaceQueryKeys.sharedRuntime,
     queryFn: () => workspaceApi.getSharedRuntime(),
+    retry: false,
     refetchInterval: (query) => (query.state.data?.installing ? 1500 : false),
   });
 
@@ -335,12 +336,19 @@ export function SharedRuntimeBanner({
     onError: (error) => reportSettingsError(error, t("runtime_mode.switch_failed")),
   });
 
-  if (!shared) return null;
+  const loadError = sharedQuery.isError && (
+    <p role="alert" className="flex flex-wrap items-center gap-2 text-sm text-destructive">
+      {t("shared_runtime.title")} · {t(shared ? "detail.refresh_failed" : "lansync.unavailable")}
+      <Button size="sm" variant="outline" onClick={() => void sharedQuery.refetch()}>{t("chat_panel.retry")}</Button>
+    </p>
+  );
+  if (!shared) return loadError || <p className="text-xs text-muted-foreground">{t("shared_runtime.title")} · {t("lansync.loading")}</p>;
 
   const isolatedCandidates = workspaces.filter(
     (w) => !w.remoteEnabled && !isWorkspaceSharedRuntime(w) && isWorkspaceShellReady(w),
   );
   const installState = shared.installState ?? null;
+  const compact = workspaces.length > 0 && !shared.ready && !shared.installing && !installState;
   const percent = installState?.status === "installing" ? rootfsProgressPercent(installState) : null;
   const openInstallDialog = () => {
     const preferred = shared.mirror === "CHINA" ? "CHINA" : "OFFICIAL";
@@ -351,17 +359,18 @@ export function SharedRuntimeBanner({
 
   return (
     <div className="space-y-2 rounded-xl border bg-card p-3.5" data-testid="shared-runtime-banner">
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-        <div className="min-w-0 space-y-1">
+      {loadError}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="min-w-0 flex-1 space-y-1">
           <div className="flex flex-wrap items-center gap-2">
             <h2 className="text-sm font-semibold">{t("shared_runtime.title")}</h2>
-            <Badge variant={shared.ready ? "default" : "secondary"}>
+            {!compact && <Badge variant={shared.ready ? "default" : "secondary"}>
               {shared.installing
                 ? t("status.INSTALLING")
                 : shared.ready
                   ? t("status.READY")
                   : t("status.DISABLED")}
-            </Badge>
+            </Badge>}
             {shared.ready && shared.sharedWorkspaceIds.length > 0 ? (
               <Badge variant="outline">
                 {t("shared_runtime.users_count", { count: shared.sharedWorkspaceIds.length })}
@@ -373,13 +382,13 @@ export function SharedRuntimeBanner({
               </span>
             ) : null}
           </div>
-          <p className="text-xs text-muted-foreground">
+          {!compact && <p className="text-xs text-muted-foreground">
             {shared.installing
               ? t("shared_runtime.installing_desc")
               : shared.ready
                 ? t("shared_runtime.ready_desc")
                 : t("shared_runtime.not_installed_desc")}
-          </p>
+          </p>}
         </div>
 
         <div className="flex shrink-0 flex-wrap items-center gap-2">
@@ -422,6 +431,7 @@ export function SharedRuntimeBanner({
               <Button
                 type="button"
                 size="sm"
+                variant={compact ? "outline" : "default"}
                 onClick={openInstallDialog}
                 data-testid="shared-runtime-install-btn"
               >
@@ -618,6 +628,7 @@ export function SharedRuntimeBanner({
                 <p className="text-xs text-muted-foreground">{t("detail.compatibility_mode_desc")}</p>
               </div>
               <Switch
+                aria-label={t("detail.compatibility_mode")}
                 checked={shared.shellCompatibilityMode}
                 disabled={settingsMutation.isPending}
                 onCheckedChange={(checked) =>
@@ -718,6 +729,7 @@ export function WorkspaceRuntimeModeCard({
   const sharedQuery = useQuery({
     queryKey: workspaceQueryKeys.sharedRuntime,
     queryFn: () => workspaceApi.getSharedRuntime(),
+    retry: false,
     enabled: !workspace.remoteEnabled,
   });
 

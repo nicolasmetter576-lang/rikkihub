@@ -1,6 +1,7 @@
+import { v4 as uuidv4 } from "uuid";
 import * as React from "react";
 
-import { ChevronDown, ChevronUp, ListTodo, Pencil, Play, X } from "lucide-react";
+import { ChevronDown, ChevronUp, ListTodo, Pencil, Play, RefreshCw, Unlock, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 
@@ -14,12 +15,43 @@ import {
   DialogTitle,
 } from "~/components/ui/dialog";
 import { Textarea } from "~/components/ui/textarea";
+import { panelSession, setPanelDraft, usePanelDraft } from "~/hooks/use-panel-draft";
 import { cn } from "~/lib/utils";
 import { useChatInputStore } from "~/stores";
 import { collectLocalAttachmentUrls } from "@overlay/lib/draft-attachments";
 import { useAttachmentDraftLeases } from "@overlay/hooks/use-attachment-draft-leases";
-import api from "~/services/api";
+import api, { ApiError } from "~/services/api";
 import type { MessageQueueDto, QueuedMessageDto, UIMessagePart } from "~/types";
+
+type BeginEditQueueResponse = MessageQueueDto & {
+  acquiredEditToken?: string | null;
+};
+
+export interface PendingQueueRelease {
+  messageId: string;
+  editToken: string | null;
+  status: "editing" | "unconfirmed";
+  updatedAt: number;
+}
+
+export function queueLockDraftKey(conversationId: string): string {
+  return `queue-edit-locks/${conversationId}`;
+}
+
+function updatePendingQueueLocks(
+  conversationId: string,
+  expectedSession: number,
+  updater: (current: Record<string, PendingQueueRelease>) => Record<string, PendingQueueRelease>,
+) {
+  setPanelDraft<Record<string, PendingQueueRelease>>(
+    queueLockDraftKey(conversationId),
+    (previous) => {
+      const next = updater(previous ?? {});
+      return Object.keys(next).length > 0 ? next : undefined;
+    },
+    { persist: true, expectedSession },
+  );
+}
 
 function getQueuedMessagePreview(
   message: QueuedMessageDto,
@@ -87,12 +119,14 @@ function buildEditedQueueParts(
 }
 
 interface QueueEditDialogProps {
+  draftKey?: string;
   conversationId: string;
   message: QueuedMessageDto;
+  editToken?: string | null;
   onClose: () => void;
 }
 
-function QueueEditDialog({ conversationId, message, onClose }: QueueEditDialogProps) {
+function QueueEditDialog({ draftKey, conversationId, message, editToken, onClose }: QueueEditDialogProps) {
   const { t } = useTranslation("page");
   const initialText = React.useMemo(
     () =>
@@ -106,6 +140,14 @@ function QueueEditDialog({ conversationId, message, onClose }: QueueEditDialogPr
   const [saving, setSaving] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
   const unlockedRef = React.useRef(false);
+  const [recoveryId] = React.useState(() => uuidv4());
+  const owner = React.useRef(draftKey);
+  const retainedNotice = React.useRef(t("queue_panel.retained"));
+  const latest = React.useRef(initialText);
+  const saved = React.useRef(initialText);
+  const mounted = React.useRef(false);
+  const tokenRef = React.useRef<string | null>(editToken ?? null);
+  tokenRef.current = editToken ?? null;
 
   // 编辑排队消息草稿：消息本体尚在队列（未发送），其附件同样需要续租保护。
   // 覆盖 message.parts 全量（既有图片/音视频/文档）；将来若加附件增删 UI，
@@ -117,13 +159,14 @@ function QueueEditDialog({ conversationId, message, onClose }: QueueEditDialogPr
   useAttachmentDraftLeases(queuedAttachmentUrls);
 
   const unlock = React.useCallback(
-    async (parts: UIMessagePart[] | null) => {
+    async (parts: UIMessagePart[] | null, token?: string | null) => {
       if (unlockedRef.current) return;
       unlockedRef.current = true;
       try {
+        const payload = token ? { parts, editToken: token } : { parts };
         await api.post(
           `conversations/${conversationId}/queue/${message.id}/finish-edit`,
-          { parts },
+          payload,
         );
         return true;
       } catch (unlockError) {
@@ -140,12 +183,44 @@ function QueueEditDialog({ conversationId, message, onClose }: QueueEditDialogPr
   const unlockRef = React.useRef(unlock);
   unlockRef.current = unlock;
 
-  // Dismissing the dialog or leaving the page must release the queue item.
   React.useEffect(() => {
+    mounted.current = true;
+    const originSession = panelSession();
     return () => {
-      void unlockRef.current(null);
+      mounted.current = false;
+      if (owner.current && latest.current !== saved.current && latest.current.trim()) {
+        useChatInputStore.getState().keepPrevious(owner.current, recoveryId, {
+          text: latest.current, parts: message.parts.filter(part => part.type !== "text"),
+        }, "queueEdit");
+        toast.info(retainedNotice.current);
+      }
+      queueMicrotask(() => {
+        if (!mounted.current) {
+          if (unlockedRef.current) return;
+          const activeToken = tokenRef.current;
+          updatePendingQueueLocks(conversationId, originSession, (current) => ({
+            ...current,
+            [message.id]: {
+              messageId: message.id,
+              editToken: activeToken,
+              status: "unconfirmed",
+              updatedAt: Date.now(),
+            },
+          }));
+          void unlockRef.current(null, activeToken).then((ok) => {
+            if (ok) {
+              updatePendingQueueLocks(conversationId, originSession, (current) => {
+                if (!(message.id in current)) return current;
+                const next = { ...current };
+                delete next[message.id];
+                return next;
+              });
+            }
+          });
+        }
+      });
     };
-  }, []);
+  }, [conversationId, message, recoveryId]);
 
   const handleSave = React.useCallback(() => {
     if (saving) return;
@@ -156,17 +231,47 @@ function QueueEditDialog({ conversationId, message, onClose }: QueueEditDialogPr
     }
     setSaving(true);
     setError(null);
-    void unlock(parts).then((ok) => {
+    const activeToken = tokenRef.current;
+    const originSession = panelSession();
+    void unlock(parts, activeToken).then((ok) => {
       setSaving(false);
       if (ok) {
-        onClose();
+        saved.current = text;
+        updatePendingQueueLocks(conversationId, originSession, (current) => {
+          if (!(message.id in current)) return current;
+          const next = { ...current };
+          delete next[message.id];
+          return next;
+        });
+        if (mounted.current) onClose();
+        else if (latest.current === text) useChatInputStore.getState().clearDraft("previous:" + recoveryId);
+      } else if (!mounted.current) {
+        updatePendingQueueLocks(conversationId, originSession, (current) => ({
+          ...current,
+          [message.id]: {
+            messageId: message.id,
+            editToken: activeToken,
+            status: "unconfirmed",
+            updatedAt: Date.now(),
+          },
+        }));
+        void unlockRef.current(null, activeToken).then((released) => {
+          if (released) {
+            updatePendingQueueLocks(conversationId, originSession, (current) => {
+              if (!(message.id in current)) return current;
+              const next = { ...current };
+              delete next[message.id];
+              return next;
+            });
+          }
+        });
       } else {
         // The item may have stayed locked server-side; keep the dialog open so
         // the user can retry or explicitly cancel.
         setError(t("queue_panel.update_failed"));
       }
     });
-  }, [message.parts, onClose, saving, t, text, unlock]);
+  }, [conversationId, message.id, message.parts, onClose, recoveryId, saving, t, text, unlock]);
 
   return (
     <Dialog
@@ -178,11 +283,14 @@ function QueueEditDialog({ conversationId, message, onClose }: QueueEditDialogPr
       <DialogContent className="max-w-lg">
         <DialogHeader>
           <DialogTitle>{t("queue_panel.edit_title")}</DialogTitle>
-          <DialogDescription className="sr-only">{t("queue_panel.edit_title")}</DialogDescription>
+          <DialogDescription>{t("queue_panel.edit_hint")}</DialogDescription>
         </DialogHeader>
         <Textarea
           value={text}
-          onChange={(event) => setText(event.target.value)}
+          onChange={(event) => {
+            latest.current = event.target.value;
+            setText(event.target.value);
+          }}
           className="max-h-[50vh] min-h-32 resize-none"
           autoFocus
         />
@@ -225,8 +333,38 @@ export function ConversationQueuePanel({
 }: ConversationQueuePanelProps) {
   const { t } = useTranslation("page");
   const [expanded, setExpanded] = React.useState(false);
-  const [editingMessage, setEditingMessage] = React.useState<QueuedMessageDto | null>(null);
+  const [editingSession, setEditingSession] = React.useState<{
+    message: QueuedMessageDto;
+    editToken: string | null;
+  } | null>(null);
+  const editingMessage = editingSession?.message ?? null;
   const [pendingAction, setPendingAction] = React.useState<string | null>(null);
+  const [pendingLocks] = usePanelDraft<Record<string, PendingQueueRelease>>(
+    queueLockDraftKey(conversationId),
+    { persist: true },
+  );
+
+  const setEditingMessage = React.useCallback(
+    (target: QueuedMessageDto | null, editToken?: string | null) => {
+      if (!target) {
+        setEditingSession(null);
+        return;
+      }
+      const token = editToken ?? null;
+      const originSession = panelSession();
+      setEditingSession({ message: target, editToken: token });
+      updatePendingQueueLocks(conversationId, originSession, (current) => ({
+        ...current,
+        [target.id]: {
+          messageId: target.id,
+          editToken: token,
+          status: "editing",
+          updatedAt: Date.now(),
+        },
+      }));
+    },
+    [conversationId],
+  );
 
   const messages = queue?.messages ?? [];
   const displayCount = queue ? queue.messages.length : queueSize;
@@ -239,6 +377,21 @@ export function ConversationQueuePanel({
   }, []);
   // queue_update is sent on every connection. REST actions only acknowledge commands;
   // their queue snapshots can already be older than the last event on this stream.
+
+  React.useEffect(() => {
+    if (!queue || !pendingLocks) return;
+    const staleIds = Object.keys(pendingLocks).filter((id) => {
+      const item = queue.messages.find((message) => message.id === id);
+      return !item || !item.isEditing;
+    });
+    if (staleIds.length === 0) return;
+    const originSession = panelSession();
+    updatePendingQueueLocks(conversationId, originSession, (current) => {
+      const next = { ...current };
+      for (const id of staleIds) delete next[id];
+      return next;
+    });
+  }, [conversationId, pendingLocks, queue]);
 
   const handleRemove = React.useCallback(
     async (queuedId: string) => {
@@ -274,18 +427,33 @@ export function ConversationQueuePanel({
       if (disabled || pendingAction) return;
       setPendingAction(`edit:${queuedId}`);
       try {
-        const next = await api.post<MessageQueueDto>(
+        const next = await api.post<BeginEditQueueResponse>(
           `conversations/${conversationId}/queue/${queuedId}/begin-edit`,
         );
+        const hasAcquiredField = "acquiredEditToken" in next;
+        const acquiredToken =
+          typeof next.acquiredEditToken === "string" && next.acquiredEditToken
+            ? next.acquiredEditToken
+            : null;
+        const foreignLock = hasAcquiredField && !acquiredToken;
         if (!mounted.current) {
           // Leaving while begin-edit was in flight must not leave the server item locked.
-          await api.post(`conversations/${conversationId}/queue/${queuedId}/finish-edit`, { parts: null });
+          if (!foreignLock) {
+            const payload = acquiredToken
+              ? { parts: null, editToken: acquiredToken }
+              : { parts: null };
+            await api.post(`conversations/${conversationId}/queue/${queuedId}/finish-edit`, payload);
+          }
+          return;
+        }
+        if (foreignLock) {
+          toast.error(t("queue_panel.locked_elsewhere"));
           return;
         }
         // The response supplies an editing draft, never the displayed queue state.
         const target = next.messages.find((item) => item.id === queuedId) ?? null;
         if (target) {
-          setEditingMessage(target);
+          setEditingMessage(target, acquiredToken);
         }
       } catch (editError) {
         toast.error(
@@ -295,7 +463,7 @@ export function ConversationQueuePanel({
         setPendingAction(null);
       }
     },
-    [conversationId, disabled, pendingAction, t],
+    [conversationId, disabled, pendingAction, setEditingMessage, t],
   );
 
   const handleResume = React.useCallback(async () => {
@@ -312,12 +480,123 @@ export function ConversationQueuePanel({
     }
   }, [conversationId, disabled, pendingAction, t]);
 
+  const clearPendingLock = React.useCallback(
+    (messageId: string, expectedSession = panelSession()) => {
+      updatePendingQueueLocks(conversationId, expectedSession, (current) => {
+        if (!(messageId in current)) return current;
+        const next = { ...current };
+        delete next[messageId];
+        return next;
+      });
+    },
+    [conversationId],
+  );
+
+  const handleCheckRelease = React.useCallback(
+    async (record: PendingQueueRelease) => {
+      if (disabled || pendingAction) return;
+      const originSession = panelSession();
+      setPendingAction(`check:${record.messageId}`);
+      try {
+        const fresh = await api.get<MessageQueueDto>(
+          `conversations/${conversationId}/queue`,
+          { cache: "no-store", retry: 0 },
+        );
+        const target = fresh.messages.find((item) => item.id === record.messageId);
+        if (!target) {
+          clearPendingLock(record.messageId, originSession);
+          toast.info(t("queue_panel.release_resolved_gone"));
+          return;
+        }
+        if (!target.isEditing) {
+          clearPendingLock(record.messageId, originSession);
+          toast.success(t("queue_panel.release_resolved"));
+          return;
+        }
+        toast.info(
+          t(
+            record.editToken
+              ? "queue_panel.release_still_editing_token"
+              : "queue_panel.release_still_editing_legacy",
+          ),
+        );
+      } catch (checkError) {
+        toast.error(
+          checkError instanceof Error ? checkError.message : t("queue_panel.update_failed"),
+        );
+      } finally {
+        setPendingAction(null);
+      }
+    },
+    [clearPendingLock, conversationId, disabled, pendingAction, t],
+  );
+
+  const handleRetryRelease = React.useCallback(
+    async (record: PendingQueueRelease) => {
+      if (disabled || pendingAction) return;
+      const originSession = panelSession();
+      setPendingAction(`release:${record.messageId}`);
+      try {
+        const payload = record.editToken
+          ? { parts: null, editToken: record.editToken }
+          : { parts: null };
+        await api.post(
+          `conversations/${conversationId}/queue/${record.messageId}/finish-edit`,
+          payload,
+          { retry: 0 },
+        );
+        clearPendingLock(record.messageId, originSession);
+        toast.success(t("queue_panel.release_resolved"));
+      } catch (releaseError) {
+        if (releaseError instanceof ApiError) {
+          if (releaseError.code === 404) {
+            clearPendingLock(record.messageId, originSession);
+            toast.info(t("queue_panel.release_resolved_gone"));
+            return;
+          }
+          if (releaseError.code === 409 || releaseError.errorCode === "QUEUE_EDIT_LOCK_CHANGED") {
+            clearPendingLock(record.messageId, originSession);
+            toast.info(t("queue_panel.release_locked_elsewhere"));
+            return;
+          }
+        }
+        toast.error(
+          releaseError instanceof Error ? releaseError.message : t("queue_panel.update_failed"),
+        );
+      } finally {
+        setPendingAction(null);
+      }
+    },
+    [clearPendingLock, conversationId, disabled, pendingAction, t],
+  );
+
+  React.useEffect(() => {
+    if (queue && editingMessage && !queue.messages.some(item => item.id === editingMessage.id)) {
+      const disappearedId = editingMessage.id;
+      setEditingSession(null);
+      clearPendingLock(disappearedId);
+      toast.info(t("queue_panel.item_changed"));
+    }
+  }, [clearPendingLock, queue, editingMessage, t]);
+
+  const unconfirmedReleases = React.useMemo(() => {
+    if (!pendingLocks || messages.length === 0) return [];
+    return messages
+      .map((item, index) => ({ item, index: index + 1, record: pendingLocks[item.id] }))
+      .filter(
+        (entry): entry is { item: QueuedMessageDto; index: number; record: PendingQueueRelease } =>
+          Boolean(entry.record) &&
+          entry.item.isEditing &&
+          editingMessage?.id !== entry.item.id,
+      );
+  }, [editingMessage?.id, messages, pendingLocks]);
+
   if (displayCount <= 0) {
     return null;
   }
 
   return (
-    <div className={cn("mx-auto w-full max-w-3xl px-4", className)}>
+    <div className={cn("mx-auto w-full max-w-3xl px-4", className)} data-testid="conversation-queue-panel">
       <div className="rounded-2xl border border-border/60 bg-muted/50 px-3 py-1.5">
         <div className="flex items-center gap-1">
           <ListTodo className="size-3.5 shrink-0 text-muted-foreground" />
@@ -351,6 +630,65 @@ export function ConversationQueuePanel({
             {expanded ? <ChevronDown className="size-3.5" /> : <ChevronUp className="size-3.5" />}
           </Button>
         </div>
+
+        {unconfirmedReleases.length > 0 ? (
+          <div className="mt-1.5 space-y-1.5 border-t border-border/50 pt-1.5">
+            {unconfirmedReleases.map(({ index, record }) => (
+              <div
+                key={record.messageId}
+                role="status"
+                data-testid="queue-unconfirmed-release"
+                className="flex flex-wrap items-center gap-1.5 rounded-lg border border-amber-500/35 bg-amber-500/10 px-2.5 py-1.5 text-xs"
+              >
+                <span className="min-w-44 flex-1 leading-snug">
+                  {t(
+                    record.editToken
+                      ? "queue_panel.unconfirmed_release_token"
+                      : "queue_panel.unconfirmed_release_legacy",
+                    { index },
+                  )}
+                </span>
+                <div className="flex flex-wrap items-center gap-1">
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="outline"
+                    className="h-6 gap-1 px-2 text-xs"
+                    disabled={disabled || pendingAction !== null}
+                    data-testid="queue-check-release"
+                    onClick={() => void handleCheckRelease(record)}
+                  >
+                    <RefreshCw className="size-3" />
+                    {t("queue_panel.check_release")}
+                  </Button>
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="secondary"
+                    className="h-6 gap-1 px-2 text-xs"
+                    disabled={disabled || pendingAction !== null}
+                    data-testid="queue-retry-release"
+                    onClick={() => void handleRetryRelease(record)}
+                  >
+                    <Unlock className="size-3" />
+                    {t("queue_panel.retry_release")}
+                  </Button>
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="ghost"
+                    className="h-6 px-2 text-xs text-muted-foreground"
+                    disabled={pendingAction !== null}
+                    data-testid="queue-dismiss-release"
+                    onClick={() => clearPendingLock(record.messageId)}
+                  >
+                    {t("queue_panel.dismiss_release")}
+                  </Button>
+                </div>
+              </div>
+            ))}
+          </div>
+        ) : null}
 
         {expanded ? (
           <ul className="max-h-44 divide-y divide-border/50 overflow-y-auto">
@@ -396,12 +734,14 @@ export function ConversationQueuePanel({
         ) : null}
       </div>
 
-      {editingMessage ? (
+      {editingSession ? (
         <QueueEditDialog
-          key={editingMessage.id}
+          key={editingSession.message.id}
+          draftKey={draftKey}
           conversationId={conversationId}
-          message={editingMessage}
-          onClose={() => setEditingMessage(null)}
+          message={editingSession.message}
+          editToken={editingSession.editToken}
+          onClose={() => setEditingSession(null)}
         />
       ) : null}
     </div>

@@ -1,5 +1,5 @@
 import { workspaceEditorErrorKey } from "@overlay/lib/workspace-editor-errors";
-import { useWorkspaceEditorSession } from "@overlay/components/workspace/use-workspace-editor-session";
+import { useEditorDialogViewport, useWorkspaceEditorSession, WorkspaceEditorDialogFooter } from "@overlay/components/workspace/use-workspace-editor-session";
 import { WorkspaceTextEditor } from "@overlay/components/workspace/workspace-text-editor";
 import type { WorkspaceDeviceFileContent } from "@overlay/types/workspace";
 import * as React from "react";
@@ -8,6 +8,8 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 
+import { MoreHorizontal } from "lucide-react";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "~/components/ui/dropdown-menu";
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
 import {
@@ -70,20 +72,26 @@ const deviceQueryKeys = {
   mounts: (id: string) => ["workspaces", id, "device", "mounts"] as const,
 };
 
-export function WorkspaceDevicePanel({ workspaceId }: { workspaceId: string }) {
+export function WorkspaceDevicePanel({
+  workspaceId,
+  scrollContainerRef,
+}: {
+  workspaceId: string;
+  scrollContainerRef?: React.RefObject<HTMLDivElement | null>;
+}) {
   const { t } = useTranslation("workspace");
   const queryClient = useQueryClient();
   const [selectedMount, setSelectedMount] = React.useState<string | null>(null);
   const [editorTarget, setEditorTarget] = React.useState<{ mount: WorkspaceDeviceMount; file: WorkspaceDeviceFileContent } | null>(null);
   const editorTargetRef = React.useRef(editorTarget);
   editorTargetRef.current = editorTarget;
-  const { session, requestLeave, notice, guard } = useWorkspaceEditorSession((path, source, revision) => {
+  const viewport = useEditorDialogViewport(editorTarget !== null);
+  const { session, requestLeave, guard } = useWorkspaceEditorSession((path, source, revision) => {
     const target = editorTargetRef.current;
     if (!target) return Promise.reject(new Error("No opened device view"));
     return workspaceDeviceApi.writeFile(workspaceId, target.mount, path, source, revision);
   });
   const openDeviceEditor = (file: WorkspaceDeviceFileContent, mount: WorkspaceDeviceMount) => requestLeave(() => {
-    session.discard();
     if (session.load(file)) setEditorTarget({ file, mount: { ...mount } });
   });
   const closeDeviceEditor = () => requestLeave(() => { session.discard(); setEditorTarget(null); });
@@ -143,7 +151,10 @@ export function WorkspaceDevicePanel({ workspaceId }: { workspaceId: string }) {
         </div>
 
         {availabilityQuery.isError ? (
-          <p className="text-xs text-muted-foreground">{t("device.unavailable")}</p>
+          <p role="alert" className="text-xs text-muted-foreground">
+            {t("device.unavailable")}
+            <Button size="sm" variant="outline" onClick={() => void availabilityQuery.refetch()}>{t("chat_panel.retry")}</Button>
+          </p>
         ) : null}
 
         {availability && !availability.canBrowse ? (
@@ -156,11 +167,18 @@ export function WorkspaceDevicePanel({ workspaceId }: { workspaceId: string }) {
           </div>
         ) : null}
 
+        {mountsQuery.isError && (
+          <p role="alert" className="text-sm text-destructive">
+            {t("device.mounts_failed")}
+            <Button size="sm" variant="outline" onClick={() => void mountsQuery.refetch()}>{t("chat_panel.retry")}</Button>
+          </p>
+        )}
+        {mountsQuery.isLoading && <p role="status" className="text-xs">{t("lansync.loading")}</p>}
         <div className="divide-y overflow-hidden rounded-xl border">
           {mounts.map((mount) => (
             <div
               key={mount.id}
-              className="flex items-center justify-between gap-3 px-3 py-2"
+              className="flex flex-wrap items-center justify-between gap-2 px-3 py-2"
             >
               <div className="min-w-0 space-y-0.5">
                 <div className="flex items-center gap-2">
@@ -182,7 +200,7 @@ export function WorkspaceDevicePanel({ workspaceId }: { workspaceId: string }) {
                   checked={mount.enabled}
                   onCheckedChange={() => toggleMutation.mutate(mount)}
                   disabled={toggleMutation.isPending}
-                  aria-label={t("device.toggle")}
+                  aria-label={t("device.toggle") + " " + mount.alias}
                 />
                 <Button
                   type="button"
@@ -196,6 +214,7 @@ export function WorkspaceDevicePanel({ workspaceId }: { workspaceId: string }) {
                   type="button"
                   variant="ghost"
                   size="sm"
+                  className="text-destructive hover:text-destructive"
                   onClick={() => setRemoveTarget(mount)}
                 >
                   {t("device.remove")}
@@ -228,19 +247,44 @@ export function WorkspaceDevicePanel({ workspaceId }: { workspaceId: string }) {
           workspaceId={workspaceId}
           mount={selected}
           onEdit={openDeviceEditor}
+          scrollContainerRef={scrollContainerRef}
         />
       ) : null}
 
       {guard}
       <Dialog open={editorTarget !== null} onOpenChange={open => { if (!open) closeDeviceEditor(); }}>
-        <DialogContent className="max-h-[85svh] sm:max-w-3xl">
-          <DialogHeader><DialogTitle>{editorTarget?.file.path}</DialogTitle></DialogHeader>
-          {notice}
-          <WorkspaceTextEditor workspaceSession={session} readingScene={session.editable ? "edit" : "preview"} key={`${workspaceId}:${editorTarget?.mount.id}:${editorTarget?.mount.viewToken}:${editorTarget?.file.path}`} value={session.source} onChange={value => session.change(value)} readOnly={!session.editable || !session.revision} fileName={editorTarget?.file.path} tuiqiaoKey={`${workspaceId}:device:${editorTarget?.mount.id}:${editorTarget?.file.path}`} documentLimit="device" className="h-[55svh]" />
-          <DialogFooter>
+        <DialogContent style={viewport} className="flex h-[90dvh] max-h-[90dvh] min-w-0 flex-col gap-2 overflow-hidden p-3 sm:max-w-3xl">
+          <DialogHeader className="shrink-0 pr-7">
+            <details className="max-h-[15dvh] overflow-y-auto">
+              <summary className="cursor-pointer truncate">
+                <DialogTitle asChild><span className="text-sm">{editorTarget?.file.path.split("/").pop()}</span></DialogTitle>
+              </summary>
+              <span className="break-all font-mono text-xs">{editorTarget?.file.path}</span>
+            </details>
+          </DialogHeader>
+          <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
+            <WorkspaceTextEditor
+              workspaceSession={session}
+              readingKey={JSON.stringify([workspaceId, editorTarget?.mount.id, editorTarget?.mount.viewToken, editorTarget?.file.path])}
+              readingScene={session.editable ? "edit" : "preview"}
+              key={`${workspaceId}:${editorTarget?.mount.id}:${editorTarget?.mount.viewToken}:${editorTarget?.file.path}`}
+              value={session.source}
+              onChange={value => session.change(value)}
+              readOnly={!session.editable || !session.revision}
+              fileName={editorTarget?.file.path}
+              tuiqiaoKey={`${workspaceId}:device:${editorTarget?.mount.id}:${editorTarget?.file.path}`}
+              documentLimit="device"
+              className="min-h-56 flex-1 has-[[data-testid=find-panel]]:min-h-80"
+            />
+          </div>
+          <WorkspaceEditorDialogFooter
+            session={session}
+            recoveryKey={editorTarget ? `${editorTarget.mount.id}:${editorTarget.file.path}` : undefined}
+            read={editorTarget ? () => workspaceDeviceApi.readFile(workspaceId, editorTarget.mount, editorTarget.file.path) : undefined}
+          >
             <Button variant="outline" onClick={closeDeviceEditor}>{t("files.cancel")}</Button>
-            <Button disabled={!session.canSave || !session.dirty || session.status === "saving"} onClick={async () => { if (await session.save()) { toast.success(t("files.saved")); setEditorTarget(null); } }}>{t("files.save")}</Button>
-          </DialogFooter>
+            <Button disabled={!session.canSave || !session.dirty || session.status === "saving"} onClick={async () => { if (await session.save()) { toast.success(t("files.saved")); setEditorTarget(null); } }}>{t("files.save_close")}</Button>
+          </WorkspaceEditorDialogFooter>
         </DialogContent>
       </Dialog>
 
@@ -415,20 +459,34 @@ function DeviceFileBrowser({
   workspaceId,
   mount: incomingMount,
   onEdit,
+  scrollContainerRef,
 }: {
   workspaceId: string;
   mount: WorkspaceDeviceMount;
   onEdit: (file: WorkspaceDeviceFileContent, mount: WorkspaceDeviceMount) => void;
+  scrollContainerRef?: React.RefObject<HTMLDivElement | null>;
 }) {
   // Parent remounts for every viewToken/activation change. All operations use this
   // current opened-view token; an in-flight operation can never redirect to a new source.
   const mount = React.useRef({ ...incomingMount }).current;
   const { t } = useTranslation("workspace");
   const [path, setPath] = React.useState("");
+  const dirScrollOffsets = React.useRef(new Map<string, number>());
+  const pendingDirScroll = React.useRef<string | null>(null);
+  const dirScopeKey = `${mount.id}|${mount.viewToken ?? ""}|${path}`;
+  const navigatePath = (nextPath: string) => {
+    const container = scrollContainerRef?.current;
+    if (container && container.clientHeight > 0) {
+      dirScrollOffsets.current.set(dirScopeKey, container.scrollTop);
+    }
+    pendingDirScroll.current = `${mount.id}|${mount.viewToken ?? ""}|${nextPath}`;
+    setPath(nextPath);
+  };
   const [deleteTarget, setDeleteTarget] = React.useState<WorkspaceFileEntry | null>(null);
   const [mkdirOpen, setMkdirOpen] = React.useState(false);
   const [createFileOpen, setCreateFileOpen] = React.useState(false);
   const [creatingFile, setCreatingFile] = React.useState(false);
+  const openSequence = React.useRef(0);
   const currentPathRef = React.useRef(path);
   currentPathRef.current = path;
   const mountedRef = React.useRef(true);
@@ -474,6 +532,14 @@ function DeviceFileBrowser({
     // selection.setSelected 是稳定引用
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [listQuery.data]);
+
+  React.useLayoutEffect(() => {
+    if (pendingDirScroll.current !== dirScopeKey || listQuery.isLoading) return;
+    const container = scrollContainerRef?.current;
+    if (!container || container.clientHeight === 0) return;
+    pendingDirScroll.current = null;
+    container.scrollTop = dirScrollOffsets.current.get(dirScopeKey) ?? 0;
+  }, [dirScopeKey, listQuery.isLoading, entries.length, scrollContainerRef]);
 
   const uploadMutation = useMutation({
     mutationFn: (file: File) => workspaceDeviceApi.upload(workspaceId, mount, path, file),
@@ -546,11 +612,25 @@ function DeviceFileBrowser({
     onError: (caught) => reportSettingsError(caught, t("files.delete_failed")),
   });
 
-  const openForEdit = (entry: WorkspaceFileEntry) => {
-    workspaceDeviceApi
-      .readFile(workspaceId, mount, entry.path)
-      .then((res) => onEdit(res, mount))
-      .catch((caught) => toast.error(t(workspaceEditorErrorKey(caught, "chat_panel.read_failed"))));
+  const copyDevicePath = async (entry: WorkspaceFileEntry) => {
+    try {
+      await copyTextToClipboard(workspaceDeviceGuestPath(mount.alias, entry.path));
+      toast.success(t("files.path_copied"));
+    } catch { toast.error(t("files.copy_failed")); }
+  };
+  const rename = (entry: WorkspaceFileEntry) => {
+    setRenameTarget(entry);
+    setRenameName(entry.name);
+  };
+
+  const openForEdit = async (entry: WorkspaceFileEntry) => {
+    const seq = ++openSequence.current;
+    try {
+      const file = await workspaceDeviceApi.readFile(workspaceId, mount, entry.path);
+      if (mountedRef.current && currentPathRef.current === path && openSequence.current === seq) onEdit(file, mount);
+    } catch (error) {
+      if (openSequence.current === seq) toast.error(t(workspaceEditorErrorKey(error, "chat_panel.read_failed")));
+    }
   };
 
   /* ---------------- ZIP 下载 ---------------- */
@@ -718,22 +798,22 @@ function DeviceFileBrowser({
   const batchPaths = (batchTargets ?? []).map((entry) => entry.path);
 
   return (
-    <div className="space-y-3 rounded-xl border p-3">
-      <div className="flex items-center justify-between gap-2">
+    <div className="@container space-y-2">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="min-w-0">
-          <h2 className="text-sm font-medium">
+          <h2 className="break-all text-sm font-medium">
             {t("device.files_title", { alias: mount.alias })}
           </h2>
-          <p className="truncate font-mono text-xs text-muted-foreground">
+          <p className="break-all font-mono text-xs text-muted-foreground">
             /{path}
           </p>
         </div>
-        <div className="flex shrink-0 items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-1">
           {path ? (
             <Button
               variant="ghost"
               size="sm"
-              onClick={() => setPath(parentWorkspacePath(path))}
+              onClick={() => navigatePath(parentWorkspacePath(path))}
             >
               {t("files.up")}
             </Button>
@@ -810,13 +890,15 @@ function DeviceFileBrowser({
         </p>
       ) : null}
 
-      {entries.length > 0 ? (
+      {entries.length > 0 && !listQuery.isError ? (
         <WorkspaceSelectionBar
+          className="sticky top-0 z-10"
           entries={entries}
           selected={selection.selected}
           busy={listQuery.isFetching}
           pending={busy}
           onToggleAll={(all) => selection.setAll(entries, all)}
+          onSelectPaths={selection.replace}
           onClear={selection.clear}
           onArchive={() => void handleArchive()}
           onDelete={() => {
@@ -827,14 +909,18 @@ function DeviceFileBrowser({
       ) : null}
 
       <div className="rounded-md border">
-        {listQuery.isError ? (
-          <p className="px-3 py-2 text-xs text-destructive">{t("files.load_failed")}</p>
+        {listQuery.isLoading ? <p className="p-3 text-sm" role="status">{t("lansync.loading")}</p> : listQuery.isError ? (
+          <p role="alert" className="px-3 py-2 text-xs text-destructive">
+            {t("files.load_failed")}
+            <Button size="sm" variant="outline" onClick={() => void listQuery.refetch()}>{t("chat_panel.retry")}</Button>
+          </p>
         ) : entries.length === 0 ? (
           <p className="px-3 py-2 text-xs text-muted-foreground">{t("files.empty")}</p>
         ) : (
           entries.map((entry) => (
             <div
               key={entry.path}
+              data-entry-path={entry.path}
               className="flex items-center justify-between gap-2 border-b px-3 py-1.5 last:border-b-0"
             >
               <WorkspaceEntryCheckbox
@@ -846,70 +932,51 @@ function DeviceFileBrowser({
               />
               <button
                 type="button"
-                className="min-w-0 flex-1 truncate text-left font-mono text-xs hover:underline"
+                className="min-w-0 flex-1 break-all text-left font-mono text-sm hover:underline"
                 onClick={() => {
                   if (entry.isDirectory) {
-                    setPath(entry.path);
+                    navigatePath(entry.path);
                   } else {
-                    openForEdit(entry);
+                    void openForEdit(entry);
                   }
                 }}
               >
                 {entry.name}
                 {entry.isDirectory ? "/" : ""}
               </button>
-              <div className="flex shrink-0 items-center gap-1">
-                <span className="text-xs text-muted-foreground">
-                  {entry.isDirectory ? "" : formatWorkspaceBytes(entry.sizeBytes)}
-                </span>
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  onClick={async () => {
-                    try {
-                      await copyTextToClipboard(workspaceDeviceGuestPath(mount.alias, entry.path));
-                      toast.success(t("files.path_copied"));
-                    } catch {
-                      toast.error(t("files.copy_failed"));
-                    }
-                  }}
-                >
-                  {t("files.copy_path")}
-                </Button>
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  onClick={() => {
-                    setRenameTarget(entry);
-                    setRenameName(entry.name);
-                  }}
-                  disabled={busy}
-                >
-                  {t("files.rename")}
-                </Button>
-                {!entry.isDirectory ? (
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    asChild
-                  >
-                    <a
-                      href={workspaceDeviceFileUrl(workspaceId, mount, entry.path)}
-                      download={entry.name}
-                    >
-                      {t("files.download")}
-                    </a>
+              {!entry.isDirectory && (
+                <span className="hidden text-xs text-muted-foreground @min-[24rem]:inline">{formatWorkspaceBytes(entry.sizeBytes)}</span>
+              )}
+              <div className="hidden items-center gap-1 @min-[42rem]:flex">
+                <Button size="sm" variant="ghost" onClick={() => void copyDevicePath(entry)}>{t("files.copy_path")}</Button>
+                <Button size="sm" variant="ghost" disabled={busy} onClick={() => rename(entry)}>{t("files.rename")}</Button>
+                {!entry.isDirectory && (
+                  <Button variant="ghost" size="sm" asChild>
+                    <a href={workspaceDeviceFileUrl(workspaceId, mount, entry.path)} download={entry.name}>{t("files.download")}</a>
                   </Button>
-                ) : null}
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  onClick={() => setDeleteTarget(entry)}
-                  disabled={busy}
-                >
-                  {t("files.delete")}
-                </Button>
+                )}
+                <Button size="sm" variant="ghost" disabled={busy} className="ml-2 text-destructive hover:text-destructive"
+                  aria-label={t("files.delete") + " " + entry.name} onClick={() => setDeleteTarget(entry)}>{t("files.delete")}</Button>
               </div>
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <Button variant="ghost" size="icon-sm" className="@min-[42rem]:hidden" aria-label={t("files.more_for", { name: entry.name })}>
+                    <MoreHorizontal className="size-4" />
+                  </Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end">
+                  <DropdownMenuItem onSelect={() => void copyDevicePath(entry)}>{t("files.copy_path")}</DropdownMenuItem>
+                  <DropdownMenuItem onSelect={() => rename(entry)} disabled={busy}>
+                    {t("files.rename")}
+                  </DropdownMenuItem>
+                  {!entry.isDirectory && <DropdownMenuItem asChild>
+                    <a href={workspaceDeviceFileUrl(workspaceId, mount, entry.path)} download={entry.name}>{t("files.download")}</a>
+                  </DropdownMenuItem>}
+                  <DropdownMenuItem variant="destructive" onSelect={() => setDeleteTarget(entry)} disabled={busy}>
+                    {t("files.delete")}
+                  </DropdownMenuItem>
+                </DropdownMenuContent>
+              </DropdownMenu>
             </div>
           ))
         )}

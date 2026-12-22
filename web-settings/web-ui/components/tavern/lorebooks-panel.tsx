@@ -48,21 +48,23 @@ export function LorebooksPanel({ books }: { books: LorebookSummary[] }) {
 
   return (
     <div className="space-y-4">
-      <div className="flex flex-wrap gap-2">
-        <Button type="button" disabled={busy} onClick={() => void create()}>
-          <Plus className="size-4" />
-          {t("worldinfo.addBook")}
-        </Button>
-        <Button type="button" variant="outline" disabled={busy} onClick={() => fileInput.current?.click()}>
-          <Upload className="size-4" />
-          {t("worldinfo.import")}
-        </Button>
-        <Button type="button" variant="outline" asChild>
+      <div className="flex flex-wrap items-center justify-end gap-2">
+        <Button type="button" size="sm" variant="ghost" className="mr-auto" asChild>
           <Link to="/settings/world-info">
             <SlidersHorizontal className="size-4" />
             {t("worldinfo.globalSettings")}
           </Link>
         </Button>
+        <div className="flex flex-wrap items-center gap-2">
+          <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => fileInput.current?.click()}>
+            <Upload className="size-4" />
+            {t("worldinfo.import")}
+          </Button>
+          <Button type="button" size="sm" disabled={busy} onClick={() => void create()}>
+            <Plus className="size-4" />
+            {t("worldinfo.addBook")}
+          </Button>
+        </div>
         <input
           ref={fileInput}
           type="file"
@@ -130,7 +132,7 @@ function BookCard({ book, onDelete }: { book: LorebookSummary; onDelete: () => v
       <div className="flex shrink-0 items-center gap-1">
         <Switch
           checked={enabled}
-          aria-label={name}
+          aria-label={`${t("common.enabled")} ${name}`}
           onCheckedChange={async (next) => {
             setEnabled(next);
             try {
@@ -141,7 +143,8 @@ function BookCard({ book, onDelete }: { book: LorebookSummary; onDelete: () => v
             }
           }}
         />
-        <Button type="button" size="icon-sm" variant="ghost" aria-label={t("layout.delete")} onClick={onDelete}>
+        <Button type="button" size="icon-sm" variant="ghost" className="text-destructive hover:text-destructive"
+          aria-label={`${t("worldinfo.deleteBook")} ${name}`} onClick={onDelete}>
           <Trash2 className="size-4" />
         </Button>
       </div>

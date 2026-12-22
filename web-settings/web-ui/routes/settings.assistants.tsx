@@ -1,8 +1,11 @@
+import { SettingsPending } from "~/components/settings-pending";
+import { useSettingsDraft, queueSetting } from "@overlay/hooks/use-settings-draft";
+import { Input } from "~/components/ui/input";
 import * as React from "react";
 import { create } from "zustand";
 
 import { useNavigate, useSearchParams } from "react-router";
-import { ChevronDown, ChevronUp, Plus, Upload } from "lucide-react";
+import { ChevronDown, ChevronUp, Plus, Search, Upload, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 
@@ -12,6 +15,7 @@ import {
   CreateNameDialog,
   SettingsList,
   SettingsListCard,
+  ListPosition,
   SettingsPageHeader,
   reportSettingsError,
 } from "@overlay/components/settings/settings-ui";
@@ -96,7 +100,15 @@ async function checkImport(operation: string) {
 export default function SettingsAssistantsPage() {
   const { t } = useTranslation("settings");
   const navigate = useNavigate();
-  const assistants = useSettingsStore((state) => state.settings?.assistants) ?? NO_ASSISTANTS;
+  const stored = useSettingsStore(state => state.settings?.assistants);
+  const [order, setOrder] = useSettingsDraft<string[] | undefined>("assistant-order", undefined);
+  const [query, setQuery] = useSettingsDraft<string | null>("assistant-search", null);
+  const saved = stored ?? NO_ASSISTANTS;
+  const byId = new Map(saved.map(item => [item.id, item]));
+  const assistants = order ? [...order.flatMap(id => byId.get(id) ?? []), ...saved.filter(item => !order.includes(item.id))] : saved;
+  const filter = query?.trim().toLocaleLowerCase();
+  const visible = !filter ? assistants : assistants.filter(item =>
+    getAssistantDisplayName(item).toLocaleLowerCase().includes(filter));
   const [params, setParams] = useSearchParams();
   const [createOpen, setCreateOpen] = React.useState(() => params.get("new") === "1");
   React.useEffect(() => {
@@ -107,12 +119,17 @@ export default function SettingsAssistantsPage() {
     setParams(next, { replace: true });
   }, [params, setParams]);
   const [creating, setCreating] = React.useState(false);
-  const [moving, setMoving] = React.useState<string | null>(null);
   const { t: tv } = useTranslation("tavern");
   const { operation, file, controller, checking, progress, receipt, stopped, failure } =
     useTransfer();
   const [scripts, setScripts] = React.useState(false);
   const presetInput = React.useRef<HTMLInputElement>(null);
+  const searchButton = React.useRef<HTMLButtonElement>(null);
+  const searchInput = React.useRef<HTMLInputElement>(null);
+  const closeSearch = () => {
+    setQuery(null);
+    searchButton.current?.focus();
+  };
   const importing = !!controller;
   React.useEffect(() => {
     const check = () => {
@@ -179,21 +196,22 @@ export default function SettingsAssistantsPage() {
     }
   };
 
-  const move = async (assistant: AssistantProfile, direction: -1 | 1) => {
-    const index = assistants.findIndex((item) => item.id === assistant.id);
-    const target = index + direction;
-    if (index < 0 || target < 0 || target >= assistants.length) {
-      return;
-    }
-    const ids = assistants.map((item) => item.id);
-    [ids[index], ids[target]] = [ids[target], ids[index]];
-    setMoving(assistant.id);
+  const move = async (index: number, target: number) => {
+    const ids = assistants.map(item => item.id);
+    ids.splice(target, 0, ...ids.splice(index, 1));
+    setOrder(ids);
     try {
-      await api.put("assistants/order", { ids });
+      await queueSetting("assistant-order", () => api.put("assistants/order", { ids }));
+      useSettingsStore.setState(state => {
+        if (!state.settings) return state;
+        const current = new Map(state.settings.assistants.map(item => [item.id, item]));
+        if (current.size !== ids.length || ids.some(id => !current.has(id))) return state;
+        return { settings: { ...state.settings, assistants: ids.map(id => current.get(id)!) } };
+      });
     } catch (error) {
       reportSettingsError(error, t("common.save_failed"));
     } finally {
-      setMoving(null);
+      setOrder(current => current === ids ? undefined : current);
     }
   };
 
@@ -204,6 +222,21 @@ export default function SettingsAssistantsPage() {
         description={t("assistants.description")}
         actions={
           <>
+            <Button
+              ref={searchButton}
+              type="button"
+              size="icon-sm"
+              variant="ghost"
+              aria-label={query === null ? t("assistants.search") : tv("common.closeSearch")}
+              aria-expanded={query !== null}
+              onClick={() => {
+                if (query !== null) return closeSearch();
+                setQuery("");
+                requestAnimationFrame(() => searchInput.current?.focus());
+              }}
+            >
+              {query === null ? <Search /> : <X />}
+            </Button>
             <input
               ref={presetInput}
               type="file"
@@ -389,13 +422,16 @@ export default function SettingsAssistantsPage() {
           )}
         </div>
       )}
-      {assistants.length === 0 ? (
+      {query !== null && <Input ref={searchInput} id="assistant-search" type="search" autoFocus={!query} value={query}
+        placeholder={t("assistants.search")} aria-label={t("assistants.search")} onChange={event => setQuery(event.target.value)}
+        onKeyDown={event => { if (event.key === "Escape" && !event.nativeEvent.isComposing) closeSearch(); }} />}
+      {!stored ? <SettingsPending /> : visible.length === 0 ? (
         <p className="rounded-xl border border-dashed px-4 py-10 text-center text-sm text-muted-foreground">
-          {t("assistants.empty")}
+          {t(filter ? "assistants.no_match" : "assistants.empty")}
         </p>
       ) : (
         <SettingsList>
-          {assistants.map((assistant, index) => (
+          {visible.map((assistant, index) => (
             <SettingsListCard
               key={assistant.id}
               href={`/settings/assistants/${assistant.id}`}
@@ -411,18 +447,19 @@ export default function SettingsAssistantsPage() {
                   ) : null}
                 </>
               }
-              actions={
+              actions={!filter && (
                 <>
+                  <ListPosition name={getAssistantDisplayName(assistant)} count={assistants.length} index={index} move={target => void move(index, target)} />
                   <Button
                     type="button"
                     size="icon-sm"
                     variant="ghost"
-                    disabled={index === 0 || moving !== null}
+                    disabled={index === 0}
                     aria-label={t("assistants.move_up")}
                     onClick={(event) => {
                       event.preventDefault();
                       event.stopPropagation();
-                      void move(assistant, -1);
+                      void move(index, index - 1);
                     }}
                   >
                     <ChevronUp className="size-4" />
@@ -431,18 +468,18 @@ export default function SettingsAssistantsPage() {
                     type="button"
                     size="icon-sm"
                     variant="ghost"
-                    disabled={index === assistants.length - 1 || moving !== null}
+                    disabled={index === assistants.length - 1}
                     aria-label={t("assistants.move_down")}
                     onClick={(event) => {
                       event.preventDefault();
                       event.stopPropagation();
-                      void move(assistant, 1);
+                      void move(index, index + 1);
                     }}
                   >
                     <ChevronDown className="size-4" />
                   </Button>
                 </>
-              }
+              )}
             />
           ))}
         </SettingsList>
@@ -459,7 +496,7 @@ export default function SettingsAssistantsPage() {
         onSubmit={async (name) => {
           setCreating(true);
           try {
-            const assistant = await api.post<AssistantProfile>("assistants", {
+            await api.post<AssistantProfile>("assistants", {
               name: name.trim() || undefined,
             });
             toast.success(t("common.created"));

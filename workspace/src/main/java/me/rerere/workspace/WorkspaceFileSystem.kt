@@ -1,9 +1,11 @@
 package me.rerere.workspace
 
+import kotlinx.coroutines.ensureActive
 import java.io.File
 import java.io.IOException
 import java.io.FilterReader
 import java.io.InputStream
+import java.io.OutputStream
 import java.nio.charset.Charset
 import java.nio.charset.StandardCharsets
 import java.nio.ByteBuffer
@@ -18,6 +20,8 @@ import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
 import java.nio.file.attribute.BasicFileAttributes
+import java.security.MessageDigest
+import kotlin.coroutines.coroutineContext
 import kotlin.io.path.name
 
 class WorkspaceFileSystem(
@@ -67,6 +71,28 @@ class WorkspaceFileSystem(
         WorkspaceFileMutations.withLock(root) {
             val bytes = readBoundedWorkspaceBytes(resolveStoredPath(root.canonicalFile, path), config.maxReadBytes)
             WorkspaceTextSnapshot(WorkspaceSourceText(bytes).content, workspaceRevision(bytes))
+        }
+    }
+
+    suspend fun copyWithRevision(root: File, path: String, output: OutputStream): String {
+        val source = textOperation {
+            val file = resolveStoredPath(root.canonicalFile, path).toPath()
+            if (!Files.readAttributes(file, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS).isRegularFile) {
+                throw WorkspaceFileOperationException(WorkspaceFileOperationException.FILE_NOT_FILE, "Path is not a file")
+            }
+            Files.newInputStream(file, LinkOption.NOFOLLOW_LINKS)
+        }
+        return source.use { input ->
+            val digest = MessageDigest.getInstance("SHA-256")
+            val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+            while (true) {
+                coroutineContext.ensureActive()
+                val count = input.read(buffer)
+                if (count < 0) break
+                output.write(buffer, 0, count)
+                digest.update(buffer, 0, count)
+            }
+            digest.digest().toHexString()
         }
     }
 

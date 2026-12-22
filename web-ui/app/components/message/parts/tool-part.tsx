@@ -2,9 +2,10 @@ import * as React from "react";
 import { WorkContactContext } from "~/hooks/use-work";
 import { useQuery } from "@tanstack/react-query";
 import api from "~/services/api";
-import { useSettingsStore } from "~/stores";
+import { useChatInputStore, useSettingsStore } from "~/stores";
 import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
+import { toast } from "sonner";
 import {
   AudioLines,
   BookHeart,
@@ -13,6 +14,8 @@ import {
   Bot,
   Check,
   ChevronRight,
+  Circle,
+  CircleDot,
   Clipboard,
   ClipboardPaste,
   Clock3,
@@ -25,6 +28,8 @@ import {
   MessageCircleQuestion,
   Search,
   Send,
+  Square,
+  SquareCheck,
   Terminal,
   Video,
   Wrench,
@@ -34,6 +39,7 @@ import {
 import Markdown from "~/components/markdown/markdown";
 import { Button } from "~/components/ui/button";
 import { Input } from "~/components/ui/input";
+import { Textarea } from "~/components/ui/textarea";
 import {
   Drawer,
   DrawerContent,
@@ -42,6 +48,8 @@ import {
   DrawerTitle,
 } from "~/components/ui/drawer";
 import { useIsMobile } from "~/hooks/use-mobile";
+import { usePanelDraft } from "~/hooks/use-panel-draft";
+import { useSubmitKey } from "~/hooks/use-submit-key";
 import {
   extractAcpDiffs,
   getAcpToolTitle,
@@ -50,6 +58,7 @@ import {
   type AcpToolMetadata,
   type ParsedAcpDiff,
 } from "~/lib/cli";
+import { copyTextToClipboard } from "~/lib/clipboard";
 import { resolveFileUrl } from "~/lib/files";
 import { parsePartialJsonObject } from "~/lib/partial-json";
 import { TOOL_DURATION_MIN_MS, formatToolDuration, toolDurationMs } from "~/lib/tool-duration";
@@ -1009,14 +1018,35 @@ function parseAskUserQuestions(args: unknown): AskUserQuestion[] {
   }
 }
 
-export function AskUserToolPart({ tool, loading, messageId, partIndex, onToolApproval, isFirst, isLast }: ToolPartProps) {
+export function AskUserToolPart({ tool, loading, conversationId, messageId, partIndex, onToolApproval, isFirst, isLast }: ToolPartProps) {
   const { t } = useTranslation("message");
   const [expanded, setExpanded] = React.useState(true);
 
-  const args = React.useMemo(() => safeJsonParse(tool.input), [tool.input]);
-  const questions = React.useMemo(() => parseAskUserQuestions(args), [args]);
-  const [answers, setAnswers] = React.useState<Record<string, string>>({});
-  const [multiAnswers, setMultiAnswers] = React.useState<Record<string, string[]>>({});
+  const questions = React.useMemo(() => parseAskUserQuestions(safeJsonParse(tool.input)), [tool.input]);
+  // Some providers reuse or omit tool call IDs, including within a single reply.
+  const draftKey = React.useMemo(() =>
+    "ask-user:" + JSON.stringify([conversationId, messageId, partIndex, tool.toolCallId, questions]),
+    [conversationId, messageId, partIndex, tool.toolCallId, questions]);
+  const draft = useChatInputStore(state => state.drafts[draftKey]?.text);
+  const answers = React.useMemo(() =>
+    new Map<string, { text: string; selected: string[] }>(draft ? JSON.parse(draft) : []), [draft]);
+  const [submittedAnswers, setSubmittedAnswers] = usePanelDraft<Record<string, string>>(draftKey);
+  const submitting = submittedAnswers !== undefined;
+  const submittingRef = React.useRef(false);
+  const [copiedId, setCopiedId] = React.useState<string | null>(null);
+  const copyTimer = React.useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  React.useEffect(() => () => clearTimeout(copyTimer.current), []);
+
+  const copyDraft = async (id: string, value: string) => {
+    try {
+      await copyTextToClipboard(value);
+      clearTimeout(copyTimer.current);
+      setCopiedId(id);
+      copyTimer.current = setTimeout(() => setCopiedId(prev => (prev === id ? null : prev)), 2000);
+    } catch {
+      toast.error(t("chat_message.copy_failed"));
+    }
+  };
 
   const isPending = tool.output.length === 0 && tool.approvalState.type === "pending";
   const isAnswered = tool.approvalState.type === "answered";
@@ -1027,43 +1057,37 @@ export function AskUserToolPart({ tool, loading, messageId, partIndex, onToolApp
       ? firstQuestion
       : t("tool_part.ask_user_questions_count", { count: questions.length });
 
-  const getAnswer = (q: AskUserQuestion): string => {
-    const text = answers[q.id] ?? "";
-    return q.selectionType === "multi"
-      ? [...(multiAnswers[q.id] ?? []), ...(text.trim() ? [text] : [])].join(", ")
-      : text;
+  const setAnswer = (id: string, text: string, selected: string[]) => {
+    const next = new Map(answers);
+    if (text || selected.length) next.set(id, { text, selected });
+    else next.delete(id);
+    const store = useChatInputStore.getState();
+    if (next.size) store.setText(draftKey, JSON.stringify([...next]));
+    else store.clearDraft(draftKey);
   };
-  const allAnswered = questions.length > 0 && questions.every((q) => getAnswer(q).trim());
 
-  const [submitting, setSubmitting] = React.useState(false);
+  const fields = questions.map(q => {
+    const { text = "", selected = [] } = answers.get(q.id) ?? {};
+    const multi = q.selectionType === "multi";
+    const value = multi ? [...selected, ...(text.trim() ? [text] : [])].join(", ") : text;
+    return { ...q, multi, text, selected, value };
+  });
+  const allAnswered = fields.length > 0 && fields.every(q => q.value.trim());
+
   const handleSubmit = async () => {
-    if (!onToolApproval || submitting || !allAnswered) return;
-    const payload = JSON.stringify({
-      answers: Object.fromEntries(questions.map((q) => [q.id, getAnswer(q)])),
-    });
-    setSubmitting(true);
+    if (!isPending || !onToolApproval || submittingRef.current || submitting || !allAnswered) return;
+    const snapshot = Object.fromEntries(fields.map(q => [q.id, q.value]));
+    const payload = JSON.stringify({ answers: snapshot });
+    submittingRef.current = true;
+    setSubmittedAnswers(snapshot);
     try {
       await onToolApproval(tool.toolCallId, true, "", payload, { messageId, partIndex });
     } finally {
-      setSubmitting(false);
+      submittingRef.current = false;
+      setSubmittedAnswers(undefined);
     }
   };
-
-  const setAnswer = (questionId: string, value: string) => {
-    setAnswers((prev) => ({ ...prev, [questionId]: value }));
-  };
-
-  const toggleOption = (questionId: string, option: string) => {
-    setMultiAnswers((prev) => {
-      const selected = prev[questionId] ?? [];
-      return {
-        ...prev,
-        [questionId]: selected.includes(option)
-          ? selected.filter((value) => value !== option)
-          : [...selected, option],
-      };
-    });
-  };
+  const submitKey = useSubmitKey(handleSubmit);
 
   // Parse answered state for display
   const answeredValues = React.useMemo(() => {
@@ -1075,6 +1099,13 @@ export function AskUserToolPart({ tool, loading, messageId, partIndex, onToolApp
       return {};
     }
   }, [tool.approvalState]);
+
+  // The approval callback also resolves on failures. Only the recorded answer confirms the draft.
+  const recorded = isAnswered && allAnswered && fields.every(q => answeredValues[q.id] === q.value);
+  React.useEffect(() => {
+    const store = useChatInputStore.getState();
+    if (recorded && store.drafts[draftKey]?.text === draft) store.clearDraft(draftKey);
+  }, [recorded, draft, draftKey]);
 
   return (
     <ControlledChainOfThoughtStep
@@ -1089,69 +1120,116 @@ export function AskUserToolPart({ tool, loading, messageId, partIndex, onToolApp
           <MessageCircleQuestion className="h-4 w-4 text-primary" />
         )
       }
-      label={<span className="text-foreground line-clamp-2 text-sm font-medium">{title}</span>}
+      label={<span className={`text-foreground text-sm font-medium whitespace-pre-wrap wrap-anywhere ${expanded ? "" : "line-clamp-2"}`}>{title}</span>}
     >
       <div className="space-y-3 w-full">
-        {questions.map((q) => (
-          <div key={q.id} className="space-y-1.5">
-            {questions.length > 1 && <div className="text-sm text-foreground">{q.question}</div>}
+        {fields.map((q) => {
+          const submittedValue = submittedAnswers?.[q.id];
+          const hasUnsentDraftWhileSubmitting =
+            submitting && submittedValue !== undefined && q.value.length > 0 && q.value !== submittedValue;
+          return (
+            <div key={q.id} className="space-y-1.5 wrap-anywhere">
+              {fields.length > 1 && <div className="text-sm whitespace-pre-wrap text-foreground">{q.question}</div>}
 
-            {isPending && onToolApproval ? (
-              <>
-                {q.options.length > 0 && (
-                  <div className="flex flex-wrap gap-1.5">
-                    {q.options.map((option) => (
-                      <button
-                        key={option}
+              {isPending && onToolApproval ? (
+                <>
+                  {submitting && submittedValue !== undefined && (
+                    <div
+                      data-testid="ask-user-submitted-snapshot"
+                      className="space-y-0.5 rounded-md border border-primary/20 bg-primary/5 px-2.5 py-1.5"
+                    >
+                      <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                        <Loader2 className="size-3 animate-spin" />
+                        <span>{t("tool_part.ask_user_submit")}</span>
+                      </div>
+                      <div className="select-text text-sm whitespace-pre-wrap text-primary">{submittedValue}</div>
+                    </div>
+                  )}
+                  {hasUnsentDraftWhileSubmitting && (
+                    <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
+                      <span>{t("tool_part.ask_user_draft")}</span>
+                      <Button
                         type="button"
-                        aria-pressed={
-                          q.selectionType === "multi"
-                            ? (multiAnswers[q.id] ?? []).includes(option)
-                            : answers[q.id] === option
-                        }
-                        onClick={() =>
-                          q.selectionType === "multi"
-                            ? toggleOption(q.id, option)
-                            : setAnswer(q.id, option)
-                        }
-                        className={`rounded-full border px-3 py-1 text-xs transition-colors ${
-                          (
-                            q.selectionType === "multi"
-                              ? (multiAnswers[q.id] ?? []).includes(option)
-                              : answers[q.id] === option
-                          )
-                            ? "border-primary bg-primary/10 text-primary"
-                            : "border-muted-foreground/30 text-muted-foreground hover:border-primary/50"
-                        }`}
+                        size="xs"
+                        variant="ghost"
+                        onClick={() => void copyDraft(q.id, q.value)}
                       >
-                        {option}
-                      </button>
-                    ))}
+                        {copiedId === q.id ? <Check className="size-3" /> : <Clipboard className="size-3" />}
+                        {t("common:appearance.copy")}
+                      </Button>
+                    </div>
+                  )}
+                  {q.options.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label={q.question}>
+                      <span className="text-xs text-muted-foreground">
+                        {t(q.multi ? "tool_part.ask_user_multi" : "tool_part.ask_user_single")}
+                      </span>
+                      {q.options.map((option) => {
+                        const checked = q.multi ? q.selected.includes(option) : q.text === option;
+                        const Indicator = q.multi ? (checked ? SquareCheck : Square) : (checked ? CircleDot : Circle);
+                        return (
+                          <button
+                            key={option}
+                            type="button"
+                            aria-pressed={checked}
+                            onClick={() => {
+                              if (!q.multi) setAnswer(q.id, option, []);
+                              else setAnswer(q.id, q.text, checked
+                                ? q.selected.filter(value => value !== option)
+                                : [...q.selected, option]);
+                            }}
+                            className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-muted-foreground/30 px-2 py-1 text-left text-xs text-muted-foreground transition-colors hover:border-primary/50 aria-pressed:border-primary aria-pressed:bg-primary/10 aria-pressed:text-primary"
+                          >
+                            <Indicator aria-hidden className="size-3.5 shrink-0" />
+                            {option}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                  <Input
+                    aria-label={q.question}
+                    value={q.text}
+                    onChange={(e) => setAnswer(q.id, e.target.value, q.selected)}
+                    placeholder={t(q.multi && q.options.length ? "tool_part.ask_user_note" : "tool_part.ask_user_input")}
+                    className="text-sm"
+                    {...submitKey}
+                  />
+                </>
+              ) : isAnswered ? (
+                <div className="text-sm whitespace-pre-wrap text-primary">{answeredValues[q.id] ?? ""}</div>
+              ) : null}
+              {!isPending && q.value && q.value !== answeredValues[q.id] && (
+                <div className="space-y-1 text-xs text-muted-foreground">
+                  <div className="flex items-center justify-between gap-2">
+                    <span>{t("tool_part.ask_user_draft")}</span>
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="ghost"
+                      onClick={() => void copyDraft(q.id, q.value)}
+                    >
+                      {copiedId === q.id ? <Check className="size-3" /> : <Clipboard className="size-3" />}
+                      {t("common:appearance.copy")}
+                    </Button>
                   </div>
-                )}
-                <Input
-                  value={answers[q.id] ?? ""}
-                  onChange={(e) => setAnswer(q.id, e.target.value)}
-                  placeholder={q.question}
-                  className="text-sm"
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" && !e.shiftKey && allAnswered) {
-                      e.preventDefault();
-                      handleSubmit();
-                    }
-                  }}
-                />
-              </>
-            ) : isAnswered ? (
-              <div className="text-sm text-primary">{answeredValues[q.id] ?? ""}</div>
-            ) : null}
-          </div>
-        ))}
+                  <Textarea
+                    readOnly
+                    aria-label={t("tool_part.ask_user_draft")}
+                    value={q.value}
+                    onFocus={event => event.currentTarget.select()}
+                    className="max-h-40 min-h-9 text-sm text-foreground"
+                  />
+                </div>
+              )}
+            </div>
+          );
+        })}
 
         {isPending && onToolApproval && (
           <div className="flex justify-end">
-            <Button size="sm" variant="secondary" disabled={!allAnswered || submitting} onClick={handleSubmit}>
-              <Send className="mr-1.5 h-3.5 w-3.5" />
+            <Button type="button" size="sm" variant="secondary" disabled={!allAnswered || submitting} onClick={handleSubmit}>
+              {submitting ? <Loader2 className="size-3.5 animate-spin" /> : <Send className="size-3.5" />}
               {t("tool_part.ask_user_submit")}
             </Button>
           </div>

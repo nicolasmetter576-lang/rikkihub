@@ -42,20 +42,24 @@ export function SamplingFields({
   onChange: (patch: Partial<AssistantProfile>) => void;
 }) {
   const { t } = useTranslation("settings");
+  const summary = SAMPLING_FIELDS.filter(({ key }) => draft[key] != null)
+    .map(({ key, locale }) => `${t(`assistants.fields.${locale}`)} ${draft[key]}`);
   return (
-    <div className="col-span-full space-y-3 rounded-xl border p-3">
-      <div className="space-y-1">
-        <h3 className="text-sm font-semibold">{t("assistants.fields.sampling_title")}</h3>
-        <p className="text-xs text-muted-foreground">{t("assistants.hints.sampling_desc")}</p>
-      </div>
-      <div className="grid gap-4 md:grid-cols-2">
+    <details className="col-span-full space-y-3">
+      <summary className="cursor-pointer text-sm font-semibold">
+        {t("assistants.fields.sampling_title")}
+        {summary.length > 0 && <span className="ml-2 text-xs font-normal text-muted-foreground">{summary.join(" · ")}</span>}
+      </summary>
+      <p className="text-xs text-muted-foreground">{t("assistants.hints.sampling_desc")}</p>
+      <div className="grid gap-x-5 gap-y-3 lg:grid-cols-2">
         {SAMPLING_FIELDS.map((field) => (
           <SettingsField
             key={field.key}
-            label={t(`assistants.fields.${field.locale}`)}
-            hint={t(`assistants.hints.${field.locale}`)}
+            label={`${t(`assistants.fields.${field.locale}`)} (${t(`assistants.hints.${field.locale}`)})`}
+            className="flex-row items-center justify-between"
           >
             <Input
+              className="h-8 w-24 shrink-0 text-right"
               type="number"
               step={field.step}
               min={field.min}
@@ -66,6 +70,6 @@ export function SamplingFields({
           </SettingsField>
         ))}
       </div>
-    </div>
+    </details>
   );
 }

@@ -1,7 +1,7 @@
 import * as React from "react";
 import { WorkContactContext } from "~/hooks/use-work";
 import {
-  Check, Clipboard, FileText, FolderKanban, LoaderCircle,
+  Check, Clipboard, FileText, FolderKanban, FolderPlus, LoaderCircle,
   MessagesSquare, Settings2, Square, X,
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
@@ -19,9 +19,11 @@ import { Button } from "~/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "~/components/ui/dialog";
 import { Sheet, SheetContent, SheetTitle } from "~/components/ui/sheet";
 import { companionHistoryRows, type CompanionController, type CompanionReport, type CompanionSnapshot } from "~/hooks/use-companion";
+import { usePanelDraft } from "~/hooks/use-panel-draft";
 import type { AgyContextPreviewDto } from "~/lib/cli";
 import { copyTextToClipboard } from "~/lib/clipboard";
 import { stripTitleFromParts } from "~/lib/message-title";
+import { panelPosition, restorePanelPosition } from "~/lib/panel-position";
 import { cn } from "~/lib/utils";
 import api, { ApiError } from "~/services/api";
 import type { MessageDto, MessageNodeDto } from "~/types";
@@ -68,13 +70,13 @@ export function CompanionToggle({ controller: c }: { controller: CompanionContro
   const { t } = useTranslation("page");
   if (!c.id) return null;
   const count = (c.data?.inbox.length ?? 0) + (c.data?.reports.filter((item) => item.current).length ?? 0);
-  const label = c.open ? t("companion.back") : c.role;
+  const label = c.open ? t("companion.back") : c.panelTitle;
+  const Icon = c.data?.mode !== "SOLO" ? MessagesSquare : c.data.board ? FolderKanban : FolderPlus;
   return (
     <Button variant={c.open ? "secondary" : "ghost"} size="sm"
       className="relative h-8 max-w-36 shrink-0 gap-1 px-2"
       title={label} aria-label={label} aria-expanded={c.open} onClick={() => c.setOpen(!c.open)}>
-      {c.data?.running ? <LoaderCircle className="size-4 animate-spin" /> :
-        c.data?.mode === "SOLO" ? <FolderKanban className="size-4" /> : <MessagesSquare className="size-4" />}
+      {c.data?.running ? <LoaderCircle className="size-4 animate-spin" /> : <Icon className="size-4" />}
       <span className="hidden truncate sm:inline">{label}</span>
       {!!count && <span className="rounded-full bg-primary px-1.5 text-xs text-primary-foreground">{count}</span>}
       {!count && (c.error || c.data?.problem) &&
@@ -144,7 +146,6 @@ export function CompanionFrame({ controller: c, assistantId, onOpenBoard, childr
   progress?: React.ReactNode;
   controller: CompanionController; assistantId?: string; onOpenBoard?: () => void;
 }>) {
-  const { t } = useTranslation("page");
   const frame = React.useRef<HTMLDivElement>(null);
   const [width, setWidth] = React.useState(0);
   const [drafts, setDrafts] = React.useContext(DraftContext)!;
@@ -158,6 +159,10 @@ export function CompanionFrame({ controller: c, assistantId, onOpenBoard, childr
   const narrow = width < 620;
   const drawer = width >= 620 && width < 940;
   const id = c.id;
+  const [settingsChat, setSettingsChat] = React.useState<string>();
+  React.useEffect(() => {
+    if (!c.open) setSettingsChat(undefined);
+  }, [c.open]);
   const handleOpenBoard = onOpenBoard
     ? () => {
         if (narrow || drawer) c.setOpen(false);
@@ -171,8 +176,9 @@ export function CompanionFrame({ controller: c, assistantId, onOpenBoard, childr
   const storageKey = inMaterial ? draftKey + "/material" : draftKey;
   const activeDraft = React.useMemo(() => storageKey && drafts[storageKey] || (inMaterial ? { ...emptyDraft, material: true } : emptyDraft),
     [storageKey, drafts, inMaterial]);
-  const content = c.open && id && draftKey ? (
+  const content = c.open && id && draftKey ? (<>
     <CompanionPanel progress={narrow || drawer ? progress : undefined} key={draftKey} c={c} assistantId={assistantId} onOpenBoard={handleOpenBoard} draft={activeDraft}
+      chatDraft={drafts[draftKey]} onSettings={() => setSettingsChat(id)}
       switchDraft={material => {
         c.setMaterialTarget(undefined);
         setMaterialViews(current => ({ ...current, [draftKey]: material }));
@@ -200,7 +206,9 @@ export function CompanionFrame({ controller: c, assistantId, onOpenBoard, childr
               images: [...direct.images, ...value.images], documents: [...direct.documents, ...value.documents] } };
         });
       }} />
-  ) : null;
+    <CollaborationSettingsDialog id={id} scope="conversations" onMaterials={c.openMaterials}
+      open={settingsChat === id} onOpenChange={open => setSettingsChat(open ? id : undefined)} />
+  </>) : null;
   return (
     <Context.Provider value={c}>
       <div ref={frame} className="flex min-h-0 flex-1 overflow-hidden">
@@ -208,7 +216,7 @@ export function CompanionFrame({ controller: c, assistantId, onOpenBoard, childr
         {drawer ? (
           <Sheet open={c.open} onOpenChange={c.setOpen}>
             <SheetContent side="right" showCloseButton={false} className="w-[min(480px,94vw)] gap-0 p-0 sm:max-w-none">
-              <SheetTitle className="sr-only">{t("companion.title")}</SheetTitle>
+              <SheetTitle className="sr-only">{c.panelTitle}</SheetTitle>
               {content}
             </SheetContent>
           </Sheet>
@@ -593,6 +601,12 @@ function HistoryRow({ message: m, c, inspect }: { message: Message; c: Companion
   );
 }
 
+interface BoardTaskDraft {
+  title: string;
+  task: string;
+  keepSolo: boolean;
+}
+
 function BoardControl({ c, board, onOpenBoard }: {
   c: CompanionController;
   board: CompanionSnapshot["board"];
@@ -600,19 +614,34 @@ function BoardControl({ c, board, onOpenBoard }: {
 }) {
   const { t } = useTranslation("page");
   const { t: tBoard } = useTranslation("board");
-  const [task, setTask] = React.useState("");
-  const [title, setTitle] = React.useState("");
+  // The companion identity includes the bound board id, even for boards with identical names.
+  const key = board ? c.data!.identity : "create";
+  const [drafts, setDrafts] = usePanelDraft<Record<string, BoardTaskDraft>>(`board-tasks/${c.id}`);
+  const draft = drafts?.[key] ?? { title: board?.name ?? "", task: "", keepSolo: false };
+  const { task, title, keepSolo } = draft;
   const [expanded, setExpanded] = React.useState(c.data?.mode === "SOLO");
-  const [keepSolo, setKeepSolo] = React.useState(false);
   const chooseMode = !board && c.data?.automatic;
   const followBoard = !!chooseMode && !keepSolo;
+  const previous = Object.entries(drafts ?? {}).filter(([id]) => id !== key || board?.locked);
+  const discard = (id: string) => setDrafts(current => {
+    if (current?.[id] !== drafts?.[id]) return current;
+    const remaining = { ...current };
+    delete remaining[id];
+    return Object.keys(remaining).length ? remaining : undefined;
+  });
+  const edit = (patch: Partial<BoardTaskDraft>) => {
+    const next = { ...draft, ...patch };
+    if (!next.task && (board || !next.title && !next.keepSolo)) discard(key);
+    else setDrafts(current => ({ ...current, [key]: next }));
+  };
   return (
     <section className="rounded-xl border p-3 text-sm">
       <div className="flex items-center gap-2">
         <button type="button" className="flex min-w-0 flex-1 items-center gap-2 text-left" aria-expanded={expanded}
           onClick={() => setExpanded(!expanded)}>
-          <FolderKanban className="size-4 shrink-0 text-primary" />
-          <span className="min-w-0 flex-1 truncate font-medium">{board?.name || t("companion.createBoard")}</span>
+          {board ? <FolderKanban className="size-4 shrink-0 text-primary" /> : <FolderPlus className="size-4 shrink-0 text-primary" />}
+          <span title={board?.name} className="min-w-0 flex-1 truncate font-medium">{board
+            ? t("companion.maintainBoard") + " · " + board.name : t("companion.createBoard")}</span>
           <span className="shrink-0 text-xs text-muted-foreground">{t(`companion.boardOwner.${followBoard ? "TRINE" : c.data?.mode}`)}</span>
         </button>
         {board && onOpenBoard ? (
@@ -629,16 +658,16 @@ function BoardControl({ c, board, onOpenBoard }: {
           {board?.locked ? <p className="text-muted-foreground">{t("companion.locked")}</p> : (
             <>
               {chooseMode && <label className="flex min-h-10 items-center gap-2 text-xs">
-                <input type="checkbox" className="accent-primary" checked={keepSolo} disabled={c.busy}
-                  onChange={(event) => setKeepSolo(event.target.checked)} />
+                <input type="checkbox" className="accent-primary" checked={keepSolo}
+                  onChange={(event) => edit({ keepSolo: event.target.checked })} />
                 <span>{t("companion.keepSolo")}<span className="block text-muted-foreground">{t("companion.autoBoard")}</span></span>
               </label>}
-              {!board && <input className="w-full rounded-md border bg-background p-2" disabled={c.busy}
+              {!board && <input className="w-full rounded-md border bg-background p-2" aria-label={t("companion.boardName")}
                 maxLength={80} placeholder={t("companion.boardName")} value={title}
-                onChange={(event) => setTitle(event.target.value)} />}
+                onChange={(event) => edit({ title: event.target.value })} />}
               <textarea className="min-h-16 w-full resize-y rounded-md border bg-background p-2" value={task}
-                placeholder={t("companion.boardTask")} disabled={c.busy}
-                onChange={(event) => setTask(event.target.value)} />
+                placeholder={t("companion.boardTask")} aria-label={t("companion.boardTask")}
+                onChange={(event) => edit({ task: event.target.value })} />
               <Button size="sm" disabled={c.busy || !!c.data?.running || (!board && !title.trim())}
                 onClick={async () => {
                   if (await c.submit({
@@ -646,7 +675,7 @@ function BoardControl({ c, board, onOpenBoard }: {
                     boardName: board ? undefined : title.trim(),
                     followBoard,
                     text: task.trim() || t("companion.defaultBoardTask"),
-                  })) setTask("");
+                  })) discard(key);
                 }}>
                 {t(board ? "companion.updateBoard" : "companion.createAndUpdate")}
               </Button>
@@ -654,6 +683,21 @@ function BoardControl({ c, board, onOpenBoard }: {
           )}
         </div>
       )}
+      {previous.map(([id, saved]) => <details key={id} className="mt-2 text-xs">
+        <summary className="cursor-pointer break-words">
+          {t("companion.boardDraft")} · {t(id === "create" ? "companion.createBoard" : "companion.maintainBoard")} · {saved.title}
+        </summary>
+        {id === "create" && saved.keepSolo && <p>{t("companion.keepSolo")}</p>}
+        <p className="my-1 select-text whitespace-pre-wrap [overflow-wrap:anywhere]">{saved.task}</p>
+        <Button size="xs" variant="outline" onClick={() => void copyTextToClipboard(
+          [saved.title, saved.keepSolo && t("companion.keepSolo"), saved.task].filter(Boolean).join("\n"))
+          .then(() => toast.success(t("companion.copied")), () => toast.error(t("companion.copyFailed")))}>
+          {t("companion.copyText")}
+        </Button>
+        <Button size="xs" variant="ghost" onClick={() => {
+          if (window.confirm(t("companion.discardBoard"))) discard(id);
+        }}>{t("companion.clearDraft")}</Button>
+      </details>)}
     </section>
   );
 }
@@ -746,8 +790,10 @@ function CompanionHistory({ c, data, visible, scroller, follow, inspect }: {
   const [page, setPage] = React.useState({ rows: messages, hasOlder });
   const [requested, setRequested] = React.useState<number>();
   const [failed, setFailed] = React.useState<number>();
-  const expanded = React.useRef(false);
-  const anchor = React.useRef<{ row: HTMLElement; top: number } | null>(null);
+  const [saved, savePosition] = usePanelDraft<ReturnType<typeof panelPosition>>(`companion-position/${c.id}/${identity}`);
+  const expanded = React.useRef(!!saved);
+  const anchor = React.useRef(saved);
+  const [resumeSeq, setResumeSeq] = React.useState(() => saved?.id ? Number(saved.id.split(":")[0]) : undefined);
   const latest = React.useRef<CompanionPage>(data);
   const first = messages[0]?.seq;
   let tail = page.rows.at(-1)?.seq;
@@ -759,22 +805,30 @@ function CompanionHistory({ c, data, visible, scroller, follow, inspect }: {
     tail = row.seq - 1;
   }
   const gap = hasOlder && tail != null && first != null && first > tail + 1;
-  const before = gap ? first : hasOlder ? requested : undefined;
-  const after = gap ? tail : undefined;
+  const restoring = hasOlder && first != null && resumeSeq != null && resumeSeq < first;
+  const before = gap || restoring ? first : hasOlder ? requested : undefined;
+  const after = restoring ? resumeSeq - 1 : gap ? tail : undefined;
   const retry = c.retry;
 
-  const rememberPosition = React.useCallback(() => {
+  React.useLayoutEffect(() => {
+    follow.current = !saved;
+    return () => {
+      const position = follow.current ? undefined : anchor.current;
+      if (position !== saved) savePosition(position);
+    };
+  }, [saved, savePosition, follow]);
+
+  React.useEffect(() => {
     const el = scroller.current;
-    if (!el || follow.current) return;
-    const top = el.getBoundingClientRect().top;
-    for (const row of el.querySelectorAll<HTMLElement>("[data-history-seq]")) {
-      const rect = row.getBoundingClientRect();
-      if (rect.bottom > top) {
-        anchor.current = { row, top: rect.top };
-        break;
-      }
-    }
-  }, [scroller, follow]);
+    if (!el || !visible) return;
+    const remember = () => {
+      follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 70;
+      anchor.current = follow.current ? undefined : panelPosition(el);
+      if (resumeSeq != null) setResumeSeq(undefined);
+    };
+    el.addEventListener("scroll", remember);
+    return () => el.removeEventListener("scroll", remember);
+  }, [scroller, follow, visible, resumeSeq]);
 
   // Polls replace the tail, including rows whose seq was reused after revoking a checkpoint.
   // Keep the previous prefix when the 60-row window advances.
@@ -786,24 +840,21 @@ function CompanionHistory({ c, data, visible, scroller, follow, inspect }: {
       setPage({ rows: messages, hasOlder });
       return;
     }
-    if (gap) return;
-    rememberPosition();
+    if (gap || restoring) return;
     setPage((current) => {
       const live = checkpoints && new Set(checkpoints);
       const prefix = hasOlder && first != null ? current.rows.filter((row) => row.seq < first &&
         (row.kind !== "CHECKPOINT" || !live || live.has(row.seq))) : [];
       return { rows: [...prefix, ...messages], hasOlder: prefix.length ? current.hasOlder : hasOlder };
     });
-  }, [identity, messages, checkpoints, first, hasOlder, gap, visible, rememberPosition, follow]);
+  }, [identity, messages, checkpoints, first, hasOlder, gap, restoring, visible, follow]);
 
   React.useLayoutEffect(() => {
     const el = scroller.current;
-    if (!el || !visible) return;
-    const saved = anchor.current;
-    anchor.current = null;
-    if (saved?.row.isConnected) el.scrollTop += saved.row.getBoundingClientRect().top - saved.top;
-    else if (follow.current) el.scrollTop = el.scrollHeight;
-  }, [page, visible, scroller, follow]);
+    if (!el || !visible || restoring) return;
+    if (follow.current) el.scrollTop = el.scrollHeight;
+    else if (anchor.current) restorePanelPosition(el, anchor.current);
+  }, [page, visible, restoring, scroller, follow]);
 
   // A long disconnect can leave no overlap at all. Walk backwards until the last
   // known row is reached. Ordinary "load older" requests fetch only a single page.
@@ -837,12 +888,14 @@ function CompanionHistory({ c, data, visible, scroller, follow, inspect }: {
         (after != null && head.messages[0]?.seq !== start)) return;
       const live = head.checkpoints && new Set(head.checkpoints);
       const previous = olderCheckpoints && new Set(olderCheckpoints);
-      if (after == null) follow.current = false;
-      rememberPosition();
+      if (after == null && scroller.current) {
+        follow.current = false;
+        anchor.current = panelPosition(scroller.current);
+      }
       setPage((current) => {
         const rows = new Map(current.rows.map((row) => [row.seq, row]));
         for (const [seq, row] of collected) {
-          if (after != null ? seq > after : !rows.has(seq)) rows.set(seq, row);
+          if (restoring || (after != null ? seq > after : !rows.has(seq))) rows.set(seq, row);
         }
         if (after != null) for (const row of head.messages) rows.set(row.seq, row);
         return {
@@ -852,6 +905,7 @@ function CompanionHistory({ c, data, visible, scroller, follow, inspect }: {
           hasOlder: after == null ? more : current.hasOlder && more,
         };
       });
+      if (restoring) setResumeSeq(undefined);
       if (after == null) setRequested(undefined);
     }
     void load(before).catch(() => {
@@ -861,12 +915,12 @@ function CompanionHistory({ c, data, visible, scroller, follow, inspect }: {
       }
     });
     return () => controller.abort();
-  }, [before, after, failed, visible, identity, c.path, follow, rememberPosition, retry, t]);
+  }, [before, after, failed, visible, identity, c.path, follow, scroller, restoring, retry, t]);
 
   if (!visible) return null;
   const loading = before != null && failed !== before;
   const showRow = (message: Message) => (
-    <div key={`${message.seq}:${message.id}`} data-history-seq={message.seq}>
+    <div key={`${message.seq}:${message.id}`} data-history-seq={message.seq} data-panel-row={`${message.seq}:${message.id}`}>
       <HistoryRow message={message} c={c} inspect={inspect} />
     </div>
   );
@@ -874,7 +928,7 @@ function CompanionHistory({ c, data, visible, scroller, follow, inspect }: {
     {page.hasOlder && <Button size="sm" variant="ghost" disabled={loading || gap} onClick={() => {
       expanded.current = true;
       setFailed(undefined);
-      setRequested(page.rows[0]?.seq);
+      if (!restoring) setRequested(page.rows[0]?.seq);
     }}>{loading && !gap && <LoaderCircle className="size-4 animate-spin" />}{t("companion.older")}</Button>}
     {!page.rows.length && <p className="rounded-lg border border-dashed p-4 text-sm text-muted-foreground">
       {t("companion.empty", { role: c.role })}
@@ -888,7 +942,9 @@ function CompanionHistory({ c, data, visible, scroller, follow, inspect }: {
   </>;
 }
 
-function CompanionPanel({ c, assistantId, onOpenBoard, draft, update, switchDraft, progress }: {
+function CompanionPanel({ c, assistantId, onOpenBoard, draft, chatDraft, update, switchDraft, progress, onSettings }: {
+  chatDraft?: CompanionDraft;
+  onSettings: () => void;
   switchDraft: (material: boolean) => void;
   progress?: React.ReactNode;
   assistantId?: string;
@@ -896,7 +952,6 @@ function CompanionPanel({ c, assistantId, onOpenBoard, draft, update, switchDraf
   c: CompanionController; draft: CompanionDraft; update: UpdateCompanionDraft;
 }) {
   const { t } = useTranslation("page");
-  const [settings, setSettings] = React.useState(false);
   const scroller = React.useRef<HTMLDivElement>(null);
   const follow = React.useRef(true);
   const data = c.data;
@@ -906,20 +961,15 @@ function CompanionPanel({ c, assistantId, onOpenBoard, draft, update, switchDraf
   const reviewing = data?.compression?.status === "awaiting_review";
   const companion = data?.mode !== "SOLO";
   const latest = data?.messages.at(-1);
-  const [history, setHistory] = React.useState<boolean>();
+  const [history, setHistory] = usePanelDraft<boolean>(`companion-history/${c.id}/${data?.identity}`);
   const [context, setContext] = React.useState<ContextTarget>();
   const showHistory = history ?? companion;
-  React.useLayoutEffect(() => {
-    follow.current = true;
-    const el = scroller.current;
-    if (el && showHistory) el.scrollTop = el.scrollHeight;
-  }, [data?.identity, showHistory]);
 
   return (
     <div className="flex min-h-0 flex-1 flex-col bg-background">
       <div className="flex min-h-13 flex-wrap items-center gap-1 border-b px-3 py-2">
         <div className="min-w-0 flex-1">
-          <h2 className="truncate text-sm font-medium">{c.role}</h2>
+          <h2 className="truncate text-sm font-medium">{c.panelTitle}</h2>
           {data?.model && <p className="truncate text-xs text-muted-foreground">{data.model}</p>}
         </div>
         {active && !data?.activity && <LoaderCircle aria-label={t("companion.state.RUNNING")} className="size-4 animate-spin text-primary" />}
@@ -939,7 +989,7 @@ function CompanionPanel({ c, assistantId, onOpenBoard, draft, update, switchDraf
         {data?.running && !data.activity && <Button variant="outline" size="sm" onClick={() => void c.submit({ action: "stop" })}>
           <Square className="size-3" />{t("companion.stop")}
         </Button>}
-        <Button variant="ghost" size="icon-sm" aria-label={t("companion.settings")} onClick={() => setSettings(true)}>
+        <Button variant="ghost" size="icon-sm" aria-label={t("companion.settings")} onClick={onSettings}>
           <Settings2 className="size-4" />
         </Button>
         <Button variant="ghost" size="icon-sm" aria-label={t("companion.back")} onClick={() => c.setOpen(false)}>
@@ -948,10 +998,7 @@ function CompanionPanel({ c, assistantId, onOpenBoard, draft, update, switchDraf
       </div>
       {data?.activity && <CompanionProgress c={c} activity={data.activity} />}
       <ReadingSurface scene={data && showHistory ? "chat" : undefined} className="rw-companion flex min-h-0 flex-1 flex-col">
-      <div ref={scroller} onScroll={(event) => {
-        const el = event.currentTarget;
-        follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 70;
-      }} className="min-h-0 flex-1 space-y-3 overflow-y-auto overscroll-contain p-3">
+      <div ref={scroller} className="min-h-0 flex-1 space-y-3 overflow-y-auto overscroll-contain p-3">
         {c.error && <Button variant="outline" onClick={() => void c.retry()}>{t("companion.reload")}</Button>}
         {!c.error && !data && <LoaderCircle aria-label={t("companion.state.RUNNING")} className="mx-auto size-5 animate-spin text-primary" />}
         {data && <>
@@ -1001,10 +1048,9 @@ function CompanionPanel({ c, assistantId, onOpenBoard, draft, update, switchDraf
         draft={!draft.material && draft.text.trim() && draft.recipient?.identity === (data.draftOwner ?? data.identity)
           ? [{ type: "text", text: draft.text }] : []}
         onCompress={data.canCompress ? () => { setContext(undefined); void c.submit({ action: "compress" }); } : undefined} />}
-      {data && companion && <CompanionComposer key={draft.material ? "material" : "chat"}
-        c={c} assistantId={assistantId} data={data} draft={draft} update={update} switchDraft={switchDraft}
+      {data && companion && <CompanionComposer key={JSON.stringify([draft.material, data.workspaceId, data.workspaceRoot])}
+        c={c} assistantId={assistantId} data={data} draft={draft} chatDraft={chatDraft} update={update} switchDraft={switchDraft}
         onSent={() => { follow.current = true; }} />}
-      {c.id && <CollaborationSettingsDialog id={c.id} scope="conversations" onMaterials={c.openMaterials} open={settings} onOpenChange={setSettings} />}
     </div>
   );
 }

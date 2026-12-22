@@ -3,10 +3,6 @@
     "back_to_chat": "Back to chat",
     "title": "Translator"
   },
-  "page": {
-    "title": "Translator",
-    "description": "Standalone translation: no conversation is created and nothing is written to chat history. The model choice applies to this request only. Successful translations are kept in the translation history (shared with the app, latest 100)."
-  },
   "input": {
     "label": "Source text",
     "placeholder": "Enter the text to translate…",
@@ -37,40 +33,58 @@
   },
   "model": {
     "label": "Model",
-    "default_option": "Default (global translation model)",
-    "unavailable": "Configured translation model (currently unavailable)",
-    "hint": "Applies to this request only; global settings are not changed",
-    "loading": "Loading settings…"
+    "default_option": "Default",
+    "unavailable": "This translation model is unavailable. Choose another model or check provider settings.",
+    "hint": "Used on this page only. Your default stays the same.",
+    "loading": "Loading settings…",
+    "no_default": "No default translation model. Choose one on this page.",
+    "providers": "Manage providers",
+    "original_unknown": "Original model not listed"
   },
   "action": {
     "translate": "Translate",
     "translating": "Translating…",
-    "cancel": "Cancel",
+    "cancel": "Stop",
     "clear": "Clear",
-    "copy": "Copy"
+    "copy": "Copy",
+    "retry": "Retry",
+    "recover": "Recover previous draft",
+    "undo_clear": "Undo clear",
+    "undo_restore": "Undo restore"
   },
   "result": {
     "label": "Translation",
     "empty": "The translation will appear here",
     "render_plain": "Plain text",
     "render_markdown": "Markdown",
-    "copied": "Copied"
+    "copied": "Copied",
+    "previous": "Previous translation",
+    "partial": "Partial translation",
+    "submitted_source": "Original text submitted",
+    "cancelled": "Translation stopped. You can still edit the source.",
+    "left": "Translation stopped when you left. Your source text was kept."
   },
   "error": {
     "title": "Translation failed",
     "failed": "Translation failed, please try again",
-    "no_models": "No chat models available; add one in the app's provider settings first",
-    "copy_failed": "Copy failed"
+    "no_models": "No chat models to choose from. Add or enable one in provider settings.",
+    "copy_failed": "Copy failed",
+    "interrupted": "Translation was interrupted before completion. You can retry."
   },
   "history": {
     "title": "Translation history",
     "empty": "No translations yet",
-    "clear": "Clear",
-    "clear_confirm": "Delete all translation records? This cannot be undone.",
-    "delete": "Delete",
+    "clear": "Clear history",
+    "clear_confirm": "Clear all translation history shared by the web and phone apps? This cannot be undone.",
+    "delete": "Delete from shared history",
     "load_more": "Load more",
     "restore": "Restore",
-    "load_failed": "Failed to load translation history",
-    "delete_failed": "Failed to delete"
+    "load_failed": "Could not load translation history",
+    "delete_failed": "Could not confirm deletion. Refresh history to check.",
+    "undo": "Undo",
+    "deleting": "Deleting",
+    "scheduled": "Will be deleted from web and phone history in {{seconds}} seconds. Undo before then; refreshing or closing the page keeps this record.",
+    "refresh": "Refresh translation history",
+    "hint": "Translation does not start a chat. The latest 100 completed translations are shared with the phone app."
   }
 }

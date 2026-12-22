@@ -75,6 +75,8 @@ import me.rerere.workspace.lanSyncFolderIo
 import org.koin.core.component.KoinComponent
 import org.koin.core.component.get
 import java.io.File
+import java.io.InputStream
+import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import kotlin.time.Duration
@@ -411,13 +413,45 @@ class LanSyncManager(
         val ws = workspaceDao.getById(workspaceId) ?: return@withContext emptyList()
         val files = workspaceManager.filesDir(ws.root)
         files.walkTopDown().onEnter { !java.nio.file.Files.isSymbolicLink(it.toPath()) }
-            .filter { it.isFile && CONFLICT.containsMatchIn(it.name) }
+            .filter { it.isFile && LanSyncVersions.conflictOriginal(it.name) != null }
             .map { it.relativeTo(files).invariantSeparatorsPath }.sorted().toList()
     }
 
     suspend fun versions(workspaceId: String): List<LanSyncVersions.Version> = withContext(Dispatchers.IO) {
         val ws = workspaceDao.getById(workspaceId) ?: return@withContext emptyList()
         LanSyncVersions.list(versionsDir(ws.root))
+    }
+
+    suspend fun withVersionContent(
+        workspaceId: String,
+        name: String,
+        send: suspend (version: LanSyncVersions.Version, input: InputStream, revision: String) -> Unit,
+    ) = withContext(Dispatchers.IO) {
+        val ws = workspaceDao.getById(workspaceId) ?: error("Workspace not found: $workspaceId")
+        val (version, stream) = LanSyncVersions.open(workspaceManager.filesDir(ws.root), versionsDir(ws.root), name)
+        stream.use { input ->
+            // Pin the same file across a concurrent sync or prune, without holding the workspace lock for a download.
+            val digest = MessageDigest.getInstance("SHA-256")
+            val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+            while (true) {
+                val count = input.read(buffer)
+                if (count < 0) break
+                digest.update(buffer, 0, count)
+            }
+            input.channel.position(0)
+            send(version, input, digest.digest().toHexString())
+        }
+    }
+
+    suspend fun resolve(
+        workspaceId: String,
+        action: LanSyncVersions.Action,
+        name: String,
+        expectedRevision: String?,
+        sourceRevision: String?,
+    ): LanSyncVersions.Resolution = withContext(Dispatchers.IO) {
+        val ws = workspaceDao.getById(workspaceId) ?: error("Workspace not found: $workspaceId")
+        LanSyncVersions.resolve(workspaceManager.filesDir(ws.root), versionsDir(ws.root), action, name, expectedRevision, sourceRevision)
     }
 
     suspend fun restoreVersion(workspaceId: String, name: String) = withContext(Dispatchers.IO) {
@@ -732,7 +766,6 @@ class LanSyncManager(
         private const val REPAIR_NOTIFICATION_ID = 2008
         private const val WORK_TAG = "lansync"
         private const val WORK_PREFIX = "lansync-folder:"
-        private val CONFLICT = Regex("""\.sync-conflict-\d{8}-\d{6}-[A-Z2-7]{7}""")
         @Suppress("DEPRECATION")
         private val EVENTS = FileObserver.CLOSE_WRITE or FileObserver.MOVED_FROM or FileObserver.MOVED_TO or
             FileObserver.CREATE or FileObserver.DELETE or FileObserver.ATTRIB or FileObserver.DELETE_SELF or FileObserver.MOVE_SELF

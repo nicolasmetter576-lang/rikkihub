@@ -3,6 +3,7 @@ import * as React from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 
+import { createId } from "@overlay/lib/id";
 import { Button } from "~/components/ui/button";
 import {
   MAX_CHART_SERIES,
@@ -371,7 +372,7 @@ export function ChartPart({ spec }: { spec: ChartSpecDto }) {
         const url = URL.createObjectURL(blob);
         const anchor = document.createElement("a");
         anchor.href = url;
-        anchor.download = `chart-${crypto.randomUUID()}.png`;
+        anchor.download = `chart-${createId()}.png`;
         anchor.click();
         setTimeout(() => URL.revokeObjectURL(url), 1000);
         toast.success(t("chart.export_success"));

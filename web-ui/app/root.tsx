@@ -5,6 +5,8 @@ import {
   Outlet,
   Scripts,
   ScrollRestoration,
+  useMatch,
+  useMatches,
 } from "react-router";
 
 import { useEffect } from "react";
@@ -19,8 +21,10 @@ import "./app.css";
 import "./navigation.css";
 import "./i18n";
 import { useTranslation } from "react-i18next";
+import { Button } from "./components/ui/button";
 import { Toaster } from "./components/ui/sonner";
 import { ReadingProvider } from "./components/reading-controller";
+import { SettingsSyncNotice } from "./components/settings-pending";
 import { ThemeProvider } from "./components/theme-provider";
 import { WebAuthGate } from "./components/web-auth-gate";
 
@@ -31,6 +35,11 @@ export const links: Route.LinksFunction = () => [
 ];
 
 export function Layout({ children }: { children: React.ReactNode }) {
+  const { i18n } = useTranslation();
+  useEffect(() => {
+    document.documentElement.lang = i18n.resolvedLanguage ?? i18n.language;
+  }, [i18n.resolvedLanguage, i18n.language]);
+
   return (
     <html lang="zh-CN">
       <head>
@@ -48,6 +57,37 @@ export function Layout({ children }: { children: React.ReactNode }) {
   );
 }
 
+const pageTitles: Record<string, string> = {
+  "routes/settings.index": "settings:nav.title",
+  "routes/settings.assistants.$id": "web_navigation.assistant_details",
+  "routes/settings.providers.$id": "web_navigation.provider_details",
+  "routes/settings.characters.$id": "web_navigation.character_details",
+  "routes/settings.skills.$name": "web_navigation.skill_details",
+  "routes/settings.lorebooks.$id": "settings:assistants.fields.lorebooks",
+  "routes/settings.world-info": "tavern:worldinfo.globalSettings",
+  "routes/workspaces.index": "workspace:nav.title",
+  "routes/workspaces.$id": "web_navigation.workspace_details",
+  "routes/translator": "translator:nav.title",
+  "routes/storage": "storage:nav.title",
+  "routes/files": "fileManager:title",
+};
+
+function PageTitle({ error }: { error?: string }) {
+  const { t } = useTranslation();
+  const route = useMatches().at(-1)?.id ?? "";
+  const key = pageTitles[route] ?? (route.startsWith("routes/settings.")
+    ? `settings:nav.${route.slice("routes/settings.".length).replaceAll("-", "_")}`
+    : null);
+  const name = error ?? (key && t(key));
+  const title = name && `${name} · ${t("page:conversations.meta.title")}`;
+
+  // The conversation effect resets the title during unmount, after the new head is rendered.
+  useEffect(() => {
+    if (title && document.title !== title) document.title = title;
+  }, [title]);
+  return title ? <title>{title}</title> : null;
+}
+
 function DraftLeases() {
   const drafts = useChatInputStore(state => state.drafts);
   const firstSends = useChatInputStore(state => state.firstSends);
@@ -60,14 +100,18 @@ function DraftLeases() {
 
 function AppContent() {
   const { i18n } = useTranslation();
-  useEffect(() => {
-    document.documentElement.lang = i18n.resolvedLanguage ?? i18n.language;
-  }, [i18n.resolvedLanguage, i18n.language]);
+  const settingsPage = useMatch("/settings/*");
   useSettingsSubscription();
   useEffect(() => connectDraftStorage(() => toast.error(i18n.t("page:companion.storageFailed"))), [i18n]);
   return (
     <ThemeProvider defaultTheme="system">
+      <PageTitle />
       <DraftLeases />
+      {settingsPage && (
+        <div className="bg-muted px-4 py-1 empty:hidden [body:has([data-settings-pending])_&]:hidden">
+          <SettingsSyncNotice />
+        </div>
+      )}
       <ReadingProvider><Outlet /></ReadingProvider>
       <WebAuthGate />
       <Toaster position="top-center"/>
@@ -90,7 +134,7 @@ export function HydrateFallback() {
         {[0, 1, 2].map((i) => (
           <div
             key={i}
-            className="h-2.5 w-2.5 rounded-full bg-primary animate-bounce"
+            className="h-2.5 w-2.5 rounded-full bg-primary motion-safe:animate-bounce"
             style={{ animationDelay: `${i * 0.15}s` }}
           />
         ))}
@@ -100,38 +144,46 @@ export function HydrateFallback() {
 }
 
 export function ErrorBoundary({ error }: Route.ErrorBoundaryProps) {
-  let message = "Oops!";
-  let details = "An unexpected error occurred.";
+  const { t } = useTranslation();
+  const settingsPage = useMatch("/settings/*");
+  const notFound = isRouteErrorResponse(error) && error.status === 404;
+  const message = notFound ? "404" : t("web_navigation.unexpected_error");
+  let details = notFound
+    ? t(settingsPage ? "web_navigation.settings_not_found" : "web_navigation.page_not_found")
+    : t("web_navigation.try_again");
   let stack: string | undefined;
 
-  if (isRouteErrorResponse(error)) {
-    message = error.status === 404 ? "404" : "Error";
-    details =
-      error.status === 404 ? "The requested page could not be found." : error.statusText || details;
-  } else if (import.meta.env.DEV && error && error instanceof Error) {
+  if (isRouteErrorResponse(error) && !notFound && error.statusText) {
+    details = error.statusText;
+  } else if (import.meta.env.DEV && error instanceof Error) {
     details = error.message;
     stack = error.stack;
   }
 
   return (
-    <main className="flex items-center justify-center min-h-screen bg-background p-4">
-      <div className="max-w-md w-full space-y-6 text-center">
-        <div className="space-y-3">
-          <h1 className="text-6xl font-bold text-primary">{message}</h1>
-          <p className="text-lg text-muted-foreground">{details}</p>
+    <ThemeProvider defaultTheme="system">
+      <PageTitle error={notFound ? details : message} />
+      <main className="flex items-center justify-center min-h-svh bg-background text-foreground p-4">
+        <div className="max-w-md w-full space-y-6 text-center">
+          <div className="space-y-3">
+            <h1 className={notFound ? "text-6xl font-bold text-primary" : "text-xl font-semibold"}>{message}</h1>
+            <p className="text-lg text-muted-foreground">{details}</p>
+          </div>
+          {stack && (
+            <pre className="text-left text-xs bg-muted p-4 rounded-lg overflow-x-auto max-h-[400px] overflow-y-auto">
+              <code className="text-muted-foreground">{stack}</code>
+            </pre>
+          )}
+          <div className="flex flex-wrap justify-center gap-2">
+            {settingsPage && (
+              <Button asChild><a href="/settings">{t("conversation_sidebar.open_settings")}</a></Button>
+            )}
+            <Button asChild variant={settingsPage ? "outline" : "default"}>
+              <a href="/">{t("web_navigation.back_home")}</a>
+            </Button>
+          </div>
         </div>
-        {stack && (
-          <pre className="text-left text-xs bg-muted p-4 rounded-lg overflow-x-auto max-h-[400px] overflow-y-auto">
-            <code className="text-muted-foreground">{stack}</code>
-          </pre>
-        )}
-        <button
-          onClick={() => (window.location.href = "/")}
-          className="inline-flex items-center justify-center px-6 py-2.5 text-sm font-medium text-primary-foreground bg-primary rounded-md hover:bg-primary/90 transition-colors"
-        >
-          Back to Home
-        </button>
-      </div>
-    </main>
+      </main>
+    </ThemeProvider>
   );
 }

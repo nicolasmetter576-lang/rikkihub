@@ -3,7 +3,6 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import type { BoardManagementDraft } from "~/components/board/board-management";
-import type { BoardEditorDraft } from "~/components/board/board-editor";
 import { useTheme } from "~/components/theme-provider";
 import {
   arrayBufferToBase64,
@@ -289,14 +288,13 @@ export function useBoard(options: UseBoardOptions) {
   }, [conversationId, queryClient]);
 
   const [tool, showTool] = React.useState<BoardTool | null>(null);
-  const [fieldLabel, setFieldLabel] = React.useState<string | null>(null);
+  const [fieldRequest, setFieldRequest] = React.useState<{ scope: string; label: string } | null>(null);
   const owner = conversationId ?? options.home?.key;
   const draftScope = JSON.stringify([owner, board?.id, board?.settings.revealHidden]);
   const managementDraft = React.useMemo(
     () => React.createRef<BoardManagementDraft>(),
     [draftScope],
   );
-  const editorDraft = React.useMemo(() => React.createRef<BoardEditorDraft>(), [draftScope]);
   const [mapEditorBack, setMapEditorBack] = React.useState<{ back: () => void } | null>(null);
   const [pendingMapEdit, setPendingMapEdit] = React.useState<{
     panelId: string;
@@ -307,20 +305,14 @@ export function useBoard(options: UseBoardOptions) {
   const setTool = React.useCallback(
     (next: BoardTool | null, label: string | null = null) => {
       if (mapEditorBack) return mapEditorBack.back();
-      setFieldLabel(label);
+      setFieldRequest(label ? { scope: draftScope, label } : null);
       showTool(next);
     },
-    [mapEditorBack],
+    [draftScope, mapEditorBack],
   );
 
-  const clearDrafts = React.useCallback(() => {
-    managementDraft.current = null;
-    editorDraft.current = null;
-    setFieldLabel(null);
-    setPendingMapEdit(null);
-  }, [managementDraft, editorDraft]);
   React.useLayoutEffect(() => {
-    setFieldLabel(null);
+    setFieldRequest(null);
     setPendingMapEdit(null);
   }, [draftScope]);
 
@@ -328,8 +320,16 @@ export function useBoard(options: UseBoardOptions) {
   React.useEffect(() => {
     const clear = () => {
       sharedInlineAssetCache.clear();
-      clearDrafts();
+      managementDraft.current = null;
+      setFieldRequest(null);
+      setPendingMapEdit(null);
       showTool(null);
+      setPaneOpenState(false);
+      setFullscreen(false);
+      setFloatPanelId(null);
+      setActiveEntity(null);
+      setActiveLightbox(null);
+      setPendingLink(null);
       queryClient.removeQueries({ queryKey: ["board"] });
     };
     const removeAuth = onWebAuthRequired(clear);
@@ -342,12 +342,15 @@ export function useBoard(options: UseBoardOptions) {
         window.removeEventListener(WEB_LOGOUT_EVENT, clear);
       }
     };
-  }, [clearDrafts, queryClient]);
+  }, [managementDraft, queryClient]);
 
   // UI state
   const [paneOpen, setPaneOpenState] = React.useState(false);
   const [paneMode, setPaneMode] = React.useState<BoardPaneMode>("focus");
   const [fullscreen, setFullscreen] = React.useState(false);
+  const fullscreenButton = React.useRef<HTMLButtonElement>(null);
+  const boardToggle = React.useRef<HTMLButtonElement>(null);
+  const [fullscreenHost, setFullscreenHost] = React.useState<HTMLDivElement | null>(null);
   const [floatPanelId, setFloatPanelId] = React.useState<string | null>(null);
   const [activeEntity, setActiveEntity] = React.useState<BoardActiveEntity | null>(null);
   const [activeLightbox, setActiveLightbox] = React.useState<BoardLightboxRequest | null>(null);
@@ -374,6 +377,13 @@ export function useBoard(options: UseBoardOptions) {
     },
     [onOpenPane, mapEditorBack],
   );
+
+  const dismissBoardLayer = React.useCallback(() => {
+    if (floatPanelId) setFloatPanelId(null);
+    else if (mapEditorBack) mapEditorBack.back();
+    else if (fullscreen) setFullscreen(false);
+    else setPaneOpen(false);
+  }, [floatPanelId, mapEditorBack, fullscreen, setPaneOpen]);
 
   // Reset UI overlays when switching conversations.
   React.useLayoutEffect(() => {
@@ -730,11 +740,7 @@ export function useBoard(options: UseBoardOptions) {
       const snap = latestBoardRef.current;
       if (!convId || !snap || settingsBusy) return;
       if (snap.settings.revealHidden === next) return;
-      if (
-        (editorDraft.current || managementDraft.current?.settings) &&
-        !window.confirm(t("edit.discardView"))
-      )
-        return;
+      if (managementDraft.current?.settings && !window.confirm(t("edit.discardView"))) return;
       setSettingsBusy(true);
       try {
         if (!next) {
@@ -763,7 +769,7 @@ export function useBoard(options: UseBoardOptions) {
         setSettingsBusy(false);
       }
     },
-    [queryClient, settingsBusy, t, editorDraft, managementDraft],
+    [queryClient, settingsBusy, t, managementDraft],
   );
 
   const dismissElsewhere = React.useCallback(async () => {
@@ -1078,9 +1084,9 @@ export function useBoard(options: UseBoardOptions) {
     board,
     tool,
     setTool,
-    fieldLabel,
+    fieldLabel: fieldRequest?.scope === draftScope ? fieldRequest.label : null,
     managementDraft,
-    editorDraft,
+    draftScope,
     pendingMapEdit,
     clearPendingMapEdit: React.useCallback(() => setPendingMapEdit(null), []),
     mapEditorBack,
@@ -1107,6 +1113,11 @@ export function useBoard(options: UseBoardOptions) {
     setPaneMode,
     fullscreen,
     setFullscreen,
+    fullscreenButton,
+    boardToggle,
+    fullscreenHost,
+    setFullscreenHost,
+    dismissBoardLayer,
     floatPanelId,
     setFloatPanelId,
     activeEntity,

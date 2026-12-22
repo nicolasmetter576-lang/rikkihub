@@ -6,6 +6,7 @@ import { FolderKanban, Plus } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 
+import { ApiError } from "~/services/api";
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
 import { Switch } from "~/components/ui/switch";
@@ -34,9 +35,10 @@ const STORAGE_SOURCES = ["local", "remote"] as const;
 type WorkspaceStorageSource = (typeof STORAGE_SOURCES)[number];
 
 export default function WorkspacesIndexPage() {
-  const { t, i18n } = useTranslation("workspace");
+  const { t } = useTranslation("workspace");
   const navigate = useNavigate();
   const queryClient = useQueryClient();
+  const [createName, setCreateName] = React.useState("");
   const [createOpen, setCreateOpen] = React.useState(false);
   const [creating, setCreating] = React.useState(false);
   const [mode, setMode] = React.useState<WorkspaceMode>("normal");
@@ -63,6 +65,7 @@ export default function WorkspacesIndexPage() {
   const listQuery = useQuery({
     queryKey: workspaceQueryKeys.list,
     queryFn: () => workspaceApi.list(),
+    retry: false,
     refetchInterval: (query) =>
       query.state.data?.some((workspace) => workspace.shellStatus === "INSTALLING")
         ? 2000
@@ -74,15 +77,10 @@ export default function WorkspacesIndexPage() {
   const sharedRuntimeQuery = useQuery({
     queryKey: workspaceQueryKeys.sharedRuntime,
     queryFn: () => workspaceApi.getSharedRuntime(),
+    retry: false,
     staleTime: 10_000,
   });
   const sharedReady = sharedRuntimeQuery.data?.ready === true;
-
-  React.useEffect(() => {
-    if (listQuery.isError) {
-      reportSettingsError(listQuery.error, t("files.load_failed"));
-    }
-  }, [listQuery.isError, listQuery.error, t]);
 
   const finishCreation = (workspace: Workspace, requested: WorkspaceMode) => {
     void invalidateWorkspaces();
@@ -99,10 +97,9 @@ export default function WorkspacesIndexPage() {
   });
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-3">
       <SettingsPageHeader
         title={t("list.title")}
-        description={t("list.description")}
         actions={
           <Button type="button" onClick={() => setCreateOpen(true)}>
             <Plus className="size-4" />
@@ -111,11 +108,16 @@ export default function WorkspacesIndexPage() {
         }
       />
 
-      <SharedRuntimeBanner workspaces={workspaces} />
+      {listQuery.isError && (
+        <p role="alert" className="flex flex-wrap items-center gap-2 text-sm text-destructive">
+          {t(listQuery.error instanceof ApiError && listQuery.error.code === 403 ? "editor_state.permission_denied" : listQuery.data ? "detail.refresh_failed" : "list.load_failed")}
+          <Button size="sm" variant="outline" onClick={() => void listQuery.refetch()}>{t("chat_panel.retry")}</Button>
+        </p>
+      )}
 
       {loading ? (
         <p className="text-sm text-muted-foreground">{t("list.loading")}</p>
-      ) : workspaces.length === 0 ? (
+      ) : !listQuery.data || (listQuery.isError && !workspaces.length) ? null : workspaces.length === 0 ? (
         <div className="rounded-xl border border-dashed px-4 py-16 text-center">
           <FolderKanban className="mx-auto mb-3 size-8 text-muted-foreground" />
           <p className="text-sm text-muted-foreground">{t("list.empty")}</p>
@@ -131,30 +133,33 @@ export default function WorkspacesIndexPage() {
               : !mode ? t("freehand.unknown") : mode === "normal" ? null : t(`list.mode_badge.${mode}`);
             const cmMode = !mode || workspace.modeConflict || workspace.hasConflictingModeFlags ? "off" : workspaceCodemodeMode(workspace);
             return (
-              <SettingsListCard
-                key={workspace.id}
-                title={workspace.name}
-                description={workspace.modeConflict || workspace.hasConflictingModeFlags ? t("freehand.conflict") : undefined}
-                badges={
-                  <>
-                    <Badge variant={sshBadge || workspace.shellStatus === "READY" ? "default" : "secondary"}>
-                      {statusText}
-                    </Badge>
-                    {!sshBadge ? (
-                      <Badge variant="outline">
-                        {isWorkspaceSharedRuntime(workspace)
-                          ? t("shared_runtime.badge_shared")
-                          : t("shared_runtime.badge_isolated")}
-                      </Badge>
-                    ) : null}
-                    {badge && <Badge variant="outline">{badge}</Badge>}
-                    {cmMode !== "off" ? (
-                      <Badge variant="secondary">{t(`codemode.badge.${cmMode}`)}</Badge>
-                    ) : null}
-                  </>
-                }
-              actions={
-                <>
+              <div key={workspace.id} className="flex flex-wrap items-center justify-between gap-1">
+                <div className="min-w-0 flex-[1_1_16rem]">
+                  <SettingsListCard
+                    href={`/workspaces/${workspace.id}`}
+                    title={workspace.name}
+                    description={workspace.modeConflict || workspace.hasConflictingModeFlags ? t("freehand.conflict") : undefined}
+                    badges={
+                      <>
+                        <Badge variant={sshBadge || workspace.shellStatus === "READY" ? "default" : "secondary"}>
+                          {statusText}
+                        </Badge>
+                        {!sshBadge && workspace.shellStatus === "READY" ? (
+                          <Badge variant="outline">
+                            {isWorkspaceSharedRuntime(workspace)
+                              ? t("shared_runtime.badge_shared")
+                              : t("shared_runtime.badge_isolated")}
+                          </Badge>
+                        ) : null}
+                        {badge && <Badge variant="outline">{badge}</Badge>}
+                        {cmMode !== "off" ? (
+                          <Badge variant="secondary">{t(`codemode.badge.${cmMode}`)}</Badge>
+                        ) : null}
+                      </>
+                    }
+                  />
+                </div>
+                <div className="ml-auto flex items-center gap-1 pr-2">
                   <Button
                     type="button"
                     size="sm"
@@ -174,23 +179,28 @@ export default function WorkspacesIndexPage() {
                     type="button"
                     size="sm"
                     variant="ghost"
+                    className="ml-2 text-destructive hover:text-destructive"
+                    aria-label={t("list.delete_for", { name: workspace.name })}
                     onClick={() => setDeleteTarget(workspace)}
                   >
                     {t("list.delete")}
                   </Button>
-                </>
-              }
-              />
+                </div>
+              </div>
             );
           })}
         </SettingsList>
       )}
 
+      <SharedRuntimeBanner workspaces={workspaces} />
+
       <CreateNameDialog
         open={createOpen}
+        initialName={createName}
         onOpenChange={(open) => {
           setCreateOpen(open);
           if (!open) {
+            setCreateName("");
             setMode("normal");
             setStorageSource("local");
             setCodemodeEnabled(false);
@@ -241,7 +251,7 @@ export default function WorkspacesIndexPage() {
                   <p className="text-sm font-medium">{t("codemode.create_switch_title")}</p>
                   <p className="text-xs text-muted-foreground">{t("codemode.create_switch_desc")}</p>
                 </div>
-                <Switch checked={codemodeEnabled} onCheckedChange={setCodemodeEnabled} />
+                <Switch aria-label={t("codemode.create_switch_title")} checked={codemodeEnabled} onCheckedChange={setCodemodeEnabled} />
               </div>
             )}
             {storageSource === "local" ? (
@@ -255,7 +265,7 @@ export default function WorkspacesIndexPage() {
                     <p className="text-sm font-medium">{t("shared_runtime.create_install_shared_title")}</p>
                     <p className="text-xs text-muted-foreground">{t("shared_runtime.create_install_shared_desc")}</p>
                   </div>
-                  <Switch checked={setupSharedEnv} onCheckedChange={setSetupSharedEnv} />
+                  <Switch aria-label={t("shared_runtime.create_install_shared_title")} checked={setupSharedEnv} onCheckedChange={setSetupSharedEnv} />
                 </div>
               )
             ) : null}
@@ -270,10 +280,8 @@ export default function WorkspacesIndexPage() {
               mode,
               codemodeMode: targetCodemode,
             });
+            setCreateName(name);
             setCreateOpen(false);
-            setMode("normal");
-            setStorageSource("local");
-            setCodemodeEnabled(false);
             return;
           }
           setCreating(true);
@@ -289,6 +297,7 @@ export default function WorkspacesIndexPage() {
             );
             finishCreation(workspace, mode);
             setCreateOpen(false);
+            setCreateName("");
             setMode("normal");
             setStorageSource("local");
             setCodemodeEnabled(false);
@@ -306,6 +315,7 @@ export default function WorkspacesIndexPage() {
         onOpenChange={(open) => {
           if (!open) setPendingRemoteCreate(null);
         }}
+        onBack={() => { setPendingRemoteCreate(null); setCreateOpen(true); }}
         title={t("remote.dialog_create_title")}
         notice={pendingRemoteCreate?.mode === "freehand" ? t("freehand.ssh") : undefined}
         submitLabel={t("remote.create_btn")}

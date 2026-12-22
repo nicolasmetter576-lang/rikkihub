@@ -4,6 +4,7 @@ import * as React from "react"
 import { cva, type VariantProps } from "class-variance-authority"
 import { PanelLeftIcon } from "lucide-react"
 import { Slot } from "radix-ui"
+import { useTranslation } from "react-i18next"
 
 import { useIsMobile } from "~/hooks/use-mobile"
 import { cn } from "~/lib/utils"
@@ -97,12 +98,20 @@ function SidebarProvider({
   React.useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
       if (
-        event.key === SIDEBAR_KEYBOARD_SHORTCUT &&
-        (event.metaKey || event.ctrlKey)
-      ) {
-        event.preventDefault()
-        toggleSidebar()
-      }
+        event.defaultPrevented || event.isComposing || event.repeat || event.altKey ||
+        event.key !== SIDEBAR_KEYBOARD_SHORTCUT || !(event.metaKey || event.ctrlKey)
+      ) return
+      const target = event.target instanceof HTMLElement ? event.target : document.activeElement
+      if (target instanceof HTMLElement && (
+        target.isContentEditable ||
+        target.closest('input, textarea, select, [role="textbox"], [role="searchbox"], [role="combobox"], [role="dialog"], [role="alertdialog"]')
+      )) return
+      if (document.querySelector(
+        'dialog[open], [aria-modal="true"], [data-slot="dialog-overlay"][data-state="open"], ' +
+        '[data-slot="sheet-overlay"][data-state="open"], [data-slot="drawer-overlay"][data-state="open"]'
+      )) return
+      event.preventDefault()
+      toggleSidebar()
     }
 
     window.addEventListener("keydown", handleKeyDown)
@@ -155,6 +164,8 @@ function Sidebar({
   side = "left",
   variant = "sidebar",
   collapsible = "offcanvas",
+  state: displayState,
+  onEscapeKeyDown,
   className,
   children,
   mobileWidth = SIDEBAR_WIDTH_MOBILE,
@@ -163,10 +174,14 @@ function Sidebar({
   side?: "left" | "right"
   variant?: "sidebar" | "floating" | "inset"
   collapsible?: "offcanvas" | "icon" | "none"
+  state?: SidebarContextProps["state"]
+  onEscapeKeyDown?: React.ComponentProps<typeof SheetContent>["onEscapeKeyDown"]
   // 本仓库改动：抽屉在 portal 里拿不到 provider 的宽度变量，由调用方传入
   mobileWidth?: string
 }) {
-  const { isMobile, state, openMobile, setOpenMobile } = useSidebar()
+  const { isMobile, state: preferredState, openMobile, setOpenMobile } = useSidebar()
+  const state = displayState ?? preferredState
+  const { t } = useTranslation()
 
   if (collapsible === "none") {
     return (
@@ -190,6 +205,7 @@ function Sidebar({
           data-sidebar="sidebar"
           data-slot="sidebar"
           data-mobile="true"
+          onEscapeKeyDown={onEscapeKeyDown}
           className="bg-sidebar text-sidebar-foreground w-(--sidebar-width) p-0 [&>button]:hidden"
           style={
             {
@@ -199,8 +215,8 @@ function Sidebar({
           side={side}
         >
           <SheetHeader className="sr-only">
-            <SheetTitle>Sidebar</SheetTitle>
-            <SheetDescription>Displays the mobile sidebar.</SheetDescription>
+            <SheetTitle>{t("web_navigation.sidebar")}</SheetTitle>
+            <SheetDescription>{t("web_navigation.sidebar_description")}</SheetDescription>
           </SheetHeader>
           <div className="flex h-full w-full flex-col">{children}</div>
         </SheetContent>
@@ -261,12 +277,15 @@ function SidebarTrigger({
   onClick,
   ...props
 }: React.ComponentProps<typeof Button>) {
-  const { toggleSidebar } = useSidebar()
+  const { t } = useTranslation()
+  const { toggleSidebar, isMobile, open, openMobile } = useSidebar()
+  const expanded = isMobile ? openMobile : open
 
   return (
     <Button
       data-sidebar="trigger"
       data-slot="sidebar-trigger"
+      aria-expanded={expanded}
       variant="ghost"
       size="icon"
       className={cn("size-7", className)}
@@ -277,22 +296,26 @@ function SidebarTrigger({
       {...props}
     >
       <PanelLeftIcon />
-      <span className="sr-only">Toggle Sidebar</span>
+      <span className="sr-only">
+        {t(expanded ? "conversation_sidebar.collapse_sidebar" : "conversation_sidebar.expand_sidebar")}
+      </span>
     </Button>
   )
 }
 
 function SidebarRail({ className, ...props }: React.ComponentProps<"button">) {
-  const { toggleSidebar } = useSidebar()
+  const { t } = useTranslation()
+  const { toggleSidebar, open } = useSidebar()
+  const label = t(open ? "conversation_sidebar.collapse_sidebar" : "conversation_sidebar.expand_sidebar")
 
   return (
     <button
       data-sidebar="rail"
       data-slot="sidebar-rail"
-      aria-label="Toggle Sidebar"
+      aria-label={label}
       tabIndex={-1}
       onClick={toggleSidebar}
-      title="Toggle Sidebar"
+      title={label}
       className={cn(
         "hover:after:bg-sidebar-border absolute inset-y-0 z-20 hidden w-4 -translate-x-1/2 transition-all ease-linear group-data-[side=left]:-right-4 group-data-[side=right]:left-0 after:absolute after:inset-y-0 after:left-1/2 after:w-[2px] sm:flex",
         "in-data-[side=left]:cursor-w-resize in-data-[side=right]:cursor-e-resize",

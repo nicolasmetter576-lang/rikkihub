@@ -320,58 +320,64 @@ export function ApiKeysPoolEditor({
       {multiple && (
         <RotationStrategyField value={rotationStrategy} disabled={disabled} onChange={onChangeStrategy} />
       )}
-      {(items.length ? items : [emptyKey]).map((item, index) => (
-        <div key={multiple ? item.id : "single"} className={multiple ? "flex flex-wrap items-center gap-2 border-t py-2" : "space-y-1"}>
-          <div className="flex min-w-0 flex-1 items-center gap-2">
-            {multiple && <span className="text-xs tabular-nums text-muted-foreground">#{index + 1}</span>}
-            <Input
-              className="min-w-0 flex-1"
-              type="password"
-              autoComplete="off"
-              aria-label={t("providers.fields.api_key") + " " + (index + 1)}
-              placeholder={item.keyConfigured && !item.keyTouched ? item.keyPreview || "••••••••" : t("providers.fields.api_key")}
-              value={item.key}
-              disabled={disabled}
-              onChange={event => {
-                const key = event.target.value;
-                const next = { key, keyTouched: true, keyPreview: maskApiKeyPreview(key) };
-                if (items.length) updateItem(item.id, next);
-                else {
-                  onChangeItems([{ ...emptyKey, ...next }]);
-                  setEmptyKey(newApiKey());
-                }
-              }}
-            />
-            {multiple && (
-              <Input className="w-1/3" placeholder={t("providers.credentials.label_placeholder")} value={item.label}
-                disabled={disabled} onChange={event => updateItem(item.id, { label: event.target.value })} />
+      {(items.length ? items : [emptyKey]).map((item, index) => {
+        const name = `${t("providers.fields.api_key")} ${index + 1}`;
+        return (
+          <div key={multiple ? item.id : "single"} className={multiple ? "flex flex-wrap items-center gap-2 border-t py-2" : "space-y-1"}>
+            <div className="flex min-w-0 flex-1 items-center gap-2">
+              {multiple && <span className="text-xs tabular-nums text-muted-foreground">#{index + 1}</span>}
+              <Input
+                className="min-w-0 flex-1"
+                type="password"
+                autoComplete="off"
+                aria-label={name}
+                placeholder={item.keyConfigured && !item.keyTouched ? item.keyPreview || "••••••••" : t("providers.fields.api_key")}
+                value={item.key}
+                disabled={disabled}
+                onChange={event => {
+                  const key = event.target.value;
+                  const next = { key, keyTouched: true, keyPreview: maskApiKeyPreview(key) };
+                  if (items.length) updateItem(item.id, next);
+                  else {
+                    onChangeItems([{ ...emptyKey, ...next }]);
+                    setEmptyKey(newApiKey());
+                  }
+                }}
+              />
+              {multiple && (
+                <Input className="w-1/3" placeholder={t("providers.credentials.label_placeholder")} value={item.label}
+                  aria-label={`${name} · ${t("providers.credentials.label_placeholder")}`}
+                  disabled={disabled} onChange={event => updateItem(item.id, { label: event.target.value })} />
+              )}
+            </div>
+            {items.length > 0 && (
+              <div className="flex flex-wrap items-center gap-2">
+                <StatusBadge enabled={item.enabled} configured={hasKey(item)}
+                  tested={testResult?.item === item ? testResult.ok : undefined}
+                  status={item.keyTouched ? undefined : statuses[item.id]} nowMs={nowMs} />
+                {!multiple && (
+                  <Input className="h-7 min-w-16 flex-1 border-0 bg-transparent px-1 text-xs shadow-none"
+                    aria-label={`${name} · ${t("providers.credentials.label_placeholder")}`}
+                    placeholder={t("providers.credentials.label_placeholder")} value={item.label} disabled={disabled}
+                    onChange={event => updateItem(item.id, { label: event.target.value })} />
+                )}
+                <Button type="button" size="xs" variant="ghost" disabled={disabled || !expectedTarget || testingId !== null || !hasKey(item)}
+                  aria-label={`${t("providers.credentials.test")} · ${name}`} aria-busy={testingId === item.id}
+                  onClick={() => void test(item)}>
+                  <FlaskConical />{testingId === item.id ? "…" : t("providers.credentials.test")}
+                </Button>
+                <Switch checked={item.enabled} disabled={disabled} aria-label={`${t("common.enabled")} · ${name}`}
+                  onCheckedChange={enabled => updateItem(item.id, { enabled })} />
+                <Button type="button" size="icon-xs" variant="ghost" disabled={disabled}
+                  className="text-destructive" aria-label={`${t("common.delete")} · ${name}`}
+                  onClick={() => onChangeItems(items.filter(entry => entry.id !== item.id))}>
+                  <Trash2 />
+                </Button>
+              </div>
             )}
           </div>
-          {items.length > 0 && (
-            <div className="flex flex-wrap items-center gap-2">
-              <StatusBadge enabled={item.enabled} configured={hasKey(item)}
-                tested={testResult?.item === item ? testResult.ok : undefined}
-                status={item.keyTouched ? undefined : statuses[item.id]} nowMs={nowMs} />
-              {!multiple && (
-                <Input className="h-7 min-w-16 flex-1 border-0 bg-transparent px-1 text-xs shadow-none"
-                  placeholder={t("providers.credentials.label_placeholder")} value={item.label} disabled={disabled}
-                  onChange={event => updateItem(item.id, { label: event.target.value })} />
-              )}
-              <Button type="button" size="xs" variant="ghost" disabled={disabled || !expectedTarget || testingId !== null || !hasKey(item)}
-                onClick={() => void test(item)}>
-                <FlaskConical />{testingId === item.id ? "…" : t("providers.credentials.test")}
-              </Button>
-              <Switch checked={item.enabled} disabled={disabled} aria-label={t("common.enabled") + " " + (index + 1)}
-                onCheckedChange={enabled => updateItem(item.id, { enabled })} />
-              <Button type="button" size="icon-xs" variant="ghost" disabled={disabled}
-                aria-label={t("common.delete") + " " + (index + 1)}
-                onClick={() => onChangeItems(items.filter(entry => entry.id !== item.id))}>
-                <Trash2 />
-              </Button>
-            </div>
-          )}
-        </div>
-      ))}
+        );
+      })}
 
       <Dialog open={batchOpen} onOpenChange={setBatchOpen}>
         <DialogContent>
@@ -381,6 +387,9 @@ export function ApiKeysPoolEditor({
           </DialogHeader>
           <Textarea
             rows={6}
+            aria-label={`${t("providers.credentials.batch_paste")} · ${t("providers.fields.api_key")}`}
+            autoComplete="off"
+            spellCheck={false}
             className="font-mono text-xs"
             value={batchText}
             onChange={(event) => setBatchText(event.target.value)}
@@ -564,6 +573,7 @@ export function VertexServiceAccountsEditor({
         <div className="space-y-2">
           {items.map((item, index) => {
             const effectiveLocation = item.location.trim() || defaultLocation.trim() || "us-central1";
+            const name = t("providers.credentials.sa_item", { index: index + 1 });
             return (
               <div key={item.id} className="space-y-2 rounded-lg border p-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -590,6 +600,7 @@ export function VertexServiceAccountsEditor({
                       type="button"
                       size="sm"
                       variant="ghost"
+                      aria-label={`${t("providers.credentials.test")} · ${name}`} aria-busy={testingId === item.id}
                       disabled={
                         disabled ||
                         !expectedTarget || testingId !== null ||
@@ -605,6 +616,7 @@ export function VertexServiceAccountsEditor({
                       type="button"
                       size="sm"
                       variant="ghost"
+                      aria-label={`${t("providers.credentials.duplicate")} · ${name}`}
                       disabled={disabled}
                       onClick={() =>
                         setEditing({
@@ -623,6 +635,7 @@ export function VertexServiceAccountsEditor({
                       type="button"
                       size="sm"
                       variant="ghost"
+                      aria-label={`${t("common.edit")} · ${name}`}
                       disabled={disabled}
                       onClick={() => setEditing({ isNew: false, item })}
                     >
@@ -630,6 +643,7 @@ export function VertexServiceAccountsEditor({
                     </Button>
                     <Switch
                       checked={item.enabled}
+                      aria-label={`${t("common.enabled")} · ${name}`}
                       disabled={disabled}
                       onCheckedChange={(enabled) =>
                         onChangeItems(
@@ -641,6 +655,8 @@ export function VertexServiceAccountsEditor({
                       type="button"
                       size="icon-sm"
                       variant="ghost"
+                      className="text-destructive"
+                      aria-label={`${t("common.delete")} · ${name}`}
                       disabled={disabled}
                       onClick={() => onChangeItems(items.filter((entry) => entry.id !== item.id))}
                     >
@@ -662,6 +678,9 @@ export function VertexServiceAccountsEditor({
           </DialogHeader>
           <Textarea
             rows={7}
+            aria-label={t("providers.credentials.paste_sa_json")}
+            autoComplete="off"
+            spellCheck={false}
             className="font-mono text-xs"
             value={pasteText}
             onChange={(event) => setPasteText(event.target.value)}
@@ -733,6 +752,8 @@ export function VertexServiceAccountsEditor({
               <SettingsField label={t("providers.fields.private_key")}>
                 <Textarea
                   rows={4}
+                  autoComplete="off"
+                  spellCheck={false}
                   className="font-mono text-xs"
                   value={editing.item.privateKey}
                   placeholder={

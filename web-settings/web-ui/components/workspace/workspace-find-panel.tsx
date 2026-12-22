@@ -8,6 +8,8 @@ import { toast } from "sonner";
 import { cn } from "~/lib/utils";
 import { FIND_LIMIT, findCurrent, findMatches, setFindHighlight } from "@overlay/lib/writing-find";
 
+const IME_POST_COMPOSITION_GUARD_MS = 50;
+
 export interface FindPanelRequest {
   /** Bumped by the toolbar button / Ctrl+F to focus the query field again. */
   seq: number;
@@ -151,17 +153,38 @@ export function WorkspaceFindPanel({
   const panelRef = React.useRef<HTMLDivElement | null>(null);
   const closeRef = React.useRef(close);
   closeRef.current = close;
+  // Safari/WebKit may fire compositionend right before the confirming Enter/Escape keydown.
+  const composition = React.useRef<object | null>(null);
+  const compositionEndAt = React.useRef(-Infinity);
+  const isImeEvent = React.useCallback((event: { isComposing: boolean; keyCode: number }) => (
+    event.isComposing ||
+    event.keyCode === 229 ||
+    composition.current !== null ||
+    Date.now() - compositionEndAt.current < IME_POST_COMPOSITION_GUARD_MS
+  ), []);
+  const compositionHandlers = {
+    onCompositionStart: () => {
+      composition.current = {};
+    },
+    onCompositionEnd: () => {
+      const current = composition.current;
+      compositionEndAt.current = Date.now();
+      setTimeout(() => {
+        if (composition.current === current) composition.current = null;
+      }, 0);
+    },
+  };
   // Esc closes only the bar. Dialogs around the editor (Radix) listen for Escape on the document in the capture
   // phase, before this element sees it; a window capture listener runs first and marks it handled for them.
   React.useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || !(event.target instanceof Node) || !panelRef.current?.contains(event.target)) return;
+      if (isImeEvent(event) || event.key !== "Escape" || !(event.target instanceof Node) || !panelRef.current?.contains(event.target)) return;
       event.preventDefault();
       closeRef.current();
     };
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, []);
+  }, [isImeEvent]);
 
   const count = !query || matchedFor !== `${caseSensitive}:${query}` ? "" : matches.length === 0 ? t("writing.find_none")
     : t("writing.find_count", { current: current + 1, total: matches.length }) + (matches.length >= FIND_LIMIT ? "+" : "");
@@ -175,8 +198,9 @@ export function WorkspaceFindPanel({
         <div className="relative min-w-0 flex-1">
           <input ref={queryRef} data-testid="find-query" className={cn(field, "pr-16")} value={query} placeholder={t("writing.find_placeholder")}
             aria-label={t("writing.find_placeholder")} onChange={event => setQuery(event.target.value)}
+            {...compositionHandlers}
             onKeyDown={event => {
-              if (event.key === "Enter") {
+              if (event.key === "Enter" && !isImeEvent(event.nativeEvent)) {
                 event.preventDefault();
                 step(event.shiftKey ? -1 : 1);
               }
@@ -206,8 +230,9 @@ export function WorkspaceFindPanel({
         <div className="flex items-center gap-1">
           <input data-testid="find-replacement" className={cn(field, "flex-1")} value={replacement} placeholder={t("writing.replace_placeholder")}
             aria-label={t("writing.replace_placeholder")} onChange={event => setReplacement(event.target.value)}
+            {...compositionHandlers}
             onKeyDown={event => {
-              if (event.key === "Enter") {
+              if (event.key === "Enter" && !isImeEvent(event.nativeEvent)) {
                 event.preventDefault();
                 replaceCurrent();
               }

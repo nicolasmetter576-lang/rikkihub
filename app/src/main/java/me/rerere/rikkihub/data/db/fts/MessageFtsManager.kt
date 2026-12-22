@@ -368,6 +368,7 @@ class MessageFtsManager(private val database: AppDatabase) {
         sort: MessageSearchSort = MessageSearchSort.RELEVANCE,
         // 只搜这些助手的对话，null 表示不限
         assistantIds: Collection<String>? = null,
+        offset: Int = 0,
     ): List<MessageSearchResult> = withContext(Dispatchers.IO) {
         val results = mutableListOf<MessageSearchResult>()
         // simple 扩展的 jieba_query 遇到首尾空白会生成以 AND 开头的查询，fts5 直接报语法错误（App 搜索页输入「 ty」即崩溃）
@@ -391,10 +392,10 @@ class MessageFtsManager(private val database: AppDatabase) {
             AND NOT EXISTS (SELECT 1 FROM operation_receipts r
                 WHERE r.operation_id='agy-search:' || conversation.id AND r.phase='PENDING')
             $assistantFilter
-            ORDER BY ${sort.orderBy}
-            LIMIT 50
+            ORDER BY ${sort.orderBy}, message_fts.rowid
+            LIMIT 50 OFFSET ?
             """.trimIndent(),
-            arrayOf(query, *assistantIds.orEmpty().toTypedArray())
+            arrayOf(query, *assistantIds.orEmpty().toTypedArray(), offset.toString())
         )
         Log.i(TAG, "search: $query")
         cursor.use {

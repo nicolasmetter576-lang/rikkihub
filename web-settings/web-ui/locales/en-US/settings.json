@@ -114,17 +114,30 @@
     "name": "Name",
     "description": "Description",
     "content": "Content",
-    "optional": "Optional"
+    "optional": "Optional",
+    "retry": "Retry",
+    "load_failed": "Could not load",
+    "refresh_failed": "Refresh failed. Showing the last known data.",
+    "undo": "Undo",
+    "save_copy": "Save as new",
+    "unsaved": "Unsaved",
+    "invalid_range": "Enter a value in the range shown for {{label}}.",
+    "copied": "Copied",
+    "integer_range": "Enter a whole number in the range {{range}}.",
+    "manage": "Manage",
+    "discard": "Discard changes",
+    "position": "Move {{name}} to position"
   },
   "assistants": {
     "title": "Assistants",
-    "description": "Manage assistant profiles. Changes show up on the chat page immediately.",
+    "description": "Save assistant edits to use them in chat. Skills and automatic continuation apply immediately.",
     "new": "New assistant",
     "empty": "No assistants yet",
     "default_badge": "Default",
     "disabled_badge": "Disabled",
     "delete_confirm": "Delete assistant \"{{name}}\"? Its conversations and memories will also be removed.",
     "cannot_delete_default": "The default assistant cannot be deleted",
+    "rename": "Rename assistant",
     "create_name_placeholder": "Assistant name (optional)",
     "move_up": "Move up",
     "move_down": "Move down",
@@ -206,7 +219,7 @@
       },
       "chart_display": {
         "label": "Native charts",
-        "desc": "Let the AI display line, bar and scatter charts with data tables in the Android app. Image export is a manual app action; this switch does not save images or add a browser chart renderer."
+        "desc": "The web viewer can show charts and export images. In the Android app, image export is a manual app action. This switch enables the assistant tool."
       },
       "pseudo_io": {
         "label": "Pseudo-tool read/write",
@@ -214,20 +227,21 @@
       }
     },
     "hints": {
-      "temperature": "0–2, leave empty for provider default",
-      "top_p": "0–1, leave empty for provider default",
+      "temperature": "0–2",
+      "top_p": "0–1",
       "context_limit": "0 means unlimited",
       "max_tokens": "Leave empty for unlimited",
-      "top_k": "1–100000, leave empty to not send",
-      "frequency_penalty": "−2 to 2, leave empty to not send",
-      "presence_penalty": "−2 to 2, leave empty to not send",
-      "repetition_penalty": "0.01–3, leave empty to not send",
-      "min_p": "0–1, leave empty to not send",
-      "top_a": "0–1, leave empty to not send",
-      "seed": "0 or more, leave empty to not send",
+      "top_k": "1–100000",
+      "frequency_penalty": "−2 to 2",
+      "presence_penalty": "−2 to 2",
+      "repetition_penalty": "0.01–3",
+      "min_p": "0–1",
+      "top_a": "0–1",
+      "seed": "0 or more",
       "sampling_desc": "Not sent unless filled in (SillyTavern presets bring these). Each service uses only the ones it knows: OpenAI-compatible servers get all of them, Claude only Top K, Gemini Top K, both penalties and the seed.",
       "time_reminder_interval": "At least 1 minute",
-      "message_template": "Default {{ '{{ message }}' }}"
+      "message_template": "Default {{ '{{ message }}' }}",
+      "sampling_defaults": "Leave temperature and Top P blank for provider defaults."
     },
     "memory": {
       "title": "Memory",
@@ -300,7 +314,8 @@
       "dream_last_changed": "Last consolidation changed {{count}} files",
       "dream_last_nothing": "Last consolidation found nothing new",
       "dream_failed": "Memory consolidation failed · {{error}}",
-      "dream_failed_to_start": "Could not start memory consolidation"
+      "dream_failed_to_start": "Could not start memory consolidation",
+      "files_title": "Global Memory files"
     },
     "skills": {
       "title": "Skills",
@@ -313,7 +328,21 @@
     "importing_preset": "Importing…",
     "export_preset": "Export as SillyTavern preset",
     "preset_imported": "Imported {{prompts}} prompts. {{regex}} regex scripts were already disabled. Skipped {{skipped}} private connection fields.",
-    "import_preset_failed": "Could not import the preset"
+    "import_preset_failed": "Could not import the preset",
+    "access": {
+      "web": "Web search",
+      "memory": "Memory",
+      "mcp": "MCP"
+    },
+    "save": "Save assistant",
+    "use_saved": "Use saved version",
+    "save_continue": "Save assistant and continue",
+    "source_choice": "Which version should be used for {{action}}?",
+    "immediate": "Applies immediately",
+    "workspace_missing": "Previous workspace is unavailable",
+    "workspace_unknown": "Keep current binding",
+    "search": "Search assistants",
+    "no_match": "No matching assistants"
   },
   "providers": {
     "model_options": {
@@ -336,7 +365,11 @@
     "interactions_hint": "Opt in to Gemini Interactions for text requests. Off by default; changes apply only after saving.",
     "interactions_vertex_hint": "Interactions API is unavailable with Vertex AI. Your saved choice is retained.",
     "stream_function_call_arguments_hint": "Show long tool arguments, such as the text of a file being written, while the model generates them. Gemini 3 and later on Vertex only; falls back automatically if the model rejects it.",
-    "save_config": "Save configuration",
+    "save_config": "Save connection",
+    "connection_conflict": "Some settings you edited also changed elsewhere. Check the connection and choose which changes to keep.",
+    "keep_changes": "Keep my edits",
+    "restore_conflicts": "Use saved values for conflicts",
+    "save_model": "Save model",
     "models_title": "Models",
     "models_dev": {
       "title": "Model capabilities and reference prices from models.dev",
@@ -349,13 +382,30 @@
     },
     "add_model": "Add model",
     "fetch_remote": "Fetch remote models",
-    "fetching_remote": "Fetching...",
+    "fetching_remote": "Fetching models…",
+    "save_fetch": "Save and fetch",
+    "fetch_saved": "Fetch with saved connection",
+    "catalog_source": "Fetched at {{time}} · Saved connection · {{source}}",
+    "catalog_older": "Connection changed since this catalog was fetched",
+    "catalog_saved_only": "Current draft excluded",
+    "kept_catalog": "The previous catalog is still shown below.",
+    "filter_models": "Search by model name or ID",
+    "no_matching_model": "No matching models",
+    "already_added": "Already added",
+    "all_added": "All models already added",
+    "selected_count": "{{count}} selected",
     "import_selected": "Import selected",
-    "import_failed_count": "{{count}} model(s) failed to import",
-    "no_remote_models": "No remote models to import",
-    "remote_error": "Fetch failed: {{error}}",
+    "import_progress": "Importing · {{done}} of {{total}} processed",
+    "import_result": "{{added}} imported, {{failed}} failed",
+    "no_remote_models": "The remote catalog returned no models",
+    "remote_error": "Could not fetch remote models · {{error}}",
+    "delete_provider": "Delete provider “{{name}}”",
+    "delete_model": "Delete model “{{name}}”",
     "delete_model_confirm": "Delete model \"{{name}}\"?",
-    "model_json_invalid": "Custom headers/bodies contain invalid JSON",
+    "model_json_invalid": "Invalid JSON in {{field}}. Check quotes, commas and brackets.",
+    "model_json_array": "{{field}} requires a JSON array. Use [] for no entries.",
+    "restore_headers": "Restore headers",
+    "restore_bodies": "Restore request body",
     "headers": {
       "title": "Provider custom headers",
       "json_label": "Headers (JSON array)",
@@ -363,7 +413,7 @@
       "choose_name": "Choose a name",
       "format_hint": "Use [{\"name\":\"X-Header\",\"value\":\"\"}]. Names and values must be literal strings. Blank names are ignored; other names must be RFC7230 tokens. Values allow printable ASCII and TAB only, not CR/LF, DEL or Unicode. Values are saved without trimming; OkHttp may trim them at transport.",
       "priority_hint": "Request/model/assistant headers replace same-name provider headers (case-insensitive). Provider headers cannot replace adapter/OAuth credentials; existing request-level authentication-header behavior is unchanged, so avoid duplicate credential headers. A manual provider session header overrides a generated standalone default, but an explicit conversation ID wins.",
-      "save_hint": "Use Save configuration to apply these headers. Empty input or [] clears all provider headers. Unsaved drafts survive settings updates. Values may contain secrets: do not share them. Names are suggested without values or credentials.",
+      "save_hint": "Use Save connection to apply these headers. Empty input or [] clears all provider headers. Unsaved drafts survive settings updates. Values may contain secrets. Do not share them. Names are suggested without values or credentials.",
       "errors": {
         "json": "Headers must be valid JSON.",
         "shape": "Headers must be an array of objects with literal string name and value fields.",
@@ -427,8 +477,10 @@
       "title": "Spending limit",
       "desc": "When this provider’s models have spent this much (USD, estimated from the model prices; models without a price are not counted), you are alerted and its models stop working until you lift the limit here. Spending is counted from the moment the limit is set or lifted.",
       "none": "Not set",
+      "stale": "Refresh failed, last known · {{status}}",
+      "discard": "Discard input",
       "status": "{{spent}} spent of {{limit}}",
-      "blocked": "Limit of {{limit}} reached, provider stopped",
+      "blocked": "Limit of {{limit}} reached, models paused",
       "input": "Limit in USD",
       "lift": "Lift limit",
       "remove": "Remove limit",
@@ -442,7 +494,7 @@
       "rotation_hint": "Round-Robin spreads traffic evenly; Failover keeps using the first healthy credential (ideal for prompt caching).",
       "api_key_pool_title": "API Keys ({{enabled}}/{{total}} enabled)",
       "sa_pool_title": "Service Accounts ({{enabled}}/{{total}} enabled)",
-      "save_required_hint": "Save the connection settings to apply credential and strategy changes.",
+      "save_required_hint": "Use Save connection to apply credential and strategy changes.",
       "reset_cooldown": "Reset cooldown",
       "reset_done": "Cooldown state cleared",
       "batch_paste": "Batch paste",
@@ -458,13 +510,14 @@
       "import": "Import",
       "empty_sas": "No service accounts configured yet.",
       "label_placeholder": "Label (optional)",
+      "sa_item": "Service account {{index}}",
       "sa_location_optional": "Location (optional, blank inherits provider default)",
       "default_location_hint": "Default location inherited by accounts with blank location (e.g. us-central1, global).",
       "inherited_location": "default",
       "duplicate": "Duplicate",
       "test": "Test",
       "test_ok": "Credential check succeeded",
-      "target_unsaved": "The connection differs from the saved configuration. Review and save it before testing credentials.",
+      "target_unsaved": "The connection has changed. Fetch models with the saved connection or choose Save and fetch. Individual credential tests use the verified saved address.",
       "target_changed": "The connection changed. No credential was sent to the provider. Reopen the provider and check the connection.",
       "test_inconclusive": "No models were returned. The credential could not be verified.",
       "test_failed": "Credential check failed: {{error}}",
@@ -476,6 +529,7 @@
       "status_empty": "Not configured"
     },
     "search": "Search name, type or model",
+    "close_search": "Clear and close provider search",
     "no_matches": "No matching providers",
     "unsaved": "Unsaved connection changes"
   },
@@ -503,7 +557,19 @@
     "transports": {
       "sse": "SSE",
       "streamable_http": "Streamable HTTP"
-    }
+    },
+    "changed": "This item changed on another device. Review the changes before saving. Your draft is intact.",
+    "conflict": "{{field}} changed on another device",
+    "remote": "Use device value",
+    "local": "Keep my edits",
+    "preserve": "Keep saved value",
+    "clear": "Clear value",
+    "cleared": "Will clear on save",
+    "no_value": "No value",
+    "renamed": "Keeps the value of {{name}} after renaming",
+    "new_url": "The saved headers will be used with {{url}}.",
+    "keep_headers": "Save and reuse headers",
+    "header_changed": "The original header changed. Enter a new value or choose Clear."
   },
   "cache_keep_alive": {
     "title": "Cache keep-alive",
@@ -519,7 +585,19 @@
     "error_max_duration": "Limit must be a positive integer",
     "error_max_le_interval": "Limit must be longer than the interval",
     "note": "Keep-alive stops when a replay fails, the context changes, it is more than 15 seconds late, or the limit is reached; it restarts on your next request.",
-    "menu_item": "Cache keep-alive"
+    "menu_item": "Cache keep-alive",
+    "save_times": "Save timing",
+    "unknown": "Current saved keep-alive status and timing are unknown.",
+    "status_unknown": "Status unknown",
+    "turn_on": "Turn on keep-alive",
+    "turn_off": "Turn off keep-alive",
+    "switch_only_hint": "Turning keep-alive on or off updates only the switch and keeps saved timing values unchanged.",
+    "timing_unknown_hint": "Saved timing values are unknown; placeholders show suggested defaults only. Enter both values to update timing without changing the switch.",
+    "interval_placeholder": "e.g. 270",
+    "max_duration_placeholder": "e.g. 30",
+    "saved_interval": "Saved: {{value}}s",
+    "saved_max_duration": "Saved: {{value}} min",
+    "reset_draft": "Use saved values"
   },
   "reasoning": {
     "off": "Off",
@@ -584,7 +662,8 @@
     "error_not_template": "This is not a RikkiHub prompt template.",
     "error_newer": "This template was made by a newer version of the app.",
     "error_too_large": "The template is too large to import.",
-    "error_invalid": "The template's id, name, base or language is not valid."
+    "error_invalid": "The template's id, name, base or language is not valid.",
+    "copy_all": "Copy full list"
   },
   "tool_execution": {
     "title": "Tool execution",
@@ -691,10 +770,13 @@
       "deleted_revealed": "Deleted. The built-in version is active again.",
       "unsaved": "Unsaved changes",
       "discard_confirm": "Discard unsaved changes?",
-      "conflict": "This file was changed elsewhere. Reload to see the latest version (your edits will be lost).",
+      "conflict": "This file changed elsewhere. Preview the latest version before replacing your draft.",
       "reload": "Reload",
       "select_file": "Select a file",
-      "not_found": "Skill not found"
+      "not_found": "Skill not found",
+      "copy_draft": "Copy local draft",
+      "use_remote": "Use latest version",
+      "file_gone": "This file is no longer listed. You can still copy your draft."
     }
   },
   "tuiqiao": {
@@ -743,7 +825,8 @@
     "extension_invalid": "The editor can't open .{{ext}} as text.",
     "prompts": "Default prompts",
     "prompts_hint": "Variables: {count} number of options, {explanation} explanation rule. The document context and the output format are attached automatically.",
-    "reset_prompt": "Restore default"
+    "reset_prompt": "Restore default",
+    "removed": "The original role was removed. You can still save this draft as a new role."
   },
   "zaizao": {
     "title": "Recast",
@@ -755,8 +838,8 @@
     "model_hint": "\"Assistant model\" uses the current assistant's chat model.",
     "reasoning": "Reasoning effort",
     "temperature": "Temperature (0–2)",
-    "top_p": "Top P (0–1)",
-    "max_tokens": "Maximum output tokens",
+    "top_p": "Top P (above 0, up to 1)",
+    "max_tokens": "Max tokens (positive integer)",
     "params_hint": "Empty = the model's default.",
     "context_section": "Context",
     "include_after": "Send the text after the selection",
@@ -1050,8 +1133,8 @@
     "enable": "Enable LAN sync",
     "keep_alive": "Keep syncing in the background",
     "keep_alive_desc": "Only for workspaces set to Auto; shows a notification while on.",
-    "device_name": "Device name",
-    "my_device_id": "This device's ID",
+    "device_name": "Device running RikkiHub",
+    "my_device_id": "RikkiHub host device ID",
     "my_device_id_desc": "On your computer: Syncthing → Add Remote Device, then paste this ID.",
     "copy": "Copy",
     "copied": "Copied",
@@ -1084,6 +1167,9 @@
     "pause_device": "Pause this device",
     "remove_device": "Unpair",
     "remove_device_confirm": "Unpair {{name}}? It stops syncing every workspace with it; files stay.",
-    "load_failed": "Failed to load LAN sync settings"
+    "load_failed": "Failed to load LAN sync settings",
+    "peer_name": "Peer device name",
+    "empty_name": "Enter a device name.",
+    "all_shared": "No unshared local workspaces"
   }
 }

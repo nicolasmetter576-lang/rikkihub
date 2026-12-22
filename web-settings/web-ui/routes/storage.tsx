@@ -1,6 +1,4 @@
-import { useChatInputStore } from "~/stores";
 import * as React from "react";
-
 import { Link } from "react-router";
 import { useQuery } from "@tanstack/react-query";
 import {
@@ -19,9 +17,7 @@ import {
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
-/** Radix Checkbox 的 checked/onCheckedChange 值类型。 */
-type CheckedState = boolean | "indeterminate";
-
+import { useChatInputStore } from "~/stores";
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
 import { Checkbox } from "~/components/ui/checkbox";
@@ -43,15 +39,15 @@ import {
 } from "~/components/ui/select";
 import { Spinner } from "~/components/ui/spinner";
 import { ApiError } from "~/services/api";
-import { SettingsPageHeader, reportSettingsError } from "@overlay/components/settings/settings-ui";
+import { reportSettingsError } from "@overlay/components/settings/settings-ui";
 import {
   isPreviewable,
   storageApi,
   storageDownloadUrl,
   storagePreviewUrl,
-  type StorageCleanupResponse,
   type StorageDeleteResult,
   type StorageFileDto,
+  type StorageFileListResponse,
 } from "@overlay/lib/storage";
 import {
   formatBytes,
@@ -61,34 +57,67 @@ import {
 } from "@overlay/lib/storage-utils";
 
 const PAGE_SIZE = 50;
-/** 与后端 STORAGE_CLEANUP_ALLOWED_DAYS 一致 */
 const CLEANUP_DAYS = [7, 14, 30] as const;
 const DEFAULT_FILTERS = { query: "", ageFilter: "all" };
-type CleanupResults = Pick<StorageCleanupResponse, "items" | "truncated">;
+type Filters = typeof DEFAULT_FILTERS;
+type ListRequest = { filters: Filters; offset: number; through: number; recheckId?: number };
+type AttachmentList = {
+  filters: Filters;
+  page?: StorageFileListResponse;
+  files: StorageFileDto[];
+  selected: Set<number>;
+  pending?: ListRequest;
+  failed?: { request: ListRequest; message: string };
+};
+type CleanupResults = {
+  items: (StorageDeleteResult & { file?: StorageFileDto })[];
+  truncated?: boolean;
+};
+
+function nextOffset(page?: StorageFileListResponse) {
+  return page ? page.offset + page.files.length : 0;
+}
+
+function deletionError(error: unknown): StorageDeleteResult {
+  if (error instanceof ApiError) {
+    if (error.code === 409) {
+      const reasons = error.details?.reasons;
+      return {
+        status: "skipped",
+        reasons: Array.isArray(reasons) && reasons.length && reasons.every(reason => typeof reason === "string")
+          ? reasons : ["protected"],
+      };
+    }
+    if (error.code === 404) return { status: "skipped", reasons: ["gone"] };
+    if (error.details?.status === "failed" || (error.code >= 400 && error.code < 500 && error.code !== 408)) {
+      return { status: "failed", error: error.message };
+    }
+  }
+  // A lost response doesn't say whether the server finished the deletion.
+  return { status: "unconfirmed", error: error instanceof Error ? error.message : null };
+}
 
 export default function StoragePage() {
   const chatPath = useChatInputStore(state => state.chatPath);
   const { t } = useTranslation("storage");
-
-  // ---- 列表状态 ----
-  const [files, setFiles] = React.useState<StorageFileDto[]>([]);
-  const [total, setTotal] = React.useState(0);
-  const [totalSizeBytes, setTotalSizeBytes] = React.useState(0);
-  const [overallTotal, setOverallTotal] = React.useState(0);
-  const [overallSizeBytes, setOverallSizeBytes] = React.useState(0);
-  const [filters, setFilters] = React.useState(DEFAULT_FILTERS);
-  const [pendingFilters, setPendingFilters] = React.useState<typeof DEFAULT_FILTERS | null>(DEFAULT_FILTERS);
-  const loading = pendingFilters !== null;
-  const { query, ageFilter } = pendingFilters ?? filters;
-  const [loadingMore, setLoadingMore] = React.useState(false);
-  const [listError, setListError] = React.useState<Error | null>(null);
+  const [list, setList] = React.useState<AttachmentList>({
+    filters: DEFAULT_FILTERS,
+    files: [],
+    selected: new Set(),
+    pending: { filters: DEFAULT_FILTERS, offset: 0, through: PAGE_SIZE },
+  });
+  const { filters, files, page, selected, pending, failed } = list;
   const [queryInput, setQueryInput] = React.useState("");
-  const listAbortRef = React.useRef<AbortController | null>(null);
-
-  // ---- 选择/操作状态 ----
-  const [selected, setSelected] = React.useState<Set<number>>(new Set());
-  const [confirmDelete, setConfirmDelete] = React.useState<StorageFileDto[] | null>(null);
-  const [deleting, setDeleting] = React.useState(false);
+  const request = pending ?? failed?.request;
+  const ageFilter = request?.filters.ageFilter ?? filters.ageFilter;
+  const query = queryInput.trim();
+  const filtered = filters.query !== "" || filters.ageFilter !== "all";
+  const differentFilters = query !== filters.query || ageFilter !== filters.ageFilter;
+  const [confirmDelete, setConfirmDelete] = React.useState<{ files: StorageFileDto[]; scope?: string } | null>(null);
+  const [deleting, setDeleting] = React.useState<{
+    index: number; total: number; file: StorageFileDto; stopping: boolean;
+  } | null>(null);
+  const stopDelete = React.useRef(false);
   const [confirmCleanup, setConfirmCleanup] = React.useState<number | null>(null);
   const [cleaning, setCleaning] = React.useState(false);
   const estimates = useQuery({
@@ -102,408 +131,368 @@ export default function StoragePage() {
   const [cleanupResults, setCleanupResults] = React.useState<CleanupResults | null>(null);
   const [previewTarget, setPreviewTarget] = React.useState<StorageFileDto | null>(null);
 
-  const load = React.useCallback(
-    async (nextFilters: typeof DEFAULT_FILTERS, offset = 0) => {
-      listAbortRef.current?.abort();
-      const abort = new AbortController();
-      listAbortRef.current = abort;
-      const append = offset > 0;
-      setLoadingMore(append);
-      if (!append) {
-        setPendingFilters(nextFilters);
-        setSelected(new Set());
-      }
-      try {
-        const res = await storageApi.list(
-          {
-            offset,
-            limit: PAGE_SIZE,
-            query: nextFilters.query || undefined,
-            olderThanDays: nextFilters.ageFilter === "all" ? undefined : Number(nextFilters.ageFilter),
-          },
-          { signal: abort.signal },
-        );
-        if (abort.signal.aborted) return;
-        setListError(null);
-        setFilters(nextFilters);
-        setFiles((prev) => (append ? [...prev, ...res.files] : res.files));
-        setTotal(res.total);
-        setTotalSizeBytes(res.totalSizeBytes);
-        setOverallTotal(res.overallTotal);
-        setOverallSizeBytes(res.overallSizeBytes);
-      } catch (error) {
-        if (abort.signal.aborted) return;
-        // 401 已由全局 web-auth-gate 弹登录框；这里展示一般错误
-        setListError(error instanceof Error ? error : new Error());
-        setFilters(nextFilters);
-        if (!append) setFiles([]);
-      } finally {
-        if (!abort.signal.aborted) {
-          setPendingFilters(null);
-          setLoadingMore(false);
-        }
-      }
-    },
-    [],
-  );
+  React.useEffect(() => () => { stopDelete.current = true; }, []);
 
   React.useEffect(() => {
-    void load(DEFAULT_FILTERS);
-    return () => listAbortRef.current?.abort();
-  }, [load]);
-
-  const hasMore = files.length < total;
-
-  // ---- 选择（只允许未保护项）----
-  const selectable = files.filter((f) => !isProtectedFile(f));
-  const allSelectableChecked =
-    selectable.length > 0 && selectable.every((f) => selected.has(f.id));
-  const someChecked = files.some((f) => selected.has(f.id));
-
-  const toggleFile = (file: StorageFileDto, checked: CheckedState) => {
-    if (isProtectedFile(file)) return;
-    setSelected((prev) => {
-      const next = new Set(prev);
-      if (checked === true) {
-        next.add(file.id);
-      } else {
-        next.delete(file.id);
-      }
-      return next;
-    });
-  };
-
-  const toggleAll = (checked: CheckedState) => {
-    setSelected((prev) => {
-      const next = new Set(prev);
-      if (checked === true) {
-        selectable.forEach((f) => next.add(f.id));
-      } else {
-        files.forEach((f) => next.delete(f.id));
-      }
-      return next;
-    });
-  };
-
-  // ---- 删除 ----
-  const finishCleanup = (result: CleanupResults | null) => {
-    setCleanupResults(result);
-    // A cancelled refresh must never expose the pre-deletion list again.
-    setFiles([]);
-    setTotal(0);
-    setOverallTotal(0);
-    void load(filters);
-  };
-
-  const runDelete = async (targets: StorageFileDto[]) => {
-    setDeleting(true);
-    const results: StorageDeleteResult[] = [];
-    for (const target of targets) {
+    if (!pending) return;
+    const controller = new AbortController();
+    const { offset, through, filters: next } = pending;
+    const fetchPages = async () => {
+      const incoming: StorageFileDto[] = [];
+      let cursor = offset;
       try {
-        results.push(await storageApi.delete(target.id, { retry: 0 }));
-      } catch (error) {
-        // 409 受保护（竞态变化）/ 404 已消失 / 500 盘删失败
-        if (error instanceof ApiError && error.code === 409) {
-          const reasons = error.details?.reasons;
-          results.push({
-            status: "skipped",
-            id: target.id,
-            reasons: Array.isArray(reasons) && reasons.length && reasons.every(reason => typeof reason === "string")
-              ? reasons : ["protected"],
-          });
-        } else if (error instanceof ApiError && error.code === 404) {
-          results.push({ status: "skipped", id: target.id, reasons: ["gone"], error: "not_found" });
-        } else {
-          results.push({
-            status: "failed",
-            id: target.id,
-            error: error instanceof Error ? error.message : "unknown",
-          });
-        }
-      }
-    }
-    setDeleting(false);
-    setConfirmDelete(null);
-    finishCleanup({ items: results });
-  };
+        let result: StorageFileListResponse;
+        do {
+          result = await storageApi.list({
+            offset: cursor,
+            limit: PAGE_SIZE,
+            query: next.query || undefined,
+            olderThanDays: next.ageFilter === "all" ? undefined : Number(next.ageFilter),
+          }, { signal: controller.signal });
+          if (controller.signal.aborted) return;
+          incoming.push(...result.files);
+          cursor = nextOffset(result);
+        } while (result.hasMore && result.files.length && cursor < through);
 
-  const runCleanup = async (days: number) => {
+        setList(current => {
+          if (current.pending !== pending) return current;
+          const rows = new Map<number, StorageFileDto>();
+          if (offset) current.files.forEach(file => rows.set(file.id, file));
+          incoming.forEach(file => rows.set(file.id, file));
+          const files = Array.from(rows.values());
+          const selected = new Set<number>();
+          if (next.query === current.filters.query && next.ageFilter === current.filters.ageFilter) {
+            for (const file of files) {
+              if (current.selected.has(file.id) && !isProtectedFile(file)) selected.add(file.id);
+            }
+          }
+          return { filters: next, files, selected, page: result };
+        });
+      } catch (error) {
+        if (controller.signal.aborted) return;
+        const message = error instanceof Error ? error.message : "";
+        setList(current => current.pending === pending
+          ? { ...current, pending: undefined, failed: { request: pending, message } }
+          : current);
+      }
+    };
+    void fetchPages();
+    return () => controller.abort();
+  }, [pending]);
+
+  function load(request: ListRequest) {
+    setList(current => ({ ...current, pending: request, failed: undefined }));
+  }
+
+  function apply(next: Filters, recheckId?: number) {
+    const same = next.query === filters.query && next.ageFilter === filters.ageFilter;
+    load({ filters: next, offset: 0, through: same ? Math.max(nextOffset(page), files.length) : PAGE_SIZE, recheckId });
+  }
+
+  function cancelLoad() {
+    if (pending?.filters.query === query) setQueryInput(filters.query);
+    setList(current => ({ ...current, pending: undefined }));
+  }
+
+  const selectable = files.filter(file => !isProtectedFile(file));
+  const checked = selectable.filter(file => selected.has(file.id));
+  const allChecked = selectable.length > 0 && checked.length === selectable.length;
+
+  function select(ids: number[], checked: boolean) {
+    setList(current => {
+      const selected = new Set(current.selected);
+      for (const id of ids) {
+        if (checked) selected.add(id);
+        else selected.delete(id);
+      }
+      return { ...current, selected };
+    });
+  }
+
+  // Keep the latest search and loaded depth even if they changed while the batch was running.
+  function finishCleanup(result: CleanupResults | null) {
+    setCleanupResults(result);
+    setList(current => {
+      const pending = {
+        filters: current.pending?.filters ?? current.filters,
+        offset: 0,
+        through: Math.max(nextOffset(current.page), current.pending?.through ?? 0),
+      };
+      if (!result) return { filters: current.filters, files: [], selected: current.selected, pending };
+      const outcomes = new Map(result.items.map(item => [item.id, item]));
+      const selected = new Set(current.selected);
+      const files = current.files.flatMap(file => {
+        const item = outcomes.get(file.id);
+        if (!item || (item.status !== "deleted" && item.status !== "skipped")) return [file];
+        selected.delete(file.id);
+        if (item.status === "deleted" || item.reasons?.includes("gone")) return [];
+        return [{ ...file, protected: true, protectionReasons: item.reasons ?? [] }];
+      });
+      return { filters: current.filters, files, selected, pending };
+    });
+  }
+
+  async function runDelete(targets: StorageFileDto[]) {
+    setConfirmDelete(null);
+    stopDelete.current = false;
+    const items: CleanupResults["items"] = [];
+    for (const file of targets) {
+      if (stopDelete.current) break;
+      setDeleting({ index: items.length + 1, total: targets.length, file, stopping: false });
+      let outcome: StorageDeleteResult;
+      try {
+        outcome = await storageApi.delete(file.id, { retry: 0 });
+      } catch (error) {
+        outcome = deletionError(error);
+      }
+      items.push({ ...outcome, id: file.id, file });
+    }
+    for (const file of targets.slice(items.length)) {
+      items.push({ id: file.id, file, status: "pending" });
+    }
+    setDeleting(null);
+    finishCleanup({ items });
+  }
+
+  async function runCleanup(days: number) {
     setCleaning(true);
     try {
-      finishCleanup(await storageApi.cleanup({ olderThanDays: days }, { retry: 0 }));
+      const result = await storageApi.cleanup({ olderThanDays: days }, { retry: 0 });
+      const byId = new Map(files.map(file => [file.id, file]));
+      finishCleanup({ ...result, items: result.items.map(item => ({
+        ...item, file: item.id == null ? undefined : byId.get(item.id),
+      })) });
     } catch (error) {
-      // A lost response can mean a partially completed cleanup.
       finishCleanup(null);
       reportSettingsError(error, t("cleanup.failed"));
     } finally {
       setCleaning(false);
       setConfirmCleanup(null);
     }
-  };
+  }
 
   const reasonLabel = (reason: string) => t(`reason.${reason}`, { defaultValue: reason });
   const resultItems = cleanupResults?.items ?? [];
-  const summary = summarizeCleanupItems(resultItems);
-  const resultDetails = resultItems.filter(item => item.status !== "deleted" || item.error || item.alreadyMissing);
+  const pendingCount = resultItems.filter(item => item.status === "pending").length;
+  const unconfirmed = resultItems.filter(item => item.status === "unconfirmed").length;
+  const summary = summarizeCleanupItems(resultItems.filter(item =>
+    item.status !== "pending" && item.status !== "unconfirmed"));
+  const resultDetails = resultItems.filter(item =>
+    item.file || item.status !== "deleted" || item.error || item.alreadyMissing);
+  const scope = [
+    filters.query || t("filter.all_names"),
+    filters.ageFilter === "all" ? t("filter.age_all") : t("filter.age_days", { days: filters.ageFilter }),
+  ].join(" · ");
 
-  // ---- 渲染 ----
+  const loadStatus = pending ? (
+    <div role="status" className="flex items-center justify-center gap-2 text-sm text-muted-foreground">
+      <Spinner className="size-4" />
+      {t("list.loading")}
+      <Button variant="ghost" size="sm" onClick={cancelLoad}>
+        <X className="size-4" />
+        {t("list.cancel")}
+      </Button>
+    </div>
+  ) : failed ? (
+    <div role="alert" className="flex flex-wrap items-center justify-center gap-2 text-sm">
+      <span className="text-destructive wrap-anywhere">{failed.message || t("list.load_failed")}</span>
+      <Button variant="outline" size="sm" onClick={() => load(failed.request)}>
+        {t("list.retry")}
+      </Button>
+    </div>
+  ) : null;
+
   return (
     <div className="rk-management flex min-h-svh flex-col">
       <header className="rk-tool-bar sticky top-0 z-20">
-        <div className="mx-auto flex w-full max-w-[1440px] items-center gap-3 px-4 py-2">
+        <div className="mx-auto flex h-12 w-full max-w-[1440px] items-center gap-3 px-4">
           <Button variant="ghost" size="sm" asChild>
             <Link to={chatPath}>
               <ArrowLeft className="size-4" />
               {t("nav.back_to_chat")}
             </Link>
           </Button>
-          <h1 className="text-sm font-semibold">{t("nav.title")}</h1>
+          <h1 className="min-w-0 flex-1 text-sm font-semibold">{t("nav.title")}</h1>
+          <Button variant="ghost" size="icon-sm" title={t("list.refresh")} aria-label={t("list.refresh")}
+            onClick={() => apply({ query, ageFilter })}>
+            <RefreshCw className={pending ? "size-4 animate-spin" : "size-4"} />
+          </Button>
         </div>
       </header>
 
-      <main className="mx-auto w-full max-w-[1440px] flex-1 px-4 py-4">
-        <div className="space-y-4">
-          <SettingsPageHeader
-            title={t("page.title")}
-            description={t("page.description")}
-            actions={
-              <div className="flex items-center gap-2">
-                {overallTotal > 0 && !listError && (
-                  <Button variant="outline" size="sm" disabled={loading || cleaning}
-                    onClick={() => setConfirmCleanup(ageFilter === "all" ? 7 : Number(ageFilter))}>
-                    <BrushCleaning className="size-4" />
-                    {t("cleanup.title")}
-                  </Button>
-                )}
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  disabled={loading}
-                  onClick={() => void load(filters)}
-                >
-                  {loading ? (
-                    <Loader2 className="size-4 animate-spin" />
-                  ) : (
-                    <RefreshCw className="size-4" />
-                  )}
-                  {t("list.refresh")}
-                </Button>
-              </div>
-            }
-          />
-
-          {overallTotal > 0 && (<>
-          {/* 保护语义说明 + 24h 离线草稿限制（如实告知，不承诺永存） */}
-          <div className="max-w-prose text-xs leading-5 text-muted-foreground sm:max-w-none">
-            <p>{t("page.notice_protected")}</p>
-            <p>{t("page.notice_draft_window")}</p>
-          </div>
-
-          {/* 总量条 */}
-          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-sm text-muted-foreground">
-            <span>
-              {t("list.total", {
-                count: overallTotal,
-                size: formatBytes(overallSizeBytes),
-              })}
-            </span>
-            {!loading && !listError && (query || ageFilter !== "all") && (
-              <span>
-                {t("list.filtered", {
-                  count: total,
-                  size: formatBytes(totalSizeBytes),
-                })}
-              </span>
+      <main className="mx-auto w-full max-w-[1440px] flex-1 space-y-3 px-3 py-3 sm:px-4">
+        {page && (
+          <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
+            <div className="flex flex-wrap gap-x-4 gap-y-1 text-sm text-muted-foreground tabular-nums">
+              <span>{t("list.total", { count: page.overallTotal, size: formatBytes(page.overallSizeBytes) })}</span>
+              {filtered && <span>{t("list.filtered", { count: page.total, size: formatBytes(page.totalSizeBytes) })}</span>}
+            </div>
+            {page.overallTotal > 0 && (
+              <Button variant="outline" size="sm" disabled={cleaning || !!deleting}
+                onClick={() => setConfirmCleanup(ageFilter === "all" ? 7 : Number(ageFilter))}>
+                <BrushCleaning className="size-4" />
+                {t(filtered || differentFilters ? "cleanup.all" : "cleanup.title")}
+              </Button>
             )}
           </div>
-
-          {/* 过滤条 */}
-          <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
-            <div className="relative flex-1">
-              <Search className="absolute top-1/2 left-3 size-4 -translate-y-1/2 text-muted-foreground" />
-              <Input
-                value={queryInput}
-                onChange={(e) => setQueryInput(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" && !e.nativeEvent.isComposing) void load({ query: queryInput, ageFilter });
-                }}
-                placeholder={t("list.search_placeholder")}
-                className="pl-9"
-              />
-            </div>
-            <div className="flex items-center gap-2">
-              <Select value={ageFilter} onValueChange={next => void load({ query, ageFilter: next })}>
-                <SelectTrigger className="w-[150px]">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="all">{t("filter.age_all")}</SelectItem>
-                  {CLEANUP_DAYS.map((d) => (
-                    <SelectItem key={d} value={String(d)}>
-                      {t("filter.age_days", { days: d })}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-              <Button
-                type="button"
-                variant="secondary"
-                disabled={loading}
-                onClick={() => void load({ query: queryInput, ageFilter })}
-              >
-                {t("list.apply")}
+        )}
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="relative min-w-0 flex-[1_1_18rem]">
+            <Search className="absolute top-1/2 left-3 size-4 -translate-y-1/2 text-muted-foreground" />
+            <Input
+              value={queryInput}
+              onChange={e => setQueryInput(e.target.value)}
+              onKeyDown={e => {
+                if (e.key === "Enter" && !e.nativeEvent.isComposing) apply({ query, ageFilter });
+              }}
+              placeholder={t("list.search_placeholder")}
+              aria-label={t("list.search_placeholder")}
+              className="px-9"
+            />
+            {(queryInput || filtered || ageFilter !== "all") && (
+              <Button variant="ghost" size="icon-sm" className="absolute top-1/2 right-0.5 -translate-y-1/2"
+                aria-label={t("list.reset")} title={t("list.reset")} onClick={() => {
+                  setQueryInput("");
+                  apply(DEFAULT_FILTERS);
+                }}>
+                <X />
               </Button>
-              {(loading || loadingMore) && (
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  onClick={() => {
-                    listAbortRef.current?.abort();
-                    if (pendingFilters && queryInput === pendingFilters.query) setQueryInput(filters.query);
-                    setPendingFilters(null);
-                    setLoadingMore(false);
-                  }}
-                >
-                  <X className="size-4" />
-                  {t("list.cancel")}
-                </Button>
-              )}
-            </div>
+            )}
           </div>
+          <div className="flex flex-[1_0_auto] items-center gap-2 sm:grow-0">
+            <Select value={ageFilter} onValueChange={next => apply({ query, ageFilter: next })}>
+              <SelectTrigger className="min-w-0 flex-1 sm:w-auto" aria-label={t("filter.label")}>
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="all">{t("filter.age_all")}</SelectItem>
+                {CLEANUP_DAYS.map(days => (
+                  <SelectItem key={days} value={String(days)}>{t("filter.age_days", { days })}</SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+            <Button variant="secondary" onClick={() => apply({ query, ageFilter })}>{t("list.apply")}</Button>
+          </div>
+        </div>
+        {differentFilters && (page || files.length > 0) && (
+          <p className="text-sm text-muted-foreground wrap-anywhere" role="status">{t("list.showing", { scope })}</p>
+        )}
+        {!request?.offset && loadStatus}
+        {!page && !pending && !failed && (
+          <Button variant="outline" size="sm" onClick={() => apply({ query, ageFilter })}>
+            <RefreshCw />{t("list.refresh")}
+          </Button>
+        )}
 
-          </>)}
-
-          {/* 批量条 */}
-          {!listError && selected.size > 0 && (
-            <div className="flex items-center justify-between rounded-lg border bg-accent/40 px-3 py-2">
-              <span className="text-sm">{t("list.selected", { count: selected.size })}</span>
-              <div className="flex items-center gap-2">
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  onClick={() => setSelected(new Set())}
-                >
+        {(files.length > 0 || deleting) && (
+          <div className="sticky top-12 z-10 flex flex-wrap items-center gap-x-3 gap-y-1 border-b bg-background px-2 py-1.5 text-sm">
+            {files.length > 0 && (
+              <label className="flex min-h-8 cursor-pointer items-center gap-2">
+                <Checkbox
+                  checked={allChecked ? true : checked.length > 0 ? "indeterminate" : false}
+                  onCheckedChange={value => select(selectable.map(file => file.id), value === true)}
+                  disabled={!selectable.length}
+                  aria-label={t("list.select_all")}
+                />
+                {t("list.select_all")}
+              </label>
+            )}
+            {deleting ? (
+              <div className="ml-auto flex min-w-0 flex-1 basis-64 items-center gap-2" role="status">
+                <span className="shrink-0 tabular-nums">{t("delete.progress", { index: deleting.index, total: deleting.total })}</span>
+                <span className="min-w-0 flex-1 truncate">{deleting.file.displayName}</span>
+                <Button variant="outline" size="sm" onClick={() => {
+                  stopDelete.current = true;
+                  setDeleting({ ...deleting, stopping: true });
+                }}>
+                  {t(deleting.stopping ? "delete.stopping" : "delete.stop")}
+                </Button>
+              </div>
+            ) : checked.length > 0 && (
+              <div className="ml-auto flex flex-wrap items-center gap-2">
+                <span className="tabular-nums">{t("list.selected", { count: checked.length })}</span>
+                <Button variant="ghost" size="sm" onClick={() => select(Array.from(selected), false)}>
                   {t("list.clear_selection")}
                 </Button>
-                <Button
-                  type="button"
-                  variant="destructive"
-                  size="sm"
-                  disabled={deleting}
-                  onClick={() => setConfirmDelete(selectable.filter((f) => selected.has(f.id)))}
-                >
+                <Button variant="destructive" size="sm" onClick={() =>
+                  setConfirmDelete({ files: checked, scope: filtered || differentFilters ? scope : undefined })}>
                   <Trash2 className="size-4" />
                   {t("list.delete_selected")}
                 </Button>
               </div>
-            </div>
-          )}
+            )}
+          </div>
+        )}
 
-          {/* 列表 */}
-          {loading ? (
-            <div className="flex items-center justify-center py-16">
-              <Spinner className="size-6" />
+        {files.length > 0 ? (
+          <div className="rk-group @container">
+            <div className={`hidden text-xs text-muted-foreground @min-[62rem]:grid ${ROW_LAYOUT}`}>
+              <span className="col-start-3">{t("col.name")}</span>
+              <span>{t("col.type")}</span>
+              <span className="text-right">{t("col.size")}</span>
+              <span>{t("col.time")}</span>
+              <span>{t("col.protection")}</span>
             </div>
-          ) : listError ? (
-            <div className="rounded-xl border border-destructive/40 bg-destructive/5 px-4 py-10 text-center">
-              <p className="text-sm text-destructive">{listError.message || t("list.load_failed")}</p>
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                className="mt-3"
-                onClick={() => void load(filters)}
-              >
-                {t("list.retry")}
-              </Button>
-            </div>
-          ) : files.length === 0 ? (
-            <div className="rounded-xl border border-dashed px-4 py-16 text-center">
-              <FileIcon className="mx-auto mb-3 size-8 text-muted-foreground" />
-              <p className="text-sm text-muted-foreground">{t(overallTotal > 0 ? "list.no_matches" : "list.empty")}</p>
-            </div>
-          ) : (
-            <div className="rk-group overflow-hidden">
-              {/* 表头（sm+） */}
-              <div className="hidden items-center gap-3 border-b bg-muted/40 px-3 py-2 text-xs text-muted-foreground sm:flex">
-                <Checkbox
-                  checked={
-                    allSelectableChecked ? true : someChecked ? "indeterminate" : false
-                  }
-                  onCheckedChange={toggleAll}
-                  disabled={selectable.length === 0}
-                  aria-label={t("list.select_all")}
-                />
-                <span className="w-10" />
-                <span className="flex-1">{t("col.name")}</span>
-                <span className="w-28">{t("col.type")}</span>
-                <span className="w-20 text-right">{t("col.size")}</span>
-                <span className="w-28">{t("col.time")}</span>
-                <span className="w-44">{t("col.protection")}</span>
-                <span className="w-20" />
-              </div>
-
-              <div className="divide-y">
-                {files.map((file) => (
-                  <FileRow
-                    key={file.id}
-                    file={file}
-                    checked={selected.has(file.id)}
-                    disabled={isProtectedFile(file)}
-                    reasonLabel={reasonLabel}
-                    onToggle={(checked) => toggleFile(file, checked)}
-                    onPreview={isPreviewable(file.mimeType) ? () => setPreviewTarget(file) : null}
-                    downloadHref={storageDownloadUrl(file.id)}
-                    previewSrc={storagePreviewUrl(file.id)}
-                    downloadLabel={t("action.download")}
-                    previewLabel={t("action.preview")}
-                  />
-                ))}
-              </div>
-            </div>
-          )}
-
-          {/* 分页 */}
-          {hasMore && !loading && !listError && (
-            <div className="flex items-center justify-center gap-3">
-              <Button
-                type="button"
-                variant="outline"
-                disabled={loadingMore}
-                onClick={() => void load(filters, files.length)}
-              >
-                {loadingMore && <Loader2 className="size-4 animate-spin" />}
-                {t("list.load_more", { loaded: files.length, total })}
-              </Button>
-            </div>
-          )}
-
-        </div>
+            {files.map(file => (
+              <FileRow key={file.id} file={file} checked={selected.has(file.id)}
+                onToggle={value => select([file.id], value)}
+                onPreview={() => setPreviewTarget(file)}
+                rechecking={pending?.recheckId === file.id}
+                recheckError={failed?.request.recheckId === file.id ? failed.message || t("list.load_failed") : undefined}
+                onRecheck={() => pending?.recheckId === file.id ? cancelLoad() : apply(filters, file.id)}
+              />
+            ))}
+          </div>
+        ) : page && !pending && !failed && (
+          <div className="px-4 py-12 text-center">
+            <FileIcon className="mx-auto mb-3 size-8 text-muted-foreground" />
+            <p className="text-sm text-muted-foreground">{t(page.overallTotal > 0 ? "list.no_matches" : "list.empty")}</p>
+          </div>
+        )}
+        {!!request?.offset && loadStatus}
+        {page?.hasMore && !pending && !failed?.request.offset && (
+          <div className="flex items-center justify-center">
+            <Button variant="outline" onClick={() => {
+              const offset = nextOffset(page);
+              load({ filters, offset, through: offset + PAGE_SIZE });
+            }}>
+              {t("list.load_more", { loaded: files.length, total: page.total })}
+            </Button>
+          </div>
+        )}
       </main>
 
-      {/* 删除确认 */}
-      <Dialog open={confirmDelete != null} onOpenChange={(o) => !o && !deleting && setConfirmDelete(null)}>
-        <DialogContent>
+      <Dialog open={confirmDelete != null} onOpenChange={open => { if (!open) setConfirmDelete(null); }}>
+        <DialogContent className="max-h-[90dvh] overflow-y-auto">
           <DialogHeader>
             <DialogTitle>{t("delete.title")}</DialogTitle>
             <DialogDescription>
-              {t("delete.description", { count: confirmDelete?.length ?? 0 })}
+              {t("delete.description", {
+                count: confirmDelete?.files.length ?? 0,
+                size: formatBytes(confirmDelete?.files.reduce((size, file) => size + (file.existsOnDisk ? file.sizeBytes : 0), 0) ?? 0),
+              })}
             </DialogDescription>
           </DialogHeader>
-          <p className="text-xs text-muted-foreground">{t("delete.warning")}</p>
+          {confirmDelete?.scope && (
+            <p className="text-xs text-muted-foreground wrap-anywhere">{t("delete.selected_from", { scope: confirmDelete.scope })}</p>
+          )}
+          <ul className="max-h-[35dvh] min-w-0 divide-y overflow-y-auto text-sm">
+            {confirmDelete?.files.map(file => (
+              <li key={file.id} className="flex items-baseline justify-between gap-3 py-1">
+                <span className="wrap-anywhere">{file.displayName}</span>
+                <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
+                  {file.existsOnDisk ? formatBytes(file.sizeBytes) : t("reason.orphaned_row")}
+                </span>
+              </li>
+            ))}
+          </ul>
+          <div className="space-y-1 text-xs text-muted-foreground">
+            <p>{t("delete.warning")}</p>
+            <p>{t("page.notice_draft_window")}</p>
+          </div>
           <DialogFooter>
-            <Button variant="outline" onClick={() => setConfirmDelete(null)} disabled={deleting}>
-              {t("common.cancel")}
-            </Button>
-            <Button
-              variant="destructive"
-              disabled={deleting}
-              onClick={() => confirmDelete && void runDelete(confirmDelete)}
-            >
-              {deleting ? <Loader2 className="size-4 animate-spin" /> : null}
+            <Button variant="outline" onClick={() => setConfirmDelete(null)}>{t("common.cancel")}</Button>
+            <Button variant="destructive" onClick={() => confirmDelete && void runDelete(confirmDelete.files)}>
               {t("common.confirm_delete")}
             </Button>
           </DialogFooter>
@@ -512,11 +501,15 @@ export default function StoragePage() {
 
       {/* 清理确认 */}
       <Dialog open={confirmCleanup != null} onOpenChange={open => { if (!open && !cleaning) setConfirmCleanup(null); }}>
-        <DialogContent>
+        <DialogContent className="max-h-[90dvh] overflow-y-auto">
           <DialogHeader>
             <DialogTitle>{t("cleanup.title")}</DialogTitle>
             <DialogDescription>{t("cleanup.description")}</DialogDescription>
           </DialogHeader>
+          <div className="space-y-1 text-xs text-muted-foreground">
+            <p>{t("page.notice_protected")}</p>
+            <p>{t("page.notice_draft_window")}</p>
+          </div>
           {estimates.isFetching ? <Spinner className="mx-auto size-5" /> : estimates.isError ? (
             <div className="flex items-center justify-between gap-2 text-sm text-destructive">
               {t("cleanup.estimate_failed")}
@@ -562,7 +555,7 @@ export default function StoragePage() {
 
       {/* 逐项结果反馈 */}
       <Dialog open={cleanupResults != null} onOpenChange={(o) => !o && setCleanupResults(null)}>
-        <DialogContent className="max-h-[80vh] overflow-hidden">
+        <DialogContent className="max-h-[90dvh] overflow-y-auto">
           <DialogHeader>
             <DialogTitle>{t("result.title")}</DialogTitle>
             <DialogDescription>
@@ -574,21 +567,27 @@ export default function StoragePage() {
               })}
             </DialogDescription>
           </DialogHeader>
+          {unconfirmed > 0 && (
+            <p role="status" className="text-sm">{t("result.unconfirmed", { count: unconfirmed })}</p>
+          )}
+          {pendingCount > 0 && (
+            <p role="status" className="text-sm">{t("result.pending", { count: pendingCount })}</p>
+          )}
           {cleanupResults?.truncated && (
             <p role="status" className="text-sm">{t("cleanup.truncated", { count: cleanupResults.items.length })}</p>
           )}
           {resultDetails.length > 0 ? (
-            <div className="max-h-72 overflow-y-auto rounded-lg border">
+            <div className="max-h-[48dvh] min-w-0 overflow-y-auto">
               {resultDetails.map((r, i) => (
                 <div
                   key={r.id ?? i}
-                  className="flex items-start gap-2 border-b px-3 py-2 text-xs last:border-b-0"
+                  className="flex flex-wrap items-start gap-2 border-b py-2 text-sm last:border-b-0"
                 >
                   <Badge variant={r.status === "failed" || r.error ? "destructive" : "secondary"}>
                     {t(`result.status.${r.status}`, { defaultValue: r.status })}
                   </Badge>
-                  <div className="min-w-0 flex-1">
-                    <p className="font-mono">#{r.id ?? "?"}</p>
+                  <div className="min-w-0 flex-[1_1_9rem] wrap-anywhere">
+                    <p>{r.file ? <>{r.file.displayName} <span className="text-xs text-muted-foreground tabular-nums">{formatBytes(r.file.sizeBytes)}</span></> : `#${r.id ?? "?"}`}</p>
                     {(r.reasons ?? []).length > 0 && (
                       <p className="text-muted-foreground">
                         {(r.reasons ?? []).map(reasonLabel).join(" · ")}
@@ -615,7 +614,7 @@ export default function StoragePage() {
       <Dialog open={previewTarget != null} onOpenChange={(o) => !o && setPreviewTarget(null)}>
         <DialogContent className="max-w-3xl">
           <DialogHeader>
-            <DialogTitle className="truncate">{previewTarget?.displayName}</DialogTitle>
+            <DialogTitle className="pr-5 wrap-anywhere">{previewTarget?.displayName}</DialogTitle>
             <DialogDescription>
               {previewTarget &&
                 `${previewTarget.mimeType} · ${formatBytes(previewTarget.sizeBytes)}`}
@@ -643,113 +642,90 @@ export default function StoragePage() {
   );
 }
 
+const ROW_LAYOUT = "items-center gap-x-3 px-2 py-2 @min-[62rem]:grid-cols-[1rem_2.5rem_minmax(0,1fr)_8rem_5rem_10rem_11rem_5.5rem]";
+
 function FileRow({
-  file,
-  checked,
-  disabled,
-  reasonLabel,
-  onToggle,
-  onPreview,
-  downloadHref,
-  previewSrc,
-  downloadLabel,
-  previewLabel,
+  file, checked, onToggle, onPreview, onRecheck, rechecking, recheckError,
 }: {
   file: StorageFileDto;
   checked: boolean;
-  disabled: boolean;
-  reasonLabel: (r: string) => string;
-  onToggle: (checked: CheckedState) => void;
-  onPreview: (() => void) | null;
-  downloadHref: string;
-  previewSrc: string;
-  downloadLabel: string;
-  previewLabel: string;
+  onToggle: (checked: boolean) => void;
+  onPreview: () => void;
+  onRecheck: () => void;
+  rechecking: boolean;
+  recheckError?: string;
 }) {
+  const { t, i18n } = useTranslation("storage");
+  const protectedFile = isProtectedFile(file);
+  const reasons = file.protectionReasons.length ? file.protectionReasons : protectedFile ? ["protected"] : [];
   return (
-    <div className="flex items-center gap-3 px-3 py-2.5">
+    <div className={`grid grid-cols-[1rem_minmax(0,1fr)_auto] gap-y-1 @min-[28rem]:grid-cols-[1rem_2.5rem_minmax(0,1fr)_auto] ${ROW_LAYOUT}`}>
       <Checkbox
         checked={checked}
-        onCheckedChange={onToggle}
-        disabled={disabled}
+        onCheckedChange={value => onToggle(value === true)}
+        disabled={protectedFile}
         aria-label={file.displayName}
       />
-
-      {/* 缩略/图标 */}
-      <div className="flex size-10 shrink-0 items-center justify-center overflow-hidden rounded-lg bg-muted">
+      <div className="hidden size-10 items-center justify-center overflow-hidden rounded-md bg-muted @min-[28rem]:flex">
         {file.mimeType.startsWith("image/") && file.existsOnDisk ? (
-          <img src={previewSrc} alt="" className="size-full object-cover" loading="lazy" />
+          <img src={storagePreviewUrl(file.id)} alt="" className="size-full object-cover" loading="lazy" />
         ) : file.mimeType.startsWith("image/") ? (
           <ImageIcon className="size-4 text-muted-foreground" />
         ) : (
           <FileIcon className="size-4 text-muted-foreground" />
         )}
       </div>
+      <p className="min-w-0 text-sm font-medium wrap-anywhere">{file.displayName}</p>
 
-      {/* 名称 + 移动端信息（含保护原因，小屏不丢） */}
-      <div className="min-w-0 flex-1">
-        <p className="truncate text-sm font-medium">{file.displayName}</p>
-        <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-muted-foreground sm:hidden">
-          <span>{file.mimeType}</span>
-          <span>{formatBytes(file.sizeBytes)}</span>
-          <span>{formatEpochMillis(file.createdAt)}</span>
-        </div>
-        {file.protectionReasons.length > 0 && (
-          <div className="mt-0.5 flex flex-wrap gap-1 sm:hidden">
-            {file.protectionReasons.map((r) => (
-              <Badge key={r} variant={r === "check_failed" ? "destructive" : "secondary"} className="gap-0.5">
-                <Lock className="size-3" />
-                {reasonLabel(r)}
-              </Badge>
-            ))}
-          </div>
-        )}
+      <div className="col-span-2 col-start-2 row-start-2 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-muted-foreground @min-[28rem]:col-start-3 @min-[62rem]:contents">
+        <span className="wrap-anywhere">{file.mimeType}</span>
+        <span className="text-right tabular-nums">{formatBytes(file.sizeBytes)}</span>
+        <span className="tabular-nums">{formatEpochMillis(file.createdAt, i18n.language)}</span>
       </div>
 
-      {/* 桌面列 */}
-      <span className="hidden w-28 truncate text-xs text-muted-foreground sm:block">
-        {file.mimeType}
-      </span>
-      <span className="hidden w-20 text-right text-xs sm:block">
-        {formatBytes(file.sizeBytes)}
-      </span>
-      <span className="hidden w-28 text-xs text-muted-foreground sm:block">
-        {formatEpochMillis(file.createdAt)}
-      </span>
-
-      {/* 保护原因 */}
-      <div className="hidden w-44 flex-wrap gap-1 sm:flex">
-        {file.protectionReasons.length > 0 ? (
-          file.protectionReasons.map((r) => (
-            <Badge
-              key={r}
-              variant={r === "check_failed" ? "destructive" : "secondary"}
-              className="gap-0.5"
-            >
-              <Lock className="size-3" />
-              {reasonLabel(r)}
+      <div className="col-span-2 col-start-2 flex min-w-0 flex-wrap items-center gap-1 text-xs @min-[28rem]:col-start-3 @min-[62rem]:col-auto">
+        {!file.existsOnDisk && <span className="text-muted-foreground">{t("reason.orphaned_row")}</span>}
+        {recheckError && <span className="text-destructive wrap-anywhere">{recheckError}</span>}
+        {reasons.map(reason => {
+          const badge = (
+            <Badge variant={reason === "check_failed" ? "destructive" : "secondary"}
+              className="max-w-full gap-1 rounded-sm whitespace-normal wrap-anywhere">
+              <Lock className="size-3 shrink-0" />
+              {t(`reason.${reason}`, { defaultValue: reason })}
             </Badge>
-          ))
-        ) : !file.existsOnDisk ? (
-          <Badge variant="outline">{reasonLabel("orphaned_row")}</Badge>
-        ) : (
-          <span className="text-xs text-muted-foreground">{reasonLabel("none")}</span>
+          );
+          return reason === "leased" ? (
+            <details key={reason}>
+              <summary className="cursor-pointer">{badge}</summary>
+              <p className="mt-1 text-muted-foreground">{t("page.notice_draft_window")}</p>
+            </details>
+          ) : <React.Fragment key={reason}>{badge}</React.Fragment>;
+        })}
+        {!protectedFile && file.existsOnDisk && (
+          <span className="hidden text-muted-foreground @min-[62rem]:inline">{t("reason.none")}</span>
         )}
       </div>
-
-      {/* 操作 */}
-      <div className="flex w-20 shrink-0 items-center justify-end gap-0.5">
-        {onPreview && (
-          <Button type="button" variant="ghost" size="icon" className="size-7" onClick={onPreview}>
-            <Eye className="size-4" />
-            <span className="sr-only">{previewLabel}</span>
+      <div className="col-start-3 row-start-1 flex items-center justify-end @min-[28rem]:col-start-4 @min-[62rem]:col-start-8">
+        {file.existsOnDisk ? (
+          <>
+            {isPreviewable(file.mimeType) && (
+              <Button variant="ghost" size="icon-sm" aria-label={t("action.preview")} title={t("action.preview")} onClick={onPreview}>
+                <Eye className="size-4" />
+              </Button>
+            )}
+            <Button variant="ghost" size="icon-sm" asChild>
+              <a href={storageDownloadUrl(file.id)} download={file.displayName}
+                aria-label={t("action.download")} title={t("action.download")}>
+                <Download className="size-4" />
+              </a>
+            </Button>
+          </>
+        ) : (
+          <Button variant="ghost" size="sm" className="px-1" onClick={onRecheck}>
+            {rechecking ? <Spinner className="size-4" /> : <RefreshCw className="size-4" />}
+            {t(rechecking ? "list.cancel" : "action.recheck")}
           </Button>
         )}
-        <Button type="button" variant="ghost" size="icon" className="size-7" asChild>
-          <a href={downloadHref} download={file.displayName} aria-label={downloadLabel}>
-            <Download className="size-4" />
-          </a>
-        </Button>
       </div>
     </div>
   );

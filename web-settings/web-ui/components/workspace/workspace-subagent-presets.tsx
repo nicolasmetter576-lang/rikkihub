@@ -97,14 +97,14 @@ function PromptEditor({ draft, onChange }: {
       <p className="text-xs text-muted-foreground">{t("presets.sections_hint")}</p>
       {sections.map((part, i) => <div key={i} className="space-y-2 rounded-md border p-2">
         <div className="flex items-center gap-2">
-          <Input aria-label={t("presets.section_title")} placeholder={t("presets.section_title")}
+          <Input data-testid={`specialist-section-title-${i}`} aria-label={t("presets.section_title")} placeholder={t("presets.section_title")}
             maxLength={48} value={part.title} onChange={(e) => update(i, { title: e.target.value })} />
           <label className="flex shrink-0 items-center gap-1">
             <input type="checkbox" checked={part.enabled} onChange={(e) => update(i, { enabled: e.target.checked })} />
             {t("presets.enabled")}
           </label>
         </div>
-        <Textarea aria-label={part.title || t("presets.system_prompt")} maxLength={32768} rows={4} value={part.content}
+        <Textarea data-testid={`specialist-section-content-${i}`} aria-label={part.title || t("presets.system_prompt")} maxLength={32768} rows={4} value={part.content}
           onChange={(e) => update(i, { content: e.target.value })} />
         <div className="flex flex-wrap gap-1">
           <Button type="button" size="sm" variant="ghost" disabled={!i} onClick={() => move(i, -1)}>{t("presets.section_up")}</Button>
@@ -118,7 +118,7 @@ function PromptEditor({ draft, onChange }: {
         onClick={() => onChange(withPromptSections(draft, [...sections, { title: "", content: "", enabled: true }]))}>
         {t("presets.add_section")}
       </Button>
-    </> : <Textarea aria-label={t("presets.system_prompt")} value={draft.systemPrompt} required maxLength={32768} rows={8}
+    </> : <Textarea data-testid="specialist-field-prompt" aria-label={t("presets.system_prompt")} value={draft.systemPrompt} required maxLength={32768} rows={8}
       onChange={(event) => onChange(withWholePrompt(draft, event.target.value))} />}
     <p className="text-xs text-muted-foreground">{t("presets.prompt_help")}</p>
   </section>;
@@ -143,8 +143,8 @@ export function SubagentPresetEditor({ draft, immutableKey, models, onChange, on
   const { t } = useTranslation("workspace");
   const field = (key: "key" | "name" | "description", maxLength: number) => (
     <label className="grid gap-1 text-sm">
-      {t(`presets.${key}`)}
-      <Input value={draft[key]} maxLength={maxLength} disabled={key === "key" && immutableKey} required
+      <span>{t(`presets.${key}`)}</span>
+      <Input data-testid={`specialist-field-${key}`} value={draft[key]} maxLength={maxLength} disabled={key === "key" && immutableKey} required
         onChange={(event) => onChange({ ...draft, [key]: event.target.value })} />
     </label>
   );

@@ -34,12 +34,21 @@ export function Chip({
   );
 }
 
-export function ChipRow({ children }: { children: React.ReactNode }) {
-  return <div className="flex flex-wrap gap-2">{children}</div>;
+export function ChipRow({ children, label }: { children: React.ReactNode; label?: string }) {
+  return <div role="group" aria-label={label} className="flex flex-wrap gap-2">{children}</div>;
 }
 
 export function FieldLabel({ children }: { children: React.ReactNode }) {
   return <span className="text-xs font-medium text-muted-foreground">{children}</span>;
+}
+
+export function NumberField({ label, children }: { label: string; children: React.ReactNode }) {
+  return (
+    <label className="grid grid-cols-[minmax(0,1fr)_6rem] items-center gap-2 [&_input]:text-right [&_input]:tabular-nums">
+      <FieldLabel>{label}</FieldLabel>
+      {children}
+    </label>
+  );
 }
 
 export function Hint({ children }: { children: React.ReactNode }) {
@@ -60,13 +69,15 @@ export function SwitchField({
   onCheckedChange: (checked: boolean) => void;
   disabled?: boolean;
 }) {
+  const id = React.useId();
   return (
-    <div className="flex items-center gap-3">
+    <div className="flex min-h-8 items-center gap-3">
       <div className="min-w-0 flex-1">
-        <p className="text-sm">{title}</p>
-        {description ? <Hint>{description}</Hint> : null}
+        <label htmlFor={id} className="block cursor-pointer text-sm">{title}</label>
+        {description ? <p id={`${id}-hint`} className="text-xs text-muted-foreground">{description}</p> : null}
       </div>
-      <Switch checked={checked} onCheckedChange={onCheckedChange} disabled={disabled} aria-label={title} />
+      <Switch id={id} checked={checked} onCheckedChange={onCheckedChange} disabled={disabled}
+        aria-label={title} aria-describedby={description ? `${id}-hint` : undefined} />
     </div>
   );
 }
@@ -86,7 +97,7 @@ export function TriStateField({
   return (
     <div className="flex flex-col gap-1.5">
       <span className="text-sm">{title}</span>
-      <ChipRow>
+      <ChipRow label={title}>
         {(["inherit", "on", "off"] as const).map((state) => (
           <Chip key={state} selected={value === state} onClick={() => onSelect(state)}>
             {labels[state]}

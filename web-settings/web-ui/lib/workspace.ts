@@ -802,11 +802,11 @@ export const workspaceApi = {
       { retry: 0 },
     );
   },
-  testRemote(payload: WorkspaceRemoteProbePayload) {
-    return api.post<WorkspaceRemoteProbeResponse>("workspaces/remote/test", payload, { retry: 0 });
+  testRemote(payload: WorkspaceRemoteProbePayload, signal?: AbortSignal) {
+    return api.post<WorkspaceRemoteProbeResponse>("workspaces/remote/test", payload, { retry: 0, ...(signal ? { signal } : {}) });
   },
-  browseRemote(payload: WorkspaceRemoteProbePayload) {
-    return api.post<WorkspaceRemoteProbeResponse>("workspaces/remote/browse", payload, { retry: 0 });
+  browseRemote(payload: WorkspaceRemoteProbePayload, signal?: AbortSignal) {
+    return api.post<WorkspaceRemoteProbeResponse>("workspaces/remote/browse", payload, { retry: 0, ...(signal ? { signal } : {}) });
   },
   getWorkspaceRemote(id: string) {
     return api.get<WorkspaceRemoteStatusResponse>(`workspaces/${id}/remote`);
@@ -817,11 +817,11 @@ export const workspaceApi = {
   deleteWorkspaceRemote(id: string, clear = true) {
     return api.delete<WorkspaceRemoteStatusResponse>(`workspaces/${id}/remote?clear=${clear}`);
   },
-  testWorkspaceRemote(id: string, payload: WorkspaceRemoteProbePayload) {
-    return api.post<WorkspaceRemoteProbeResponse>(`workspaces/${id}/remote/test`, payload, { retry: 0 });
+  testWorkspaceRemote(id: string, payload: WorkspaceRemoteProbePayload, signal?: AbortSignal) {
+    return api.post<WorkspaceRemoteProbeResponse>(`workspaces/${id}/remote/test`, payload, { retry: 0, ...(signal ? { signal } : {}) });
   },
-  browseWorkspaceRemote(id: string, payload: WorkspaceRemoteProbePayload) {
-    return api.post<WorkspaceRemoteProbeResponse>(`workspaces/${id}/remote/browse`, payload, { retry: 0 });
+  browseWorkspaceRemote(id: string, payload: WorkspaceRemoteProbePayload, signal?: AbortSignal) {
+    return api.post<WorkspaceRemoteProbeResponse>(`workspaces/${id}/remote/browse`, payload, { retry: 0, ...(signal ? { signal } : {}) });
   },
   convertLocalPreflight(id: string) {
     return api.post<ConversionPreflight>(`workspaces/${id}/convert-local/preflight`, undefined, { retry: 0 });
@@ -927,11 +927,11 @@ export const workspaceApi = {
       ...(expectedRevision !== undefined ? { expectedRevision } : {}),
     }, { retry: 0 });
   },
-  createFile(id: string, path: string) {
+  createFile(id: string, path: string, content = "") {
     const params = new URLSearchParams({ area: "FILES", path });
     // An interrupted create has an unknown result: never automatically retry a PUT.
     return api.put<WorkspaceFileEntry>(`workspaces/${id}/files/content?${params.toString()}`, {
-      content: "",
+      content,
       overwrite: false,
     }, { retry: 0 });
   },

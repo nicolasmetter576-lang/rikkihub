@@ -151,7 +151,9 @@
     "mode_badge": {
       "freehand": "Freehand"
     },
-    "mode_title": "模式"
+    "mode_title": "模式",
+    "delete_for": "删除工作区「{{name}}」",
+    "load_failed": "无法加载工作区列表。"
   },
   "remote": {
     "card_title": "电脑直连（SSH）",
@@ -218,7 +220,12 @@
     "validation_secret": "请输入 SSH 密码或导入私钥。",
     "validation_path": "请输入电脑上的目录路径。",
     "trusted_badge": "已固定指纹",
-    "shell_approval_hint": "电脑直连工作区默认需要审批执行命令和启动子代理。"
+    "shell_approval_hint": "电脑直连工作区默认需要审批执行命令和启动子代理。",
+    "previous": "返回上一步",
+    "changed": "配置已改，尚未重测。",
+    "browse_failed": "未进入 {{path}}",
+    "browse_loading": "正在读取 {{path}}",
+    "stay_here": "留在当前目录"
   },
   "local_transfer": {
     "convert_btn": "转为本地",
@@ -282,7 +289,14 @@
     "reason_local_changed": "预览后手机上又改了",
     "reason_remote_changed": "预览后电脑上又改了",
     "reason_locked": "被定稿锁锁住，未同步",
-    "local_files_notice": "绑定期间看到的是电脑目录；手机上的文件不会上传，断开后仍在。"
+    "local_files_notice": "绑定期间看到的是电脑目录；手机上的文件不会上传，断开后仍在。",
+    "stop_requested": "正在请求停止…",
+    "stop_sent": "已请求停止，等待任务确认。",
+    "stop_unknown": "无法确认停止请求，任务可能仍在运行。",
+    "retry_stop": "再次请求停止",
+    "configure_sync": "继续设置局域网同步",
+    "review_issues": "查看全部冲突和失败项",
+    "stop_confirmed": "已停止"
   },
   "status": {
     "DISABLED": "文件已就绪 · 未装 Linux",
@@ -403,7 +417,8 @@
     "first_message_snapshot_depth_desc": "1 层只列工作目录本身；更多层按缩进列出子文件夹。总共最多 200 项，.git 和 node_modules 不展开。",
     "first_message_snapshot_depth_value": "{{count}} 层",
     "settings": "设置",
-    "retired_files": "作品功能已下线。原文件仍在此工作区。"
+    "retired_files": "作品功能已下线。原文件仍在此工作区。",
+    "load_failed": "暂时无法读取工作区。"
   },
   "files": {
     "upload_folder": "导入文件夹",
@@ -530,7 +545,11 @@
       "no_space": "存储空间不足",
       "name_taken": "名字刚被占用，请重试",
       "failed": "失败"
-    }
+    },
+    "created_kept": "已新建「{{name}}」，仍在编辑原稿。",
+    "more_for": "{{name}} 的更多操作",
+    "save_close": "保存并关闭",
+    "target_changed": "目录或文件已变化，请核对当前列表后重新选择。"
   },
   "selection": {
     "select_all": "全选本页",
@@ -541,7 +560,10 @@
     "too_many": "一次最多 {{max}} 项",
     "select_entry": "选择 {{name}}",
     "move": "移动",
-    "copy": "复制"
+    "copy": "复制",
+    "batch": "分批选择",
+    "path_long": "{{count}} 项路径过长，展开查看",
+    "exclude_long": "排除这些项"
   },
   "markdown_preview": {
     "title": "Markdown 视图",
@@ -556,9 +578,11 @@
     "title": "终端",
     "connecting": "正在连接工作区终端…",
     "not_ready": "这个工作区还没有安装 rootfs，装好后才能用终端。",
-    "disconnected": "终端已断开",
-    "reconnect": "重新连接",
-    "connect_failed": "连接终端失败"
+    "disconnected": "终端连接中断",
+    "reconnect": "新开终端",
+    "connect_failed": "连接终端失败",
+    "exited": "终端程序已退出",
+    "output": "之前的终端输出 · {{index}}"
   },
   "chat_panel": {
     "title": "工作区文件",
@@ -623,7 +647,8 @@
     "badge_disabled": "已停用",
     "browse_files": "文件",
     "files_title": "设备目录 · {{alias}}",
-    "files_inactive_hint": "「{{alias}}」尚未激活或不可用，启用并激活后才能读写文件。"
+    "files_inactive_hint": "「{{alias}}」尚未激活或不可用，启用并激活后才能读写文件。",
+    "mounts_failed": "无法加载设备目录。"
   },
   "dispatch": {
     "enabled": "允许派发专家",
@@ -845,10 +870,10 @@
     "unsaved": "有未保存修改",
     "saving": "保存中…",
     "saved": "已保存",
-    "conflict": "文件已在别处修改或删除，草稿仍保留。请放弃修改并重新打开最新版，系统不会自动覆盖或重试。",
-    "unknown": "尚未确认保存结果。草稿仍保留，自动保存已停止。请先核对文件，再放弃修改并重新打开。",
+    "conflict": "文件已在别处修改或删除。草稿仍保留。",
+    "unknown": "尚未确认保存结果。草稿仍保留，自动保存已停止。",
     "error": "保存被拒绝。草稿已保留，自动保存已停止。",
-    "missingRevision": "只读：服务端没有返回有效的文件指纹。请更新服务端后重新打开；已禁止不安全的旧式保存。",
+    "missingRevision": "当前文件没有版本信息，只读。",
     "leave_title": "未保存的修改",
     "leave_desc": "选择保存、放弃修改或取消。保存失败或结果未确认时，编辑器将保持打开。",
     "discard": "放弃修改",
@@ -856,7 +881,13 @@
     "not_text": "文件包含非文本数据，无法作为文本编辑。",
     "atomic_unsupported": "此设备卷不支持安全原子替换。原文件和草稿均已保留。",
     "too_large": "文件超过文本编辑上限。",
-    "permission_denied": "文件访问被拒绝，请检查权限后重新打开。"
+    "permission_denied": "文件访问被拒绝，请检查权限后重新打开。",
+    "copy_draft": "复制草稿",
+    "save_copy": "另存副本",
+    "compare": "查看当前文件",
+    "draft": "本地草稿",
+    "skipped_refresh": "已保留 {{names}} 的草稿，未重新读取。",
+    "merge": "先核对两版，再编辑草稿。保存合并稿会替换这里显示的文件版本。"
   },
   "extract": {
     "menu": "解压",
@@ -916,7 +947,8 @@
     "cancelled": "已取消",
     "empty": "没有收到译文，请重试",
     "interrupted": "译文不完整，请重试",
-    "markup_changed": "译文改变了 Markdown 标记或链接，仅可复制。可重试后再应用。"
+    "markup_changed": "译文改变了 Markdown 标记或链接，仅可复制。可重试后再应用。",
+    "partial": "部分译文"
   },
   "tuiqiao": {
     "title": "推敲",
@@ -1081,7 +1113,8 @@
     "stats_selection": "选中 {{selChars}} / {{chars}} 字符 · {{selWords}} / {{words}} 词",
     "auto_pair": "自动补全成对符号",
     "auto_pair_hint": "输入（、“、《 等左符号时自动补上右符号，中间用填字框标出；框内按 Enter 跳到右符号后面。",
-    "auto_pair_failed": "没有保存「自动补全成对符号」"
+    "auto_pair_failed": "没有保存「自动补全成对符号」",
+    "select_text": "选字"
   },
   "codemode": {
     "title": "脚本编排",
@@ -1170,8 +1203,8 @@
     "conflicts": "冲突副本",
     "conflicts_count": "{{count}} 个文件",
     "no_conflicts": "没有冲突",
-    "conflict_keep_original": "保留原文件",
-    "conflict_use_copy": "用副本替换",
+    "conflict_keep_original": "保留原件并删除副本",
+    "conflict_use_copy": "用此版替换当前文件",
     "ignore_rules": "忽略规则（.stignore）",
     "ignore_rules_desc": "Syncthing 的写法，这个文件本身不同步",
     "ignore_rules_placeholder": "每行一条规则，// 开头是注释，! 取反，例如：\nnode_modules\n*.tmp",
@@ -1190,6 +1223,26 @@
     "cancel": "取消",
     "close": "关闭",
     "loading": "加载中…",
-    "action_failed": "操作失败"
+    "action_failed": "操作失败",
+    "unavailable": "暂时无法读取。",
+    "unconfirmed": "未能确认保存结果。",
+    "saved_earlier": "已保存先前版本，新增的内容仍在草稿中。",
+    "read_current": "重新读取",
+    "new_rules": "还没有忽略规则文件，保存时会新建。",
+    "merge_rules": "当前文件在上方。请把要保留的内容合并到下方草稿。",
+    "save_merged": "保存合并稿",
+    "previous": "取回保存前的规则",
+    "file_empty": "文件内容为空",
+    "file_missing": "找不到文件",
+    "spare": "保留副本",
+    "keep_both": "保留两份",
+    "kept_copy": "已保留 {{path}}",
+    "changed": "文件已变化，请重新读取后核对。",
+    "undo": "撤销",
+    "current": "当前文件",
+    "compare": "查看两份内容",
+    "resolved": "已处理冲突",
+    "legacy_rules": "旧接口未提供可用版本。继续保存会先重新读取并保留此前的规则，但无法防止其他窗口同时改写。",
+    "legacy_save": "核对后按旧方式保存"
   }
 }

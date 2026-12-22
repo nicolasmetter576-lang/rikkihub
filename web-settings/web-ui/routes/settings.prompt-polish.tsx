@@ -1,3 +1,6 @@
+import { useSettingsRead } from "@overlay/hooks/use-settings-read";
+import { useSettingsDraft, queueSetting } from "@overlay/hooks/use-settings-draft";
+import { SettingsReadStatus } from "@overlay/components/settings/settings-ui";
 import { ModelField } from "@overlay/components/settings/model-field";
 import { chatChoice } from "~/lib/cli-models";
 import * as React from "react";
@@ -14,7 +17,6 @@ import { SettingsField, SettingsPageHeader, SettingsSelectField } from "@overlay
 import {
   fetchPromptPolishConfig,
   updatePromptPolishConfig,
-  type PromptPolishConfig,
   type PromptPolishConfigPatch,
 } from "@overlay/lib/prompt-polish";
 
@@ -23,20 +25,12 @@ import {
 export default function SettingsPromptPolishPage() {
   const { t } = useTranslation("settings");
   const settings = useSettingsStore(s => s.settings);
-  const [config, setConfig] = React.useState<PromptPolishConfig | null>(null);
-  const [promptDraft, setPromptDraft] = React.useState<string | undefined>(undefined);
-
-  React.useEffect(() => {
-    let mounted = true;
-    fetchPromptPolishConfig()
-      .then(value => { if (mounted) setConfig(value); })
-      .catch(error => toast.error(extractErrorMessage(error, t("common.save_failed"))));
-    return () => { mounted = false; };
-  }, [t]);
+  const { config, setConfig, error, retry } = useSettingsRead("prompt-polish", fetchPromptPolishConfig);
+  const [promptDraft, setPromptDraft] = useSettingsDraft<string | undefined>("prompt-polish-prompt", undefined);
 
   const apply = React.useCallback(
     (patch: PromptPolishConfigPatch) =>
-      updatePromptPolishConfig(patch)
+      queueSetting("prompt-polish", () => updatePromptPolishConfig(patch))
         .then(next => {
           setConfig(next);
           useSettingsStore.setState(state =>
@@ -58,14 +52,14 @@ export default function SettingsPromptPolishPage() {
           return true;
         })
         .catch(error => { toast.error(extractErrorMessage(error, t("common.save_failed"))); return false; }),
-    [t],
+    [t, setConfig],
   );
 
   if (!config) {
     return (
       <div className="space-y-6">
         <SettingsPageHeader title={t("prompt_polish.title")} />
-        <p className="text-sm text-muted-foreground">{t("common.loading")}</p>
+        <SettingsReadStatus error={error} retry={retry} />
       </div>
     );
   }
@@ -81,14 +75,15 @@ export default function SettingsPromptPolishPage() {
   return (
     <div className="space-y-6">
       <SettingsPageHeader title={t("prompt_polish.title")} description={t("prompt_polish.description")} />
+      <SettingsReadStatus error={error} retry={retry} stale />
 
       <section className="space-y-3 rounded-xl border p-3">
         <div className="flex items-center justify-between gap-4">
           <div>
-            <p className="text-sm font-medium">{t("prompt_polish.enabled")}</p>
+            <label className="cursor-pointer text-sm" htmlFor="prompt-polish-enabled">{t("prompt_polish.enabled")}</label>
             <p className="text-xs text-muted-foreground">{t("prompt_polish.enabled_hint")}</p>
           </div>
-          <Switch checked={config.enabled} data-testid="prompt-polish-enabled"
+          <Switch id="prompt-polish-enabled" aria-label={t("prompt_polish.enabled")} checked={config.enabled} data-testid="prompt-polish-enabled"
             onCheckedChange={enabled => void apply({ enabled })} />
         </div>
       </section>
@@ -108,10 +103,10 @@ export default function SettingsPromptPolishPage() {
         <h2 className="text-base font-semibold">{t("prompt_polish.context_section")}</h2>
         <div className="flex items-center justify-between gap-4">
           <div>
-            <p className="text-sm">{t("prompt_polish.context")}</p>
+            <label className="cursor-pointer text-sm" htmlFor="prompt-polish-context">{t("prompt_polish.context")}</label>
             <p className="text-xs text-muted-foreground">{t("prompt_polish.context_hint")}</p>
           </div>
-          <Switch checked={config.includeContext} data-testid="prompt-polish-context"
+          <Switch id="prompt-polish-context" aria-label={t("prompt_polish.context")} checked={config.includeContext} data-testid="prompt-polish-context"
             onCheckedChange={includeContext => void apply({ includeContext })} />
         </div>
         {config.includeContext ? (
@@ -133,11 +128,11 @@ export default function SettingsPromptPolishPage() {
           <div className="flex justify-end gap-2">
             {config.prompt ? (
               <Button variant="ghost" size="sm" onClick={() => void apply({ prompt: null }).then(ok => {
-                if (ok) setPromptDraft(undefined);
+                if (ok) setPromptDraft(current => current === promptDraft ? undefined : current);
               })}>{t("prompt_polish.reset_prompt")}</Button>
             ) : null}
             <Button size="sm" disabled={!promptDirty} data-testid="prompt-polish-save"
-              onClick={() => void apply({ prompt: promptValue }).then(ok => { if (ok) setPromptDraft(undefined); })}>
+              onClick={() => void apply({ prompt: promptValue }).then(ok => { if (ok) setPromptDraft(current => current === promptDraft ? undefined : current); })}>
               {t("common.save")}
             </Button>
           </div>

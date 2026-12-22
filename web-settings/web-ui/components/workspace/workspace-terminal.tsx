@@ -5,6 +5,8 @@ import { Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
 import { useTranslation } from "react-i18next";
 
+import { toast } from "sonner";
+import { copyTextToClipboard } from "~/lib/clipboard";
 import { Button } from "~/components/ui/button";
 import { reportSettingsError } from "@overlay/components/settings/settings-ui";
 import {
@@ -30,7 +32,9 @@ export function WorkspaceTerminal({
   const { t } = useTranslation("workspace");
   const hostRef = React.useRef<HTMLDivElement>(null);
   const tRef = React.useRef(t);
-  const [status, setStatus] = React.useState<"idle" | "connecting" | "open" | "closed">("idle");
+  const terminalRef = React.useRef<Terminal | null>(null);
+  const [previous, setPrevious] = React.useState<string[]>([]);
+  const [status, setStatus] = React.useState<"idle" | "connecting" | "open" | "closed" | "failed" | "exited">("idle");
   const [nonce, setNonce] = React.useState(0);
 
   React.useLayoutEffect(() => {
@@ -53,6 +57,7 @@ export function WorkspaceTerminal({
       },
     });
     const fit = new FitAddon();
+    terminalRef.current = terminal;
     terminal.loadAddon(fit);
     terminal.open(host);
     fit.fit();
@@ -82,11 +87,15 @@ export function WorkspaceTerminal({
         }
         socket = opened;
         socket.binaryType = "arraybuffer";
+        let connected = false;
         socket.onopen = () => {
+          if (cancelled) return;
+          connected = true;
           setStatus("open");
           socket?.send(JSON.stringify({ type: "resize", cols: terminal.cols, rows: terminal.rows }));
         };
         socket.onmessage = (event) => {
+          if (cancelled) return;
           if (typeof event.data === "string") {
             terminal.write(event.data);
             return;
@@ -95,8 +104,11 @@ export function WorkspaceTerminal({
             terminal.write(new Uint8Array(event.data));
           }
         };
-        socket.onclose = () => setStatus("closed");
-        socket.onerror = () => setStatus("closed");
+        socket.onclose = (event) => {
+          if (cancelled) return;
+          setStatus(!connected ? "failed" : event.code === 1000 && event.reason === "Shell exited" ? "exited" : "closed");
+        };
+        socket.onerror = () => { if (!cancelled) setStatus(connected ? "closed" : "failed"); };
         terminal.onData((data) => {
           if (socket?.readyState === WebSocket.OPEN) {
             socket.send(encoder.encode(data));
@@ -109,7 +121,7 @@ export function WorkspaceTerminal({
         });
       } catch (error) {
         if (!cancelled) {
-          setStatus("closed");
+          setStatus("failed");
           reportSettingsError(error, tRef.current("terminal.connect_failed"));
         }
       }
@@ -126,9 +138,25 @@ export function WorkspaceTerminal({
       window.removeEventListener("resize", onResize);
       observer.disconnect();
       socket?.close();
+      terminalRef.current = null;
       terminal.dispose();
     };
   }, [mode, nonce, ready, workspaceId]);
+
+  const startNew = () => {
+    const buffer = terminalRef.current?.buffer.active;
+    if (buffer) {
+      const lines: string[] = [];
+      for (let i = 0; i < buffer.length; i++) {
+        const row = buffer.getLine(i)!;
+        if (i && !row.isWrapped) lines.push("\n");
+        lines.push(row.translateToString(!buffer.getLine(i + 1)?.isWrapped));
+      }
+      const output = lines.join("").trimEnd();
+      if (output) setPrevious((items) => [...items, output]);
+    }
+    setNonce((value) => value + 1);
+  };
 
   if (!ready) {
     return (
@@ -142,19 +170,33 @@ export function WorkspaceTerminal({
   return (
     <div className="space-y-3">
       <div className="flex items-center justify-between gap-3">
-        <p className="text-sm text-muted-foreground">
-          {status === "connecting"
+        <p role="status" className="text-sm text-muted-foreground">
+          {status === "failed" ? t("terminal.connect_failed")
+            : status === "exited" ? t("terminal.exited")
+            : status === "connecting"
             ? t("terminal.connecting")
             : status === "closed"
               ? t("terminal.disconnected")
               : t("terminal.title")}
         </p>
-        {status === "closed" ? (
-          <Button type="button" size="sm" variant="outline" onClick={() => setNonce((value) => value + 1)}>
+        {status === "closed" || status === "failed" || status === "exited" ? (
+          <Button type="button" size="sm" variant="outline" onClick={startNew}>
             {t("terminal.reconnect")}
           </Button>
         ) : null}
       </div>
+      {previous.map((output, index) => (
+        <details key={index} className="text-xs">
+          <summary className="cursor-pointer">{t("terminal.output", { index: index + 1 })}</summary>
+          <Button size="sm" variant="ghost" onClick={async () => {
+            try {
+              await copyTextToClipboard(output);
+              toast.success(t("lansync.copied"));
+            } catch { toast.error(t("files.copy_failed")); }
+          }}>{t("lansync.copy")}</Button>
+          <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-all">{output}</pre>
+        </details>
+      ))}
       <div
         ref={hostRef}
         className="h-[min(70svh,640px)] overflow-hidden rounded-xl bg-zinc-950 p-2"

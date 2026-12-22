@@ -6,7 +6,8 @@ import { useStickToBottomContext } from "use-stick-to-bottom";
 import { ModelPicker } from "./input/model-list";
 import { saveModelSlot } from "./input/cli-catalog";
 import { recoveryActions, recoveryBody, type CliFailure, type RecoveryAction, type RefineProgress } from "~/lib/cli-recovery";
-import { cliPath, type CliStatus } from "~/lib/cli-models";
+import { useSettingsStore } from "~/stores";
+import { cliPath, choiceDetails, type CliStatus } from "~/lib/cli-models";
 import api from "~/services/api";
 import type { ModelChoice } from "@overlay/types/settings";
 
@@ -99,12 +100,31 @@ export function CliRecovery({ id, messageId, error, assistantId, choice, pure, o
   pure: boolean; onPure: () => void; onDismiss: () => void; busy: boolean;
 }) {
   const { t } = useTranslation("cli");
+  const settings = useSettingsStore(state => state.settings);
   const retry = useMutation({
+    retry: false,
     mutationFn: async ({ action, selected }: { action: RecoveryAction; selected?: ModelChoice }) => {
       if (action === "summarize") return api.post(`conversations/${id}/compress/retry`);
-      if (action === "switch" && selected) await saveModelSlot("assistant", selected, assistantId);
-      await api.post(`conversations/${id}/cli/regenerate`,
-        recoveryBody(messageId, action === "switch" ? "retry" : action, action !== "switch" && pure, selected));
+      let savedModel: string | undefined;
+      if (action === "switch" && selected) {
+        const info = choiceDetails(settings, selected, key => t(key));
+        const model = [info.provider?.name, info.label].filter(Boolean).join(" · ");
+        try {
+          await saveModelSlot("assistant", selected, assistantId);
+          savedModel = model;
+        } catch (error) {
+          throw new Error(t("switchUnconfirmed", { model }), { cause: error });
+        }
+      }
+      try {
+        await api.post(`conversations/${id}/cli/regenerate`,
+          recoveryBody(messageId, action === "switch" ? "retry" : action, action !== "switch" && pure, selected),
+          { retry: 0 });
+      } catch (error) {
+        if (!savedModel) throw error;
+        throw new Error(t("switchRetryFailed", { model: savedModel }), { cause: error });
+      }
+      if (savedModel) toast.success(t("switchRetried", { model: savedModel }));
       if (action === "pure") onPure();
     },
     onError: e => toast.error(e.message),
@@ -121,6 +141,10 @@ export function CliRecovery({ id, messageId, error, assistantId, choice, pure, o
     {error.message && error.code !== "CLI_OCR_FAILED" && <details className="break-words text-xs text-muted-foreground">
       <summary className="cursor-pointer">{t("details")}</summary>{error.message}
     </details>}
+    {retry.error && <p className="break-words text-xs text-destructive">
+      {retry.error.message}
+      {retry.error.cause instanceof Error && <span> · {retry.error.cause.message}</span>}
+    </p>}
     <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-primary">
       {recoveryActions(error).map(action => action === "switch" || action === "vision"
         ? <ModelPicker key={action} disabled={disabled} choice={action === "vision" ? {} : choice}

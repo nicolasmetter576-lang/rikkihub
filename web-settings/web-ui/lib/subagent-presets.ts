@@ -163,11 +163,11 @@ export function validateSubagentPresetDraft(draft: SubagentPresetDraft, presets:
   return null;
 }
 
-export function subagentPresetOrderRequest(presets: readonly WorkspaceSubagentPreset[], presetId: string, delta: -1 | 1) {
+export function subagentPresetOrderRequest(presets: readonly WorkspaceSubagentPreset[], presetId: string, delta: number) {
   const ordered = [...presets].sort((a, b) => a.sortOrder - b.sortOrder);
   const index = ordered.findIndex((p) => p.id === presetId);
   const target = index + delta;
-  if (index >= 0 && target >= 0 && target < ordered.length) [ordered[index], ordered[target]] = [ordered[target], ordered[index]];
+  if (index >= 0 && target >= 0 && target < ordered.length) ordered.splice(target, 0, ...ordered.splice(index, 1));
   return { presetIds: ordered.map((p) => p.id), expectedVersions: Object.fromEntries(ordered.map((p) => [p.id, p.version])) };
 }
 

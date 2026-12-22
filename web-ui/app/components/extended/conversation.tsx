@@ -5,8 +5,29 @@ import type { ComponentProps } from "react";
 import { Button } from "~/components/ui/button";
 import { cn } from "~/lib/utils";
 import { ArrowDownIcon } from "lucide-react";
-import { useCallback } from "react";
+import { useTranslation } from "react-i18next";
+import { useCallback, useEffect, useLayoutEffect } from "react";
 import { StickToBottom, useStickToBottomContext } from "use-stick-to-bottom";
+
+const useIsomorphicLayoutEffect = typeof window !== "undefined" ? useLayoutEffect : useEffect;
+const stopScrollByContainer = new WeakMap<Element, () => void>();
+
+/**
+ * Exit stick-to-bottom lock for the conversation viewport enclosing `target`,
+ * so programmatic message jumps are not pulled back to the bottom.
+ */
+export function stopConversationStickToBottom(target: Element | null): boolean {
+  let node: Element | null = target;
+  while (node) {
+    const stop = stopScrollByContainer.get(node);
+    if (stop) {
+      stop();
+      return true;
+    }
+    node = node.parentElement;
+  }
+  return false;
+}
 
 export type ConversationProps = ComponentProps<typeof StickToBottom>;
 
@@ -22,9 +43,24 @@ export const Conversation = ({ className, ...props }: ConversationProps) => (
 
 export type ConversationContentProps = ComponentProps<typeof StickToBottom.Content>;
 
-export const ConversationContent = ({ className, ...props }: ConversationContentProps) => (
-  <StickToBottom.Content className={cn("flex flex-col gap-8 p-4", className)} {...props} />
-);
+export const ConversationContent = ({ className, ...props }: ConversationContentProps) => {
+  const { scrollRef, stopScroll } = useStickToBottomContext();
+
+  useIsomorphicLayoutEffect(() => {
+    const container = scrollRef.current;
+    if (!container) return;
+    stopScrollByContainer.set(container, stopScroll);
+    return () => {
+      if (stopScrollByContainer.get(container) === stopScroll) {
+        stopScrollByContainer.delete(container);
+      }
+    };
+  }, [scrollRef, stopScroll]);
+
+  return (
+    <StickToBottom.Content className={cn("flex flex-col gap-8 p-4", className)} {...props} />
+  );
+};
 
 export type ConversationEmptyStateProps = ComponentProps<"div"> & {
   title?: string;
@@ -65,6 +101,7 @@ export const ConversationScrollButton = ({
   className,
   ...props
 }: ConversationScrollButtonProps) => {
+  const { t } = useTranslation();
   const { isAtBottom, scrollToBottom } = useStickToBottomContext();
 
   const handleScrollToBottom = useCallback(() => {
@@ -78,6 +115,7 @@ export const ConversationScrollButton = ({
           "absolute bottom-4 left-[50%] translate-x-[-50%] rounded-full dark:bg-background dark:hover:bg-muted",
           className,
         )}
+        aria-label={t("quick_jump.bottom")}
         onClick={handleScrollToBottom}
         size="icon"
         type="button"

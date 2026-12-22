@@ -5,7 +5,10 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle } from "~/components/u
 import { resolveFileUrl } from "~/lib/files";
 import { useChatInputStore } from "~/stores";
 
-export function PreviousDrafts({ draftKey }: { draftKey: string }) {
+export function PreviousDrafts({ draftKey, retryPaste }: {
+  draftKey: string;
+  retryPaste?: (text: string, previousId: string) => Promise<boolean>;
+}) {
   const { t } = useTranslation("tavern");
   const [open, setOpen] = React.useState(false);
   const drafts = useChatInputStore((state) => state.drafts);
@@ -44,8 +47,15 @@ export function PreviousDrafts({ draftKey }: { draftKey: string }) {
           parts.push(part);
       }
       const drafts = { ...state.drafts };
-      if (restore) drafts[draftKey] = { ...target, text, parts, webAttempt: attempt };
-      else if (attempt !== original) {
+      if (restore) {
+        drafts[draftKey] = {
+          ...target,
+          text,
+          parts,
+          webAttempt: attempt,
+          suggestionUndo: text === target.text ? target.suggestionUndo : undefined,
+        };
+      } else if (attempt !== original) {
         const separate = original?.cleared && target.text.length > 0;
         drafts[draftKey] = {
           ...target,
@@ -78,7 +88,9 @@ export function PreviousDrafts({ draftKey }: { draftKey: string }) {
             <section key={id} className="space-y-2">
               <p className="text-muted-foreground text-sm">
                 {t(
-                  draft.recovery?.kind === "withdrawn"
+                  draft.recovery?.kind === "paste" ? "input:chat.paste_retained"
+                    : draft.recovery?.kind === "queueEdit" ? "page:queue_panel.retained"
+                    : draft.recovery?.kind === "withdrawn"
                     ? "scripts.withdrawnDraft"
                     : draft.recovery?.kind === "missing"
                       ? "scripts.notSubmitted"
@@ -108,6 +120,10 @@ export function PreviousDrafts({ draftKey }: { draftKey: string }) {
                   ),
               )}
               <div className="flex flex-wrap gap-2">
+                {draft.recovery?.kind === "paste" && <Button variant="outline" disabled={!retryPaste}
+                  onClick={async () => { if (await retryPaste!(draft.text, id)) setOpen(false); }}>
+                  {t("input:chat.retry_paste")}
+                </Button>}
                 <Button onClick={() => settle(id, true)}>
                   {t(hasDraft ? "scripts.appendDraft" : "scripts.restoreDraft")}
                 </Button>

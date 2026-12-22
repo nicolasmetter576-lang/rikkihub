@@ -7,6 +7,7 @@ import type { TFunction } from "i18next";
 import { toast } from "sonner";
 import {
   Check,
+  ChevronUp,
   Folder,
   FolderInput,
   FolderPlus,
@@ -33,6 +34,7 @@ import {
   Sun,
   SwatchBook,
   Trash2,
+  UsersRound,
 } from "lucide-react";
 import { Link } from "react-router";
 import { useTranslation } from "react-i18next";
@@ -40,13 +42,7 @@ import { useTranslation } from "react-i18next";
 import { InfiniteScrollArea } from "~/components/extended/infinite-scroll-area";
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
-import {
-  Dialog,
-  DialogContent,
-  DialogHeader,
-  DialogTitle,
-  DialogTrigger,
-} from "~/components/ui/dialog";
+import { ButtonGroup } from "~/components/ui/button-group";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -59,7 +55,6 @@ import {
   DropdownMenuTrigger,
 } from "~/components/ui/dropdown-menu";
 import { Input } from "~/components/ui/input";
-import { ScrollArea } from "~/components/ui/scroll-area";
 import {
   Sidebar,
   SidebarContent,
@@ -724,33 +719,6 @@ function DisplayMenu({ webAuthEnabled, onAppearance, onEditCustomCss, onWebLogou
   );
 }
 
-function SidebarCollapseButton() {
-  const { t } = useTranslation();
-  const { state, isMobile, toggleSidebar } = useSidebar();
-  // 手机上侧边栏是抽屉：看得见就是开着的，点它关掉抽屉（底部也凑满 6 个按钮）
-  const collapsed = !isMobile && state === "collapsed";
-  const label = collapsed
-    ? t("conversation_sidebar.expand_sidebar")
-    : t("conversation_sidebar.collapse_sidebar");
-  const Icon = collapsed ? PanelLeftOpen : PanelLeftClose;
-
-  return (
-    <SidebarIconTooltip label={label}>
-      <Button
-        variant="ghost"
-        size="icon-sm"
-        className="text-foreground"
-        type="button"
-        aria-label={label}
-        aria-expanded={!collapsed}
-        onClick={toggleSidebar}
-      >
-        <Icon className="size-4" />
-      </Button>
-    </SidebarIconTooltip>
-  );
-}
-
 interface FolderBarProps {
   folders: FolderDto[];
   selectedFolderId: string | null;
@@ -769,6 +737,25 @@ function FolderBar({
   onDelete,
 }: FolderBarProps) {
   const { t } = useTranslation();
+
+  const strip = React.useRef<HTMLDivElement>(null);
+  const [edges, setEdges] = React.useState({ start: false, end: false });
+  React.useLayoutEffect(() => {
+    const element = strip.current!;
+    const measure = () => {
+      const start = element.scrollLeft > 1;
+      const end = element.scrollLeft + element.clientWidth < element.scrollWidth - 1;
+      setEdges(current => current.start === start && current.end === end ? current : { start, end });
+    };
+    const observer = new ResizeObserver(measure);
+    observer.observe(element);
+    element.addEventListener("scroll", measure, { passive: true });
+    measure();
+    return () => {
+      observer.disconnect();
+      element.removeEventListener("scroll", measure);
+    };
+  }, [folders]);
 
   const handleCreate = React.useCallback(() => {
     if (!onCreate) return;
@@ -812,88 +799,78 @@ function FolderBar({
   );
 
   return (
-    <div className="rk-folder-strip flex items-center gap-1.5 overflow-x-auto px-1 pb-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
-      <button
-        type="button"
-        aria-pressed={selectedFolderId === null}
-        onClick={() => onSelect(null)}
-        className={cn(
-          "inline-flex shrink-0 items-center gap-1 rounded-full px-3 py-1 text-xs font-medium transition",
-          selectedFolderId === null
-            ? "bg-primary text-primary-foreground"
-            : "bg-muted text-muted-foreground hover:bg-muted/80",
-        )}
-      >
-        {t("conversation_sidebar.folder_all")}
-      </button>
+    <div className="flex min-w-0 items-center gap-1 px-1 pb-1">
+      <div ref={strip} className={cn(
+        "rk-folder-strip flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto px-1 py-1 [scrollbar-width:none]",
+        edges.start && "mask-l-from-[calc(100%-1rem)]", edges.end && "mask-r-from-[calc(100%-1rem)]",
+      )}>
+        <button
+          type="button"
+          aria-pressed={selectedFolderId === null}
+          onClick={() => onSelect(null)}
+          className={cn(
+            "inline-flex shrink-0 items-center gap-1 rounded-full px-3 py-1 text-xs font-medium transition",
+            selectedFolderId === null
+              ? "bg-primary text-primary-foreground"
+              : "bg-muted text-muted-foreground hover:bg-muted/80",
+          )}
+        >
+          {t("conversation_sidebar.folder_all")}
+        </button>
 
-      {folders.map((folder) => {
-        const selected = folder.id === selectedFolderId;
-        return (
-          <DropdownMenu key={folder.id}>
-            <div
-              role="button"
-              tabIndex={0}
-              aria-pressed={selected}
-              onClick={() => onSelect(folder.id)}
-              onKeyDown={(event) => {
-                if (event.key === "Enter" || event.key === " ") {
-                  event.preventDefault();
-                  onSelect(folder.id);
-                }
-              }}
-              onContextMenu={(event) => {
-                if (!onRename && !onDelete) return;
-                event.preventDefault();
-              }}
-              className={cn(
-                "inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-full px-3 py-1 text-xs font-medium transition",
-                selected
-                  ? "bg-primary text-primary-foreground"
-                  : "bg-muted text-muted-foreground hover:bg-muted/80",
-              )}
-            >
-              <Folder className="size-3" />
-              <span className="max-w-[8rem] truncate">{folder.name}</span>
-              {(onRename || onDelete) && (
-                <DropdownMenuTrigger asChild>
-                  <span
-                    role="button"
-                    tabIndex={-1}
-                    aria-label={t("conversation_sidebar.folder_actions")}
-                    onClick={(event) => event.stopPropagation()}
-                    className="ml-0.5 inline-flex items-center opacity-70 hover:opacity-100"
-                  >
-                    <MoreHorizontal className="size-3" />
-                  </span>
-                </DropdownMenuTrigger>
-              )}
-            </div>
-            <DropdownMenuContent side="bottom" align="start" className="w-40">
-              {onRename && (
-                <DropdownMenuItem onSelect={() => handleRename(folder)}>
-                  <Pencil className="size-4" />
-                  <span>{t("conversation_sidebar.folder_rename")}</span>
-                </DropdownMenuItem>
-              )}
-              {onDelete && (
-                <DropdownMenuItem variant="destructive" onSelect={() => handleDelete(folder)}>
-                  <Trash2 className="size-4" />
-                  <span>{t("conversation_sidebar.folder_delete")}</span>
-                </DropdownMenuItem>
-              )}
-            </DropdownMenuContent>
-          </DropdownMenu>
-        );
-      })}
-
+        {folders.map((folder) => {
+          const selected = folder.id === selectedFolderId;
+          return (
+            <DropdownMenu key={folder.id}>
+              <div
+                className={cn(
+                  "rk-folder-strip inline-flex shrink-0 items-center rounded-md text-xs font-medium transition",
+                  selected
+                    ? "bg-primary text-primary-foreground"
+                    : "bg-muted text-muted-foreground hover:bg-muted/80",
+                )}
+              >
+                <button type="button" aria-pressed={selected} onClick={() => onSelect(folder.id)}
+                  className="inline-flex items-center gap-1 px-2 py-1">
+                  <Folder className="size-3" />
+                  <span className="max-w-[8rem] truncate">{folder.name}</span>
+                </button>
+                {(onRename || onDelete) && (
+                  <DropdownMenuTrigger asChild>
+                    <button type="button"
+                      aria-label={t("conversation_sidebar.folder_actions", { name: folder.name })}
+                      className="inline-flex size-7 items-center justify-center opacity-80 hover:opacity-100"
+                    >
+                      <MoreHorizontal className="size-3.5" />
+                    </button>
+                  </DropdownMenuTrigger>
+                )}
+              </div>
+              <DropdownMenuContent side="bottom" align="start" className="w-40">
+                {onRename && (
+                  <DropdownMenuItem onSelect={() => handleRename(folder)}>
+                    <Pencil className="size-4" />
+                    <span>{t("conversation_sidebar.folder_rename")}</span>
+                  </DropdownMenuItem>
+                )}
+                {onDelete && (
+                  <DropdownMenuItem variant="destructive" onSelect={() => handleDelete(folder)}>
+                    <Trash2 className="size-4" />
+                    <span>{t("conversation_sidebar.folder_delete")}</span>
+                  </DropdownMenuItem>
+                )}
+              </DropdownMenuContent>
+            </DropdownMenu>
+          );
+        })}
+      </div>
       {onCreate && (
         <button
           type="button"
           onClick={handleCreate}
           aria-label={t("conversation_sidebar.folder_create")}
           title={t("conversation_sidebar.folder_create")}
-          className="inline-flex shrink-0 items-center gap-1 rounded-full bg-muted px-2.5 py-1 text-xs font-medium text-muted-foreground transition hover:bg-muted/80"
+          className="inline-flex min-h-7 shrink-0 items-center gap-1 rounded-md bg-muted px-2.5 py-1 text-xs font-medium text-muted-foreground transition hover:bg-muted/80"
         >
           <FolderPlus className="size-3.5" />
         </button>
@@ -933,17 +910,20 @@ export const ConversationSidebar = React.memo(
   }: ConversationSidebarProps) => {
     const { t, i18n } = useTranslation();
     const { setColorTheme, customThemeCss, setCustomThemeCss } = useTheme();
-    const { state: sidebarState, isMobile, setOpenMobile } = useSidebar();
+    const { state: sidebarState, isMobile, openMobile, setOpenMobile, toggleSidebar } = useSidebar();
     const settings = useSettingsStore(state => state.settings);
     const titleModel = choiceDetails(settings, { modelId: settings?.titleModelId, cliEffort: settings?.titleCliEffort },
       key => t("cli:" + key, { defaultValue: key }));
     const runtimeTitleFailures = useCliTitleFailures();
 
     const [pickerOpen, setPickerOpen] = React.useState(false);
+    const pickerId = React.useId();
+    const pickerButton = React.useRef<HTMLButtonElement>(null);
+    const pickerList = React.useRef<HTMLDivElement>(null);
     const [assistantQuery, setAssistantQuery] = React.useState("");
     const [appearanceOpen, setAppearanceOpen] = React.useState(false);
     const [customThemeOpen, setCustomThemeOpen] = React.useState(false);
-    const [selectedTagIds, setSelectedTagIds] = React.useState<string[]>([]);
+    const [tagFilter, setTagFilter] = React.useState<string[]>([]);
     const [switchingAssistantId, setSwitchingAssistantId] = React.useState<string | null>(null);
     const [switchError, setSwitchError] = React.useState<string | null>(null);
     const [showBackToTop, setShowBackToTop] = React.useState(false);
@@ -967,10 +947,14 @@ export const ConversationSidebar = React.memo(
     const assistantLabel = currentAssistant
       ? getAssistantDisplayName(currentAssistant)
       : t("conversation_sidebar.select_assistant");
-    const railLabel =
-      sidebarState === "collapsed"
-        ? t("conversation_sidebar.expand_sidebar")
-        : t("conversation_sidebar.collapse_sidebar");
+    const settingsLabel = `${t("input:chat.open_assistant_settings")} · ${assistantLabel}`;
+    const pickerLabel = currentAssistant ? `${t("conversation_sidebar.select_assistant")} · ${assistantLabel}` : assistantLabel;
+    const compact = !isMobile && sidebarState === "collapsed";
+    const showRail = compact && !pickerOpen;
+    const SidebarIcon = showRail ? PanelLeftOpen : PanelLeftClose;
+    const railLabel = showRail
+      ? t("conversation_sidebar.expand_sidebar")
+      : t("conversation_sidebar.collapse_sidebar");
 
     const groupedItems = React.useMemo(
       () => groupConversations(conversations, t, i18n.language),
@@ -978,6 +962,10 @@ export const ConversationSidebar = React.memo(
     );
 
     const keyword = assistantQuery.trim().toLocaleLowerCase();
+    const selectedTagIds = React.useMemo(
+      () => tagFilter.filter(id => assistantTags.some(tag => tag.id === id)),
+      [assistantTags, tagFilter],
+    );
     // Disabled assistants are not offered (the current one stays listed), then the tag filter applies
     const filteredAssistants = React.useMemo(
       () =>
@@ -993,22 +981,43 @@ export const ConversationSidebar = React.memo(
     );
 
     const toggleTag = React.useCallback((tagId: string) => {
-      setSelectedTagIds((current) =>
+      setTagFilter((current) =>
         current.includes(tagId) ? current.filter((id) => id !== tagId) : [...current, tagId],
       );
     }, []);
 
+    React.useLayoutEffect(() => {
+      setPickerOpen(false);
+    }, [sidebarState, isMobile, openMobile, activeId]);
+
+    React.useLayoutEffect(() => {
+      if (pickerList.current) pickerList.current.scrollTop = 0;
+    }, [keyword, tagFilter]);
+
+    const closePicker = React.useCallback(() => {
+      setPickerOpen(false);
+      if (pickerList.current) pickerButton.current?.focus({ preventScroll: true });
+    }, []);
+
+    const handleSidebarToggle = compact && pickerOpen ? closePicker : toggleSidebar;
+
+    const handleEscape = (event: KeyboardEvent) => {
+      if (!pickerOpen || event.defaultPrevented || event.isComposing) return;
+      event.preventDefault();
+      closePicker();
+    };
+
     const handleAssistantSelect = React.useCallback(
       async (assistantId: string) => {
         if (assistantId === currentAssistantId) {
-          setPickerOpen(false);
+          closePicker();
           return;
         }
         setSwitchError(null);
         setSwitchingAssistantId(assistantId);
         try {
           await onAssistantChange(assistantId);
-          setPickerOpen(false);
+          closePicker();
         } catch (switchAssistantError) {
           if (switchAssistantError instanceof Error) {
             setSwitchError(switchAssistantError.message);
@@ -1019,7 +1028,7 @@ export const ConversationSidebar = React.memo(
           setSwitchingAssistantId(null);
         }
       },
-      [currentAssistantId, onAssistantChange],
+      [currentAssistantId, onAssistantChange, closePicker],
     );
 
     const handleBackToTop = React.useCallback(() => {
@@ -1061,7 +1070,16 @@ export const ConversationSidebar = React.memo(
     }, [conversations.length]);
 
     return (
-      <Sidebar collapsible="icon" variant="sidebar" mobileWidth={CONVERSATION_SIDEBAR_WIDTH}>
+      <Sidebar
+        collapsible="icon"
+        variant="sidebar"
+        mobileWidth={CONVERSATION_SIDEBAR_WIDTH}
+        state={pickerOpen ? "expanded" : sidebarState}
+        onEscapeKeyDown={handleEscape}
+        onKeyDown={event => {
+          if (event.key === "Escape") handleEscape(event.nativeEvent);
+        }}
+      >
         <SidebarContent className="rk-chat-nav min-h-0 gap-0">
           <SidebarGroup className="pb-1">
             <div className="rk-chat-actions grid grid-cols-2 gap-1 group-data-[collapsible=icon]:grid-cols-1">
@@ -1072,6 +1090,7 @@ export const ConversationSidebar = React.memo(
                   className={cn("w-full justify-start", SIDEBAR_ICON_MODE_BUTTON_CLASS)}
                   aria-label={t("conversation_sidebar.new_conversation")}
                   onClick={() => {
+                    setPickerOpen(false);
                     if (isMobile) setOpenMobile(false);
                     onCreateConversation?.();
                   }}
@@ -1083,10 +1102,11 @@ export const ConversationSidebar = React.memo(
                 </Button>
               </SidebarIconTooltip>
 
-              <ConversationSearchButton onSelect={onSelect} assistantId={currentAssistantId} />
-              <ConversationFavoritesButton onSelect={onSelect} />
+              <ConversationSearchButton key={`search-${currentAssistantId}`} onSelect={onSelect} assistantId={currentAssistantId} />
+              <ConversationFavoritesButton key={`favorites-${currentAssistantId}`} assistantId={currentAssistantId} onSelect={onSelect} />
               {onStartCharacterChat ? (
                 <CharacterPickerButton
+                  key={`characters-${currentAssistantId}`}
                   onStarted={onStartCharacterChat}
                   assistantName={currentAssistant ? getAssistantDisplayName(currentAssistant) : ""}
                 />
@@ -1107,7 +1127,7 @@ export const ConversationSidebar = React.memo(
           </SidebarGroup>
 
           <SidebarGroup
-            className={cn("flex min-h-0 flex-1 flex-col", SIDEBAR_ICON_MODE_HIDDEN_CLASS)}
+            className={cn("min-h-0 flex-1", pickerOpen ? "hidden" : SIDEBAR_ICON_MODE_HIDDEN_CLASS)}
           >
             {onSelectFolder && (
               <FolderBar
@@ -1122,7 +1142,7 @@ export const ConversationSidebar = React.memo(
             <InfiniteScrollArea
               dataLength={conversations.length}
               next={loadMore}
-              hasMore={hasMore}
+              hasMore={hasMore && !pickerOpen && !compact}
               scrollTargetId="conversationScrollTarget"
             >
               <SidebarMenu>
@@ -1204,129 +1224,156 @@ export const ConversationSidebar = React.memo(
               </div>
             )}
           </SidebarGroup>
+          {pickerOpen && (
+            <section
+              id={pickerId}
+              aria-label={t("conversation_sidebar.select_assistant")}
+              className="rk-assistant-picker flex min-h-48 flex-1 flex-col gap-1.5 px-2 pt-1"
+              onKeyDown={event => {
+                if (event.nativeEvent.isComposing || (event.key !== "ArrowDown" && event.key !== "ArrowUp")) return;
+                const items = event.currentTarget.querySelectorAll<HTMLElement>("input, [data-assistant-id]:enabled");
+                const index = Array.from(items).indexOf(event.target as HTMLElement);
+                if (index < 0) return;
+                event.preventDefault();
+                items[index + (event.key === "ArrowDown" ? 1 : -1)]?.focus();
+              }}
+            >
+              <div className="flex items-center gap-1">
+                <h2 className="min-w-0 flex-1 truncate px-1 text-sm font-semibold">{t("settings:assistants.title")}</h2>
+                <Button asChild variant="ghost" size="sm" className="h-7">
+                  <Link to="/settings/assistants?new=1"><Plus />{t("settings:common.create")}</Link>
+                </Button>
+                <Button asChild variant="ghost" size="sm" className="h-7 px-2">
+                  <Link to="/settings/assistants">{t("conversation_sidebar.manage_assistants")}</Link>
+                </Button>
+              </div>
+              <Input
+                className="h-8 shrink-0 px-2"
+                type="search"
+                value={assistantQuery}
+                autoFocus={!isMobile}
+                aria-label={t("conversation_sidebar.assistant_search")}
+                placeholder={t("conversation_sidebar.assistant_search")}
+                onChange={event => setAssistantQuery(event.target.value)}
+              />
+              {assistantTags.length > 0 && (
+                <div className="flex max-h-16 flex-wrap gap-1 overflow-y-auto py-0.5">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    className="h-7 px-2 text-xs"
+                    aria-pressed={selectedTagIds.length === 0}
+                    onClick={() => setTagFilter([])}
+                  >
+                    {t("conversation_search.scope_all_assistants")}
+                  </Button>
+                  {assistantTags.map(tag => (
+                    <Button
+                      key={tag.id}
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      className="h-7 max-w-full px-2 text-xs"
+                      aria-pressed={selectedTagIds.includes(tag.id)}
+                      onClick={() => toggleTag(tag.id)}
+                    >
+                      <span className="truncate">{tag.name}</span>
+                    </Button>
+                  ))}
+                </div>
+              )}
+              {switchError && (
+                <p role="alert" className="max-h-20 overflow-y-auto px-1 text-xs break-words text-destructive">
+                  {switchError}
+                </p>
+              )}
+              <div ref={pickerList} className="styled-scrollbar min-h-12 flex-1 space-y-0.5 overflow-y-auto overscroll-contain">
+                {filteredAssistants.map(assistant => {
+                  const selected = assistant.id === currentAssistantId;
+                  const switching = switchingAssistantId === assistant.id;
+                  const displayName = getAssistantDisplayName(assistant);
+                  return (
+                    <button
+                      key={assistant.id}
+                      type="button"
+                      data-assistant-id={assistant.id}
+                      aria-pressed={selected}
+                      className="flex min-h-10 w-full items-center gap-2 rounded-md px-2 py-1.5 text-left hover:bg-sidebar-accent focus-visible:-outline-offset-2"
+                      onClick={() => void handleAssistantSelect(assistant.id)}
+                      disabled={switchingAssistantId !== null}
+                    >
+                      <UIAvatar size="sm" name={displayName} avatar={assistant.avatar} />
+                      <span className="min-w-0 flex-1 text-sm">
+                        <span className="block truncate">{displayName}</span>
+                        {assistant.cardNote && <span className="block truncate text-xs text-muted-foreground">{assistant.cardNote}</span>}
+                      </span>
+                      {selected && !switching && (
+                        <Badge variant="secondary" className="gap-1">
+                          <Check className="size-3" />
+                          {t("conversation_sidebar.current")}
+                        </Badge>
+                      )}
+                      {switching && (
+                        <Badge variant="secondary" className="text-xs">
+                          {t("conversation_sidebar.switching")}
+                        </Badge>
+                      )}
+                    </button>
+                  );
+                })}
+                {filteredAssistants.length === 0 && (
+                  <p role="status" className="px-2 py-4 text-center text-sm text-muted-foreground">
+                    {t("conversation_sidebar.no_assistants_by_tag")}
+                  </p>
+                )}
+              </div>
+            </section>
+          )}
         </SidebarContent>
         <SidebarFooter>
-          <Dialog
-            open={pickerOpen}
-            onOpenChange={(open) => {
-              setPickerOpen(open);
-              if (!open) {
-                setSwitchError(null);
-                setAssistantQuery("");
-              }
-            }}
-          >
-            <SidebarIconTooltip label={assistantLabel} collapsedOnly>
-              <DialogTrigger asChild>
+          <ButtonGroup className="w-full" orientation={showRail ? "vertical" : "horizontal"}>
+            {currentAssistant && (
+              <SidebarIconTooltip label={settingsLabel}>
                 <Button
                   variant="outline"
-                  className={cn(
-                    "w-full justify-start gap-2 text-foreground",
-                    SIDEBAR_ICON_MODE_BUTTON_CLASS,
-                  )}
-                  type="button"
-                  aria-label={assistantLabel}
+                  asChild
+                  className={cn("p-0 text-foreground", showRail ? "size-8 rounded-b-none!" : "w-10 rounded-r-none!")}
                 >
-                  {currentAssistant ? (
-                    <UIAvatar
-                      key={currentAssistant.id}
-                      size="sm"
-                      name={assistantLabel}
-                      avatar={currentAssistant.avatar}
-                    />
-                  ) : null}
-                  <span className={cn("truncate", SIDEBAR_ICON_MODE_HIDDEN_CLASS)}>
-                    {assistantLabel}
-                  </span>
+                  <Link to={`/settings/assistants/${currentAssistant.id}`} aria-label={settingsLabel}>
+                    <UIAvatar size="sm" name={assistantLabel} avatar={currentAssistant.avatar} />
+                  </Link>
                 </Button>
-              </DialogTrigger>
+              </SidebarIconTooltip>
+            )}
+            <SidebarIconTooltip label={pickerLabel} collapsedOnly>
+              <Button
+                ref={pickerButton}
+                variant="outline"
+                className={cn(
+                  "min-w-0 text-foreground",
+                  showRail ? "size-8 p-0!" : "flex-1 justify-between px-2!",
+                  currentAssistant && (showRail ? "rounded-t-none!" : "rounded-l-none!"),
+                )}
+                type="button"
+                aria-label={pickerLabel}
+                aria-expanded={pickerOpen}
+                aria-controls={pickerOpen ? pickerId : undefined}
+                onClick={() => {
+                  setSwitchError(null);
+                  setAssistantQuery("");
+                  setPickerOpen(!pickerOpen);
+                }}
+              >
+                {showRail ? <UsersRound /> : (
+                  <>
+                    <span className="truncate">{assistantLabel}</span>
+                    <ChevronUp className={cn("size-4 text-muted-foreground", pickerOpen && "rotate-180")} />
+                  </>
+                )}
+              </Button>
             </SidebarIconTooltip>
-            <DialogContent className="rk-assistant-picker flex max-h-[80svh] max-w-xl flex-col gap-2 overflow-hidden p-0">
-              <DialogHeader className="px-3 pt-3 pr-11">
-                <DialogTitle className="sr-only">{t("conversation_sidebar.select_assistant")}</DialogTitle>
-                <div className="flex items-center gap-1">
-                  <Input className="min-w-0 flex-1" value={assistantQuery} autoFocus
-                    aria-label={t("conversation_sidebar.assistant_search")}
-                    placeholder={t("conversation_sidebar.assistant_search")}
-                    onChange={event => setAssistantQuery(event.target.value)} />
-                  <Button asChild variant="ghost" size="sm">
-                    <Link to="/settings/assistants?new=1"><Plus />{t("settings:common.create")}</Link>
-                  </Button>
-                  <Button asChild variant="ghost" size="sm">
-                    <Link to="/settings/assistants">{t("conversation_sidebar.manage_assistants")}</Link>
-                  </Button>
-                </div>
-              </DialogHeader>
-              <div className="min-h-0 space-y-2 overflow-y-auto px-3 pb-3">
-                {assistantTags.length > 0 && (
-                  <div className="flex flex-wrap gap-2">
-                    {assistantTags.map((tag) => {
-                      const selected = selectedTagIds.includes(tag.id);
-                      return (
-                        <Button
-                          key={tag.id}
-                          type="button"
-                          size="sm"
-                          variant={selected ? "default" : "outline"}
-                          onClick={() => toggleTag(tag.id)}
-                        >
-                          {tag.name}
-                        </Button>
-                      );
-                    })}
-                  </div>
-                )}
-
-                {switchError && (
-                  <div className="rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">
-                    {switchError}
-                  </div>
-                )}
-
-                <ScrollArea className="h-[min(380px,50svh)]">
-                  <div className="space-y-0.5">
-                    {filteredAssistants.map((assistant) => {
-                      const selected = assistant.id === currentAssistantId;
-                      const switching = switchingAssistantId === assistant.id;
-                      const displayName = getAssistantDisplayName(assistant);
-                      return (
-                        <button
-                          key={assistant.id}
-                          type="button"
-                          aria-pressed={selected}
-                          className="flex w-full items-center gap-3 rounded-md px-2 py-1.5 text-left transition hover:bg-muted"
-                          onClick={() => void handleAssistantSelect(assistant.id)}
-                          disabled={switchingAssistantId !== null}
-                        >
-                          <UIAvatar size="sm" name={displayName} avatar={assistant.avatar} />
-                          <span className="min-w-0 flex-1 text-sm">
-                            <span className="block truncate">{displayName}</span>
-                            {assistant.cardNote && <span className="block truncate text-xs text-muted-foreground">{assistant.cardNote}</span>}
-                          </span>
-                          {selected && !switching && (
-                            <Badge variant="secondary" className="gap-1">
-                              <Check className="size-3" />
-                              {t("conversation_sidebar.current")}
-                            </Badge>
-                          )}
-                          {switching && (
-                            <Badge variant="secondary" className="text-xs">
-                              {t("conversation_sidebar.switching")}
-                            </Badge>
-                          )}
-                        </button>
-                      );
-                    })}
-                    {filteredAssistants.length === 0 && (
-                      <div className="rounded-md border border-dashed px-3 py-8 text-center text-sm text-muted-foreground">
-                        {t("conversation_sidebar.no_assistants_by_tag")}
-                      </div>
-                    )}
-                  </div>
-                </ScrollArea>
-              </div>
-            </DialogContent>
-          </Dialog>
+          </ButtonGroup>
 
           <AppearanceDialog open={appearanceOpen} onOpenChange={setAppearanceOpen} />
           <CustomThemeDialog
@@ -1363,11 +1410,23 @@ export const ConversationSidebar = React.memo(
                 onEditCustomCss={() => setCustomThemeOpen(true)}
                 onWebLogout={handleWebLogout}
               />
-              <SidebarCollapseButton />
+              <SidebarIconTooltip label={railLabel}>
+                <Button
+                  variant="ghost"
+                  size="icon-sm"
+                  className="text-foreground"
+                  type="button"
+                  aria-label={railLabel}
+                  aria-expanded={!showRail}
+                  onClick={handleSidebarToggle}
+                >
+                  <SidebarIcon className="size-4" />
+                </Button>
+              </SidebarIconTooltip>
             </div>
           </div>
         </SidebarFooter>
-        {!isMobile && <SidebarRail aria-label={railLabel} title={railLabel} />}
+        {!isMobile && <SidebarRail aria-label={railLabel} title={railLabel} onClick={handleSidebarToggle} />}
       </Sidebar>
     );
   },

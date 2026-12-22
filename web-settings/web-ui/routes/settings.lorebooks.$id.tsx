@@ -7,249 +7,308 @@ import { toast } from "sonner";
 
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "~/components/ui/dropdown-menu";
 import { Input } from "~/components/ui/input";
 import { Switch } from "~/components/ui/switch";
-import api from "~/services/api";
+import api, { ApiError } from "~/services/api";
 import { useSettingsStore } from "~/stores";
-import { ConfirmDeleteDialog, reportSettingsError } from "@overlay/components/settings/settings-ui";
+import { ConfirmDeleteDialog, reportSettingsError, SettingsReadStatus } from "@overlay/components/settings/settings-ui";
 import { CommitInput } from "@overlay/components/settings/commit-fields";
-import { FieldLabel, SwitchField } from "@overlay/components/tavern/tavern-ui";
 import { WorldInfoEntryEditor } from "@overlay/components/tavern/world-info-entry-editor";
 import { exportBook } from "@overlay/components/tavern/lorebooks-panel";
+import { queueSetting, useSettingsDraft } from "@overlay/hooks/use-settings-draft";
+import { useSettingsRead } from "@overlay/hooks/use-settings-read";
 import { diffObjects, entryMatchesQuery, entryTitle, formatKeyList } from "@overlay/lib/tavern";
-import type { EntryResult, Lorebook, WorldInfoEntry } from "@overlay/types/tavern";
+import type { EntryResult, Lorebook, LorebookSummary, WorldInfoEntry } from "@overlay/types/tavern";
 
-/** Entries shown at once; the rest come with "show more" (a book can have thousands). */
 const PAGE_SIZE = 100;
 
-/**
- * One world book: its name, description and switch, a searchable list of entries, and the seven-group entry editor.
- * The entries are fetched as a whole (the settings snapshot carries only a summary); every change goes out as a patch
- * of the changed fields and the book here is updated from the server's reply. When the book's fingerprint in the
- * settings snapshot differs from the one this page knows, the book was changed elsewhere and is fetched again.
- */
+type Edit = { uid: number | "book"; field: string; value: unknown; failed?: boolean };
+
+function patchesByTarget(edits: Edit[]) {
+  const patches = new Map<Edit["uid"], Record<string, unknown>>();
+  for (const { uid, field, value } of edits) {
+    const patch = patches.get(uid) ?? {};
+    patch[field] = value;
+    patches.set(uid, patch);
+  }
+  return patches;
+}
+
 export default function SettingsLorebookPage() {
+  const { id = "" } = useParams();
+  return <LorebookPage key={id} id={id} />;
+}
+
+function LorebookPage({ id }: { id: string }) {
   const { t } = useTranslation("tavern");
-  const { id } = useParams();
   const navigate = useNavigate();
+  const path = `lorebooks/${id}`;
+  const { config, setConfig, error, retry } = useSettingsRead(path, () => api.get<Lorebook>(path));
   const remoteRev = useSettingsStore((state) => state.settings?.lorebooks?.find((book) => book.id === id)?.rev);
-  const [book, setBook] = React.useState<Lorebook | null>(null);
-  const [missing, setMissing] = React.useState(false);
-  const [query, setQuery] = React.useState("");
-  const [limit, setLimit] = React.useState(PAGE_SIZE);
+  const [edits, setEdits] = useSettingsDraft<Edit[]>(`${path}:edits`, []);
+  const [query, setQuery] = useSettingsDraft(`${path}:query`, "");
+  const [limit, setLimit] = useSettingsDraft(`${path}:limit`, PAGE_SIZE);
   const [open, setOpen] = React.useState<ReadonlySet<number>>(new Set());
+  const [added, setAdded] = React.useState<number | null>(null);
+  const addButton = React.useRef<HTMLButtonElement>(null);
   const [deleteBook, setDeleteBook] = React.useState(false);
   const [deletingEntry, setDeletingEntry] = React.useState<WorldInfoEntry | null>(null);
   const [busy, setBusy] = React.useState(false);
-  const inflight = React.useRef(0);
-  const chain = React.useRef<Promise<unknown>>(Promise.resolve());
-  const knownRev = React.useRef<string | null>(null);
+  const [adding, setAdding] = React.useState(false);
+  const addingRef = React.useRef(false);
 
-  const load = React.useCallback(async () => {
-    if (!id) return;
-    try {
-      const loaded = await api.get<Lorebook>(`lorebooks/${id}`);
-      knownRev.current = loaded.rev;
-      setBook(loaded);
-      setMissing(false);
-    } catch {
-      setMissing(true);
-    }
-  }, [id]);
-
+  // The settings event carries a fingerprint, not the entries. Only a new event can prompt a refresh.
+  const previousRev = React.useRef(remoteRev);
   React.useEffect(() => {
-    setBook(null);
-    knownRev.current = null;
-    void load();
-  }, [load]);
+    if (previousRev.current === remoteRev) return;
+    previousRev.current = remoteRev;
+    if (remoteRev !== undefined && config && config.rev !== remoteRev) void retry();
+  }, [remoteRev, config, retry]);
 
-  // Changed elsewhere (the App, another tab): the fingerprint in the settings snapshot is not the one we know.
-  React.useEffect(() => {
-    if (remoteRev !== undefined && knownRev.current !== null && remoteRev !== knownRev.current && inflight.current === 0) {
-      void load();
-    }
-  }, [remoteRev, load]);
+  const book = React.useMemo(() => {
+    if (!config || !edits.length) return config;
+    const patches = patchesByTarget(edits);
+    return {
+      ...config,
+      ...patches.get("book"),
+      entries: config.entries.map((entry) => {
+        const patch = patches.get(entry.uid);
+        return patch ? { ...entry, ...patch } : entry;
+      }),
+    };
+  }, [config, edits]);
+  const shown = React.useMemo(() => book?.entries.filter((entry) => entryMatchesQuery(entry, query)) ?? [], [book, query]);
 
-  /** Run [work] after the earlier edits were answered, so replies cannot arrive out of order. */
-  const enqueue = React.useCallback(
-    <T,>(work: () => Promise<T>, onDone: (result: T) => void) => {
-      inflight.current += 1;
-      chain.current = chain.current
-        .then(work)
-        .then(onDone, (error: unknown) => {
-          reportSettingsError(error, t("common.saveFailed"));
-          void load();
-        })
-        .finally(() => {
-          inflight.current -= 1;
-        });
-    },
-    [load, t],
+  const back = (
+    <Button variant="ghost" size="sm" asChild>
+      <Link to="/settings/extensions?tab=lorebook">
+        <ArrowLeft className="size-4" />
+        {t("worldinfo.backToBooks")}
+      </Link>
+    </Button>
   );
+  const readStatus = error instanceof ApiError && error.code === 404 ? (
+    <div role="alert" className="flex items-center gap-2 text-sm text-muted-foreground">
+      {t("worldinfo.bookNotFound")}
+      <Button variant="outline" size="sm" onClick={() => void retry()}>{t("common.retry")}</Button>
+    </div>
+  ) : <SettingsReadStatus error={error} retry={retry} stale={!!config} />;
+  if (!book) return <div className="space-y-3">{back}{readStatus}</div>;
 
-  const entries = book?.entries;
-  const shown = React.useMemo(() => (entries ?? []).filter((entry) => entryMatchesQuery(entry, query)), [entries, query]);
-
-  if (missing || !id) {
-    return <p className="text-sm text-muted-foreground">{t("worldinfo.bookNotFound")}</p>;
-  }
-  if (!book) {
-    return <p className="text-sm text-muted-foreground">{t("common.loading")}</p>;
-  }
-
-  const toggleOpen = (uid: number) =>
+  const { entries } = book;
+  const failed = patchesByTarget(edits.filter((edit) => edit.failed));
+  const toggleOpen = (uid: number) => {
+    if (added === uid) {
+      setAdded(null);
+      addButton.current?.focus();
+      return;
+    }
     setOpen((current) => {
       const next = new Set(current);
       if (!next.delete(uid)) next.add(uid);
       return next;
     });
-
-  const updateEntry = (uid: number, transform: (entry: WorldInfoEntry) => WorldInfoEntry) => {
-    const before = book.entries.find((entry) => entry.uid === uid);
-    if (!before) return;
-    const after = transform(before);
-    const patch = diffObjects(before, after);
-    if (Object.keys(patch).length === 0) return;
-    setBook((current) => current && { ...current, entries: current.entries.map((entry) => (entry.uid === uid ? after : entry)) });
-    enqueue(
-      () => api.put<EntryResult>(`lorebooks/${id}/entries/${uid}`, patch),
-      (result) => {
-        knownRev.current = result.rev;
-        // The edited value is what is shown while more edits are on their way; the reply replaces it once idle.
-        if (inflight.current <= 1) {
-          setBook((current) => current && { ...current, rev: result.rev, entries: current.entries.map((entry) => (entry.uid === uid ? result.entry : entry)) });
-        }
-      },
-    );
   };
 
-  const patchBook = (patch: { name?: string; description?: string; enabled?: boolean }) => {
-    setBook((current) => current && { ...current, ...patch });
-    enqueue(() => api.put(`lorebooks/${id}`, patch), () => undefined);
+  // Keep pending fields separate from the last read so refreshes and earlier replies cannot erase a draft.
+  const save = (uid: Edit["uid"], patch: Record<string, unknown>) => {
+    const changes: Edit[] = Object.entries(patch).map(([field, value]) => ({ uid, field, value }));
+    setEdits((current) => [
+      ...current.filter((item) => item.uid !== uid || !(item.field in patch)),
+      ...changes,
+    ]);
+    void queueSetting(path, async () => {
+      if (uid === "book") {
+        const summary = await api.put<LorebookSummary>(path, patch);
+        setConfig((current) => current && { ...current, ...summary });
+      } else {
+        const { entry, rev } = await api.put<EntryResult>(`${path}/entries/${uid}`, patch);
+        setConfig((current) => current && {
+          ...current, rev, entries: current.entries.map((item) => item.uid === uid ? entry : item),
+        });
+      }
+      setEdits((current) => current.filter((item) => !changes.includes(item)));
+    }).catch((reason: unknown) => {
+      setEdits((current) => current.map((item) => changes.includes(item) ? { ...item, failed: true } : item));
+      reportSettingsError(reason, t("common.saveFailed"));
+    });
+  };
+
+  const updateEntry = (entry: WorldInfoEntry, transform: (entry: WorldInfoEntry) => WorldInfoEntry) => {
+    const patch = diffObjects(entry, transform(entry));
+    if (Object.keys(patch).length) save(entry.uid, patch);
   };
 
   const addEntry = async () => {
+    if (addingRef.current) return;
+    addingRef.current = true;
+    setAdding(true);
     try {
-      const result = await api.post<EntryResult>(`lorebooks/${id}/entries`, {});
-      knownRev.current = result.rev;
-      setBook((current) => current && { ...current, rev: result.rev, entryCount: current.entryCount + 1, entries: [...current.entries, result.entry] });
-      setQuery("");
-      setLimit((current) => Math.max(current, book.entries.length + 1));
-      setOpen((current) => new Set(current).add(result.entry.uid));
-    } catch (error) {
-      reportSettingsError(error, t("common.createFailed"));
-    }
-  };
-
-  const removeEntry = async (entry: WorldInfoEntry) => {
-    try {
-      const result = await api.delete<{ rev: string }>(`lorebooks/${id}/entries/${entry.uid}`);
-      knownRev.current = result.rev;
-      setBook((current) => current && { ...current, rev: result.rev, entryCount: current.entryCount - 1, entries: current.entries.filter((item) => item.uid !== entry.uid) });
-    } catch (error) {
-      reportSettingsError(error, t("common.deleteFailed"));
-    }
-  };
-
-  const setAllEnabled = async (enabled: boolean) => {
-    // With a search active only the entries it found change; otherwise the whole book.
-    const uids = query.trim() === "" ? null : shown.map((entry) => entry.uid);
-    try {
-      const result = await api.put<{ rev: string }>(`lorebooks/${id}/entries`, uids ? { enabled, uids } : { enabled });
-      knownRev.current = result.rev;
-      setBook((current) => current && {
-        ...current,
-        rev: result.rev,
-        entries: current.entries.map((entry) => (uids === null || uids.includes(entry.uid) ? { ...entry, disable: !enabled } : entry)),
+      const { entry, rev } = await queueSetting(path, () => api.post<EntryResult>(`${path}/entries`, {}));
+      setConfig((current) => {
+        if (!current || current.entries.some((item) => item.uid === entry.uid)) return current;
+        return { ...current, rev, entryCount: current.entryCount + 1, entries: [...current.entries, entry] };
       });
-    } catch (error) {
-      reportSettingsError(error, t("common.saveFailed"));
+      setAdded(entry.uid);
+    } catch (reason) {
+      reportSettingsError(reason, t("common.createFailed"));
+    } finally {
+      addingRef.current = false;
+      setAdding(false);
     }
   };
 
-  const visible = shown.slice(0, limit);
+  const removeEntry = async ({ uid }: WorldInfoEntry) => {
+    try {
+      const { rev } = await queueSetting(path, () => api.delete<{ rev: string }>(`${path}/entries/${uid}`));
+      setConfig((current) => {
+        if (!current) return current;
+        const remaining = current.entries.filter((item) => item.uid !== uid);
+        return { ...current, rev, entryCount: remaining.length, entries: remaining };
+      });
+      setEdits((current) => current.filter((item) => item.uid !== uid));
+      if (added === uid) setAdded(null);
+      setOpen((current) => {
+        const next = new Set(current);
+        next.delete(uid);
+        return next;
+      });
+      setDeletingEntry(null);
+    } catch (reason) {
+      reportSettingsError(reason, t("common.deleteFailed"));
+    }
+  };
+
+  const filtered = query.trim() !== "";
+  const setAllEnabled = async (enabled: boolean) => {
+    const matching = filtered ? new Set(shown.map((entry) => entry.uid)) : null;
+    try {
+      const { rev } = await queueSetting(path, () => api.put<{ rev: string }>(
+        `${path}/entries`, matching ? { enabled, uids: [...matching] } : { enabled },
+      ));
+      setConfig((current) => current && {
+        ...current, rev,
+        entries: current.entries.map((entry) =>
+          matching === null || matching.has(entry.uid) ? { ...entry, disable: !enabled } : entry),
+      });
+      setEdits((current) => current.filter((item) =>
+        !item.failed || item.field !== "disable" || item.uid === "book" || (matching && !matching.has(item.uid)),
+      ));
+    } catch (reason) {
+      reportSettingsError(reason, t("common.saveFailed"));
+    }
+  };
+
+  const pinned = added === null ? undefined : entries.find((entry) => entry.uid === added);
+  const results = pinned ? shown.filter((entry) => entry.uid !== pinned.uid) : shown;
+  const visible = results.slice(0, limit);
+  const remaining = results.length - visible.length;
+  const rows = pinned ? [pinned, ...visible] : visible;
   return (
-    <div className="space-y-6">
-      <div className="space-y-2">
-        <Button variant="ghost" size="sm" asChild>
-          <Link to="/settings/extensions?tab=lorebook">
-            <ArrowLeft className="size-4" />
-            {t("worldinfo.backToBooks")}
-          </Link>
-        </Button>
-        <div className="grid gap-3 md:grid-cols-2">
-          <div className="flex flex-col gap-1.5">
-            <FieldLabel>{t("worldinfo.bookName")}</FieldLabel>
-            <CommitInput value={book.name} onCommit={(name) => patchBook({ name })} />
-          </div>
-          <div className="flex flex-col gap-1.5">
-            <FieldLabel>{t("worldinfo.bookDescription")}</FieldLabel>
-            <CommitInput value={book.description} onCommit={(description) => patchBook({ description })} />
-          </div>
-        </div>
-        <SwitchField title={t("common.enabled")} checked={book.enabled} onCheckedChange={(enabled) => patchBook({ enabled })} />
+    <div className="space-y-3">
+      <h1 className="sr-only">{book.name || t("worldinfo.unnamedBook")}</h1>
+      <div className="flex flex-wrap items-center justify-between gap-1">
+        {back}
+        <DropdownMenu>
+          <DropdownMenuTrigger asChild>
+            <Button type="button" variant="ghost" size="sm">
+              <Download />{t("worldinfo.exportFormat")}<ChevronDown />
+            </Button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="end">
+            <DropdownMenuItem onSelect={() => void exportBook(book, "st", t)}>{t("worldinfo.exportTavern")}</DropdownMenuItem>
+            <DropdownMenuItem onSelect={() => void exportBook(book, "native", t)}>{t("worldinfo.exportNative")}</DropdownMenuItem>
+          </DropdownMenuContent>
+        </DropdownMenu>
       </div>
-
-      <div className="space-y-3">
-        <div className="flex flex-wrap items-center gap-2">
-          <Input
-            className="max-w-xs"
-            placeholder={t("worldinfo.search")}
-            value={query}
-            onChange={(event) => {
-              setQuery(event.target.value);
-              setLimit(PAGE_SIZE);
-            }}
-          />
-          <Button type="button" onClick={() => void addEntry()}>
-            <Plus className="size-4" />
-            {t("worldinfo.addEntry")}
-          </Button>
-          <Button type="button" variant="outline" onClick={() => void setAllEnabled(true)}>
-            {t("worldinfo.enableAll")}
-          </Button>
-          <Button type="button" variant="outline" onClick={() => void setAllEnabled(false)}>
-            {t("worldinfo.disableAll")}
-          </Button>
-          <span className="flex-1" />
-          <Button type="button" variant="outline" onClick={() => void exportBook(book, "st", t)}>
-            <Download className="size-4" />
-            {t("worldinfo.exportTavern")}
-          </Button>
-          <Button type="button" variant="outline" onClick={() => void exportBook(book, "native", t)}>
-            <Download className="size-4" />
-            {t("worldinfo.exportNative")}
-          </Button>
-          <Button type="button" variant="ghost" onClick={() => setDeleteBook(true)}>
-            <Trash2 className="size-4" />
-            {t("worldinfo.deleteBook")}
+      {readStatus}
+      {failed.size > 0 && (
+        <div role="alert" className="flex flex-wrap items-center gap-2 text-sm">
+          {t("common.unsaved")}
+          <Button type="button" variant="outline" size="sm" onClick={() => failed.forEach((patch, uid) => save(uid, patch))}>
+            {t("common.retry")}
           </Button>
         </div>
-        <p className="text-sm text-muted-foreground">{t("worldinfo.entriesCount", { p1: book.entries.length })}</p>
-
-        {book.entries.length === 0 ? (
-          <p className="rounded-xl border border-dashed px-4 py-8 text-center text-sm text-muted-foreground">{t("worldinfo.emptyEntries")}</p>
-        ) : shown.length === 0 ? (
-          <p className="rounded-xl border border-dashed px-4 py-8 text-center text-sm text-muted-foreground">{t("worldinfo.noMatch")}</p>
-        ) : (
-          <ul className="space-y-2">
-            {visible.map((entry) => (
-              <EntryRow
-                key={entry.uid}
-                entry={entry}
-                expanded={open.has(entry.uid)}
-                onToggle={() => toggleOpen(entry.uid)}
-                onChange={(transform) => updateEntry(entry.uid, transform)}
-                onDelete={() => setDeletingEntry(entry)}
-              />
-            ))}
-          </ul>
+      )}
+      <div className="flex items-center gap-3">
+        <CommitInput aria-label={t("worldinfo.bookName")} placeholder={t("worldinfo.bookName")}
+          className="min-w-0 flex-1 font-medium" value={book.name} onCommit={(name) => save("book", { name })} />
+        <label className="flex shrink-0 cursor-pointer items-center gap-2 text-sm">
+          {t("common.enabled")}
+          <Switch checked={book.enabled} aria-label={`${t("common.enabled")} ${book.name || t("worldinfo.unnamedBook")}`}
+            onCheckedChange={(enabled) => save("book", { enabled })} />
+        </label>
+      </div>
+      <details className="text-sm">
+        <summary className="cursor-pointer truncate text-muted-foreground">
+          {t("worldinfo.bookDescription")}{book.description && ` · ${book.description}`}
+        </summary>
+        <CommitInput className="mt-2" aria-label={t("worldinfo.bookDescription")} value={book.description}
+          onCommit={(description) => save("book", { description })} />
+      </details>
+      <div className="flex items-center gap-2">
+        <Input
+          type="search"
+          className="min-w-0 flex-1"
+          placeholder={t("worldinfo.search")}
+          aria-label={t("worldinfo.search")}
+          value={query}
+          onChange={(event) => {
+            setQuery(event.target.value);
+            setLimit(PAGE_SIZE);
+            setAdded(null);
+          }}
+        />
+        <Button ref={addButton} type="button" size="sm" disabled={adding} onClick={() => void addEntry()}>
+          <Plus />{t("worldinfo.addEntry")}
+        </Button>
+      </div>
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+        <span role="status" className="mr-auto text-sm text-muted-foreground tabular-nums">
+          {filtered ? t("worldinfo.matches", { matched: shown.length, total: entries.length })
+            : t("worldinfo.entriesCount", { p1: entries.length })}
+        </span>
+        {shown.length > 0 && (
+          <div className="flex max-w-full flex-wrap gap-1">
+            <Button type="button" size="sm" variant="outline" onClick={() => void setAllEnabled(true)}>
+              {filtered ? t("worldinfo.enableMatches", { count: shown.length }) : t("worldinfo.enableAll")}
+            </Button>
+            <Button type="button" size="sm" variant="outline" onClick={() => void setAllEnabled(false)}>
+              {filtered ? t("worldinfo.disableMatches", { count: shown.length }) : t("worldinfo.disableAll")}
+            </Button>
+          </div>
         )}
-        {shown.length > visible.length ? (
-          <Button type="button" variant="outline" onClick={() => setLimit((current) => current + PAGE_SIZE)}>
-            {t("worldinfo.showMore", { p1: shown.length - visible.length })}
-          </Button>
-        ) : null}
+      </div>
+      {rows.length > 0 ? (
+        <ul className="space-y-2">
+          {rows.map((entry) => (
+            <EntryRow
+              key={entry.uid}
+              entry={entry}
+              added={added === entry.uid}
+              expanded={added === entry.uid || open.has(entry.uid)}
+              onToggle={() => toggleOpen(entry.uid)}
+              onChange={(transform) => updateEntry(entry, transform)}
+              onDelete={() => setDeletingEntry(entry)}
+            />
+          ))}
+        </ul>
+      ) : (
+        <p className="py-6 text-center text-sm text-muted-foreground">
+          {entries.length === 0 ? t("worldinfo.emptyEntries") : t("worldinfo.noMatch")}
+        </p>
+      )}
+      {remaining > 0 && (
+        <Button type="button" variant="outline" onClick={() => setLimit((current) => current + PAGE_SIZE)}>
+          {t("worldinfo.showMore", { p1: Math.min(PAGE_SIZE, remaining), p2: remaining })}
+        </Button>
+      )}
+      <div className="pt-3">
+        <Button type="button" size="sm" variant="ghost" className="text-destructive hover:text-destructive"
+          onClick={() => setDeleteBook(true)}>
+          <Trash2 />{t("worldinfo.deleteBook")}
+        </Button>
       </div>
 
       <ConfirmDeleteDialog
@@ -261,11 +320,12 @@ export default function SettingsLorebookPage() {
         onConfirm={async () => {
           setBusy(true);
           try {
-            await api.delete(`lorebooks/${id}`);
+            await queueSetting(path, () => api.delete(path));
+            setEdits([]);
             toast.success(t("common.deleted"));
-            navigate("/settings/extensions?tab=lorebook");
-          } catch (error) {
-            reportSettingsError(error, t("common.deleteFailed"));
+            void navigate("/settings/extensions?tab=lorebook");
+          } catch (reason) {
+            reportSettingsError(reason, t("common.deleteFailed"));
           } finally {
             setBusy(false);
           }
@@ -278,10 +338,15 @@ export default function SettingsLorebookPage() {
         }}
         title={t("worldinfo.deleteEntryTitle")}
         description={t("worldinfo.deleteEntryMessage", { p1: deletingEntry ? entryTitle(deletingEntry) || `#${deletingEntry.uid}` : "" })}
-        loading={false}
-        onConfirm={() => {
-          if (deletingEntry) void removeEntry(deletingEntry);
-          setDeletingEntry(null);
+        loading={busy}
+        onConfirm={async () => {
+          if (!deletingEntry) return;
+          setBusy(true);
+          try {
+            await removeEntry(deletingEntry);
+          } finally {
+            setBusy(false);
+          }
         }}
       />
     </div>
@@ -290,12 +355,14 @@ export default function SettingsLorebookPage() {
 
 function EntryRow({
   entry,
+  added,
   expanded,
   onToggle,
   onChange,
   onDelete,
 }: {
   entry: WorldInfoEntry;
+  added: boolean;
   expanded: boolean;
   onToggle: () => void;
   onChange: (transform: (entry: WorldInfoEntry) => WorldInfoEntry) => void;
@@ -303,34 +370,43 @@ function EntryRow({
 }) {
   const { t } = useTranslation("tavern");
   const title = entryTitle(entry) || t("worldinfo.unnamedEntry");
+  const keywords = formatKeyList(entry.key);
+  const titleInput = React.useRef<HTMLInputElement>(null);
+  React.useLayoutEffect(() => {
+    if (!added) return;
+    titleInput.current?.focus({ preventScroll: true });
+    titleInput.current?.scrollIntoView({ block: "center" });
+  }, [added]);
   return (
     <li className="rounded-lg border" data-entry-uid={entry.uid}>
       <div className="flex items-center gap-2 px-3 py-2">
-        <button type="button" className="min-w-0 flex-1 text-left" onClick={onToggle}>
+        <button type="button" className="min-w-0 flex-1 text-left" aria-expanded={expanded} onClick={onToggle}>
           <div className="flex flex-wrap items-center gap-2">
             <p className="truncate text-sm font-medium">{title}</p>
+            {added && <Badge variant="secondary">{t("worldinfo.newEntry")}</Badge>}
             {entry.constant ? <Badge variant="outline">{t("worldinfo.constantBadge")}</Badge> : null}
           </div>
-          <p className="truncate text-xs text-muted-foreground">
-            {formatKeyList(entry.key) || t("worldinfo.noKeywords")}
-          </p>
+          {keywords.trim() !== title.trim() && (
+            <p className="truncate text-xs text-muted-foreground">{keywords || t("worldinfo.noKeywords")}</p>
+          )}
         </button>
-        <Switch
-          checked={!entry.disable}
-          aria-label={title}
-          onCheckedChange={(on) => onChange((current) => ({ ...current, disable: !on }))}
-        />
-        <Button type="button" size="icon-sm" variant="ghost" aria-label={t(expanded ? "layout.collapse" : "layout.expand")} onClick={onToggle}>
+        <Switch checked={!entry.disable} aria-label={`${t("common.enabled")} ${title}`}
+          onCheckedChange={(on) => onChange((current) => ({ ...current, disable: !on }))} />
+        <Button type="button" size="icon-sm" variant="ghost" aria-expanded={expanded}
+          aria-label={`${t(expanded ? "layout.collapse" : "layout.expand")} ${title}`} onClick={onToggle}>
           {expanded ? <ChevronUp className="size-4" /> : <ChevronDown className="size-4" />}
         </Button>
       </div>
       {expanded ? (
-        <div className="px-4 pb-3">
-          <WorldInfoEntryEditor entry={entry} onChange={onChange} />
-          <Button type="button" size="sm" variant="ghost" onClick={onDelete}>
-            <Trash2 className="size-4" />
-            {t("layout.delete")}
-          </Button>
+        <div role="group" aria-label={title} className="px-3 pb-3">
+          <WorldInfoEntryEditor entry={entry} onChange={onChange} titleRef={titleInput} />
+          <div className="flex flex-wrap justify-between gap-2">
+            {added && <Button type="button" size="sm" onClick={onToggle}>{t("worldinfo.backToResults")}</Button>}
+            <Button type="button" size="sm" variant="ghost" className="ml-auto text-destructive hover:text-destructive"
+              aria-label={`${t("layout.delete")} ${title}`} onClick={onDelete}>
+              <Trash2 />{t("layout.delete")}
+            </Button>
+          </div>
         </div>
       ) : null}
     </li>

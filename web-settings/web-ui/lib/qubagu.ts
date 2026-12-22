@@ -1,3 +1,4 @@
+import { createId } from "@overlay/lib/id";
 /**
  * 去八股：设置读写、试一试、聊天里的改动清单操作，以及读消息上改动记录的纯函数。
  * 规则、正则、AI 精修都在服务端（与 App 共用 Kotlin 代码）。
@@ -120,17 +121,17 @@ export function qubaguExportUrl(packId?: string): string {
 
 export function newReplaceRule(): QubaguReplaceRule {
   return {
-    kind: "replace", id: crypto.randomUUID(), name: "", sample: "", find: "", regex: true, replacements: [],
+    kind: "replace", id: createId(), name: "", sample: "", find: "", regex: true, replacements: [],
     dialogue: false, keepFirst: false, atEnd: false, enabled: true, refinePrompt: "",
   };
 }
 
 export function newQuotaRule(): QubaguQuotaRule {
-  return { kind: "quota", id: crypto.randomUUID(), name: "", words: [], max: 2, enabled: true, refinePrompt: "" };
+  return { kind: "quota", id: createId(), name: "", words: [], max: 2, enabled: true, refinePrompt: "" };
 }
 
 export function newRulePack(name: string, description: string): QubaguRulePack {
-  return { id: crypto.randomUUID(), name, description, enabled: true, rules: [] };
+  return { id: createId(), name, description, enabled: true, rules: [] };
 }
 
 /** 把 `packs` 里 id 为 `packId` 的包换成 `transform` 的结果。 */

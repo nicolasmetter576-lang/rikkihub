@@ -352,6 +352,8 @@ function CandidateCard({ candidate, roleName, index, whyLabel, pressingLabel, on
   onReplace: () => void;
 }) {
   const [expanded, setExpanded] = React.useState(false);
+  const { t } = useTranslation("workspace");
+  const [selecting, setSelecting] = React.useState(false);
   const [pressing, setPressing] = React.useState(false);
   const latest = React.useRef({ onClick: onCopy, onLongPress: onReplace, onPressingChange: setPressing });
   latest.current = { onClick: onCopy, onLongPress: onReplace, onPressingChange: setPressing };
@@ -365,8 +367,9 @@ function CandidateCard({ candidate, roleName, index, whyLabel, pressingLabel, on
       )}
       data-testid={`tuiqiao-candidate-${index}`}
     >
-      {/* 点按复制、长按替换：屏蔽系统长按菜单与文字选择；键盘 Enter 复制、Shift+Enter 替换。 */}
-      <button
+      {selecting ? (
+        <p className="rw-body select-text whitespace-pre-wrap break-words px-3 pt-2 text-sm">{candidate.text}</p>
+      ) : <button
         type="button"
         className="rw-body w-full select-none px-3 pt-2 text-left text-sm whitespace-pre-wrap [-webkit-touch-callout:none]"
         data-testid={`tuiqiao-candidate-text-${index}`}
@@ -383,13 +386,16 @@ function CandidateCard({ candidate, roleName, index, whyLabel, pressingLabel, on
         }}
       >
         {candidate.text}
-      </button>
-      <div className="flex items-center gap-2 px-3 pb-2 pt-1">
+      </button>}
+      <div className="flex flex-wrap items-center gap-1 px-3 pb-2 pt-1">
         {roleName !== null ? <RoleBadge name={roleName} /> : candidate.tone ? (
           <span className="rounded bg-secondary px-2 py-0.5 text-xs text-secondary-foreground">{candidate.tone}</span>
         ) : null}
         <span className="flex-1" />
         {pressing ? <span className="text-xs text-primary">{pressingLabel}</span> : null}
+        <Button size="sm" variant={selecting ? "secondary" : "ghost"} className="h-6 px-2 text-xs"
+          aria-pressed={selecting} onClick={() => setSelecting(!selecting)}>{t("writing.select_text")}</Button>
+        <Button size="sm" variant="ghost" className="h-6 px-2 text-xs text-primary" onClick={onReplace}>{t("writing.replace")}</Button>
         {candidate.why ? (
           <button type="button" className="flex items-center gap-0.5 text-xs text-muted-foreground hover:text-foreground"
             aria-expanded={expanded} onClick={() => setExpanded(v => !v)}>

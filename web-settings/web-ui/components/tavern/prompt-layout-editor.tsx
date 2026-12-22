@@ -1,3 +1,4 @@
+import { useSettingsDraft } from "@overlay/hooks/use-settings-draft";
 import * as React from "react";
 
 import dayjs from "dayjs";
@@ -45,7 +46,7 @@ import {
 } from "../../lib/tavern";
 import type { PromptEntry, PromptPreset, PromptRole } from "../../types/tavern";
 import { PromptEntryFields, type EntryChange } from "./prompt-entry-fields";
-import { FieldLabel, Hint, SwitchField } from "./tavern-ui";
+import { FieldLabel, Hint, NumberField, SwitchField } from "./tavern-ui";
 
 /** Display name: built-in entries get a translated name, the rest their own name (or identifier). */
 export function useEntryTitle() {
@@ -83,6 +84,7 @@ const ROLE_KEYS = {
 } as const;
 
 export function PromptLayoutEditor({
+  assistantId,
   preset,
   onChange,
   modelContextLength,
@@ -90,6 +92,7 @@ export function PromptLayoutEditor({
   hasPresetMessages,
   tavernMode = true,
 }: {
+  assistantId?: string;
   preset: PromptPreset;
   onChange: (preset: PromptPreset) => void;
   modelContextLength?: number | null;
@@ -105,20 +108,21 @@ export function PromptLayoutEditor({
   const showPreview = needsPromptPreview({ preset, tavernMode, messageTemplate, hasPresetMessages });
   const total = layout.reduce((count, { entry, enabled }) =>
     count + (enabled && !entry.marker ? (entry.content ?? "").length : 0), 0);
-  const [view, setView] = React.useState<EditorView>(mobile && !merged.length ? "entries" : "merged");
-  const [selectedId, setSelectedId] = React.useState<string | undefined>(merged[0]?.entry.identifier);
+  const [lastView, setView] = useSettingsDraft<EditorView>(`prompt-view:${assistantId}`, mobile && !merged.length ? "entries" : "merged");
+  const [selectedId, setSelectedId] = useSettingsDraft<string | undefined>(`prompt-entry:${assistantId}`, merged[0]?.entry.identifier);
   const [advancedId, setAdvancedId] = React.useState<string | null>(null);
   const [deleting, setDeleting] = React.useState<PromptEntry | null>(null);
   const [dragging, setDragging] = React.useState<string | null>(null);
   const [over, setOver] = React.useState<string | null>(null);
   const sheet = React.useRef<HTMLDivElement>(null);
   const selected = layout.find(({ entry }) => entry.identifier === selectedId)?.entry;
+  const view = (lastView === "preview" && !showPreview) || (lastView === "entries" && !mobile) ? "merged"
+    : lastView === "single" && !selected ? (mobile ? "entries" : "merged") : lastView;
   const single = view === "single" ? selected : undefined;
   const advancedIndex = layout.findIndex(({ entry }) => entry.identifier === advancedId);
   const advanced = layout[advancedIndex]?.entry;
   const showList = mobile && (view === "entries" || view === "single");
-  if ((view === "preview" && !showPreview) || (view === "entries" && !mobile)) setView("merged");
-  if (view === "single" && !selected) setView(mobile ? "entries" : "merged");
+
 
   function selectEntry(identifier: string, entries: LayoutEntry[]) {
     setSelectedId(identifier);
@@ -208,7 +212,8 @@ export function PromptLayoutEditor({
                 <button
                   type="button"
                   draggable
-                  aria-label={t("layout.drag")}
+                  aria-label={`${t("layout.drag")} ${entryTitle(entry)}`}
+                  onClick={() => setAdvancedId(entry.identifier)}
                   className="flex w-6 shrink-0 cursor-grab items-center justify-center self-stretch text-muted-foreground"
                   onDragStart={(event) => {
                     event.dataTransfer.effectAllowed = "move";
@@ -232,6 +237,7 @@ export function PromptLayoutEditor({
                   size="icon-sm"
                   variant="ghost"
                   aria-label={t("layout.advanced")}
+                  aria-description={entryTitle(entry)}
                   title={t("layout.advanced")}
                   onClick={() => setAdvancedId(entry.identifier)}
                 >
@@ -453,6 +459,7 @@ export function SeamlessMergedEditor({
         if (typeof ref === "function") ref(node);
         else if (ref) (ref as React.MutableRefObject<HTMLDivElement | null>).current = node;
       }}
+      data-settings-scroll=""
       className="min-h-0 flex-1 overflow-y-auto bg-muted/20 px-3 py-2"
     >
       {entries.map(({ entry }, index) => {
@@ -604,7 +611,7 @@ function MobileEntrySheet({ entry, entries, onChange, onSelect, onAdvanced, onCl
           >
             {t("layout.nextEntry")}<ChevronRight />
           </Button>
-          <Button type="button" variant="ghost" size="icon-sm" aria-label={t("layout.advanced")} onClick={onAdvanced}>
+          <Button type="button" variant="ghost" size="icon-sm" aria-label={`${t("layout.advanced")} ${entryTitle(entry)}`} onClick={onAdvanced}>
             <SlidersHorizontal />
           </Button>
         </div>
@@ -794,15 +801,17 @@ function AssemblyOptionsCard({
           {!unlimited ? (
             <>
               <div className="flex flex-col gap-1.5">
-                <FieldLabel>{t("layout.contextSize")}</FieldLabel>
-                <CommitInt value={options.contextSize} min={1} onCommit={(value) => onChange(withContextSize(preset, value))} />
+                <NumberField label={t("layout.contextSize")}>
+                  <CommitInt value={options.contextSize} min={1} onCommit={(value) => onChange(withContextSize(preset, value))} />
+                </NumberField>
                 {modelContextLength ? (
                   <Hint>{t("layout.contextModel", { p1: modelContextLength.toLocaleString() })}</Hint>
                 ) : null}
               </div>
               <div className="flex flex-col gap-1.5">
-                <FieldLabel>{t("layout.responseTokens")}</FieldLabel>
-                <CommitInt value={options.responseTokens} min={0} onCommit={(value) => onChange(withResponseTokens(preset, value))} />
+                <NumberField label={t("layout.responseTokens")}>
+                  <CommitInt value={options.responseTokens} min={0} onCommit={(value) => onChange(withResponseTokens(preset, value))} />
+                </NumberField>
                 <Hint>{t("layout.responseTokensDesc")}</Hint>
               </div>
             </>
@@ -814,13 +823,17 @@ function AssemblyOptionsCard({
             onCheckedChange={(on) => onChange(withSquashSystemMessages(preset, on))}
           />
           <div className="flex flex-col gap-1.5">
-            <FieldLabel>{t("layout.newChatPrompt")}</FieldLabel>
-            <CommitInput live value={options.newChatPrompt} onCommit={(text) => onChange(withNewChatPrompt(preset, text))} />
+            <label className="flex flex-col gap-1.5">
+              <FieldLabel>{t("layout.newChatPrompt")}</FieldLabel>
+              <CommitInput live value={options.newChatPrompt} onCommit={(text) => onChange(withNewChatPrompt(preset, text))} />
+            </label>
             <Hint>{t("layout.newChatPromptDesc")}</Hint>
           </div>
           <div className="flex flex-col gap-1.5">
-            <FieldLabel>{t("layout.wiFormat")}</FieldLabel>
-            <CommitInput live value={options.wiFormat} onCommit={(text) => onChange(withWiFormat(preset, text))} />
+            <label className="flex flex-col gap-1.5">
+              <FieldLabel>{t("layout.wiFormat")}</FieldLabel>
+              <CommitInput live value={options.wiFormat} onCommit={(text) => onChange(withWiFormat(preset, text))} />
+            </label>
             <Hint>{t("layout.wiFormatDesc")}</Hint>
           </div>
         </div>

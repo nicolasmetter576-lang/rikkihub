@@ -6,7 +6,7 @@ import { Check, ChevronDown, Heart, LoaderCircle, Search } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
 import { useCurrentAssistant } from "~/hooks/use-current-assistant";
-import { getModelDisplayName } from "~/lib/display";
+import { getAssistantDisplayName, getModelDisplayName } from "~/lib/display";
 import { cn } from "~/lib/utils";
 import api from "~/services/api";
 import type { ProviderModel } from "~/types";
@@ -63,9 +63,11 @@ export function modelMatchesKeywords(model: Pick<ProviderModel, "displayName" | 
 }
 
 export function ModelList(props: ModelListProps) {
+  const { t } = useTranslation("input");
   const { settings, currentAssistant } = useCurrentAssistant();
   const choice = chatChoice(settings, currentAssistant ?? undefined);
   return <ModelPicker {...props} choice={choice} disabled={props.disabled || !currentAssistant}
+    label={t("model_list.assistant", { name: getAssistantDisplayName(currentAssistant) })}
     onChange={async next => {
       if (!currentAssistant || (choice.modelId === next.modelId && (choice.cliEffort ?? null) === next.cliEffort)) return;
       const model = settings?.providers.flatMap(p => p.models).find(m => m.id === next.modelId);
@@ -117,6 +119,22 @@ export function ModelPicker({
     return favoriteModelIds.map(id => filtered.find(model => model.id === id))
       .filter((model): model is ProviderModel => !!model);
   }, [favoriteModelIds, sections]);
+  const favoriteSources = React.useMemo(() => {
+    const names = new Map<string, number>();
+    for (const model of favoriteModels) {
+      const name = getModelDisplayName(model.displayName, model.modelId);
+      names.set(name, (names.get(name) ?? 0) + 1);
+    }
+    const sources = new Map<string, string>();
+    for (const { provider, models } of sections) {
+      for (const model of models) {
+        if ((names.get(getModelDisplayName(model.displayName, model.modelId)) ?? 0) > 1) {
+          sources.set(model.id, provider.name);
+        }
+      }
+    }
+    return sources;
+  }, [favoriteModels, sections]);
   const isFavoriteSectionSelected = selectedProviderId === FAVORITE_SECTION_ID;
   const displayedModels = isFavoriteSectionSelected ? favoriteModels : (selectedSection?.models ?? []);
 
@@ -245,7 +263,7 @@ export function ModelPicker({
       </PopoverTrigger>
 
       <PopoverContent side="top" align={popoverAlign} sideOffset={8} className="w-[min(92vw,20rem)] max-h-[var(--radix-popover-content-available-height)] overflow-y-auto space-y-3 p-4">
-        <PopoverTitle className="text-sm">{t("model_list.title")}</PopoverTitle>
+        <PopoverTitle className="break-words text-sm">{trigger || label || t("model_list.title")}</PopoverTitle>
         {selected.issue && <div className="space-y-1 text-xs">
           <p className="text-destructive">{selected.label}</p>
           {selected.issue === "effortMissing" && currentModel ?
@@ -343,6 +361,7 @@ export function ModelPicker({
                 <ScrollArea className="h-auto max-h-64 **:data-[slot=scroll-area-viewport]:max-h-64">
                   <div className="space-y-0.5">
                     {displayedModels.map(model => {
+                      const source = isFavoriteSectionSelected ? favoriteSources.get(model.id) : undefined;
                       const local = (showCli || (isFavoriteSectionSelected && cli?.models.some(m => m.id === model.id))) ? cli : undefined;
                       const info = local?.catalog[model.modelId];
                       const problem = local ? !local.enabled ? "disabledHint" : cliIssue(local, model, null, need)
@@ -360,14 +379,15 @@ export function ModelPicker({
                               <span className="block truncate font-medium">{getModelDisplayName(model.displayName, model.modelId)}
                                 {isFavoriteSectionSelected && local && <small className="ml-1 text-muted-foreground">{tr("tag")}</small>}
                               </span>
-                              <span className="block text-[11px] leading-tight text-muted-foreground break-words">
+                              <span className="block text-[11px] leading-tight text-muted-foreground wrap-anywhere">
+                                {source && <strong className="font-medium text-foreground">{source} · </strong>}
                                 {reason ? tr(reason) : info?.vision === "UNKNOWN" && need === "vision" ? tr("visionUnknown") : model.modelId}
                               </span>
                             </span>
                           </button>
                           {updatingModelId === model.id ? <LoaderCircle className="size-4 animate-spin" /> : <>
                             {active && <Check className="size-4 text-primary" />}
-                            <button type="button" aria-label={t("model_list.favorites")} disabled={busy} aria-pressed={favoriteModelIdSet.has(model.id)}
+                            <button type="button" aria-label={[t("model_list.favorites"), source, getModelDisplayName(model.displayName, model.modelId)].filter(Boolean).join(" · ")} disabled={busy} aria-pressed={favoriteModelIdSet.has(model.id)}
                               className="p-1 text-muted-foreground hover:text-primary" onClick={() => void handleToggleFavorite(model)}>
                               <Heart className={cn("size-3.5", favoriteModelIdSet.has(model.id) && "fill-current text-primary")} />
                             </button>

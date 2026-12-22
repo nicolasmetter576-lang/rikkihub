@@ -9,6 +9,7 @@ import { Switch } from "~/components/ui/switch";
 import { Input } from "~/components/ui/input";
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
+import { SettingsPending } from "~/components/settings-pending";
 import {
   CreateNameDialog,
   SettingsList,
@@ -17,21 +18,27 @@ import {
   SettingsSelectField,
   reportSettingsError,
 } from "@overlay/components/settings/settings-ui";
+import { useSettingsDraft } from "@overlay/hooks/use-settings-draft";
 import { getDisplayName } from "~/lib/display";
 import { isBuiltInProvider, PROVIDER_TYPES, type ProviderType } from "@overlay/lib/settings";
 import api from "~/services/api";
 import { useSettingsStore } from "~/stores";
 import type { ProviderProfile } from "@overlay/types/settings";
 
-/** A fixed fallback: a fresh `[]` in the selector makes the store hook re-render forever while settings are still loading. */
-const NO_PROVIDERS: never[] = [];
-
 export default function SettingsProvidersPage() {
   const { t } = useTranslation("settings");
   const navigate = useNavigate();
-  const providers = useSettingsStore((state) => state.settings?.providers) ?? NO_PROVIDERS;
-  const [filter, setFilter] = React.useState<string | null>(null);
+  const providers = useSettingsStore((state) => state.settings?.providers);
+  const [filter, setFilter] = useSettingsDraft<string | null>("providers-filter", null);
+  const [selection, setSelection] = useSettingsDraft<string | null>("providers-selection", null);
+  const search = React.useRef<HTMLButtonElement>(null);
+  const searchInput = React.useRef<HTMLInputElement>(null);
   const [pending, setPending] = React.useState<ReadonlySet<string>>(new Set());
+  const [createOpen, setCreateOpen] = React.useState(false);
+  const [creating, setCreating] = React.useState(false);
+  const [createType, setCreateType] = React.useState<ProviderType>("openai");
+  if (!providers) return <SettingsPending />;
+
   const keyword = filter?.trim().toLocaleLowerCase();
   const visible = !keyword ? providers : providers.filter(provider =>
     [provider.name, provider.type, t(`provider_types.${provider.type}`),
@@ -60,9 +67,11 @@ export default function SettingsProvidersPage() {
       });
     }
   };
-  const [createOpen, setCreateOpen] = React.useState(false);
-  const [creating, setCreating] = React.useState(false);
-  const [createType, setCreateType] = React.useState<ProviderType>("openai");
+  const closeSearch = () => {
+    setFilter(null);
+    setSelection(null);
+    search.current?.focus();
+  };
 
   return (
     <div className="space-y-3">
@@ -71,13 +80,13 @@ export default function SettingsProvidersPage() {
         description={t("providers.description")}
         actions={
           <>
-            {filter !== null && (
-              <Input autoFocus className="w-52" value={filter} placeholder={t("providers.search")}
-                aria-label={t("providers.search")} onChange={event => setFilter(event.target.value)}
-                onKeyDown={event => { if (event.key === "Escape") setFilter(null); }} />
-            )}
-            <Button type="button" variant="ghost" size="icon-sm" aria-label={filter === null ? t("providers.search") : t("common.cancel")}
-              onClick={() => setFilter(filter === null ? "" : null)}>
+            <Button ref={search} type="button" variant="ghost" size="icon-sm" aria-expanded={filter !== null}
+              aria-label={filter === null ? t("providers.search") : t("providers.close_search")}
+              onClick={() => {
+                if (filter !== null) return closeSearch();
+                setFilter("");
+                requestAnimationFrame(() => searchInput.current?.focus());
+              }}>
               {filter === null ? <Search /> : <X />}
             </Button>
             <Button type="button" size="sm" onClick={() => setCreateOpen(true)}>
@@ -86,6 +95,14 @@ export default function SettingsProvidersPage() {
           </>
         }
       />
+      {filter !== null && (
+        <Input ref={searchInput} type="search" value={filter} placeholder={t("providers.search")}
+          aria-label={t("providers.search")} onChange={event => {
+            setSelection(null);
+            setFilter(event.target.value);
+          }}
+          onKeyDown={event => { if (event.key === "Escape") closeSearch(); }} />
+      )}
 
       {visible.length === 0 ? (
         <p className="py-10 text-center text-sm text-muted-foreground">
@@ -97,8 +114,9 @@ export default function SettingsProvidersPage() {
             const name = getDisplayName(provider.name, t("common.unnamed"));
             return (
               <div key={provider.id} className="flex items-center gap-2 pr-3 data-[disabled=true]:bg-muted/40 data-[disabled=true]:text-muted-foreground" data-disabled={!provider.enabled}>
-                <Link to={`/settings/providers/${provider.id}`} className="min-w-0 flex-1 hover:bg-accent/40 aria-disabled:pointer-events-none"
-                  aria-disabled={pending.has(provider.id)} onClick={event => { if (pending.has(provider.id)) event.preventDefault(); }}>
+                <Link to={`/settings/providers/${provider.id}`} className="min-w-0 flex-1 hover:bg-accent/40 aria-[current=true]:bg-accent/60"
+                  aria-current={selection === provider.id || undefined}
+                  onClick={() => setSelection(provider.id)}>
                   <SettingsListCard
                     title={name}
                     description={provider.type === "antigravity_cli" ? t("cli:local") :

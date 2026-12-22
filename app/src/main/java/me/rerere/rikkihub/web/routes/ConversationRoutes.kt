@@ -82,6 +82,7 @@ import me.rerere.rikkihub.service.agyFollowing
 import me.rerere.rikkihub.service.isAgyLocalCommand
 import me.rerere.rikkihub.service.MissingAgyFile
 import me.rerere.rikkihub.service.excludedAgyQuestion
+import me.rerere.rikkihub.service.MessageQueue
 import me.rerere.rikkihub.service.MessageQueueState
 import me.rerere.rikkihub.web.BadRequestException
 import me.rerere.rikkihub.web.ConflictException
@@ -103,12 +104,12 @@ import me.rerere.rikkihub.web.dto.ConversationQueueEvent
 import me.rerere.rikkihub.web.dto.ConversationSnapshotEvent
 import me.rerere.rikkihub.web.dto.EditMessageRequest
 import me.rerere.rikkihub.web.dto.ErrorEvent
-import me.rerere.rikkihub.web.dto.FinishEditQueuedMessageRequest
 import me.rerere.rikkihub.web.dto.ForkConversationRequest
 import me.rerere.rikkihub.web.dto.ForkConversationResponse
 import me.rerere.rikkihub.web.dto.MoveConversationRequest
 import me.rerere.rikkihub.web.dto.MoveConversationToFolderRequest
 import me.rerere.rikkihub.web.dto.PagedResult
+import me.rerere.rikkihub.web.dto.QueuedMessageDto
 import me.rerere.rikkihub.web.dto.RegenerateRequest
 import me.rerere.rikkihub.web.dto.SelectMessageNodeRequest
 import me.rerere.rikkihub.web.dto.SendMessageRequest
@@ -260,7 +261,8 @@ fun Route.conversationRoutes(
                         ?: throw BadRequestException("Invalid sort")
                 }
                 ?: MessageSearchSort.RELEVANCE
-            val results = conversationRepo.searchMessages(query, sort = sort, assistantId = assistantId)
+            val offset = call.request.queryParameters["offset"]?.toIntOrNull()?.coerceAtLeast(0) ?: 0
+            val results = conversationRepo.searchMessages(query, sort = sort, assistantId = assistantId, offset = offset)
             call.respond(results.map { result ->
                 MessageSearchResultDto(
                     nodeId = result.nodeId,
@@ -627,7 +629,7 @@ fun Route.conversationRoutes(
         }
 
         // POST /api/conversations/{id}/queue/{messageId}/begin-edit - Lock a queued message for editing
-        // 幂等：已在编辑中直接返回当前态。
+        // 幂等：已在编辑中直接返回当前态；仅当本次调用实际原子取得锁时返回 acquiredEditToken。
         post("/{id}/queue/{messageId}/begin-edit") {
             val uuid = call.parameters["id"].toUuid("conversation id")
             val messageId = call.parameters["messageId"].toUuid("message id")
@@ -636,23 +638,35 @@ fun Route.conversationRoutes(
                 throw NotFoundException("Conversation not found")
             }
 
-            val target = queueState?.messages?.firstOrNull { it.id == messageId }
-                ?: throw NotFoundException("Queued message not found")
-            if (!target.isEditing) {
-                chatService.beginEditQueuedMessage(uuid, messageId)
+            if (queueState?.messages?.none { it.id == messageId } != false) {
+                throw NotFoundException("Queued message not found")
             }
+            val acquired = chatService.beginEditQueuedMessage(uuid, messageId)
 
             val updatedState = chatService.getMessageQueueStateIfLoaded(uuid)
                 ?: MessageQueueState()
-            call.respond(HttpStatusCode.OK, updatedState.toDto())
+            if (acquired == null && updatedState.messages.none { it.id == messageId }) {
+                throw NotFoundException("Queued message not found")
+            }
+            val dto = updatedState.toDto()
+            call.respond(
+                HttpStatusCode.OK,
+                BeginEditQueueResponse(
+                    messages = dto.messages,
+                    paused = dto.paused,
+                    acquiredEditToken = acquired?.editToken?.toString(),
+                ),
+            )
         }
 
         // POST /api/conversations/{id}/queue/{messageId}/finish-edit - Finish or cancel the edit
-        // body {parts}: null = 取消编辑只解锁（不清附件）；非 null = 更新排队内容。
+        // body {parts, editToken?}: null parts = 取消编辑只解锁（不清附件）；非 null = 更新排队内容。
+        // 传入 editToken 时在队列 @Synchronized 内原子校验当前锁仍匹配该 token，避免误解或覆盖他方新取得的锁。
         post("/{id}/queue/{messageId}/finish-edit") {
             val uuid = call.parameters["id"].toUuid("conversation id")
             val messageId = call.parameters["messageId"].toUuid("message id")
-            val request = call.receive<FinishEditQueuedMessageRequest>()
+            val request = call.receive<QueueEditFinishRequest>()
+            val expectedEditToken = request.editToken?.takeIf { it.isNotBlank() }?.toUuid("edit token")
             val queueState = chatService.getMessageQueueStateIfLoaded(uuid)
             if (!conversationRepo.existsConversationById(uuid) && queueState == null) {
                 throw NotFoundException("Conversation not found")
@@ -660,8 +674,37 @@ fun Route.conversationRoutes(
             if (queueState?.messages?.none { it.id == messageId } != false) {
                 throw NotFoundException("Queued message not found")
             }
+            if (request.parts != null && request.parts.isEmptyInputMessage()) {
+                throw BadRequestException("Empty message")
+            }
 
-            chatService.finishEditQueuedMessage(uuid, messageId, request.parts, request.parts?.let { call.planPermit(uuid) })
+            val permit = request.parts?.let { call.planPermit(uuid) }
+            when (
+                chatService.finishEditQueuedMessageChecked(
+                    conversationId = uuid,
+                    messageId = messageId,
+                    parts = request.parts,
+                    siwcPermit = permit,
+                    expectedEditToken = expectedEditToken,
+                )
+            ) {
+                is MessageQueue.FinishEditResult.Applied,
+                MessageQueue.FinishEditResult.AlreadyUnlocked,
+                -> Unit
+
+                MessageQueue.FinishEditResult.NotFound ->
+                    throw NotFoundException("Queued message not found")
+
+                MessageQueue.FinishEditResult.EmptyInput ->
+                    throw BadRequestException("Empty message")
+
+                MessageQueue.FinishEditResult.LockChanged ->
+                    throw CodedApiException(
+                        HttpStatusCode.Conflict,
+                        "QUEUE_EDIT_LOCK_CHANGED",
+                        "Edit lock changed",
+                    )
+            }
             val updatedState = chatService.getMessageQueueStateIfLoaded(uuid)
                 ?: MessageQueueState()
             call.respond(HttpStatusCode.OK, updatedState.toDto())
@@ -1999,4 +2042,17 @@ private fun AcpRuntimeInfo.toDto(): CliRuntimeInfoDto = CliRuntimeInfoDto(
     usedTokens = usedTokens,
     contextTokens = contextTokens,
     title = title,
+)
+
+@Serializable
+private data class QueueEditFinishRequest(
+    val parts: List<UIMessagePart>? = null,
+    val editToken: String? = null,
+)
+
+@Serializable
+private data class BeginEditQueueResponse(
+    val messages: List<QueuedMessageDto>,
+    val paused: Boolean,
+    val acquiredEditToken: String? = null,
 )

@@ -58,7 +58,7 @@ export function WorkspaceTerminalButton({ disabled = false }: { disabled?: boole
       asChild
       variant="ghost"
       size="icon"
-      className="size-8 shrink-0 rounded-full text-muted-foreground hover:text-foreground"
+      className="size-8 shrink-0 rounded-full text-muted-foreground hover:text-foreground @sm/send:w-auto @sm/send:px-2"
       disabled={disabled}
       aria-label={t("detail.terminal")}
       title={`${bound.name} · ${t("detail.terminal")}`}
@@ -71,6 +71,7 @@ export function WorkspaceTerminalButton({ disabled = false }: { disabled?: boole
         onClick={(event) => { if (disabled) event.preventDefault(); }}
       >
         <AppearanceIcon slot="tool/square_terminal" fallback={Terminal} className="size-4" />
+        <span className="hidden text-xs @sm/send:inline">{t("detail.terminal")}</span>
       </Link>
     </Button>
   );
@@ -99,6 +100,7 @@ export function WorkspacePickerButton({
     queryFn: () => workspaceApi.list(),
     enabled: Boolean(currentAssistant),
     staleTime: 30_000,
+    retry: false,
   });
   const workspaces: Workspace[] = workspacesQuery.data ?? [];
   const boundId = currentAssistant?.workspaceId ?? null;
@@ -166,7 +168,7 @@ export function WorkspacePickerButton({
             {busy ? <LoaderCircle className="size-4 animate-spin" /> : <AppearanceIcon slot="tool/workspace" className="size-4" />}
             {bound ? (
               <span className={cn("truncate text-xs", !freehand && ["hidden", labelClassName], freehand && "max-w-36")}>{boundLabel}</span>
-            ) : null}
+            ) : <span className="hidden text-xs @3xl/composer:inline">{t("workspace.title")}</span>}
           </Button>
         </PopoverTrigger>
         <PopoverContent
@@ -225,7 +227,11 @@ export function WorkspacePickerButton({
             {workspacesQuery.isLoading ? (
               <div className="px-2 py-2 text-xs text-muted-foreground">{t("workspace.loading")}</div>
             ) : null}
-            {boundId != null && bound == null && !workspacesQuery.isLoading ? (
+            {workspacesQuery.isError && <div role="alert" className="p-2 text-xs">
+              {t("workspace.load_failed")}
+              <Button size="xs" variant="ghost" onClick={() => void workspacesQuery.refetch()}>{t("common:workbench.retry")}</Button>
+            </div>}
+            {boundId != null && bound == null && workspacesQuery.isSuccess && !workspacesQuery.isFetching ? (
               <div className="px-2 py-2 text-xs text-destructive">{t("workspace.missing")}</div>
             ) : null}
           </div>

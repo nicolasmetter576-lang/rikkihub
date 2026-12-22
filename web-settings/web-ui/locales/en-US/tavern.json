@@ -39,7 +39,14 @@
     "tryEmpty": "(empty result)",
     "tab": "Regex scripts",
     "add": "Add regex script",
-    "globalDesc": "Scripts here apply to every assistant and run before an assistant's own scripts."
+    "globalDesc": "Scripts here apply to every assistant and run before an assistant's own scripts.",
+    "moveScript": "Move regex script “{{name}}”, currently at position {{position}}",
+    "moveFirst": "Move to top",
+    "moveLast": "Move to end",
+    "targetPosition": "Target position",
+    "move": "Move",
+    "moved": "Moved “{{name}}” to position {{position}} of {{total}}",
+    "delete": "Delete script"
   },
   "sheet": {
     "title": "Author's note",
@@ -149,7 +156,7 @@
     "cooldownHint": "Can't trigger again for this many messages after it fires.",
     "delay": "Delay (messages)",
     "delayHint": "Only becomes available once the chat has at least this many messages.",
-    "setScanDepth": "Scan depth",
+    "setScanDepth": "Scan depth (messages)",
     "setScanDepthHint": "How many recent messages are searched for keywords.",
     "setBudget": "Budget (share of context, %)",
     "setBudgetHint": "The share of the context length that activated entries may use.",
@@ -180,6 +187,7 @@
     "addBook": "Add lorebook",
     "newBook": "New lorebook",
     "addEntry": "Add entry",
+    "newEntry": "New entry",
     "backToBooks": "Lorebooks",
     "bookName": "Name",
     "bookDescription": "Description",
@@ -195,11 +203,15 @@
     "importFailed": "Could not import this file",
     "exportFailed": "Could not export",
     "noKeywords": "(no keywords)",
-    "showMore": "Show {{p1}} more",
+    "showMore": "Show {{p1}} more ({{p2}} remaining)",
     "unnamedBook": "Unnamed lorebook",
     "unnamedEntry": "Unnamed entry",
     "setResetDone": "Defaults restored",
-    "deleteBook": "Delete lorebook"
+    "deleteBook": "Delete lorebook",
+    "matches": "{{matched}} of {{total}} matched",
+    "enableMatches": "Enable matches ({{count}})",
+    "disableMatches": "Disable matches ({{count}})",
+    "backToResults": "Back to results"
   },
   "common": {
     "enabled": "Enabled",
@@ -209,7 +221,10 @@
     "deleteFailed": "Could not delete",
     "saveFailed": "Could not save",
     "loading": "Loading…",
-    "cancel": "Cancel"
+    "cancel": "Cancel",
+    "retry": "Retry",
+    "unsaved": "Could not save. Your changes are still here.",
+    "closeSearch": "Clear and close search"
   },
   "layout": {
     "tabEntries": "Entries",
@@ -293,6 +308,7 @@
     "advanced": "Advanced settings",
     "markerDesc": "Filled in by the app. It can only be switched on or off and moved.",
     "tavernMode": "SillyTavern mode",
+    "tavernModeHelp": "About SillyTavern mode",
     "tavernModeDesc": "On: use the full layout, character cards, persona, author's note and assembly options. Off: use a simplified layout; selected prompt library entries and manually selected lorebooks still apply. Lorebook above/below the author's note requires this mode and an active note. Other settings are kept but not used."
   },
   "library": {
@@ -364,7 +380,7 @@
     "roleSystem": "System",
     "roleUser": "User",
     "roleAssistant": "Assistant",
-    "removeGreeting": "Delete this greeting",
+    "removeGreeting": "Delete alternate greeting {{index}}",
     "noMatch": "No character matches.",
     "startFailed": "Could not start the conversation",
     "avatarNotImage": "Pick a picture file (PNG, JPEG, WebP or GIF).",
@@ -382,7 +398,8 @@
     "pickerAssistant": "New conversations use the assistant “{{name}}”.",
     "pickerMore": "Show more ({{count}} left)",
     "pickerQuick": "Favorite characters",
-    "pickerStart": "Chat with {{name}}"
+    "pickerStart": "Chat with {{name}}",
+    "greeting": "Alternate greeting {{index}}"
   },
   "persona": {
     "title": "Your persona",
@@ -438,7 +455,11 @@
     "testRoll": "Test roll",
     "testResult": "Rolled {{p1}}",
     "nothing": "Nothing happens",
-    "outcomeUnnamed": "Unnamed outcome"
+    "outcomeUnnamed": "Unnamed outcome",
+    "delete": "Delete dice",
+    "outcome": "Outcome {{index}}",
+    "deleteOutcome": "Delete outcome {{index}}",
+    "incomplete": "Unfinished changes. Expand to continue editing."
   },
   "scripts": {
     "title": "Tavern scripts",

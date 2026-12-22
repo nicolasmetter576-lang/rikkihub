@@ -50,6 +50,7 @@ function ChainOfThought<T>({
   ...props
 }: ChainOfThoughtProps<T>) {
   const [expanded, setExpanded] = React.useState(false);
+  const stepsId = React.useId();
   const canCollapse = steps.length > collapsedVisibleCount;
   const visibleSteps = expanded || !canCollapse ? steps : steps.slice(-collapsedVisibleCount);
   const hiddenCount = Math.max(steps.length - collapsedVisibleCount, 0);
@@ -67,6 +68,8 @@ function ChainOfThought<T>({
       {canCollapse && (
         <button
           type="button"
+          aria-expanded={expanded}
+          aria-controls={stepsId}
           className={cn(
             "text-primary hover:bg-muted/60 focus-visible:ring-ring/50 mb-1 flex items-center gap-2 rounded-md px-1 py-1 text-left text-sm outline-none focus-visible:ring-[3px]",
             shouldFillCollapseControlWidth ? "w-full" : "w-fit self-start",
@@ -84,9 +87,9 @@ function ChainOfThought<T>({
         </button>
       )}
 
-      <div>
+      <div id={stepsId}>
         {visibleSteps.map((step, index) => (
-          <React.Fragment key={index}>
+          <React.Fragment key={steps.length - visibleSteps.length + index}>
             {renderStep(step, index, {
               isFirst: index === 0,
               isLast: index === visibleSteps.length - 1,
@@ -153,6 +156,15 @@ function ChainOfThoughtStepContent({
   const hasContent = Boolean(children);
   const clickable = Boolean(onClick || hasContent);
   const shouldFillMaxWidth = !collapsedAdaptiveWidth || contentVisible;
+  const contentId = React.useId();
+  const trigger = React.useRef<HTMLButtonElement>(null);
+  const content = React.useRef<HTMLDivElement>(null);
+
+  React.useLayoutEffect(() => {
+    if (!contentVisible && content.current?.contains(document.activeElement)) {
+      trigger.current?.focus();
+    }
+  }, [contentVisible]);
 
   const handleActivate = () => {
     if (onClick) {
@@ -160,6 +172,7 @@ function ChainOfThoughtStepContent({
       return;
     }
     if (hasContent) {
+      if (expanded) trigger.current?.focus();
       onExpandedChange(!expanded);
     }
   };
@@ -206,7 +219,14 @@ function ChainOfThoughtStepContent({
 
       <div className={cn("min-w-0", shouldFillMaxWidth && "flex-1")}>
         {clickable ? (
-          <button type="button" className={rowClassName} onClick={handleActivate}>
+          <button
+            ref={trigger}
+            type="button"
+            aria-expanded={onClick ? undefined : expanded}
+            aria-controls={!onClick && shouldFillMaxWidth ? contentId : undefined}
+            className={rowClassName}
+            onClick={handleActivate}
+          >
             <span className={cn("min-w-0", shouldFillMaxWidth && "flex-1")}>{label}</span>
             {extra}
             {indicator}
@@ -221,6 +241,10 @@ function ChainOfThoughtStepContent({
 
         {hasContent && !(collapsedAdaptiveWidth && !contentVisible) && (
           <div
+            ref={content}
+            id={contentId}
+            inert={!contentVisible}
+            aria-hidden={!contentVisible}
             className={cn(
               "grid transition-all duration-200 ease-out",
               shouldFillMaxWidth && "w-full",

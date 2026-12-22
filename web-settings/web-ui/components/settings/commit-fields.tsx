@@ -18,22 +18,22 @@ interface CommitBase {
 
 function useCommitText({ value, onCommit, live }: CommitBase) {
   const [text, setText] = React.useState(value);
-  const focused = React.useRef(false);
+  const edited = React.useRef(false);
   React.useEffect(() => {
-    if (!focused.current) setText(value);
+    if (!edited.current) setText(value);
   }, [value]);
   return {
     text,
-    onFocus: () => {
-      focused.current = true;
-    },
     onChange: (next: string) => {
+      edited.current = true;
       setText(next);
       if (live) onCommit(next);
     },
     onBlur: () => {
-      focused.current = false;
-      if (!live && text !== value) onCommit(text);
+      if (!edited.current) return;
+      edited.current = false;
+      if (live) setText(value);
+      else if (text !== value) onCommit(text);
     },
   };
 }
@@ -46,7 +46,6 @@ export function CommitInput({ value, onCommit, live, onKeyDown, ...props }: Comm
     <Input
       {...props}
       value={field.text}
-      onFocus={field.onFocus}
       onChange={(event) => field.onChange(event.target.value)}
       onBlur={field.onBlur}
       onKeyDown={(event) => {
@@ -65,7 +64,6 @@ export function CommitTextarea({ value, onCommit, live, ...props }: CommitBase &
     <Textarea
       {...props}
       value={field.text}
-      onFocus={field.onFocus}
       onChange={(event) => field.onChange(event.target.value)}
       onBlur={field.onBlur}
     />
@@ -90,9 +88,9 @@ export function CommitInt({
   max?: number;
 } & Omit<InputProps, "value" | "type">) {
   const [text, setText] = React.useState(String(value));
-  const focused = React.useRef(false);
+  const edited = React.useRef(false);
   React.useEffect(() => {
-    if (!focused.current) setText(String(value));
+    if (!edited.current) setText(String(value));
   }, [value]);
   const parsed = parseInteger(text);
   const invalid = text.trim() !== "" && (parsed === null || (min !== undefined && parsed < min) || (max !== undefined && parsed > max));
@@ -103,12 +101,13 @@ export function CommitInt({
       className={cn(invalid && "border-destructive", className)}
       value={text}
       aria-invalid={invalid || undefined}
-      onFocus={() => {
-        focused.current = true;
+      onChange={(event) => {
+        edited.current = true;
+        setText(event.target.value);
       }}
-      onChange={(event) => setText(event.target.value)}
       onBlur={() => {
-        focused.current = false;
+        if (!edited.current) return;
+        edited.current = false;
         if (parsed !== null && !invalid && parsed !== value) onCommit(parsed);
         else setText(String(value));
       }}
@@ -135,9 +134,9 @@ export function CommitOptionalInt({
 } & Omit<InputProps, "value" | "type">) {
   const shown = value === null || value === undefined ? "" : String(value);
   const [text, setText] = React.useState(shown);
-  const focused = React.useRef(false);
+  const edited = React.useRef(false);
   React.useEffect(() => {
-    if (!focused.current) setText(shown);
+    if (!edited.current) setText(shown);
   }, [shown]);
   const parsed = parseInteger(text);
   const empty = text.trim() === "";
@@ -149,12 +148,13 @@ export function CommitOptionalInt({
       className={cn(invalid && "border-destructive", className)}
       value={text}
       aria-invalid={invalid || undefined}
-      onFocus={() => {
-        focused.current = true;
+      onChange={(event) => {
+        edited.current = true;
+        setText(event.target.value);
       }}
-      onChange={(event) => setText(event.target.value)}
       onBlur={() => {
-        focused.current = false;
+        if (!edited.current) return;
+        edited.current = false;
         if (empty) {
           if (shown !== "") onCommit(null);
         } else if (parsed !== null && !invalid) {

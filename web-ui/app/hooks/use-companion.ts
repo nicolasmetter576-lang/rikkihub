@@ -239,6 +239,7 @@ export function useCompanion(id: string | undefined, anchor?: string, generating
   }, [data?.reports]);
   const role = !data ? t("companion.title") : data.mode === "SOLO" ? t("companion.board") : data.mode === "FUSION"
     ? data.specialist || t("companion.assistant") : t("companion.steward");
+  const panelTitle = data?.mode === "SOLO" ? t(data.board ? "companion.maintainBoard" : "companion.createBoard") : role;
   const target = React.useRef<{ id?: string; identity?: string }>({});
   React.useLayoutEffect(() => {
     target.current = { id, identity: data?.identity };
@@ -430,7 +431,7 @@ export function useCompanion(id: string | undefined, anchor?: string, generating
     if (sameRecipient()) setOpen(true);
   };
 
-  return { id, path, data, reportsByAnchor, open, setOpen, role, submit, sendDraft, busy, reviewCompact, updatedAt: query.dataUpdatedAt,
+  return { id, path, data, reportsByAnchor, open, setOpen, role, panelTitle, submit, sendDraft, busy, reviewCompact, updatedAt: query.dataUpdatedAt,
     transfer: transfer?.recipient === data?.identity ? transfer : undefined,
     inboxFocus, locateInboxItem, setInboxFocus,
     materialTarget, setMaterialTarget, openMaterials: () => {

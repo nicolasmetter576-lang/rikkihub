@@ -113,7 +113,7 @@ export function AppearanceDialog({ open, onOpenChange }: { open: boolean; onOpen
               </optgroup>
               <optgroup label={settings("nav.title")}>
                 {Object.entries(settingIcons).map(([id, [label]]) => (
-                  <option key={id} value={"settings/" + id}>{settings("nav." + label)}</option>
+                  <option key={id} value={"settings/" + id}>{label.includes(":") ? t(label) : settings("nav." + label)}</option>
                 ))}
               </optgroup>
             </select>

@@ -1,4 +1,5 @@
 import * as React from "react";
+import { useQuery } from "@tanstack/react-query";
 
 import { Archive, CopyPlus, FolderInput, Loader2, Trash2, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
@@ -8,18 +9,48 @@ import { Checkbox } from "~/components/ui/checkbox";
 import { cn } from "~/lib/utils";
 import {
   isWorkspaceSelectionAll,
+  workspaceApi,
+  sortWorkspaceEntries,
+  pruneWorkspaceSelection,
   nextSelectionForScope,
   setWorkspaceSelectionAll,
   toggleWorkspaceSelection,
   validateWorkspaceBatchPaths,
   WORKSPACE_BATCH_MAX_PATHS,
+  WORKSPACE_MAX_PATH_CHARS,
+  isSelectableWorkspaceEntry,
 } from "@overlay/lib/workspace";
-import type { WorkspaceFileEntry } from "@overlay/types/workspace";
+import type { WorkspaceFileEntry, WorkspaceStorageArea } from "@overlay/types/workspace";
 
-/**
- * 目录级多选状态。scopeKey（workspaceId/area/path）变化自动清空。
- * 忙时禁变动由 UI disabled 保证（checkbox/按钮在 pending 时不可点）。
- */
+export function useWorkspaceDirectory(
+  workspaceId: string,
+  area: WorkspaceStorageArea,
+  path: string,
+  { enabled = true, topology, view }: { enabled?: boolean; topology?: string; view?: string } = {},
+) {
+  const queryKey = ["workspace-directory", workspaceId, area, path, topology];
+  const query = useQuery({
+    queryKey,
+    queryFn: () => workspaceApi.listFiles(workspaceId, area, path),
+    enabled,
+    retry: false,
+    refetchOnWindowFocus: false,
+    refetchOnMount: "always",
+  });
+  // Re-entering a cached directory needs a current listing before it can be acted on.
+  // An ordinary refresh of this same open directory keeps its existing rows.
+  const listing = enabled && query.isFetchedAfterMount && !query.error ? query.data : undefined;
+  const entries = React.useMemo(() => sortWorkspaceEntries(listing?.entries ?? []), [listing]);
+  const selection = useWorkspaceFileSelection(JSON.stringify([...queryKey, view]));
+  const { setSelected } = selection;
+  React.useEffect(() => {
+    if (listing) setSelected((prev) => pruneWorkspaceSelection(prev, entries));
+  }, [listing, entries, setSelected]);
+  const { refetch } = query;
+  const reload = React.useCallback(async () => { if (enabled) await refetch(); }, [enabled, refetch]);
+  return { directoryKey: JSON.stringify(queryKey), entries, selection, reload, loading: !listing && !query.error, error: query.error };
+}
+
 export function useWorkspaceFileSelection(scopeKey: string) {
   // {scopeKey, selected} 合一存储：scope 变化经 nextSelectionForScope 清空
   const [state, setState] = React.useState<{ scopeKey: string; selected: ReadonlySet<string> }>(
@@ -31,33 +62,33 @@ export function useWorkspaceFileSelection(scopeKey: string) {
   const selected = state.selected;
   const setSelected = React.useCallback(
     (updater: ReadonlySet<string> | ((prev: ReadonlySet<string>) => ReadonlySet<string>)) => {
-      setState((prev) => ({
-        scopeKey: prev.scopeKey,
+      setState((prev) => prev.scopeKey !== scopeKey ? prev : ({
+        scopeKey,
         selected: typeof updater === "function" ? updater(prev.selected) : updater,
       }));
     },
-    [],
+    [scopeKey],
   );
 
   const toggle = React.useCallback((path: string) => {
     setSelected((prev) => toggleWorkspaceSelection(prev, path));
-  }, []);
+  }, [setSelected]);
 
   const setAll = React.useCallback(
     (entries: ReadonlyArray<WorkspaceFileEntry>, all: boolean) => {
       setSelected(setWorkspaceSelectionAll(entries, all));
     },
-    [],
+    [setSelected],
   );
 
   const clear = React.useCallback(() => {
     setSelected(new Set());
-  }, []);
+  }, [setSelected]);
 
   /** 批操作结束后用给定路径集替换选择（如保留失败项）。 */
   const replace = React.useCallback((paths: Iterable<string>) => {
     setSelected(new Set(paths));
-  }, []);
+  }, [setSelected]);
 
   return { selected, toggle, setAll, clear, replace, setSelected };
 }
@@ -69,6 +100,7 @@ export interface WorkspaceSelectionBarProps {
   /** 批量操作进行中（禁用全部交互） */
   pending?: boolean;
   onToggleAll: (all: boolean) => void;
+  onSelectPaths?: (paths: string[]) => void;
   onClear: () => void;
   onArchive: () => void;
   onDelete: () => void;
@@ -91,6 +123,7 @@ export function WorkspaceSelectionBar({
   busy,
   pending = false,
   onToggleAll,
+  onSelectPaths,
   onClear,
   onArchive,
   onDelete,
@@ -106,11 +139,16 @@ export function WorkspaceSelectionBar({
   const paths = React.useMemo(() => [...selected], [selected]);
   const invalidReason = validateWorkspaceBatchPaths(paths);
   const overLimit = invalidReason === "too_many";
+  const tooLong = paths.filter((path) => path.length > WORKSPACE_MAX_PATH_CHARS);
+  const selectable = React.useMemo(() => entries
+    .filter((entry) => isSelectableWorkspaceEntry(entry) && entry.path.length <= WORKSPACE_MAX_PATH_CHARS)
+    .map((entry) => entry.path), [entries]);
 
   return (
     <div
       className={cn(
-        "flex flex-wrap items-center gap-2 rounded-lg border bg-muted/30 px-2 py-1.5",
+        "@container flex min-h-11 flex-wrap items-center gap-1 border-y bg-background px-1 py-1",
+        !compact && "sticky top-12 z-10",
         className,
       )}
       data-testid="workspace-selection-bar"
@@ -127,82 +165,106 @@ export function WorkspaceSelectionBar({
           onCheckedChange={(checked) => onToggleAll(checked === true)}
           aria-label={t("selection.select_all")}
         />
-        {compact ? null : <span>{t("selection.select_all")}</span>}
+        {(!compact || !someSelected) && <span className={someSelected ? "hidden @min-[34rem]:inline" : undefined}>{t("selection.select_all")}</span>}
       </label>
-      <span className="text-xs text-muted-foreground" data-testid="selection-count">
-        {t("selection.selected", { count: selected.size })}
-      </span>
-      {overLimit ? (
-        <span className="text-xs text-destructive">
-          {t("selection.too_many", { max: WORKSPACE_BATCH_MAX_PATHS })}
-        </span>
-      ) : null}
-      <div className="ml-auto flex items-center gap-1.5">
-        {someSelected ? (
+      {someSelected && <span className="text-xs text-muted-foreground" data-testid="selection-count">
+        <span className="hidden @min-[34rem]:inline">{t("selection.selected", { count: selected.size })}</span>
+        <span className="@min-[34rem]:hidden">{selected.size}</span>
+      </span>}
+      {onSelectPaths && selectable.length > WORKSPACE_BATCH_MAX_PATHS && (
+        <select
+          className="h-7 max-w-32 rounded bg-muted px-1 text-xs"
+          aria-label={t("selection.batch")}
+          disabled={disabled}
+          value=""
+          onChange={(event) => {
+            const start = Number(event.target.value);
+            onSelectPaths(selectable.slice(start, start + WORKSPACE_BATCH_MAX_PATHS));
+          }}
+        >
+          <option value="" disabled>{t("selection.batch")}</option>
+          {Array.from({ length: Math.ceil(selectable.length / WORKSPACE_BATCH_MAX_PATHS) }, (_, index) => {
+            const start = index * WORKSPACE_BATCH_MAX_PATHS;
+            return <option key={start} value={start}>{start + 1}–{Math.min(selectable.length, start + WORKSPACE_BATCH_MAX_PATHS)}</option>;
+          })}
+        </select>
+      )}
+      {overLimit && <span className="text-xs text-destructive">
+        {t("selection.too_many", { max: WORKSPACE_BATCH_MAX_PATHS })}
+      </span>}
+      {tooLong.length > 0 && <details className="w-full break-all text-xs text-destructive">
+        <summary className="cursor-pointer">{t("selection.path_long", { count: tooLong.length })}</summary>
+        {tooLong.map((path) => <p key={path}>{path}</p>)}
+        <Button size="sm" variant="outline" disabled={disabled} onClick={() =>
+          onSelectPaths?.(paths.filter((path) => path.length <= WORKSPACE_MAX_PATH_CHARS))
+        }>{t("selection.exclude_long")}</Button>
+      </details>}
+      {someSelected && <div className="ml-auto flex flex-wrap items-center gap-0.5">
           <Button
             type="button"
-            size={compact ? "icon-sm" : "sm"}
+            size="icon-sm"
             variant="ghost"
             disabled={disabled}
             onClick={onClear}
             title={t("selection.clear")}
           >
             <X className="size-4" />
-            {compact ? null : t("selection.clear")}
           </Button>
-        ) : null}
         {onMove ? (
           <Button
             type="button"
-            size={compact ? "icon-sm" : "sm"}
+            size="icon-sm"
             variant="outline"
-            disabled={disabled || !someSelected || invalidReason != null}
+            className={compact ? "" : "@min-[34rem]:w-auto @min-[34rem]:px-2"}
+            disabled={disabled || invalidReason != null}
             onClick={onMove}
             title={t("selection.move")}
             data-testid="selection-move"
           >
             <FolderInput className="size-4" />
-            {compact ? null : t("selection.move")}
+            {!compact && <span className="hidden @min-[34rem]:inline">{t("selection.move")}</span>}
           </Button>
         ) : null}
         {onCopy ? (
           <Button
             type="button"
-            size={compact ? "icon-sm" : "sm"}
+            size="icon-sm"
             variant="outline"
-            disabled={disabled || !someSelected || invalidReason != null}
+            className={compact ? "" : "@min-[34rem]:w-auto @min-[34rem]:px-2"}
+            disabled={disabled || invalidReason != null}
             onClick={onCopy}
             title={t("selection.copy")}
             data-testid="selection-copy"
           >
             <CopyPlus className="size-4" />
-            {compact ? null : t("selection.copy")}
+            {!compact && <span className="hidden @min-[34rem]:inline">{t("selection.copy")}</span>}
           </Button>
         ) : null}
         <Button
           type="button"
-          size={compact ? "icon-sm" : "sm"}
+          size="icon-sm"
           variant="outline"
-          disabled={disabled || !someSelected || invalidReason != null}
+          className={compact ? "" : "@min-[34rem]:w-auto @min-[34rem]:px-2"}
+          disabled={disabled || invalidReason != null}
           onClick={onArchive}
           title={t("selection.download_zip")}
         >
           {pending ? <Loader2 className="size-4 animate-spin" /> : <Archive className="size-4" />}
-          {compact ? null : t("selection.download_zip")}
+          {!compact && <span className="hidden @min-[34rem]:inline">{t("selection.download_zip")}</span>}
         </Button>
         <Button
           type="button"
-          size={compact ? "icon-sm" : "sm"}
+          size="icon-sm"
           variant="outline"
-          className="text-destructive hover:bg-destructive/10 hover:text-destructive"
-          disabled={disabled || !someSelected || invalidReason != null}
+          className="text-destructive hover:bg-destructive/10 hover:text-destructive @min-[34rem]:w-auto @min-[34rem]:px-2"
+          disabled={disabled || invalidReason != null}
           onClick={onDelete}
           title={t("selection.delete")}
         >
           <Trash2 className="size-4" />
-          {compact ? null : t("selection.delete")}
+          {!compact && <span className="hidden @min-[34rem]:inline">{t("selection.delete")}</span>}
         </Button>
-      </div>
+      </div>}
     </div>
   );
 }

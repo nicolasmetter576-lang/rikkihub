@@ -56,12 +56,16 @@ export function useWorkspaceFileDialogs({
   workspaceId,
   area,
   path,
+  directoryKey,
+  entries,
   reload,
   onCreated,
 }: {
   workspaceId: string;
   area: WorkspaceStorageArea;
   path: string;
+  directoryKey: string;
+  entries: WorkspaceFileEntry[];
   reload: () => Promise<void> | void;
   onCreated: (content: WorkspaceFileContent, snapshot: FileCreationSnapshot) => void;
 }) {
@@ -80,8 +84,27 @@ export function useWorkspaceFileDialogs({
   const batchDoneRef = React.useRef<((failedPaths: string[]) => void) | null>(null);
   const [extractTarget, setExtractTarget] = React.useState<WorkspaceFileEntry | null>(null);
 
-  const currentView = React.useRef({ workspaceId, area, path, reload, onCreated });
-  currentView.current = { workspaceId, area, path, reload, onCreated };
+  const currentView = React.useRef({ directoryKey, area, reload, onCreated });
+  React.useLayoutEffect(() => {
+    const switched = currentView.current.directoryKey !== directoryKey;
+    currentView.current = { directoryKey, area, reload, onCreated };
+    if (switched) setCreateFileOpen(false);
+    if (!renameTarget && !deleteTarget && !batchTargets && !transfer && !extractTarget) return;
+    const listed = new Map(entries.map((entry) => [entry.path, entry]));
+    const changed = (entry: WorkspaceFileEntry) => {
+      const now = listed.get(entry.path);
+      return switched || !now || now.isDirectory !== entry.isDirectory ||
+        now.sizeBytes !== entry.sizeBytes || now.updatedAt !== entry.updatedAt;
+    };
+    if (renameTarget && !renaming && changed(renameTarget)) setRenameTarget(null);
+    else if (deleteTarget && !deleting && changed(deleteTarget)) setDeleteTarget(null);
+    else if (batchTargets && !batchDeleting && batchTargets.some(changed)) setBatchTargets(null);
+    else if (transfer && !transferring && transfer.entries.some(changed)) setTransfer(null);
+    else if (extractTarget && changed(extractTarget)) setExtractTarget(null);
+    else return;
+    toast.info(t("files.target_changed"));
+  }, [directoryKey, area, entries, reload, onCreated, renameTarget, deleteTarget, batchTargets, transfer,
+    extractTarget, renaming, deleting, batchDeleting, transferring, t]);
   const mounted = React.useRef(true);
   React.useEffect(() => {
     mounted.current = true;
@@ -149,10 +172,7 @@ export function useWorkspaceFileDialogs({
         onSubmit={async (name, extension) => {
           if (area !== "FILES") return;
           const snapshot = snapshotFileCreation(workspaceId, "FILES", path, name, extension);
-          const isCurrent = () => mounted.current &&
-            currentView.current.workspaceId === snapshot.workspaceId &&
-            currentView.current.area === snapshot.area &&
-            currentView.current.path === snapshot.parentPath;
+          const isCurrent = () => mounted.current && currentView.current.directoryKey === directoryKey;
           setCreating(true);
           try {
             const outcome = await createFileAndOpen({

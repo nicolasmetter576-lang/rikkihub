@@ -84,9 +84,8 @@ export function BoardManagement({
   controller: BoardController;
   section: Section;
 }) {
-  const { board, conversationId } = controller;
+  const { draftScope: scope, conversationId } = controller;
   if (!conversationId && !controller.home) return null;
-  const scope = JSON.stringify([conversationId ?? controller.home?.key, board?.id, board?.settings.revealHidden]);
   return (
     <ManagementContent
       key={scope}
@@ -220,12 +219,7 @@ function ManagementContent({
   function manage(action: string, args: object = {}, base = source) {
     const opening = action === "switch" || action === "apply";
     const leaving = action === "switch" || action === "detach";
-    const changingView =
-      action === "configure" &&
-      "patch" in args &&
-      Object.hasOwn(args.patch as object, "revealHidden");
-    const losesDraft =
-      (leaving && draft.settings) || ((leaving || changingView) && controller.editorDraft.current);
+    const losesDraft = leaving && draft.settings;
     if (action === "detach") {
       const warning = losesDraft ? t("switchDraft") + "\n" : "";
       if (!window.confirm(warning + t("settings.detachConfirm", { name: config!.name }))) return;

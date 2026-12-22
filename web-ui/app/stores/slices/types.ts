@@ -1,12 +1,13 @@
 import type { Settings, UIMessagePart } from "~/types";
 
 export interface Draft {
+  suggestionUndo?: { text: string; start: number; end: number; offset: number };
   materialAttempt?: { key: string; operation: string };
   webAttempt?: {
     key: string; operation: string; conversation: string; text: string; parts: UIMessagePart[];
     replaced?: boolean; cleared?: boolean; handled?: boolean; position?: { start: number; end: number; offset: number };
   };
-  recovery?: { owner: string; kind: "withdrawn" | "missing" | "unknown" };
+  recovery?: { owner: string; kind: "withdrawn" | "missing" | "unknown" | "paste" | "queueEdit" };
   title?: string;
   text: string;
   parts: UIMessagePart[];
@@ -34,7 +35,9 @@ export interface EditingSession {
 
 export interface SettingsSlice {
   settings: Settings | null;
+  settingsStatus: "loading" | "ready" | "interrupted" | "retrying";
   setSettings: (settings: Settings) => void;
+  setSettingsStatus: (status: SettingsSlice["settingsStatus"]) => void;
 }
 
 export interface ChatInputSlice {
@@ -46,14 +49,8 @@ export interface ChatInputSlice {
   firstSends: Record<string, { assistantId: string; draft: Draft }>;
   chatPath: string;
   chatFolder: { assistantId: string; folderId: string } | null;
-  search: {
-    query: string;
-    scope: "current" | "all";
-    sort: "RELEVANCE" | "NEWEST_FIRST" | "OLDEST_FIRST";
-    scrollTop: number;
-  } | null;
   jump: { id: string; nodeId: string; messageId?: string; query?: string } | null;
-  readingPosition: { conversationId: string; anchorId: string; offset: number } | null;
+  readingPositions: Record<string, { anchorId: string; offset: number }>;
   setDraftTitle: (key: string, title: string) => void;
   setText: (conversationId: string, text: string) => void;
   addParts: (conversationId: string, parts: UIMessagePart[]) => void;

@@ -6,6 +6,7 @@ import { useParams } from "react-router";
 import { toast } from "sonner";
 
 import { Button } from "~/components/ui/button";
+import { DropdownMenuItem } from "~/components/ui/dropdown-menu";
 import { Popover, PopoverContent, PopoverTitle, PopoverTrigger } from "~/components/ui/popover";
 import { Switch } from "~/components/ui/switch";
 import { ApiError } from "~/services/api";
@@ -30,11 +31,13 @@ export function QubaguButton({
   records,
   disabled,
   alignRight,
+  inMenu,
 }: {
   messageId: string;
   records: QubaguPartRecord[];
   disabled?: boolean;
   alignRight?: boolean;
+  inMenu?: boolean;
 }) {
   const { t } = useTranslation("settings");
   const { id: conversationId } = useParams();
@@ -72,12 +75,20 @@ export function QubaguButton({
   return (
     <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger asChild>
-        <Button aria-label={label} title={label} disabled={disabled} size={total > 0 ? "xs" : "icon-xs"} type="button" variant="ghost" data-qubagu-button>
-          <Eraser className="size-3.5" />
-          {total > 0 ? <span className="text-xs tabular-nums">{applied > 0 ? applied : total}</span> : null}
-        </Button>
+        {inMenu ? (
+          <DropdownMenuItem disabled={disabled} onSelect={event => event.preventDefault()} data-qubagu-button>
+            <Eraser className="size-3.5" />
+            {label}
+          </DropdownMenuItem>
+        ) : (
+          <Button aria-label={label} title={label} disabled={disabled} size={total > 0 ? "xs" : "icon-xs"} type="button" variant="ghost" data-qubagu-button>
+            <Eraser className="size-3.5" />
+            {total > 0 ? <span className="text-xs tabular-nums">{applied > 0 ? applied : total}</span> : null}
+          </Button>
+        )}
       </PopoverTrigger>
-      <PopoverContent side="top" align={alignRight ? "end" : "start"} className="w-[min(92vw,26rem)] space-y-2 p-3">
+      <PopoverContent side="top" align={alignRight ? "end" : "start"}
+        className="w-[min(92vw,26rem)] max-h-[var(--radix-popover-content-available-height)] space-y-2 overflow-y-auto p-3">
         <PopoverTitle className="text-sm">{t("qubagu.title")}</PopoverTitle>
         <p className="text-xs text-muted-foreground" data-qubagu-summary>
           {total > 0 ? t("qubagu.summary", { applied, total }) : scanned ? t("qubagu.none_found") : t("qubagu.mode_hint.REVIEW")}

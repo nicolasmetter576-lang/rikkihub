@@ -18,18 +18,38 @@ import { copyTextToClipboard } from "~/lib/clipboard";
 import { useSettingsStore } from "~/stores/settings";
 import { SettingsSegmented } from "@overlay/components/settings/settings-ui";
 import {
-  COMMON_LANGUAGE_TAGS, TRANSLATOR_MAX_TEXT_BYTES, translatorTextByteLength,
+  COMMON_LANGUAGE_TAGS, TRANSLATOR_MAX_TEXT_BYTES, TranslatorStreamError, translatorTextByteLength,
   buildTranslatorRequest,
+  classifyTranslatorError,
   isValidBcp47Tag,
   listTranslatorChatModels,
   readTranslateModeId,
   streamTranslate,
+  type TranslatorErrorInput,
 } from "@overlay/lib/translator";
 
+export function resolveWorkspaceTranslateError(
+  error: TranslatorErrorInput,
+  t: (key: string) => string,
+): string {
+  const classified = classifyTranslatorError(error);
+  switch (classified.code) {
+    case "incomplete_stream":
+      return t("translate.interrupted");
+    case "unreadable_stream":
+      return t("translator:error.failed");
+    case "model_unavailable":
+      return t("translator:model.unavailable");
+    case "unknown":
+      return classified.message || t("translator:error.failed");
+  }
+}
+
 type Translation =
-  | { state: "idle" | "cancelled" }
+  | { state: "idle" }
+  | { state: "cancelled"; text: string }
   | { state: "streaming"; text: string }
-  | { state: "failed"; message: string }
+  | { state: "failed"; message: string; text: string }
   | { state: "done"; text: string; keepsMarkup: boolean };
 
 const enter = "motion-safe:animate-in motion-safe:fade-in motion-safe:slide-in-from-bottom-1 motion-safe:duration-200";
@@ -64,6 +84,7 @@ export function WorkspaceTranslatePanel({ original, markdown, blocked, onApply, 
   const [applying, setApplying] = React.useState(false);
   const [applyError, setApplyError] = React.useState<string>();
   const active = React.useRef<AbortController | null>(null);
+  const partialText = React.useRef("");
   const pending = result.state === "streaming";
   const ready = result.state === "done";
   const validModel = (!choice.modelId && cli) || models.some(option => option.id === model);
@@ -75,7 +96,7 @@ export function WorkspaceTranslatePanel({ original, markdown, blocked, onApply, 
     if (blocked && pending && !task.current) {
       active.current?.abort();
       active.current = null;
-      setResult({ state: "cancelled" });
+      setResult({ state: "cancelled", text: partialText.current });
     }
   }, [blocked, pending]);
 
@@ -98,15 +119,17 @@ export function WorkspaceTranslatePanel({ original, markdown, blocked, onApply, 
     active.current?.abort();
     active.current = controller;
     setApplyError(undefined);
+    partialText.current = "";
     setResult({ state: "streaming", text: "" });
     const finish = (next: Translation) => {
       if (controller.signal.aborted || active.current !== controller) return;
       active.current = null;
       setResult(next);
     };
-    const fail = (message: string) => finish({
+    const fail = (error: TranslatorErrorInput) => finish({
       state: "failed",
-      message: message === "Translation stopped before completion" ? t("translate.interrupted") : message || t("translator:error.failed"),
+      text: partialText.current,
+      message: resolveWorkspaceTranslateError(error, t),
     });
     void streamTranslate({
       ...buildTranslatorRequest(original, tag, model, defaultModel, cli && choice.modelId ? choice.cliEffort ?? null : undefined),
@@ -115,21 +138,24 @@ export function WorkspaceTranslatePanel({ original, markdown, blocked, onApply, 
     }, {
       onEvent: event => {
         if (controller.signal.aborted || active.current !== controller) return;
-        if (event.type === "text") setResult({ state: "streaming", text: event.text });
-        else if (event.type === "error") fail(event.message);
-        else if (!event.text.trim()) fail(t("translate.empty"));
+        if (event.type === "text") {
+          partialText.current = event.text;
+          setResult({ state: "streaming", text: event.text });
+        }
+        else if (event.type === "error") fail(event);
+        else if (!event.text.trim()) finish({ state: "failed", text: partialText.current, message: t("translate.empty") });
         else finish({ state: "done", text: event.text, keepsMarkup: !markdown || event.keepsMarkup === true });
       },
-      onError: error => fail(error.message),
+      onError: error => fail(error),
       // A dropped stream may contain partial text. Only a done event can enable Apply.
-      onClose: () => fail(t("translate.interrupted")),
+      onClose: () => fail(new TranslatorStreamError("incomplete_stream")),
     }, { signal: controller.signal,
       onConnecting: value => { if (active.current === controller) setConnecting(value); },
       onProgress: value => { if (active.current === controller) setProgress(value); },
     });
   }
 
-  const text = pending || ready ? result.text.trim().replace(/\r\n?/g, "\n") : "";
+  const text = result.state !== "idle" ? result.text.trim().replace(/\r\n?/g, "\n") : "";
   const leading = original.slice(0, original.length - original.trimStart().length);
   const trailing = original.slice(original.trimEnd().length);
   const indent = leading.slice(leading.lastIndexOf("\n") + 1);
@@ -190,7 +216,7 @@ export function WorkspaceTranslatePanel({ original, markdown, blocked, onApply, 
             <div className="flex min-w-0 flex-1 justify-end" aria-live="polite">
               <span key={result.state} className={`flex items-center gap-1 text-xs text-muted-foreground ${enter}`}>
                 {pending ? <><Loader2 className="size-3.5 motion-safe:animate-spin" />{t("translator:action.translating")}</>
-                  : ready ? t("translate.preview") : result.state === "cancelled" ? t("translate.cancelled") : t("translator:input.label")}
+                  : ready ? t("translate.preview") : hasText ? t("translate.partial") : result.state === "cancelled" ? t("translate.cancelled") : t("translator:input.label")}
               </span>
             </div>
           </SheetHeader>
@@ -257,7 +283,7 @@ export function WorkspaceTranslatePanel({ original, markdown, blocked, onApply, 
               <Button size="sm" variant="outline" data-testid="translate-cancel" onClick={() => {
                 active.current?.abort();
                 active.current = null;
-                if (pending) setResult({ state: "cancelled" });
+                if (pending) setResult({ state: "cancelled", text: partialText.current });
                 setApplying(false);
               }}><Square />{t("translator:action.cancel")}</Button>
             ) : (
@@ -265,6 +291,9 @@ export function WorkspaceTranslatePanel({ original, markdown, blocked, onApply, 
                 data-testid="translate-run" onClick={() => translate()}>
                 {result.state === "idle" ? <><Languages />{t("translator:action.translate")}</> : <><RotateCw />{t("tuiqiao.retry")}</>}
               </Button>
+            )}
+            {hasText && !ready && (
+              <Button size="sm" variant="outline" data-testid="translate-copy" onClick={copy}><Copy />{t("translator:action.copy")}</Button>
             )}
             {ready && (
               <div className={`flex gap-2 ${enter}`}>

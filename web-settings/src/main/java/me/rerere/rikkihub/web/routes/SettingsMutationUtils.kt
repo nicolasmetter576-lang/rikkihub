@@ -31,6 +31,8 @@ import me.rerere.rikkihub.data.datastore.findModelById
 import me.rerere.rikkihub.data.model.Assistant
 import me.rerere.rikkihub.utils.JsonInstant
 import me.rerere.rikkihub.web.BadRequestException
+import me.rerere.rikkihub.web.ConflictException
+import me.rerere.rikkihub.data.ai.mcp.serverUrl
 import kotlin.uuid.Uuid
 
 internal val BUILTIN_PROVIDER_IDS: Set<Uuid> = DEFAULT_PROVIDERS.map { it.id }.toSet()
@@ -1021,9 +1023,15 @@ internal data class McpUpdateDraft(
     val incoming: McpServerConfig,
     /** null when `commonOptions.headers` key absent → keep stored list. */
     val headers: List<McpHeaderDraft>?,
+    val original: McpServerConfig? = null,
 )
 
-internal data class McpHeaderDraft(val name: String, val newValue: String?)
+internal data class McpHeaderDraft(
+    val name: String,
+    val newValue: String?,
+    val originalIndex: Int? = null,
+    val originalName: String? = null,
+)
 
 internal fun parseMcpUpdate(raw: JsonObject): McpUpdateDraft {
     val common = raw["commonOptions"] as? JsonObject
@@ -1078,38 +1086,66 @@ internal fun parseMcpUpdate(raw: JsonObject): McpUpdateDraft {
                     throw BadRequestException("Invalid custom header value")
                 }
             }
-            McpHeaderDraft(name = name, newValue = newValue)
+            val source = element as? JsonObject
+            val index = source?.get("originalIndex")?.let {
+                (it as? JsonPrimitive)?.contentOrNull?.toIntOrNull()
+                    ?: throw BadRequestException("Invalid original header index")
+            }
+            McpHeaderDraft(name, newValue, index, (source?.get("originalName") as? JsonPrimitive)?.contentOrNull)
         }
     } else {
         null
     }
-    val incoming = try {
-        JsonInstant.decodeFromJsonElement(McpServerConfig.serializer(), sanitizeCredentialPayloadForDecode(raw))
+    fun decode(payload: JsonObject) = try {
+        JsonInstant.decodeFromJsonElement(McpServerConfig.serializer(), sanitizeCredentialPayloadForDecode(payload))
     } catch (_: IllegalArgumentException) {
         throw BadRequestException("Invalid MCP server payload")
     }
-    return McpUpdateDraft(incoming = incoming, headers = headers)
+    val original = raw["webMcpEditBase"] as? JsonObject
+    return McpUpdateDraft(decode(JsonObject(raw - "webMcpEditBase")), headers, original?.let(::decode))
 }
 
 internal fun mergeMcpServer(existing: McpServerConfig, draft: McpUpdateDraft): McpServerConfig {
     val incoming = draft.incoming
+    val original = draft.original
+    fun <T> merge(before: T, current: T, next: T): T = when {
+        original == null || before == current || current == next -> next
+        before == next -> current
+        else -> throw ConflictException("MCP server changed")
+    }
+    if (original != null && (original.id != existing.id ||
+        (draft.headers != null && (original.serverUrl != existing.serverUrl ||
+            original.commonOptions.headers.map { it.first } != existing.commonOptions.headers.map { it.first }))
+    )) throw ConflictException("MCP server or headers changed")
+    val base = original ?: existing
+    val url = merge(base.serverUrl, existing.serverUrl, incoming.serverUrl)
+    val transport = if (original != null && base::class == incoming::class) existing else incoming
     val mergedHeaders = draft.headers?.map { header ->
-        val preserved = header.newValue
-            ?: existing.commonOptions.headers.firstOrNull { it.first == header.name }?.second.orEmpty()
+        val preserved = header.newValue ?: if (header.originalIndex != null) {
+            existing.commonOptions.headers.getOrNull(header.originalIndex)
+                ?.takeIf { it.first == header.originalName }?.second
+                ?: throw ConflictException("MCP header ${header.originalIndex + 1} changed")
+        } else {
+            existing.commonOptions.headers.firstOrNull { it.first == header.name }?.second.orEmpty()
+        }
         header.name to preserved
     } ?: existing.commonOptions.headers
     val mergedOptions = incoming.commonOptions.copy(
+        name = merge(base.commonOptions.name, existing.commonOptions.name, incoming.commonOptions.name),
+        enable = merge(base.commonOptions.enable, existing.commonOptions.enable, incoming.commonOptions.enable),
         headers = mergedHeaders,
         tools = existing.commonOptions.tools,
         oauth = existing.commonOptions.oauth,
     )
-    return when (incoming) {
-        is McpServerConfig.SseTransportServer -> incoming.copy(
+    return when (transport) {
+        is McpServerConfig.SseTransportServer -> transport.copy(
+            url = url,
             id = existing.id,
             commonOptions = mergedOptions,
         )
 
-        is McpServerConfig.StreamableHTTPServer -> incoming.copy(
+        is McpServerConfig.StreamableHTTPServer -> transport.copy(
+            url = url,
             id = existing.id,
             commonOptions = mergedOptions,
         )

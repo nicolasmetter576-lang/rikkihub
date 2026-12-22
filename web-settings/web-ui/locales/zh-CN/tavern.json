@@ -39,7 +39,14 @@
     "tryEmpty": "（结果为空）",
     "tab": "正则脚本",
     "add": "添加正则脚本",
-    "globalDesc": "这里的脚本对所有助手生效，先于助手自己的脚本运行。"
+    "globalDesc": "这里的脚本对所有助手生效，先于助手自己的脚本运行。",
+    "moveScript": "移动正则脚本「{{name}}」，当前第 {{position}} 项",
+    "moveFirst": "移到最前",
+    "moveLast": "移到最后",
+    "targetPosition": "移到第几项",
+    "move": "移动",
+    "moved": "「{{name}}」已移到第 {{position}} 项，共 {{total}} 项",
+    "delete": "删除脚本"
   },
   "sheet": {
     "title": "作者注释",
@@ -149,7 +156,7 @@
     "cooldownHint": "触发后这么多条消息内不会再次触发。",
     "delay": "延迟（消息数）",
     "delayHint": "聊天至少有这么多条消息后才会生效。",
-    "setScanDepth": "扫描深度",
+    "setScanDepth": "扫描深度（消息数）",
     "setScanDepthHint": "在最近多少条消息里找关键词。",
     "setBudget": "预算（占上下文的比例，%）",
     "setBudgetHint": "激活的条目最多能占用上下文长度的比例。",
@@ -180,6 +187,7 @@
     "addBook": "新建世界书",
     "newBook": "新世界书",
     "addEntry": "添加条目",
+    "newEntry": "新条目",
     "backToBooks": "世界书",
     "bookName": "名称",
     "bookDescription": "描述",
@@ -195,11 +203,15 @@
     "importFailed": "无法导入这个文件",
     "exportFailed": "导出失败",
     "noKeywords": "（没有关键词）",
-    "showMore": "再显示 {{p1}} 条",
+    "showMore": "再显示 {{p1}} 条（剩余 {{p2}} 条）",
     "unnamedBook": "未命名世界书",
     "unnamedEntry": "未命名条目",
     "setResetDone": "已恢复默认",
-    "deleteBook": "删除世界书"
+    "deleteBook": "删除世界书",
+    "matches": "匹配 {{matched}} / {{total}}",
+    "enableMatches": "开启匹配的 {{count}} 条",
+    "disableMatches": "停用匹配的 {{count}} 条",
+    "backToResults": "返回列表"
   },
   "common": {
     "enabled": "启用",
@@ -209,7 +221,10 @@
     "deleteFailed": "删除失败",
     "saveFailed": "保存失败",
     "loading": "加载中…",
-    "cancel": "取消"
+    "cancel": "取消",
+    "retry": "重试",
+    "unsaved": "保存失败，改动还在。",
+    "closeSearch": "清除并关闭搜索"
   },
   "layout": {
     "tabEntries": "条目列表",
@@ -293,6 +308,7 @@
     "advanced": "高级设置",
     "markerDesc": "由应用自动填入，只能开关和挪动位置。",
     "tavernMode": "酒馆模式",
+    "tavernModeHelp": "酒馆模式说明",
     "tavernModeDesc": "开启后使用完整布局、角色卡、用户设定、作者注释和组装选项。关闭时使用精简布局，选中的提示词库条目和手动选择的世界书仍会生效。世界书的作者注释上方/下方位置仍需开启酒馆模式且本回合有有效注释。其余设置保留但不生效。"
   },
   "library": {
@@ -364,7 +380,7 @@
     "roleSystem": "系统",
     "roleUser": "用户",
     "roleAssistant": "助手",
-    "removeGreeting": "删除这条开场白",
+    "removeGreeting": "删除第 {{index}} 条备选开场白",
     "noMatch": "没有符合的角色。",
     "startFailed": "无法新建对话",
     "avatarNotImage": "请选择图片文件（PNG、JPEG、WebP 或 GIF）。",
@@ -382,7 +398,8 @@
     "pickerAssistant": "新对话将使用助手「{{name}}」。",
     "pickerMore": "显示更多（还有 {{count}} 个）",
     "pickerQuick": "收藏的角色",
-    "pickerStart": "和 {{name}} 聊天"
+    "pickerStart": "和 {{name}} 聊天",
+    "greeting": "第 {{index}} 条备选开场白"
   },
   "persona": {
     "title": "用户设定",
@@ -438,7 +455,11 @@
     "testRoll": "试掷",
     "testResult": "掷出 {{p1}}",
     "nothing": "无事发生",
-    "outcomeUnnamed": "未命名档"
+    "outcomeUnnamed": "未命名档",
+    "delete": "删除骰子",
+    "outcome": "第 {{index}} 档",
+    "deleteOutcome": "删除第 {{index}} 档",
+    "incomplete": "有未完成的修改，展开可继续编辑。"
   },
   "scripts": {
     "title": "酒馆脚本",

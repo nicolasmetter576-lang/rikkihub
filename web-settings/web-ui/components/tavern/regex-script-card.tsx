@@ -1,6 +1,6 @@
 import * as React from "react";
 
-import { ChevronDown, ChevronUp, GripVertical, Trash2 } from "lucide-react";
+import { ChevronDown, ChevronUp, Trash2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
 import { Button } from "~/components/ui/button";
@@ -65,19 +65,20 @@ export function RegexScriptCard({
 }) {
   const { t } = useTranslation("tavern");
   const [expanded, setExpanded] = React.useState(false);
+  const title = script.scriptName.trim() || t("regex.unnamed");
   return (
-    <div className="rounded-lg border">
+    <div className="rounded-lg border" role="group" aria-label={title}>
       <div className="flex items-center gap-2 pr-2">
         {dragHandle ?? <span className="w-2" />}
-        <button type="button" className="min-w-0 flex-1 py-3 text-left" onClick={() => setExpanded((value) => !value)}>
-          <p className="truncate text-sm font-medium">{script.scriptName.trim() ? script.scriptName : t("regex.unnamed")}</p>
+        <button type="button" aria-expanded={expanded} className="min-w-0 flex-1 py-3 text-left" onClick={() => setExpanded((value) => !value)}>
+          <p className="truncate text-sm font-medium">{title}</p>
         </button>
         <Switch
           checked={!script.disabled}
-          aria-label={script.scriptName}
+          aria-label={`${t("common.enabled")} ${title}`}
           onCheckedChange={(enabled) => onChange({ ...script, disabled: !enabled })}
         />
-        <Button type="button" size="icon-sm" variant="ghost" aria-label={t(expanded ? "layout.collapse" : "layout.expand")} onClick={() => setExpanded((value) => !value)}>
+        <Button type="button" size="icon-sm" variant="ghost" aria-expanded={expanded} aria-label={`${t(expanded ? "layout.collapse" : "layout.expand")} ${title}`} onClick={() => setExpanded((value) => !value)}>
           {expanded ? <ChevronUp className="size-4" /> : <ChevronDown className="size-4" />}
         </Button>
       </div>
@@ -116,19 +117,21 @@ function RegexScriptFields({
 
   return (
     <div className="flex flex-col gap-3 px-4 pb-4">
-      <div className="flex flex-col gap-1.5">
+      <label className="flex flex-col gap-1.5">
         <FieldLabel>{t("regex.assistantName")}</FieldLabel>
         <CommitInput live={live} value={script.scriptName} onCommit={(scriptName) => onChange({ ...script, scriptName })} />
-      </div>
+      </label>
 
       <div className="flex flex-col gap-1.5">
-        <FieldLabel>{t("regex.assistantFindRegex")}</FieldLabel>
-        <CommitInput
-          className={cn("font-mono", check?.status === "invalid" && "border-destructive")}
-          placeholder="/\b\w+@\w+\.\w+\b/g"
-          value={script.findRegex}
-          onCommit={(findRegex) => onChange({ ...script, findRegex: normalizeFindRegex(findRegex) })}
-        />
+        <label className="flex flex-col gap-1.5">
+          <FieldLabel>{t("regex.assistantFindRegex")}</FieldLabel>
+          <CommitInput
+            className={cn("font-mono", check?.status === "invalid" && "border-destructive")}
+            placeholder="/\b\w+@\w+\.\w+\b/g"
+            value={script.findRegex}
+            onCommit={(findRegex) => onChange({ ...script, findRegex: normalizeFindRegex(findRegex) })}
+          />
+        </label>
         {check?.status === "invalid" ? (
           <p className="text-xs text-destructive">
             {check.message ? t("regex.findInvalidDetail", { p1: check.message }) : t("regex.findInvalid")}
@@ -139,31 +142,35 @@ function RegexScriptFields({
       </div>
 
       <div className="flex flex-col gap-1.5">
-        <FieldLabel>{t("regex.assistantReplaceString")}</FieldLabel>
-        <CommitTextarea
-          live={live}
-          rows={2}
-          placeholder="[EMAIL]"
-          value={script.replaceString}
-          onCommit={(replaceString) => onChange({ ...script, replaceString })}
-        />
+        <label className="flex flex-col gap-1.5">
+          <FieldLabel>{t("regex.assistantReplaceString")}</FieldLabel>
+          <CommitTextarea
+            live={live}
+            rows={2}
+            placeholder="[EMAIL]"
+            value={script.replaceString}
+            onCommit={(replaceString) => onChange({ ...script, replaceString })}
+          />
+        </label>
         <Hint>{t("regex.replaceHint")}</Hint>
       </div>
 
       <div className="flex flex-col gap-1.5">
-        <FieldLabel>{t("regex.trim")}</FieldLabel>
-        <CommitTextarea
-          live={live}
-          rows={2}
-          value={script.trimStrings.join("\n")}
-          onCommit={(text) => onChange({ ...script, trimStrings: text.split("\n").filter((line) => line !== "") })}
-        />
+        <label className="flex flex-col gap-1.5">
+          <FieldLabel>{t("regex.trim")}</FieldLabel>
+          <CommitTextarea
+            live={live}
+            rows={2}
+            value={script.trimStrings.join("\n")}
+            onCommit={(text) => onChange({ ...script, trimStrings: text.split("\n").filter((line) => line !== "") })}
+          />
+        </label>
         <Hint>{t("regex.trimHint")}</Hint>
       </div>
 
       <div className="flex flex-col gap-1.5">
         <FieldLabel>{t("regex.assistantAffectingScopes")}</FieldLabel>
-        <ChipRow>
+        <ChipRow label={t("regex.assistantAffectingScopes")}>
           {PLACEMENTS.map(([point, key]) => (
             <Chip
               key={point}
@@ -198,21 +205,21 @@ function RegexScriptFields({
       <div className="flex flex-col gap-1.5">
         <FieldLabel>{t("regex.depth")}</FieldLabel>
         <div className="grid grid-cols-2 gap-3">
-          <div className="flex flex-col gap-1.5">
+          <label className="flex flex-col gap-1.5">
             <FieldLabel>{t("regex.depthMin")}</FieldLabel>
             <CommitOptionalInt value={script.minDepth} onCommit={(minDepth) => onChange({ ...script, minDepth })} />
-          </div>
-          <div className="flex flex-col gap-1.5">
+          </label>
+          <label className="flex flex-col gap-1.5">
             <FieldLabel>{t("regex.depthMax")}</FieldLabel>
             <CommitOptionalInt value={script.maxDepth} onCommit={(maxDepth) => onChange({ ...script, maxDepth })} />
-          </div>
+          </label>
         </div>
         <Hint>{t("regex.depthHint")}</Hint>
       </div>
 
       <div className="flex flex-col gap-1.5">
         <FieldLabel>{t("regex.substitute")}</FieldLabel>
-        <ChipRow>
+        <ChipRow label={t("regex.substitute")}>
           {SUBSTITUTES.map(([mode, key]) => (
             <Chip key={mode} selected={script.substituteRegex === mode} onClick={() => onChange({ ...script, substituteRegex: mode })}>
               {t(key)}
@@ -224,9 +231,10 @@ function RegexScriptFields({
       <TryRun script={script} tools={tools} />
 
       <div>
-        <Button type="button" size="sm" variant="ghost" onClick={onDelete}>
+        <Button type="button" size="sm" variant="ghost" className="text-destructive hover:text-destructive"
+          aria-label={`${t("regex.delete")} ${script.scriptName.trim() || t("regex.unnamed")}`} onClick={onDelete}>
           <Trash2 className="size-4" />
-          {t("layout.delete")}
+          {t("regex.delete")}
         </Button>
       </div>
     </div>
@@ -258,8 +266,10 @@ function TryRun({ script, tools }: { script: RegexScript; tools: RegexTools }) {
   }, [tools, script, sample]);
   return (
     <div className="flex flex-col gap-1.5">
-      <FieldLabel>{t("regex.try")}</FieldLabel>
-      <Textarea rows={2} value={sample} onChange={(event) => setSample(event.target.value)} />
+      <label className="flex flex-col gap-1.5">
+        <FieldLabel>{t("regex.try")}</FieldLabel>
+        <Textarea rows={2} value={sample} onChange={(event) => setSample(event.target.value)} />
+      </label>
       <Hint>{t("regex.tryHint")}</Hint>
       {result !== null ? (
         <pre
@@ -273,29 +283,5 @@ function TryRun({ script, tools }: { script: RegexScript; tools: RegexTools }) {
         </pre>
       ) : null}
     </div>
-  );
-}
-
-/** A grip a script card or layout entry can be dragged by (native drag and drop). */
-export function DragGrip({
-  label,
-  onDragStart,
-  onDragEnd,
-}: {
-  label: string;
-  onDragStart: (event: React.DragEvent<HTMLButtonElement>) => void;
-  onDragEnd: () => void;
-}) {
-  return (
-    <button
-      type="button"
-      draggable
-      aria-label={label}
-      onDragStart={onDragStart}
-      onDragEnd={onDragEnd}
-      className="flex size-10 shrink-0 cursor-grab items-center justify-center text-muted-foreground"
-    >
-      <GripVertical className="size-4" />
-    </button>
   );
 }

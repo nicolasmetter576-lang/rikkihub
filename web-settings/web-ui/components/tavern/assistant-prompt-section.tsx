@@ -1,5 +1,6 @@
 import * as React from "react";
 
+import { Info } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
 import { presetRegexScripts, withPresetRegexScripts } from "../../lib/tavern";
@@ -9,7 +10,8 @@ import { useRegexTools } from "./regex-tools";
 import { RegexScriptList } from "./regex-script-list";
 import { ScriptManager } from "./tavern-scripts";
 import { Button } from "~/components/ui/button";
-import { Hint, SwitchField } from "./tavern-ui";
+import { Switch } from "~/components/ui/switch";
+import { Hint } from "./tavern-ui";
 
 /**
  * The prompt part of the assistant page: the SillyTavern mode switch, the layout of entries and assembly options, then
@@ -38,25 +40,32 @@ export function AssistantPromptSection({
   const { t } = useTranslation("tavern");
   const tools = useRegexTools(assistantId);
   const [manage, setManage] = React.useState(false);
+  const [showHelp, setShowHelp] = React.useState(false);
   return (
     <div className="flex flex-col gap-6">
-      <section className="flex flex-col gap-3" data-section="tavern-mode">
-        <SwitchField
-          title={t("layout.tavernMode")}
-          description={t("layout.tavernModeDesc")}
-          checked={tavernMode}
-          onCheckedChange={onTavernModeChange}
-        />
-      </section>
-      {tavernMode && (
-        <Button type="button" size="sm" variant="outline" onClick={() => setManage(true)}>
-          {t("scripts.title")}
-        </Button>
-      )}
-      {manage && <ScriptManager assistantId={assistantId} onClose={() => setManage(false)} />}
-      <section className="flex flex-col gap-3" data-section="prompt-layout">
-        <h3 className="text-sm font-medium">{t("layout.title")}</h3>
+      <section className="flex flex-col gap-2" data-section="prompt-layout">
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+          <h3 className="mr-auto text-sm font-medium">{t("layout.title")}</h3>
+          {tavernMode && (
+            <Button type="button" size="sm" variant="outline" onClick={() => setManage(true)}>
+              {t("scripts.title")}
+            </Button>
+          )}
+          <div className="flex items-center" data-section="tavern-mode">
+            <label className="flex min-h-8 cursor-pointer items-center gap-2 text-sm">
+              {t("layout.tavernMode")}
+              <Switch checked={tavernMode} onCheckedChange={onTavernModeChange} aria-label={t("layout.tavernMode")} />
+            </label>
+            <Button type="button" variant="ghost" size="icon-sm"
+              aria-label={t("layout.tavernModeHelp")} aria-expanded={showHelp} onClick={() => setShowHelp(value => !value)}>
+              <Info className="text-muted-foreground" />
+            </Button>
+          </div>
+        </div>
+        {showHelp && <Hint>{t("layout.tavernModeDesc")}</Hint>}
+        {manage && <ScriptManager assistantId={assistantId} onClose={() => setManage(false)} />}
         <PromptLayoutEditor
+          assistantId={assistantId}
           preset={preset}
           onChange={onChange}
           modelContextLength={modelContextLength}

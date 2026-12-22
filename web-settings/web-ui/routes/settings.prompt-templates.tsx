@@ -1,3 +1,6 @@
+import { useSettingsRead } from "@overlay/hooks/use-settings-read";
+import { useSettingsDraft } from "@overlay/hooks/use-settings-draft";
+import { SettingsReadStatus } from "@overlay/components/settings/settings-ui";
 import * as React from "react";
 
 import { useTranslation } from "react-i18next";
@@ -6,6 +9,7 @@ import { toast } from "sonner";
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
 import { Textarea } from "~/components/ui/textarea";
+import { copyTextToClipboard } from "~/lib/clipboard";
 import { getAssistantDisplayName } from "~/lib/display";
 import { extractErrorMessage } from "~/lib/error";
 import { SettingsPageHeader } from "@overlay/components/settings/settings-ui";
@@ -19,12 +23,10 @@ import {
   promptTemplateFileName,
   selectPromptTemplate,
   setAssistantPromptTemplate,
-  summarizeIssues,
 } from "@overlay/lib/prompt-templates";
 import type {
   PromptTemplateImportMode,
   PromptTemplateImportResult,
-  PromptTemplatesState,
   PromptTemplateSummary,
 } from "@overlay/types/settings";
 
@@ -46,21 +48,23 @@ function download(name: string, text: string) {
 
 export default function SettingsPromptTemplatesPage() {
   const { t } = useTranslation("settings");
-  const [state, setState] = React.useState<PromptTemplatesState | null>(null);
-  const [text, setText] = React.useState("");
+  const { config: state, setConfig: setState, error, retry } = useSettingsRead("prompt-templates", fetchPromptTemplates);
+  const [text, setText] = useSettingsDraft("template-import", "");
+  const inputVersion = React.useRef(0);
+  const previewRequestId = React.useRef(0);
+  const previewingInput = React.useRef<number | null>(null);
+  const committingRef = React.useRef(false);
+  React.useLayoutEffect(() => () => {
+    inputVersion.current++;
+    previewRequestId.current++;
+    previewingInput.current = null;
+  }, []);
   const [preview, setPreview] = React.useState<(PromptTemplateImportResult & { text: string }) | null>(null);
-  const [busy, setBusy] = React.useState(false);
+  const [previewing, setPreviewing] = React.useState(false);
+  const [committing, setCommitting] = React.useState(false);
   const fileInput = React.useRef<HTMLInputElement>(null);
 
-  const reload = React.useCallback(() => {
-    fetchPromptTemplates()
-      .then(setState)
-      .catch((error) => toast.error(extractErrorMessage(error, t("common.save_failed"))));
-  }, [t]);
-
-  React.useEffect(() => {
-    reload();
-  }, [reload]);
+  const reload = () => void retry();
 
   const fail = React.useCallback(
     (error: unknown) => toast.error(extractErrorMessage(error, t("common.save_failed"))),
@@ -85,10 +89,16 @@ export default function SettingsPromptTemplatesPage() {
   };
 
   const runPreview = () => {
-    setBusy(true);
+    if (committingRef.current || text.trim() === "") return;
+    const version = inputVersion.current;
+    if (previewingInput.current === version) return;
+    const requestId = ++previewRequestId.current;
+    previewingInput.current = version;
+    setPreviewing(true);
     const previewed = text;
     importPromptTemplate(previewed, { dryRun: true, mode: "add" })
       .then((result) => {
+        if (requestId !== previewRequestId.current || version !== inputVersion.current) return;
         if (result.ok) {
           setPreview({ ...result, text: previewed });
         } else {
@@ -96,19 +106,32 @@ export default function SettingsPromptTemplatesPage() {
           toast.error(t(REJECTION_KEYS[result.rejection ?? ""] ?? "prompt_templates.error_invalid"));
         }
       })
-      .catch(fail)
-      .finally(() => setBusy(false));
+      .catch((reason) => {
+        if (requestId !== previewRequestId.current || version !== inputVersion.current) return;
+        fail(reason);
+      })
+      .finally(() => {
+        if (requestId === previewRequestId.current) {
+          previewingInput.current = null;
+          setPreviewing(false);
+        }
+      });
   };
 
   const commit = (mode: PromptTemplateImportMode) => {
-    if (!preview) return;
-    setBusy(true);
+    if (committingRef.current || !preview || preview.text !== text) return;
+    committingRef.current = true;
+    previewRequestId.current++;
+    previewingInput.current = null;
+    setPreviewing(false);
+    setCommitting(true);
+    const submitted = preview;
     // 提交的是预览过的那份文本和当时看到的状态，期间改过输入框或别处改过设置都不会被悄悄带进去
-    importPromptTemplate(preview.text, { dryRun: false, mode, state: preview.state })
+    importPromptTemplate(submitted.text, { dryRun: false, mode, state: submitted.state })
       .then(() => {
         toast.success(t("prompt_templates.import_done"));
         setPreview(null);
-        setText("");
+        setText(current => current === submitted.text ? "" : current);
         reload();
       })
       .catch((error) => {
@@ -117,30 +140,48 @@ export default function SettingsPromptTemplatesPage() {
         setPreview(null);
         reload();
       })
-      .finally(() => setBusy(false));
+      .finally(() => {
+        committingRef.current = false;
+        setCommitting(false);
+      });
   };
 
   const pickFile = async (file: File | undefined) => {
     if (!file) return;
-    setText(await file.text());
+    const version = ++inputVersion.current;
+    previewRequestId.current++;
+    previewingInput.current = null;
+    setPreviewing(false);
     setPreview(null);
+    try {
+      const contents = await file.text();
+      if (version === inputVersion.current) setText(contents);
+    } catch (reason) {
+      if (version === inputVersion.current) toast.error(extractErrorMessage(reason, t("common.load_failed")));
+    }
   };
 
   if (!state) {
     return (
       <div className="space-y-6">
         <SettingsPageHeader title={t("prompt_templates.title")} />
-        <p className="text-sm text-muted-foreground">{t("common.loading")}</p>
+        <SettingsReadStatus error={error} retry={retry} />
       </div>
     );
   }
 
   const mode = preview ? importMode(preview) : null;
-  const warnings = preview ? summarizeIssues(preview.warnings) : null;
+  const groups = preview ? [
+    { title: "prompt_templates.import_warnings", lines: preview.warnings.map(issue => `${issue.key} · ${issue.kind.toLowerCase()} ${issue.detail}`.trim()) },
+    { title: "prompt_templates.import_dropped", lines: preview.dropped.map(issue => `${issue.key} · ${issue.kind.toLowerCase()} ${issue.detail}`.trim()) },
+    { title: "prompt_templates.import_suspicious", lines: preview.suspicious ?? [] },
+    { title: "prompt_templates.import_affects", lines: preview.affectedAssistants?.map(name => name.trim() || t("common:unnamed_assistant")) ?? [] },
+  ].filter(group => group.lines.length) : [];
 
   return (
     <div className="space-y-6">
       <SettingsPageHeader title={t("prompt_templates.title")} description={t("prompt_templates.description")} />
+      <SettingsReadStatus error={error} retry={retry} stale />
 
       <div className="space-y-2">
         <h3 className="text-sm font-medium">{t("prompt_templates.global")}</h3>
@@ -188,8 +229,13 @@ export default function SettingsPromptTemplatesPage() {
         <h3 className="text-sm font-medium">{t("prompt_templates.import_title")}</h3>
         <p className="text-xs text-muted-foreground">{t("prompt_templates.import_hint")}</p>
         <Textarea
+          aria-label={t("prompt_templates.import_title")}
           value={text}
           onChange={(event) => {
+            inputVersion.current++;
+            previewRequestId.current++;
+            previewingInput.current = null;
+            setPreviewing(false);
             setText(event.target.value);
             setPreview(null);
           }}
@@ -207,7 +253,7 @@ export default function SettingsPromptTemplatesPage() {
           <Button variant="outline" size="sm" onClick={() => fileInput.current?.click()}>
             {t("prompt_templates.import_file")}
           </Button>
-          <Button size="sm" disabled={busy || text.trim() === ""} onClick={runPreview}>
+          <Button size="sm" disabled={committing || previewing || text.trim() === ""} onClick={runPreview}>
             {t("prompt_templates.import_preview")}
           </Button>
         </div>
@@ -216,45 +262,41 @@ export default function SettingsPromptTemplatesPage() {
           <div className="space-y-2 rounded-xl border p-3 text-sm">
             <p>{t("prompt_templates.import_summary", { name: preview.name ?? "", count: preview.entries, base: preview.base ?? "" })}</p>
             <p className="text-xs">{t("prompt_templates.import_changed_entries", { count: preview.changed ?? 0 })}</p>
-            {preview.dropped.length > 0 && (
-              <p className="text-xs text-muted-foreground">{t("prompt_templates.import_dropped", { count: preview.dropped.length })}</p>
-            )}
-            {warnings && warnings.shown.length > 0 && (
-              <div className="text-xs text-muted-foreground">
-                <p>{t("prompt_templates.import_warnings", { count: preview.warnings.length })}</p>
-                <ul className="list-disc pl-5">
-                  {warnings.shown.map((issue, index) => (
-                    <li key={`${issue.key}-${index}`}>{`${issue.key} · ${issue.kind.toLowerCase()} ${issue.detail}`.trim()}</li>
-                  ))}
+            {groups.map(({ title, lines }) => (
+              <div key={title} className={title === "prompt_templates.import_suspicious" ? "text-xs text-destructive" : "text-xs"}>
+                <p>{t(title, { count: lines.length })}</p>
+                <ul className="list-disc pl-5 [overflow-wrap:anywhere]">
+                  {lines.slice(0, 6).map((line, index) => <li key={index}>{line}</li>)}
                 </ul>
-                {warnings.more > 0 && <p>{t("prompt_templates.import_more", { count: warnings.more })}</p>}
+                {lines.length > 6 && (
+                  <details>
+                    <summary className="cursor-pointer font-medium">{t("prompt_templates.import_more", { count: lines.length - 6 })}</summary>
+                    <ul className="list-disc pl-5 [overflow-wrap:anywhere]">
+                      {lines.slice(6).map((line, index) => <li key={index}>{line}</li>)}
+                    </ul>
+                  </details>
+                )}
               </div>
-            )}
-            {(preview.suspicious?.length ?? 0) > 0 && (
-              <div className="text-xs text-destructive">
-                <p>{t("prompt_templates.import_suspicious", { count: preview.suspicious?.length })}</p>
-                <ul className="list-disc pl-5">
-                  {preview.suspicious?.slice(0, 6).map((key) => <li key={key}>{key}</li>)}
-                </ul>
-              </div>
-            )}
-            {(preview.affectedAssistants?.length ?? 0) > 0 && (
-              <p className="text-xs">{preview.affectedAssistants?.slice(0, 6).map(name => name.trim() || t("common:unnamed_assistant")).join("、")}</p>
+            ))}
+            {groups.length > 0 && (
+              <Button size="sm" variant="outline" onClick={() => void copyTextToClipboard(
+                groups.map(({ title, lines }) => [t(title, { count: lines.length }), ...lines].join("\n")).join("\n\n"),
+              ).then(() => toast.success(t("common.copied"))).catch(fail)}>{t("prompt_templates.copy_all")}</Button>
             )}
             {preview.exists && <p className="text-xs">{t("prompt_templates.import_exists")}</p>}
-            {preview.affected > 0 && <p className="text-xs">{t("prompt_templates.import_affects", { count: preview.affected })}</p>}
+            {preview.affected > 0 && !preview.affectedAssistants?.length && <p className="text-xs">{t("prompt_templates.import_affects", { count: preview.affected })}</p>}
             <div className="flex gap-2">
               {mode === "add" && (
-                <Button size="sm" disabled={busy} onClick={() => commit("add")}>
+                <Button size="sm" disabled={committing} onClick={() => commit("add")}>
                   {t("prompt_templates.import_add")}
                 </Button>
               )}
               {preview.exists && (
                 <>
-                  <Button size="sm" disabled={busy} onClick={() => commit("overwrite")}>
+                  <Button size="sm" disabled={committing} onClick={() => commit("overwrite")}>
                     {t("prompt_templates.import_overwrite")}
                   </Button>
-                  <Button size="sm" variant="outline" disabled={busy} onClick={() => commit("save_new")}>
+                  <Button size="sm" variant="outline" disabled={committing} onClick={() => commit("save_new")}>
                     {t("prompt_templates.import_save_new")}
                   </Button>
                 </>
@@ -272,6 +314,7 @@ export default function SettingsPromptTemplatesPage() {
               <span className="min-w-0 truncate text-sm">{getAssistantDisplayName(assistant)}</span>
               <select
                 className="rounded-md border bg-background px-2 py-1 text-sm"
+                aria-label={getAssistantDisplayName(assistant)}
                 value={assistant.promptTemplateId ?? ""}
                 onChange={(event) => {
                   void setAssistantPromptTemplate(assistant.id, event.target.value === "" ? null : event.target.value)

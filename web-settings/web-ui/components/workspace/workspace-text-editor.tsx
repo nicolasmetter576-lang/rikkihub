@@ -1,5 +1,6 @@
 import * as React from "react";
 
+import { toast } from "sonner";
 import { useTranslation } from "react-i18next";
 
 import { ReadingSurface } from "~/components/reading-surface";
@@ -25,8 +26,11 @@ export function isMarkdownFileName(fileName?: string): boolean {
 
 
 
+const previewPositions = new Map<string, { revision: string; top: number }>();
+
 export interface WorkspaceTextEditorProps {
   workspaceSession?: WorkspaceEditorSession;
+  readingKey?: string;
   readingScene?: "edit" | "preview";
   value: string;
   onChange: (value: string) => void;
@@ -63,6 +67,7 @@ export interface WorkspaceTextEditorProps {
  */
 export function WorkspaceTextEditor({
   workspaceSession,
+  readingKey,
   value,
   onChange,
   readOnly = false,
@@ -89,6 +94,30 @@ export function WorkspaceTextEditor({
 
   // 换文件时回到编辑 tab
   const fileKey = `${previewContext?.workspaceId ?? ""}:${previewContext?.area ?? ""}:${previewContext?.baseDir ?? ""}:${fileName ?? ""}`;
+  const previewKey = readingKey ?? tuiqiaoKey ?? fileKey;
+  const revision = workspaceSession?.revision;
+  const previewRef = React.useRef<HTMLDivElement>(null);
+  const draftPreviewTop = React.useRef(0);
+  React.useLayoutEffect(() => {
+    if (tab !== "preview") return;
+    const saved = previewPositions.get(previewKey);
+    const element = previewRef.current;
+    if (!element) return;
+    const top = saved && saved.revision === revision && !workspaceSession?.dirty ? saved.top : draftPreviewTop.current;
+    element.scrollTop = top;
+    const frame = requestAnimationFrame(() => { element.scrollTop = top; });
+    return () => cancelAnimationFrame(frame);
+  }, [tab, previewKey, revision, workspaceSession]);
+
+  const handleSaveKey = (event: React.KeyboardEvent) => {
+    if (!workspaceSession || readOnly || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229 ||
+      event.key.toLowerCase() !== "s" || !(event.ctrlKey || event.metaKey) || event.shiftKey || event.altKey ||
+      !event.currentTarget.contains(event.target as Node)) return;
+    event.preventDefault();
+    if (workspaceSession.canSave && workspaceSession.dirty && workspaceSession.status !== "saving") {
+      void workspaceSession.save().then((saved) => { if (saved) toast.success(t("files.saved")); });
+    }
+  };
   const lastFileKeyRef = React.useRef(fileKey);
   if (lastFileKeyRef.current !== fileKey) {
     lastFileKeyRef.current = fileKey;
@@ -104,11 +133,12 @@ export function WorkspaceTextEditor({
 
   if (!markdown) {
     return (
-      <div data-reading-editor className={cn("relative flex min-h-0 flex-col", className)}>
+      <div data-reading-editor onKeyDownCapture={handleSaveKey} className={cn("relative flex min-h-0 flex-col", className)}>
         <div className="absolute right-3 top-1 z-10">
           <WorkspaceTypographyButton translation={translation} readingScene={prose ? readingScene : undefined} className="rounded border bg-background/90 px-1.5 py-1 text-xs text-muted-foreground shadow-sm hover:bg-muted hover:text-foreground" />
         </div>
         <WorkspaceSourceEditor
+          readingKey={previewKey}
           workspaceSession={workspaceSession}
           readingScene={prose ? readingScene : undefined}
           value={value}
@@ -129,11 +159,11 @@ export function WorkspaceTextEditor({
   }
 
   return (
-    <div data-reading-editor className={cn("flex min-h-0 flex-col", className)}>
+    <div data-reading-editor onKeyDownCapture={handleSaveKey} className={cn("flex min-h-0 flex-col", className)}>
       <div
         role="tablist"
         aria-label={t("markdown_preview.title")}
-        className="flex shrink-0 items-center gap-1 border-b px-2 py-1"
+        className="flex shrink-0 items-center gap-1 overflow-x-auto whitespace-nowrap border-b px-2 py-1"
       >
         {(
           [
@@ -172,6 +202,7 @@ export function WorkspaceTextEditor({
       <div className="min-h-0 flex-1">
         <div className={cn("h-full", tab === "preview" && "hidden")} aria-hidden={tab === "preview"}>
           <WorkspaceSourceEditor
+            readingKey={previewKey}
             workspaceSession={workspaceSession}
             readingScene={tab === "preview" ? undefined : readingScene}
             value={value}
@@ -190,7 +221,15 @@ export function WorkspaceTextEditor({
         </div>
         {tab === "preview" ? (
           <ReadingSurface scene={readingScene && "preview"} className="h-full min-h-0">
-          <div className="h-full overflow-auto px-4 py-3" data-testid="workspace-md-preview">
+          <div
+            className="h-full overflow-auto px-4 py-3"
+            ref={previewRef}
+            onScroll={(event) => {
+              draftPreviewTop.current = event.currentTarget.scrollTop;
+              if (revision && !workspaceSession?.dirty) previewPositions.set(previewKey, { revision, top: event.currentTarget.scrollTop });
+            }}
+            data-testid="workspace-md-preview"
+          >
             <div
               className="workspace-md-preview-body rw-body"
               style={{ ...editorTypographyStyle(typography), ...(centered ? { maxWidth: editorFocusMaxWidth(typography), margin: "0 auto" } : {}) }}

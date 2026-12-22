@@ -180,7 +180,7 @@ export function parseMcpHeaders(headers: unknown): McpHeaderPair[] {
   });
 }
 
-export function serializeMcpHeaders(headers: McpHeaderPair[]): McpHeaderPair[] {
+export function serializeMcpHeaders<T extends McpHeaderPair>(headers: T[]): T[] {
   return headers.filter((header) => header.first.trim().length > 0);
 }
 

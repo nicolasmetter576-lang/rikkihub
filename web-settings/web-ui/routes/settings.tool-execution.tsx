@@ -1,3 +1,6 @@
+import { useSettingsRead } from "@overlay/hooks/use-settings-read";
+import { queueSetting } from "@overlay/hooks/use-settings-draft";
+import { SettingsReadStatus } from "@overlay/components/settings/settings-ui";
 import * as React from "react";
 
 import { useTranslation } from "react-i18next";
@@ -18,7 +21,7 @@ import {
   mcpParallelSourceKey,
   updateToolExecution,
 } from "@overlay/lib/tool-execution";
-import type { ToolExecutionPatch, ToolExecutionState } from "@overlay/types/settings";
+import type { ToolExecutionPatch } from "@overlay/types/settings";
 
 const CATEGORY_KEYS: Record<string, string> = {
   LOCAL: "tool_execution.category_local",
@@ -32,41 +35,23 @@ const CATEGORY_KEYS: Record<string, string> = {
 
 export default function SettingsToolExecutionPage() {
   const { t } = useTranslation("settings");
-  const [state, setState] = React.useState<ToolExecutionState | null>(null);
-  const [loading, setLoading] = React.useState(true);
+  const { config: state, setConfig: setState, error, retry } = useSettingsRead("tool-execution", fetchToolExecution);
   const [limitDraft, setLimitDraft] = React.useState<number | null>(null);
-
-  React.useEffect(() => {
-    let mounted = true;
-    fetchToolExecution()
-      .then((value) => {
-        if (mounted) setState(value);
-      })
-      .catch((error) => {
-        if (mounted) toast.error(extractErrorMessage(error, t("common.save_failed")));
-      })
-      .finally(() => {
-        if (mounted) setLoading(false);
-      });
-    return () => {
-      mounted = false;
-    };
-  }, [t]);
 
   const apply = React.useCallback(
     (patch: ToolExecutionPatch) => {
-      void updateToolExecution(patch)
+      void queueSetting("tool-execution", () => updateToolExecution(patch))
         .then(setState)
         .catch((error) => toast.error(extractErrorMessage(error, t("common.save_failed"))));
     },
-    [t],
+    [t, setState],
   );
 
-  if (loading || !state) {
+  if (!state) {
     return (
       <div className="space-y-6">
         <SettingsPageHeader title={t("tool_execution.title")} />
-        <p className="text-sm text-muted-foreground">{t("common.loading")}</p>
+        <SettingsReadStatus error={error} retry={retry} />
       </div>
     );
   }
@@ -76,19 +61,21 @@ export default function SettingsToolExecutionPage() {
   return (
     <div className="space-y-6">
       <SettingsPageHeader title={t("tool_execution.title")} description={t("tool_execution.description")} />
+      <SettingsReadStatus error={error} retry={retry} stale />
 
       <div className="space-y-3 rounded-xl border p-3">
-        <div className="flex items-center justify-between gap-3 rounded-md border px-3 py-2">
+        <div className="flex items-center justify-between gap-3">
           <div className="space-y-0.5">
-            <p className="text-sm">{t("tool_execution.parallel")}</p>
+            <label className="cursor-pointer text-sm" htmlFor="tools-parallel">{t("tool_execution.parallel")}</label>
             <p className="text-xs text-muted-foreground">{t("tool_execution.parallel_desc")}</p>
           </div>
-          <Switch checked={state.parallel} onCheckedChange={(checked) => apply({ parallel: checked })} />
+          <Switch id="tools-parallel" aria-label={t("tool_execution.parallel")} checked={state.parallel} onCheckedChange={(checked) => apply({ parallel: checked })} />
         </div>
         {state.parallel ? (
-          <div className="space-y-2 rounded-md border px-3 py-3">
+          <div className="space-y-2">
             <p className="text-sm">{t("tool_execution.max_parallel", { count: limit })}</p>
             <Slider
+              aria-label={t("tool_execution.max_parallel", { count: limit })}
               min={1}
               max={state.maxParallelLimit}
               step={1}
@@ -118,7 +105,7 @@ export default function SettingsToolExecutionPage() {
                   className="flex items-center justify-between gap-3 py-2"
                 >
                   <div className="min-w-0 space-y-0.5">
-                    <p className="truncate font-mono text-sm">{tool.name}</p>
+                    <label htmlFor={`builtin-${tool.id}`} className="block cursor-pointer truncate font-mono text-sm">{tool.name}</label>
                     <p className="text-xs text-muted-foreground">
                       {t(tool.defaultParallel ? "tool_execution.default_on" : "tool_execution.default_off")}
                       {tool.argumentLimited ? ` · ${t("tool_execution.view_only")}` : ""}
@@ -129,6 +116,8 @@ export default function SettingsToolExecutionPage() {
                       <Badge variant="secondary">{t("tool_execution.overridden")}</Badge>
                     ) : null}
                     <Switch
+                      id={`builtin-${tool.id}`}
+                      aria-label={tool.name}
                       checked={tool.parallel}
                       disabled={!state.parallel}
                       onCheckedChange={(checked) => apply(builtinParallelPatch(tool, checked))}
@@ -156,7 +145,7 @@ export default function SettingsToolExecutionPage() {
                     className="flex items-center justify-between gap-3 py-2"
                   >
                     <div className="min-w-0 space-y-0.5">
-                      <p className="truncate font-mono text-sm">{tool.tool}</p>
+                      <label htmlFor={`mcp-${group.serverId}-${tool.tool}`} className="block cursor-pointer truncate font-mono text-sm">{tool.tool}</label>
                       <p className="text-xs text-muted-foreground">
                         {t(mcpParallelSourceKey(tool))}
                         {tool.enabled ? "" : ` · ${t("tool_execution.mcp_disabled")}`}
@@ -169,6 +158,8 @@ export default function SettingsToolExecutionPage() {
                         </Button>
                       ) : null}
                       <Switch
+                        id={`mcp-${group.serverId}-${tool.tool}`}
+                        aria-label={`${group.serverName} · ${tool.tool}`}
                         checked={tool.parallel}
                         disabled={!state.parallel}
                         onCheckedChange={(checked) => apply(mcpParallelPatch(tool, checked))}

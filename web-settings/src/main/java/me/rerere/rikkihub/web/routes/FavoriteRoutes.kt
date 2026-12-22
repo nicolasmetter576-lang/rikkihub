@@ -49,6 +49,7 @@ fun Route.favoriteRoutes(
             call.respond(
                 assembleFavoriteList(
                     entities = entities,
+                    offset = call.request.queryParameters["offset"]?.toIntOrNull()?.coerceAtLeast(0) ?: 0,
                     conversations = { ids -> conversationRepo.getActiveConversationSummaries(ids) },
                     existingNodes = { conversationId, nodeIds -> conversationRepo.existingNodeIds(conversationId, nodeIds) },
                 )
@@ -81,12 +82,13 @@ internal suspend fun assembleFavoriteList(
     entities: List<FavoriteEntity>,
     conversations: suspend (Collection<String>) -> Map<String, LightConversationEntity>,
     existingNodes: suspend (conversationId: String, nodeIds: Collection<String>) -> Set<String>,
+    offset: Int = 0,
 ): FavoriteListResponse {
     val decoded = entities.asSequence()
         .filter { it.type == FavoriteType.NODE.value }
         .mapNotNull { entity -> NodeFavoriteAdapter.decodeRef(entity)?.let { entity to it } }
         .toList()
-    val kept = decoded.sortedByDescending { it.first.createdAt }.take(FAVORITE_LIST_LIMIT)
+    val kept = decoded.sortedByDescending { it.first.createdAt }.drop(offset).take(FAVORITE_LIST_LIMIT)
     val byConversation = kept.groupBy({ it.second.conversationId.toString() }, { it.second.nodeId.toString() })
     val active = conversations(byConversation.keys)
     val existing = active.keys.associateWith { conversationId ->
@@ -112,7 +114,7 @@ internal suspend fun assembleFavoriteList(
             },
         )
     }
-    return FavoriteListResponse(items, truncated = decoded.size > FAVORITE_LIST_LIMIT)
+    return FavoriteListResponse(items, truncated = decoded.size - offset > items.size)
 }
 
 /** 撤销只接受删除接口交出的那种记录：node 类型、ref 可解析且与 refKey 一致、各字段有界。 */

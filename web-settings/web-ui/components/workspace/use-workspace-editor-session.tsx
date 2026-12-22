@@ -3,7 +3,11 @@ import { useBlocker, UNSAFE_DataRouterContext } from "react-router";
 import { useTranslation } from "react-i18next";
 import { Button } from "~/components/ui/button";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from "~/components/ui/dialog";
-import { WorkspaceEditorSession, type EditorWriter } from "@overlay/lib/workspace-editor-session";
+import { toast } from "sonner";
+import { copyTextToClipboard } from "~/lib/clipboard";
+import { Textarea } from "~/components/ui/textarea";
+import { saveBlobAs } from "@overlay/lib/workspace";
+import { WorkspaceEditorSession, validFileRevision, type EditorRead, type EditorWriter } from "@overlay/lib/workspace-editor-session";
 
 type LeaveRequest = { action: () => void; cancel?: () => void };
 type LeaveHandler = (action: () => void, cancel?: () => void) => void;
@@ -44,6 +48,23 @@ function RouterGuard({ session, requestLeave }: WorkspaceEditorGuardEntry) {
   return <RouterGuardInner entries={[{ session, requestLeave }]} />;
 }
 
+function editorNoticeText(
+  session: WorkspaceEditorSession,
+  t: (key: string) => string,
+  autoSave = false,
+): string | null {
+  if (session.status === "idle" || (autoSave && session.canSave && session.status !== "error")) return null;
+  return t(session.status === "error" && session.errorKey ? session.errorKey : `editor_state.${session.status}`);
+}
+
+function isErrorNotice(session: WorkspaceEditorSession): boolean {
+  return !session.canSave || session.status === "error";
+}
+
+function hasDraftRecovery(session: WorkspaceEditorSession): boolean {
+  return ["error", "unknown", "conflict"].includes(session.status);
+}
+
 /** [routerGuard] false = the caller renders one [WorkspaceEditorRouterGuard] for several sessions. */
 export function useWorkspaceEditorSession(writer: EditorWriter, autoSave = false, routerGuard = true) {
   const { t } = useTranslation("workspace");
@@ -76,11 +97,12 @@ export function useWorkspaceEditorSession(writer: EditorWriter, autoSave = false
   }, [session, autoSave]);
   const finishLeave = () => { const action = leave?.action; setLeave(null); action?.(); };
   const cancelLeave = () => { leave?.cancel?.(); setLeave(null); };
-  const notice = session.status === "idle" ? null : (
-    <p role="status" className={session.canSave ? "px-3 py-1 text-xs text-muted-foreground" : "px-3 py-1 text-xs text-destructive"}>
-      {t(session.status === "error" && session.errorKey ? session.errorKey : `editor_state.${session.status}`)}
+  const noticeText = editorNoticeText(session, t, autoSave);
+  const notice = noticeText ? (
+    <p role="status" className={isErrorNotice(session) ? "shrink-0 px-3 py-1 text-xs text-destructive" : "shrink-0 px-3 py-1 text-xs text-muted-foreground"}>
+      {noticeText}
     </p>
-  );
+  ) : null;
   const guard = <>
     {dataRouter && routerGuard ? <RouterGuard session={session} requestLeave={requestLeave} /> : null}
     <Dialog open={leave !== null} onOpenChange={open => { if (!open) cancelLeave(); }}>
@@ -95,4 +117,154 @@ export function useWorkspaceEditorSession(writer: EditorWriter, autoSave = false
     </Dialog>
   </>;
   return { session, requestLeave, notice, guard };
+}
+export function useEditorDialogViewport(open: boolean) {
+  const [style, setStyle] = React.useState<React.CSSProperties>();
+  React.useLayoutEffect(() => {
+    const viewport = window.visualViewport;
+    if (!open || !viewport) return;
+    const measure = () => setStyle({ maxHeight: viewport.height - 12, top: viewport.offsetTop + viewport.height / 2 });
+    measure();
+    viewport.addEventListener("resize", measure);
+    viewport.addEventListener("scroll", measure);
+    return () => {
+      viewport.removeEventListener("resize", measure);
+      viewport.removeEventListener("scroll", measure);
+    };
+  }, [open]);
+  return style;
+}
+
+export function WorkspaceDraftRecovery({
+  session, read, onSaved, className = "flex shrink-0 flex-wrap gap-1 px-2 pb-1",
+}: {
+  session: WorkspaceEditorSession;
+  read?: () => Promise<EditorRead>;
+  onSaved?: () => void;
+  className?: string;
+}) {
+  const { t } = useTranslation("workspace");
+  const [open, setOpen] = React.useState(false);
+  const [current, setCurrent] = React.useState<EditorRead | null>(null);
+  const [error, setError] = React.useState(false);
+  const loadSeqRef = React.useRef(0);
+  React.useEffect(() => () => { ++loadSeqRef.current; }, []);
+  const handleOpenChange = (next: boolean) => {
+    if (!next) ++loadSeqRef.current;
+    setOpen(next);
+  };
+  const load = async () => {
+    const seq = ++loadSeqRef.current;
+    setOpen(true);
+    setError(false);
+    setCurrent(null);
+    try {
+      const next = await read!();
+      if (seq === loadSeqRef.current) setCurrent(next);
+    } catch {
+      if (seq === loadSeqRef.current) setError(true);
+    }
+  };
+  if (!hasDraftRecovery(session)) return null;
+  return (
+    <div className={className}>
+      <Button size="sm" variant="ghost" className="h-7 px-2 text-xs" onClick={async () => {
+        try {
+          await copyTextToClipboard(session.source);
+          toast.success(t("lansync.copied"));
+        } catch { toast.error(t("files.copy_failed")); }
+      }}>{t("editor_state.copy_draft")}</Button>
+      <Button size="sm" variant="ghost" className="h-7 px-2 text-xs" onClick={() =>
+        saveBlobAs(new Blob([session.source], { type: "text/plain;charset=utf-8" }), session.path.split("/").pop()!)
+      }>{t("editor_state.save_copy")}</Button>
+      {read && <Button variant="outline" size="sm" className="h-7 px-2 text-xs" onClick={() => void load()}>{t("editor_state.compare")}</Button>}
+      <Dialog open={open} onOpenChange={handleOpenChange}>
+        <DialogContent className="flex max-h-[90dvh] flex-col overflow-y-auto sm:max-w-3xl">
+          <DialogHeader>
+            <DialogTitle className="break-all pr-6 text-sm">{session.path}</DialogTitle>
+            <DialogDescription>{t("editor_state.merge")}</DialogDescription>
+          </DialogHeader>
+          {error ? <p role="alert" className="text-destructive">{t("files.load_failed")}</p>
+            : !current ? <p role="status">{t("list.loading")}</p>
+            : <div className="grid gap-3 sm:grid-cols-2">
+              <label className="text-sm">{t("lansync.current")}
+                <Textarea readOnly className="h-[30dvh] field-sizing-fixed" value={current.content} />
+              </label>
+              <label className="text-sm">{t("editor_state.draft")}
+                <Textarea className="h-[30dvh] field-sizing-fixed" value={session.source} onChange={(event) => session.change(event.target.value)} />
+              </label>
+            </div>}
+          <DialogFooter className="flex-row flex-wrap">
+            <Button variant="outline" onClick={() => handleOpenChange(false)}>{t("lansync.close")}</Button>
+            {error && <Button variant="outline" onClick={() => void load()}>{t("chat_panel.retry")}</Button>}
+            {current?.editable && validFileRevision(current.revision) && <Button onClick={async () => {
+              handleOpenChange(false);
+              const draft = session.source;
+              session.discard();
+              session.load(current);
+              session.change(draft);
+              if (await session.save()) {
+                toast.success(t("files.saved"));
+                onSaved?.();
+              }
+            }}>{t("lansync.save_merged")}</Button>}
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </div>
+  );
+}
+
+export function WorkspaceEditorDialogFooter({
+  session,
+  read,
+  recoveryKey,
+  extraNotice,
+  onSaved,
+  children,
+}: {
+  session: WorkspaceEditorSession;
+  read?: () => Promise<EditorRead>;
+  recoveryKey?: string;
+  extraNotice?: React.ReactNode;
+  onSaved?: () => void;
+  children: React.ReactNode;
+}) {
+  const { t } = useTranslation("workspace");
+  const text = editorNoticeText(session, t);
+  const recovery = hasDraftRecovery(session);
+  const hasStatus = Boolean(text || extraNotice || recovery);
+  return (
+    <DialogFooter className="shrink-0 flex-row flex-wrap items-center justify-end gap-x-2 gap-y-1.5 bg-background">
+      {hasStatus ? (
+        <div className="mr-auto flex min-w-0 max-w-full flex-wrap items-center gap-x-2 gap-y-1 sm:flex-1">
+          {extraNotice}
+          {text ? (
+            <p
+              role="status"
+              className={
+                isErrorNotice(session)
+                  ? "min-w-0 text-xs leading-snug text-destructive"
+                  : "min-w-0 text-xs leading-snug text-muted-foreground"
+              }
+            >
+              {text}
+            </p>
+          ) : null}
+          {recovery ? (
+            <WorkspaceDraftRecovery
+              key={recoveryKey ?? session.path}
+              session={session}
+              read={read}
+              onSaved={onSaved}
+              className="flex flex-wrap items-center gap-1"
+            />
+          ) : null}
+        </div>
+      ) : null}
+      <div className="ml-auto flex shrink-0 flex-wrap items-center justify-end gap-2">
+        {children}
+      </div>
+    </DialogFooter>
+  );
 }

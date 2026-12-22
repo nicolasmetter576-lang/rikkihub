@@ -1,11 +1,11 @@
 import * as React from "react";
 import { useTranslation } from "react-i18next";
 
+import { stopConversationStickToBottom } from "~/components/extended/conversation";
+import { Popover, PopoverContent, PopoverTrigger } from "~/components/ui/popover";
 import { Tooltip, TooltipContent, TooltipTrigger } from "~/components/ui/tooltip";
 import { cn } from "~/lib/utils";
 import { useStickToBottomContext } from "use-stick-to-bottom";
-
-export const MAX_QUICK_JUMP_ITEMS = 128;
 
 export function getConversationMessageAnchorId(messageId: string): string {
   return `message-anchor-${messageId}`;
@@ -40,6 +40,7 @@ export function scrollToConversationMessage(
   const tryScroll = (remaining: number) => {
     const anchor = document.getElementById(getConversationMessageAnchorId(messageId));
     if (anchor) {
+      stopConversationStickToBottom(anchor);
       if (!options?.query || !scrollToMatch(anchor, options.query)) anchor.scrollIntoView({ behavior, block: "start" });
       return;
     }
@@ -98,9 +99,25 @@ function getRoleLabel(
 
 export function ConversationQuickJump({ items }: ConversationQuickJumpProps) {
   const { t } = useTranslation();
-  const { scrollRef } = useStickToBottomContext();
+  const { scrollRef, stopScroll } = useStickToBottomContext();
   const [activeMessageId, setActiveMessageId] = React.useState<string | null>(null);
-  const canQuickJump = items.length > 1 && items.length <= MAX_QUICK_JUMP_ITEMS;
+  const canQuickJump = items.length > 1;
+  const [slots, setSlots] = React.useState(1);
+  const [opened, setOpened] = React.useState<number>();
+  const rail = React.useRef<HTMLDivElement>(null);
+  React.useLayoutEffect(() => {
+    const viewport = scrollRef.current;
+    if (!viewport) return;
+    const measure = () => {
+      const height = viewport.clientHeight;
+      setSlots(Math.max(1, Math.floor((height - 36) / 14)));
+    };
+    const observer = new ResizeObserver(measure);
+    observer.observe(viewport);
+    measure();
+    return () => observer.disconnect();
+  }, [scrollRef]);
+  const step = Math.ceil(items.length / slots);
   const activeIndex = React.useMemo(() => {
     if (!activeMessageId) return 0;
     const index = items.findIndex((item) => item.id === activeMessageId);
@@ -114,20 +131,15 @@ export function ConversationQuickJump({ items }: ConversationQuickJumpProps) {
     }
 
     const scrollTopLine = scrollElement.getBoundingClientRect().top + 24;
-    let activeId = items[0]?.id ?? null;
-
-    for (const item of items) {
-      const anchor = document.getElementById(getConversationMessageAnchorId(item.id));
-      if (!anchor) continue;
-
-      if (anchor.getBoundingClientRect().top <= scrollTopLine) {
-        activeId = item.id;
-      } else {
-        break;
-      }
+    let first = 0;
+    let last = items.length;
+    while (first + 1 < last) {
+      const middle = Math.floor((first + last) / 2);
+      const anchor = document.getElementById(getConversationMessageAnchorId(items[middle].id));
+      if (anchor && anchor.getBoundingClientRect().top <= scrollTopLine) first = middle;
+      else last = middle;
     }
-
-    return activeId;
+    return items[first].id;
   }, [items, scrollRef]);
 
   React.useEffect(() => {
@@ -170,68 +182,80 @@ export function ConversationQuickJump({ items }: ConversationQuickJumpProps) {
     const anchor = document.getElementById(getConversationMessageAnchorId(messageId));
     if (!anchor) return;
 
+    stopScroll();
+    setOpened(undefined);
     setActiveMessageId(messageId);
     anchor.scrollIntoView({ behavior: "smooth", block: "start" });
-  }, []);
+  }, [stopScroll]);
 
   if (!canQuickJump) {
     return null;
   }
 
+  const groups = Math.ceil(items.length / step);
   return (
-    <div className="pointer-events-none absolute inset-y-0 left-1/2 z-20 hidden w-full max-w-3xl -translate-x-1/2 lg:block">
-      <div className="pointer-events-auto absolute top-1/2 -right-5 -translate-y-1/2">
-        <div className="flex flex-col items-start gap-1">
-          {items.map((item, index) => {
-            const isActive = activeMessageId === item.id;
-            const roleLabel = getRoleLabel(item.role, t);
-
-            return (
-              <Tooltip key={`quick-jump-${item.id}`}>
-                <TooltipTrigger asChild>
-                  <button
-                    type="button"
-                    className="flex w-8 items-center justify-start gap-1 transition-colors"
-                    aria-label={t("quick_jump.jump_to_message", {
-                      index: index + 1,
-                      role: roleLabel,
-                    })}
-                    title={t("quick_jump.message_title", { index: index + 1, role: roleLabel })}
-                    onClick={() => {
-                      handleQuickJump(item.id);
-                    }}
-                  >
-                    <span
-                      className={cn(
-                        "h-1.5 w-5 rounded-full transition-colors",
-                        getRoleLineClass(item.role),
-                        isActive && "bg-foreground/80",
-                      )}
-                    />
-                    <span
-                      className={cn(
-                        "size-1.5 rounded-full transition-opacity duration-200",
-                        getRoleDotClass(item.role),
-                        isActive ? "animate-pulse opacity-100" : "opacity-0",
-                      )}
-                    />
+    <div className="pointer-events-none absolute inset-y-0 left-1/2 z-20 hidden w-full max-w-[52rem] -translate-x-1/2 lg:flex lg:items-center lg:justify-end">
+      <div ref={rail} role="toolbar" aria-orientation="vertical" aria-label={t("quick_jump.navigation")}
+        className="pointer-events-auto mr-0.5 flex flex-col items-end"
+        onKeyDown={event => {
+          const markers = rail.current!.querySelectorAll<HTMLButtonElement>("[data-jump-index]");
+          const index = Array.from(markers).indexOf(event.target as HTMLButtonElement);
+          if (index < 0) return;
+          let next: number;
+          switch (event.key) {
+            case "ArrowUp": next = Math.max(0, index - 1); break;
+            case "ArrowDown": next = Math.min(groups - 1, index + 1); break;
+            case "Home": next = 0; break;
+            case "End": next = groups - 1; break;
+            default: return;
+          }
+          event.preventDefault();
+          markers[next].focus();
+        }}>
+        {Array.from({ length: groups }, (_, group) => {
+          const index = group * step;
+          const end = Math.min(index + step, items.length);
+          const item = items[index];
+          const role = getRoleLabel(item.role, t);
+          const active = Math.floor(Math.max(0, activeIndex - 1) / step) === group;
+          const range = end - index > 1;
+          const label = range
+            ? t("quick_jump.range", { first: index + 1, last: end })
+            : t("quick_jump.jump_to_message", { index: index + 1, role });
+          const marker = (
+            <button type="button" className="flex h-[14px] w-5 items-center justify-end gap-0.5 rounded-sm focus-visible:ring-2"
+              aria-label={label} title={label} tabIndex={active ? 0 : -1} data-jump-index={index}
+              onClick={range ? undefined : () => handleQuickJump(item.id)}>
+              <span className={cn("h-1 w-3 rounded-full transition-colors", getRoleLineClass(item.role), active && "bg-foreground/80")} />
+              <span className={cn("size-1.5 rounded-full", getRoleDotClass(item.role), !active && "opacity-0")} />
+            </button>
+          );
+          if (range) return (
+            <Popover key={item.id} open={opened === index} onOpenChange={open => setOpened(open ? index : undefined)}>
+              <PopoverTrigger asChild>{marker}</PopoverTrigger>
+              <PopoverContent side="left" collisionPadding={8} aria-label={label}
+                className="max-h-[min(60dvh,var(--radix-popover-content-available-height))] w-[min(80vw,21rem)] overflow-y-auto p-1">
+                {items.slice(index, end).map((entry, offset) => (
+                  <button key={entry.id} type="button" onClick={() => handleQuickJump(entry.id)}
+                    className="flex w-full items-center gap-2 rounded-md px-2 py-2 text-left text-xs hover:bg-muted focus-visible:bg-muted">
+                    <span className="shrink-0 text-muted-foreground">{index + offset + 1} · {getRoleLabel(entry.role, t)}</span>
+                    <span className="line-clamp-2">{entry.preview?.trim() || t("quick_jump.no_preview")}</span>
                   </button>
-                </TooltipTrigger>
-                <TooltipContent side="left" sideOffset={8} className="max-w-64 text-left">
-                  <div className="space-y-0.5">
-                    <div className="text-[11px] text-background/75">
-                      {index + 1}/{items.length} · {roleLabel}
-                    </div>
-                    <div>{item.preview?.trim() || t("quick_jump.no_preview")}</div>
-                  </div>
-                </TooltipContent>
-              </Tooltip>
-            );
-          })}
-          <div className="mt-1 w-5 text-center text-[10px] text-muted-foreground/80 tabular-nums">
-            {activeIndex}/{items.length}
-          </div>
-        </div>
+                ))}
+              </PopoverContent>
+            </Popover>
+          );
+          return (
+            <Tooltip key={item.id}>
+              <TooltipTrigger asChild>{marker}</TooltipTrigger>
+              <TooltipContent side="left" sideOffset={8} className="max-w-64 text-left">
+                <div className="text-[11px]">{index + 1}/{items.length} · {role}</div>
+                <div>{item.preview?.trim() || t("quick_jump.no_preview")}</div>
+              </TooltipContent>
+            </Tooltip>
+          );
+        })}
+        <div className="mt-1 text-[10px] text-muted-foreground tabular-nums">{activeIndex}/{items.length}</div>
       </div>
     </div>
   );

@@ -1,10 +1,11 @@
 import * as React from "react";
 
+import { toast } from "sonner";
 import { useTranslation } from "react-i18next";
 
 import { Button } from "~/components/ui/button";
 import { Spinner } from "~/components/ui/spinner";
-import { useWorkspaceEditorSession } from "@overlay/components/workspace/use-workspace-editor-session";
+import { useWorkspaceEditorSession, WorkspaceDraftRecovery } from "@overlay/components/workspace/use-workspace-editor-session";
 import { WorkspaceTextEditor } from "@overlay/components/workspace/workspace-text-editor";
 import {
   detectWorkspaceFileKind,
@@ -26,6 +27,7 @@ export type WorkspaceOpenFile = {
  * 双栏时两栏各一个，互不影响；路由拦截由面板统一做（一个路由只能有一个 blocker）。
  */
 export function useWorkspaceFilePane(workspaceId: string) {
+  const { t } = useTranslation("workspace");
   const { session, requestLeave, notice, guard } = useWorkspaceEditorSession(
     (path, source, revision, keepalive) => keepalive
       ? writeWorkspaceFileKeepalive(workspaceId, path, source, revision)
@@ -51,15 +53,31 @@ export function useWorkspaceFilePane(workspaceId: string) {
    * 在这一栏打开 [entry]：同一个文件且不是重新读取时什么都不做；换文件前先等自动保存写完，
    * 写不进去才弹离开确认。
    */
-  const open = async (entry: { path: string; name: string }, reload = false): Promise<void> => {
+  const open = async (
+    entry: { path: string; name: string },
+    reload = false,
+    created?: WorkspaceFileContent,
+  ): Promise<void> => {
     if (!reload && openFile?.path === entry.path) return;
-    if (session.dirty && session.canAutoSave && session.status !== "saving" && await session.save()) return open(entry, reload);
-    if (session.dirty || session.status === "saving") { requestLeave(() => { session.discard(); void open(entry, reload); }); return; }
-    const kind = detectWorkspaceFileKind(entry.name);
     const seq = ++loadSeqRef.current;
+    if (session.status === "saving" || session.dirty && session.canAutoSave) await session.save();
+    if (seq !== loadSeqRef.current) return;
+    if (session.dirty || session.status === "saving") {
+      requestLeave(
+        () => { if (seq === loadSeqRef.current) void open(entry, reload, created); },
+        () => { if (created) toast.info(t("files.created_kept", { name: entry.name })); },
+      );
+      return;
+    }
+    const kind = created ? "text" : detectWorkspaceFileKind(entry.name);
     reset();
     setOpenFile({ path: entry.path, name: entry.name, kind });
     if (kind !== "text") return;
+    if (created) {
+      session.load(created);
+      setFileEditable(created.editable);
+      return;
+    }
     setFileLoading(true);
     try {
       const content = await workspaceApi.readFile(workspaceId, "FILES", entry.path);
@@ -74,15 +92,6 @@ export function useWorkspaceFilePane(workspaceId: string) {
     }
   };
 
-  /** A file just created from the list: opened as text whatever its extension. */
-  const openCreated = (content: WorkspaceFileContent, snapshot: { path: string; name: string }) => {
-    ++loadSeqRef.current;
-    reset();
-    setOpenFile({ path: snapshot.path, name: snapshot.name, kind: "text" });
-    session.load(content);
-    setFileEditable(content.editable);
-  };
-
   /** Re-reads the open text file; never overwrites/rebases a dirty or uncertain draft. Returns false when skipped. */
   const reload = (): boolean => {
     if (openFile?.kind !== "text") return true;
@@ -92,11 +101,15 @@ export function useWorkspaceFilePane(workspaceId: string) {
   };
 
   /** Closes the file (asking first when it has unsaved text), then runs [after]. */
-  const close = (after?: () => void) => requestLeave(() => { reset(); after?.(); });
+  const close = (after?: () => void) => requestLeave(() => { ++loadSeqRef.current; reset(); after?.(); });
 
   const canEdit = openFile?.kind === "text" && fileEditable && !!session.revision && !fileLoading && !fileError;
 
-  return { session, requestLeave, notice, guard, openFile, fileLoading, fileError, canEdit, open, openCreated, reload, close };
+  const paneNotice = notice && <>
+    {notice}
+    <WorkspaceDraftRecovery key={session.path} session={session} read={() => workspaceApi.readFile(workspaceId, "FILES", session.path)} />
+  </>;
+  return { session, requestLeave, notice: paneNotice, guard, openFile, fileLoading, fileError, canEdit, open, reload, close };
 }
 
 export type WorkspaceFilePane = ReturnType<typeof useWorkspaceFilePane>;
@@ -106,12 +119,14 @@ export function WorkspaceFilePaneBody({
   pane,
   workspaceId,
   centered,
+  topologyKey,
   onBackToList,
   onOpenFile,
 }: {
   pane: WorkspaceFilePane;
   workspaceId: string;
   centered: boolean;
+  topologyKey?: string;
   onBackToList: () => void;
   onOpenFile?: (path: string) => void;
 }) {
@@ -148,14 +163,18 @@ export function WorkspaceFilePaneBody({
   }
   if (openFile.kind === "other") {
     return (
-      <div className="flex h-full items-center justify-center p-6 text-center">
+      <div className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center">
         <p className="text-sm text-muted-foreground">{t("chat_panel.unsupported")}</p>
+        <Button size="sm" variant="outline" asChild>
+          <a href={workspaceFileUrl(workspaceId, "FILES", openFile.path)} download>{t("files.download")}</a>
+        </Button>
       </div>
     );
   }
   return (
     <WorkspaceTextEditor
       workspaceSession={session}
+      readingKey={JSON.stringify([workspaceId, topologyKey, "FILES", openFile.path])}
       readingScene={pane.canEdit ? "edit" : "preview"}
       key={`${workspaceId}:${openFile.path}`}
       value={session.source}

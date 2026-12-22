@@ -46,9 +46,8 @@ export const createChatInputSlice: StateCreator<AppStoreState, [], [], ChatInput
   firstSends: {},
   chatPath: "/",
   chatFolder: null,
-  search: null,
   jump: null,
-  readingPosition: null,
+  readingPositions: {},
   setDraftTitle: (key, title) => {
     set(({ drafts }) => ({
       drafts: { ...drafts, [key]: { ...getDraft(drafts, key), title } },
@@ -57,7 +56,7 @@ export const createChatInputSlice: StateCreator<AppStoreState, [], [], ChatInput
   setText: (conversationId, text) => {
     set((state) => {
       const draft = getDraft(state.drafts, conversationId);
-      const next = { ...draft, text };
+      const next = { ...draft, text, suggestionUndo: text === draft.text ? draft.suggestionUndo : undefined };
       const attempt = draft.webAttempt;
       if (attempt && !attempt.handled) {
         if (!text && draft.text && attempt.text) {

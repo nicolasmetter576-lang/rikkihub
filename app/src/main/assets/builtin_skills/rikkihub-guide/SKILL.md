@@ -4,7 +4,7 @@ description: >-
   RikkiHub 使用指南，介绍应用功能、设置入口、操作步骤与常见问题。
   用户询问如何使用 RikkiHub、在哪里设置或某个开关的用途时使用。
   How to use and configure the RikkiHub app itself: where a setting is, what a feature does, troubleshooting.
-rikkihub-version: "2.147"
+rikkihub-version: "2.148"
 ---
 
 # RikkiHub 使用指南
@@ -43,7 +43,7 @@ rikkihub-version: "2.147"
 - [写作、长文分段与断点续做、推敲、再造、去八股分批精修和旧书稿位置](guide/writing.md)
 - [服务、搜索服务、语音、媒体生成、CC 伪装、缓存保活、网络](guide/services.md)
 - [数据、备份与恢复、聊天附件、请求日志、用量统计、升级须知](guide/data.md)
-- [网页端、怎么打开、能做什么、和 App 的差别](guide/web.md)
+- [网页端、连接手机、查找消息、找回草稿、切换助手、保存设置与撤销、模型与联网搜索、提示词与 MCP、文件和聊天附件、翻译、同步冲突、看板与协作](guide/web.md)
 - [按症状排查问题](guide/troubleshooting.md)
 
 ## 设置地图

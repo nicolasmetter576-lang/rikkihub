@@ -2,7 +2,7 @@ import { useEffect } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { skillsQueryKey } from "@overlay/lib/skills";
 
-import { EVENT_CONFIGURATION_RESULTS, EVENT_SETTINGS, subscribeToEvent } from "~/services/events";
+import { EVENT_CONFIGURATION_RESULTS, EVENT_SETTINGS, EVENT_SETTINGS_STATUS, subscribeToEvent } from "~/services/events";
 import { useSettingsStore } from "~/stores/app-store";
 import type { Settings } from "~/types";
 
@@ -12,12 +12,10 @@ import type { Settings } from "~/types";
 export function useSettingsSubscription() {
   const client = useQueryClient();
   const setSettings = useSettingsStore((state) => state.setSettings);
+  const setStatus = useSettingsStore((state) => state.setSettingsStatus);
 
-  useEffect(() => {
-    return subscribeToEvent<Settings>(EVENT_SETTINGS, (data) => {
-      setSettings(data);
-    });
-  }, [setSettings]);
+  useEffect(() => subscribeToEvent(EVENT_SETTINGS_STATUS, setStatus), [setStatus]);
+  useEffect(() => subscribeToEvent<Settings>(EVENT_SETTINGS, setSettings), [setSettings]);
 
   useEffect(() => subscribeToEvent(EVENT_CONFIGURATION_RESULTS, () => {
     void client.invalidateQueries({ queryKey: skillsQueryKey, exact: true });

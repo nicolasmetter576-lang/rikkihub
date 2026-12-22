@@ -2061,6 +2061,23 @@ class ChatService(
         dispatchNextQueuedMessage(conversationId)
     }
 
+    internal fun finishEditQueuedMessageChecked(
+        conversationId: Uuid,
+        messageId: Uuid,
+        parts: List<UIMessagePart>? = null,
+        siwcPermit: SiwcPermit? = null,
+        expectedEditToken: Uuid? = null,
+    ): MessageQueue.FinishEditResult {
+        val result = sessions[conversationId]?.messageQueue
+            ?.finishEditWithToken(messageId, parts, siwcPermit, expectedEditToken)
+            ?: return MessageQueue.FinishEditResult.NotFound
+        if (result is MessageQueue.FinishEditResult.Applied) {
+            result.previousForCleanup?.let(::cleanupQueuedAttachments)
+            dispatchNextQueuedMessage(conversationId)
+        }
+        return result
+    }
+
     private fun cleanupQueuedAttachments(previous: QueuedMessage) {
         val candidates = previous.parts.localFileUrls()
         if (candidates.isEmpty()) return

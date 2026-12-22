@@ -13,7 +13,7 @@ import {
 } from "~/components/sidebar-icon-mode";
 import { Button } from "~/components/ui/button";
 import { Dialog, DialogContent, DialogTitle, DialogTrigger } from "~/components/ui/dialog";
-import { ScrollArea } from "~/components/ui/scroll-area";
+import { usePickerResults } from "~/hooks/use-picker-results";
 import { useCurrentAssistant } from "~/hooks/use-current-assistant";
 import { extractErrorMessage } from "~/lib/error";
 import { cn } from "~/lib/utils";
@@ -38,6 +38,7 @@ function useCharacterList(query: string, enabled = true) {
     queryFn: () => charactersApi.list(query),
     enabled,
     staleTime: 30_000,
+    retry: false,
   });
 }
 
@@ -92,25 +93,18 @@ export function CharacterPickerButton({
   const effectiveDefaultCliAgentId =
     defaultCliAgentId !== undefined ? defaultCliAgentId : (currentAssistant?.defaultCliAgentId ?? null);
   const queryClient = useQueryClient();
-  const [open, setOpen] = React.useState(false);
-  const [query, setQuery] = React.useState("");
-  const [debounced, setDebounced] = React.useState("");
-  const [pages, setPages] = React.useState(1);
+  const { open, setOpen, query, setQuery, pages, setPages, viewport, onScroll, restore } =
+    usePickerResults(`characters/${currentAssistant?.id}`);
+  const [debounced, setDebounced] = React.useState(query.trim());
 
   React.useEffect(() => {
-    const timer = setTimeout(() => setDebounced(query.trim()), 250);
-    return () => clearTimeout(timer);
-  }, [query]);
-  React.useEffect(() => {
-    setPages(1);
-  }, [debounced]);
-  React.useEffect(() => {
-    if (!open) {
-      setQuery("");
-      setDebounced("");
+    if (query.trim() === debounced) return;
+    const timer = setTimeout(() => {
       setPages(1);
-    }
-  }, [open]);
+      setDebounced(query.trim());
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [query, debounced, setPages]);
 
   const list = useCharacterList(debounced, open);
   const sorted = React.useMemo(() => sortCharacters(list.data ?? []), [list.data]);
@@ -128,7 +122,7 @@ export function CharacterPickerButton({
       setOpen(false);
       onStarted(conversationId);
     },
-    [onStarted],
+    [onStarted, setOpen],
   );
   const { start, startingId } = useStartCharacterChat(handleStarted);
 
@@ -154,7 +148,10 @@ export function CharacterPickerButton({
     return () => observer.disconnect();
   }, [sentinel, remaining, shown.length]);
 
-  const empty = !list.isLoading && ordered.length === 0;
+  React.useLayoutEffect(() => {
+    if (open && shown.length) restore();
+  }, [open, shown, restore]);
+  const empty = list.isSuccess && ordered.length === 0;
 
   return (
     <Dialog open={open} onOpenChange={setOpen}>
@@ -172,13 +169,13 @@ export function CharacterPickerButton({
           </Button>
         </DialogTrigger>
       </SidebarIconTooltip>
-      <DialogContent className="max-h-[80svh] max-w-xl overflow-hidden p-0">
+      <DialogContent className="flex max-h-[80dvh] max-w-xl flex-col gap-1 overflow-y-auto p-0">
         <DialogTitle className="sr-only">{t("characters.title")}</DialogTitle>
 
         <div className="flex items-center gap-2 border-b px-4 py-3 pr-12">
           <Search className="size-4 shrink-0 text-muted-foreground" />
           <input
-            className="flex-1 bg-transparent text-sm outline-none placeholder:text-muted-foreground"
+            className="min-w-0 flex-1 bg-transparent text-sm outline-none placeholder:text-muted-foreground"
             value={query}
             onChange={(event) => setQuery(event.target.value)}
             placeholder={t("characters.search")}
@@ -198,8 +195,13 @@ export function CharacterPickerButton({
         ) : null}
         <CharacterPickerCliNotice defaultCliAgentId={effectiveDefaultCliAgentId} />
 
-        <ScrollArea className="h-[420px]">
+        <div ref={viewport} onScroll={onScroll} className="min-h-0 max-h-[420px] overflow-y-auto overscroll-contain">
           <div className="p-2" data-testid="character-picker-list">
+            {list.isLoading && <p role="status" className="p-2 text-sm">{t("common:conversation_favorites.loading")}</p>}
+            {list.isError && <p role="alert" className="p-2 text-sm">
+              {t("common:character_picker.load_failed")}
+              <Button size="sm" variant="ghost" onClick={() => void list.refetch()}>{t("common:workbench.retry")}</Button>
+            </p>}
             {empty ? (
               <div className="px-2 py-6 text-center text-sm text-muted-foreground">
                 {debounced ? t("characters.noMatch") : t("characters.empty")}
@@ -207,7 +209,7 @@ export function CharacterPickerButton({
             ) : null}
             {shown.map((character) => (
               <div
-                key={character.id}
+                key={character.id} data-result-id={character.id}
                 className="flex items-center gap-1 rounded-md transition hover:bg-muted"
               >
                 <button
@@ -253,7 +255,7 @@ export function CharacterPickerButton({
               </div>
             ) : null}
           </div>
-        </ScrollArea>
+        </div>
       </DialogContent>
     </Dialog>
   );

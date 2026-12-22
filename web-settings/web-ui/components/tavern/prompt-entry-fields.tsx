@@ -63,17 +63,17 @@ export function PromptEntryFields({
   return (
     <div className="flex flex-col gap-3">
       {showName ? (
-        <div className="flex flex-col gap-1.5">
+        <label className="flex flex-col gap-1.5">
           <FieldLabel>{t("layout.entryName")}</FieldLabel>
           <CommitInput
             live={live}
             value={entry.name ?? ""}
             onCommit={(name) => onChange((current) => ({ ...current, name }))}
           />
-        </div>
+        </label>
       ) : null}
 
-      <ChipRow>
+      <ChipRow label={t("layout.role")}>
         {ROLES.map((role) => (
           <Chip
             key={role}
@@ -87,7 +87,7 @@ export function PromptEntryFields({
 
       <div className="flex flex-col gap-1.5">
         <FieldLabel>{t("layout.position")}</FieldLabel>
-        <ChipRow>
+        <ChipRow label={t("layout.position")}>
           <Chip selected={placement === "relative"} onClick={() => onChange((current) => withPlacement(current, "relative"))}>
             {t("layout.positionRelative")}
           </Chip>
@@ -100,21 +100,21 @@ export function PromptEntryFields({
       {placement === "in_chat" ? (
         <>
           <div className="grid grid-cols-2 gap-3">
-            <div className="flex flex-col gap-1.5">
+            <label className="flex flex-col gap-1.5">
               <FieldLabel>{t("layout.depth")}</FieldLabel>
               <CommitInt
                 value={entryDepth(entry)}
                 min={0}
                 onCommit={(depth) => onChange((current) => withPlacement(current, "in_chat", { depth }))}
               />
-            </div>
-            <div className="flex flex-col gap-1.5">
+            </label>
+            <label className="flex flex-col gap-1.5">
               <FieldLabel>{t("layout.order")}</FieldLabel>
               <CommitInt
                 value={entryOrder(entry)}
                 onCommit={(order) => onChange((current) => withPlacement(current, "in_chat", { order }))}
               />
-            </div>
+            </label>
           </div>
           <Hint>{t("layout.depthHint")}</Hint>
           <Hint>{t("layout.orderHint")}</Hint>
@@ -123,7 +123,7 @@ export function PromptEntryFields({
         <>
           <div className="flex flex-col gap-1.5">
             <FieldLabel>{t("layout.anchor")}</FieldLabel>
-            <ChipRow>
+            <ChipRow label={t("layout.anchor")}>
               {ANCHORS.map((anchor) => (
                 <Chip
                   key={anchor}
@@ -136,11 +136,13 @@ export function PromptEntryFields({
             </ChipRow>
           </div>
           <div className="flex flex-col gap-1.5">
-            <FieldLabel>{t("layout.priority")}</FieldLabel>
-            <CommitInt
-              value={entryOrder(entry)}
-              onCommit={(order) => onChange((current) => ({ ...current, injection_order: order }))}
-            />
+            <label className="flex flex-col gap-1.5">
+              <FieldLabel>{t("layout.priority")}</FieldLabel>
+              <CommitInt
+                value={entryOrder(entry)}
+                onCommit={(order) => onChange((current) => ({ ...current, injection_order: order }))}
+              />
+            </label>
             <Hint>{t("layout.priorityHint")}</Hint>
           </div>
         </>
@@ -148,7 +150,7 @@ export function PromptEntryFields({
 
       <div className="flex flex-col gap-1.5">
         <FieldLabel>{t("layout.triggers")}</FieldLabel>
-        <ChipRow>
+        <ChipRow label={t("layout.triggers")}>
           {VISIBLE_TRIGGERS.map((type) => (
             <Chip
               key={type}
@@ -172,7 +174,7 @@ export function PromptEntryFields({
       ) : null}
 
       {showContent ? (
-        <div className="flex flex-col gap-1.5">
+        <label className="flex flex-col gap-1.5">
           <FieldLabel>{t("layout.entryContent")}</FieldLabel>
           <CommitTextarea
             live={live}
@@ -180,7 +182,7 @@ export function PromptEntryFields({
             value={entry.content ?? ""}
             onCommit={(content) => onChange((current) => ({ ...current, content }))}
           />
-        </div>
+        </label>
       ) : null}
     </div>
   );

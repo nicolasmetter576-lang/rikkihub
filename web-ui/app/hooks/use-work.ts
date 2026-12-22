@@ -247,6 +247,7 @@ export function useWork(conversationId?: string) {
   const [selected, setSelected] = React.useState<WorkTask>();
   const [preview, setPreview] = React.useState<WorkTask[]>();
   const [pending, setPending] = React.useState(false);
+  const [failure, setFailure] = React.useState<{ message: string; error: unknown }>();
   const inFlight = React.useRef(false);
   const [deferred, setDeferred] = React.useState(() => new Set<string>());
   const observed = React.useRef(new Map<string, string>());
@@ -258,20 +259,21 @@ export function useWork(conversationId?: string) {
 
   const active = useQuery({
     queryKey: ["work", "active"],
-    queryFn: ({ signal }) => api.get<WorkTask[]>("work", { signal, cache: "no-store" }),
+    queryFn: ({ signal }) => api.get<WorkTask[]>("work", { signal, cache: "no-store", retry: 0 }),
     retry: false, gcTime: 0,
   });
   const denied = active.error instanceof ApiError && [401, 403, 404].includes(active.error.code);
   const allowed = !denied && !!active.data;
+  const available = !denied && (active.isFetched || active.isPaused);
   const live = allowed ? active.data! : [];
   const scope = selected?.conversationId ?? conversationId;
   const history = useQuery({
     queryKey: ["work", "history", scope],
-    queryFn: ({ signal }) => api.get<WorkTask[]>(`work?conversationId=${scope}`, { signal, cache: "no-store" }),
-    enabled: allowed && !!scope && (!!selected || tab === "current"),
+    queryFn: ({ signal }) => api.get<WorkTask[]>(`work?conversationId=${scope}`, { signal, cache: "no-store", retry: 0 }),
+    enabled: available && !!scope && (!!selected || tab === "current"),
     retry: false, gcTime: 0,
   });
-  const tasks = history.data ?? [];
+  const tasks = history.error instanceof ApiError && [401, 403].includes(history.error.code) ? [] : history.data ?? [];
   const focused = selected && tasks.find(task => task.id === selected.id);
   const recovery = live.filter(task => task.status === "INTERRUPTED" || task.status === "UNKNOWN");
   const chosen = selection.filter(item => recovery.some(task =>
@@ -294,6 +296,14 @@ export function useWork(conversationId?: string) {
     if (!tab && recovery.some(task => !task.deferred && task.resumeStatus !== "STOPPING" && !deferred.has(recoveryKey(task)))) setTab("recovery");
   }, [tab, recovery, deferred]);
 
+  const report = (error: unknown, previewOnly = false) => {
+    const code = error instanceof ApiError ? error.code : undefined;
+    const message = t(code === 409 ? "conflict" : previewOnly ? "notSent"
+      : code && code >= 400 && code < 500 && code !== 408 ? "rejected" : "failed");
+    setFailure({ message, error });
+    toast.error(message);
+  };
+
   const close = () => {
     setChosen([]);
     if (tab === "recovery") {
@@ -304,9 +314,7 @@ export function useWork(conversationId?: string) {
         if (!evidence) continue;
         void api.post("work/tasks/" + task.id + "/defer", {
           attempt: task.attempt, revision: task.revision, evidence,
-        }, { retry: 0 }).then(() => cache.invalidateQueries({ queryKey: ["work"] }), () => {
-          toast.error(t("failed"));
-        }).finally(() => {
+        }, { retry: 0 }).then(() => cache.invalidateQueries({ queryKey: ["work"] }), report).finally(() => {
           setDeferred(previous => {
             const next = new Set(previous);
             next.delete(recoveryKey(task));
@@ -318,15 +326,16 @@ export function useWork(conversationId?: string) {
     open();
   };
 
-  const execute = async (action: () => Promise<void>) => {
+  const execute = async (action: () => Promise<void>, onError: (error: unknown) => void = report) => {
     if (inFlight.current) return false;
     inFlight.current = true;
     setPending(true);
+    setFailure(undefined);
     try {
       await action();
       return true;
     } catch (error) {
-      toast.error(t(error instanceof ApiError && error.code === 409 ? "conflict" : "failed"));
+      onError(error);
       return false;
     } finally {
       inFlight.current = false;
@@ -343,7 +352,7 @@ export function useWork(conversationId?: string) {
         throw new ApiError("Task changed", 409);
       }
       setPreview(tree);
-    });
+    }, error => report(error, true));
   };
 
   const control = async (task: WorkTask, action: WorkAction, tree?: WorkTask[], diagnosis?: WorkDiagnosis) => {
@@ -360,17 +369,21 @@ export function useWork(conversationId?: string) {
       if (!window.confirm(confirmation)) return;
     }
     if (action === "DETACH" && !window.confirm(t("confirmDetach"))) return;
-    const accepted = await execute(async () => {
+    let changed = false;
+    await execute(async () => {
       await api.post(`work/tasks/${task.id}/control`, {
         ...controlRequest(task, action, uuid(), tree),
         ...(action === "RESUME" && task.recoveryEvidence && { evidence: task.recoveryEvidence }),
         ...(action === "RETRY" && diagnosis?.next === "REDIRECT" && { redirect: true }),
       },
         { retry: 0, timeout: false });
+    }, error => {
+      changed = error instanceof ApiError && error.code === 409;
+      report(error);
     });
     if (tree) {
       setPreview(undefined);
-      if (!accepted) await inspectTree(task);
+      if (changed) await inspectTree(task);
     }
   };
 
@@ -399,7 +412,8 @@ export function useWork(conversationId?: string) {
   return {
     tab, open, close, inspect, resolve, observed, selected, setSelected, focused, conversationId, tasks, main, here, live, recovery,
     chosen, setChosen, resumeSelected, preview, setPreview, inspectTree, control, execute, pending, instruct, allowed, refresh,
-    loading: history.isFetching, error: history.isError,
+    available, loading: history.isFetching, error: history.error,
+    activeError: active.error, offline: active.isPaused, failure, clearFailure: () => setFailure(undefined),
   };
 }
 

@@ -1607,9 +1607,10 @@ class ConversationRepository(
         keyword: String,
         sort: MessageSearchSort = MessageSearchSort.RELEVANCE,
         assistantId: Uuid? = null,
+        offset: Int = 0,
     ): List<MessageSearchResult> {
         for (id in database.operationReceiptDao().pendingSearchIndexes()) finishPendingIndex(id)
-        return messageFtsManager.search(keyword, sort, assistantId?.let { listOf(it.toString()) })
+        return messageFtsManager.search(keyword, sort, assistantId?.let { listOf(it.toString()) }, offset)
     }
 
     /** 只在 [assistantIds] 这些助手的对话里搜索 */

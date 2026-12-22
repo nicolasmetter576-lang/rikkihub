@@ -1,9 +1,13 @@
+import { useQuery } from "@tanstack/react-query";
+import { SettingsPending } from "~/components/settings-pending";
+import { useSettingsDraft } from "@overlay/hooks/use-settings-draft";
+import { workspaceApi, workspaceQueryKeys } from "@overlay/lib/workspace";
 import { ModelField } from "@overlay/components/settings/model-field";
 import * as React from "react";
 
 import { useAssistantSkills } from "~/hooks/use-assistant-skills";
 import { Link, useLocation, useNavigate, useParams } from "react-router";
-import { Copy, Download, Plus, Trash2 } from "lucide-react";
+import { Copy, Download, Pencil, Plus, Trash2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 
@@ -22,6 +26,7 @@ import {
   SettingsField,
   SettingsFormActions,
   SettingsPageHeader,
+  SettingsReadStatus,
   SettingsSelectField,
   SettingsSwitchRow,
   reportSettingsError,
@@ -32,6 +37,8 @@ import { isUuid } from "@overlay/lib/tavern";
 import { presetExportHref, startDownload } from "@overlay/lib/characters";
 import { SamplingFields } from "@overlay/components/settings/assistant-sampling";
 import { skillTitle, type SkillSummary } from "@overlay/lib/skills";
+import { CliParameters } from "~/components/input/cli-catalog";
+import { chatChoice, isCliModel } from "~/lib/cli-models";
 import { getAssistantDisplayName } from "~/lib/display";
 import {
   hasLocalTool,
@@ -46,8 +53,7 @@ import {
 import { safeStringArray } from "~/lib/type-guards";
 import api from "~/services/api";
 import { useSettingsStore } from "~/stores";
-import type { AssistantProfile, AssistantTag, ReasoningLevel } from "@overlay/types/settings";
-import type { Workspace } from "@overlay/types/workspace";
+import type { AssistantProfile, AssistantTag, ModelChoice, ReasoningLevel } from "@overlay/types/settings";
 
 function asIdList(value: unknown): string[] {
   if (Array.isArray(value)) {
@@ -62,6 +68,28 @@ function asIdList(value: unknown): string[] {
 interface FieldEdit {
   value: unknown;
   removed?: unknown[];
+}
+
+export function buildAssistantSavePatch(
+  edits: Record<string, FieldEdit>,
+  latestName: string | undefined,
+  draftName: string | undefined,
+  pendingRename: string | undefined,
+) {
+  const changes: Record<string, unknown> = {};
+  const removed: Record<string, unknown[]> = {};
+  for (const [key, edit] of Object.entries(edits)) {
+    changes[key] = edit.value;
+    if (edit.removed) removed[key] = edit.removed;
+  }
+  if (pendingRename !== undefined && pendingRename !== draftName) {
+    if ((pendingRename ?? null) === (latestName ?? null)) {
+      delete changes.name;
+    } else {
+      changes.name = pendingRename;
+    }
+  }
+  return { changes, removed };
 }
 
 function difference(items: unknown[], exclude: unknown[]) {
@@ -81,38 +109,32 @@ function AssistantEditor({ id }: { id?: string }) {
   const settings = useSettingsStore((state) => state.settings);
   const storeAssistant = settings?.assistants.find((item) => item.id === id);
   const locationAssistant = (location.state as { assistant?: AssistantProfile } | null)?.assistant;
-  const assistant = storeAssistant ?? (locationAssistant?.id === id ? locationAssistant : undefined);
+  const [held, setHeld] = useSettingsDraft<AssistantProfile | null>(`assistant-source:${id}`, null);
 
-  const [edits, setEdits] = React.useState<Record<string, FieldEdit>>({});
-  const [saving, setSaving] = React.useState(false);
+  const [edits, setEdits] = useSettingsDraft<Record<string, FieldEdit>>(`assistant:${id}`, {});
+  const [rename, setRename] = useSettingsDraft<{ value?: string } | null>(`assistant-name:${id}`, null);
+  const assistant = storeAssistant ?? (locationAssistant?.id === id ? locationAssistant : undefined)
+    ?? (Object.keys(edits).length || rename ? held : null);
+  const [nameSelection, setNameSelection] = useSettingsDraft<{
+    value: string; start: number; end: number; direction: "forward" | "backward" | "none";
+  } | null>(`assistant-name-selection:${id}`, null);
+  const nameButton = React.useRef<HTMLButtonElement>(null);
+  const [saving, setSaving] = useSettingsDraft(`assistant-save:${id}`, false);
+  const savingRef = React.useRef(false);
+  const [action, setAction] = React.useState<"clone" | "export" | null>(null);
   const [cloning, setCloning] = React.useState(false);
+  const cloningRef = React.useRef(false);
   const [collaborationOpen, setCollaborationOpen] = React.useState(false);
   const [deleting, setDeleting] = React.useState(false);
   const [deleteOpen, setDeleteOpen] = React.useState(false);
-  const [workspaces, setWorkspaces] = React.useState<Workspace[]>([]);
+  const workspaceList = useQuery({ queryKey: workspaceQueryKeys.list, queryFn: workspaceApi.list, retry: false });
+  const workspaces = workspaceList.data ?? [];
   const [tagCreateOpen, setTagCreateOpen] = React.useState(false);
   const [tagCreating, setTagCreating] = React.useState(false);
   const [tagDeleteTarget, setTagDeleteTarget] = React.useState<AssistantTag | null>(null);
   const [tagDeleting, setTagDeleting] = React.useState(false);
-  const { skills, selected, toggle } = useAssistantSkills(assistant);
-  React.useEffect(() => {
-    let cancelled = false;
-    api
-      .get<Workspace[]>("workspaces")
-      .then((list) => {
-        if (!cancelled) setWorkspaces(Array.isArray(list) ? list : []);
-      })
-      .catch(() => {
-        // 工作区服务不可用时保持空列表，绑定下拉只显示「无绑定」
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, []);
-
-  if (!id || !assistant) {
-    return <p className="text-sm text-muted-foreground">{t("common.not_found")}</p>;
-  }
+  const { skills, list, selected, toggle } = useAssistantSkills(assistant);
+  if (!id || !assistant) return <SettingsPending />;
 
   const latest: AssistantProfile = {
     ...assistant,
@@ -137,17 +159,21 @@ function AssistantEditor({ id }: { id?: string }) {
 
   const chatModels = listChatModels(settings);
   // The length the assistant's chat model can take (its own model, or the global default), shown next to the context option.
-  const effectiveModelId = draft.chatModelId || settings?.chatModelId;
-  const modelContextLength = chatModels.find(({ model }) => model.id === effectiveModelId)?.model.contextLength ?? null;
+  const modelChoice = chatChoice(settings, draft);
+  const cliModel = isCliModel(settings, modelChoice.modelId);
+  const modelContextLength = chatModels.find(({ model }) => model.id === modelChoice.modelId)?.model.contextLength ?? null;
   const defaultLocked = isDefaultAssistant(assistant.id);
 
   const updateDraft = (patch: Partial<AssistantProfile>) => {
+    setHeld(assistant);
     setEdits((current) => {
       const next = { ...current };
       for (const [key, value] of Object.entries(patch)) {
         const base = latest[key];
         if (Array.isArray(value) && Array.isArray(base)) {
-          next[key] = { value: difference(value, base), removed: difference(base, value) };
+          const change = { value: difference(value, base), removed: difference(base, value) };
+          if (!change.value.length && !change.removed.length && !saving) delete next[key];
+          else next[key] = change;
         } else if ((value ?? null) === (base ?? null) && !saving) {
           delete next[key];
         } else {
@@ -158,14 +184,21 @@ function AssistantEditor({ id }: { id?: string }) {
     });
   };
 
+  const changeModel = ({ modelId, cliEffort }: ModelChoice) => updateDraft({ chatModelId: modelId, chatCliEffort: cliEffort });
+
+  const dirty = Object.keys(edits).length > 0 || (rename?.value !== undefined && rename.value !== draft.name);
   const save = async () => {
+    if (savingRef.current) return false;
+    savingRef.current = true;
     setSaving(true);
     try {
-      const changes: Record<string, unknown> = {};
-      const removed: Record<string, unknown[]> = {};
-      for (const [key, edit] of Object.entries(edits)) {
-        changes[key] = edit.value;
-        if (edit.removed) removed[key] = edit.removed;
+      const pendingRename = rename?.value;
+      const { changes, removed } = buildAssistantSavePatch(edits, latest.name, draft.name, pendingRename);
+      if (!Object.keys(changes).length && !Object.keys(removed).length) {
+        if (pendingRename !== undefined) {
+          setRename((current) => current?.value === pendingRename ? null : current);
+        }
+        return true;
       }
       const saved = await api.patch<AssistantProfile>(`assistants/${assistant.id}`, { changes, removed });
       useSettingsStore.setState((state) => {
@@ -174,108 +207,177 @@ function AssistantEditor({ id }: { id?: string }) {
         return { settings: { ...settings, assistants: settings.assistants.map((item) => item === assistant ? saved : item) } };
       });
       setEdits((current) => Object.fromEntries(
-        Object.entries(current).filter(([key, edit]) => edit !== edits[key]),
+        Object.entries(current).filter(([key, edit]) => {
+          if (key === "name" && pendingRename !== undefined && edit.value === pendingRename) return false;
+          return edit !== edits[key];
+        }),
       ));
+      if (pendingRename !== undefined) {
+        setRename((current) => current?.value === pendingRename ? null : current);
+      }
       toast.success(t("common.saved"));
+      return true;
     } catch (error) {
       reportSettingsError(error, t("common.save_failed"));
+      return false;
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
   };
 
+  const continueWith = async (operation: "clone" | "export", saveFirst = false) => {
+    if (operation === "clone" && cloningRef.current) return;
+    if (saveFirst && !(await save())) return;
+    setAction(null);
+    if (operation === "export") {
+      startDownload(presetExportHref(assistant.id), key => t("tavern:" + key));
+      return;
+    }
+    if (cloningRef.current) return;
+    cloningRef.current = true;
+    setCloning(true);
+    try {
+      const cloned = await api.post<AssistantProfile>(`assistants/${assistant.id}/clone`);
+      toast.success(t("common.created"));
+      void navigate(`/settings/assistants/${cloned.id}`, { state: { assistant: cloned } });
+    } catch (error) {
+      reportSettingsError(error, t("common.clone_failed"));
+    } finally {
+      cloningRef.current = false;
+      setCloning(false);
+    }
+  };
+
   return (
-    <div className="space-y-6">
+    <div className="space-y-5">
       <SettingsPageHeader
-        title={getAssistantDisplayName(draft)}
+        title={
+          <span className="flex min-h-8 items-center gap-2">
+            {rename === null ? (
+              <button
+                type="button"
+                ref={nameButton}
+                className="flex min-w-0 items-center gap-1.5 rounded-sm text-left hover:text-primary focus-visible:ring-2 focus-visible:ring-ring"
+                aria-label={t("assistants.rename") + " · " + getAssistantDisplayName(draft)}
+                onClick={() => { setHeld(assistant); setRename({}); }}
+              >
+                <span className="truncate" title={getAssistantDisplayName(draft)}>{getAssistantDisplayName(draft)}</span>
+                <Pencil className="size-3.5 shrink-0 text-muted-foreground" />
+              </button>
+            ) : (
+              <Input
+                autoFocus
+                aria-label={t("assistants.fields.name")}
+                placeholder={t("assistants.create_name_placeholder")}
+                className="h-8 max-w-sm font-semibold md:text-base"
+                value={rename.value ?? draft.name}
+                onFocus={event => {
+                  const field = event.currentTarget;
+                  if (nameSelection?.value === field.value && (rename.value !== undefined || edits.name)) {
+                    field.setSelectionRange(nameSelection.start, nameSelection.end, nameSelection.direction);
+                  } else field.select();
+                }}
+                onSelect={event => {
+                  const field = event.currentTarget;
+                  setNameSelection({ value: field.value, start: field.selectionStart!, end: field.selectionEnd!,
+                    direction: field.selectionDirection ?? "none" });
+                }}
+                onChange={event => setRename({ value: event.target.value })}
+                onBlur={() => {
+                  if (rename.value !== undefined) updateDraft({ name: rename.value });
+                  setRename(null);
+                }}
+                onKeyDown={event => {
+                  if (event.nativeEvent.isComposing || (event.key !== "Escape" && event.key !== "Enter")) return;
+                  event.preventDefault();
+                  if (event.key === "Escape") setRename(null);
+                  else event.currentTarget.blur();
+                  requestAnimationFrame(() => nameButton.current?.focus({ preventScroll: true }));
+                }}
+              />
+            )}
+            {dirty && (
+              <span className="ml-auto flex shrink-0 items-center gap-1.5">
+                <span role="status" className="text-xs font-normal text-muted-foreground">{t("common.unsaved")}</span>
+                <Button type="button" size="sm" disabled={saving} onClick={() => void save()}>
+                  {saving ? t("common.saving") : t("assistants.save")}
+                </Button>
+              </span>
+            )}
+          </span>
+        }
         description={assistant.id}
         actions={
           <>
-            <Button type="button" variant="outline" onClick={() => startDownload(presetExportHref(assistant.id), (key) => t("tavern:" + key))}>
+            <Button type="button" size="sm" variant="outline" onClick={() => dirty ? setAction("export") : void continueWith("export")}>
               <Download className="size-4" />
               {t("assistants.export_preset")}
             </Button>
             <Button
               type="button"
               variant="outline"
+              size="sm"
               disabled={cloning}
-              onClick={async () => {
-                setCloning(true);
-                try {
-                  const cloned = await api.post<AssistantProfile>(`assistants/${assistant.id}/clone`);
-                  toast.success(t("common.created"));
-                  void navigate(`/settings/assistants/${cloned.id}`, { state: { assistant: cloned } });
-                } catch (error) {
-                  reportSettingsError(error, t("common.clone_failed"));
-                } finally {
-                  setCloning(false);
-                }
-              }}
+              onClick={() => dirty ? setAction("clone") : void continueWith("clone")}
             >
-              <Copy className="size-4" />
+              <Copy className="hidden size-4 sm:block" />
               {cloning ? t("common.cloning") : t("common.clone")}
             </Button>
             <Button
               type="button"
-              variant="destructive"
+              size="sm"
+              variant="ghost"
+              className="text-destructive hover:text-destructive"
               disabled={defaultLocked}
               onClick={() => setDeleteOpen(true)}
             >
-              <Trash2 className="size-4" />
+              <Trash2 className="hidden size-4 sm:block" />
               {t("common.delete")}
             </Button>
           </>
         }
       />
 
+      {!storeAssistant && assistant === held && <SettingsPending />}
+      {action && (
+        <div className="flex flex-wrap items-center gap-2 rounded-md bg-muted/50 p-2 text-sm">
+          <span>{t("assistants.source_choice", { action: t(action === "clone" ? "common.clone" : "assistants.export_preset") })}</span>
+          <Button size="sm" disabled={saving || cloning} onClick={() => void continueWith(action, true)}>{t("assistants.save_continue")}</Button>
+          <Button size="sm" variant="outline" disabled={saving || cloning} onClick={() => void continueWith(action)}>{t("assistants.use_saved")}</Button>
+          <Button size="sm" variant="ghost" onClick={() => setAction(null)}>{t("common.cancel")}</Button>
+        </div>
+      )}
+
       {defaultLocked ? <Badge variant="secondary">{t("assistants.default_badge")}</Badge> : null}
 
+      {draft.promptPreset ? (
+        <AssistantPromptSection
+          key={draft.id}
+          assistantId={draft.id}
+          preset={draft.promptPreset}
+          onChange={(promptPreset) => updateDraft({ promptPreset })}
+          modelContextLength={modelContextLength}
+          messageTemplate={draft.messageTemplate}
+          hasPresetMessages={Array.isArray(draft.presetMessages) && draft.presetMessages.length > 0}
+          tavernMode={draft.tavernMode === true}
+          onTavernModeChange={(tavernMode) => updateDraft({ tavernMode })}
+        />
+      ) : null}
+      <SettingsField label={t("assistants.fields.message_template")} hint={t("assistants.hints.message_template")}>
+        <Input
+          value={draft.messageTemplate ?? "{{ message }}"}
+          onChange={(event) => updateDraft({ messageTemplate: event.target.value })}
+        />
+      </SettingsField>
+
       <div className="grid gap-4 md:grid-cols-2">
-        <SettingsField label={t("assistants.fields.name")}>
-          <Input value={draft.name} onChange={(event) => updateDraft({ name: event.target.value })} />
-        </SettingsField>
-        <ModelField label={t("assistants.fields.chat_model")} choice={{ modelId: draft.chatModelId, cliEffort: draft.chatCliEffort }}
-          follow={t("assistants.fields.use_global_model")} inherited={{ modelId: settings?.chatModelId, cliEffort: settings?.chatCliEffort }}
-          onChange={({ modelId, cliEffort }) => updateDraft({ chatModelId: modelId, chatCliEffort: cliEffort })}>
-          <SettingsField label={t("assistants.fields.temperature")} hint={t("assistants.hints.temperature")}>
-            <Input
-              type="number"
-              step="0.1"
-              min={0}
-              max={2}
-              value={draft.temperature ?? ""}
-              onChange={(event) => updateDraft({ temperature: parseOptionalNumber(event.target.value) })}
-            />
-          </SettingsField>
-          <SettingsField label={t("assistants.fields.top_p")} hint={t("assistants.hints.top_p")}>
-            <Input
-              type="number"
-              step="0.05"
-              min={0}
-              max={1}
-              value={draft.topP ?? ""}
-              onChange={(event) => updateDraft({ topP: parseOptionalNumber(event.target.value) })}
-            />
-          </SettingsField>
-          <SettingsSelectField
-            label={t("assistants.fields.reasoning_level")}
-            value={(draft.reasoningLevel as ReasoningLevel | undefined) ?? "auto"}
-            onValueChange={(value) => updateDraft({ reasoningLevel: value as ReasoningLevel })}
-            options={REASONING_LEVELS.map((level) => ({
-              value: level,
-              label: t(`reasoning.${level}`),
-            }))}
-          />
-          <SettingsField label={t("assistants.fields.max_tokens")} hint={t("assistants.hints.max_tokens")}>
-            <Input
-              type="number"
-              min={1}
-              value={draft.maxTokens ?? ""}
-              onChange={(event) => updateDraft({ maxTokens: parseOptionalNumber(event.target.value) })}
-            />
-          </SettingsField>
-          <SamplingFields draft={draft} onChange={updateDraft} />
-        </ModelField>
+        <div className="min-w-0 space-y-2">
+          <ModelField label={t("assistants.fields.chat_model")} choice={{ modelId: draft.chatModelId, cliEffort: draft.chatCliEffort }}
+            follow={t("assistants.fields.use_global_model")} inherited={{ modelId: settings?.chatModelId, cliEffort: settings?.chatCliEffort }}
+            onChange={changeModel} />
+          {cliModel && <CliParameters choice={modelChoice} onChange={changeModel} />}
+        </div>
         <SettingsField label={t("assistants.fields.context_limit")} hint={t("assistants.hints.context_limit")}>
           <Input
             type="number"
@@ -293,18 +395,25 @@ function AssistantEditor({ id }: { id?: string }) {
           <CollaborationSettingsDialog scope="assistants" id={assistant.id}
             open={collaborationOpen} onOpenChange={setCollaborationOpen} />
         </SettingsField>
-        <SettingsSelectField
+        <div className="min-w-0 space-y-1">
+        <SettingsReadStatus error={workspaceList.error} stale={!!workspaceList.data} retry={() => void workspaceList.refetch()} />
+        {(workspaceList.data || draft.workspaceId) && <SettingsSelectField
           label={t("assistants.fields.workspace")}
           value={draft.workspaceId || "__none__"}
           onValueChange={(value) => updateDraft({ workspaceId: value === "__none__" ? null : value })}
           options={[
             { value: "__none__", label: t("assistants.fields.no_workspace") },
+            ...(draft.workspaceId && !workspaces.some(item => item.id === draft.workspaceId) ? [{
+              value: draft.workspaceId,
+              label: t(workspaceList.data && !workspaceList.error ? "assistants.workspace_missing" : "assistants.workspace_unknown"),
+            }] : []),
             ...workspaces.map((workspace) => ({
               value: workspace.id,
               label: workspace.name,
             })),
           ]}
-        />
+        />}
+        </div>
         {draft.enableTimeReminder ? (
           <SettingsField
             label={t("assistants.fields.time_reminder_interval")}
@@ -398,26 +507,6 @@ function AssistantEditor({ id }: { id?: string }) {
         draftUseGlobal={draft.useGlobalMemory === true}
       />
 
-      {draft.promptPreset ? (
-        <AssistantPromptSection
-          key={draft.id}
-          assistantId={draft.id}
-          preset={draft.promptPreset}
-          onChange={(promptPreset) => updateDraft({ promptPreset })}
-          modelContextLength={modelContextLength}
-          messageTemplate={draft.messageTemplate}
-          hasPresetMessages={Array.isArray(draft.presetMessages) && draft.presetMessages.length > 0}
-          tavernMode={draft.tavernMode === true}
-          onTavernModeChange={(tavernMode) => updateDraft({ tavernMode })}
-        />
-      ) : null}
-      <SettingsField label={t("assistants.fields.message_template")} hint={t("assistants.hints.message_template")}>
-        <Input
-          value={draft.messageTemplate ?? "{{ message }}"}
-          onChange={(event) => updateDraft({ messageTemplate: event.target.value })}
-        />
-      </SettingsField>
-
       <div className="flex flex-col gap-2">
         <div className="flex items-center justify-between gap-2">
           <span className="text-sm font-medium">{t("assistants.fields.tags")}</span>
@@ -426,10 +515,8 @@ function AssistantEditor({ id }: { id?: string }) {
             {t("assistants.tags.new")}
           </Button>
         </div>
-        <div className="flex flex-col gap-1 rounded-md border p-2">
-          {(settings?.assistantTags ?? []).length === 0 ? (
-            <span className="px-1 py-2 text-xs text-muted-foreground">—</span>
-          ) : (
+        {!!settings?.assistantTags?.length && <div className="flex flex-wrap gap-1">
+          {(
             (settings?.assistantTags ?? []).map((tag) => {
               const checked = (draft.tags ?? []).includes(tag.id);
               return (
@@ -453,6 +540,7 @@ function AssistantEditor({ id }: { id?: string }) {
                     type="button"
                     size="icon-sm"
                     variant="ghost"
+                    aria-label={`${t("common.delete")} ${tag.name}`}
                     onClick={() => setTagDeleteTarget(tag)}
                   >
                     <Trash2 className="size-4" />
@@ -461,9 +549,10 @@ function AssistantEditor({ id }: { id?: string }) {
               );
             })
           )}
-        </div>
+        </div>}
       </div>
       <SettingsCheckboxGroup
+        manage="/settings/extensions?tab=mcp"
         label={t("assistants.fields.mcp")}
         selected={draft.mcpServers ?? []}
         onChange={(mcpServers) => updateDraft({ mcpServers })}
@@ -474,6 +563,7 @@ function AssistantEditor({ id }: { id?: string }) {
       />
       <WorkerSourceAccess id={assistant.id} source="mcp" />
       <SettingsCheckboxGroup
+        manage="/settings/extensions?tab=library"
         label={t("assistants.fields.mode_injections")}
         selected={draft.libraryEntryIds ?? []}
         onChange={(libraryEntryIds) => updateDraft({ libraryEntryIds })}
@@ -485,6 +575,7 @@ function AssistantEditor({ id }: { id?: string }) {
           }))}
       />
       <SettingsCheckboxGroup
+        manage="/settings/extensions?tab=lorebook"
         label={t("assistants.fields.lorebooks")}
         selected={draft.lorebookIds ?? []}
         onChange={(lorebookIds) => updateDraft({ lorebookIds })}
@@ -494,6 +585,7 @@ function AssistantEditor({ id }: { id?: string }) {
         }))}
       />
       <SettingsCheckboxGroup
+        manage="/settings/extensions?tab=dice"
         label={t("assistants.fields.dice")}
         selected={draft.diceIds ?? []}
         onChange={(diceIds) => updateDraft({ diceIds })}
@@ -503,6 +595,7 @@ function AssistantEditor({ id }: { id?: string }) {
         }))}
       />
       <SettingsCheckboxGroup
+        manage="/settings/extensions?tab=quick"
         label={t("assistants.fields.quick_messages")}
         selected={draft.quickMessageIds ?? []}
         onChange={(quickMessageIds) => updateDraft({ quickMessageIds })}
@@ -512,7 +605,8 @@ function AssistantEditor({ id }: { id?: string }) {
         }))}
       />
 
-      <AssistantSkillsField skills={skills} selected={selected} onChange={toggle} />
+      {list.isError && <SettingsReadStatus error={list.error} retry={() => void list.refetch()} stale={!!skills} />}
+      {(!list.isError || skills) && <AssistantSkillsField skills={skills} selected={selected} onChange={toggle} />}
 
       <div className="flex flex-col gap-2">
         <span className="text-sm font-medium">{t("assistants.local_tools.title")}</span>
@@ -530,6 +624,7 @@ function AssistantEditor({ id }: { id?: string }) {
                   </div>
                 </div>
                 <Switch
+                  aria-label={t(`assistants.local_tools.${toolType}.label`)}
                   checked={enabled}
                   onCheckedChange={(checked) =>
                     updateDraft({
@@ -543,7 +638,57 @@ function AssistantEditor({ id }: { id?: string }) {
         </div>
       </div>
 
-      <SettingsFormActions onSave={() => void save()} saving={saving} />
+      {!cliModel && (
+        <div className="grid gap-x-5 gap-y-3 lg:grid-cols-2">
+          <p className="col-span-full text-xs text-muted-foreground">{t("assistants.hints.sampling_defaults")}</p>
+          <SettingsField className="flex-row items-center justify-between"
+            label={`${t("assistants.fields.temperature")} (${t("assistants.hints.temperature")})`}>
+            <Input className="h-8 w-24 shrink-0 text-right"
+              type="number"
+              step="0.1"
+              min={0}
+              max={2}
+              value={draft.temperature ?? ""}
+              onChange={(event) => updateDraft({ temperature: parseOptionalNumber(event.target.value) })}
+            />
+          </SettingsField>
+          <SettingsField className="flex-row items-center justify-between"
+            label={`${t("assistants.fields.top_p")} (${t("assistants.hints.top_p")})`}>
+            <Input className="h-8 w-24 shrink-0 text-right"
+              type="number"
+              step="0.05"
+              min={0}
+              max={1}
+              value={draft.topP ?? ""}
+              onChange={(event) => updateDraft({ topP: parseOptionalNumber(event.target.value) })}
+            />
+          </SettingsField>
+          <SettingsSelectField
+            className="flex-row items-center justify-between [&_button]:w-auto"
+            label={t("assistants.fields.reasoning_level")}
+            value={(draft.reasoningLevel as ReasoningLevel | undefined) ?? "auto"}
+            onValueChange={(value) => updateDraft({ reasoningLevel: value as ReasoningLevel })}
+            options={REASONING_LEVELS.map((level) => ({
+              value: level,
+              label: t(`reasoning.${level}`),
+            }))}
+          />
+          <SettingsField className="flex-row items-center justify-between"
+            label={`${t("assistants.fields.max_tokens")} (${t("assistants.hints.max_tokens")})`}>
+            <Input className="h-8 w-24 shrink-0 text-right"
+              type="number"
+              min={1}
+              value={draft.maxTokens ?? ""}
+              onChange={(event) => updateDraft({ maxTokens: parseOptionalNumber(event.target.value) })}
+            />
+          </SettingsField>
+          <SamplingFields draft={draft} onChange={updateDraft} />
+        </div>
+      )}
+
+      <SettingsFormActions onSave={() => void save()} saving={saving} extra={dirty && (
+        <Button variant="ghost" onClick={() => { setEdits({}); setRename(null); setHeld(null); setAction(null); }}>{t("common.discard")}</Button>
+      )} />
 
       <ConfirmDeleteDialog
         open={deleteOpen}
@@ -633,7 +778,7 @@ export function AssistantSkillsField({
   return (
     <div className="flex flex-col gap-2">
       <div className="flex items-center justify-between gap-2">
-        <span className="text-sm font-medium">{t("assistants.skills.title")}</span>
+        <span className="text-sm font-medium">{t("assistants.skills.title")} · {t("assistants.immediate")}</span>
         <Button type="button" size="sm" variant="ghost" asChild>
           <Link to="/settings/skills">{t("assistants.skills.manage")}</Link>
         </Button>
@@ -670,12 +815,12 @@ export function AssistantSkillsField({
 }
 
 function GenerationContinuation({ id }: { id: string }) {
-  const { t } = useTranslation("page");
+  const { t } = useTranslation("workspace");
   const query = useCollaboration("assistants", id);
   const [sending, setSending] = React.useState(false);
   if (!query.data) return null;
   const current = query.data;
-  return <SettingsSwitchRow label={t("collaboration.autoContinue")} checked={current.effective.autoContinue}
+  return <SettingsSwitchRow label={`${t("collaboration.autoContinue")} · ${t("settings:assistants.immediate")}`} checked={current.effective.autoContinue}
     onCheckedChange={(autoContinue) => {
       if (sending) return;
       setSending(true);

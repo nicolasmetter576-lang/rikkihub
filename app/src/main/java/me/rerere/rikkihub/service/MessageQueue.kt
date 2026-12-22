@@ -44,6 +44,7 @@ data class QueuedMessage(
     val expectedBranch: String? = null,
     val scriptVisit: Uuid? = null,
     val webOperation: Uuid? = null,
+    val editToken: Uuid? = null,
 ) {
     internal fun matchesBranch(chat: Conversation): Boolean = expectedBranch == null || expectedBranch == chat.selectedBranch
 
@@ -88,6 +89,14 @@ internal fun unreferencedQueuedAttachmentUrls(
 class MessageQueuePausedException : IllegalStateException()
 
 class MessageQueue {
+    sealed interface FinishEditResult {
+        data class Applied(val previousForCleanup: QueuedMessage?) : FinishEditResult
+        data object AlreadyUnlocked : FinishEditResult
+        data object EmptyInput : FinishEditResult
+        data object NotFound : FinishEditResult
+        data object LockChanged : FinishEditResult
+    }
+
     private val mutableState = MutableStateFlow(MessageQueueState())
     val state = mutableState.asStateFlow()
     private val awaitingChoice = mutableSetOf<Uuid>()
@@ -149,16 +158,35 @@ class MessageQueue {
     @Synchronized
     fun beginEdit(id: Uuid): QueuedMessage? {
         val message = state.value.messages.find { it.id == id && !it.isEditing } ?: return null
+        val locked = message.copy(isEditing = true, editToken = Uuid.random())
         mutableState.value = state.value.copy(
-            messages = state.value.messages.map { if (it.id == id) it.copy(isEditing = true) else it },
+            messages = state.value.messages.map { if (it.id == id) locked else it },
         )
-        return message
+        return locked
     }
 
     @Synchronized
-    fun finishEdit(id: Uuid, parts: List<UIMessagePart>? = null, siwcPermit: SiwcPermit? = null): QueuedMessage? {
-        if (parts != null && parts.isEmptyInputMessage()) return null
-        val previous = state.value.messages.find { it.id == id } ?: return null
+    fun finishEdit(id: Uuid, parts: List<UIMessagePart>? = null, siwcPermit: SiwcPermit? = null): QueuedMessage? =
+        (finishEditWithToken(id, parts, siwcPermit, expectedEditToken = null) as? FinishEditResult.Applied)
+            ?.previousForCleanup
+
+    @Synchronized
+    fun finishEditWithToken(
+        id: Uuid,
+        parts: List<UIMessagePart>? = null,
+        siwcPermit: SiwcPermit? = null,
+        expectedEditToken: Uuid? = null,
+    ): FinishEditResult {
+        if (parts != null && parts.isEmptyInputMessage()) return FinishEditResult.EmptyInput
+        val previous = state.value.messages.find { it.id == id } ?: return FinishEditResult.NotFound
+        if (expectedEditToken != null) {
+            if (!previous.isEditing) {
+                return if (parts == null) FinishEditResult.AlreadyUnlocked else FinishEditResult.LockChanged
+            }
+            if (previous.editToken != expectedEditToken) {
+                return FinishEditResult.LockChanged
+            }
+        }
         mutableState.value = state.value.copy(
             messages = state.value.messages.map {
                 if (it.id == id) it.copy(
@@ -167,12 +195,13 @@ class MessageQueue {
                     containsQuote = it.containsQuote && (parts == null || parts.any { part ->
                         part is UIMessagePart.Text && DRAFT_QUOTE_PREFIX in part.text
                     }),
-                    isEditing = false
+                    isEditing = false,
+                    editToken = null,
                 ) else it
             },
         )
         // 取消编辑只释放占位，不能清理原附件。
-        return previous.takeIf { parts != null }
+        return FinishEditResult.Applied(previous.takeIf { parts != null })
     }
 
     @Synchronized

@@ -33,8 +33,6 @@ import type {
 
 type TFunction = (key: string, options?: Record<string, unknown>) => string;
 
-const MAX_LISTED = 50;
-
 export const workspaceRemoteStatusKey = (workspaceId: string) => ["workspaces", workspaceId, "remote-status"] as const;
 
 /** `GET /workspaces/{id}/remote`: binding plus the convert-to-local flags (`converted`, `localFiles`). */
@@ -97,6 +95,7 @@ export function WorkspaceLocalTransfer({
   const statusQuery = useWorkspaceRemoteStatus(workspaceId);
   const converted = !remoteEnabled && statusQuery.data?.converted === true;
   const transfer = useLocalTransferState(workspaceId);
+  const [stop, setStop] = React.useState<"idle" | "requesting" | "sent" | "unknown">("idle");
   const [preflightOpen, setPreflightOpen] = React.useState(false);
   const [reconnectOpen, setReconnectOpen] = React.useState(false);
   const [previewMode, setPreviewMode] = React.useState<PushbackMode | null>(null);
@@ -107,6 +106,13 @@ export function WorkspaceLocalTransfer({
   }, [onChanged, queryClient, workspaceId]);
 
   const lastStatus = React.useRef(transfer?.status);
+  const stopRequest = React.useRef(0);
+  const stoppingRef = React.useRef(false);
+  React.useEffect(() => {
+    ++stopRequest.current;
+    stoppingRef.current = false;
+    setStop("idle");
+  }, [transfer?.kind, transfer?.status]);
   React.useEffect(() => {
     if (lastStatus.current === "RUNNING" && transfer?.status === "DONE") void refresh();
     lastStatus.current = transfer?.status;
@@ -115,6 +121,23 @@ export function WorkspaceLocalTransfer({
   const active = transfer && transfer.status !== "DONE" ? transfer : null;
   const isConvert = active?.kind === "CONVERT";
   const percent = active ? transferProgressPercent(active) : null;
+  const requestStop = async () => {
+    if (stoppingRef.current) return;
+    stoppingRef.current = true;
+    const seq = ++stopRequest.current;
+    setStop("requesting");
+    try {
+      if (isConvert) await workspaceApi.cancelConvertLocal(workspaceId);
+      else await workspaceApi.cancelPushback(workspaceId);
+      if (seq === stopRequest.current) setStop("sent");
+    } catch (error) {
+      if (seq !== stopRequest.current) return;
+      setStop("unknown");
+      reportSettingsError(error, t("local_transfer.stop_unknown"));
+    } finally {
+      if (seq === stopRequest.current) stoppingRef.current = false;
+    }
+  };
   const dismiss = () => workspaceApi.dismissLocalTransfer(workspaceId).catch((error) => reportSettingsError(error, t("local_transfer.load_failed")));
 
   return (
@@ -124,7 +147,7 @@ export function WorkspaceLocalTransfer({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="text-xs font-medium">
               {active.status === "STOPPED"
-                ? t("local_transfer.stopped")
+                ? t(active.error === "cancelled" ? "local_transfer.stop_confirmed" : "local_transfer.stopped")
                 : isConvert
                   ? t("local_transfer.converting")
                   : t("local_transfer.pushing")}
@@ -135,11 +158,11 @@ export function WorkspaceLocalTransfer({
                   type="button"
                   size="sm"
                   variant="outline"
-                  onClick={() =>
-                    void (isConvert ? workspaceApi.cancelConvertLocal(workspaceId) : workspaceApi.cancelPushback(workspaceId))
-                  }
+                  disabled={stop === "requesting"}
+                  onClick={() => void requestStop()}
                 >
-                  {t("local_transfer.cancel")}
+                  {t(stop === "requesting" ? "local_transfer.stop_requested"
+                    : stop === "unknown" || stop === "sent" ? "local_transfer.retry_stop" : "local_transfer.cancel")}
                 </Button>
               ) : (
                 <>
@@ -170,6 +193,8 @@ export function WorkspaceLocalTransfer({
           </div>
           {active.status === "RUNNING" ? (
             <>
+              {stop === "sent" && <p className="text-xs" role="status">{t("local_transfer.stop_sent")}</p>}
+              {stop === "unknown" && <p className="text-xs text-destructive" role="alert">{t("local_transfer.stop_unknown")}</p>}
               {percent != null ? (
                 <Progress value={percent} />
               ) : (
@@ -187,7 +212,7 @@ export function WorkspaceLocalTransfer({
                     })
                   : t("local_transfer.scanning")}
               </p>
-              {active.currentPath ? <p className="truncate text-xs text-muted-foreground">{active.currentPath}</p> : null}
+              {active.currentPath ? <p className="select-all break-all text-xs text-muted-foreground">{active.currentPath}</p> : null}
             </>
           ) : (
             <p className="text-xs text-destructive" role="alert">
@@ -199,9 +224,6 @@ export function WorkspaceLocalTransfer({
         <div className="flex flex-wrap items-center gap-2">
           <Button type="button" size="sm" variant="outline" onClick={() => setPreflightOpen(true)} data-testid="workspace-convert-local-btn">
             {t("local_transfer.convert_btn")}
-          </Button>
-          <Button type="button" size="sm" variant="ghost" onClick={() => setPreflightOpen(true)}>
-            {t("local_transfer.convert_btn")} → {t("lansync.title")}
           </Button>
         </div>
       ) : converted ? (
@@ -304,6 +326,7 @@ function ConvertPreflightDialog({
   const { data: preflight, error } = useLoad<ConversionPreflight>(() => workspaceApi.convertLocalPreflight(workspaceId));
   const [excludeNodeModules, setExcludeNodeModules] = React.useState(true);
   const [starting, setStarting] = React.useState(false);
+  const startingRef = React.useRef(false);
   const needed = preflight ? conversionSpaceNeeded(preflight.totalBytes) : 0;
   const enoughSpace = preflight != null && preflight.freeBytes >= needed;
   const topLevel = preflight
@@ -313,12 +336,15 @@ function ConvertPreflightDialog({
     : [];
 
   const start = async () => {
+    if (!enoughSpace || startingRef.current) return;
+    startingRef.current = true;
     setStarting(true);
     try {
       await workspaceApi.startConvertLocal(workspaceId, excludeNodeModules);
       onClose();
     } catch (err) {
       reportSettingsError(err, t("local_transfer.start_failed"));
+      startingRef.current = false;
       setStarting(false);
     }
   };
@@ -392,23 +418,29 @@ function ReconnectDialog({
   onClose: () => void;
 }) {
   const { t } = useTranslation("workspace");
-  const [phase, setPhase] = React.useState<"checking" | "changed" | "busy">("checking");
+  const [phase, setPhase] = React.useState<"checking" | "changed" | "busy" | "failed">("checking");
+  const lastAttempt = React.useRef<boolean | null>(null);
+  const reconnectRef = React.useRef(false);
   const [error, setError] = React.useState<string | null>(null);
 
   const reconnect = React.useCallback(
     async (skipPushback: boolean) => {
+      if (reconnectRef.current) return;
+      reconnectRef.current = true;
+      lastAttempt.current = skipPushback;
       setPhase("busy");
       setError(null);
       try {
         await workspaceApi.reconnectWorkspaceRemote(workspaceId, skipPushback);
         onDone();
       } catch (err) {
-        if (err instanceof ApiError && err.errorCode === "LOCAL_CHANGES") {
+        reconnectRef.current = false;
+        if (err instanceof ApiError && err.code === 409 && err.errorCode === "LOCAL_CHANGES") {
           setPhase("changed");
           return;
         }
         setError(err instanceof Error ? err.message : String(err));
-        setPhase("changed");
+        setPhase("failed");
       }
     },
     [onDone, workspaceId],
@@ -416,7 +448,7 @@ function ReconnectDialog({
 
   // Without phone changes the server reconnects right away; with changes it answers LOCAL_CHANGES.
   React.useEffect(() => {
-    void reconnect(false);
+    if (lastAttempt.current === null) void reconnect(false);
     // eslint-disable-next-line react-hooks/exhaustive-deps -- once per dialog
   }, []);
 
@@ -437,6 +469,8 @@ function ReconnectDialog({
             </Button>
             <p className="text-xs text-muted-foreground">{t("local_transfer.reconnect_skip_hint")}</p>
           </div>
+        ) : phase === "failed" ? (
+          <Button variant="outline" onClick={() => void reconnect(lastAttempt.current!)}>{t("chat_panel.retry")}</Button>
         ) : (
           <div className="flex items-center gap-3 py-2 text-sm">
             <Spinner />
@@ -471,6 +505,7 @@ function PushbackPreviewDialog({
   const { data: preview, error } = useLoad<PushbackPreview>(() => workspaceApi.pushbackPreview(workspaceId, mode));
   const [unchecked, setUnchecked] = React.useState<Set<string>>(new Set());
   const [starting, setStarting] = React.useState(false);
+  const startingRef = React.useRef(false);
   const toggle = (id: string, checked: boolean) =>
     setUnchecked((current) => {
       const next = new Set(current);
@@ -479,16 +514,19 @@ function PushbackPreviewDialog({
       return next;
     });
   // Reconnecting goes ahead even with nothing to send (content already equal) or everything unchecked.
-  const canStart = preview != null && (mode === "SYNC_AND_RECONNECT" || preview.items.length > unchecked.size);
+  const checkedCount = (preview?.items.length ?? 0) - unchecked.size;
+  const canStart = preview != null && (mode === "SYNC_AND_RECONNECT" || checkedCount > 0);
 
   const start = async () => {
-    if (!preview) return;
+    if (!preview || !canStart || startingRef.current) return;
+    startingRef.current = true;
     setStarting(true);
     try {
       await workspaceApi.startPushback(workspaceId, preview.previewId, [...unchecked]);
       onClose();
     } catch (err) {
       reportSettingsError(err, t("local_transfer.start_failed"));
+      startingRef.current = false;
       setStarting(false);
     }
   };
@@ -504,24 +542,37 @@ function PushbackPreviewDialog({
             <p className="text-sm">{t("local_transfer.preview_nothing")}</p>
           ) : (
             <div className="space-y-3" data-testid="workspace-pushback-preview">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
+                <span>{t("selection.selected", { count: checkedCount })}</span>
+                <Button size="sm" variant="ghost" disabled={starting} onClick={() => setUnchecked(
+                  checkedCount > 0 ? new Set(preview.items.map((item) => item.id)) : new Set(),
+                )}>{t(checkedCount > 0 ? "selection.clear" : "selection.select_all")}</Button>
+              </div>
               {groupPushbackItems(preview.items).map(({ group, items }) => (
                 <div key={group} className="space-y-1">
                   <p className={group === "delete" ? "text-xs font-medium text-destructive" : "text-xs font-medium text-primary"}>
                     {group === "upload"
                       ? t("local_transfer.group_upload", {
-                          size: formatWorkspaceBytes(items.reduce((sum, item) => sum + (item.localSize ?? 0), 0)),
+                          size: formatWorkspaceBytes(items.reduce((sum, item) => unchecked.has(item.id) ? sum : sum + (item.localSize ?? 0), 0)),
                         })
-                      : t(`local_transfer.group_${group}`)}
+                      : t(`local_transfer.group_${group}`)} · {items.filter((item) => !unchecked.has(item.id)).length}/{items.length}
                   </p>
                   {items.map((item) => {
                     const isDir = item.action.endsWith("_DIR");
                     const size = isDir ? null : (item.localSize ?? item.remoteSize);
                     return (
-                      <label key={item.id} className="flex items-center gap-2 text-sm">
-                        <Checkbox checked={!unchecked.has(item.id)} onCheckedChange={(checked) => toggle(item.id, checked === true)} />
-                        <span className="min-w-0 flex-1 truncate">{isDir ? `${item.path}/` : item.path}</span>
+                      <div key={item.id} className="flex items-start gap-2 text-sm">
+                        <Checkbox disabled={starting} id={item.id} aria-label={item.path}
+                          checked={!unchecked.has(item.id)} onCheckedChange={(checked) => toggle(item.id, checked === true)} />
+                        <div className="min-w-0 flex-1">
+                          <label className="block cursor-pointer break-all" htmlFor={item.id}>{item.path.split("/").pop()}{isDir && "/"}</label>
+                          {item.path.includes("/") && <details className="text-xs text-muted-foreground">
+                            <summary className="cursor-pointer truncate">{item.path}</summary>
+                            <p className="select-all break-all">{item.path}</p>
+                          </details>}
+                        </div>
                         {size != null ? <span className="text-xs text-muted-foreground">{formatWorkspaceBytes(size)}</span> : null}
-                      </label>
+                      </div>
                     );
                   })}
                 </div>
@@ -536,7 +587,9 @@ function PushbackPreviewDialog({
             {t("local_transfer.cancel")}
           </Button>
           <Button type="button" disabled={!canStart || starting} onClick={() => void start()}>
-            {mode === "SYNC_AND_RECONNECT" ? t("local_transfer.reconnect_sync_first") : t("local_transfer.pushback_start")}
+            {mode === "SYNC_AND_RECONNECT"
+              ? t(preview && checkedCount === 0 ? "local_transfer.reconnect_skip" : "local_transfer.reconnect_sync_first")
+              : t("local_transfer.pushback_start")}
           </Button>
         </DialogFooter>
       </DialogContent>
@@ -587,15 +640,14 @@ function TransferResultDialog({
               <p>{t("local_transfer.result_downloaded", { count: conversion.downloadedFiles })}</p>
               {conversion.savedAsideName ? <p>{t("local_transfer.result_aside", { name: conversion.savedAsideName })}</p> : null}
               {skipped.length > 0 ? (
-                <>
-                  <p className="font-medium">{t("local_transfer.result_skipped")}</p>
-                  {skipped.slice(0, MAX_LISTED).map(([path, why]) => (
+                <details>
+                  <summary className="cursor-pointer font-medium">{t("local_transfer.result_skipped")} · {skipped.length}</summary>
+                  {skipped.map(([path, why]) => (
                     <p key={path} className="break-all text-xs text-muted-foreground">
-                      · {path} — {why}
+                      · <span className="select-all">{path}</span> — {why}
                     </p>
                   ))}
-                  {skipped.length > MAX_LISTED ? <p className="text-xs">…</p> : null}
-                </>
+                </details>
               ) : null}
               {showLinuxHint ? <p className="text-muted-foreground">{t("local_transfer.result_no_linux")}</p> : null}
             </>
@@ -615,25 +667,27 @@ function TransferResultDialog({
               {pushback.reconnected && pushback.uncheckedCount > 0 ? (
                 <p>{t("local_transfer.result_unchecked_kept", { count: pushback.uncheckedCount })}</p>
               ) : null}
+              {(count("CONFLICT_COPY") > 0 || failures.length > 0) && <details>
+              <summary className="cursor-pointer font-medium">{t("local_transfer.review_issues")}</summary>
               {pushback.outcomes
                 .filter((outcome) => outcome.status === "CONFLICT_COPY")
-                .slice(0, MAX_LISTED)
                 .map((outcome) => (
                   <p key={outcome.path} className="break-all text-xs text-muted-foreground">
-                    · {outcome.path} → {outcome.conflictCopy}
+                    · <span className="select-all">{outcome.path}</span> → <span className="select-all">{outcome.conflictCopy}</span>
                   </p>
                 ))}
-              {failures.slice(0, MAX_LISTED).map((outcome) => (
+              {failures.map((outcome) => (
                 <p key={outcome.path} className="break-all text-xs text-destructive">
-                  · {outcome.path} — {failureReason(outcome)}
+                  · <span className="select-all">{outcome.path}</span> — {failureReason(outcome)}
                 </p>
               ))}
+              </details>}
             </>
           ) : null}
         </div>
         <DialogFooter>
           {conversion && (
-            <Button type="button" variant="outline" onClick={onOpenLanSync}>{t("lansync.title")}</Button>
+            <Button type="button" variant="outline" onClick={onOpenLanSync}>{t("local_transfer.configure_sync")}</Button>
           )}
           <Button type="button" onClick={onClose}>
             {t("local_transfer.close")}

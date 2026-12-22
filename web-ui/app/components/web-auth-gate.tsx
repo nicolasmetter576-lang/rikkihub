@@ -1,113 +1,118 @@
 import * as React from "react";
 import { useTranslation } from "react-i18next";
 
+import { connectTranslatorDraft } from "@overlay/lib/translator-draft";
 import { extractErrorMessage } from "~/lib/error";
 import { onWebAuthRequired, requestWebAuthToken } from "~/services/api";
 import { Button } from "~/components/ui/button";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "~/components/ui/card";
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "~/components/ui/dialog";
 import { Input } from "~/components/ui/input";
 
 export function WebAuthGate() {
   const { t } = useTranslation();
-  const [open, setOpen] = React.useState(false);
-  const [disabled, setDisabled] = React.useState(false);
+  const [gate, setGate] = React.useState<"locked" | "disabled" | null>(null);
   const [password, setPassword] = React.useState("");
   const [submitting, setSubmitting] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
-  const inputRef = React.useRef<HTMLInputElement | null>(null);
+  const contentRef = React.useRef<HTMLDivElement>(null);
+  const inputRef = React.useRef<HTMLInputElement>(null);
+  const retryRef = React.useRef<HTMLButtonElement>(null);
+  const errorId = React.useId();
 
-  React.useEffect(() => {
+  React.useLayoutEffect(connectTranslatorDraft, []);
+  React.useLayoutEffect(() => {
     return onWebAuthRequired((detail) => {
-      setOpen(true);
-      setSubmitting(false);
-      setError(null);
-      setPassword("");
-      setDisabled(detail.disabled === true);
+      setGate(detail.disabled ? "disabled" : "locked");
     });
   }, []);
 
-  React.useEffect(() => {
-    if (!open) return;
+  async function onSubmit(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (submitting) return;
     inputRef.current?.focus();
-  }, [open]);
+    if (password.length === 0) {
+      setError(t("web_auth_gate.password_required"));
+      return;
+    }
 
-  const onSubmit = React.useCallback(
-    async (event: React.FormEvent<HTMLFormElement>) => {
-      event.preventDefault();
-      if (password.length === 0) {
-        setError(t("web_auth_gate.password_required"));
-        return;
-      }
-
-      setSubmitting(true);
-      setError(null);
-      try {
-        await requestWebAuthToken(password);
-        setOpen(false);
-        window.location.reload();
-      } catch (submitError) {
-        setError(extractErrorMessage(submitError, t("web_auth_gate.unlock_failed")));
-      } finally {
-        setSubmitting(false);
-      }
-    },
-    [password, t],
-  );
-
-  if (!open) return null;
-
-  // 禁匿名 fail-closed（服务启用但无密码）：密码表单无意义，给明确状态与重试
-  if (disabled) {
-    return (
-      <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-[2px]">
-        <Card className="w-full max-w-sm">
-          <CardHeader>
-            <CardTitle>{t("web_auth_gate.disabled_title")}</CardTitle>
-            <CardDescription>{t("web_auth_gate.disabled_description")}</CardDescription>
-          </CardHeader>
-          <CardContent>
-            <Button
-              className="w-full"
-              type="button"
-              variant="secondary"
-              onClick={() => {
-                setOpen(false);
-                window.location.reload();
-              }}
-            >
-              {t("web_auth_gate.retry")}
-            </Button>
-          </CardContent>
-        </Card>
-      </div>
-    );
+    setSubmitting(true);
+    setError(null);
+    try {
+      await requestWebAuthToken(password);
+    } catch (submitError) {
+      setError(extractErrorMessage(submitError, t("web_auth_gate.unlock_failed")));
+      inputRef.current?.select();
+      return;
+    } finally {
+      setSubmitting(false);
+    }
+    setPassword("");
+    setGate(null);
+    window.location.reload();
   }
 
+  if (!gate) return null;
+  const disabled = gate === "disabled";
+
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4 backdrop-blur-[2px]">
-      <Card className="w-full max-w-sm">
-        <CardHeader>
-          <CardTitle>{t("web_auth_gate.title")}</CardTitle>
-          <CardDescription>{t("web_auth_gate.description")}</CardDescription>
-        </CardHeader>
-        <CardContent>
+    <Dialog open>
+      <DialogContent
+        ref={contentRef}
+        aria-modal="true"
+        overlayClassName="bg-black/45 backdrop-blur-[2px]"
+        className="max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-sm"
+        showCloseButton={false}
+        onEscapeKeyDown={(event) => event.preventDefault()}
+        onPointerDownOutside={(event) => {
+          event.preventDefault();
+          const { originalEvent } = event.detail;
+          const target = originalEvent.target;
+          if (!(target instanceof Element) || target.getAttribute("data-slot") !== "dialog-overlay") return;
+          if (originalEvent.button === 0 && !originalEvent.ctrlKey) {
+            originalEvent.preventDefault();
+          }
+          const content = contentRef.current;
+          const active = document.activeElement;
+          if (content && (!active || !content.contains(active) || active === content)) {
+            (disabled ? retryRef.current : inputRef.current)?.focus({ preventScroll: true });
+          }
+        }}
+        onInteractOutside={(event) => event.preventDefault()}
+      >
+        <DialogHeader>
+          <DialogTitle>{t(disabled ? "web_auth_gate.disabled_title" : "web_auth_gate.title")}</DialogTitle>
+          <DialogDescription>
+            {t(disabled ? "web_auth_gate.disabled_description" : "web_auth_gate.description")}
+          </DialogDescription>
+        </DialogHeader>
+        {disabled ? (
+          <Button ref={retryRef} type="button" variant="secondary" onClick={() => window.location.reload()}>
+            {t("web_auth_gate.retry")}
+          </Button>
+        ) : (
           <form className="space-y-3" onSubmit={onSubmit}>
             <Input
               ref={inputRef}
               type="password"
               value={password}
-              onChange={(event) => setPassword(event.target.value)}
+              onChange={(event) => {
+                setPassword(event.target.value);
+                setError(null);
+              }}
+              aria-label={t("web_auth_gate.password_placeholder")}
+              aria-invalid={!!error}
+              aria-describedby={error ? errorId : undefined}
               placeholder={t("web_auth_gate.password_placeholder")}
               autoComplete="current-password"
-              disabled={submitting}
+              readOnly={submitting}
             />
-            {error ? <p className="text-sm text-destructive">{error}</p> : null}
+            {error && <p role="alert" id={errorId} className="text-sm text-destructive">{error}</p>}
             <Button className="w-full" type="submit" disabled={submitting}>
               {submitting ? t("web_auth_gate.unlocking") : t("web_auth_gate.unlock")}
             </Button>
           </form>
-        </CardContent>
-      </Card>
-    </div>
+        )}
+      </DialogContent>
+    </Dialog>
   );
 }

@@ -31,6 +31,7 @@ import me.rerere.ai.registry.ModelRegistry
 import me.rerere.ai.provider.ProviderManager
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.util.CredentialHealthStatus
+import me.rerere.ai.util.HttpException
 import me.rerere.rikkihub.data.creator.runtime.CreatorProviderTester
 import me.rerere.rikkihub.data.datastore.DEFAULT_SIWC_PROVIDER_ID
 import me.rerere.rikkihub.data.datastore.SettingsStore
@@ -47,11 +48,24 @@ import me.rerere.rikkihub.web.dto.RemoteModelsResponse
 import me.rerere.rikkihub.web.dto.ReorderIdsRequest
 import kotlin.uuid.Uuid
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 private const val REMOTE_MODELS_TIMEOUT_MS = 20_000L
 private const val MAX_MODEL_ID_LENGTH = 512
 private val credentialTargetFields = setOf("type", "baseUrl", "customHeaders", "vertexAI", "useServiceAccount", "location")
+// mergeProvider already preserves absent credential pools, secrets, headers and Google switches.
+private val providerScalarDefaults = setOf(
+    "enabled", "name", "baseUrl", "chatCompletionsPath", "responsesPath", "useResponseApi",
+    "includeHistoryReasoning", "promptCaching", "promptCacheTtl", "vertexAI", "useServiceAccount",
+    "serviceAccountEmail", "projectId", "location", "clientVersion",
+)
+private val providerNonCredentialScalars = providerScalarDefaults + setOf(
+    "rotationStrategy", "useInteractionsApi", "streamFunctionCallArguments",
+)
 
 @Serializable
 data class CredentialRuntimeStatusDto(
@@ -219,19 +233,49 @@ fun Route.providerRoutes(
 
         put("/{id}") {
             val id = call.parameters["id"].toUuid("providerId")
-            val raw = call.receive<JsonObject>()
-            val draft = parseProviderUpdate(raw)
+            val body = call.receive<JsonObject>()
+            val editBase = body["webProviderEditBase"]?.let {
+                it as? JsonObject ?: throw BadRequestException("webProviderEditBase must be an object")
+            }
             var previous: ProviderSetting? = null
             var merged: ProviderSetting? = null
             settingsStore.update { current ->
                 val existing = current.providers.find { it.id == id }
                     ?: throw NotFoundException("Provider not found")
                 previous = existing
+                // Older clients send the complete connection. A field edit uses the latest
+                // stored scalars, without re-submitting projected credentials as replacements.
+                val raw = if (editBase == null) body else {
+                    val latest = projectProviderForWeb(existing.copyProvider(models = emptyList()))
+                    if (editBase.any { (key, before) -> latest[key] != before && latest[key] != body[key] }) {
+                        return@update current
+                    }
+                    // Untouched non-credential scalars may still be sent for old-server compat;
+                    // apply only fields recorded in editBase plus non-scalar/credential updates
+                    // (including explicit serviceAccountEmail/projectId clear with serviceAccounts).
+                    val updatingServiceAccounts = "serviceAccounts" in body
+                    val edited = body.filterKeys {
+                        it != "webProviderEditBase" && (
+                            it !in providerNonCredentialScalars ||
+                            it in editBase ||
+                            (updatingServiceAccounts && (it == "serviceAccountEmail" || it == "projectId"))
+                        )
+                    }
+                    JsonObject(latest.filterKeys { it in providerScalarDefaults } + edited)
+                }
+                val draft = parseProviderUpdate(raw)
                 val next = mergeProvider(existing, draft)
                 merged = next
                 current.copy(providers = current.providers.map { if (it.id == id) next else it })
             }
-            val saved = requireNotNull(merged)
+            val saved = merged ?: run {
+                call.respond(HttpStatusCode.Conflict, buildJsonObject {
+                    put("error", "Provider connection changed")
+                    put("errorCode", "PROVIDER_CHANGED")
+                    put("provider", projectProviderForWeb(requireNotNull(previous)))
+                })
+                return@put
+            }
             previous?.let { prev ->
                 providerManager.credentialPool.resetChanged(id.toString(), prev, saved)
             }
@@ -325,9 +369,34 @@ fun Route.providerRoutes(
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Throwable) {
-                RemoteModelsResponse(error = error.message)
+                // Gateways can echo Authorization headers or signed URLs in an HTTP error body.
+                val status = (error as? HttpException)?.statusCode
+                val reason = if (status != null) "HTTP $status" else CreatorProviderTester.mask(
+                    error.message.orEmpty().ifBlank { error.javaClass.simpleName },
+                    CreatorProviderTester.secretsOf(provider),
+                ).replace(Regex("https?://\\S+", RegexOption.IGNORE_CASE), "***")
+                RemoteModelsResponse(error = reason)
             }
-            call.respond(HttpStatusCode.OK, response)
+            if (call.request.queryParameters["includeSource"] != "true") {
+                call.respond(HttpStatusCode.OK, response)
+                return@get
+            }
+            // Use the same snapshot that supplied the credentials, even if another client edited it mid-request.
+            fun origin(baseUrl: String) = baseUrl.toHttpUrlOrNull()?.let { url ->
+                url.newBuilder().username("").password("").encodedPath("/").query(null).fragment(null)
+                    .build().toString().removeSuffix("/")
+            }
+            val source = when (provider) {
+                is ProviderSetting.Google -> if (provider.vertexAI) "Vertex AI" else origin(provider.baseUrl)
+                is ProviderSetting.OpenAI -> origin(provider.baseUrl)
+                is ProviderSetting.Claude -> origin(provider.baseUrl)
+                else -> null
+            }
+            call.respond(HttpStatusCode.OK, buildJsonObject {
+                put("source", listOfNotNull(provider.name, source).joinToString(" · "))
+                put("models", JsonArray(response.models.map(::projectModelForWeb)))
+                response.error?.let { put("error", it) }
+            })
         }
 
         route("/{id}/models") {

@@ -24,7 +24,7 @@ import {
 } from "~/components/ui/select";
 import { Switch } from "~/components/ui/switch";
 import { Textarea } from "~/components/ui/textarea";
-import i18n from "~/i18n";
+import { parseInteger } from "./commit-fields";
 import { extractErrorMessage } from "~/lib/error";
 import { cn } from "~/lib/utils";
 
@@ -60,10 +60,10 @@ export function SettingsSwitchRow({
   disabled?: boolean;
 }) {
   return (
-    <div className="rk-toggle-row flex min-h-10 items-center justify-between gap-3 px-2 py-1.5">
+    <label className="rk-toggle-row flex min-h-10 cursor-pointer items-center gap-3 px-2 py-1.5 has-disabled:cursor-default">
       <span className="text-sm">{label}</span>
       <Switch aria-label={label} checked={checked} onCheckedChange={onCheckedChange} disabled={disabled} />
-    </div>
+    </label>
   );
 }
 
@@ -85,7 +85,7 @@ export function SettingsSelectField({
   return (
     <SettingsField label={label} className={className}>
       <Select value={value} onValueChange={onValueChange}>
-        <SelectTrigger className="w-full">
+        <SelectTrigger aria-label={label} className="w-full">
           <SelectValue placeholder={placeholder} />
         </SelectTrigger>
         <SelectContent>
@@ -101,23 +101,30 @@ export function SettingsSelectField({
 }
 
 export function SettingsCheckboxGroup({
+  manage,
   label,
   items,
   selected,
   onChange,
 }: {
   label: string;
+  manage?: string;
   items: Array<{ id: string; label: string; disabled?: boolean }>;
   selected: string[];
   onChange: (next: string[]) => void;
 }) {
+  const { t } = useTranslation("settings");
+  const chosen = items.filter(item => selected.includes(item.id));
   return (
-    <div className="flex flex-col gap-2">
-      <span className="text-sm font-medium">{label}</span>
-      <div className="flex flex-col gap-1 rounded-md border p-2">
-        {items.length === 0 ? (
-          <span className="px-1 py-2 text-xs text-muted-foreground">—</span>
-        ) : (
+    <div className="flex min-h-9 items-start justify-between gap-2">
+      {items.length === 0 ? <span className="text-sm font-medium">{label}</span> : (
+        <details className="min-w-0 flex-1">
+          <summary className="cursor-pointer text-sm font-medium">
+            {label}
+            {chosen.length > 0 && <span className="ml-2 font-normal text-muted-foreground [overflow-wrap:anywhere]">{chosen.map(item => item.label).join(" · ")}</span>}
+          </summary>
+          <div className="mt-1 grid max-h-64 gap-1 overflow-y-auto md:grid-cols-2">
+            {
           items.map((item) => {
             const checked = selected.includes(item.id);
             return (
@@ -135,9 +142,11 @@ export function SettingsCheckboxGroup({
                 <span className="truncate">{item.label}</span>
               </label>
             );
-          })
-        )}
-      </div>
+          })}
+          </div>
+        </details>
+      )}
+      {manage && <Link to={manage} aria-label={`${t("common.manage")} ${label}`} className="shrink-0 text-sm text-primary hover:underline">{t("common.manage")}</Link>}
     </div>
   );
 }
@@ -159,9 +168,9 @@ export function SettingsSegmented<T extends string>({
           aria-pressed={value === option.value}
           type="button"
           className={cn(
-            "min-h-8 rounded px-3 py-1 text-sm transition-colors",
+            "min-h-8 rounded px-3 py-1 text-sm font-semibold transition-colors",
             value === option.value
-              ? "bg-background text-foreground shadow-sm"
+              ? "bg-primary text-primary-foreground shadow-sm underline decoration-current underline-offset-4 hover:text-primary-foreground!"
               : "text-muted-foreground",
           )}
           onClick={() => onChange(option.value)}
@@ -192,28 +201,43 @@ export function SettingsListCard({
   actions?: React.ReactNode;
 }) {
   const content = (
-    <div className="flex min-h-12 flex-wrap items-center justify-between gap-x-3 gap-y-1 px-3 py-2">
-      <div className="min-w-0 flex-[1_1_10rem] space-y-0.5">
-        <div className="flex flex-wrap items-center gap-2">
-          <p className="truncate text-sm font-medium">{title}</p>
-          {badges}
-        </div>
-        {description ? (
-          <p className="line-clamp-2 text-xs text-muted-foreground">{description}</p>
-        ) : null}
+    <>
+      <div className="flex flex-wrap items-center gap-2">
+        <p className="truncate text-sm font-medium">{title}</p>
+        {badges}
       </div>
+      {description ? <p className="line-clamp-2 text-xs text-muted-foreground">{description}</p> : null}
+    </>
+  );
+  return (
+    <div className="flex min-h-12 flex-wrap items-center justify-between gap-x-2 gap-y-1 px-3 py-2">
+      {href ? (
+        <Link to={href} className="min-w-0 flex-[1_1_9rem] space-y-0.5 rounded-sm transition hover:bg-accent/30 focus-visible:ring-2">
+          {content}
+        </Link>
+      ) : <div className="min-w-0 flex-[1_1_9rem] space-y-0.5">{content}</div>}
       {actions ? <div className="flex shrink-0 items-center gap-1">{actions}</div> : null}
     </div>
   );
+}
 
-  if (!href) {
-    return content;
-  }
-
+export function ListPosition({ name, count, index, disabled, move }: {
+  name: string;
+  count: number;
+  index: number;
+  disabled?: boolean;
+  move: (target: number) => void;
+}) {
+  const { t } = useTranslation("settings");
+  if (count < 8) return null;
   return (
-    <Link to={href} className="block transition hover:bg-accent/30">
-      {content}
-    </Link>
+    <select className="h-8 rounded-md border bg-background px-1 text-sm tabular-nums"
+      value={index} disabled={disabled} aria-label={t("common.position", { name })}
+      onChange={event => move(Number(event.target.value))}>
+      {Array.from({ length: count }, (_, position) => (
+        <option key={position} value={position}>{position + 1}</option>
+      ))}
+    </select>
   );
 }
 
@@ -291,6 +315,8 @@ export function CreateNameDialog({
 }) {
   const { t } = useTranslation("settings");
   const [name, setName] = React.useState("");
+  const [submitting, setSubmitting] = React.useState(false);
+  const submittingRef = React.useRef(false);
   const formId = React.useId();
 
   React.useEffect(() => {
@@ -299,9 +325,23 @@ export function CreateNameDialog({
     }
   }, [open, initialName]);
 
+  const busy = Boolean(loading || submitting);
+  const handleSubmit = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (loading || submittingRef.current) return;
+    submittingRef.current = true;
+    setSubmitting(true);
+    try {
+      await onSubmit(name);
+    } finally {
+      submittingRef.current = false;
+      setSubmitting(false);
+    }
+  };
+
   const submitButton = (
-    <Button type="submit" form={formId} disabled={loading}>
-      {loading
+    <Button type="submit" form={formId} disabled={busy}>
+      {busy
         ? (submittingLabel ?? t("common.creating"))
         : (submitLabel ?? t("common.create"))}
     </Button>
@@ -317,10 +357,7 @@ export function CreateNameDialog({
         <form
           id={formId}
           className="flex min-h-0 flex-1 flex-col gap-3"
-          onSubmit={(event) => {
-            event.preventDefault();
-            void onSubmit(name);
-          }}
+          onSubmit={(event) => void handleSubmit(event)}
         >
           <div className="min-h-0 flex-1 space-y-3 overflow-y-auto pr-1">
             {extra}
@@ -354,7 +391,7 @@ export function SettingsPageHeader({
   description,
   actions,
 }: {
-  title: string;
+  title: React.ReactNode;
   description?: string;
   actions?: React.ReactNode;
 }) {
@@ -390,3 +427,74 @@ export function SettingsFormActions({
 }
 
 export { Input, Textarea };
+
+export function SettingsDialogContent({ children, className }: React.PropsWithChildren<{ className?: string }>) {
+  const [viewport, setViewport] = React.useState<React.CSSProperties>();
+  React.useLayoutEffect(() => {
+    const visual = window.visualViewport;
+    if (!visual) return;
+    const resize = () => setViewport({ maxHeight: visual.height - 16, top: visual.offsetTop + visual.height / 2 });
+    resize();
+    visual.addEventListener("resize", resize);
+    visual.addEventListener("scroll", resize);
+    return () => {
+      visual.removeEventListener("resize", resize);
+      visual.removeEventListener("scroll", resize);
+    };
+  }, []);
+  return (
+    <DialogContent className={cn("flex max-h-[92dvh] flex-col gap-3 overflow-y-auto p-4", className)} style={viewport}>
+      {children}
+    </DialogContent>
+  );
+}
+
+export function SettingsReadStatus({ error, retry, stale = false }: {
+  error: unknown;
+  retry: () => void;
+  stale?: boolean;
+}) {
+  const { t } = useTranslation("settings");
+  if (!error) return stale ? null : <p data-settings-read-status="loading" role="status" className="text-sm text-muted-foreground">{t("common.loading")}</p>;
+  return (
+    <div role="alert" className="flex flex-wrap items-center gap-2 text-sm">
+      <span>{t(stale ? "common.refresh_failed" : "common.load_failed")}</span>
+      <span className="text-muted-foreground [overflow-wrap:anywhere]">{extractErrorMessage(error, "")}</span>
+      <Button variant="outline" size="sm" onClick={retry}>{t("common.retry")}</Button>
+    </div>
+  );
+}
+
+export function SettingsInteger({ label, value, min, max, disabled, onCommit }: {
+  label: string;
+  value: number;
+  min: number;
+  max?: number;
+  disabled?: boolean;
+  onCommit: (next: number) => void;
+}) {
+  const { t } = useTranslation("settings");
+  const [text, setText] = React.useState<string>();
+  React.useEffect(() => { setText(undefined); }, [value]);
+  const number = text === undefined ? value : parseInteger(text);
+  const invalid = number === null || number < min || (max !== undefined && number > max);
+  const range = max === undefined ? `≥ ${min}` : `${min}–${max}`;
+  const help = React.useId();
+  return (
+    <div className="flex flex-col gap-1 text-sm">
+      <label className="flex items-center justify-between gap-2">
+        <span className="min-w-0">{label} <span className="text-xs text-muted-foreground">{range}</span></span>
+        <Input className="h-8 w-24 shrink-0 text-right tabular-nums" value={text ?? String(value)}
+          disabled={disabled} aria-invalid={invalid} aria-describedby={invalid ? help : undefined}
+          inputMode="numeric" onChange={event => setText(event.target.value)}
+          onKeyDown={event => { if (event.key === "Enter" && !event.nativeEvent.isComposing) event.currentTarget.blur(); }}
+          onBlur={() => {
+            if (invalid || text === undefined) return;
+            if (number !== value) onCommit(number);
+            setText(undefined);
+          }} />
+      </label>
+      {invalid && <p id={help} role="alert" className="text-xs text-destructive">{t("common.integer_range", { range })}</p>}
+    </div>
+  );
+}

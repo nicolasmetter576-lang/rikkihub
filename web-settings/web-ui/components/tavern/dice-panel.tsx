@@ -36,6 +36,7 @@ import {
   validateDice,
   type DiceProblem,
 } from "../../lib/dice";
+import { queueSetting, useSettingsDraft } from "../../hooks/use-settings-draft";
 import { readJsonFile } from "../../lib/lorebook-files";
 import type { Dice, DicePosition, DiceRoll } from "../../types/settings";
 import { ConfirmDeleteDialog, reportSettingsError } from "../settings/settings-ui";
@@ -68,33 +69,36 @@ export function DicePanel({ dice }: { dice: Dice[] }) {
 
   return (
     <div className="space-y-4">
-      <div className="flex flex-wrap gap-2">
-        <Button
-          type="button"
-          disabled={busy}
-          onClick={async () => {
-            setBusy(true);
-            try {
-              await api.post("dice", newDice(t("dice.newName")));
-              toast.success(t("common.created"));
-            } catch (error) {
-              reportSettingsError(error, t("common.createFailed"));
-            } finally {
-              setBusy(false);
-            }
-          }}
-        >
-          <Plus className="size-4" />
-          {t("dice.add")}
-        </Button>
-        <Button type="button" variant="outline" disabled={busy} onClick={() => fileInput.current?.click()}>
-          <Upload className="size-4" />
-          {t("dice.import")}
-        </Button>
-        <Button type="button" variant="outline" disabled={dice.length === 0} onClick={() => setExporting(true)}>
+      <div className="flex flex-wrap items-center justify-end gap-2">
+        <Button type="button" size="sm" variant="ghost" className="mr-auto" disabled={dice.length === 0} onClick={() => setExporting(true)}>
           <Download className="size-4" />
           {t("dice.export")}
         </Button>
+        <div className="flex flex-wrap items-center gap-2">
+          <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => fileInput.current?.click()}>
+            <Upload className="size-4" />
+            {t("dice.import")}
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            disabled={busy}
+            onClick={async () => {
+              setBusy(true);
+              try {
+                await api.post("dice", newDice(t("dice.newName")));
+                toast.success(t("common.created"));
+              } catch (error) {
+                reportSettingsError(error, t("common.createFailed"));
+              } finally {
+                setBusy(false);
+              }
+            }}
+          >
+            <Plus className="size-4" />
+            {t("dice.add")}
+          </Button>
+        </div>
         <input
           ref={fileInput}
           type="file"
@@ -126,7 +130,7 @@ export function DicePanel({ dice }: { dice: Dice[] }) {
             dice={item}
             onMoveUp={index > 0 ? () => void move(index, -1) : undefined}
             onMoveDown={index < dice.length - 1 ? () => void move(index, 1) : undefined}
-            onDelete={() => setDeleting(item)}
+            onDelete={setDeleting}
           />
         ))
       )}
@@ -142,7 +146,7 @@ export function DicePanel({ dice }: { dice: Dice[] }) {
           if (!deleting) return;
           setDeleteBusy(true);
           try {
-            await api.delete(`dice/${deleting.id}`);
+            await queueSetting(`dice:${deleting.id}`, () => api.delete(`dice/${deleting.id}`));
             toast.success(t("common.deleted"));
             setDeleting(null);
           } catch (error) {
@@ -219,54 +223,133 @@ function DiceCard({
   dice: Dice;
   onMoveUp?: () => void;
   onMoveDown?: () => void;
-  onDelete: () => void;
+  onDelete: (item: Dice) => void;
 }) {
   const { t } = useTranslation("tavern");
   const [expanded, setExpanded] = React.useState(false);
-  const title = dice.name?.trim() ? dice.name : t("dice.unnamed");
+  const key = `dice:${dice.id}`;
+  const [edit, setEdit] = useSettingsDraft<DiceEdit | undefined>(key, undefined);
+  const pending = React.useRef<{ timer: ReturnType<typeof setTimeout>; flush: () => void } | null>(null);
+  const stored = edit?.value ?? dice;
+  const confirmed = edit?.confirmed.length ? edit.confirmed : [canonicalDiceJson(dice)];
+  const title = stored.name?.trim() ? stored.name : t("dice.unnamed");
   const summary = [
-    formatRoll(diceRoll(dice)),
-    t(positionKey(dicePosition(dice))),
-    t("dice.outcomesCount", { p1: dice.outcomes?.length ?? 0 }),
+    formatRoll(diceRoll(stored)),
+    t(positionKey(dicePosition(stored))),
+    t("dice.outcomesCount", { p1: stored.outcomes?.length ?? 0 }),
   ].join(" · ");
+
+  // A PUT replaces the whole dice, including its enabled state. Keep the last valid value separate
+  // from unfinished inputs so toggling the switch cannot overwrite a new name or submit invalid text.
+  const submit = (value: Dice) => {
+    setEdit((current) => current && current.value === value ? { ...current, status: "saving" } : current);
+    void queueSetting(key, () => api.put<Dice>(`dice/${dice.id}`, value)).then(
+      (saved) => setEdit((current) => {
+        if (!current) return current;
+        // The settings stream can still be showing an earlier successful PUT.
+        const confirmed = [...current.confirmed, canonicalDiceJson(saved)];
+        return current.value === value
+          ? { ...current, value: saved, status: "saved", confirmed }
+          : { ...current, confirmed };
+      }),
+      (error: unknown) => {
+        setEdit((current) => current && current.value === value ? { ...current, status: "failed" } : current);
+        reportSettingsError(error, t("common.saveFailed"));
+      },
+    );
+  };
+
+  React.useEffect(() => () => pending.current?.flush(), []);
+  React.useEffect(() => {
+    if (edit?.status !== "saved" || edit.incomplete) return;
+    const remote = canonicalDiceJson(dice);
+    if (remote === canonicalDiceJson(edit.value)) {
+      if (!expanded) setEdit(undefined);
+      else if (edit.confirmed.length) setEdit({ ...edit, confirmed: [] });
+    } else if (!edit.confirmed.includes(remote)) {
+      setEdit(undefined);
+    }
+  }, [dice, edit, expanded, setEdit]);
+
+  const change = (draft: DiceDraft) => {
+    const value = diceOf(stored, draft);
+    if (problemsOf(value).length > 0) {
+      setEdit({ confirmed, value: stored, status: edit?.status ?? "saved", draft, incomplete: true });
+      return;
+    }
+    if (pending.current) clearTimeout(pending.current.timer);
+    setEdit({ confirmed, value, draft, status: "typing" });
+    const flush = () => {
+      clearTimeout(pending.current!.timer);
+      pending.current = null;
+      submit(value);
+    };
+    pending.current = { timer: setTimeout(flush, 400), flush };
+  };
+
   return (
     <div className="rounded-xl border" data-dice={dice.id}>
-      <div className="flex items-center gap-2 px-4 py-3">
-        <button type="button" className="min-w-0 flex-1 text-left" onClick={() => setExpanded((open) => !open)}>
+      <div className="flex items-center gap-2 px-3 py-2">
+        <button type="button" aria-expanded={expanded} className="min-w-0 flex-1 text-left" onClick={() => {
+          if (expanded) pending.current?.flush();
+          setExpanded(!expanded);
+        }}>
           <p className="truncate font-medium">{title}</p>
           <p className="truncate text-xs text-muted-foreground">{summary}</p>
         </button>
         <Switch
-          checked={diceEnabled(dice)}
-          aria-label={title}
-          onCheckedChange={async (enabled) => {
-            try {
-              await api.put(`dice/${dice.id}`, { ...dice, enabled });
-            } catch (error) {
-              reportSettingsError(error, t("common.saveFailed"));
-            }
+          checked={diceEnabled(stored)}
+          aria-label={`${t("common.enabled")} ${title}`}
+          onCheckedChange={(enabled) => {
+            if (pending.current) clearTimeout(pending.current.timer);
+            pending.current = null;
+            const value = { ...stored, enabled };
+            setEdit({
+              confirmed, value, draft: edit?.draft ?? draftOf(stored),
+              incomplete: edit?.incomplete, status: "saving",
+            });
+            submit(value);
           }}
         />
-        <Button type="button" size="icon-sm" variant="ghost" aria-label={t("layout.moveUp")} disabled={!onMoveUp} onClick={onMoveUp}>
+        <Button type="button" size="icon-sm" variant="ghost" aria-label={`${t("layout.moveUp")} ${title}`} disabled={!onMoveUp} onClick={onMoveUp}>
           <ChevronUp className="size-4" />
         </Button>
-        <Button type="button" size="icon-sm" variant="ghost" aria-label={t("layout.moveDown")} disabled={!onMoveDown} onClick={onMoveDown}>
+        <Button type="button" size="icon-sm" variant="ghost" aria-label={`${t("layout.moveDown")} ${title}`} disabled={!onMoveDown} onClick={onMoveDown}>
           <ChevronDown className="size-4" />
         </Button>
       </div>
+      {edit?.status === "failed" && (
+        <div role="alert" className="flex flex-wrap items-center gap-2 px-3 pb-2 text-sm">
+          {t("common.unsaved")}
+          <Button type="button" variant="outline" size="sm" onClick={() => submit(stored)}>{t("common.retry")}</Button>
+        </div>
+      )}
+      {edit?.incomplete && !expanded && <p role="status" className="px-3 pb-2 text-xs text-destructive">{t("dice.incomplete")}</p>}
       {expanded ? (
-        <div className="flex flex-col gap-4 px-4 pb-4">
-          <DiceEditor dice={dice} />
+        <div role="group" aria-label={title} className="flex flex-col gap-4 px-3 pb-3">
+          <DiceEditor dice={stored} draft={edit?.draft ?? draftOf(dice)} onChange={change} />
           <div>
-            <Button type="button" size="sm" variant="ghost" onClick={onDelete}>
+            <Button type="button" size="sm" variant="ghost" className="text-destructive hover:text-destructive"
+              aria-label={`${t("dice.delete")} ${title}`} onClick={() => {
+                pending.current?.flush();
+                onDelete(stored);
+              }}>
               <Trash2 className="size-4" />
-              {t("layout.delete")}
+              {t("dice.delete")}
             </Button>
           </div>
         </div>
       ) : null}
     </div>
   );
+}
+
+interface DiceEdit {
+  confirmed: string[];
+  draft: DiceDraft;
+  value: Dice;
+  status: "typing" | "saving" | "failed" | "saved";
+  incomplete?: boolean;
 }
 
 interface OutcomeDraft {
@@ -344,9 +427,8 @@ function problemsOf(dice: Dice): DiceProblem[] {
   return problems;
 }
 
-function DiceEditor({ dice }: { dice: Dice }) {
+function DiceEditor({ dice, draft, onChange }: { dice: Dice; draft: DiceDraft; onChange: (draft: DiceDraft) => void }) {
   const { t } = useTranslation("tavern");
-  const [draft, setDraft] = React.useState(() => draftOf(dice));
   const parsed = React.useMemo(() => diceOf(dice, draft), [dice, draft]);
   const problems = React.useMemo(() => problemsOf(parsed), [parsed]);
   const valid = problems.length === 0;
@@ -355,32 +437,9 @@ function DiceEditor({ dice }: { dice: Dice }) {
   const probabilities = React.useMemo(() => outcomeProbabilities(roll, parsed.outcomes ?? []), [roll, parsed.outcomes]);
   const [rolled, setRolled] = React.useState<ReturnType<typeof testRoll> | null>(null);
 
-  // Valid edits are saved shortly after the last keystroke. The versions this editor sent are remembered, so the
-  // settings updates they cause are not mistaken for a change made elsewhere (which replaces the draft).
-  const sent = React.useRef<string[]>([canonicalDiceJson(dice)]);
-  React.useEffect(() => {
-    const json = canonicalDiceJson(dice);
-    if (sent.current.includes(json)) return;
-    sent.current = [json];
-    setDraft(draftOf(dice));
-  }, [dice]);
-  React.useEffect(() => {
-    if (!valid) return;
-    const json = canonicalDiceJson(parsed);
-    if (json === sent.current.at(-1)) return;
-    const timer = setTimeout(() => {
-      sent.current = [...sent.current.slice(-7), json];
-      api.put(`dice/${dice.id}`, parsed).catch((error: unknown) => reportSettingsError(error, t("common.saveFailed")));
-    }, 400);
-    return () => clearTimeout(timer);
-  }, [dice.id, parsed, t, valid]);
-
-  const update = (change: Partial<DiceDraft>) => setDraft((current) => ({ ...current, ...change }));
+  const update = (change: Partial<DiceDraft>) => onChange({ ...draft, ...change });
   const updateOutcome = (key: number, change: Partial<OutcomeDraft>) =>
-    setDraft((current) => ({
-      ...current,
-      outcomes: current.outcomes.map((outcome) => (outcome.key === key ? { ...outcome, ...change } : outcome)),
-    }));
+    update({ outcomes: draft.outcomes.map((outcome) => (outcome.key === key ? { ...outcome, ...change } : outcome)) });
 
   const rollHint = rollValid
     ? t("dice.rollBounds", { p1: rollBounds(roll)[0], p2: rollBounds(roll)[1] })
@@ -398,7 +457,7 @@ function DiceEditor({ dice }: { dice: Dice }) {
 
       <div className="flex flex-col gap-2">
         <FieldLabel>{t("dice.type")}</FieldLabel>
-        <ChipRow>
+        <ChipRow label={t("dice.type")}>
           <Chip selected={draft.type === "range"} onClick={() => update({ type: "range" })}>
             {t("dice.typeRange")}
           </Chip>
@@ -408,6 +467,7 @@ function DiceEditor({ dice }: { dice: Dice }) {
         </ChipRow>
         {draft.type === "expression" ? (
           <Input
+            aria-label={t("dice.typeExpression")}
             value={draft.expression}
             placeholder="2d6+3"
             aria-invalid={!rollValid}
@@ -430,7 +490,7 @@ function DiceEditor({ dice }: { dice: Dice }) {
 
       <div className="flex flex-col gap-2">
         <FieldLabel>{t("dice.position")}</FieldLabel>
-        <ChipRow>
+        <ChipRow label={t("dice.position")}>
           {DICE_POSITIONS.map((position) => (
             <Chip key={position} selected={draft.position === position} onClick={() => update({ position })}>
               {t(positionKey(position))}
@@ -479,7 +539,7 @@ function DiceEditor({ dice }: { dice: Dice }) {
             probability={probabilities[index] ?? 0}
             onChange={(change) => updateOutcome(outcome.key, change)}
             onDelete={() =>
-              setDraft((current) => ({ ...current, outcomes: current.outcomes.filter((item) => item.key !== outcome.key) }))
+              update({ outcomes: draft.outcomes.filter((item) => item.key !== outcome.key) })
             }
           />
         ))}
@@ -491,16 +551,11 @@ function DiceEditor({ dice }: { dice: Dice }) {
             type="button"
             size="sm"
             variant="outline"
-            onClick={() =>
-              setDraft((current) => {
-                const next = nextOutcome(diceOf(dice, current));
-                const key = Math.max(-1, ...current.outcomes.map((item) => item.key)) + 1;
-                return {
-                  ...current,
-                  outcomes: [...current.outcomes, { key, from: String(next.from), to: String(next.to), label: "", prompt: "" }],
-                };
-              })
-            }
+            onClick={() => {
+              const next = nextOutcome(parsed);
+              const key = Math.max(-1, ...draft.outcomes.map((item) => item.key)) + 1;
+              update({ outcomes: [...draft.outcomes, { key, from: String(next.from), to: String(next.to), label: "", prompt: "" }] });
+            }}
           >
             <Plus className="size-4" />
             {t("dice.addOutcome")}
@@ -528,7 +583,8 @@ function OutcomeCard({
 }) {
   const { t } = useTranslation("tavern");
   return (
-    <div className="flex flex-col gap-2 rounded-lg border p-3" data-dice-outcome={index}>
+    <div role="group" aria-label={t("dice.outcome", { index: index + 1 })}
+      className="flex flex-col gap-2 border-t pt-3" data-dice-outcome={index}>
       <div className="flex items-end gap-2">
         <label className="flex flex-1 flex-col gap-1">
           <FieldLabel>{t("dice.from")}</FieldLabel>
@@ -538,7 +594,7 @@ function OutcomeCard({
           <FieldLabel>{t("dice.to")}</FieldLabel>
           <Input inputMode="numeric" value={outcome.to} aria-invalid={problem !== null} onChange={(event) => onChange({ to: event.target.value })} />
         </label>
-        <Button type="button" size="icon-sm" variant="ghost" aria-label={t("layout.delete")} onClick={onDelete}>
+        <Button type="button" size="icon-sm" variant="ghost" className="text-destructive hover:text-destructive" aria-label={t("dice.deleteOutcome", { index: index + 1 })} onClick={onDelete}>
           <Trash2 className="size-4" />
         </Button>
       </div>
@@ -547,9 +603,10 @@ function OutcomeCard({
       ) : (
         <p className="text-xs text-muted-foreground">{t("dice.probability", { p1: formatPercent(probability) })}</p>
       )}
-      <Input placeholder={t("dice.outcomeLabel")} value={outcome.label} onChange={(event) => onChange({ label: event.target.value })} />
+      <Input aria-label={t("dice.outcomeLabel")} placeholder={t("dice.outcomeLabel")} value={outcome.label} onChange={(event) => onChange({ label: event.target.value })} />
       <Textarea
         rows={3}
+        aria-label={t("dice.outcomePromptHint")}
         placeholder={t("dice.outcomePromptHint")}
         value={outcome.prompt}
         onChange={(event) => onChange({ prompt: event.target.value })}

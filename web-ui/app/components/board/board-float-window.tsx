@@ -1,4 +1,5 @@
 import * as React from "react";
+import { createPortal } from "react-dom";
 import { LayoutDashboard, Maximize2, Minimize2, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { BoardRuntimeFrame } from "~/components/board/board-runtime-frame";
@@ -65,6 +66,8 @@ export function BoardFloatWindow({
     labels,
     panels,
     floatPanelId,
+    fullscreen,
+    fullscreenHost,
     setFloatPanelId,
     openPanelInBoard,
     activeEntity,
@@ -97,16 +100,16 @@ export function BoardFloatWindow({
   }, [floatPanelId, isMobile]);
 
   React.useEffect(() => {
-    if (!floatPanelId || isMobile) return;
+    if (!floatPanelId || isMobile || fullscreen) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return;
-      if (activeLightbox || activeEntity || pendingLink) return;
+      if (event.key !== "Escape" || event.defaultPrevented || event.isComposing) return;
+      if (activeLightbox || activeEntity || pendingLink || controller.tool) return;
       event.preventDefault();
       setFloatPanelId(null);
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [floatPanelId, isMobile, activeLightbox, activeEntity, pendingLink, setFloatPanelId]);
+  }, [floatPanelId, isMobile, fullscreen, activeLightbox, activeEntity, pendingLink, controller.tool, setFloatPanelId]);
 
   if (!board || !conversationId || !floatPanelId || !panel) return null;
 
@@ -131,6 +134,7 @@ export function BoardFloatWindow({
           : null
       }
       onMapTargetHandled={clearPendingMapTarget}
+      onEscape={controller.dismissBoardLayer}
       onMessage={(msg) => handleBridgeMessage(msg, "float")}
     />
   );
@@ -231,7 +235,7 @@ export function BoardFloatWindow({
     window.addEventListener("pointercancel", onUp);
   };
 
-  return (
+  const content = (
     <div
       className={cn(
         "fixed z-40 flex flex-col overflow-hidden border bg-card shadow-xl",
@@ -308,4 +312,6 @@ export function BoardFloatWindow({
       </div>
     </div>
   );
+  if (!fullscreen) return content;
+  return fullscreenHost ? createPortal(content, fullscreenHost) : null;
 }

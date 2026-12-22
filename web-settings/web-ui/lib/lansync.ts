@@ -58,6 +58,7 @@ export type LanSyncWorkspace = {
   folder: LanSyncFolder | null;
   status: LanSyncFolderStatus | null;
   conflicts: number;
+  supportsResolve?: boolean;
 };
 
 export type LanSyncFolderPatch = Partial<Pick<LanSyncFolder, "type" | "devices" | "paused" | "syncMode" | "syncIntervalMinutes">>;
@@ -73,7 +74,9 @@ const CONFLICT_SUFFIX = /\.sync-conflict-\d{8}-\d{6}-[A-Z2-7]{7}/;
 
 /** `notes/a.sync-conflict-20261208-120803-MFRGGZD.txt` → `notes/a.txt`; null when it isn't a conflict copy. */
 export function conflictOriginal(path: string): string | null {
-  return CONFLICT_SUFFIX.test(path) ? path.replace(CONFLICT_SUFFIX, "") : null;
+  const start = path.lastIndexOf("/") + 1;
+  const leaf = path.slice(start);
+  return CONFLICT_SUFFIX.test(leaf) ? path.slice(0, start) + leaf.replace(CONFLICT_SUFFIX, "") : null;
 }
 
 /** `{ value, unit }` for an interval in minutes: under an hour in minutes, otherwise whole hours. */
@@ -148,6 +151,19 @@ export const lanSyncApi = {
   },
   versions(id: string) {
     return api.get<LanSyncVersion[]>(`workspaces/${id}/lansync/versions`);
+  },
+  versionUrl(id: string, name: string) {
+    return '/api/workspaces/' + id + '/lansync/versions/content?' + new URLSearchParams({ name });
+  },
+  resolve(id: string, body: {
+    action: "keep" | "replace" | "restore";
+    name: string;
+    expectedRevision?: string;
+    sourceRevision?: string;
+  }) {
+    return api.post<{ backupName: string | null; revision: string }>(
+      'workspaces/' + id + '/lansync/resolve', body, { retry: 0, timeout: false },
+    );
   },
   restoreVersion(id: string, name: string) {
     return api.post<void>(`workspaces/${id}/lansync/versions/restore`, { name }, { retry: 0 });

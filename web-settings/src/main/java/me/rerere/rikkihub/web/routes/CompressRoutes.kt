@@ -102,6 +102,7 @@ data class CompressStartRequest(
     val carryExcludedNodeIds: List<String>? = null,
     val carryEdits: Map<String, CarriedOriginalEditDto>? = null,
     val createNewConversation: Boolean? = null,
+    val followReview: Boolean = false,
 )
 
 /** POST .../compress/estimate 请求体：与发起压缩使用同一套参数来算本地预估与原话列表。 */
@@ -696,7 +697,10 @@ fun Route.compressRoutes(
 
         post {
             val id = parseConversationId(call.parameters["id"])
-            val request = call.receive<CompressStartRequest>().toCompressRequest()
+            val body = call.receive<CompressStartRequest>()
+            val request = (if (body.followReview) {
+                body.copy(review = settingsStore.settingsFlow.value.compression.reviewBeforeApply)
+            } else body).toCompressRequest()
             if (!conversationRepo.existsConversationById(id)) throw NotFoundException("Conversation not found")
             try {
                 chatService.startCompression(id, request, CompressOrigin.WEB)

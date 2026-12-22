@@ -2,6 +2,8 @@ import * as React from "react";
 import { v4 as uuidv4 } from "uuid";
 import { ArrowUp, FileText, ImagePlus, LoaderCircle, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
+import { useSettingsStore } from "~/stores";
+import { sendOnEnterSetting, useSubmitKey } from "~/hooks/use-submit-key";
 import { cliCompactInput } from "~/lib/cli";
 import { formatBytes } from "@overlay/lib/storage-utils";
 import { workspaceApi, workspaceFileUrl } from "@overlay/lib/workspace";
@@ -93,8 +95,9 @@ export function restoreCompanionDrafts(loaded: Record<string, CompanionDraft>, c
   return result;
 }
 
-export function CompanionComposer({ c, assistantId, data, draft, update, onSent, switchDraft }: {
+export function CompanionComposer({ c, assistantId, data, draft, chatDraft, update, onSent, switchDraft }: {
   switchDraft?: (material: boolean) => void;
+  chatDraft?: CompanionDraft;
   assistantId?: string;
   c: CompanionController;
   data: CompanionSnapshot;
@@ -103,10 +106,13 @@ export function CompanionComposer({ c, assistantId, data, draft, update, onSent,
   onSent: () => void;
 }) {
   const { t } = useTranslation("page");
+  const sendOnEnter = useSettingsStore(state => sendOnEnterSetting(state.settings));
+  const submitKey = useSubmitKey(() => void send(), sendOnEnter);
   const textInput = React.useRef<HTMLTextAreaElement>(null);
   const instructionsInput = React.useRef<HTMLTextAreaElement>(null);
   const imageInput = React.useRef<HTMLInputElement>(null);
   const documentInput = React.useRef<HTMLInputElement>(null);
+  const attachmentNote = React.useId();
   const picker = React.useRef<string | null>(null);
   const replacing = React.useRef<number | undefined>(undefined);
   const [directory, selectDirectory] = React.useState<string>();
@@ -125,6 +131,9 @@ export function CompanionComposer({ c, assistantId, data, draft, update, onSent,
   }
   const [entries, setEntries] = React.useState<WorkspaceFileEntry[]>();
   const [chosen, setChosen] = React.useState<WorkspaceFileEntry[]>([]);
+  const [reviewing, setReviewing] = React.useState(false);
+  const [preview, setPreview] = React.useState<MaterialDocument>();
+  const matches = entries?.filter(entry => entry.name.toLowerCase().includes(filter.toLowerCase()));
   const root = data.workspaceRoot ?? "";
   React.useEffect(() => {
     if (!data.workspaceId || directory === undefined) return;
@@ -157,6 +166,7 @@ export function CompanionComposer({ c, assistantId, data, draft, update, onSent,
   const heldImages = data.acceptsImages ? [] : images;
   const canSend = !busy && !c.error && !changed && !!data.model && !!(text.trim() || validImages.length);
   const recipient = { identity: data.draftOwner ?? data.identity, role: data.model ? `${c.role} · ${data.model}` : c.role };
+  const chatText = chatDraft?.text ?? "";
 
   React.useLayoutEffect(() => {
     const restore = (area: HTMLTextAreaElement | null, selection?: [number, number], scrollTop = 0) => {
@@ -227,6 +237,7 @@ export function CompanionComposer({ c, assistantId, data, draft, update, onSent,
       documents: [...documents], images: [...images] };
     setDirectory(undefined);
     setChosen([]);
+    setReviewing(false);
     for (const entry of chosen) {
       try {
         const response = await fetch(workspaceFileUrl(data.workspaceId, "FILES", entry.path));
@@ -293,6 +304,15 @@ export function CompanionComposer({ c, assistantId, data, draft, update, onSent,
           {t(material ? "companion.materialPrivacy" : "companion.private")}
         </span>
       </div>
+      {material && switchDraft && chatText.trim() && <div className="flex flex-wrap items-center gap-1 text-xs">
+        <span className="text-muted-foreground">{t("companion.chatKept")}</span>
+        {draft.text === chatText || draft.text.endsWith("\n\n" + chatText) ? <span role="status">{t("companion.chatIncluded")}</span> :
+          <Button type="button" size="xs" variant="outline" disabled={reading} onClick={() => {
+            const text = draft.text ? draft.text + "\n\n" + chatText : chatText;
+            change({ text, selection: [text.length, text.length] });
+          }}>{t("companion.includeChat")}</Button>}
+        <Button type="button" size="xs" variant="ghost" onClick={() => switchDraft(false)}>{t("companion.returnChat")}</Button>
+      </div>}
       {draft.sending && <p role="status" className="text-xs text-muted-foreground">
         {t("companion.draftingNext", { role: draft.sending.recipient?.role || c.role })}
       </p>}
@@ -326,20 +346,39 @@ export function CompanionComposer({ c, assistantId, data, draft, update, onSent,
         <div className="sticky top-0 bg-background">
         <div className="flex flex-wrap items-center gap-1">
           <Button type="button" size="xs" variant="ghost" disabled={directory === root}
-            onClick={() => setDirectory(directory.split("/").slice(0, -1).join("/"))}>↑</Button>
+            aria-label={t("companion.upFolder")} onClick={() => setDirectory(directory.split("/").slice(0, -1).join("/"))}>↑</Button>
           <span className="min-w-0 flex-1 truncate" title={directory}>{directory || t("companion.workspace")}</span>
           <Button type="button" size="xs" variant="ghost" onClick={() => setDirectory(undefined)}>{t("companion.closePicker")}</Button>
-          <Button type="button" size="xs" disabled={!chosen.length || busy} onClick={() => void attachSelected()}>{t("companion.addChosen", { count: chosen.length })}</Button>
+          {!!chosen.length && <Button type="button" variant="outline" size="xs" aria-expanded={reviewing}
+            onClick={() => {
+              setReviewing(!reviewing);
+              if (list.current) list.current.scrollTop = 0;
+            }}>{t("companion.chosen", { count: chosen.length })}</Button>}
+          <Button type="button" size="xs" disabled={!chosen.length || busy} onClick={() => void attachSelected()}>{t("companion.addChosen")}</Button>
         </div>
         <input type="search" className="my-1 w-full rounded border px-2 py-1" aria-label={t("companion.filterFiles")}
           value={filter} placeholder={t("companion.filterFiles")} onKeyDown={(event) => {
             if (event.key === "Enter") event.preventDefault();
           }} onChange={(event) => { setFilter(event.target.value); if (list.current) list.current.scrollTop = 0; }} />
         </div>
+        {reviewing && !!chosen.length && <ul className="mb-1 divide-y rounded-md bg-muted px-2 text-xs">
+          {chosen.map(file => <li className="flex items-center gap-1" key={file.path}>
+            <span className="min-w-0 flex-1 break-all">{file.path}</span>
+            <Button type="button" variant="ghost" size="icon-sm" aria-label={t("companion.removeFile", { name: file.path })}
+              onClick={() => setChosen(chosen.filter(item => item.path !== file.path))}><X /></Button>
+          </li>)}
+        </ul>}
         {loadFailed ? <div role="alert">{t("companion.missingDocument", { name: directory || t("companion.workspace") })}
           <Button type="button" size="xs" variant="outline" onClick={() => setRetryDirectory(n => n + 1)}>{t("companion.retryFiles")}</Button></div>
-          : !entries && <LoaderCircle className="size-4 animate-spin" />}
-        {entries?.filter(entry => entry.name.toLowerCase().includes(filter.toLowerCase())).map((entry) => {
+          : !entries ? <LoaderCircle className="size-4 animate-spin" aria-label={t("work.loading")} />
+          : !entries.length ? <p role="status">{t("companion.emptyFolder")}</p>
+          : !matches?.length && <p role="status">{t("companion.noMatches")}
+            <Button type="button" size="xs" variant="link" onClick={() => {
+              setFilter("");
+              if (list.current) list.current.scrollTop = 0;
+            }}>{t("companion.clearFilter")}</Button>
+          </p>}
+        {matches?.map((entry) => {
           const checked = chosen.some(item => item.path === entry.path);
           return <button key={entry.path} type="button" className="block min-h-9 w-full truncate text-left hover:bg-muted"
             aria-pressed={entry.isDirectory ? undefined : checked} title={entry.path} onClick={() => entry.isDirectory ?
@@ -356,10 +395,18 @@ export function CompanionComposer({ c, assistantId, data, draft, update, onSent,
       </div>)}
       {attachments > 0 && <div className="max-h-28 space-y-1 overflow-y-auto">
         {[...documents, ...images].map((file, index) => {
-          const doc = index < documents.length;
+          const doc = documents[index];
           return <div className="flex min-w-0 items-center gap-2 rounded-md bg-muted px-2 text-xs" key={index}>
-            {doc ? <FileText className="size-3.5 shrink-0" /> : <ImagePlus className="size-3.5 shrink-0" />}
-            <span className="min-w-0 flex-1 truncate" title={file.name}>{file.name}</span>
+            {doc ? <button type="button" className="flex min-w-0 flex-1 items-center gap-1.5 text-primary hover:underline"
+              aria-expanded={preview === doc} aria-label={t("companion.documentPreview", { name: doc.name })}
+              onClick={() => setPreview(preview === doc ? undefined : doc)}>
+              <FileText className="size-3.5 shrink-0" />
+              <span className="truncate" title={doc.name}>{doc.name}</span>
+              <span className="shrink-0">{t(preview === doc ? "companion.collapse" : "companion.previewFile")}</span>
+            </button> : <>
+              <ImagePlus className="size-3.5 shrink-0" />
+              <span className="min-w-0 flex-1 truncate" title={file.name}>{file.name}</span>
+            </>}
             <span className="shrink-0 tabular-nums text-muted-foreground">{formatBytes(file.size)}</span>
             <Button type="button" size="icon-sm" variant="ghost" disabled={busy}
               aria-label={t("companion.removeFile", { name: file.name })} onClick={() => change(doc
@@ -370,12 +417,9 @@ export function CompanionComposer({ c, assistantId, data, draft, update, onSent,
           </div>;
         })}
       </div>}
-      {documents.length > 0 && <details className="text-xs text-muted-foreground">
-        <summary className="cursor-pointer">{t("companion.documentPreview")}</summary>
-        <pre className="mt-1 max-h-32 overflow-auto whitespace-pre-wrap break-all rounded-md bg-muted p-2">
-          {documentText.slice(0, 800)}
-        </pre>
-      </details>}
+      {preview && documents.includes(preview) && <pre tabIndex={0}
+        aria-label={t("companion.documentPreview", { name: preview.name })}
+        className="max-h-40 overflow-auto whitespace-pre-wrap break-all rounded-md bg-muted p-2 text-xs">{preview.block}</pre>}
       <textarea ref={textInput} rows={2} className="block max-h-40 w-full resize-y rounded-lg border bg-background p-2 text-sm"
         value={draft.text} placeholder={t(material ? "companion.materialPlaceholder" : "companion.placeholder", { role: c.role })}
         disabled={reading} onChange={(event) => change({ text: event.target.value, selection: [event.target.selectionStart, event.target.selectionEnd] })}
@@ -386,12 +430,7 @@ export function CompanionComposer({ c, assistantId, data, draft, update, onSent,
           const { selectionStart: start, selectionEnd: end } = event.currentTarget;
           if (!reading && (draft.selection?.[0] !== start || draft.selection?.[1] !== end)) update({ ...draft, selection: [start, end] });
         }}
-        onKeyDown={(event) => {
-          if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing && !material) {
-            event.preventDefault();
-            void send();
-          }
-        }} />
+        {...(!material && submitKey)} />
       {material && <>
         <textarea ref={instructionsInput} rows={1} className="block max-h-24 w-full resize-y rounded-lg border bg-background p-2 text-sm"
           value={draft.instructions} placeholder={t("companion.instructions")} disabled={reading}
@@ -443,7 +482,7 @@ export function CompanionComposer({ c, assistantId, data, draft, update, onSent,
         {data.workspaceId && <Button type="button" variant="outline" size="xs" disabled={busy} onClick={() => setDirectory(root)}>{t("companion.workspace")}</Button>}
         <Button type="button" size={c.materialTarget === data.identity ? "sm" : "icon-sm"}
           variant={c.materialTarget === data.identity ? "default" : "outline"} disabled={busy}
-          title={t("companion.document")} aria-label={t("companion.document")} onClick={() => {
+          title={t("companion.document")} aria-label={t("companion.document")} aria-describedby={attachmentNote} onClick={() => {
             c.setMaterialTarget(undefined);
             selectFiles(documentInput.current);
           }}>
@@ -451,13 +490,13 @@ export function CompanionComposer({ c, assistantId, data, draft, update, onSent,
           {c.materialTarget === data.identity && t("companion.document")}
         </Button>
         <Button type="button" size="icon-sm" variant="outline" onClick={() => selectFiles(imageInput.current)}
-          disabled={busy || !data.acceptsImages} title={t("companion.image")} aria-label={t("companion.image")}>
+          disabled={busy || !data.acceptsImages} title={t("companion.image")} aria-label={t("companion.image")} aria-describedby={attachmentNote}>
           <ImagePlus className="size-4" />
         </Button>
-        <span className="min-w-0 flex-1 text-xs text-muted-foreground max-sm:hidden">
-          {!data.acceptsImages ? t("companion.textOnly") : material ? t("companion.imageLimit", {
-            count: images.length, size: formatBytes(imageBytes),
-          }) : t("companion.attachmentMode")}
+        <span id={attachmentNote} className="min-w-0 flex-1 basis-24 text-xs text-muted-foreground">
+          {!data.acceptsImages && <span className="block">{t("companion.textOnly")}</span>}
+          {!material ? t(draft.text.trim() ? "companion.attachmentKeepChat" : "companion.attachmentMode")
+            : data.acceptsImages && t("companion.imageLimit", { count: images.length, size: formatBytes(imageBytes) })}
         </span>
         <Button size="sm" className="ml-auto h-auto min-h-8 max-w-full whitespace-normal break-words px-2" type="submit" disabled={!canSend}>
           <ArrowUp className="size-4 max-sm:hidden" />{t(rejected.length || heldImages.length ? "companion.sendValid" : material ? "companion.deliver" : "companion.send")}

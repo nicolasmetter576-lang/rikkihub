@@ -2,6 +2,7 @@ import * as React from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
   ArrowDown,
+  ArrowLeft,
   ArrowUp,
   ChevronRight,
   Copy,
@@ -16,6 +17,7 @@ import { Button } from "~/components/ui/button";
 import { Input } from "~/components/ui/input";
 import { Textarea } from "~/components/ui/textarea";
 import type { BoardController } from "~/hooks/use-board";
+import { usePanelDraft } from "~/hooks/use-panel-draft";
 import type { BoardPanelDto } from "~/lib/board-bridge";
 import { boardStamp, boardUrl, type BoardStamp } from "~/lib/board-source";
 import { copyTextToClipboard } from "~/lib/clipboard";
@@ -41,13 +43,30 @@ type PanelForm = Pick<
   BoardPanelDto,
   "title" | "type" | "content" | "userLocked" | "dockOnly" | "tray" | "background" | "bare"
 > & { dock: string };
-export interface BoardEditorDraft {
-  source: BoardStamp;
+
+interface EditTarget {
   action: "field" | "panel" | "state" | "theme" | "operations";
   id: string;
+}
+
+interface BoardEditorDraft {
+  source: BoardStamp;
   text: string;
-  field?: Field;
   panel?: PanelForm;
+}
+
+function panelForm(item?: BoardPanelDto): PanelForm {
+  return {
+    title: item?.title ?? "",
+    type: item?.type ?? "COMPONENT",
+    content: item?.content ?? '{"type":"text","text":""}',
+    dock: item?.dock ?? "",
+    background: !!item?.background,
+    bare: !!item?.bare,
+    dockOnly: !!item?.dockOnly,
+    tray: !!item?.tray,
+    userLocked: !!item?.userLocked,
+  };
 }
 
 interface HistoryData {
@@ -123,7 +142,8 @@ function useBoardDetail<T>(controller: BoardController, section: "history" | "ed
     ) : query.isPending ? (
       <div role="status">{t("edit.loading")}</div>
     ) : null;
-  return { data: query.data, busy, notice, source, url, save };
+  const changed = query.error instanceof ApiError && query.error.code === 409;
+  return { data: changed ? undefined : query.data, busy, notice, source, url, save };
 }
 
 async function boardImage(file: File) {
@@ -147,33 +167,41 @@ async function boardImage(file: File) {
 
 export function BoardEditor({ controller }: { controller: BoardController }) {
   const { t } = useTranslation("board");
-  const { board, editorDraft, fieldLabel } = controller;
+  const { board, draftScope, fieldLabel } = controller;
   const { data, busy, notice, source, save, url } = useBoardDetail<EditorData>(
     controller,
     "editor",
   );
-  const [draft, setDraft] = React.useState(editorDraft.current);
+  const [edits, setEdits] = usePanelDraft<{
+    target?: EditTarget;
+    drafts: Map<string, BoardEditorDraft>;
+  }>(`board-edits/${draftScope}`);
+  const { target, drafts } = edits ?? {};
+  const select = React.useCallback(
+    (next?: EditTarget) => {
+      setEdits((prev) =>
+        next || prev?.drafts.size ? { target: next, drafts: prev?.drafts ?? new Map() } : undefined,
+      );
+    },
+    [setEdits],
+  );
   const [filter, setFilter] = React.useState("");
   const [removing, setRemoving] = React.useState<string | null>(null);
   const [uploading, setUploading] = React.useState(false);
   const fileInput = React.useRef<HTMLInputElement>(null);
-  const direct = React.useRef(fieldLabel);
-
-  function change(next: BoardEditorDraft | null) {
-    editorDraft.current = next;
-    setDraft(next);
-  }
+  const [direct, setDirect] = React.useState(fieldLabel);
 
   React.useEffect(() => {
-    if (!data || !direct.current || draft) return;
-    const label = direct.current;
-    direct.current = null;
-    const matches = data.fields.filter((field) => field.label === label);
+    if (!data || !direct) return;
+    setDirect(null);
+    const matches = data.fields.filter((field) => field.label === direct);
     if (matches.length === 1) {
-      const field = matches[0];
-      change({ source, action: "field", id: field.id, text: field.text, field });
-    } else setFilter(label);
-  }, [data, draft, source]);
+      select({ action: "field", id: matches[0].id });
+    } else {
+      select();
+      setFilter(direct);
+    }
+  }, [data, direct, select]);
 
   async function upload(file: File) {
     setUploading(true);
@@ -186,33 +214,65 @@ export function BoardEditor({ controller }: { controller: BoardController }) {
     }
   }
 
-  function editPanel(item?: BoardPanelDto) {
-    const panel: PanelForm = {
-      title: item?.title ?? "",
-      type: item?.type ?? "COMPONENT",
-      content: item?.content ?? '{"type":"text","text":""}',
-      dock: item?.dock ?? "",
-      background: !!item?.background,
-      bare: !!item?.bare,
-      dockOnly: !!item?.dockOnly,
-      tray: !!item?.tray,
-      userLocked: !!item?.userLocked,
-    };
-    change({ source, action: "panel", id: item?.id ?? "", text: "", panel });
+  function mark(key: string) {
+    return drafts?.has(key) ? <span className="text-xs text-primary">{t("edit.unsaved")}</span> : null;
   }
 
-  if (draft) {
-    const { action, panel, field } = draft;
+  // Re-check the projected objects before showing any saved text, including after a role change.
+  const field =
+    target?.action === "field" ? data?.fields.find((item) => item.id === target.id) : undefined;
+  const currentPanel =
+    target?.action === "panel" && data?.panels.includes(target.id)
+      ? board!.payload.panels.find((item) => item.id === target.id)
+      : undefined;
+  const full = source.revealHidden && data?.state != null;
+  const visible = target?.action === "field"
+    ? field
+    : full && (target?.action !== "panel" || !target.id || currentPanel);
+  if (target && data && !direct && visible) {
+    const { action, id } = target;
+    const key = `${action}/${id}`;
+    const original: BoardEditorDraft = {
+      source,
+      text: action === "state" || action === "theme"
+        ? data[action]!
+        : action === "operations" ? "[]" : field?.text ?? "",
+      panel: action === "panel" ? panelForm(currentPanel) : undefined,
+    };
+    const saved = drafts?.get(key);
+    const draft = saved ?? original;
+    const { panel } = draft;
     const conflict =
       source.pathFingerprint !== draft.source.pathFingerprint ||
       source.revisionId !== draft.source.revisionId;
+    function change(next: BoardEditorDraft) {
+      setEdits((prev) => ({ target, drafts: new Map(prev?.drafts).set(key, next) }));
+    }
+    function discard() {
+      setEdits((prev) => {
+        if (!prev || prev.drafts.get(key) !== saved) return prev;
+        const selected = prev.target === target ? undefined : prev.target;
+        const next = new Map(prev.drafts);
+        next.delete(key);
+        return next.size || selected ? { target: selected, drafts: next } : undefined;
+      });
+    }
     function updatePanel(update: Partial<PanelForm>) {
-      change({ ...draft!, panel: { ...panel!, ...update } });
+      change({ ...draft, panel: { ...panel!, ...update } });
     }
     const copy = panel ? JSON.stringify(panel, null, 2) : draft.text;
     return (
       <div className="space-y-3 px-3 pb-4 text-sm">
         <div className="sticky top-0 z-10 flex items-center gap-1 border-b bg-background py-2">
+          <Button
+            size="icon-sm"
+            variant="ghost"
+            aria-label={t("edit.back")}
+            title={t("edit.back")}
+            onClick={() => select()}
+          >
+            <ArrowLeft />
+          </Button>
           <strong className="min-w-0 flex-1 truncate">{field?.label || t(`edit.${action}`)}</strong>
           <Button
             size="icon-sm"
@@ -227,35 +287,39 @@ export function BoardEditor({ controller }: { controller: BoardController }) {
           >
             <Copy />
           </Button>
-          <Button size="sm" variant="ghost" disabled={busy} onClick={() => change(null)}>
+          <Button size="sm" variant="ghost" disabled={busy} onClick={discard}>
             {t("edit.discard")}
           </Button>
-          <Button
-            size="sm"
-            disabled={busy || conflict}
-            onClick={() =>
-              void save(
-                {
-                  action,
-                  source: draft.source,
-                  id: draft.id,
-                  text: draft.text,
-                  panel,
-                },
-                () => {
-                  if (editorDraft.current === draft) change(null);
-                },
-              )
-            }
-          >
-            {busy ? t("labels.saving") : t("edit.save")}
-          </Button>
+          {!conflict && (
+            <Button
+              size="sm"
+              disabled={busy}
+              onClick={() => void save({ action, id, ...draft }, discard)}
+            >
+              {busy ? t("labels.saving") : t("edit.save")}
+            </Button>
+          )}
         </div>
         {notice}
         {conflict && (
-          <p role="alert" className="text-destructive">
-            {t("edit.conflict")}
-          </p>
+          <div className="space-y-2">
+            <p role="status">{t("edit.conflict")}</p>
+            <details open>
+              <summary className="cursor-pointer text-xs font-medium">{t("edit.latest")}</summary>
+              <pre className="max-h-48 overflow-y-auto rounded-md bg-muted p-2 text-xs break-words whitespace-pre-wrap select-text">
+                {original.panel ? JSON.stringify(original.panel, null, 2) :
+                  action === "operations" ? data.state : original.text || t("edit.emptyValue")}
+              </pre>
+            </details>
+            <Button
+              size="sm"
+              variant="outline"
+              className="h-auto max-w-full py-1.5 whitespace-normal"
+              onClick={() => change({ ...draft, source })}
+            >
+              {t("edit.rebase")}
+            </Button>
+          </div>
         )}
         {panel ? (
           <>
@@ -306,7 +370,7 @@ export function BoardEditor({ controller }: { controller: BoardController }) {
               ))}
             </div>
           </>
-        ) : field?.kind === "boolean" ? (
+        ) : field?.kind === "boolean" && (draft.text === "true" || draft.text === "false") ? (
           <label className="flex items-center gap-2">
             <input
               type="checkbox"
@@ -342,23 +406,17 @@ export function BoardEditor({ controller }: { controller: BoardController }) {
       {notice}
       {data && (
         <>
-          {data.state !== null ? (
+          {full ? (
             <div className="flex flex-wrap gap-1">
               {(["state", "theme", "operations"] as const).map((action) => (
                 <Button
                   key={action}
                   size="sm"
                   variant="outline"
-                  onClick={() =>
-                    change({
-                      source,
-                      action,
-                      id: "",
-                      text: action === "operations" ? "[]" : data[action]!,
-                    })
-                  }
+                  onClick={() => select({ action, id: "" })}
                 >
                   {t(`edit.${action}`)}
+                  {mark(`${action}/`)}
                 </Button>
               ))}
             </div>
@@ -388,11 +446,10 @@ export function BoardEditor({ controller }: { controller: BoardController }) {
                 <button
                   key={field.id}
                   className="flex w-full items-center gap-2 py-2 text-left hover:bg-muted"
-                  onClick={() =>
-                    change({ source, action: "field", field, id: field.id, text: field.text })
-                  }
+                  onClick={() => select({ action: "field", id: field.id })}
                 >
                   <span className="min-w-0 flex-1 truncate">{field.label}</span>
+                  {mark(`field/${field.id}`)}
                   <span className="max-w-[50%] truncate text-muted-foreground">
                     {field.text}
                     {field.max ? " / " + field.max : ""}
@@ -401,13 +458,14 @@ export function BoardEditor({ controller }: { controller: BoardController }) {
                 </button>
               ))}
           </div>
-          {data.state !== null && (
+          {full && (
             <>
               <div className="flex items-center justify-between border-t pt-2">
                 <strong>{t("edit.panels")}</strong>
-                <Button size="sm" variant="outline" onClick={() => editPanel()}>
+                <Button size="sm" variant="outline" onClick={() => select({ action: "panel", id: "" })}>
                   <Plus />
                   {t("edit.addPanel")}
+                  {mark("panel/")}
                 </Button>
               </div>
               {data.panels.map((id, index) => {
@@ -417,9 +475,10 @@ export function BoardEditor({ controller }: { controller: BoardController }) {
                     <Button
                       className="min-w-0 flex-1 justify-start px-1"
                       variant="ghost"
-                      onClick={() => editPanel(panel)}
+                      onClick={() => select({ action: "panel", id })}
                     >
                       <span className="truncate">{panel.title || id}</span>
+                      {mark(`panel/${id}`)}
                     </Button>
                     {(
                       [

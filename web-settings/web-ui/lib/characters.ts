@@ -1,3 +1,4 @@
+import type { QueryClient } from "@tanstack/react-query";
 import api from "~/services/api";
 import { toast } from "sonner";
 import { createId } from "./id";
@@ -14,10 +15,25 @@ import type { AssistantProfile } from "../types/settings";
 export const charactersQueryKey = ["characters"] as const;
 export const characterQueryKey = (id: string) => ["characters", id] as const;
 
+// Different fields can save concurrently. A later revision already contains earlier edits.
+export function publishCharacter(client: QueryClient, detail: CharacterDetail) {
+  const queryKey = characterQueryKey(detail.id);
+  void client.cancelQueries({ queryKey });
+  client.setQueryData<CharacterDetail>(queryKey, (previous) =>
+    previous && previous.revision > detail.revision ? previous : detail,
+  );
+  void client.invalidateQueries({ queryKey: [...charactersQueryKey, "list"] });
+}
+
 export const AVATAR_MAX_BYTES = 8 * 1024 * 1024;
 
 /** A card edit: the fields it names change, the rest stay. `expectedRevision` makes the server refuse a stale base. */
-export type CharacterPatch = Partial<CharacterFields> & { tags?: string[] | string; fav?: boolean; expectedRevision?: number };
+export type CharacterPatch = Partial<Omit<CharacterFields, "depth_prompt">> & {
+  depth_prompt?: Partial<CharacterFields["depth_prompt"]>;
+  tags?: string[] | string;
+  fav?: boolean;
+  expectedRevision?: number;
+};
 
 export const charactersApi = {
   list: (query?: string) =>

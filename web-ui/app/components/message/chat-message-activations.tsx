@@ -2,6 +2,7 @@ import { BookOpen } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
 import { Button } from "~/components/ui/button";
+import { DropdownMenuItem } from "~/components/ui/dropdown-menu";
 import { Popover, PopoverContent, PopoverTitle, PopoverTrigger } from "~/components/ui/popover";
 import type { ActivationSummary } from "@overlay/types/tavern";
 
@@ -25,29 +26,39 @@ export function ActivationsButton({
   summary,
   disabled,
   alignRight,
+  inMenu,
 }: {
   summary: ActivationSummary;
   disabled?: boolean;
   alignRight?: boolean;
+  inMenu?: boolean;
 }) {
   const { t } = useTranslation("tavern");
   const label = t("worldinfo.activationsAction", { p1: summary.total });
   return (
     <Popover>
       <PopoverTrigger asChild>
-        <Button
-          aria-label={label}
-          title={label}
-          disabled={disabled}
-          size="icon-xs"
-          type="button"
-          variant="ghost"
-          data-activations-button
-        >
-          <BookOpen className="size-3.5" />
-        </Button>
+        {inMenu ? (
+          <DropdownMenuItem disabled={disabled} onSelect={event => event.preventDefault()} data-activations-button>
+            <BookOpen className="size-3.5" />
+            {label}
+          </DropdownMenuItem>
+        ) : (
+          <Button
+            aria-label={label}
+            title={label}
+            disabled={disabled}
+            size="icon-xs"
+            type="button"
+            variant="ghost"
+            data-activations-button
+          >
+            <BookOpen className="size-3.5" />
+          </Button>
+        )}
       </PopoverTrigger>
-      <PopoverContent side="top" align={alignRight ? "end" : "start"} className="w-[min(92vw,22rem)] space-y-2 p-3">
+      <PopoverContent side="top" align={alignRight ? "end" : "start"}
+        className="w-[min(92vw,22rem)] max-h-[var(--radix-popover-content-available-height)] space-y-2 overflow-y-auto p-3">
         <PopoverTitle className="text-sm">{t("worldinfo.activationsTitle")}</PopoverTitle>
         <p className="text-xs text-muted-foreground">{t("worldinfo.activationsHint")}</p>
         <ul className="max-h-72 space-y-2 overflow-y-auto">

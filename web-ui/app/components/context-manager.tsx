@@ -1,5 +1,6 @@
 import { ScriptChanges, type ScriptChangesSummary } from "@overlay/components/tavern/tavern-scripts";
 import * as React from "react";
+import { usePanelDraft } from "~/hooks/use-panel-draft";
 import { useQuery } from "@tanstack/react-query";
 import { ArrowUpRight, BarChart3, ChevronDown, Copy, RefreshCw, Send, Shrink, SlidersHorizontal } from "lucide-react";
 import { useTranslation } from "react-i18next";
@@ -96,6 +97,13 @@ interface AdjustDraft {
   dirty: boolean;
 }
 
+interface StoredContextAdjustDraft {
+  baseline: ContextPolicy;
+  draft: AdjustDraft;
+  focusMessageId?: string | null;
+  focusToolQuery?: string | null;
+}
+
 type Tab = "preview" | "records" | "adjust";
 
 export interface ContextTarget {
@@ -106,6 +114,7 @@ export interface ContextTarget {
 
 interface ManagerProps {
   conversationId: string;
+  branch?: string;
   target: ContextTarget;
   draft: UIMessagePart[];
   nodes?: MessageNodeDto[];
@@ -119,6 +128,18 @@ interface ManagerProps {
   freehandAgy?: boolean;
   compactSupported?: boolean;
   onAppSummary?: () => Promise<void>;
+}
+
+export function contextAdjustDraftKey(conversationId: string, role: string, branch = ""): string {
+  return JSON.stringify(["context-adjust", conversationId, role, branch]);
+}
+
+function resolveBranchScope(nodes?: MessageNodeDto[], branch?: string): string {
+  if (branch !== undefined) return branch;
+  if (!nodes) return "";
+  return nodes
+    .map((node) => (node.selectIndex > 0 ? `${node.id}/${node.messages[node.selectIndex]?.id ?? ""};` : ""))
+    .join("");
 }
 
 const EMPTY_POLICY: ContextPolicy = {
@@ -877,7 +898,9 @@ function Adjustments({
   preview,
   baseline,
   draft,
+  serverChanged,
   updateDraft,
+  onDiscardDraft,
   focusMessageId,
   focusTools,
   onClearFocus,
@@ -889,7 +912,9 @@ function Adjustments({
   preview: ContextPreview;
   baseline: ContextPolicy;
   draft: AdjustDraft;
+  serverChanged: boolean;
   updateDraft: (next: Omit<AdjustDraft, "dirty">) => void;
+  onDiscardDraft: () => void;
   focusMessageId: string | null;
   focusTools: { query: string; nonce: number } | null;
   onClearFocus: () => void;
@@ -1036,6 +1061,15 @@ function Adjustments({
         disabled={busy}
         className="min-h-0 min-w-0 flex-1 space-y-3 overflow-y-auto p-1 text-xs [overflow-wrap:anywhere]"
       >
+        {serverChanged && (
+          <div
+            role="status"
+            className="rounded-lg border border-amber-500/35 bg-amber-500/10 px-2.5 py-1.5 text-xs text-amber-800 dark:text-amber-200"
+            data-testid="context-draft-server-changed"
+          >
+            {t("draftServerChanged")}
+          </div>
+        )}
         {focusMessageId && (
           <div
             className="flex items-center justify-between gap-2 rounded-lg border bg-primary/5 px-2.5 py-1.5"
@@ -1252,6 +1286,18 @@ function Adjustments({
         </p>
       )}
       <div className="flex flex-wrap justify-end gap-2">
+        {hasChanges && (
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            disabled={busy}
+            data-testid="context-discard-draft"
+            onClick={onDiscardDraft}
+          >
+            {t("discardDraft")}
+          </Button>
+        )}
         <Button
           type="button"
           variant="outline"
@@ -1277,6 +1323,7 @@ function Adjustments({
 
 export function ContextManager({
   conversationId,
+  branch,
   target,
   draft,
   nodes,
@@ -1297,14 +1344,24 @@ export function ContextManager({
   const [role, setRole] = React.useState(initialRole);
   const [pending, setPending] = React.useState(false);
   const [uiError, setUiError] = React.useState<ContextUiError | null>(null);
+  const mountedRef = React.useRef(true);
+  React.useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   // Composition view state lifted to ContextManager so tab switches preserve anchor/expanded/filter,
   // while role switches reset cleanly.
   const [grouped, setGrouped] = React.useState(false);
   const [filter, setFilter] = React.useState("");
   const [expandedKeys, setExpandedKeys] = React.useState<Set<string>>(() => new Set());
-  const [focusMessageId, setFocusMessageId] = React.useState<string | null>(null);
-  const [focusTools, setFocusTools] = React.useState<{ query: string; nonce: number } | null>(null);
+  const [focusState, setFocusState] = React.useState<{
+    key: string;
+    messageId: string | null;
+    tools: { query: string; nonce: number } | null;
+  } | null>(null);
 
   const path = `conversations/${conversationId}/context`;
   const roles = useQuery({
@@ -1339,31 +1396,52 @@ export function ContextManager({
   });
   const data = preview.data;
 
-  // Lifted per-role adjustment draft: survives tab switches without confirmation,
-  // auto-syncs with fresh server policy when !dirty, and guards role switch / refresh / close when dirty.
-  const serverPolicy = React.useMemo(() => normalizePolicy(data?.policy), [data?.policy]);
+  const branchScope = React.useMemo(() => resolveBranchScope(nodes, branch), [branch, nodes]);
+  const adjustDraftKey = React.useMemo(
+    () => contextAdjustDraftKey(conversationId, role, branchScope),
+    [branchScope, conversationId, role],
+  );
+  const currentPolicy = React.useMemo(() => normalizePolicy(data?.policy), [data?.policy]);
+  const [local, setDraftState, isCurrentDraft] = usePanelDraft<StoredContextAdjustDraft>(
+    adjustDraftKey,
+    { persist: true },
+  );
+  // Keep the original policy for the server's conflict check even after visiting another view or reload.
+  const serverPolicy = local?.baseline ?? currentPolicy;
   const baseDraft = React.useMemo(() => createAdjustDraft(serverPolicy), [serverPolicy]);
-  const [draftState, setDraftState] = React.useState<{
-    role: string;
-    updatedAt: number;
-    draft: AdjustDraft;
-  } | null>(null);
-
-  const hasLocalDraft = draftState !== null && draftState.role === role;
-  const activeDraft =
-    hasLocalDraft && (draftState.draft.dirty || draftState.updatedAt === preview.dataUpdatedAt)
-      ? draftState.draft
-      : baseDraft;
+  const activeDraft = local?.draft ?? baseDraft;
   const dirty = activeDraft.dirty;
+  const serverChanged = Boolean(
+    dirty && data && stableJson(currentPolicy) !== stableJson(serverPolicy),
+  );
+  const focusMessageId =
+    focusState?.key === adjustDraftKey ? focusState.messageId : (local?.focusMessageId ?? null);
+  const focusTools =
+    focusState?.key === adjustDraftKey
+      ? focusState.tools
+      : local?.focusToolQuery != null
+        ? { query: local.focusToolQuery, nonce: 0 }
+        : null;
 
   function updateAdjustDraft(next: Omit<AdjustDraft, "dirty">) {
     const candidate: AdjustDraft = { ...next, dirty: false };
-    const nextDirty = isDraftDirty(candidate, serverPolicy);
-    setDraftState({
-      role,
-      updatedAt: preview.dataUpdatedAt,
-      draft: { ...candidate, dirty: nextDirty },
-    });
+    setDraftState(
+      isDraftDirty(candidate, serverPolicy)
+        ? {
+            baseline: serverPolicy,
+            draft: { ...candidate, dirty: true },
+            focusMessageId,
+            focusToolQuery: focusTools ? focusTools.query : null,
+          }
+        : undefined,
+    );
+  }
+
+  function discardAdjustDraft() {
+    if (pending) return;
+    setDraftState(undefined);
+    setFocusState({ key: adjustDraftKey, messageId: null, tools: null });
+    setUiError(null);
   }
 
   function classifyError(kind: "load" | "save" | "send" | "memory", error: unknown): ContextUiError {
@@ -1396,21 +1474,12 @@ export function ContextManager({
   const sendingAllowed =
     current && !!onSend && !!parts.length && !!data?.token && !busy && !pending && !preview.isFetching && !preview.error;
 
-  function confirmDiscard(): boolean {
-    if (pending) return false;
-    if (dirty && !window.confirm(t("discard"))) return false;
-    setDraftState(null);
-    return true;
-  }
-
   function switchRole(nextRole: string) {
-    if (nextRole === role || !confirmDiscard()) return;
+    if (nextRole === role || pending) return;
     setRole(nextRole);
     setGrouped(false);
     setFilter("");
     setExpandedKeys(new Set());
-    setFocusMessageId(null);
-    setFocusTools(null);
     setUiError(null);
   }
 
@@ -1422,18 +1491,23 @@ export function ContextManager({
 
   function handleEditSection(section: ContextSection) {
     setUiError(null);
+    let nextMessageId: string | null = null;
+    let nextTools: { query: string; nonce: number } | null = null;
     if (section.messageId) {
-      setFocusMessageId(section.messageId);
-      setFocusTools(null);
+      nextMessageId = section.messageId;
     } else if (section.kind === "tools" || section.kind === "tool") {
-      setFocusMessageId(null);
       const allTools = [...new Set([...(data?.tools ?? []), ...serverPolicy.disabledTools, ...activeDraft.policy.disabledTools])];
       const title = section.title.trim();
       const matched = title !== "" && allTools.some(name => name.toLowerCase().includes(title.toLowerCase()));
-      setFocusTools({ query: matched ? title : "", nonce: Date.now() });
-    } else {
-      setFocusMessageId(null);
-      setFocusTools(null);
+      nextTools = { query: matched ? title : "", nonce: Date.now() };
+    }
+    setFocusState({ key: adjustDraftKey, messageId: nextMessageId, tools: nextTools });
+    if (local) {
+      setDraftState({
+        ...local,
+        focusMessageId: nextMessageId,
+        focusToolQuery: nextTools ? nextTools.query : null,
+      });
     }
     setTab("adjust");
   }
@@ -1454,11 +1528,23 @@ export function ContextManager({
       await action();
     } catch (error) {
       const classified = classifyError(kind, error);
-      setUiError(classified);
+      if (mountedRef.current) setUiError(classified);
       toast.error(classified.title);
     } finally {
-      setPending(false);
+      if (mountedRef.current) setPending(false);
     }
+  }
+
+  function savePolicy(policy: ContextPolicy, alsoApplyTo: string[]) {
+    void run("save", async () => {
+      await api.put(`${path}/policy`, { role, previous: serverPolicy, policy, alsoApplyTo }, { retry: 0 });
+      toast.success(t("saved"));
+      if (isCurrentDraft()) setDraftState(undefined);
+      if (!mountedRef.current) return;
+      setFocusState({ key: adjustDraftKey, messageId: null, tools: null });
+      setTab("preview");
+      await preview.refetch();
+    });
   }
 
   const loadError = preview.error ? classifyError("load", preview.error) : null;
@@ -1470,7 +1556,7 @@ export function ContextManager({
     (data.freehand.active || Boolean(data.freehand.pending) || data.freehand.canUndo);
 
   return (
-    <Dialog open onOpenChange={open => { if (!open && confirmDiscard()) close(); }}>
+    <Dialog open onOpenChange={open => { if (!open) close(); }}>
       <DialogContent
         className="flex h-[min(90dvh,50rem)] min-w-0 flex-col gap-2.5 p-3 sm:max-w-2xl sm:p-4"
         data-testid="context-manager"
@@ -1522,10 +1608,8 @@ export function ContextManager({
               className="ml-auto"
               disabled={preview.isFetching || pending}
               onClick={() => {
-                if (confirmDiscard()) {
-                  setUiError(null);
-                  void preview.refetch();
-                }
+                setUiError(null);
+                void preview.refetch();
               }}
             >
               <RefreshCw className={preview.isFetching ? "animate-spin" : ""} />
@@ -1618,37 +1702,48 @@ export function ContextManager({
                   </Composition>
                 ) : (
                   <Adjustments
-                    key={role}
+                    key={adjustDraftKey}
                     preview={data}
                     baseline={serverPolicy}
                     draft={activeDraft}
+                    serverChanged={serverChanged}
                     updateDraft={updateAdjustDraft}
+                    onDiscardDraft={discardAdjustDraft}
                     focusMessageId={focusMessageId}
                     focusTools={focusTools}
                     onClearFocus={() => {
-                      setFocusMessageId(null);
-                      setFocusTools(null);
+                      setFocusState({ key: adjustDraftKey, messageId: null, tools: null });
+                      if (local) {
+                        setDraftState({
+                          ...local,
+                          focusMessageId: null,
+                          focusToolQuery: null,
+                        });
+                      }
                     }}
                     labels={labels}
                     nodes={nodes}
                     busy={busy || pending}
-                    save={(policy, alsoApplyTo) =>
-                      void run("save", async () => {
-                        await api.put(`${path}/policy`, { role, previous: serverPolicy, policy, alsoApplyTo }, { retry: 0 });
-                        toast.success(t("saved"));
-                        setDraftState(null);
-                        setFocusMessageId(null);
-                        setFocusTools(null);
-                        setTab("preview");
-                        await preview.refetch();
-                      })
-                    }
+                    save={savePolicy}
                   />
                 )}
               </>
             )}
             {tab === "preview" && (
               <div className="flex flex-wrap items-center gap-1">
+                {dirty && current && onSend && !!parts.length && <div className="flex w-full flex-wrap items-center gap-2 text-xs">
+                  <span className="flex-1">{t("sendSaved")}</span>
+                  <Button size="sm" variant="outline" disabled={busy || pending || !data} onClick={() => {
+                    const variables = parseJsonObject(activeDraft.variables);
+                    const hint = parsePositiveIntHint(activeDraft.hint);
+                    if (!variables.ok || !hint.ok) {
+                      switchTab("adjust");
+                      toast.error(t(!variables.ok ? "badVariables" : "badHint"));
+                      return;
+                    }
+                    savePolicy({ ...activeDraft.policy, compressionHint: hint.value, variables: variables.value }, activeDraft.alsoApplyTo);
+                  }}>{t("savePreview")}</Button>
+                </div>}
                 {current && onSend && !!parts.length && data && !data.token && (
                   <span className="w-full text-xs text-muted-foreground">{t("unavailable")}</span>
                 )}
@@ -1677,7 +1772,7 @@ export function ContextManager({
                     }
                   >
                     <Send />
-                    {t("send")}
+                    {t(dirty ? "sendCurrentPreview" : "send")}
                   </Button>
                 )}
               </div>

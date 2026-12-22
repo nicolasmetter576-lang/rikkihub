@@ -1,11 +1,7 @@
 {
   "nav": {
-    "back_to_chat": "返回聊天",
+    "back_to_chat": "返回对话",
     "title": "翻译"
-  },
-  "page": {
-    "title": "翻译",
-    "description": "独立翻译不创建对话，不写入聊天记录，模型选择仅影响本次请求。翻译成功后记入翻译历史，和手机应用共用最近 100 条记录。"
   },
   "input": {
     "label": "原文",
@@ -37,40 +33,58 @@
   },
   "model": {
     "label": "模型",
-    "default_option": "默认（全局翻译模型）",
-    "unavailable": "已配置的翻译模型（当前不可用）",
-    "hint": "仅本次请求生效，不会修改全局设置",
-    "loading": "加载设置中…"
+    "default_option": "默认",
+    "unavailable": "当前翻译模型不可用，请改选其他模型或检查提供商设置。",
+    "hint": "本页使用，不改默认设置",
+    "loading": "加载设置中…",
+    "no_default": "还没有默认翻译模型，可在本页选择。",
+    "providers": "管理提供商",
+    "original_unknown": "原模型未列出"
   },
   "action": {
     "translate": "翻译",
     "translating": "翻译中…",
-    "cancel": "取消",
+    "cancel": "停止",
     "clear": "清空",
-    "copy": "复制"
+    "copy": "复制",
+    "retry": "重试",
+    "recover": "取回之前的草稿",
+    "undo_clear": "撤销清空",
+    "undo_restore": "撤销填回"
   },
   "result": {
     "label": "译文",
     "empty": "翻译结果将显示在这里",
     "render_plain": "纯文本",
     "render_markdown": "Markdown",
-    "copied": "已复制"
+    "copied": "已复制",
+    "previous": "上一次译文",
+    "partial": "部分译文",
+    "submitted_source": "翻译时的原文",
+    "cancelled": "已停止翻译。原文仍可编辑。",
+    "left": "离开页面时翻译已中断，原文已保留。"
   },
   "error": {
     "title": "翻译失败",
     "failed": "翻译失败，请重试",
-    "no_models": "没有可用的聊天模型，请先在 App 提供商设置中添加",
-    "copy_failed": "复制失败"
+    "no_models": "当前没有可选的对话模型，可在提供商设置中添加或启用。",
+    "copy_failed": "复制失败",
+    "interrupted": "翻译中断，未收到完成回执。可重试。"
   },
   "history": {
     "title": "翻译历史",
     "empty": "还没有翻译记录",
-    "clear": "清除",
-    "clear_confirm": "删除全部翻译记录？此操作无法撤销。",
-    "delete": "删除",
+    "clear": "清空历史",
+    "clear_confirm": "清空网页和手机共用的全部翻译历史？清空后无法恢复。",
+    "delete": "从共享历史删除",
     "load_more": "加载更多",
     "restore": "填回",
-    "load_failed": "加载翻译历史失败",
-    "delete_failed": "删除失败"
+    "load_failed": "无法读取翻译历史",
+    "delete_failed": "未能确认删除结果，请刷新历史核对",
+    "undo": "撤销",
+    "deleting": "正在删除",
+    "scheduled": "将在 {{seconds}} 秒后从网页和手机历史中删除，期间可撤销；此前刷新或关闭页面会保留该记录。",
+    "refresh": "刷新翻译历史",
+    "hint": "独立翻译不创建对话。成功后记入翻译历史，网页和手机共用最近 100 条。"
   }
 }

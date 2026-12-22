@@ -3,7 +3,7 @@ import type { UploadedFileDto } from "~/types/dto";
 import type {
   WorkspaceExtractResult,
   WorkspaceFileEntry,
-  WorkspaceTransferResponse,
+  WorkspaceTransferItem,
 } from "@overlay/types/workspace";
 import { archiveFilenameFromDisposition } from "@overlay/lib/workspace";
 
@@ -28,8 +28,11 @@ export interface FileManagerRoots {
 
 export interface FileManagerDeleteResult {
   deletedPaths: string[];
-  failures: { path: string; deleted: boolean; error?: string | null }[];
+  failures: { path: string; deleted: boolean; error?: string | null; errorCode?: string | null }[];
 }
+
+// FileManagerRoutes returns the Kotlin result directly. Its computed "ok" may be absent.
+type TransferItem = Omit<WorkspaceTransferItem, "ok"> & { ok?: boolean };
 
 export interface FileManagerAttachResult {
   files: UploadedFileDto[];
@@ -38,6 +41,9 @@ export interface FileManagerAttachResult {
 }
 
 export type FileManagerSort = "name" | "time" | "size";
+
+/** Per request, as in FileManagerRoutes.MAX_ATTACH_FILES. */
+export const FILE_MANAGER_ATTACH_BATCH = 32;
 
 const query = (params: Record<string, string>) => new URLSearchParams(params).toString();
 
@@ -53,7 +59,7 @@ export const fileManagerApi = {
   delete: (root: FileManagerRoot, paths: string[]) =>
     api.post<FileManagerDeleteResult>("file-manager/delete", { root, paths }),
   transfer: (from: FileManagerRoot, paths: string[], to: FileManagerRoot, targetDir: string, mode: "copy" | "move") =>
-    api.post<WorkspaceTransferResponse>("file-manager/transfer", { from, paths, to, targetDir, mode }),
+    api.post<{ items: TransferItem[] }>("file-manager/transfer", { from, paths, to, targetDir, mode }),
   zip: (root: FileManagerRoot, dir: string, paths: string[], name: string) =>
     api.post<WorkspaceFileEntry>("file-manager/zip", { root, dir, paths, name }),
   extract: (root: FileManagerRoot, path: string, password: string | null, nameEncoding: string | null) =>
@@ -83,6 +89,8 @@ export function fileManagerFileUrl(root: FileManagerRoot, path: string, download
 
 const fileManagerErrors: Record<string, string> = {
   FILE_MANAGER_READ_ONLY_FOLDER: "workspaces_read_only",
+  FILE_ALREADY_EXISTS: "name_taken",
+  FILE_NOT_FOUND: "not_found",
   FILE_PERMISSION_DENIED: "device_permission_required",
   FILE_LOCKED: "file_locked",
 };

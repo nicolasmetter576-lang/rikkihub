@@ -12,32 +12,28 @@ function copyViaExecCommand(text: string): boolean {
   textarea.style.opacity = "0";
   textarea.style.pointerEvents = "none";
 
-  document.body.append(textarea);
-
+  const active = document.activeElement;
   const selection = document.getSelection();
-  const originalRange = selection && selection.rangeCount > 0 ? selection.getRangeAt(0) : null;
+  const anchor = selection?.anchorNode;
+  const focus = selection?.focusNode;
+  const start = selection?.anchorOffset ?? 0;
+  const end = selection?.focusOffset ?? 0;
 
-  textarea.focus();
-  textarea.select();
-  textarea.setSelectionRange(0, textarea.value.length);
-
-  let copied = false;
+  // A modal menu or dialog will move focus back if the copy target is outside it.
+  const host = active?.closest('[role="menu"], [role="dialog"]') ?? document.body;
+  host.append(textarea);
   try {
-    copied = document.execCommand("copy");
+    textarea.focus({ preventScroll: true });
+    textarea.select();
+    textarea.setSelectionRange(0, textarea.value.length);
+    return document.execCommand("copy");
   } catch {
-    copied = false;
+    return false;
+  } finally {
+    textarea.remove();
+    if (active instanceof HTMLElement) active.focus({ preventScroll: true });
+    if (selection && anchor && focus) selection.setBaseAndExtent(anchor, start, focus, end);
   }
-
-  textarea.remove();
-
-  if (selection) {
-    selection.removeAllRanges();
-    if (originalRange) {
-      selection.addRange(originalRange);
-    }
-  }
-
-  return copied;
 }
 
 export async function copyTextToClipboard(text: string): Promise<void> {

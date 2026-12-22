@@ -7,6 +7,7 @@ import { v4 as uuid } from "uuid";
 import { ContextManager } from "~/components/context-manager";
 import { SpecialistMemoryReviews } from "~/components/specialist-memory-reviews";
 import type { CompanionController } from "~/hooks/use-companion";
+import { usePanelDraft } from "~/hooks/use-panel-draft";
 import { SubagentToolCall } from "~/components/message/parts/tool-part";
 import { Button } from "~/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "~/components/ui/dialog";
@@ -17,10 +18,11 @@ import { Textarea } from "~/components/ui/textarea";
 import { failedStage, readWorkVersion, retryLabel, taskRows, useStopPress, type WorkController, type WorkDetail, type WorkTab, type WorkTask, type WorkVersion, type WorkReview, type Resolution } from "~/hooks/use-work";
 import { copyTextToClipboard } from "~/lib/clipboard";
 import { getAssistantDisplayName } from "~/lib/display";
+import { panelPosition, restorePanelPosition } from "~/lib/panel-position";
 import { cn } from "~/lib/utils";
 import { attemptRecords, readWorkContext, readWorkEntry, readWorkLog } from "~/lib/work-records";
 import { useSettingsStore } from "~/stores/settings";
-import api from "~/services/api";
+import api, { ApiError } from "~/services/api";
 
 type Chat = { id: string; title: string };
 type RecipientChat = Chat & { recipient: { assistantId: string; generation: number; revision: number } };
@@ -54,13 +56,31 @@ function TaskStatus({ task }: { task: WorkTask }) {
 
 export function WorkToggle({ work }: { work: WorkController }) {
   const { t } = useTranslation("page", { keyPrefix: "work" });
-  if (!work.allowed) return null;
+  if (!work.available) return null;
   return <Button type="button" variant="ghost" size="icon-sm" className="relative shrink-0"
     title={t("title")} aria-label={t("title")} aria-expanded={!!work.tab}
-    onClick={() => work.open(work.conversationId ? "current" : work.live.length ? "active" : "documents")}>
+    onClick={() => work.open(work.conversationId ? "current" : work.live.length || work.activeError || work.offline ? "active" : "documents")}>
     <ListTree className="size-4" />
-    {work.live.some(task => !task.deferred) && <span className="absolute top-0 right-0 size-2 rounded-full bg-primary" />}
+    {work.activeError || work.offline ? <span className="absolute top-0 right-0 text-xs text-destructive">!</span>
+      : work.live.some(task => !task.deferred) && <span className="absolute top-0 right-0 size-2 rounded-full bg-primary" />}
   </Button>;
+}
+
+function WorkProblem({ error, message, retry, dismiss }: {
+  error: unknown; message?: string; retry?: () => void; dismiss?: () => void;
+}) {
+  const { t } = useTranslation("page", { keyPrefix: "work" });
+  return <div className="space-y-1 break-words text-xs text-destructive">
+    <span role="alert">{message ?? t("readFailed")}</span>
+    {retry && <Button size="xs" variant="link" onClick={retry}>{t("retryRead")}</Button>}
+    {dismiss && <Button size="xs" variant="link" onClick={dismiss}>{t("dismiss")}</Button>}
+    {error instanceof Error && <details className="select-text text-muted-foreground">
+      <summary className="cursor-pointer">{t("reconnect.details")}</summary>
+      <p className="whitespace-pre-wrap [overflow-wrap:anywhere]">
+        {error instanceof ApiError ? [error.code, error.errorCode, error.message].filter(Boolean).join(" · ") : error.message}
+      </p>
+    </details>}
+  </div>;
 }
 
 function StopButton({ task, work }: { task: WorkTask; work: WorkController }) {
@@ -125,22 +145,55 @@ function TaskList({ work, chats }: PanelProps) {
   const rows = work.tab === "questions" ? work.here.filter(task => task.questionId)
     : work.tab === "recovery" ? work.recovery : work.tab === "active" ? work.live : work.tasks;
   const { label, name, t } = useLabels(rows);
-  const [role, setRole] = React.useState("");
+  const key = `work-list/${work.conversationId}/${work.tab}`;
+  const [role = "", setRole] = usePanelDraft<string>(key);
+  const [saved, savePosition] = usePanelDraft<ReturnType<typeof panelPosition>>(`${key}/${role}`);
+  const position = React.useRef(saved);
+  const list = React.useRef<HTMLDivElement>(null);
   const roles = new Map(rows.map(task => [task.role, label(task)]));
-  const visible = taskRows(rows.filter(task => !roles.has(role) || role === task.role));
+  const visible = taskRows(rows.filter(task => !role || role === task.role));
   const recovery = work.tab === "recovery";
-  return <div className="space-y-2">
+  React.useLayoutEffect(() => {
+    const body = list.current!;
+    const viewport = body.parentElement!;
+    position.current = saved;
+    if (!saved) viewport.scrollTop = 0;
+    const remember = () => {
+      if (body.querySelector("[data-panel-row]")) position.current = panelPosition(viewport);
+    };
+    const resize = new ResizeObserver(() => {
+      if (position.current) restorePanelPosition(viewport, position.current);
+    });
+    resize.observe(body);
+    viewport.addEventListener("scroll", remember);
+    return () => {
+      resize.disconnect();
+      viewport.removeEventListener("scroll", remember);
+      if (position.current !== saved) savePosition(position.current);
+    };
+  }, [saved, savePosition]);
+  React.useLayoutEffect(() => {
+    if (!visible.length) return;
+    const viewport = list.current!.parentElement!;
+    if (position.current) restorePanelPosition(viewport, position.current);
+    else position.current = panelPosition(viewport);
+  }, [rows, role, visible.length]);
+  return <div ref={list} className="space-y-2">
     {recovery && <p className="text-sm text-muted-foreground">{t("recoveryHint")}</p>}
-    {roles.size > 1 && <select aria-label={t("filter")} className={selectClass} value={roles.has(role) ? role : ""}
-      onChange={e => setRole(e.target.value)}>
+    {(roles.size > 1 || role) && <select aria-label={t("filter")} className={selectClass} value={role}
+      onChange={e => setRole(e.target.value || undefined)}>
       <option value="">{t("allRoles")}</option>
+      {role && !roles.has(role) && <option value={role}>{role}</option>}
       {Array.from(roles, ([key, value]) => <option key={key} value={key}>{value} · {key}</option>)}
     </select>}
     <div className="divide-y">
-      {visible.map(({ task, depth }) => <div key={task.id} className="flex min-w-0 items-center gap-2 py-2"
+      {visible.map(({ task, depth }) => <div key={task.id} data-panel-row={task.id} className="flex min-w-0 items-center gap-2 py-2"
         style={{ paddingInlineStart: Math.min(depth, 3) * 12 }}>
         <button type="button" className="min-w-0 flex-1 space-y-1 text-left hover:text-primary"
-          onClick={() => work.setSelected(task)}>
+          onClick={() => {
+            position.current = panelPosition(list.current!.parentElement!);
+            work.setSelected(task);
+          }}>
           <span className="flex items-center gap-2">
             <span className="flex-1 truncate text-sm font-medium">{label(task)}</span>
             <TaskStatus task={task} />
@@ -169,8 +222,9 @@ function TaskList({ work, chats }: PanelProps) {
           {t("actions.RESUME")}
         </label>}
       </div>)}
-      {!visible.length && <p className="py-4 text-sm text-muted-foreground" role="status">
-        {t(work.tab === "current" && work.loading ? "loading" : work.tab === "current" && work.error ? "readFailed" : "empty")}
+      {!visible.length && !(work.tab === "current" ? work.error : work.activeError || work.offline) &&
+        <p className="py-4 text-sm text-muted-foreground" role="status">
+        {t(work.tab === "current" && work.loading ? "loading" : role ? "emptyRole" : "empty")}
       </p>}
     </div>
     {recovery && <div className="sticky bottom-0 flex flex-wrap gap-2 bg-background py-2">
@@ -394,7 +448,7 @@ function ReplyForm({ work, task, data, possible }: {
       setDraft(current => current?.id === draft.id ? null : current);
     }
   }}>
-    {waiting.map(source => <Button type="button" key={source.id} variant="outline" size="sm" onClick={() => work.inspect(source)}>
+    {waiting.map(source => <Button type="button" key={source.id} variant="outline" size="sm" onClick={() => work.setSelected(source)}>
       {name(source.id)} · {t("answerNeeded")}
     </Button>)}
     {question && <div className="max-h-[28dvh] overflow-y-auto whitespace-pre-wrap text-sm">
@@ -516,7 +570,8 @@ function TaskDetail({ work, task, view }: {
             <DialogTitle>{t("joinFragment")}</DialogTitle>
             <DialogDescription>{t("joinPoint")}</DialogDescription>
           </DialogHeader>
-          {pieces.isError && <p role="alert">{t("readFailed")}</p>}
+          {pieces.isError && <WorkProblem error={pieces.error} retry={() => void pieces.refetch()} />}
+          {work.failure && <WorkProblem {...work.failure} dismiss={work.clearFailure} />}
           {pieces.data && <>
             <Textarea className="min-h-44" readOnly value={pieces.data[1].text} aria-label={t("joinFragment")}
               onSelect={event => setOffset(event.currentTarget.selectionStart)} />
@@ -552,7 +607,7 @@ function TaskDetail({ work, task, view }: {
       </div>
       {task.actions.includes("PAUSE") && <p className="text-xs text-muted-foreground">{t("safePause")}</p>}
     </div>}
-    {detail.isError && <p role="alert">{t("readFailed")}</p>}
+    {detail.isError && <WorkProblem error={detail.error} retry={() => void detail.refetch()} />}
     {detail.isPending && <p role="status">{t("loading")}</p>}
     {data && <details open={data.review ? undefined : true} className="space-y-3 text-xs select-text">
       <summary className="cursor-pointer font-medium">{t("communication")} · {t("timeline")}</summary>
@@ -637,14 +692,44 @@ function DocumentList({ work, view }: { work: WorkController; view: (id: string)
         </span>
         <span className="block text-xs text-muted-foreground">{date(version.createdAt)} · {version.bytes} B · {short(version.sha256)}</span>
       </button>)}
-      {(!query.data?.length || query.isError) && <p role="status" className="py-3 text-sm">
-        {t(query.isPending ? "loading" : query.isError ? "readFailed" : "empty")}
+      {query.isError ? <WorkProblem error={query.error} retry={() => void query.refetch()} />
+        : !query.data?.length && <p role="status" className="py-3 text-sm">
+        {t(query.isPending ? "loading" : "empty")}
       </p>}
     </div>
   </div>;
 }
 
-function VersionDialog({ id, work, view, redirect }: { work: WorkController; id: string; view: (id?: string) => void; redirect?: WorkTask }) {
+export interface RedirectAnchorState {
+  anchor: string;
+  missingAnchor: boolean;
+  canSubmit: boolean;
+}
+
+export function resolveRedirectAnchor({
+  redirect,
+  hasDestination,
+  pending,
+  pickedAnchor,
+  questions,
+}: {
+  redirect: boolean;
+  hasDestination: boolean;
+  pending: boolean;
+  pickedAnchor: string | undefined;
+  questions: Record<string, string> | undefined;
+}): RedirectAnchorState {
+  const firstQuestion = questions ? Object.keys(questions)[0] : undefined;
+  const anchor = pickedAnchor ?? firstQuestion ?? "";
+  const missingAnchor = redirect && !!anchor && !!questions && !Object.hasOwn(questions, anchor);
+  return {
+    anchor,
+    missingAnchor,
+    canSubmit: hasDestination && !pending && !missingAnchor,
+  };
+}
+
+export function VersionDialog({ id, work, view, redirect }: { work: WorkController; id: string; view: (id?: string) => void; redirect?: WorkTask }) {
   const { t } = useTranslation("page", { keyPrefix: "work" });
   const { t: common } = useTranslation("common");
   const chatLabel = (chat: Chat) => (chat.title.trim() || common("conversation_sidebar.unnamed_conversation")) + " · " + short(chat.id);
@@ -662,22 +747,39 @@ function VersionDialog({ id, work, view, redirect }: { work: WorkController; id:
   const [assistant, setAssistant] = React.useState(settings?.assistantId ?? "");
   const [filter, setFilter] = React.useState("");
   const [target, setTarget] = React.useState("");
+  const [pickedAnchor, setAnchor] = React.useState<string>();
+  const selectTarget = (key: string) => {
+    setTarget(key);
+    setAnchor(undefined);
+  };
   const targets = useQuery({
     queryKey: ["work-targets", assistant],
-    queryFn: ({ signal }) => api.get<RecipientChat[]>(`work/targets?assistantId=${assistant}`, { signal, cache: "no-store" }),
+    queryFn: ({ signal }) => api.get<RecipientChat[]>(`work/targets?assistantId=${assistant}`, { signal, cache: "no-store", retry: 0 }),
     enabled: forward && !!assistant,
     retry: false, gcTime: 0,
   });
   const choices = (targets.isSuccess ? targets.data : []).filter(item =>
     (item.title + item.id).toLowerCase().includes(filter.trim().toLowerCase()));
-  const destinationId = choices.find(item => recipientKey(item) === target)?.id;
+  const destination = choices.find(item => recipientKey(item) === target);
+  const destinationId = destination?.id;
   const anchors = useQuery({
     queryKey: ["work-questions", target], enabled: !!redirect && !!destinationId,
-    queryFn: ({ signal }) => api.get<Record<string, string>>(`work/targets/${destinationId}/questions`, { signal, cache: "no-store" }),
+    queryFn: ({ signal }) => api.get<Record<string, string>>(`work/targets/${destinationId}/questions`, { signal, cache: "no-store", retry: 0 }),
     retry: false, gcTime: 0,
   });
-  const [anchor, setAnchor] = React.useState("");
-  React.useEffect(() => { setAnchor(""); }, [target]);
+  const questions = Object.entries(anchors.data ?? {});
+  const firstQuestion = questions[0]?.[0];
+  const { anchor, missingAnchor, canSubmit } = resolveRedirectAnchor({
+    redirect: !!redirect,
+    hasDestination: !!destination,
+    pending: work.pending,
+    pickedAnchor,
+    questions: anchors.data,
+  });
+  React.useEffect(() => {
+    if (firstQuestion && pickedAnchor === undefined) setAnchor(firstQuestion);
+  }, [firstQuestion, pickedAnchor]);
+  const questionLabel = (id: string) => [anchors.data?.[id], short(id)].filter(Boolean).join(" · ");
   const [draft, setDraft] = React.useState<{ label: string; text: string; previousId?: string } | null>(
     id ? null : { label: "", text: "" });
   const save = () => {
@@ -691,24 +793,33 @@ function VersionDialog({ id, work, view, redirect }: { work: WorkController; id:
       view(saved.id);
     });
   };
-  const submission = React.useRef<{ target: string; companion: boolean; anchor: string; id: string } | null>(null);
+  const submission = React.useRef<{ target: string; companion: boolean; anchor: string; action: string; id: string } | null>(null);
   const send = (action: "reference" | "transfer", companion = false) => {
-    const destination = choices.find(chat => recipientKey(chat) === target);
-    if (!destination || !version || (!document && !redirect)) return;
-    if (action === "transfer" && !window.confirm(t("confirmSend", {
+    if (!canSubmit || !destination || !version || (!document && !redirect)) return;
+    const confirm = t("confirmSend", {
       label: chatLabel(destination), role: t(companion ? "companion" : "main"), version: version.version,
-    }))) return;
+    }) + (redirect ? "\n" + t("anchor") + " · " + (anchor ? questionLabel(anchor) : t("latestQuestion")) : "");
+    if (action === "transfer" && !window.confirm(confirm)) return;
     void work.execute(async () => {
-      if (submission.current?.target !== target || submission.current.companion !== companion || submission.current.anchor !== anchor) {
-        submission.current = { target, companion, anchor, id: uuid() };
+      if (submission.current?.target !== target || submission.current.companion !== companion ||
+        submission.current.anchor !== anchor || submission.current.action !== action) {
+        submission.current = { target, companion, anchor, action, id: uuid() };
       }
       const operationId = submission.current.id;
       const receiver = { conversationId: destination.id, recipient: destination.recipient, companion, operationId };
       if (redirect) {
-        await api.post(`work/tasks/${redirect.id}/control`, {
-          action: "RETRY", operationId, attempt: redirect.attempt, revision: redirect.revision, redirect: true,
-          destination: { ...receiver, ...(anchor ? { anchor } : {}) },
-        }, { retry: 0, timeout: false });
+        try {
+          await api.post(`work/tasks/${redirect.id}/control`, {
+            action: "RETRY", operationId, attempt: redirect.attempt, revision: redirect.revision, redirect: true,
+            destination: { ...receiver, ...(anchor ? { anchor } : {}) },
+          }, { retry: 0, timeout: false });
+        } catch (error) {
+          if (error instanceof ApiError && error.code === 409) {
+            void anchors.refetch();
+            void targets.refetch();
+          }
+          throw error;
+        }
         view();
       } else await api.post(`work/versions/${id}/${action}`, receiver, { retry: 0, timeout: false });
       submission.current = null;
@@ -718,7 +829,7 @@ function VersionDialog({ id, work, view, redirect }: { work: WorkController; id:
   return <Dialog open onOpenChange={open => {
     if (!open && !work.pending && (!draft || window.confirm(t("discard")))) view();
   }}>
-    <DialogContent className="flex h-[85dvh] min-w-0 flex-col gap-3 overflow-hidden sm:max-w-3xl">
+    <DialogContent className="flex h-[85dvh] min-w-0 flex-col gap-3 overflow-y-auto sm:max-w-3xl">
       <DialogHeader className="min-w-0 pr-6">
         <DialogTitle className="truncate">{draft ? t(draft.previousId ? "edit" : "newDocument")
           : version?.label || t("body")}</DialogTitle>
@@ -727,6 +838,8 @@ function VersionDialog({ id, work, view, redirect }: { work: WorkController; id:
             <br />SHA-256 · {version.sha256}</> : t(id ? query.isError ? "readFailed" : "loading" : "newHint")}
         </DialogDescription>
       </DialogHeader>
+      {work.failure && <WorkProblem {...work.failure} dismiss={work.clearFailure} />}
+      {query.isError && <Button size="sm" variant="outline" onClick={() => void query.refetch()}>{t("retryRead")}</Button>}
       {draft ? <>
         <Input aria-label={t("name")} placeholder={t("name")} value={draft.label}
           onChange={e => setDraft({ ...draft, label: e.target.value })} disabled={work.pending} />
@@ -759,29 +872,50 @@ function VersionDialog({ id, work, view, redirect }: { work: WorkController; id:
           <div className="mt-2 flex flex-wrap items-center gap-1.5">
             {assistants.length > 1 && <select className={cn(selectClass, "flex-1 basis-40")} value={assistant}
               aria-label={t("assistant")} onChange={event => {
-                setAssistant(event.target.value); setTarget(""); setFilter("");
+                setAssistant(event.target.value); selectTarget(""); setFilter("");
               }}>
               {assistants.map(owner => <option key={owner.id} value={owner.id}>
                 {getAssistantDisplayName(owner)}{!owner.name?.trim() && " · " + short(owner.id)}
               </option>)}
             </select>}
             <Input className="h-8 min-w-0 flex-1 basis-40" aria-label={t("search")} placeholder={t("search")}
-              value={filter} onChange={event => { setFilter(event.target.value); setTarget(""); }} />
-            {targets.isError && <p role="alert">{t("readFailed")}</p>}
-            <select className={cn(selectClass, "flex-1 basis-48")} value={target}
-              aria-label={t("target")} onChange={e => setTarget(e.target.value)}>
+              value={filter} onChange={event => { setFilter(event.target.value); selectTarget(""); }} />
+            {(targets.isError || targets.isPaused) && <WorkProblem error={targets.error} retry={() => void targets.refetch()} />}
+            {target && !destination && targets.isSuccess && <p role="alert" className="text-xs text-destructive">{t("targetChanged")}</p>}
+            <select className={cn(selectClass, "flex-1 basis-48")} value={destination ? target : ""}
+              aria-label={t("target")} onChange={e => selectTarget(e.target.value)}>
               <option value="">{t("target")}</option>
               {choices.map(chat => <option key={chat.id} value={recipientKey(chat)}>{chatLabel(chat)}</option>)}
             </select>
-            {redirect && anchors.data && Object.keys(anchors.data).length > 1 &&
-              <select className={cn(selectClass, "w-full")} aria-label={t("anchor")}
-                value={anchor || Object.keys(anchors.data)[0]} onChange={event => setAnchor(event.target.value)}>
-                {Object.entries(anchors.data).map(([id, text]) =>
-                  <option key={id} value={id}>{t("anchor")} · {text || short(id)}</option>)}
-              </select>}
-            {!redirect && <Button size="sm" variant="outline" disabled={!target || work.pending} onClick={() => send("reference")}>{t("reference")}</Button>}
-            <Button size="sm" disabled={!target || work.pending} onClick={() => send("transfer")}><ArrowUpRight />{t("main")}</Button>
-            <Button size="sm" disabled={!target || work.pending} onClick={() => send("transfer", true)}>{t("companion")}</Button>
+            {redirect && destination && <>
+              <div className="flex w-full items-center gap-1">
+                <select className={cn(selectClass, "flex-1")} aria-label={t("anchor")}
+                  aria-invalid={missingAnchor || undefined}
+                  value={anchor} onChange={event => setAnchor(event.target.value)}>
+                  <option value="">{t("latestQuestion")}</option>
+                  {missingAnchor && <option value={anchor} disabled>{t("missingQuestion")} · {short(anchor)}</option>}
+                  {questions.map(([id]) => <option key={id} value={id}>{t("anchor")} · {questionLabel(id)}</option>)}
+                </select>
+                <Button size="icon-sm" variant="ghost" aria-label={t("refreshQuestions")} onClick={() => void anchors.refetch()}>
+                  <RefreshCw className="size-3.5" />
+                </Button>
+              </div>
+              {anchors.isFetching && <p className="w-full text-xs" role="status">{t("loadingQuestions")}</p>}
+              {(anchors.isError || anchors.isPaused) && <WorkProblem message={t("questionsFailed")}
+                error={anchors.error} retry={() => void anchors.refetch()} />}
+              {missingAnchor && <div className="flex w-full flex-wrap items-center gap-x-2 gap-y-1 text-xs text-destructive">
+                <span role="alert">{t("missingQuestion")}</span>
+                <Button type="button" size="xs" variant="link" className="h-auto px-0" onClick={() => setAnchor("")}>
+                  {t("useLatestQuestion")}
+                </Button>
+                <Button type="button" size="xs" variant="link" className="h-auto px-0" onClick={() => void anchors.refetch()}>
+                  {t("retryRead")}
+                </Button>
+              </div>}
+            </>}
+            {!redirect && <Button size="sm" variant="outline" disabled={!canSubmit} onClick={() => send("reference")}>{t("reference")}</Button>}
+            <Button size="sm" disabled={!canSubmit} onClick={() => send("transfer")}><ArrowUpRight />{t("main")}</Button>
+            <Button size="sm" disabled={!canSubmit} onClick={() => send("transfer", true)}>{t("companion")}</Button>
           </div>
         </details>}
       </> : null}
@@ -807,7 +941,7 @@ export function WorkPanel({ work, chats, companion }: PanelProps) {
       visual.removeEventListener("scroll", resize);
     };
   }, [work.tab]);
-  if (!work.allowed) return null;
+  if (!work.available) return null;
   const tabs: WorkTab[] = work.conversationId ? ["current", "active", "documents"] : ["active", "documents"];
   if (work.recovery.length || work.tab === "recovery") tabs.push("recovery");
   if (work.here.some(task => task.questionId) || work.tab === "questions") tabs.push("questions");
@@ -830,13 +964,19 @@ export function WorkPanel({ work, chats, companion }: PanelProps) {
               onClick={() => work.open(tab)}>{t(`tabs.${tab}`)}{tab === "recovery" ? ` (${work.recovery.length})` : ""}</Button>)}
           </div>}
         </SheetHeader>
-        <div key={work.selected?.id ?? work.tab} className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 pb-6">
+        <div className="max-h-[28dvh] shrink-0 overflow-y-auto px-4">
+          {(work.activeError || work.offline) && <WorkProblem message={t("tasksFailed")} error={work.activeError} retry={work.refresh} />}
+          {work.error && (work.tab === "current" || !!work.selected) &&
+            <WorkProblem error={work.error} retry={work.refresh} />}
+          {work.failure && <WorkProblem {...work.failure} dismiss={work.clearFailure} />}
+        </div>
+        <div key={work.selected?.id ?? `${work.conversationId}/${work.tab}`} className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 pb-6">
           {work.selected ? (work.focused
             ? <>
               {companion?.id === work.focused.conversationId && <SpecialistMemoryReviews c={companion} taskId={work.focused.id} />}
               <TaskDetail task={work.focused} work={work} view={view} />
             </>
-            : <p role="status">{t(work.loading ? "loading" : "readFailed")}</p>)
+            : !work.error && <p role="status">{t(work.loading ? "loading" : "readFailed")}</p>)
             : work.tab === "documents" ? <DocumentList work={work} view={view} />
               : <TaskList work={work} chats={chats} />}
         </div>
@@ -849,6 +989,7 @@ export function WorkPanel({ work, chats, companion }: PanelProps) {
           <DialogTitle>{t("treeTitle", { count: affected.length })}</DialogTitle>
           <DialogDescription>{label(tree[0])} · {short(tree[0].id)}<br />{t("treeHint")}</DialogDescription>
         </DialogHeader>
+        {work.failure && <WorkProblem {...work.failure} dismiss={work.clearFailure} />}
         <ul className="space-y-2 text-sm">
           {affected.map(task => <li key={task.id} className="flex items-center justify-between gap-2">
             <span className="min-w-0 break-words">{label(task)} · {short(task.id)}</span><TaskStatus task={task} />
