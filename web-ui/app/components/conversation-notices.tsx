@@ -178,7 +178,7 @@ export function ConversationNotices({
         </Notice>
       ) : null}
 
-      {!running && !awaitingReview && compressSuggestion && !isCliSession ? (
+      {!running && !awaitingReview && compressSuggestion ? (
         <Notice
           tone="warning"
           icon={<Gauge className="size-4" />}
@@ -210,9 +210,9 @@ export function ConversationNotices({
           icon={<AlertTriangle className="size-4" />}
           actions={
             <>
-              {!isCliSession && <Button type="button" size="sm" variant="ghost" onClick={onOpenCompress}>
+              <Button type="button" size="sm" variant="ghost" onClick={onOpenCompress}>
                 {t("conversations.compress.retry")}
-              </Button>}
+              </Button>
               <Button
                 type="button"
                 size="icon-sm"
@@ -235,7 +235,7 @@ export function ConversationNotices({
         </Notice>
       ) : null}
 
-      {!running && !isCliSession && sizeInfo.showWarning && !sizeWarningDismissed ? (
+      {!running && sizeInfo.showWarning && !sizeWarningDismissed ? (
         <Notice
           tone="warning"
           icon={<AlertTriangle className="size-4" />}

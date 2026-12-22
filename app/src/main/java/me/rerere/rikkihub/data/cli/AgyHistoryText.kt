@@ -89,17 +89,20 @@ internal object AgyHistoryText {
     }
 
     private fun replaceBody(message: AgyProto, entry: AgyHistoryRewriter.Entry): ByteArray {
-        val saved = requireNotNull(message.text(2))
         val parts = message.messages(3)
         val text = bodyParts(parts, entry)
+        if (entry.before.isEmpty()) {
+            return insertCaption(message, parts, text, entry)
+        }
+        val saved = requireNotNull(message.text(2))
         if (text.all { it == null }) {
             require(saved == entry.before)
             return message.rewrite(2 to listOf(entry.after.encodeToByteArray(throwOnInvalidSequence = true)))
         }
         val start = locate(text.filterNotNull(), entry.before)
         val end = start + entry.before.length
-        // Switching back to a version with text on both sides of a file restores
-        // those spans in the original part slots, including any emptied by an edit.
+        // Direct multi-fragment edits and switching back to a version with text on both sides
+        // of an attachment both map fragments onto the user's text slots in order.
         var position = 0
         val first = if (entry.textParts.size < 2) null else text.indices.firstOrNull { index ->
             val part = text[index] ?: return@firstOrNull false
@@ -108,7 +111,19 @@ internal object AgyHistoryText {
             match
         }
         val slots = if (first != null) {
-            (first..text.lastIndex).filter { it == first || text[it] == "" }.take(entry.textParts.size)
+            buildList {
+                var pos = start
+                for (index in first..text.lastIndex) {
+                    val part = text[index] ?: continue
+                    if (pos < end) {
+                        add(index)
+                        pos += part.length
+                    } else if (part.isEmpty()) {
+                        add(index)
+                    }
+                    if (size == entry.textParts.size) break
+                }
+            }
         } else emptyList()
         val restore = if (slots.size == entry.textParts.size &&
             slots.joinToString("") { text[it].orEmpty() } == entry.before
@@ -143,5 +158,63 @@ internal object AgyHistoryText {
         }
         rendered.append(saved, cursor, saved.length)
         return message.rewrite(2 to listOf(rendered.toString().encodeToByteArray()), 3 to updated)
+    }
+
+    /** Insert caption text into a 0-text attachment-only USER_INPUT while keeping media and unknown fields intact. */
+    private fun insertCaption(
+        message: AgyProto,
+        parts: List<AgyProto>,
+        text: List<String?>,
+        entry: AgyHistoryRewriter.Entry,
+    ): ByteArray {
+        val saved = message.text(2).orEmpty()
+        val fragments = entry.textParts.takeIf { it.isNotEmpty() } ?: listOf(entry.after)
+        if (text.all { it == null }) {
+            if (parts.isEmpty()) {
+                val rendered = if (saved.isEmpty()) entry.after else entry.after + saved
+                var out = message.setBytes(2, rendered.encodeToByteArray(throwOnInvalidSequence = true))
+                for (fragment in fragments) {
+                    out = AgyProto(out).append(3, AgyProto.textField(1, fragment))
+                }
+                return out
+            }
+            val head = fragments.first()
+            val tail = fragments.drop(1)
+            val rendered = head + saved + tail.joinToString("")
+            var out = AgyProto.lengthDelimited(3, AgyProto.textField(1, head)) +
+                message.setBytes(2, rendered.encodeToByteArray(throwOnInvalidSequence = true))
+            for (fragment in tail) {
+                out += AgyProto.lengthDelimited(3, AgyProto.textField(1, fragment))
+            }
+            return out
+        }
+        val emptySlots = text.indices.filter { text[it] == "" }
+        if (emptySlots.isNotEmpty() && text.filterNotNull().all { it.isEmpty() }) {
+            val fill = if (fragments.size >= 2 && emptySlots.size >= fragments.size) {
+                emptySlots.take(fragments.size).zip(fragments).toMap()
+            } else mapOf(emptySlots.first() to entry.after)
+            var cursor = 0
+            val rendered = StringBuilder()
+            val updated = parts.mapIndexed { index, part ->
+                val value = text[index] ?: return@mapIndexed part.rewrite()
+                val at = if (index == parts.lastIndex) saved.length else saved.indexOf(value, cursor)
+                require(at >= cursor)
+                rendered.append(saved, cursor, at)
+                cursor = at
+                val next = fill[index]
+                if (next == null) part.rewrite() else {
+                    rendered.append(next)
+                    part.rewrite(1 to listOf(next.encodeToByteArray(throwOnInvalidSequence = true)))
+                }
+            }
+            rendered.append(saved, cursor, saved.length)
+            return message.rewrite(2 to listOf(rendered.toString().encodeToByteArray()), 3 to updated)
+        }
+        // Existing non-empty parts are host-prepended context (e.g. <earlier_conversation>). Append user text after them.
+        var out = message.setBytes(2, (saved + entry.after).encodeToByteArray(throwOnInvalidSequence = true))
+        for (fragment in fragments) {
+            out = AgyProto(out).append(3, AgyProto.textField(1, fragment))
+        }
+        return out
     }
 }

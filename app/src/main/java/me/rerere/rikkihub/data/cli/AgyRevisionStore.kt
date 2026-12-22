@@ -43,11 +43,22 @@ internal class AgyRevisionStore(private val privateDir: File) {
     fun window(id: Uuid, cli: ConversationCliSession): AgyWindow? = resolve(id, cli).second
 
     /** Use the same committed user steps as the editor, including entries still in the WAL. */
-    fun userTurns(sourceLinux: File, sid: String, window: AgyWindow? = null): Int {
-        val data = AgyProfileStore.cliDataDir(sourceLinux.canonicalFile)
-        val steps = AgyHistoryRewriter.mixedReplay(data, sid)
-        val appended = steps.asSequence().drop(window?.sealedSteps ?: 0).count { it.explicitUser }
-        return (window?.count ?: 0) / 2 + appended
+    fun userTurns(
+        sourceLinux: File,
+        sid: String,
+        window: AgyWindow? = null,
+        allowTrailingAppends: Boolean = false,
+    ): Int {
+        val root = sourceLinux.canonicalFile
+        val data = AgyProfileStore.cliDataDir(root)
+        val steps = AgyHistoryRewriter.mixedReplay(data, sid, allowTrailingAppends = allowTrailingAppends)
+        if (window == null) return steps.count { it.explicitUser }
+        val appended = steps.asSequence().drop(window.sealedSteps).count { it.explicitUser }
+        val fullDir = root.parentFile?.let { File(it, "full") }
+        val prefixTurns = if (fullDir != null && fullDir.isDirectory && !Files.isSymbolicLink(fullDir.toPath())) {
+            AgyHistoryRewriter.mixedReplay(fullDir, sid).count { it.explicitUser }
+        } else window.count / 2
+        return prefixTurns + appended
     }
 
     /** Read the proof sealed during preparation. Never mint a new baseline from a later file. */
@@ -64,12 +75,27 @@ internal class AgyRevisionStore(private val privateDir: File) {
         verified(linux, sid, proof, prefix = false).text
 
     /** Only the sealed prefix is proven. Appended steps never become evidence for an older turn. */
-    fun verifyReplayPrefix(linux: File, sid: String, proof: String): List<Pair<Boolean, String>> =
-        verified(linux, sid, proof, prefix = true).text
+    fun verifyReplayPrefix(
+        linux: File,
+        sid: String,
+        proof: String,
+        allowTrailingAppends: Boolean = false,
+    ): List<Pair<Boolean, String>> =
+        verified(linux, sid, proof, prefix = true, allowTrailingAppends = allowTrailingAppends).text
 
-    fun verified(linux: File, sid: String, proof: String, prefix: Boolean): Replay {
+    fun verified(
+        linux: File,
+        sid: String,
+        proof: String,
+        prefix: Boolean,
+        allowTrailingAppends: Boolean = false,
+    ): Replay {
         val binding = replayBinding(linux, sid)
-        val steps = AgyHistoryRewriter.mixedReplay(AgyProfileStore.cliDataDir(linux), sid)
+        val steps = AgyHistoryRewriter.mixedReplay(
+            AgyProfileStore.cliDataDir(linux),
+            sid,
+            allowTrailingAppends = allowTrailingAppends,
+        )
         return binding.verify(proof, steps, prefix)
     }
 
@@ -77,26 +103,77 @@ internal class AgyRevisionStore(private val privateDir: File) {
     fun stoppedTurn(
         linux: File,
         sid: String,
-        proof: String,
+        proof: String?,
         cursor: AgyProfileStore.Companion.TranscriptCursor,
         prompt: String,
         displayedAnswer: String,
+        expectedMedia: List<String> = emptyList(),
     ): Boolean {
         val data = AgyProfileStore.cliDataDir(linux)
         if (cursor.sessionId != sid) return false
         val delta = AgyProfileStore.transcriptSince(data, cursor) ?: return false
         val steps = AgyHistoryRewriter.mixedReplay(data, sid)
         val start = cursor.step + 1
-        if (steps.size != start + delta.steps.size || start < ReplayBinding.physical(proof)) return false
-        replayBinding(linux, sid).verify(proof, steps.take(start), prefix = true)
+        if (steps.size != start + delta.steps.size) return false
+        if (proof != null) {
+            if (start < ReplayBinding.physical(proof)) return false
+            replayBinding(linux, sid).verify(proof, steps.take(start), prefix = true)
+        }
         val turn = steps.drop(start)
         val question = turn.singleOrNull { it.explicitUser } ?: return false
-        if (question.payload.message(19)?.text(2) != prompt) return false
-        val response = turn.lastOrNull { it.kind == 15 }
-        if (response == null) return displayedAnswer.isEmpty()
+        val body = question.payload.message(19) ?: return false
+        val rendered = body.text(2).orEmpty()
+        val bodyText = body.messages(3).joinToString("") { it.text(1).orEmpty() }
+        val strippedPrompt = prompt.replace("\u200B", "").replace("\u2060", "")
+        val textMatches = rendered == prompt || bodyText == prompt ||
+            (strippedPrompt != prompt && (rendered == strippedPrompt || bodyText == strippedPrompt)) ||
+            (prompt.isEmpty() && expectedMedia.isNotEmpty() && rendered.isEmpty() && bodyText.isEmpty())
+        if (!textMatches) return false
+        val media = body.messages(9)
+        if (media.size != expectedMedia.size) return false
+        val brainDir = File(data, "brain/$sid")
+        for ((i, item) in media.withIndex()) {
+            val expectedDigest = expectedMedia[i]
+            if (expectedDigest.isEmpty()) continue
+            val rawPath = item.text(5)
+            val candidate = resolveSessionMediaFile(data, brainDir, rawPath)
+            if (candidate != null) {
+                val actual = runCatching { candidate.readBytes().toByteString().sha256().hex() }.getOrNull()
+                if (actual != null && actual != expectedDigest) return false
+            }
+        }
+        val response = turn.lastOrNull { it.kind == 15 && !it.payload.message(20)?.text(1).isNullOrEmpty() }
+            ?: return displayedAnswer.isEmpty()
         val text = response.payload.message(20)?.text(1).orEmpty()
-        return response.row.str("status") == "ERROR" &&
-            (displayedAnswer == text || displayedAnswer == "\n\n$text")
+        val normalizedDisplayed = displayedAnswer.removePrefix("\n\n")
+        return displayedAnswer == text || displayedAnswer == "\n\n$text" ||
+            text.startsWith(normalizedDisplayed) || normalizedDisplayed.startsWith(text)
+    }
+
+    private fun resolveSessionMediaFile(data: File, brainDir: File, rawPath: String?): File? {
+        if (rawPath.isNullOrBlank()) return null
+        val brainRoot = runCatching { brainDir.canonicalFile }.getOrNull() ?: return null
+        val dataRoot = runCatching { data.canonicalFile }.getOrNull() ?: return null
+        val marker = "/brain/"
+        val relativeToBrain = rawPath.indexOf(marker).takeIf { it >= 0 }?.let { idx ->
+            rawPath.substring(idx + 1)
+        }
+        if (relativeToBrain != null) {
+            val direct = runCatching {
+                val f = File(dataRoot, relativeToBrain).canonicalFile
+                if (f.path.startsWith(dataRoot.path + File.separator) && Files.isRegularFile(f.toPath(), LinkOption.NOFOLLOW_LINKS)) f else null
+            }.getOrNull()
+            if (direct != null) return direct
+        }
+        val name = rawPath.substringAfterLast('/')
+        if (name.isNotBlank() && name != "." && name != "..") {
+            val uploaded = runCatching {
+                val f = File(brainRoot, ".user_uploaded/$name").canonicalFile
+                if (f.path.startsWith(brainRoot.path + File.separator) && Files.isRegularFile(f.toPath(), LinkOption.NOFOLLOW_LINKS)) f else null
+            }.getOrNull()
+            if (uploaded != null) return uploaded
+        }
+        return null
     }
 
     /** The cursor was captured immediately before the write, after the active history was verified. */
@@ -316,7 +393,7 @@ internal class AgyRevisionStore(private val privateDir: File) {
     ): String? = synchronized(lock(id)) {
         if (cli.agentId != CliAgent.AGY || !cli.needsHistorySeed ||
             !cli.agyRevisionPending || cli.hostKey.isNullOrBlank() ||
-            cli.agyRevision == null || selected.size < 3 || selected.size % 2 != 1
+            cli.agyRevision == null || selected.size < 2 || selected.last().assistant
         ) return@synchronized null
         val sid = cli.acpSessionId ?: return@synchronized null
         val proof = cli.agyRevisionProof ?: return@synchronized null
@@ -326,25 +403,11 @@ internal class AgyRevisionStore(private val privateDir: File) {
             val linux = linux(id, cli)
             val marker = checked(revision(linux, sid), "replay.sha256")
             require(regular(marker).st_size == proof.length.toLong() && marker.readText() == proof)
-            selected.forEachIndexed { index, entry ->
-                require(entry.assistant == (index % 2 == 1) && entry.before == entry.after)
-            }
+            selected.forEach { entry -> require(entry.before == entry.after) }
             val steps = receiptSteps(AgyProfileStore.cliDataDir(linux), sid)
             replayBinding(linux, sid).verify(proof, steps, prefix = true)
             val prior = steps.take(ReplayBinding.physical(proof))
-            val users = prior.filter { it.explicitUser }
-            require(users.size * 2 == size)
-            for ((turn, user) in users.withIndex()) {
-                val question = selected[turn * 2]
-                if (question.before.isNotEmpty()) AgyHistoryText.replay(user.payload, false, question)
-                val end = users.getOrNull(turn + 1)?.index ?: Int.MAX_VALUE
-                val actual = prior.lastOrNull { it.index in (user.index + 1) until end && it.kind == 15 }
-                    ?.payload?.message(20)?.text(1).orEmpty()
-                val expected = selected[turn * 2 + 1]
-                require(expected.before == actual || expected.before == "\n\n$actual" ||
-                    expected.before.isEmpty() && (expected.interrupted || expected.mixed) ||
-                    actual.isEmpty() && prior.any { it.index in (user.index + 1) until end && it.kind == 17 })
-            }
+            AgyMixedHistory.verifyTurns(prior, selected.dropLast(1))
             val answer = receipt(steps.drop(ReplayBinding.physical(proof)))
             require(answer.first() == (false to selected.last().before))
             answer.last().second.takeIf { UIMessage.assistant(it).agyNotificationPreview() != null }
@@ -541,6 +604,249 @@ internal class AgyRevisionStore(private val privateDir: File) {
         return prepare(id, cli, linux(id, cli), entries, start, false)
     }
 
+    /** Copy an existing AGY native prefix into an isolated revision for a forked conversation. */
+    fun prepareFork(
+        sourceId: Uuid,
+        targetId: Uuid,
+        sourceCli: ConversationCliSession,
+        targetCli: ConversationCliSession,
+        sourceLinux: File,
+        entries: List<AgyHistoryRewriter.Entry>,
+        keepTurns: Int,
+        allowTrailingAppends: Boolean = false,
+    ): String = synchronized(lock(targetId)) {
+        require(sourceId != targetId && keepTurns > 0)
+        val sid = requireNotNull(sourceCli.acpSessionId)
+        require(targetCli.acpSessionId == sid)
+        val key = Uuid.random().toString()
+        ownership(targetId, key, targetCli)
+        val origin = sourceLinux.canonicalFile
+        require(origin.isDirectory && !Files.isSymbolicLink(sourceLinux.toPath()))
+        val archive = checked(privateDir.canonicalFile, "agy-revisions")
+        val previous = sourceCli.agyRevision?.let { resolve(sourceId, sourceCli) }
+        fun verifySource() {
+            require(sourceLinux.canonicalFile == origin)
+            if (sourceCli.agyRevision == null) require(!origin.startsWith(archive))
+            else {
+                val (dir, window) = resolve(sourceId, sourceCli)
+                require(origin == checked(dir, "linux") && window?.encode() == previous?.second?.encode())
+            }
+        }
+        verifySource()
+        val from = AgyProfileStore.cliDataDir(origin)
+        if (!from.isDirectory || from.canonicalFile != from) {
+            throw MissingNativeSessionException("Source AGY data directory absent for $sid")
+        }
+        if (absent(checked(from, "conversations/$sid.db"))) {
+            throw MissingNativeSessionException("Source AGY conversation DB absent for $sid")
+        }
+        createDirectory(archive)
+        val parent = parent(targetId)
+        createDirectory(parent)
+        val staging = checked(parent, ".pending-$key")
+        val destination = root(targetId, key)
+        require(staging.mkdir())
+        var moved = false
+        try {
+            val target = AgyProfileStore.cliDataDir(File(staging, "linux"))
+            val snapshot = Snapshot(from, sid, allowTrailingAppends = allowTrailingAppends)
+            val archived = previous?.second?.let { prior ->
+                val original = Snapshot(checked(previous.first, "full"), sid)
+                original.copy(target)
+                val fullHash = if (prior.legacy) original.legacyDigest()
+                    else AgyWindow.hash(AgyHistoryRewriter.mixedReplay(target, sid), legacy = false)
+                require(fullHash == prior.fullHash)
+                val tail = File(staging, "active")
+                snapshot.copy(tail)
+                prior.merge(target, tail, sid, entries)
+                require(WorkspaceSafeDelete.deleteTreeNoFollow(tail))
+                original
+            }
+            if (archived == null) snapshot.copy(target)
+            AgyHistoryRewriter.rewrite(target, sid, entries, keepTurns = keepTurns)
+            val binding = ReplayBinding(targetId, key, sid)
+            val steps = AgyHistoryRewriter.mixedReplay(target, sid)
+            val targetBrain = File(target, "brain/$sid")
+            for (userStep in steps.filter { it.explicitUser }) {
+                for (mediaItem in userStep.payload.message(19)?.messages(9).orEmpty()) {
+                    val rawPath = mediaItem.text(5)
+                    if (!rawPath.isNullOrBlank()) {
+                        requireNotNull(resolveSessionMediaFile(target, targetBrain, rawPath)) {
+                            "Forked turn media unreadable: $rawPath"
+                        }
+                    }
+                }
+            }
+            val turns = AgyMixedHistory.assignTurns(entries)
+            val survivingCount = entries.indices.count { turns[it] < keepTurns && !entries[it].deleted }
+            val proof = binding.mixedProof(survivingCount, steps)
+            FileOutputStream(File(staging, "replay.sha256")).use {
+                it.write(proof.encodeToByteArray())
+                it.fd.sync()
+            }
+            for (relative in listOf("cache", "annotations", "brain/$sid/.system_generated/messages")) {
+                val directory = File(target, relative)
+                if (!directory.isDirectory) require(directory.mkdirs())
+            }
+            FileOutputStream(File(staging, "owner")).use {
+                it.write(ownerText(targetId, key, targetCli, null).encodeToByteArray())
+                it.fd.sync()
+            }
+            staging.walkBottomUp().filter(File::isDirectory).forEach(::syncDirectory)
+            verifySource()
+            archived?.verify()
+            snapshot.verify()
+            require(destination.canonicalFile == destination && !Files.exists(destination.toPath(), LinkOption.NOFOLLOW_LINKS))
+            Files.move(staging.toPath(), destination.toPath(), StandardCopyOption.ATOMIC_MOVE)
+            moved = true
+            syncDirectory(parent)
+            key
+        } catch (failure: Throwable) {
+            cleanup(if (moved) destination else staging, failure)
+            throw failure
+        }
+    }
+
+    /**
+     * Verify a freshly forked native session against the sealed source prefix and atomically stage
+     * it under a new revision key so the previous revision stays intact until Room commits.
+     */
+    fun adoptForkedSession(
+        id: Uuid,
+        oldCli: ConversationCliSession,
+        newCli: ConversationCliSession,
+    ): Pair<String, String> = synchronized(lock(id)) {
+        val oldKey = requireNotNull(oldCli.agyRevision)
+        val (oldDir, window) = resolve(id, oldCli)
+        require(window == null)
+        val newSid = requireNotNull(newCli.acpSessionId)
+        val oldSid = requireNotNull(oldCli.acpSessionId)
+        require(newSid != oldSid && Uuid.parse(newSid).toString() == newSid)
+        val oldLinux = checked(oldDir, "linux")
+        val oldData = AgyProfileStore.cliDataDir(oldLinux)
+        val oldProof = requireNotNull(oldCli.agyRevisionProof)
+        val oldSteps = AgyHistoryRewriter.mixedReplay(oldData, oldSid)
+        replayBinding(oldLinux, oldSid).verify(oldProof, oldSteps, prefix = false)
+        val newSteps = AgyHistoryRewriter.mixedReplay(oldData, newSid)
+        val extraCopiedAssets = verifyForkedPrefix(oldData, oldSid, oldSteps, newSid, newSteps)
+
+        val newKey = Uuid.random().toString()
+        val stagedCli = newCli.copy(agyRevision = newKey, agyForkFromSid = null)
+        ownership(id, newKey, stagedCli)
+        val parent = parent(id)
+        createDirectory(parent)
+        val staging = checked(parent, ".pending-$newKey")
+        val destination = root(id, newKey)
+        require(staging.mkdir())
+        var moved = false
+        try {
+            val target = AgyProfileStore.cliDataDir(File(staging, "linux"))
+            val snapshot = Snapshot(oldData, newSid)
+            snapshot.copy(target)
+            for (relative in extraCopiedAssets) {
+                val src = checked(oldData, relative)
+                val dst = File(target, relative)
+                if (!dst.exists()) copyFile(src, dst)
+            }
+            val verifiedSteps = AgyHistoryRewriter.mixedReplay(target, newSid)
+            verifyForkedPrefix(target, oldSid, oldSteps, newSid, verifiedSteps, sourceData = oldData)
+            val survivingCount = ReplayBinding.size(oldProof)
+            val proof = ReplayBinding(id, newKey, newSid).mixedProof(survivingCount, verifiedSteps)
+            FileOutputStream(File(staging, "replay.sha256")).use {
+                it.write(proof.encodeToByteArray())
+                it.fd.sync()
+            }
+            for (relative in listOf("cache", "annotations", "brain/$newSid/.system_generated/messages")) {
+                val directory = File(target, relative)
+                if (!directory.isDirectory) require(directory.mkdirs())
+            }
+            FileOutputStream(File(staging, "owner")).use {
+                it.write(ownerText(id, newKey, stagedCli, null).encodeToByteArray())
+                it.fd.sync()
+            }
+            staging.walkBottomUp().filter(File::isDirectory).forEach(::syncDirectory)
+            snapshot.verify()
+            require(destination.canonicalFile == destination && !Files.exists(destination.toPath(), LinkOption.NOFOLLOW_LINKS))
+            Files.move(staging.toPath(), destination.toPath(), StandardCopyOption.ATOMIC_MOVE)
+            moved = true
+            syncDirectory(parent)
+            newKey to proof
+        } catch (failure: Throwable) {
+            cleanup(if (moved) destination else staging, failure)
+            throw failure
+        }
+    }
+
+    /**
+     * Confirm that a forked native session preserves the exact selected prefix: roles, order,
+     * start/end boundaries, target versions, tool calls/results, and readable uploaded media digests.
+     * Returns any extra relative asset paths under [sourceData] referenced by [newSteps].
+     */
+    private fun verifyForkedPrefix(
+        data: File,
+        oldSid: String,
+        oldSteps: List<AgyHistoryRewriter.Step>,
+        newSid: String,
+        newSteps: List<AgyHistoryRewriter.Step>,
+        sourceData: File = data,
+    ): Set<String> {
+        val oldReplay = Replay.mixed(oldSteps)
+        val newReplay = Replay.mixed(newSteps)
+        require(oldReplay.text == newReplay.text) {
+            "Forked session replay text mismatch: expected ${oldReplay.text.size} entries, got ${newReplay.text.size}"
+        }
+        val oldUsers = oldSteps.filter { it.explicitUser }
+        val newUsers = newSteps.filter { it.explicitUser }
+        require(oldUsers.size == newUsers.size) {
+            "Forked session user turn count mismatch: expected ${oldUsers.size}, got ${newUsers.size}"
+        }
+        fun toolSignature(steps: List<AgyHistoryRewriter.Step>): List<String> = buildList {
+            for (step in steps) {
+                if (step.kind == 15) {
+                    for (call in step.payload.message(20)?.messages(7).orEmpty()) {
+                        add("call:${call.text(1).orEmpty()}:${call.text(2).orEmpty()}")
+                    }
+                } else if (step.kind == 132) {
+                    val callId = step.payload.message(5)?.message(4)?.text(1).orEmpty()
+                    val status = step.row.str("status").orEmpty()
+                    val output = step.payload.message(140)?.message(2)?.text(1)
+                        ?: step.row.str("error") ?: step.row.str("content").orEmpty()
+                    add("result:$callId:$status:${CliPrompts.hash(output)}")
+                }
+            }
+        }
+        require(toolSignature(oldSteps) == toolSignature(newSteps)) {
+            "Forked session tool call/result sequence mismatch"
+        }
+        val extraAssets = linkedSetOf<String>()
+        val oldBrain = File(sourceData, "brain/$oldSid")
+        val newBrain = File(data, "brain/$newSid")
+        val dataRoot = data.canonicalFile
+        for (i in oldUsers.indices) {
+            val oldMedia = oldUsers[i].payload.message(19)?.messages(9).orEmpty()
+            val newMedia = newUsers[i].payload.message(19)?.messages(9).orEmpty()
+            require(oldMedia.size == newMedia.size) {
+                "Forked session media count mismatch at turn $i: expected ${oldMedia.size}, got ${newMedia.size}"
+            }
+            for (m in oldMedia.indices) {
+                val oldFile = resolveSessionMediaFile(sourceData, oldBrain, oldMedia[m].text(5))
+                if (oldFile != null) {
+                    val expectedSha = oldFile.readBytes().toByteString().sha256().hex()
+                    val newFile = requireNotNull(resolveSessionMediaFile(data, newBrain, newMedia[m].text(5))) {
+                        "Forked session missing uploaded media at turn $i item $m"
+                    }
+                    val actualSha = newFile.readBytes().toByteString().sha256().hex()
+                    require(actualSha == expectedSha) {
+                        "Forked session media digest mismatch at turn $i item $m"
+                    }
+                    val rel = newFile.canonicalFile.relativeTo(dataRoot).path
+                    if (!rel.startsWith("brain/$newSid/")) extraAssets += rel
+                }
+            }
+        }
+        return extraAssets
+    }
+
     private fun prepare(
         id: Uuid,
         cli: ConversationCliSession,
@@ -598,10 +904,10 @@ internal class AgyRevisionStore(private val privateDir: File) {
             }
             if (keepTurns != null) {
                 AgyHistoryRewriter.rewrite(target, sid, entries, keepTurns = keepTurns)
-            } else if (windowStart == null && entries.any { it.changed || revoke && it.selectionChanged }) {
+            } else if (windowStart == null && entries.any { it.deleted || it.changed || revoke && it.selectionChanged }) {
                 AgyHistoryRewriter.rewrite(target, sid, entries, revoke = revoke, conversationId = id)
             }
-            val window = if (start == 0 && (windowStart == null || entries.first().earlier == null)) null else {
+            val window = if (start == 0 && (windowStart == null || entries.firstOrNull()?.earlier == null)) null else {
                 val hash = AgyWindow.hash(AgyHistoryRewriter.mixedReplay(target, sid), legacy = false)
                 Snapshot(target, sid).copy(File(staging, "full"))
                 AgyHistoryRewriter.rewrite(target, sid, entries, start, revoke = true, conversationId = id)
@@ -609,7 +915,13 @@ internal class AgyRevisionStore(private val privateDir: File) {
             }
             val binding = ReplayBinding(id, key, sid)
             val steps = AgyHistoryRewriter.mixedReplay(target, sid)
-            val proof = binding.mixedProof(keepTurns?.times(2) ?: (entries.size - start), steps)
+            val survivingCount = if (keepTurns != null) {
+                val turns = AgyMixedHistory.assignTurns(entries)
+                entries.indices.count { turns[it] < keepTurns && !entries[it].deleted }
+            } else {
+                entries.drop(start).count { !it.deleted }
+            }
+            val proof = binding.mixedProof(survivingCount, steps)
             FileOutputStream(File(staging, "replay.sha256")).use {
                 it.write(proof.encodeToByteArray())
                 it.fd.sync()
@@ -668,11 +980,26 @@ internal class AgyRevisionStore(private val privateDir: File) {
     }
 
     fun prune(
-        id: Uuid, cli: ConversationCliSession?, mounted: Set<String>, before: Long = Long.MAX_VALUE,
+        id: Uuid,
+        cli: ConversationCliSession?,
+        mounted: Set<String>,
+        before: Long = Long.MAX_VALUE,
+        extraKeep: Set<String> = emptySet(),
     ) = synchronized(lock(id)) {
-        val keep = mounted.toMutableSet()
+        val keep = (mounted + extraKeep).toMutableSet()
         cli?.agyRevision?.let(keep::add)
         val directory = parent(id)
+        val now = System.currentTimeMillis()
+        for (name in directory.list().orEmpty()) {
+            if (!name.startsWith("undo-")) continue
+            val expires = name.substringAfter("undo-").substringBefore('-').toLongOrNull() ?: Long.MAX_VALUE
+            if (expires >= now) {
+                runCatching {
+                    val obj = JsonInstant.parseToJsonElement(checked(directory, name).readText()) as? JsonObject
+                    (obj?.get("beforeCli") as? JsonObject)?.str("agyRevision")?.let(keep::add)
+                }
+            }
+        }
         for (encoded in cli?.pendingTurns().orEmpty()) {
             val pending = JsonInstant.decodeFromString<AgyPendingTurn>(encoded)
             keep += "answer-${pending.reply}"
@@ -686,7 +1013,7 @@ internal class AgyRevisionStore(private val privateDir: File) {
             val key = name.removePrefix(".pending-")
             if (key in keep || name in keep) continue
             if (name.startsWith("undo-") && (name.substringAfter("undo-").substringBefore('-').toLongOrNull()
-                    ?: Long.MAX_VALUE) < System.currentTimeMillis()) Files.deleteIfExists(checked(directory, name).toPath())
+                    ?: Long.MAX_VALUE) < now) Files.deleteIfExists(checked(directory, name).toPath())
             if (Uuid.parseOrNull(key)?.toString() == key || name.startsWith("answer-") ||
                 name.startsWith("receipt-") || name.startsWith(".receipt-") || name.startsWith(".agy-read-")
             ) {
@@ -727,8 +1054,18 @@ internal class AgyRevisionStore(private val privateDir: File) {
         )
     }
 
-    /** The owner has stopped its CLI writer. Never open the original database with SQLite. */
-    private class Snapshot(private val from: File, sid: String) {
+    internal class MissingNativeSessionException(message: String, cause: Throwable? = null) :
+        IllegalStateException(message, cause)
+
+    internal class ConcurrentNativeWriteException(message: String, cause: Throwable? = null) :
+        IllegalStateException(message, cause)
+
+    /** The owner has stopped its CLI writer, or [allowTrailingAppends] tolerates unrelated later appends. */
+    private class Snapshot(
+        private val from: File,
+        sid: String,
+        private val allowTrailingAppends: Boolean = false,
+    ) {
         private val db = "conversations/$sid.db"
         private val wal = "$db-wal"
         private val brain = "brain/$sid"
@@ -738,12 +1075,27 @@ internal class AgyRevisionStore(private val privateDir: File) {
 
         private fun nativeFiles(): Map<String, Identity> = buildMap {
             val journal = checked(from, "$db-journal")
-            require(absent(journal) || AgyHistoryRewriter.emptyJournal(journal))
-            put(db, Identity(regular(checked(from, db))))
+            val journalOk = absent(journal) || runCatching { AgyHistoryRewriter.emptyJournal(journal) }.getOrDefault(false)
+            if (!journalOk) {
+                if (allowTrailingAppends) throw ConcurrentNativeWriteException("Active rollback journal for $db")
+                else require(false)
+            }
+            val dbFile = checked(from, db)
+            if (absent(dbFile)) throw MissingNativeSessionException("Source AGY conversation DB absent: $db")
+            put(db, Identity(regular(dbFile)))
             for (name in listOf(wal, "$logs/transcript_full.jsonl", "$logs/transcript.jsonl")) {
                 val file = checked(from, name)
                 if (absent(file)) continue
-                val identity = Identity(regular(file))
+                val stat = try {
+                    regular(file)
+                } catch (missing: java.nio.file.NoSuchFileException) {
+                    if (allowTrailingAppends) throw ConcurrentNativeWriteException("Auxiliary file rotated during snapshot: $name", missing)
+                    throw missing
+                } catch (missing: java.io.FileNotFoundException) {
+                    if (allowTrailingAppends) throw ConcurrentNativeWriteException("Auxiliary file rotated during snapshot: $name", missing)
+                    throw missing
+                }
+                val identity = Identity(stat)
                 if (name != wal || identity.size > 0) put(name, identity)
             }
         }
@@ -751,21 +1103,65 @@ internal class AgyRevisionStore(private val privateDir: File) {
         fun copy(target: File, includeAssets: Boolean = true) {
             if (includeAssets) {
                 val source = checked(from, brain)
-                if (!absent(source)) copyTree(source, File(target, brain),
-                    setOf(File(from, "$logs/transcript_full.jsonl"), File(from, "$logs/transcript.jsonl"),
-                        File(from, "$generated/messages")))
+                if (!absent(source)) copyTree(
+                    source,
+                    File(target, brain),
+                    setOf(
+                        File(from, "$logs/transcript_full.jsonl"),
+                        File(from, "$logs/transcript.jsonl"),
+                        File(from, "$generated/messages"),
+                    ),
+                    tolerateMissing = allowTrailingAppends,
+                )
             }
             for ((path, identity) in files) {
                 val out = File(target, path)
                 val source = checked(from, path)
-                copyFile(source, out)
-                require(out.length() == identity.size)
+                try {
+                    val limit = if (allowTrailingAppends && path != db) identity.size else null
+                    copyFile(source, out, maxBytes = limit)
+                } catch (missing: java.nio.file.NoSuchFileException) {
+                    if (allowTrailingAppends && path != db && !absent(checked(from, db))) {
+                        throw ConcurrentNativeWriteException("Auxiliary file rotated while copying $path", missing)
+                    }
+                    throw missing
+                } catch (missing: java.io.FileNotFoundException) {
+                    if (allowTrailingAppends && path != db && !absent(checked(from, db))) {
+                        throw ConcurrentNativeWriteException("Auxiliary file rotated while copying $path", missing)
+                    }
+                    throw missing
+                }
+                if (out.length() != identity.size) {
+                    if (allowTrailingAppends) {
+                        throw ConcurrentNativeWriteException("Snapshot size drifted for $path (${out.length()} != ${identity.size})")
+                    }
+                    require(false)
+                }
             }
             verify()
             if (wal in files) AgyWal.recover(checked(target, db))
         }
 
-        fun verify() = require(files == nativeFiles())
+        fun verify() {
+            if (!allowTrailingAppends) {
+                require(files == nativeFiles())
+                return
+            }
+            val current = nativeFiles()
+            val expectedDb = files.getValue(db)
+            val actualDb = current[db] ?: throw MissingNativeSessionException("Source AGY conversation DB removed: $db")
+            if (actualDb != expectedDb) {
+                throw ConcurrentNativeWriteException("Source DB changed during fork snapshot")
+            }
+            val expectedWal = files[wal]
+            if (expectedWal != null) {
+                val actualWal = current[wal]
+                    ?: throw ConcurrentNativeWriteException("Source WAL checkpointed during fork snapshot")
+                if (actualWal.device != expectedWal.device || actualWal.inode != expectedWal.inode || actualWal.size < expectedWal.size) {
+                    throw ConcurrentNativeWriteException("Source WAL reset during fork snapshot")
+                }
+            }
+        }
 
         // Published legacy windows included both transcripts and their chunk files in this digest.
         fun legacyDigest(): String {
@@ -803,7 +1199,12 @@ internal class AgyRevisionStore(private val privateDir: File) {
         private fun lock(id: Uuid) = locks[id.hashCode() and locks.lastIndex]
 
         /** Copy opaque assets without following a link or importing another session's cached prompts. */
-        internal fun copyTree(from: File, to: File, skip: Set<File> = emptySet()) {
+        internal fun copyTree(
+            from: File,
+            to: File,
+            skip: Set<File> = emptySet(),
+            tolerateMissing: Boolean = false,
+        ) {
             if (Files.isSymbolicLink(from.toPath())) return
             require(from.canonicalFile == from && to.canonicalFile == to)
             Files.walkFileTree(from.toPath(), object : SimpleFileVisitor<Path>() {
@@ -817,24 +1218,43 @@ internal class AgyRevisionStore(private val privateDir: File) {
 
                 override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
                     val source = file.toFile()
-                    if (attrs.isRegularFile && source !in skip) copyFile(source, File(to, source.relativeTo(from).path))
+                    if (attrs.isRegularFile && source !in skip) {
+                        try {
+                            copyFile(source, File(to, source.relativeTo(from).path))
+                        } catch (missing: java.nio.file.NoSuchFileException) {
+                            if (!tolerateMissing) throw missing
+                        } catch (missing: java.io.FileNotFoundException) {
+                            if (!tolerateMissing) throw missing
+                        }
+                    }
                     return FileVisitResult.CONTINUE
+                }
+
+                override fun visitFileFailed(file: Path, exc: java.io.IOException): FileVisitResult {
+                    if (tolerateMissing && (exc is java.nio.file.NoSuchFileException || exc is java.io.FileNotFoundException)) {
+                        return FileVisitResult.CONTINUE
+                    }
+                    throw exc
                 }
             })
         }
 
-        private fun copyFile(source: File, target: File) {
+        private fun copyFile(source: File, target: File, maxBytes: Long? = null) {
             require(source.canonicalFile == source && target.canonicalFile == target)
             requireNotNull(target.parentFile).mkdirs()
             require(target.createNewFile())
             Files.newInputStream(source.toPath(), LinkOption.NOFOLLOW_LINKS).use { input ->
                 FileOutputStream(target).use { out ->
                     val buffer = ByteArray(128 * 1024)
+                    var remaining = maxBytes
                     while (true) {
                         if (Thread.currentThread().isInterrupted) throw InterruptedException()
-                        val count = input.read(buffer)
+                        val toRead = if (remaining == null) buffer.size else minOf(buffer.size.toLong(), remaining).toInt()
+                        if (toRead <= 0) break
+                        val count = input.read(buffer, 0, toRead)
                         if (count < 0) break
                         out.write(buffer, 0, count)
+                        if (remaining != null) remaining -= count
                     }
                     out.fd.sync()
                 }
@@ -846,9 +1266,10 @@ internal class AgyRevisionStore(private val privateDir: File) {
         internal fun <T> withCommittedSnapshot(
             root: File,
             sid: String,
+            allowTrailingAppends: Boolean = false,
             read: (File) -> T,
         ): T {
-            val source = Snapshot(root, sid)
+            val source = Snapshot(root, sid, allowTrailingAppends = allowTrailingAppends)
             val staging = Files.createTempDirectory(root.toPath().parent, ".agy-read-").toFile().canonicalFile
             try {
                 source.copy(staging, includeAssets = false)

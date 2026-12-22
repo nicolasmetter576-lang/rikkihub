@@ -147,6 +147,7 @@ internal class WorkRun(
     private val documents = linkedMapOf<String, DeliveryFile>()
     var deliveryParts: List<JsonObject> = emptyList()
         private set
+    private var projectedJson: String? = null
     @Volatile var receivingParts = false
     val documentPaths: List<String> get() = documents.keys.toList()
     val awaitingOriginal: Boolean get() = deliveryVersion != null && documents.values.any {
@@ -164,13 +165,24 @@ internal class WorkRun(
 
     fun resource(): JsonObject = resourceBlock(checkNotNull(delivery))
 
+    private fun exceedsCap(agent: CliAgent, systemPrompt: String, block: JsonObject): Boolean {
+        val maxMessage = agent.maxMessageBytes
+        val maxTurn = agent.maxTurnBytes
+        if (maxMessage == null && maxTurn == null) return false
+        val message = block.toString().toByteArray().size.toLong()
+        if (maxTurn != null && message + systemPrompt.toByteArray().size > maxTurn) return true
+        return maxMessage != null && message > maxMessage
+    }
+
     fun needsDocument(agent: CliAgent): Boolean =
-        delivery != null && cliPromptOverCap(agent, "", listOf(resource())) != null
+        delivery != null && exceedsCap(agent, "", resource())
 
     fun historyRoom(agent: CliAgent, systemPrompt: String): Int {
+        if (agent.maxMessageBytes == null && agent.maxTurnBytes == null) return CliHistory.INLINE_HISTORY_MAX_BYTES
         // If the event already needs a file, its compact projection will be sized again below.
         if (needsDocument(agent)) return CliHistory.INLINE_HISTORY_MAX_BYTES
-        return CliHistory.historyBudget(agent, systemPrompt, listOf(resource()))
+        val blocks = delivery?.let { listOf(resourceBlock(it)) }.orEmpty()
+        return CliHistory.historyBudget(agent, systemPrompt, blocks)
     }
 
     /** A short manifest never counts as full coverage. Files last only for the receiving prompt. */
@@ -186,48 +198,27 @@ internal class WorkRun(
         val payload = if (requiredContext.isNullOrBlank()) incoming else
             JsonObject(incoming + ("context" to JsonPrimitive(requiredContext)))
         val record = currentCoroutineContext()[ContextRun]
-        fun fits(block: JsonObject) = cliPromptOverCap(agent, systemPrompt, listOf(block)) == null
+        fun fits(block: JsonObject) = !exceedsCap(agent, systemPrompt, block)
         fun withHistory(body: JsonObject): JsonObject {
-            val base = resourceBlock(body.toString())
-            if (context.isNullOrBlank()) return base
+            val baseJson = body.toString()
+            val base = resourceBlock(baseJson)
+            if (context.isNullOrBlank()) {
+                projectedJson = baseJson
+                return base
+            }
             val key = if ("context" in body) "history" else "context"
-            val combined = resourceBlock(JsonObject(body + (key to JsonPrimitive(context))).toString())
-            if (fits(combined) && CliHistory.historyBudget(agent, systemPrompt, listOf(combined)) > 0) return combined
+            val combinedJson = JsonObject(body + (key to JsonPrimitive(context))).toString()
+            val combined = resourceBlock(combinedJson)
+            if (fits(combined) && CliHistory.historyBudget(agent, systemPrompt, listOf(combined)) > 0) {
+                projectedJson = combinedJson
+                return combined
+            }
             historyOmitted = true
             record?.add("status", "来信已优先保留", "历史补充内容超过单轮容量，未附上。", "AGY")
+            projectedJson = baseJson
             return base
         }
-        if (fits(resourceBlock(payload.toString()))) return withHistory(payload)
-        if (freehand) {
-            val text = payload.toString()
-            val blocks = mutableListOf<JsonObject>()
-            var start = 0
-            while (start < text.length) {
-                val part = blocks.size + 1
-                fun segment(end: Int) = resourceBlock(buildJsonObject {
-                    put("type", "task_material")
-                    put("part", part)
-                    put("more", end < text.length)
-                    put("instruction", if (end < text.length) "请保留本段，只回复收到，等最后一段再处理。"
-                        else "这是最后一段。按顺序拼接各段的 text，按原任务继续。")
-                    put("text", text.substring(start, end))
-                }.toString())
-                var lo = start
-                var hi = start + minOf(text.length - start, agent.maxMessageBytes ?: agent.maxTurnBytes ?: text.length)
-                while (lo < hi) {
-                    val mid = lo + (hi - lo + 1) / 2
-                    if (fits(segment(mid))) lo = mid else hi = mid - 1
-                }
-                if (lo < text.length && text[lo].isLowSurrogate()) lo--
-                check(lo > start) { "当前模型本轮没有可用的资料空间，原稿已保留。" }
-                blocks += segment(lo)
-                start = lo
-            }
-            historyOmitted = !context.isNullOrBlank()
-            deliveryParts = blocks.dropLast(1)
-            return blocks.last()
-        }
-        check(allowRead) { "正文超出当前输入容量，且此角色无法读取文档。原稿已保存。" }
+        if (fits(resourceBlock(payload.toString())) || freehand || !allowRead) return withHistory(payload)
         check(current()) { "授权或上下文已变更，未开放文档。" }
         suspend fun reference(versionId: String, eventId: String? = null): JsonObject {
             val version = checkNotNull(ledger.version(versionId))
@@ -489,7 +480,7 @@ internal class WorkRun(
         inputAfterDelivery = null
     }
 
-    suspend fun acknowledgeAgy(result: AcpPromptResult) {
+    suspend fun acknowledgeAgy(result: AcpPromptResult, retainedUserText: String? = null) {
         if (!result.hasExplicitStopReason || result.stopReason != "end_turn" || !sent || received) return
         if (receivingParts) return
         if (deliveryParts.isNotEmpty()) {
@@ -499,11 +490,70 @@ internal class WorkRun(
             }
             deliveryParts = emptyList()
         }
+        val docEventIds = documents.values.mapNotNullTo(hashSetOf()) { it.eventId }
         for (item in documents.values) {
             val event = item.eventId ?: continue
             if (item.receivedBytes > 0) check(ledger.confirmRead(task, event, item.version, item.receivedBytes))
         }
+        if (retainedUserText != null && events.isNotEmpty()) {
+            applyPartialDeliveryEvidence(retainedUserText, docEventIds)
+        }
         if (!awaitingOriginal) acknowledged()
+    }
+
+    /** Downgrades coverage only for inline events whose serialized body was actually cut off in gen_metadata. */
+    private suspend fun applyPartialDeliveryEvidence(retainedUserText: String, docEventIds: Set<String>) {
+        val fullJson = projectedJson ?: return
+        val header = "Content of $resourceUri:\n"
+        val jsonStart = retainedUserText.indexOf(header).takeIf { it >= 0 }?.let { it + header.length }
+            ?: retainedUserText.indexOf('{').takeIf { it >= 0 }
+            ?: return
+        val retainedJson = retainedUserText.substring(jsonStart)
+        if (!fullJson.startsWith(retainedJson)) return
+        val parsed = runCatching { JsonInstant.parseToJsonElement(fullJson).jsonObject }.getOrNull() ?: return
+        val entries = parsed["events"] as? JsonArray ?: return
+        val entryById = entries.mapNotNull { el ->
+            val obj = el as? JsonObject ?: return@mapNotNull null
+            obj.str("id")?.let { it to obj }
+        }.toMap()
+        var anyEventTruncated = false
+        for (item in events) {
+            if (item.id in docEventIds) continue
+            val version = item.versionId?.let { ledger.version(it) } ?: continue
+            val obj = entryById[item.id] ?: continue
+            val serialized = obj.toString()
+            val pos = fullJson.indexOf(serialized)
+            if (pos < 0) continue
+            val end = pos + serialized.length
+            if (retainedJson.length >= end) continue
+            anyEventTruncated = true
+            val body = obj.str("text").orEmpty()
+            val encodedBody = JsonPrimitive(body).toString()
+            val bodyPos = fullJson.indexOf(encodedBody, pos).takeIf { it in pos until end }
+            val survivingBytes = if (bodyPos == null || retainedJson.length <= bodyPos + 1) {
+                0L
+            } else {
+                val sliceEnd = minOf(retainedJson.length, bodyPos + encodedBody.length - 1)
+                val rawSlice = retainedJson.substring(bodyPos + 1, sliceEnd)
+                val unescaped = runCatching {
+                    JsonInstant.decodeFromString<String>("\"$rawSlice\"")
+                }.getOrElse {
+                    rawSlice.dropLastWhile { it == '\\' }.let { clean ->
+                        runCatching { JsonInstant.decodeFromString<String>("\"$clean\"") }.getOrDefault(clean)
+                    }
+                }
+                unescaped.encodeToByteArray().size.toLong().coerceAtMost((version.bytes - 1L).coerceAtLeast(0L))
+            }
+            ledger.confirmRead(task, item.id, version, survivingBytes)
+        }
+        if (!anyEventTruncated && ("context" in parsed || "history" in parsed)) {
+            currentCoroutineContext()[ContextRun]?.add(
+                "status",
+                "历史补充仅部分送达",
+                "本次实际生成记录显示仅末尾历史补充被截断，当前所有来信已完整送达模型。",
+                "AGY",
+            )
+        }
     }
 
     fun checkAgy(result: AcpPromptResult) {

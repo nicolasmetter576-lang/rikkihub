@@ -113,14 +113,17 @@ class FreehandPromptTest {
                 "implicit" -> result.copy(hasExplicitStopReason = false)
                 else -> result
             }
+            val pureText = case == "restored" || case == "new"
             val error = runCatching { f.permit.confirm(end) }.exceptionOrNull()
-            assertTrue(case, error is IllegalStateException)
-            assertEquals(case, case == "restored" || case == "new", error is FreehandPrompt.MissingReceipt)
-            if (error is FreehandPrompt.MissingReceipt) assertTrue(error.prompt === f.permit)
+            if (pureText) {
+                assertTrue(case, error == null)
+            } else {
+                assertTrue(case, error is IllegalStateException && error !is FreehandPrompt.MissingReceipt)
+            }
             assertFalse(case, f.permit.canExecute("sid"))
             assertFalse(case, f.permit.preInvocation("sid"))
             assertTrue(case, runCatching { f.send() }.isFailure)
-            assertEquals(case, 0, f.receipts)
+            assertEquals(case, if (case == "new") 1 else 0, f.receipts)
         }
     }
 

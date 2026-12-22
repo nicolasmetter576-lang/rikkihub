@@ -16,6 +16,7 @@ import org.junit.Test
 
 class CliTurnChecksTest {
     private val agy = CliAgent.BUILT_IN.single { it.id == CliAgent.AGY }
+    private val capped = agy.copy(maxMessageBytes = 190_000, maxTurnBytes = 720_000)
     private val custom = CliAgent(id = "custom", name = "Mine", executable = "mine", args = emptyList(), envVars = emptyList(), loginCommand = "", installCommand = "")
 
     private fun chinese(chars: Int) = "旅".repeat(chars)
@@ -29,37 +30,39 @@ class CliTurnChecksTest {
                 put("text", chinese(63_300) + "\n".repeat(100))
             })
         }
-        assertTrue(cliPromptOverCap(agy, "", listOf(result, cliTextBlock("开始"))) is CliPromptOverCap.Message)
+        assertNull(cliPromptOverCap(agy, "", listOf(result, cliTextBlock("开始"))))
+        assertTrue(cliPromptOverCap(capped, "", listOf(result, cliTextBlock("开始"))) is CliPromptOverCap.Message)
         assertNull(cliPromptOverCap(custom, "", listOf(result)))
     }
 
     @Test
     fun agyRefusesAMessageItWouldCutAndCountsEveryTextBlock() {
-        // agy 1.5.24 kept 63,906 Chinese characters and cut at 64,062 (UTF-8 bytes ÷ 3 ≈ 64,000 tokens)
-        assertNull(cliPromptOverCap(agy, "", listOf(cliTextBlock(chinese(63_000)))))
+        // Built-in AGY no longer pre-rejects by predictive byte estimates; explicit caps still enforce exact byte counting.
+        assertNull(cliPromptOverCap(agy, "", listOf(cliTextBlock(chinese(63_300)))))
+        assertNull(cliPromptOverCap(capped, "", listOf(cliTextBlock(chinese(63_000)))))
         val guide = cliContextBlock(CliHistory.GUIDE)
-        val over = cliPromptOverCap(agy, "", listOf(guide, cliTextBlock(chinese(63_300))))
+        val over = cliPromptOverCap(capped, "", listOf(guide, cliTextBlock(chinese(63_300))))
         assertEquals(
             CliPromptOverCap.Message(guide.getValue("text").jsonPrimitive.content.toByteArray().size + 63_300 * 3, 190_000),
             over,
         )
         // English counts a third as much per character: 189,000 letters still fit
-        assertNull(cliPromptOverCap(agy, "", listOf(cliTextBlock("a".repeat(189_000)))))
+        assertNull(cliPromptOverCap(capped, "", listOf(cliTextBlock("a".repeat(189_000)))))
         // Images are not text
-        assertNull(cliPromptOverCap(agy, "", listOf(buildJsonObject { put("type", "image"); put("data", "x".repeat(500_000)) })))
+        assertNull(cliPromptOverCap(capped, "", listOf(buildJsonObject { put("type", "image"); put("data", "x".repeat(500_000)) })))
     }
 
     @Test
     fun agyRefusesATurnWhoseSystemPromptAndMessageTogetherWouldFail() {
-        // agy 1.5.24: a 220,000-character system prompt took a 22,000-character message and failed at 25,000
         val system = chinese(220_000)
-        assertNull(cliPromptOverCap(agy, system, listOf(cliTextBlock(chinese(19_000)))))
-        assertNull(cliPromptOverCap(agy, system, listOf(cliTextBlock(chinese(20_000))))) // exactly the cap
-        assertEquals(CliPromptOverCap.Turn(241_000 * 3, 720_000), cliPromptOverCap(agy, system, listOf(cliTextBlock(chinese(21_000)))))
+        assertNull(cliPromptOverCap(agy, system, listOf(cliTextBlock(chinese(70_000)))))
+        assertNull(cliPromptOverCap(capped, system, listOf(cliTextBlock(chinese(19_000)))))
+        assertNull(cliPromptOverCap(capped, system, listOf(cliTextBlock(chinese(20_000))))) // exactly the cap
+        assertEquals(CliPromptOverCap.Turn(241_000 * 3, 720_000), cliPromptOverCap(capped, system, listOf(cliTextBlock(chinese(21_000)))))
         // The turn failing is what happens even when the message alone is also over its cap
-        assertTrue(cliPromptOverCap(agy, system, listOf(cliTextBlock(chinese(70_000)))) is CliPromptOverCap.Turn)
+        assertTrue(cliPromptOverCap(capped, system, listOf(cliTextBlock(chinese(70_000)))) is CliPromptOverCap.Turn)
         // A 150,000-character system prompt still leaves the full message cap
-        assertTrue(cliPromptOverCap(agy, chinese(150_000), listOf(cliTextBlock(chinese(64_000)))) is CliPromptOverCap.Message)
+        assertTrue(cliPromptOverCap(capped, chinese(150_000), listOf(cliTextBlock(chinese(64_000)))) is CliPromptOverCap.Message)
     }
 
     @Test

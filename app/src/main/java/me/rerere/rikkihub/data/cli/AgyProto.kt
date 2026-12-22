@@ -144,7 +144,20 @@ internal class AgyProto private constructor(
         return out.toByteArray()
     }
 
+    /** Append a length-delimited field after validating and copying all existing fields byte-for-byte. */
+    fun append(field: Int, value: ByteArray): ByteArray = rewrite() + lengthDelimited(field, value)
+
+    /** Replace a singular length-delimited field in place, or append it when absent. */
+    fun setBytes(field: Int, value: ByteArray): ByteArray =
+        if (messages(field).isEmpty()) append(field, value) else rewrite(field to listOf(value))
+
     companion object {
+        fun lengthDelimited(field: Int, value: ByteArray): ByteArray =
+            varint((field shl 3) or 2) + varint(value.size) + value
+
+        fun textField(field: Int, value: String): ByteArray =
+            lengthDelimited(field, value.encodeToByteArray(throwOnInvalidSequence = true))
+
         fun varint(number: Int): ByteArray {
             require(number >= 0)
             val bytes = ByteArrayOutputStream(5)

@@ -75,7 +75,9 @@ internal fun UIMessage.hasCompleteAgyReply(): Boolean = hasTerminalAgyReply { Ac
 internal fun UIMessage.hasTerminalAgyReply(accept: (UIMessagePart.Tool) -> Boolean): Boolean {
     if (stopReason != null || role != MessageRole.ASSISTANT || !hasCompleteToolResults()) return false
     val text = parts.filterIsInstance<UIMessagePart.Text>().joinToString("") { it.text }
-    if (text.hasAgyExecutorError()) return false
+    val boundary = parts.indexOfLast { it is UIMessagePart.Tool && it.toolName != AcpParts.PLAN_TOOL || it is UIMessagePart.ServerTool }
+    val tailText = parts.subList(boundary + 1, parts.size).filterIsInstance<UIMessagePart.Text>().joinToString("") { it.text }
+    if (text.hasAgyExecutorError() || tailText.hasAgyExecutorError()) return false
     val calls = getTools().filterNot { it.toolName == AcpParts.PLAN_TOOL }
     return (toText().hasVisibleAgyText() || calls.isNotEmpty()) && calls.all {
         !AcpParts.hasPlaceholderOutput(it) && accept(it)

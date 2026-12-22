@@ -105,6 +105,7 @@ import me.rerere.rikkihub.service.ContextMeter
 import me.rerere.rikkihub.service.contextUsage
 import me.rerere.rikkihub.ui.context.LocalToaster
 import me.rerere.rikkihub.data.ai.mcp.McpManager
+import me.rerere.rikkihub.data.cli.CliAgent
 import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.ai.provider.Model
 import me.rerere.rikkihub.data.datastore.findProvider
@@ -148,7 +149,7 @@ internal fun FilesPicker(
     onOpenContextRecords: (() -> Unit)? = null,
     onClearContext: (() -> Unit)? = null,
     canClearContext: Boolean = false,
-    showContextControls: Boolean = conversation.cliSession == null,
+    showContextControls: Boolean = true,
     contextConversation: Conversation = conversation,
     meter: ContextMeter,
     isStewardView: Boolean = false,
@@ -172,6 +173,9 @@ internal fun FilesPicker(
     val toaster = LocalToaster.current
     val noQubaguRules = stringResource(R.string.qubagu_no_rules)
     val isCliSession = conversation.cliSession != null
+    val boundWorkspace = remember(workspaces, assistant.workspaceId) {
+        workspaces.find { it.id == assistant.workspaceId?.toString() }
+    }
     val face = LocalFinishes.current
 
     Column(
@@ -184,7 +188,7 @@ internal fun FilesPicker(
     ) {
         if (showContextControls && onOpenContextBreakdown != null) {
             val estimate by produceState<Int?>(null, meter, contextConversation.messageNodes) {
-                if (meter.used == null && contextConversation.cliSession == null && !isStewardView) {
+                if (meter.used == null && !isStewardView) {
                     value = withContext(Dispatchers.Default) { contextConversation.contextUsage().tokens }
                 }
             }
@@ -294,11 +298,19 @@ internal fun FilesPicker(
                 } else {
                     add(AttachmentAction(HugeIcons.Camera01, R.string.take_picture, onTakePic))
                     add(AttachmentAction(HugeIcons.PaintBoard, R.string.sketch, onSketch))
-                    if (codexAudio && !isCliSession) {
-                        add(AttachmentAction(HugeIcons.MusicNote03, R.string.audio, onPickAudio))
+                    val isFreehandAgy = conversation.cliSession?.isFreehandAgy == true
+                    val cliWorkspaceFiles = isCliSession && boundWorkspace != null && boundWorkspace.filesReady &&
+                        (isFreehandAgy || (!boundWorkspace.remoteEnabled && boundWorkspace.exposeUpload))
+                    val showVideoPicker = if (isCliSession) cliWorkspaceFiles else provider is ProviderSetting.Google
+                    val showAudioPicker = if (isCliSession) {
+                        conversation.cliSession?.agentId == CliAgent.AGY || cliWorkspaceFiles
+                    } else {
+                        codexAudio || provider is ProviderSetting.Google
                     }
-                    if (provider != null && provider is ProviderSetting.Google && !isCliSession) {
+                    if (showVideoPicker) {
                         add(AttachmentAction(HugeIcons.Video01, R.string.video, onPickVideo))
+                    }
+                    if (showAudioPicker) {
                         add(AttachmentAction(HugeIcons.MusicNote03, R.string.audio, onPickAudio))
                     }
                     if (chatModel?.abilities?.contains(ModelAbility.REASONING) == true && !isCliSession) {
@@ -324,29 +336,29 @@ internal fun FilesPicker(
                             checked = settings.cacheKeepAliveConfig.enabled,
                             testTag = "chat_more_cache_keep_alive",
                         ))
-                        // 去八股：点按开关（全局），长按进去八股设置
-                        add(AttachmentAction(
-                            icon = HugeIcons.Clean,
-                            label = R.string.qubagu_title,
-                            onClick = {
-                                val enabling = !settings.qubagu.enabled
-                                onToggleQubagu(enabling)
-                                if (enabling && !settings.qubagu.hasWork) toaster.show(noQubaguRules)
-                            },
-                            onLongClick = {
-                                onDismiss()
-                                navController.navigate(Screen.SettingQubagu)
-                            },
-                            longClickLabel = R.string.qubagu_title,
-                            checked = settings.qubagu.enabled,
-                            testTag = "chat_more_qubagu",
-                        ))
-                        onStartVoiceMode?.let { start ->
-                            add(AttachmentAction(HugeIcons.Voice, R.string.chat_page_voice_title, start))
-                        }
-                        // 作者注释与变量：会话级的酒馆设置
-                        add(AttachmentAction(HugeIcons.PencilEdit01, R.string.tavern_sheet_title, { showTavernSheet = true }))
                     }
+                    // 去八股：点按开关（全局），长按进去八股设置
+                    add(AttachmentAction(
+                        icon = HugeIcons.Clean,
+                        label = R.string.qubagu_title,
+                        onClick = {
+                            val enabling = !settings.qubagu.enabled
+                            onToggleQubagu(enabling)
+                            if (enabling && !settings.qubagu.hasWork) toaster.show(noQubaguRules)
+                        },
+                        onLongClick = {
+                            onDismiss()
+                            navController.navigate(Screen.SettingQubagu)
+                        },
+                        longClickLabel = R.string.qubagu_title,
+                        checked = settings.qubagu.enabled,
+                        testTag = "chat_more_qubagu",
+                    ))
+                    onStartVoiceMode?.let { start ->
+                        add(AttachmentAction(HugeIcons.Voice, R.string.chat_page_voice_title, start))
+                    }
+                    // 作者注释与变量：会话级的酒馆设置
+                    add(AttachmentAction(HugeIcons.PencilEdit01, R.string.tavern_sheet_title, { showTavernSheet = true }))
                 }
                 add(AttachmentAction(HugeIcons.TextFont, R.string.reading_appearance, onOpenReading, testTag = "chat_more_reading"))
                 if (!isStewardView) add(projectAction)
@@ -369,9 +381,6 @@ internal fun FilesPicker(
             ConversationTavernSheet(conversation = conversation, settings = settings, onDismiss = { showTavernSheet = false })
         }
 
-        val boundWorkspace = remember(workspaces, assistant.workspaceId) {
-            workspaces.find { it.id == assistant.workspaceId?.toString() }
-        }
         val showWorkspaceRow = !isStewardView && workspaces.isNotEmpty()
         val showCwdRow = !isStewardView && boundWorkspace != null && boundWorkspace.filesReady
         val showMcpRow = !isStewardView && settings.mcpServers.isNotEmpty()

@@ -10,6 +10,7 @@ import io.ktor.server.engine.EmbeddedServer
 import io.ktor.server.engine.embeddedServer
 import io.ktor.server.request.receiveChannel
 import io.ktor.server.response.respond
+import io.ktor.server.response.respondBytes
 import io.ktor.server.response.respondText
 import io.ktor.server.routing.post
 import io.ktor.server.routing.routing
@@ -204,7 +205,7 @@ class AcpLocalBridge(
         restored: Boolean,
         current: suspend () -> Boolean,
         persistOrigin: suspend () -> Unit,
-        probe: suspend (JsonObject) -> Boolean,
+        probe: (suspend (JsonObject) -> Boolean)? = null,
     ): FreehandPrompt {
         val source = activeTurn
         val context = source.context
@@ -214,14 +215,18 @@ class AcpLocalBridge(
             owner.isActive && context.sessionId?.invoke() == sessionId) { FREEHAND_CHECK_FAILED }
         val challenge = generateToken()
         val prompt = FreehandPrompt(sessionId, owner, checkNotNull(guard.turnKey), challenge, restored, current,
-            persistOrigin, earlyStart = source.earlyStart == sessionId)
+            persistOrigin, earlyStart = source.earlyStart == sessionId || sessionId in startedSessions,
+            requireProbe = probe != null)
         source.prompt = prompt
-        val ok = probe(buildJsonObject {
-            put("hookEventName", "RikkiHubPreflight")
-            put("conversationId", sessionId)
-            put("nonce", challenge)
-        })
-        check(ok && prompt.probed() && source === activeTurn && source.job.isActive && owner.isActive &&
+        if (probe != null) {
+            val ok = probe(buildJsonObject {
+                put("hookEventName", "RikkiHubPreflight")
+                put("conversationId", sessionId)
+                put("nonce", challenge)
+            })
+            check(ok && prompt.probed()) { FREEHAND_CHECK_FAILED }
+        }
+        check(source === activeTurn && source.job.isActive && owner.isActive &&
             context.sessionId.invoke() == sessionId) { FREEHAND_CHECK_FAILED }
         return prompt
     }
@@ -268,7 +273,7 @@ class AcpLocalBridge(
         fun ownsTurn() = turn === activeTurn && turn.job.isActive && turn.context.owner?.isActive == true &&
             turn.context.sessionId?.invoke() == id && !turn.context.allowExecution
         check(session.agent.mcpHttp &&
-            (guard == null || !guard.freehand && guard.allowedMcpToolNames == tools.keys) &&
+            (guard == null || guard.allowedMcpToolNames == tools.keys) &&
             tools.isNotEmpty() && ownsTurn() &&
             tools.values.all { it.current() } && session.channel(id) == null
         ) { "Antigravity 工具配置已变化，本轮未发送。" }
@@ -488,6 +493,7 @@ class AcpLocalBridge(
         }
         val prompt = source.prompt
         if (event == "PreInvocation" || event == "PreToolUse" || event == "PostToolUse") prompt?.noteAction()
+        if (event == "PreToolUse" || event == "PostToolUse") prompt?.noteToolActivity()
         if (ctx?.freehand == true && event == "PreInvocation" &&
             (!matchesTurn() || !source.context.allowExecution || prompt != null && !prompt.preInvocation(sessionId))
         ) {
@@ -722,7 +728,7 @@ class AcpLocalBridge(
     }
 
     private suspend fun handleToolsCall(id: JsonElement, params: JsonObject, turn: Turn): JsonObject {
-        turn.prompt?.noteAction()
+        turn.prompt?.noteToolActivity()
         val ctx = turn.context
         if (!ctx.allowExecution) return toolError(id, "The session is not accepting tool calls.")
         if (ctx.recordContext[WorkRun]?.receivingParts == true) return toolError(id, "Wait for the final part of this delivery.")
@@ -818,8 +824,12 @@ class AcpLocalBridge(
     }
 
     private suspend fun ApplicationCall.respondJson(payload: JsonObject) {
-        respondText(
-            text = payload.toString(),
+        val bytes = payload.toString().toByteArray(Charsets.UTF_8)
+        if (request.headers[HttpHeaders.Connection].equals("close", ignoreCase = true)) {
+            response.headers.append(HttpHeaders.Connection, "close")
+        }
+        respondBytes(
+            bytes = bytes,
             contentType = ContentType.Application.Json,
             status = HttpStatusCode.OK,
         )
@@ -1033,9 +1043,8 @@ class AcpLocalBridge(
 
         internal fun catalogueHash(prompt: String, tools: Map<String, BridgeTool>): String = CliPrompts.hash(buildString {
             append(prompt)
-            tools.forEach { (name, tool) ->
+            tools.entries.sortedBy { it.key }.forEach { (name, tool) ->
                 appendLine(tool.definition(name))
-                appendLine(tool.needsApproval)
                 if (tool is BridgeTool.ExternalMcp) appendLine("${tool.serverId}:${tool.authorization}")
             }
         })
@@ -1107,9 +1116,10 @@ class AcpLocalBridge(
             managed: Boolean = false,
         ): String {
             if (exposedTools.isEmpty()) return ""
+            val sortedTools = exposedTools.entries.sortedBy { it.key }
             if (managed) return buildString {
                 appendLine(serverName)
-                for ((name, entry) in exposedTools) {
+                for ((name, entry) in sortedTools) {
                     if (entry.current()) appendLine("$name ${entry.managedDescription()}".trimEnd())
                 }
             }.trimEnd()
@@ -1117,7 +1127,7 @@ class AcpLocalBridge(
                 appendLine("## RikkiHub Bridged Tools (`$serverName`)")
                 appendLine("Call `call_mcp_tool(ServerName=\"$serverName\", ToolName=\"<name>\", Arguments={...})` directly using the signatures below. A ? marks an optional argument.")
                 appendLine("This server provides tools only. Skip resource discovery and file or shell lookups for tool schemas and instructions.")
-                for ((name, entry) in exposedTools) {
+                for ((name, entry) in sortedTools) {
                     val summary = if (entry is BridgeTool.Native && entry.rawName in collaborationBriefs) {
                         entry.description.orEmpty().trim()
                     } else {

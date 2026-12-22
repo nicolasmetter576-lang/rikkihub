@@ -71,7 +71,7 @@ class WebDisplayProjector(
     ): ConversationDto {
         val settings = settingsStore.settingsFlow.value
         val owner = settings.assistants.find { it.id == conversation.assistantId }
-        val sources = if (owner?.tavernMode == true && conversation.cliSession == null) {
+        val sources = if (owner?.tavernMode == true) {
             conversation.linkedTavernSources(owner, settings, activeCharacter(settings, conversation.characterId))
         } else emptyList()
         val context = contextFor(conversation.assistantId, conversation.characterId)

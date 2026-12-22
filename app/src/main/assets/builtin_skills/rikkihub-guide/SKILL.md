@@ -4,7 +4,7 @@ description: >-
   RikkiHub 使用指南，介绍应用功能、设置入口、操作步骤与常见问题。
   用户询问如何使用 RikkiHub、在哪里设置或某个开关的用途时使用。
   How to use and configure the RikkiHub app itself: where a setting is, what a feature does, troubleshooting.
-rikkihub-version: "2.148"
+rikkihub-version: "2.149"
 ---
 
 # RikkiHub 使用指南
@@ -29,7 +29,7 @@ rikkihub-version: "2.148"
 
 10. **协作问题先分清身份。** 问派发、专家、总管、看板更新、后台改稿或单独发资料时先读[协作模式](guide/collaboration.md)。通用子代理默认关闭。助手的本地工具开关只影响后续新建的对话，协作模式里的通用子代理开关只改当前对话。Solo 关闭派发时主对话既不派专家，也不派通用子代理。纯文字委托无需工作区。查稿受阻时请核对工作区模式、当前目录、工具、审批、分工与收件记录。看板等独有权限另查专家库。巡检建议由用户决定是否用于修订。主对话从顶栏启用 Antigravity 时，即使专家用 API，也要看这条对话的审批方式。看不到运行记录时不要猜测哪个模型处理了资料或修改了文件。
 11. **问 Antigravity 时，先看从哪里选的。** 普通模型列表里的 Antigravity 使用云端账号池。「Antigravity CLI」在手机 Linux 环境运行，普通对话的历史、分支和工具审批由 RikkiHub 管理。聊天顶栏「工作区 CLI」里的 Antigravity 才会开启原生代理的持久会话。详见[选模型](guide/getting-started.md)。
-12. **工作区问题先分清模式与运行位置。** 工作区有「标准」和「Freehand」两种模式。运行位置分手机 Linux（共享或独立环境）与电脑直连（SSH）。Freehand 普通对话中，模型整理过工作稿后，可在「上下文管理」›「上下文构成」的「Freehand 工作稿」条查看、点「撤销本次整理」或「恢复原文参与发送」（未整理且无可撤销上一版时不占位隐藏），界面始终保留完整原文。顶栏切换的 Antigravity 代理自行管理上下文，在「上下文与轨迹」查看，且仅支持手机本地 Freehand 工作区。详见[工作区](guide/workspace.md)。
+12. **工作区问题先分清模式与运行位置。** 工作区有「标准」和「Freehand」两种模式。运行位置分手机 Linux（共享或独立环境）与电脑直连（SSH）。Freehand 普通对话中，模型整理过工作稿后，可在「上下文管理」›「上下文构成」的「Freehand 工作稿」条查看、点「撤销本次整理」或「恢复原文参与发送」（未整理且无可撤销上一版时不占位隐藏），界面始终保留完整原文。顶栏切换的 Antigravity 代理自行管理上下文，在「上下文与轨迹」查看，且 Freehand 模式下仅支持手机本地工作区。详见[工作区](guide/workspace.md)。
 
 ## 参考文件
 

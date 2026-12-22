@@ -720,24 +720,14 @@ fun Route.conversationRoutes(
 
             chatService.initializeConversation(uuid)
             val expectedNodeId = request.expectedNodeId?.toUuid("message node id")
-            if (expectedNodeId == null && request.expectedAgySessionId != null ||
-                expectedNodeId != null && "expectedAgySessionId" !in body
-            ) throw BadRequestException("Expected both a message node and an Antigravity session")
-            val parts = if (expectedNodeId == null) request.parts else {
+            if (expectedNodeId != null) {
                 val conversation = chatService.getConversationIfLoaded(uuid) ?: throw ConflictException("Conversation changed")
                 val original = conversation.messageNodes.firstOrNull { it.id == expectedNodeId }?.currentMessage
-                val cli = conversation.cliSession
-                if (cli?.agentId != CliAgent.AGY || cli.acpSessionId != request.expectedAgySessionId &&
-                    (request.expectedAgySessionId == null || cli.agyPreviousSid != request.expectedAgySessionId) ||
-                    original?.id != messageId || original.isSynthetic || CompanionRevision.of(original)?.complete == false ||
-                    conversation.isAgyLocalCommand(messageId) || !chatService.canEditAgyHistory(conversation)
+                if (original?.id != messageId || original.isSynthetic || CompanionRevision.of(original)?.complete == false ||
+                    conversation.isAgyLocalCommand(messageId)
                 ) throw ConflictException("Conversation changed")
-                val texts = request.parts.filterIsInstance<UIMessagePart.Text>()
-                if ((!original.isContextCheckpoint && original.agyRevisionText() == null) || texts.size != request.parts.size ||
-                    texts.size != 1 && (original.isContextCheckpoint || texts.size != original.agyBodyParts().size)
-                ) throw BadRequestException("Expected replacement text or one text per original fragment")
-                texts.map { UIMessagePart.Text(it.text) }
             }
+            val parts = request.parts
             val receipt = mutableMapOf("status" to "accepted")
             try {
                 chatService.editMessage(
@@ -745,7 +735,7 @@ fun Route.conversationRoutes(
                     revokeAffectedCheckpoints = request.revokeAffectedCheckpoints,
                     failIfMissing = true,
                     expectedNodeId = expectedNodeId,
-                    expectedAgySessionId = request.expectedAgySessionId,
+                    expectedAgySessionId = null,
                     expectedSummary = request.expectedSummary,
                     expectedAffectedCheckpoints = request.expectedAffectedCheckpoints?.map { it.toUuid("checkpoint message id") },
                     expectedBranch = request.expectedBranch,
@@ -861,11 +851,6 @@ fun Route.conversationRoutes(
                     revokeAffectedCheckpoints = call.request.queryParameters["revokeAffectedCheckpoints"] == "true",
                 )
             } catch (changed: MutationConflictException) {
-                val current = chatService.getConversationFlow(uuid).value
-                val node = current.getMessageNodeByMessageId(messageId)
-                if (current.cliSession?.agyRevision != null && node?.messages?.size == 1 &&
-                    !node.currentMessage.isContextCheckpoint
-                ) throw CodedApiException(HttpStatusCode.Conflict, "AGY_LAST_VERSION", "Could not remove this message. The original conversation is unchanged.")
                 throw changed
             }
 
@@ -1338,24 +1323,10 @@ fun Route.conversationRoutes(
 
         post("/{id}/cli/history-check") {
             val id = call.parameters["id"].toUuid("conversation id")
-            val body = call.receive<JsonObject>()
-            if (body.keys != setOf("expectedAgySessionId")) throw BadRequestException("Expected an Antigravity session ID")
-            val expected = body.getValue("expectedAgySessionId").jsonPrimitive.contentOrNull?.toUuid("session id")
-                ?: throw BadRequestException("Expected an Antigravity session ID")
             if (cliOptionsBusy(id)) throw ConflictException("Conversation is busy")
-            chatService.initializeConversation(id)
+            chatService.prepareChat(id)
             val cli = cliConversation(id).cliSession
-            if (cli?.agentId != CliAgent.AGY || cli.acpSessionId != expected.toString() ||
-                cli.localBinding == null
-            ) throw ConflictException("CLI session changed")
-            try {
-                if (!chatService.canEditAgyHistory(cliConversation(id))) throw ConflictException("CLI session changed")
-            } catch (cancelled: kotlinx.coroutines.CancellationException) {
-                throw cancelled
-            } catch (_: Exception) {
-                throw ConflictException("Could not confirm Antigravity history support")
-            }
-            if (cliConversation(id).cliSession?.acpSessionId != cli.acpSessionId) throw ConflictException("CLI session changed")
+            if (cli?.agentId != CliAgent.AGY) throw ConflictException("CLI session changed")
             call.respond(cliRuntime(id))
         }
 
@@ -1462,7 +1433,7 @@ fun Route.conversationRoutes(
                 val id = call.parameters["id"] ?: return@sse
                 val uuid = runCatching { Uuid.parse(id) }.getOrNull() ?: return@sse
 
-                chatService.initializeConversation(uuid)
+                chatService.prepareChat(uuid)
                 chatService.addConversationReference(uuid)
 
                 heartbeat {

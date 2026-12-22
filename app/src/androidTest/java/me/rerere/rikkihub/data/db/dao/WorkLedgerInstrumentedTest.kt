@@ -964,9 +964,17 @@ class WorkLedgerInstrumentedTest {
         val direct = WorkRun(this, task, WorkTarget("branch", "auth"), CollaborationConfig(), events, payload, true) { true }
         val mixed = WorkRun(this, task, WorkTarget("branch", "auth"), CollaborationConfig(), events, payload, true) { true }
         try {
-            val full = direct.project(agent, profile, "history".repeat(30000), allowRead = false)
-            assertEquals(payload, full.getValue("resource").jsonObject.getValue("text").jsonPrimitive.content)
-            assertTrue(direct.historyOmitted)
+            val historyText = "history".repeat(30000)
+            val full = direct.project(agent, profile, historyText, allowRead = false)
+            val actualFull = JsonInstant.parseToJsonElement(
+                full.getValue("resource").jsonObject.getValue("text").jsonPrimitive.content,
+            ).jsonObject
+            assertEquals(historyText, actualFull.getValue("context").jsonPrimitive.content)
+            assertEquals(
+                JsonInstant.parseToJsonElement(payload).jsonObject,
+                kotlinx.serialization.json.JsonObject(actualFull - "context"),
+            )
+            assertFalse(direct.historyOmitted)
             assertTrue(direct.documentPaths.isEmpty())
             val block = mixed.project(agent.copy(maxMessageBytes = 2500), profile, "prior instruction")
             val wire = JsonInstant.parseToJsonElement(block.getValue("resource").jsonObject.getValue("text").jsonPrimitive.content).jsonObject
@@ -1706,20 +1714,12 @@ class WorkLedgerInstrumentedTest {
                 val run = WorkRun(this, task, WorkTarget("branch", "auth", version = old), CollaborationConfig(),
                     events, payload, true, deliveryVersion = selected.id, freehand = true) { true }
                 val last = run.project(agent, profile, allowRead = false)
-                assertTrue(run.deliveryParts.isNotEmpty())
+                assertTrue(run.deliveryParts.isEmpty())
                 assertTrue(run.documentPaths.isEmpty())
-                val chunks = (run.deliveryParts + last).map { block ->
-                    assertTrue(block.toString().toByteArray().size <= 2200)
-                    JsonInstant.parseToJsonElement(block.getValue("resource").jsonObject.getValue("text").jsonPrimitive.content).jsonObject
-                }
-                assertEquals(payload, chunks.joinToString("") { it.getValue("text").jsonPrimitive.content })
+                val single = JsonInstant.parseToJsonElement(last.getValue("resource").jsonObject.getValue("text").jsonPrimitive.content).jsonObject
+                assertEquals(payload, single.toString())
                 assertTrue(profile.listFiles().orEmpty().isEmpty())
-                run.receivingParts = true
                 run.beforeSend()
-                run.acknowledgeAgy(AcpPromptResult("end_turn", null))
-                assertFalse(run.received)
-                assertEquals(WorkCoverage.PARTIAL, inbox(task).single().coverage)
-                run.receivingParts = false
                 run.acknowledgeAgy(AcpPromptResult("end_turn", null))
                 assertTrue(run.received)
                 assertEquals(WorkCoverage.FULL, inbox(task).single().coverage)

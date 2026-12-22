@@ -11,9 +11,16 @@ internal enum class AgyDelivery { ANSWER, WAITING, EMPTY, INTERNAL_ERROR, INCOMP
 internal const val AGY_EXECUTOR_ERROR = "⚠ agent executor error:"
 private const val AGY_CONSTRUCTION_ERROR = "⚠ failed to construct executor:"
 
-internal fun String.hasAgyExecutorError(): Boolean =
-    AGY_EXECUTOR_ERROR in this || AGY_CONSTRUCTION_ERROR in this &&
-        lineSequence().any { it.trimStart().startsWith(AGY_CONSTRUCTION_ERROR) }
+internal fun String.hasAgyExecutorError(): Boolean {
+    var found = false
+    for (raw in lineSequence()) {
+        val line = raw.trim()
+        if (line.isEmpty()) continue
+        if (!line.startsWith(AGY_EXECUTOR_ERROR) && !line.startsWith(AGY_CONSTRUCTION_ERROR)) return false
+        found = true
+    }
+    return found
+}
 
 // An ACP message can split an executor warning across text chunks, even inside the marker.
 internal fun String.endingAgyErrorPrefix(): String {
@@ -53,7 +60,9 @@ internal fun UIMessage.agyDelivery(result: AcpPromptResult, verifiedModelText: B
     if (role != MessageRole.ASSISTANT || !result.hasExplicitStopReason || result.stopReason != "end_turn" ||
         result.handoffUncertain || stopReason != null
     ) return AgyDelivery.INCOMPLETE
-    if (!verifiedModelText && toRawText().hasAgyExecutorError()) return AgyDelivery.INTERNAL_ERROR
+    if (!verifiedModelText && (toRawText().hasAgyExecutorError() || finalAgyText().hasAgyExecutorError())) {
+        return AgyDelivery.INTERNAL_ERROR
+    }
     if (result.parked || getTools().any {
         it.isPending || AcpParts.status(it) == "background" && !finalAgyText().hasVisibleAgyText() ||
             it.toolName == AcpParts.ASK_QUESTION &&

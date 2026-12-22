@@ -91,7 +91,9 @@ internal fun AntigravityCli.withCatalog(discovered: Map<String, Pair<String, Cli
     val old = models.associateBy { it.modelId }
     val ids = old.keys + discovered.keys
     val available = ids.associateWith { id ->
-        discovered[id]?.second ?: CliModelInfo(unavailableReason = "型号已下架")
+        discovered[id]?.second?.copy(unavailableReason = null)
+            ?: catalog[id]?.copy(unavailableReason = null)
+            ?: CliModelInfo(toolHandoff = true)
     }
     return copy(
         refreshError = null,
@@ -103,11 +105,10 @@ internal fun AntigravityCli.withCatalog(discovered: Map<String, Pair<String, Cli
                 id = previous?.id ?: Uuid.random(),
                 modelId = id,
                 displayName = previous?.displayName ?: discovered.getValue(id).first.ifBlank { id },
-                inputModalities = if (info.vision == CliVision.UNSUPPORTED) listOf(Modality.TEXT)
-                    else listOf(Modality.TEXT, Modality.IMAGE),
+                inputModalities = listOf(Modality.TEXT, Modality.IMAGE),
                 abilities = buildList {
                     if (info.efforts.isNotEmpty()) add(ModelAbility.REASONING)
-                    if (info.toolHandoff) add(ModelAbility.TOOL)
+                    add(ModelAbility.TOOL)
                 },
             )
         },
@@ -125,7 +126,6 @@ private val AcpRuntimeInfo.thought get() = configOptions.firstOrNull { it.catego
 
 internal suspend fun AcpSession.Channel.selectCliModel(id: String, effort: String?): AcpConfigOption? {
     val original = runtime.value
-    check(original.cliModels.any { it.id == id }) { "型号已下架，请刷新模型列表" }
     val model = original.configOptions.firstOrNull { it.category == "model" || it.id == "model" }
     if (model == null) {
         if (original.currentModelId != id) setModel(id)
@@ -133,12 +133,13 @@ internal suspend fun AcpSession.Channel.selectCliModel(id: String, effort: Strin
     val selected = runtime.value
     if (effort != null) {
         val option = selected.thought
-        check(option != null && option.options.any { it.id == effort }) { "思考档位已下架，请改用此型号默认档" }
-        if (option.currentValue != effort) setConfigOption(option.id, effort)
+        if (option == null) setConfigOption("thought_level", effort)
+        else if (option.currentValue != effort) setConfigOption(option.id, effort)
     }
     val actual = runtime.value
-    check((actual.configOptions.firstOrNull { it.id == model?.id }?.currentValue ?: actual.currentModelId) == id &&
-        (effort == null || actual.thought?.currentValue == effort)) { "CLI 未确认型号或思考档位" }
+    val actualModel = actual.configOptions.firstOrNull { it.category == "model" || it.id == "model" }?.currentValue
+        ?: actual.currentModelId
+    check(actualModel == id && (effort == null || actual.thought?.currentValue == effort)) { "CLI 未确认型号或思考档位" }
     return actual.thought
 }
 
@@ -232,7 +233,7 @@ class AntigravityCliRuntime(
     suspend fun ensureCatalogIfNeeded(): AntigravityCli = withContext(Dispatchers.IO) {
         refreshLock.withLock {
             val current = settings.settingsFlow.first { !it.init }.cliProvider()
-            if ((current.models.isEmpty() || current.needsBinding) && current.refreshError == null) probe(null)
+            if (current.models.isEmpty() || current.needsBinding) probe(null)
             else current
         }
     }
@@ -266,51 +267,98 @@ class AntigravityCliRuntime(
                 workspaces.sharedRuntimeManager()?.takeIf { it.isSharedReady() }?.ensureSharedCliDirs()
             }
             if (workspaces.resolveSharedCliWorkspaceId(host) != host) {
-                if (host == original.hostId) publish {
-                    it.copy(sourceRevision = Uuid.random().toString(), refreshError = "本机 CLI 环境未就绪")
-                }
+                if (host == original.hostId) publish { it.copy(refreshError = "本机 CLI 环境未就绪") }
                 throw CliSourceException("本机 CLI 环境未就绪")
             }
             val generation = generation(host)
-            val revision = Uuid.random().toString()
-            val provider = publish {
-                it.copy(hostId = host, generation = generation, sourceRevision = revision,
-                    needsBinding = false, refreshError = null,
-                    catalog = if (host == it.hostId && generation == it.generation) it.catalog else emptyMap())
+            val sameSource = host == original.hostId && generation == original.generation
+            val existingRevision = original.sourceRevision
+            val sameRevision = sameSource && existingRevision != null
+            val revision = if (sameRevision) existingRevision else Uuid.random().toString()
+            val candidate = original.copy(
+                hostId = host,
+                generation = generation,
+                sourceRevision = revision,
+                needsBinding = false,
+                refreshError = null,
+                catalog = if (sameSource) original.catalog else emptyMap(),
+            )
+            if ((host == original.hostId || original.hostId == null) && original.refreshError != null) {
+                publish {
+                    if (it.sourceRevision == original.sourceRevision) it.copy(refreshError = null) else it
+                }
             }
             try {
                 if (!workspaces.hasInstalledAgy(host)) throw CliSourceException("尚未安装 Antigravity CLI")
-                val result = withTimeoutOrNull(AcpSessionManager.PROBE_TIMEOUT_MS) {
-                    queue.run(null, true) { started ->
-                        process(provider, agent) { session, bridge, hooks ->
-                            val observed = kotlinx.coroutines.CompletableDeferred<Unit>()
-                            val route = bridge.openRoute("rk_probe_${Uuid.random().toHexString()}", ActiveTurnContext(
-                                allowExecution = false,
-                                onMcpResponse = { method, _, _ -> if (method == "tools/list") observed.complete(Unit) },
-                            ))
-                            try {
-                                val servers = if (session.agent.mcpHttp) listOf(route.toAcpMcpServerJson()) else emptyList()
-                                val channel = open(null, JsonArray(servers))
-                                started()
-                                val choices = channel.runtime.value.cliModels.distinctBy { it.id }
-                                check(choices.isNotEmpty())
-                                val found = choices.associate { choice ->
-                                    val option = channel.selectCliModel(choice.id, null)
-                                    choice.id to (choice.name to CliModelInfo(
-                                        efforts = option?.options.orEmpty().map { CliEffortOption(it.id, it.name) },
-                                        defaultEffortId = option?.currentValue,
-                                        vision = if (session.agent.imagePrompts) CliVision.UNKNOWN else CliVision.UNSUPPORTED,
-                                    ))
+                var probeSide: Side? = null
+                var probeClean = false
+                try {
+                    val result = withTimeoutOrNull(AcpSessionManager.PROBE_TIMEOUT_MS) {
+                        queue.run(null, true) { started ->
+                            if (sameRevision) {
+                                process(candidate, agent) { session, _, hooks -> discoverModels(session, hooks, started) }
+                            } else {
+                                val side = start(candidate, agent)
+                                probeSide = side
+                                val turn = Turn(side.live.session)
+                                try {
+                                    manager.withSideOperation(side.live) {
+                                        currentCoroutineContext().ensureActive()
+                                        turn.discoverModels(side.live.session, side.hooks, started)
+                                    }
+                                } finally {
+                                    withContext(NonCancellable) {
+                                        val channel = turn.channel
+                                        probeClean = channel != null && runCatching {
+                                            val open = channel.isOpen
+                                            withTimeoutOrNull(3_000L) { channel.close() } != null && open &&
+                                                clearCliSession(File(side.task, "profile"), channel.sessionId)
+                                        }.getOrDefault(false)
+                                    }
                                 }
-                                val handoff = session.agent.canHandoff(hooks) && withTimeoutOrNull(1500) { observed.await() } != null
-                                found.mapValues { (_, value) -> value.first to value.second.copy(toolHandoff = handoff) }
-                            } finally {
-                                route.close()
+                            }
+                        }
+                    } ?: throw CliSourceException("本机 CLI 启动超时")
+                    val published = publish {
+                        val matchesOriginal = it.hostId == original.hostId &&
+                            it.generation == original.generation &&
+                            it.sourceRevision == original.sourceRevision
+                        if (!matchesOriginal) it
+                        else it.copy(
+                            hostId = host,
+                            generation = generation,
+                            sourceRevision = revision,
+                            needsBinding = false,
+                            catalog = if (host == it.hostId && generation == it.generation) it.catalog else emptyMap(),
+                        ).withCatalog(result)
+                    }
+                    probeSide?.let { side ->
+                        probeSide = null
+                        withContext(NonCancellable) {
+                            leases.withLock {
+                                val latest = settings.settingsFlow.value
+                                val tmp = File(side.task, "profile/tmp")
+                                val canReuse = !latest.init &&
+                                    latest.cliProvider().key(CliAgent.find(latest, CliAgent.AGY)) == side.key &&
+                                    probeClean && manager.isSideAlive(side.live) &&
+                                    Files.isDirectory(tmp.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS) &&
+                                    WorkspaceSafeDelete.cleanDirectoryContentsNoFollow(tmp)
+                                if (canReuse) {
+                                    detach()
+                                    resident = side
+                                    scheduleIdle(side)
+                                } else {
+                                    retire(side)
+                                }
                             }
                         }
                     }
-                } ?: throw CliSourceException("本机 CLI 启动超时")
-                return publish { if (it.sourceRevision == revision) it.withCatalog(result) else it }
+                    return published
+                } finally {
+                    probeSide?.let { side ->
+                        withContext(NonCancellable) { retire(side) }
+                    }
+                }
             } catch (failure: Throwable) {
                 if (failure is CancellationException) throw failure
                 val message = when (failure) {
@@ -320,12 +368,37 @@ class AntigravityCliRuntime(
                     else -> "请检查本机 CLI 环境并刷新"
                 }
                 withContext(NonCancellable) {
-                    publish { if (it.sourceRevision == revision) it.copy(refreshError = message) else it }
+                    if (host == original.hostId || original.hostId == null) {
+                        publish {
+                            if (it.sourceRevision == original.sourceRevision) it.copy(refreshError = message) else it
+                        }
+                    }
                 }
                 throw CliSourceException(message)
             }
         } finally {
             probing.value = false
+        }
+    }
+
+    private suspend fun Turn.discoverModels(
+        session: AcpSession,
+        hooks: Set<String>,
+        started: () -> Unit,
+    ): Map<String, Pair<String, CliModelInfo>> {
+        val channel = open(null, JsonArray(emptyList()))
+        started()
+        val choices = channel.runtime.value.cliModels.distinctBy { it.id }
+        check(choices.isNotEmpty())
+        val handoff = session.agent.canHandoff(hooks)
+        return choices.associate { choice ->
+            val option = channel.selectCliModel(choice.id, null)
+            choice.id to (choice.name to CliModelInfo(
+                efforts = option?.options.orEmpty().map { CliEffortOption(it.id, it.name) },
+                defaultEffortId = option?.currentValue,
+                vision = if (session.agent.imagePrompts) CliVision.UNKNOWN else CliVision.UNSUPPORTED,
+                toolHandoff = handoff,
+            ))
         }
     }
 

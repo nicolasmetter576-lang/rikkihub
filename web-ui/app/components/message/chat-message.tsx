@@ -77,7 +77,6 @@ interface ChatMessageProps {
   isLastMessage?: boolean;
   confirmRegeneration?: boolean;
   isCliSession?: boolean;
-  canEditAgyHistory?: boolean;
   assistant?: AssistantProfile | null;
   model?: ProviderModel | null;
   translating?: boolean;
@@ -374,7 +373,6 @@ const ChatMessageActionsRow = React.memo(
     message,
     loading,
     isCliSession = false,
-    canEditAgyHistory = false,
     alignRight,
     confirmRegeneration,
     onQuote,
@@ -395,7 +393,6 @@ const ChatMessageActionsRow = React.memo(
     message: MessageDto;
     loading: boolean;
     isCliSession?: boolean;
-    canEditAgyHistory?: boolean;
     alignRight: boolean;
     confirmRegeneration?: boolean;
     onQuote?: ChatMessageProps["onQuote"];
@@ -488,8 +485,14 @@ const ChatMessageActionsRow = React.memo(
             expectedCurrentId: message.id,
             expectedTargetId: node.messages[selectIndex].id,
           });
-        } catch {
-          toast.error(t("chat_message.branch_changed"));
+        } catch (error) {
+          const isApiError = error instanceof Error && error.name === "ApiError" && "code" in error;
+          const code = isApiError ? (error as { code?: unknown }).code : undefined;
+          const errorCode = isApiError ? (error as { errorCode?: unknown }).errorCode : undefined;
+          const msg = error instanceof Error ? error.message.trim() : "";
+          const simpleMismatch =
+            !isApiError || (code === 409 && (!errorCode || errorCode === "BRANCH_CHANGED"));
+          toast.error(!simpleMismatch && msg ? msg : t("chat_message.branch_changed"));
         } finally {
           setSwitchingBranch(false);
         }
@@ -545,7 +548,7 @@ const ChatMessageActionsRow = React.memo(
       Boolean(onEdit) &&
       (message.role === "USER" || message.role === "ASSISTANT") &&
       (isCliSession
-        ? canEditAgyHistory && agyEditableBody(message) !== null
+        ? agyEditableBody(message) !== null
         : hasEditableContent(message.parts));
     const canTranslate = Boolean(onTranslate) && message.role === "ASSISTANT";
     const activations = React.useMemo(
@@ -553,12 +556,12 @@ const ChatMessageActionsRow = React.memo(
       [message.role, message.parts],
     );
     const qubaguRecords = React.useMemo(
-      () => (!isCliSession && message.role === "ASSISTANT" ? qubaguRecordsOfParts(message.parts) : NO_QUBAGU_RECORDS),
-      [isCliSession, message.role, message.parts],
+      () => (message.role === "ASSISTANT" ? qubaguRecordsOfParts(message.parts) : NO_QUBAGU_RECORDS),
+      [message.role, message.parts],
     );
     const actionDisabled =
       loading || switchingBranch || regenerating || deleting || forking || favoriting;
-    const canReview = !isCliSession && message.role === "ASSISTANT";
+    const canReview = message.role === "ASSISTANT";
     const hasReviewActions = Boolean(activations || canReview);
     const hasReplyActions = Boolean(onToggleFavorite || onRegenerate);
     const hasResultVersion = canSwitchBranch && resultVersion >= 0;
@@ -921,7 +924,6 @@ export const ChatMessage = React.memo(
     isLastMessage = false,
     confirmRegeneration,
     isCliSession = false,
-    canEditAgyHistory = false,
     assistant,
     model,
     translating = false,
@@ -965,7 +967,7 @@ export const ChatMessage = React.memo(
       return (
         <ChatMessageCheckpoint
           message={message}
-          onEdit={isCliSession && !canEditAgyHistory ? undefined : onEdit}
+          onEdit={onEdit}
           onDelete={onDelete}
         />
       );
@@ -1069,7 +1071,6 @@ export const ChatMessage = React.memo(
               message={message}
               loading={loading}
               isCliSession={isCliSession}
-              canEditAgyHistory={canEditAgyHistory}
               alignRight={isUser}
               confirmRegeneration={confirmRegeneration}
               onQuote={onQuote}

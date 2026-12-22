@@ -54,7 +54,7 @@ class CliLongTextTest {
                 error("额度不足")
             }
             messages.single().toText()
-        }.run(input, signature, "翻译", prompt = { p, _ -> listOf(UIMessage.user(p.input)) })
+        }.run(input, signature, "翻译", forceSplit = true, prompt = { p, _ -> listOf(UIMessage.user(p.input)) })
         assertEquals("额度不足", runCatching { run("zh") }.exceptionOrNull()?.message)
         assertEquals(2, events.last().failedSegment)
         assertTrue(events.last().completedText.isNotBlank())
@@ -83,7 +83,7 @@ class CliLongTextTest {
         }
         val first = ask("语气温柔", "v1", false)
         val count = calls
-        assertTrue(count > 1)
+        assertEquals(1, count)
         assertEquals(first, ask("换一版", "v1", false))
         assertEquals(count, calls)
         ask("换一版", "v2", false)
@@ -113,6 +113,7 @@ class CliLongTextTest {
         val model = testChatModel()
         val provider = ScriptedProvider(ArrayDeque(listOf(
             textStepScript("译文", finishReason = "end_turn"),
+            textStepScript("半截", finishReason = "max_tokens"),
             textStepScript("<translation-1>第一段</translation-1><terms>Ada=艾达</terms>", finishReason = "end_turn"),
             textStepScript("<translation-2>第二段</translation-2>", finishReason = "end_turn"),
         )))
@@ -127,7 +128,7 @@ class CliLongTextTest {
         val result = handler.translateText(settings, "词".repeat(38_000), Locale.CHINESE,
             task = LongTextTask(onProgress = { events += it })).toList()
         assertEquals("第一段第二段", result.last())
-        assertEquals(3, provider.streamAttempts.size)
+        assertEquals(4, provider.streamAttempts.size)
         assertTrue(provider.streamParams.all { it.cliEffort == "high" })
         assertTrue(provider.streamMessages.last().first().toText().contains("Ada=艾达"))
         assertTrue(events.any { it.current == 2 && it.completedText == "第一段" })

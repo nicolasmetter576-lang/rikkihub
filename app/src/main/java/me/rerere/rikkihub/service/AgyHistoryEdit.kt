@@ -213,19 +213,104 @@ internal fun UIMessage.agyRevisionText(): String? {
         .takeIf { it.isNotBlank() }
 }
 
+internal fun UIMessage.isAgyAttachmentOnlyUser(): Boolean =
+    !isSynthetic && !isContextCheckpoint && role == MessageRole.USER &&
+        agyRevisionText() == null && parts.any { it.agyFileUrl != null }
+
+internal fun UIMessage.canEditAgyMessage(): Boolean =
+    agyRevisionText() != null || isAgyAttachmentOnlyUser()
+
+internal fun extractAgyEditedFragments(
+    original: UIMessage,
+    editedParts: List<UIMessagePart>,
+): List<String>? {
+    if (!original.canEditAgyMessage()) return null
+    val bodyCount = original.agyBodyParts().size
+    if (editedParts.all { it is UIMessagePart.Text }) {
+        val texts = editedParts.map { (it as UIMessagePart.Text).text }
+        return texts.takeIf { it.size == 1 || (bodyCount > 0 && it.size == bodyCount) }
+    }
+    val origStart = original.bodyStart()
+    val editStart = if (original.role == MessageRole.ASSISTANT) {
+        editedParts.indexOfLast { it is UIMessagePart.Tool || it is UIMessagePart.ServerTool } + 1
+    } else 0
+    val origPrefix = original.parts.take(origStart).filterNot { it is UIMessagePart.Reasoning }
+    val editPrefix = editedParts.take(editStart).filterNot { it is UIMessagePart.Reasoning }
+    if (!origPrefix.sameAgyParts(editPrefix)) return null
+
+    fun splitByFixed(parts: List<UIMessagePart>): Pair<List<UIMessagePart>, List<List<String>>> {
+        val fixed = mutableListOf<UIMessagePart>()
+        val gaps = mutableListOf(mutableListOf<String>())
+        for (part in parts) {
+            when (part) {
+                is UIMessagePart.Reasoning -> continue
+                is UIMessagePart.Text -> gaps.last().add(part.text)
+                else -> {
+                    fixed.add(part)
+                    gaps.add(mutableListOf())
+                }
+            }
+        }
+        return fixed to gaps
+    }
+
+    val (origFixed, origGaps) = splitByFixed(original.parts.drop(origStart))
+    val (editFixed, editGaps) = splitByFixed(editedParts.drop(editStart))
+    if (!origFixed.sameAgyParts(editFixed)) return null
+    if (bodyCount == 0) {
+        return listOf(editGaps.flatten().joinToString(""))
+    }
+    val fragments = mutableListOf<String>()
+    for (g in origGaps.indices) {
+        val expected = origGaps[g].size
+        val actual = editGaps[g]
+        when {
+            expected == 0 && actual.isEmpty() -> Unit
+            expected == 0 -> return null
+            actual.size == expected -> fragments.addAll(actual)
+            expected == 1 && actual.isEmpty() -> fragments.add("")
+            else -> return null
+        }
+    }
+    return fragments
+}
+
 /** The editor owns only the final prose. Attachments and completed actions come from the saved version. */
 internal fun UIMessage.withAgyBody(body: String, fragments: List<String> = emptyList()): List<UIMessagePart> {
-    val unchanged = if (fragments.isEmpty()) body == agyRevisionText() else fragments == agyBodyParts()
+    val currentText = agyRevisionText().orEmpty()
+    val unchanged = if (fragments.isEmpty()) body == currentText && (currentText.isNotEmpty() || !isAgyAttachmentOnlyUser())
+        else fragments == agyBodyParts()
     if (unchanged) return parts.filterNot { it is UIMessagePart.Reasoning }
     val start = bodyStart()
+    val existingTextSlots = parts.drop(start).count { it is UIMessagePart.Text }
+    if (existingTextSlots == 0) {
+        val preserved = parts.filterNot { it is UIMessagePart.Reasoning }
+        val inserted = if (fragments.isNotEmpty()) fragments else listOf(body)
+        return buildList {
+            val head = inserted.firstOrNull().orEmpty()
+            if (head.isNotEmpty()) add(UIMessagePart.Text(head))
+            addAll(preserved)
+            for (extra in inserted.drop(1)) {
+                if (extra.isNotEmpty()) add(UIMessagePart.Text(extra))
+            }
+        }
+    }
     var slot = 0
     return buildList {
         for ((index, part) in parts.withIndex()) {
             when {
                 part is UIMessagePart.Reasoning -> continue
                 index < start || part !is UIMessagePart.Text -> add(part)
-                fragments.isNotEmpty() -> add(UIMessagePart.Text(fragments[slot++]))
-                slot++ == 0 -> add(UIMessagePart.Text(body))
+                fragments.isNotEmpty() -> {
+                    if (slot < fragments.size) add(UIMessagePart.Text(fragments[slot]))
+                    slot++
+                }
+                slot++ == 0 -> if (body.isNotEmpty()) add(UIMessagePart.Text(body))
+            }
+        }
+        if (fragments.isNotEmpty() && slot < fragments.size) {
+            for (extra in fragments.drop(slot)) {
+                if (extra.isNotEmpty()) add(UIMessagePart.Text(extra))
             }
         }
     }
@@ -234,14 +319,17 @@ internal fun UIMessage.withAgyBody(body: String, fragments: List<String> = empty
 internal fun Conversation.editAgyText(messageId: Uuid, text: String, fragments: List<String> = emptyList()): Conversation {
     val node = checkNotNull(getMessageNodeByMessageId(messageId))
     val original = node.currentMessage
-    require(original.id == messageId && original.agyRevisionText() != null && text.isNotBlank())
+    val allowsEmpty = original.role == MessageRole.USER && original.parts.any { it.agyFileUrl != null } &&
+        original.agyRevisionText() != null
+    require(original.id == messageId && original.canEditAgyMessage() && (text.isNotBlank() || allowsEmpty))
     require(!isAgyLocalCommand(messageId) && CompanionRevision.of(original)?.complete != false)
     val (versions, _) = applyEditedMessageNodes(messageNodes, messageId, original.withAgyBody(text, fragments), isCli = false)
+    val commandLike = CliInput.hasCommandHead(text) || fragments.firstOrNull { it.isNotBlank() }?.let(CliInput::hasCommandHead) == true
     val updated = versions.map {
         if (it.id != node.id) it else {
             val replacement = it.currentMessage.copy(
-                parts = it.currentMessage.parts.withoutMessageRecord(CompanionRevision.KEY),
-                literalInput = original.literalInput || original.role == MessageRole.USER && CliInput.hasCommandHead(text),
+                parts = CliInput.stripAgyCommand(it.currentMessage.parts.withoutMessageRecord(CompanionRevision.KEY)),
+                literalInput = original.literalInput || original.role == MessageRole.USER && commandLike,
                 chatModelOverrideId = original.chatModelOverrideId,
                 cliToolScope = original.cliToolScope,
                 cliHistoryStatus = original.cliHistoryStatus?.takeIf { original.role == MessageRole.USER },
@@ -258,29 +346,61 @@ internal class AgyHistoryEdit(
     after: Conversation,
     omitLastQuestion: Boolean,
 ) {
+    private val beforeNodes = before.messageNodes.withoutLocalCommands()
     private val nodes = after.messageNodes.withoutLocalCommands()
     private val old = before.messageNodes.associateBy { it.id }
+    private val afterById = after.messageNodes.associateBy { it.id }
     private val checkpointEnd = nodes.indexOfLast { it.currentMessage.isContextCheckpoint } + 1
+    private val beforeCheckpointEnd = beforeNodes.indexOfLast { it.currentMessage.isContextCheckpoint } + 1
     // A native compaction retains the earlier steps under the same session ID.
     // Only the model-facing selection starts at the latest Room checkpoint.
-    private val timeline = nodes.filterNot { it.currentMessage.isContextCheckpoint }
-        .let { if (omitLastQuestion) it.dropLast(1) else it }
+    private val beforeNonCheckpoint = beforeNodes.filterNot { it.currentMessage.isContextCheckpoint }
+    private val afterNonCheckpoint = nodes.filterNot { it.currentMessage.isContextCheckpoint }
+    private val omittedId = if (omitLastQuestion) beforeNonCheckpoint.lastOrNull()?.id else null
+    private val beforeTimeline = if (omittedId != null) beforeNonCheckpoint.dropLast(1) else beforeNonCheckpoint
+    private val timeline = if (omittedId != null && afterNonCheckpoint.lastOrNull()?.id == omittedId) {
+        afterNonCheckpoint.dropLast(1)
+    } else afterNonCheckpoint
+
+    val deletedNodeIds: Set<Uuid> =
+        beforeTimeline.mapTo(linkedSetOf()) { it.id } - timeline.mapTo(hashSetOf()) { it.id }
+
+    val sameLayout: Boolean = beforeTimeline.map { it.id } == timeline.map { it.id }
+
+    val isDeletionOnly: Boolean = deletedNodeIds.isNotEmpty() && run {
+        var pos = 0
+        timeline.all { node ->
+            while (pos < beforeTimeline.size && beforeTimeline[pos].id != node.id) pos++
+            pos < beforeTimeline.size && run { pos++; true }
+        }
+    }
+
+    val compatibleLayout: Boolean = sameLayout || isDeletionOnly
+
     val changedBehindCheckpoint = nodes.take(checkpointEnd).any {
         !it.currentMessage.isContextCheckpoint && old[it.id]?.currentMessage?.id != it.currentMessage.id
+    } || beforeNodes.take(beforeCheckpointEnd).any {
+        !it.currentMessage.isContextCheckpoint && it.id in deletedNodeIds
     }
-    val changedVersion = timeline.any { old[it.id]?.currentMessage?.id != it.currentMessage.id }
-    val changedBody = timeline.any {
+    val changedVersion = deletedNodeIds.isNotEmpty() || timeline.any { old[it.id]?.currentMessage?.id != it.currentMessage.id }
+    val changedBody = deletedNodeIds.isNotEmpty() || timeline.any {
         val previous = old[it.id]?.currentMessage ?: return@any true
-        previous.id != it.currentMessage.id && (!previous.parts.sameAgyParts(it.currentMessage.parts) || previous.agyRevisionText() != it.currentMessage.agyRevisionText() ||
+        previous.id != it.currentMessage.id && (!previous.parts.sameAgyParts(it.currentMessage.parts) ||
+            previous.agyRevisionText() != it.currentMessage.agyRevisionText() ||
             previous.stopReason != it.currentMessage.stopReason || previous.cliHistoryStatus != it.currentMessage.cliHistoryStatus)
     }
-    private val questions = timeline.indices.filter {
-        timeline[it].role == MessageRole.USER && timeline[it].currentMessage.cliHistoryStatus != "unsent"
+    private val carriedByQuestion = before.cliSession?.agyCarriedByQuestion.orEmpty()
+    private val carriedNodeIds = carriedByQuestion.values.flatten().toSet()
+    private val carriedMsgIds = before.cliSession?.agyCarried.orEmpty()
+    private val beforeQuestions = beforeTimeline.indices.filter {
+        beforeTimeline[it].role == MessageRole.USER &&
+            beforeTimeline[it].currentMessage.cliHistoryStatus != "unsent" &&
+            beforeTimeline[it].id.toString() !in carriedNodeIds &&
+            beforeTimeline[it].currentMessage.id.toString() !in carriedMsgIds
     }
     private val firstNative = before.cliSession?.agyFirstNode
     private val copies = before.cliSession?.agyHistoryCopies.orEmpty()
-    private val owners = before.cliSession?.agyQuestionByAnswer.orEmpty()
-    private val earlierBoundary = before.messageNodes.withoutLocalCommands().let { all ->
+    private val earlierBoundary = beforeNodes.let { all ->
         val boundary = all.indices.lastOrNull { index ->
             all[index].currentMessage.activeCheckpoint || (index > 0 &&
                 all[index].role == MessageRole.ASSISTANT && all[index - 1].role == MessageRole.ASSISTANT)
@@ -288,41 +408,103 @@ internal class AgyHistoryEdit(
         all.drop(boundary + 1).firstOrNull { it.role == MessageRole.USER }?.id
     }
 
-    private fun firstTurn(turns: Int): Int {
-        val start = when {
-            firstNative != null -> questions.indexOfFirst { timeline[it].id.toString() == firstNative }
-            turns == questions.size -> 0
-            else -> questions.indexOfFirst { timeline[it].id == earlierBoundary }
-        }
-        require(start >= 0 && turns > 0 && questions.size - start == turns)
-        return start
+    val selected = after.copy(messageNodes = nodes).activeHistory().let { active ->
+        if (omittedId != null && afterNonCheckpoint.lastOrNull()?.id == omittedId) active.dropLast(1) else active
     }
+
+    private val beforeTranscriptNumbers by lazy {
+        val beforeActive = before.copy(messageNodes = beforeNodes).activeHistory().let { active ->
+            if (omittedId != null) active.dropLast(1) else active
+        }
+        CliPrompts.transcript(beforeActive).associate { it.messageId to it.number }
+    }
+
+    val selectionHash: String by lazy {
+        val digest = MessageDigest.getInstance("SHA-256")
+        fun add(value: String) {
+            val bytes = value.encodeToByteArray()
+            digest.update(byteArrayOf(
+                (bytes.size ushr 24).toByte(), (bytes.size ushr 16).toByte(),
+                (bytes.size ushr 8).toByte(), bytes.size.toByte(),
+            ))
+            digest.update(bytes)
+        }
+        add("agy-selection-v1")
+        for (node in timeline) {
+            val msg = node.currentMessage
+            add(node.id.toString())
+            add(msg.id.toString())
+            add(msg.role.name)
+            add(msg.agyRevisionText().orEmpty())
+            add(msg.stopReason?.name.orEmpty())
+            add(msg.cliHistoryStatus.orEmpty())
+            for (part in msg.parts) {
+                if (part.agyFileUrl != null) add(part.agyFileDigest ?: part.agyFileUrl.orEmpty())
+            }
+        }
+        digest.digest().toHexString()
+    }
+
+    private fun firstTurn(turns: Int): Int {
+        if (turns == 0 && beforeQuestions.isEmpty()) return 0
+        require(turns > 0 && beforeQuestions.size >= turns)
+        val explicit = firstNative?.let { id -> beforeQuestions.indexOfFirst { beforeTimeline[it].id.toString() == id } }
+            ?.takeIf { it >= 0 && beforeQuestions.size - it == turns }
+        if (explicit != null) return explicit
+        if (turns == beforeQuestions.size) return 0
+        val boundary = beforeQuestions.indexOfFirst { beforeTimeline[it].id == earlierBoundary }
+        if (boundary >= 0 && beforeQuestions.size - boundary == turns) return boundary
+        return beforeQuestions.size - turns
+    }
+
     fun turnsBefore(question: Uuid, turns: Int): Int {
         val first = firstTurn(turns)
-        val target = questions.indexOfFirst { timeline[it].currentMessage.id == question }
+        val target = beforeQuestions.indexOfFirst { beforeTimeline[it].currentMessage.id == question }
         require(first >= 0 && target >= first)
         return target - first
     }
 
-    val sameLayout = before.messageNodes.withoutLocalCommands().filterNot { it.currentMessage.isContextCheckpoint }.map { it.id } ==
-        nodes.filterNot { it.currentMessage.isContextCheckpoint }.map { it.id }
-    val selected = after.copy(messageNodes = nodes).activeHistory().let { if (omitLastQuestion) it.dropLast(1) else it }
-
-    private fun entry(position: Int): Entry {
-        val node = timeline[position]
-        val original = old.getValue(node.id).currentMessage
-        val current = node.currentMessage
+    private fun entry(position: Int, turnIndex: Int?): Entry {
+        val beforeNode = beforeTimeline[position]
+        val original = beforeNode.currentMessage
+        val currentNode = afterById[beforeNode.id]
+        fun fixed(message: UIMessage) = message.parts.filterNot { it is UIMessagePart.Text || it is UIMessagePart.Reasoning }
+        val other = fixed(original)
+        if (currentNode == null) {
+            return Entry(
+                assistant = original.role == MessageRole.ASSISTANT,
+                before = original.agyRevisionText().orEmpty(),
+                after = original.agyRevisionText().orEmpty(),
+                selectionChanged = true,
+                mixed = other.isNotEmpty(),
+                interrupted = original.stopReason != null || original.cliHistoryStatus == "uncertain",
+                stoppedAfter = original.stopReason != null || original.cliHistoryStatus == "uncertain",
+                transcriptNumber = beforeTranscriptNumbers[original.id],
+                originalTextParts = if (original.role == MessageRole.USER && other.isNotEmpty()) {
+                    original.parts.filterIsInstance<UIMessagePart.Text>().map { it.text }
+                } else emptyList(),
+                historyCopy = copies[beforeNode.id.toString()],
+                deleted = true,
+                turnIndex = turnIndex,
+            )
+        }
+        val current = currentNode.currentMessage
         val changed = original.id != current.id
         val from = original.agyRevisionText().orEmpty()
         val to = if (changed) current.agyRevisionText().orEmpty() else from
-        fun fixed(message: UIMessage) = message.parts.filterNot { it is UIMessagePart.Text || it is UIMessagePart.Reasoning }
-        val other = fixed(original)
         if (changed) {
-            require(original.role == current.role && from.isNotEmpty() && to.isNotEmpty() && other.sameAgyParts(fixed(current)))
+            val allowsEmptyText = original.role == MessageRole.USER && other.isNotEmpty()
+            require(original.role == current.role &&
+                (from.isNotEmpty() || allowsEmptyText) &&
+                (to.isNotEmpty() || allowsEmptyText) &&
+                other.sameAgyParts(fixed(current)))
         }
         return Entry(
-            current.role == MessageRole.ASSISTANT, from, to, changed, mixed = other.isNotEmpty(),
-            historyCopy = copies[node.id.toString()],
+            assistant = current.role == MessageRole.ASSISTANT,
+            before = from,
+            after = to,
+            selectionChanged = changed,
+            mixed = other.isNotEmpty(),
             interrupted = original.stopReason != null || original.cliHistoryStatus == "uncertain",
             stoppedAfter = current.stopReason != null || current.cliHistoryStatus == "uncertain",
             transcriptNumber = if (changed) CliPrompts.transcript(selected).find { it.messageId == current.id }?.number else null,
@@ -332,48 +514,198 @@ internal class AgyHistoryEdit(
             originalTextParts = if (original.role == MessageRole.USER && other.isNotEmpty()) {
                 original.parts.filterIsInstance<UIMessagePart.Text>().map { it.text }
             } else emptyList(),
+            historyCopy = copies[beforeNode.id.toString()],
+            deleted = false,
+            turnIndex = turnIndex,
         )
     }
 
-    private fun answer(turn: Int): Int? {
-        val end = questions.getOrNull(turn + 1) ?: timeline.size
-        return (end - 1 downTo questions[turn] + 1).firstOrNull {
-            val owner = owners[timeline[it].id.toString()]
-            timeline[it].role == MessageRole.ASSISTANT && (owner == null || owner == timeline[questions[turn]].id.toString())
+    private fun carriedPositionsFor(turnIndex: Int): List<Int> {
+        val questionPos = beforeQuestions[turnIndex]
+        val hostNodeId = beforeTimeline[questionPos].id.toString()
+        val explicit = carriedByQuestion[hostNodeId]
+        if (explicit != null) {
+            val posByNodeId = beforeTimeline.withIndex().associate { it.value.id.toString() to it.index }
+            return explicit.mapNotNull { cid ->
+                posByNodeId[cid]?.takeIf { it < questionPos && beforeTimeline[it].role == MessageRole.USER }
+            }
+        }
+        val prevTurnEnd = if (turnIndex > 0) beforeQuestions[turnIndex - 1] + 1 else 0
+        return (prevTurnEnd until questionPos).filter { pos ->
+            val node = beforeTimeline[pos]
+            node.role == MessageRole.USER &&
+                node.currentMessage.cliHistoryStatus != "unsent" &&
+                (node.id.toString() in carriedNodeIds || node.currentMessage.id.toString() in carriedMsgIds)
         }
     }
 
-    fun nativeRows(turns: Int, includeEarlier: Boolean, earlier: (List<UIMessage>) -> String): List<Entry> {
-        val offset = firstTurn(turns)
-        val first = questions[offset]
-        val target = buildList {
-            for (turn in offset until questions.size) {
-                add(entry(questions[turn]))
-                add(answer(turn)?.let(::entry) ?: Entry(true, "", interrupted = true))
+    private fun userGroupEntry(turnIndex: Int, nativeTurn: Int): Entry {
+        val questionPos = beforeQuestions[turnIndex]
+        val carried = carriedPositionsFor(turnIndex)
+        if (carried.isEmpty()) return entry(questionPos, nativeTurn)
+        val groupPositions = carried + questionPos
+        val hostNode = beforeTimeline[questionPos]
+        val beforeMsgs = groupPositions.map { beforeTimeline[it].currentMessage }
+        val afterMsgs = groupPositions.mapNotNull { pos -> afterById[beforeTimeline[pos].id]?.currentMessage }
+        fun fixed(message: UIMessage) = message.parts.filterNot { it is UIMessagePart.Text || it is UIMessagePart.Reasoning }
+        fun joinGroup(msgs: List<UIMessage>): String = buildString {
+            for (i in msgs.indices) {
+                append(msgs[i].agyRevisionText().orEmpty())
+                if (i < msgs.lastIndex) append("\n\n")
             }
         }
-        val changed = timeline.drop(first).count { old[it.id]?.currentMessage?.id != it.currentMessage.id }
-        require(target.count { it.selectionChanged } == changed)
-        val changedPrefix = (0 until first).firstOrNull { index ->
-            val node = timeline[index]
-            old.getValue(node.id).currentMessage.id != node.currentMessage.id
+        fun groupTextGaps(msgs: List<UIMessage>): List<String> {
+            val gaps = mutableListOf(StringBuilder())
+            for ((idx, msg) in msgs.withIndex()) {
+                for (part in msg.parts) when (part) {
+                    is UIMessagePart.Reasoning -> continue
+                    is UIMessagePart.Text -> gaps.last().append(part.text)
+                    else -> gaps.add(StringBuilder())
+                }
+                if (idx < msgs.lastIndex) gaps.last().append("\n\n")
+            }
+            return gaps.map { it.toString() }
+        }
+        val fixedBefore = beforeMsgs.flatMap(::fixed)
+        val from = joinGroup(beforeMsgs)
+        if (afterMsgs.isEmpty()) {
+            return Entry(
+                assistant = false,
+                before = from,
+                after = from,
+                selectionChanged = true,
+                mixed = fixedBefore.isNotEmpty(),
+                interrupted = hostNode.currentMessage.stopReason != null || hostNode.currentMessage.cliHistoryStatus == "uncertain",
+                stoppedAfter = hostNode.currentMessage.stopReason != null || hostNode.currentMessage.cliHistoryStatus == "uncertain",
+                transcriptNumber = beforeTranscriptNumbers[hostNode.currentMessage.id],
+                originalTextParts = if (fixedBefore.isNotEmpty()) groupTextGaps(beforeMsgs) else emptyList(),
+                historyCopy = copies[hostNode.id.toString()],
+                deleted = true,
+                turnIndex = nativeTurn,
+            )
+        }
+        val changed = groupPositions.any { pos ->
+            val beforeNode = beforeTimeline[pos]
+            beforeNode.id in deletedNodeIds || afterById[beforeNode.id]?.currentMessage?.id != beforeNode.currentMessage.id
+        }
+        val fixedAfter = afterMsgs.flatMap(::fixed)
+        val to = if (changed) joinGroup(afterMsgs) else from
+        if (changed) {
+            val allowsEmpty = fixedBefore.isNotEmpty()
+            require((from.isNotEmpty() || allowsEmpty) && (to.isNotEmpty() || allowsEmpty) &&
+                fixedBefore.sameAgyParts(fixedAfter))
+        }
+        val survivingHost = afterById[hostNode.id]?.currentMessage ?: afterMsgs.last()
+        return Entry(
+            assistant = false,
+            before = from,
+            after = to,
+            selectionChanged = changed,
+            mixed = fixedBefore.isNotEmpty(),
+            interrupted = hostNode.currentMessage.stopReason != null || hostNode.currentMessage.cliHistoryStatus == "uncertain",
+            stoppedAfter = survivingHost.stopReason != null || survivingHost.cliHistoryStatus == "uncertain",
+            transcriptNumber = if (changed) CliPrompts.transcript(selected).find { it.messageId == survivingHost.id }?.number else null,
+            textParts = if (changed && fixedBefore.isNotEmpty()) groupTextGaps(afterMsgs) else emptyList(),
+            originalTextParts = if (fixedBefore.isNotEmpty()) groupTextGaps(beforeMsgs) else emptyList(),
+            historyCopy = copies[hostNode.id.toString()],
+            deleted = false,
+            turnIndex = nativeTurn,
+        )
+    }
+
+    private fun answers(turn: Int): List<Int> {
+        val end = beforeQuestions.getOrNull(turn + 1) ?: beforeTimeline.size
+        return (beforeQuestions[turn] + 1 until end).filter { beforeTimeline[it].role == MessageRole.ASSISTANT }
+    }
+
+    fun nativeRows(turns: Int, includeEarlier: Boolean, earlier: (List<UIMessage>) -> String): List<Entry> {
+        if (turns == 0 && beforeQuestions.isEmpty() && beforeTimeline.all { it.role == MessageRole.ASSISTANT }) {
+            return beforeTimeline.indices.map { entry(it, -1) }
+        }
+        val offset = firstTurn(turns)
+        val first = beforeQuestions[offset]
+        val firstGroupStart = carriedPositionsFor(offset).minOrNull() ?: first
+        val includeLeading = offset == 0 && firstGroupStart > 0 && beforeTimeline.take(firstGroupStart).all { it.role == MessageRole.ASSISTANT }
+        val groupedUserPositions = mutableSetOf<Int>()
+        var expectedGroupedMutations = 0
+        val target = buildList {
+            if (includeLeading) {
+                for (i in 0 until firstGroupStart) add(entry(i, -1))
+            }
+            for (turn in offset until beforeQuestions.size) {
+                val nativeTurn = turn - offset
+                val questionPos = beforeQuestions[turn]
+                val carried = carriedPositionsFor(turn)
+                val group = carried + questionPos
+                groupedUserPositions.addAll(group)
+                if (group.any { pos ->
+                        val node = beforeTimeline[pos]
+                        node.id in deletedNodeIds || afterById[node.id]?.currentMessage?.id != node.currentMessage.id
+                    }) expectedGroupedMutations++
+                val userEntry = userGroupEntry(turn, nativeTurn)
+                add(userEntry)
+                val turnAnswers = answers(turn)
+                if (turnAnswers.isEmpty()) {
+                    if (!userEntry.deleted) add(Entry(true, "", interrupted = true, turnIndex = nativeTurn))
+                } else {
+                    for (ans in turnAnswers) add(entry(ans, nativeTurn))
+                }
+            }
+        }
+        val nativeStartPos = if (includeLeading) 0 else minOf(first, firstGroupStart)
+        val otherMutations = (nativeStartPos until beforeTimeline.size).count { pos ->
+            if (pos in groupedUserPositions) return@count false
+            val node = beforeTimeline[pos]
+            node.id in deletedNodeIds || afterById[node.id]?.currentMessage?.id != node.currentMessage.id
+        }
+        require(target.count { it.selectionChanged } == expectedGroupedMutations + otherMutations)
+        val changedPrefix = (0 until nativeStartPos).firstOrNull { index ->
+            val node = beforeTimeline[index]
+            node.id in deletedNodeIds || afterById[node.id]?.currentMessage?.id != node.currentMessage.id
         }
         if (changedPrefix == null && !includeEarlier) return target
-        val prefix = selected.take((selected.size - timeline.size + first).coerceAtLeast(0))
+        val deletedPrefix = beforeTimeline.take(nativeStartPos).count { it.id in deletedNodeIds }
+        val prefix = selected.take((selected.size - timeline.size + nativeStartPos - deletedPrefix).coerceAtLeast(0))
         if (prefix.isEmpty()) return target
+        val hostIndex = target.indexOfFirst { !it.assistant && !it.deleted }
+        if (hostIndex < 0) return target
         return target.toMutableList().apply {
-            this[0] = target.first().copy(earlier = earlier(prefix), selectionChanged = true,
-                earlierChange = changedPrefix?.let(::entry))
+            this[hostIndex] = target[hostIndex].copy(
+                earlier = earlier(prefix),
+                selectionChanged = true,
+                earlierChange = changedPrefix?.let { entry(it, -1) },
+            )
         }
     }
 
     fun nativeStart(turns: Int, selectedCount: Int): Int {
-        val start = (timeline.size - selectedCount).coerceAtLeast(0)
+        val start = (beforeTimeline.size - selectedCount).coerceAtLeast(0)
+        if (turns == 0 && beforeQuestions.isEmpty()) {
+            return beforeTimeline.indices.count { it < start }
+        }
+        val offset = firstTurn(turns)
+        val first = beforeQuestions[offset]
+        val firstGroupStart = carriedPositionsFor(offset).minOrNull() ?: first
         var dropped = 0
-        for (turn in firstTurn(turns) until questions.size) {
-            if (questions[turn] >= start) break
+        if (offset == 0 && firstGroupStart > 0 && beforeTimeline.take(firstGroupStart).all { it.role == MessageRole.ASSISTANT }) {
+            for (i in 0 until firstGroupStart) {
+                if (i >= start) return dropped
+                dropped++
+            }
+        }
+        for (turn in offset until beforeQuestions.size) {
+            val turnStart = minOf(beforeQuestions[turn], carriedPositionsFor(turn).minOrNull() ?: beforeQuestions[turn])
+            if (turnStart >= start) break
             dropped++
-            if ((answer(turn) ?: questions[turn]) < start) dropped++
+            val turnAnswers = answers(turn)
+            if (turnAnswers.isEmpty()) {
+                if (beforeQuestions[turn] < start) dropped++
+            } else {
+                for (ans in turnAnswers) {
+                    if (ans >= start) return dropped
+                    dropped++
+                }
+            }
         }
         return dropped
     }

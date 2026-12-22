@@ -129,7 +129,7 @@ internal fun cliCatalogControls(settings: Settings, provider: AntigravityCli): C
     }
     LaunchedEffect(runtime, busy, provider.sourceRevision) { hosts = runtime.hosts() }
     LaunchedEffect(runtime) {
-        if (provider.enabled && (provider.models.isEmpty() || provider.needsBinding) && provider.refreshError == null) {
+        if (provider.enabled && (provider.models.isEmpty() || provider.needsBinding || provider.refreshError != null)) {
             probe(null, automatic = true)
         }
     }

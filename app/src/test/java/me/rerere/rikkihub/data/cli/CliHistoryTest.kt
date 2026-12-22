@@ -267,8 +267,11 @@ class CliHistoryTest {
             put("type", "resource")
             putJsonObject("resource") { put("text", "\n".repeat(88_000)) }
         }
-        assertEquals(180_000 - event.toString().toByteArray().size - 2, CliHistory.historyBudget(agent, "", listOf(event)))
-        assertEquals(0, CliHistory.historyBudget(agent, "a".repeat(600_000), listOf(event)))
+        assertEquals(CliHistory.INLINE_HISTORY_MAX_BYTES, CliHistory.historyBudget(agent, "", listOf(event)))
+        assertEquals(CliHistory.INLINE_HISTORY_MAX_BYTES, CliHistory.historyBudget(agent, "a".repeat(600_000), listOf(event)))
+        val capped = agent.copy(maxMessageBytes = 180_000, maxTurnBytes = 720_000)
+        assertEquals(180_000 - event.toString().toByteArray().size - 2, CliHistory.historyBudget(capped, "", listOf(event)))
+        assertEquals(0, CliHistory.historyBudget(capped, "a".repeat(600_000), listOf(event)))
     }
 
     @Test

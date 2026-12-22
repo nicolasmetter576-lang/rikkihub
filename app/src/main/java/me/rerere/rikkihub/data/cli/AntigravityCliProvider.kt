@@ -23,7 +23,6 @@ import kotlinx.serialization.json.putJsonObject
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.core.UsageAccumulator
 import me.rerere.ai.core.UsageUpdate
-import me.rerere.ai.provider.CliVision
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.Provider
 import me.rerere.ai.provider.ProviderSetting.AntigravityCli
@@ -33,6 +32,7 @@ import me.rerere.ai.ui.StreamChunk
 import me.rerere.ai.ui.StreamChunkHandler
 import me.rerere.ai.ui.UIMessage
 import me.rerere.rikkihub.data.ai.UsageAccountSlot
+import java.io.IOException
 import kotlin.uuid.Uuid
 
 internal class CliDeliveryGuard(private val valid: suspend () -> Boolean) :
@@ -87,24 +87,24 @@ class AntigravityCliProvider(val runtime: AntigravityCliRuntime) : Provider<Anti
         val model = params.model
         val id = model.modelId
         require(providerSetting.id == AntigravityCli.ID && providerSetting.models.any { it.id == model.id && it.modelId == id })
-        providerSetting.unavailableReason(id, params.cliEffort)?.let { throw CliSourceException(it) }
-        val info = providerSetting.catalog.getValue(id)
+        if (providerSetting.hostId == null) throw CliSourceException("请绑定本机 CLI 环境")
         val agent = runtime.requireCurrent(providerSetting)
         val received = UsageAccumulator()
         val request = Uuid.random().toHexString()
         val server = "rk_$request"
         val events = CliResponse { trySend(it) }
         val guard = currentCoroutineContext()[CliDeliveryGuard]
-        val tools = cliTools(params, info.toolHandoff)
         val batch = runtime.queue.run(params.sessionId, params.cliBackground) { started ->
             guard?.verify()
-            val handoff = AntigravityCliHandoff(server, tools)
+            val handoff = AntigravityCliHandoff(server, params.tools)
+            var activeTurn = handoff
             val input = AntigravityCliInput.prepare(messages, server, handoff.exposed, params.cliRecentOnly)
             try {
                 runtime.process(providerSetting, agent, params.sensitiveContent) { session, bridge, hooks ->
-                    if (input.images > 0 && (!session.agent.imagePrompts || info.vision == CliVision.UNSUPPORTED)) throw CliImageException()
-                    val effective = cliTools(params, info.toolHandoff && session.agent.canHandoff(hooks))
-                    val turn = if (effective.size == tools.size) handoff else AntigravityCliHandoff(server, effective)
+                    if (input.images > 0 && !session.agent.imagePrompts) throw CliImageException()
+                    val effective = cliTools(params, session.agent.canHandoff(hooks))
+                    val turn = if (effective.size == params.tools.size) handoff else AntigravityCliHandoff(server, effective)
+                    activeTurn = turn
                     val material = if (turn === handoff) input else
                         AntigravityCliInput.prepare(messages, server, turn.exposed, params.cliRecentOnly)
                     val meta = buildJsonObject {
@@ -153,15 +153,21 @@ class AntigravityCliProvider(val runtime: AntigravityCliRuntime) : Provider<Anti
                 throw error
             } catch (error: Exception) {
                 if (error is CliInputTooLargeException) throw error
-                if (error is CliHandoffException || handoff.hasCalls) {
+                if (error is CliHandoffException || activeTurn.hasCalls) {
                     val failure = error as? CliHandoffException ?: CliHandoffException("ACP interrupted")
                     Log.w("AntigravityCliProvider", failure.diagnostic)
                     throw failure
                 }
                 if (error is CliSourceException || error is CliToolsUnavailableException || error is CliImageException) throw error
+                if (error is IOException) throw error
                 if (error is IllegalStateException && !error.message.isNullOrBlank()) throw CliSourceException(error.message!!)
-                if (error is AcpException && error.code == -32000) throw CliSourceException("请登录 Antigravity CLI")
-                throw CliSourceException("本机 CLI 请求未完成，请检查登录、型号和档位")
+                if (error is AcpException) {
+                    if (error.code == AcpException.AUTH_REQUIRED) throw CliSourceException("请登录 Antigravity CLI")
+                    val detail = error.message?.trim().orEmpty()
+                    throw CliSourceException(detail.ifEmpty { "本机 CLI 请求未完成，请检查登录、型号和档位" })
+                }
+                throw CliSourceException(error.message?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: "本机 CLI 请求未完成，请检查登录、型号和档位")
             }
         }
         runtime.requireCurrent(providerSetting)
@@ -180,8 +186,8 @@ internal class CliResponse(private val emit: (StreamChunk) -> Unit) {
     private var part = 0
     private var reasoning: Boolean? = null
     private var visible = false
-    private var warning = ""
-    private var failed = false
+    private val body = StringBuilder()
+    private var prose = false
 
     fun update(update: JsonObject) {
         val thought = when (update.str("sessionUpdate")) {
@@ -191,12 +197,21 @@ internal class CliResponse(private val emit: (StreamChunk) -> Unit) {
         }
         val text = update.obj("content")?.str("text") ?: return
         if (!thought) {
-            val combined = warning + text
-            if (combined.hasAgyExecutorError()) failed = true
-            warning = combined.endingAgyErrorPrefix()
             visible = visible || text.hasVisibleAgyText()
+            if (!prose) {
+                if (body.length + text.length <= MAX_ERROR_BUFFER) {
+                    body.append(text)
+                    val trimmed = body.toString().trimStart()
+                    if (trimmed.isNotEmpty() && !couldBeBareExecutorError(trimmed)) {
+                        prose = true
+                        body.clear()
+                    }
+                } else {
+                    prose = true
+                    body.clear()
+                }
+            }
         }
-        if (failed) return
         if (thought != reasoning) {
             closePart()
             reasoning = thought
@@ -208,12 +223,23 @@ internal class CliResponse(private val emit: (StreamChunk) -> Unit) {
 
     private fun closePart() {
         reasoning?.let { emit(if (it) StreamChunk.ReasoningEnd("$part") else StreamChunk.TextEnd("$part")) }
+        reasoning = null
     }
 
     fun checkEnd(result: AcpPromptResult, tools: Boolean) {
         closePart()
-        if (failed || !result.hasExplicitStopReason || result.stopReason !in setOf("end_turn", "max_tokens") ||
+        val bareError = !tools && !prose && body.toString().hasAgyExecutorError()
+        if (bareError || !result.hasExplicitStopReason || result.stopReason !in setOf("end_turn", "max_tokens") ||
             !visible && !tools
         ) throw CliSourceException("本机 CLI 未返回完整答复")
+    }
+
+    private companion object {
+        const val MAX_ERROR_BUFFER = 4096
+        const val AGY_CONSTRUCTION_ERROR = "⚠ failed to construct executor:"
+        val MARKERS = listOf(AGY_EXECUTOR_ERROR, AGY_CONSTRUCTION_ERROR)
+
+        fun couldBeBareExecutorError(trimmedStart: String): Boolean =
+            MARKERS.any { marker -> trimmedStart.startsWith(marker) || marker.startsWith(trimmedStart) }
     }
 }

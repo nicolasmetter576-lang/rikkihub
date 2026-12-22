@@ -40,7 +40,7 @@ test("CLI empty group survives filtering, wakes only when it can and keeps an in
   const empty = { ...provider, models: [], catalog: {}, hostId: null };
   assert.deepEqual(modelSections([empty, { ...empty, type: "google" }], () => true, "").map(s => s.provider.id), ["phone"]);
   assert.equal(cliNeedsCatalog(empty), true);
-  assert.equal(cliNeedsCatalog({ ...empty, refreshError: "请登录" }), false);
+  assert.equal(cliNeedsCatalog({ ...empty, refreshError: "请登录" }), true);
   const query = new QueryClient();
   query.setQueryData(["providers/antigravity-cli", "status"], { hosts: [], refreshing: false });
   const html = renderToStaticMarkup(createElement(QueryClientProvider, { client: query },
@@ -51,12 +51,13 @@ test("CLI empty group survives filtering, wakes only when it can and keeps an in
   query.clear();
 });
 
-test("cached native effort IDs drive inline badges and trigger labels, including withdrawn choices", () => {
+test("cached native effort IDs drive inline badges and trigger labels without blocking on stale cache", () => {
   assert.equal(choiceDetails(settings, chatChoice(settings), String).label, "Neon · 高");
-  assert.equal(choiceDetails(settings, { modelId: model.id, cliEffort: "gone" }, String).label, "Neon · effortMissing");
+  assert.equal(choiceDetails(settings, { modelId: model.id, cliEffort: "gone" }, String).label, "Neon");
   assert.equal(cliIssue(provider, model, null, "vision"), null);
-  assert.equal(cliIssue(provider, model, null, "tools"), "noHooks");
-  assert.equal(cliIssue({ ...provider, catalog: { neon: { ...provider.catalog.neon, vision: "UNSUPPORTED" } } }, model, null, "vision"), "textOnly");
+  assert.equal(cliIssue(provider, model, null, "tools"), null);
+  assert.equal(cliIssue({ ...provider, catalog: { neon: { ...provider.catalog.neon, vision: "UNSUPPORTED" } } }, model, null, "vision"), null);
+  assert.equal(cliIssue({ ...provider, hostId: null, needsBinding: true }, model, null, "tools"), "bind");
   const html = renderToStaticMarkup(createElement(Efforts, { provider, nativeId: "neon", value: "hi", onChange() {} }));
   assert.match(html, /默认/);
   assert.match(html, /aria-pressed="true"[^>]*>高/);

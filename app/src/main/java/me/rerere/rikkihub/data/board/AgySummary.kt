@@ -30,7 +30,6 @@ import me.rerere.rikkihub.service.ChunkCompressionPlanner
 import me.rerere.rikkihub.service.CompressErrorCodes
 import me.rerere.rikkihub.service.CompressRejectedException
 import me.rerere.rikkihub.service.DEFAULT_UNKNOWN_WINDOW_CHUNK_BUDGET
-import me.rerere.rikkihub.service.cliPromptOverCap
 import me.rerere.rikkihub.service.cliTextBlock
 import me.rerere.rikkihub.service.prepareChunkingInputs
 import me.rerere.rikkihub.service.serializeMessageForChunking
@@ -49,7 +48,8 @@ internal class AgySummary(
     focus: String,
     private val status: CollaborationStatus,
 ) {
-    private val planner: ChunkCompressionPlanner
+    private val singlePrompt: String?
+    private val planner: ChunkCompressionPlanner?
     private val initial: String
     private val originalTokens: Int
     val estimate: Int
@@ -67,17 +67,32 @@ internal class AgySummary(
         val final = { prev: String, segment: String, size: Int ->
             buildChunkFinalPrompt(structure, prev, segment, focus, size, locale)
         }
-        val fits = { text: String -> cliPromptOverCap(target.agent, SYSTEM, listOf(cliTextBlock(text))) == null }
-        val (parts, previous) = prepareChunkingInputs(
-            materials, previousSummary.orEmpty(), config.summaryTokens, BUDGET, stage, final, fits,
-        )
-        initial = previous
-        planner = ChunkCompressionPlanner(parts, config.summaryTokens, stage, final, fits)
-        if (!planner.canFitEmptyPrompts(initial, BUDGET)) {
-            throw CompressRejectedException(CompressErrorCodes.COMPRESS_FAILED, status.agyLimit)
+        val maxMessageBytes = target.agent.maxMessageBytes
+        if (maxMessageBytes == null) {
+            initial = previousSummary.orEmpty()
+            planner = null
+            singlePrompt = final(initial, materials.joinToString("\n\n"), config.summaryTokens)
+            estimate = 1
+        } else {
+            val maxTurnBytes = target.agent.maxTurnBytes
+            val systemBytes = SYSTEM.toByteArray().size
+            val fits = { text: String ->
+                val bytes = text.toByteArray().size
+                bytes <= maxMessageBytes && (maxTurnBytes == null || bytes + systemBytes <= maxTurnBytes)
+            }
+            val (parts, previous) = prepareChunkingInputs(
+                materials, previousSummary.orEmpty(), config.summaryTokens, BUDGET, stage, final, fits,
+            )
+            initial = previous
+            singlePrompt = null
+            val activePlanner = ChunkCompressionPlanner(parts, config.summaryTokens, stage, final, fits)
+            if (!activePlanner.canFitEmptyPrompts(initial, BUDGET)) {
+                throw CompressRejectedException(CompressErrorCodes.COMPRESS_FAILED, status.agyLimit)
+            }
+            planner = activePlanner
+            estimate = activePlanner.estimateChunkCount(initial, BUDGET, maxCap = config.maxChunkRequests + 1)
+            if (estimate > config.maxChunkRequests) throw CompressionRequestLimitException(config.maxChunkRequests)
         }
-        estimate = planner.estimateChunkCount(initial, BUDGET, maxCap = config.maxChunkRequests + 1)
-        if (estimate > config.maxChunkRequests) throw CompressionRequestLimitException(config.maxChunkRequests)
     }
 
     suspend fun generate(
@@ -102,9 +117,24 @@ internal class AgySummary(
         while (true) {
             currentCoroutineContext().ensureActive()
             if (calls >= config.maxChunkRequests) throw CompressionRequestLimitException(config.maxChunkRequests)
-            val next = planner.nextSegment(index, offset, summary, BUDGET)
-            total = if (next.isFinal) calls + 1 else maxOf(total, calls + 2)
-            if (total > config.maxChunkRequests) throw CompressionRequestLimitException(config.maxChunkRequests)
+            val nextPrompt: String
+            val isFinal: Boolean
+            var nextIndex = index
+            var nextOffset = offset
+            val activePlanner = planner
+            if (activePlanner == null) {
+                nextPrompt = checkNotNull(singlePrompt)
+                isFinal = true
+                total = 1
+            } else {
+                val next = activePlanner.nextSegment(index, offset, summary, BUDGET)
+                nextPrompt = next.prompt
+                isFinal = next.isFinal
+                nextIndex = next.nextIndex
+                nextOffset = next.nextOffset
+                total = if (isFinal) calls + 1 else maxOf(total, calls + 2)
+                if (total > config.maxChunkRequests) throw CompressionRequestLimitException(config.maxChunkRequests)
+            }
             if (currentTarget(conversation) != target) {
                 throw CompressRejectedException(CompressErrorCodes.CONVERSATION_CHANGED, status.accessChanged)
             }
@@ -115,7 +145,7 @@ internal class AgySummary(
                     target = target,
                     serverName = "rikkihub-summary-${Uuid.random()}",
                     system = SYSTEM,
-                    blocks = listOf(cliTextBlock(next.prompt)),
+                    blocks = listOf(cliTextBlock(nextPrompt)),
                     tools = emptyMap(),
                     limitError = status.agyLimit,
                     optionsError = status.summaryOptions,
@@ -160,13 +190,10 @@ internal class AgySummary(
             }
             summary = response.compressionSummaryOrNull()?.takeIf { it.isNotBlank() }
                 ?: throw CompressRejectedException(CompressErrorCodes.SUMMARY_INCOMPLETE, status.summaryEmpty)
-            if (cliPromptOverCap(target.agent, SYSTEM, listOf(cliTextBlock(summary))) != null) {
-                throw CompressRejectedException(CompressErrorCodes.SUMMARY_TRUNCATED, status.agyLimit)
-            }
             onProgress(calls, calls, total, usage)
-            if (next.isFinal) break
-            index = next.nextIndex
-            offset = next.nextOffset
+            if (isFinal) break
+            index = nextIndex
+            offset = nextOffset
         }
         if (TokenCounter.count(summary) >= originalTokens) {
             throw CompressRejectedException(CompressErrorCodes.COMPRESS_FAILED, status.summaryNotSmaller)

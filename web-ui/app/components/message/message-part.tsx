@@ -176,7 +176,7 @@ interface MessagePartsProps {
   /** Server-validated charts of this message (MessageDto.charts). */
   charts?: ChartDto[] | null;
   loading?: boolean;
-  /** Workspace CLI sessions skip display-only regex projection. */
+  /** Kept for caller compatibility; CLI sessions share display projection and Tavern HTML rendering. */
   isCliSession?: boolean;
   /** Role of the message: assistant text hides its per-turn title tag. */
   role?: string;
@@ -227,7 +227,6 @@ export const MessageParts = React.memo(
     display,
     charts,
     loading = false,
-    isCliSession = false,
     tavernView = false,
     role,
     onToolApproval,
@@ -334,7 +333,7 @@ export const MessageParts = React.memo(
             return <ChartPart key={`chart-${block.index}`} spec={block.spec} />;
           }
 
-          if (tavernView && !isCliSession && !loading && role === "ASSISTANT" &&
+          if (tavernView && !loading && role === "ASSISTANT" &&
             messageId && conversationId && block.part.type === "text" && block.part.text.includes("```")) {
             return (
               <TextPart key={`content-${block.index}`} text={block.part.text} onClickCitation={onClickCitation}

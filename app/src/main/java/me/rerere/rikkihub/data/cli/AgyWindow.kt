@@ -20,7 +20,7 @@ internal class AgyWindow private constructor(
     fun encode(): String = "$count $start $fullHash $prefixHash" + (physical?.let { " $it" } ?: "")
 
     fun merge(full: File, active: File, sessionId: String, history: List<Entry>) {
-        require(history.size >= count && history.size % 2 == 0)
+        require(history.size >= count)
         AgyMixedHistory.merge(full, active, sessionId, history.drop(count), sealedSteps) { steps ->
             require(hash(steps, legacy = physical == null) == prefixHash)
         }
@@ -34,7 +34,7 @@ internal class AgyWindow private constructor(
             require(parts.size in 4..5)
             val count = parts[0].toInt()
             val start = parts[1].toInt()
-            require(count in 2..Int.MAX_VALUE - 2 && count % 2 == 0 && start in 0..count)
+            require(count in 1..Int.MAX_VALUE - 2 && start in 0..count)
             require(hashPattern.matches(parts[2]) && hashPattern.matches(parts[3]))
             val physical = parts.getOrNull(4)?.toInt()?.also { require(it > 0) }
             require(start > 0 || physical != null)
@@ -42,7 +42,7 @@ internal class AgyWindow private constructor(
         }
 
         fun capture(root: File, sessionId: String, count: Int, start: Int, fullHash: String): AgyWindow {
-            require(count >= 2 && count % 2 == 0 && start in 0..count)
+            require(count >= 1 && start in 0..count)
             val steps = AgyHistoryRewriter.mixedReplay(root, sessionId)
             return AgyWindow(count, start, fullHash, hash(steps, legacy = false), steps.size)
         }

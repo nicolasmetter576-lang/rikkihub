@@ -110,6 +110,7 @@ export interface ChatInputProps {
   pureText?: boolean;
   cacheWarm?: CacheWarmState | null;
   isEditing?: boolean;
+  hasOtherEditText?: boolean;
   onValueChange: (value: string) => void;
   onAddParts: (parts: UIMessagePart[]) => void | boolean;
   shouldDeleteFileOnRemove?: (part: UIMessagePart) => boolean;
@@ -445,6 +446,7 @@ function ChatInputInner({
   pureText = false,
   cacheWarm = null,
   isEditing = false,
+  hasOtherEditText = false,
   onValueChange,
   onAddParts,
   shouldDeleteFileOnRemove,
@@ -684,12 +686,12 @@ function ChatInputInner({
     onValueChange(next);
   }, [onValueChange, t, value]);
 
-  const isEmpty = value.trim().length === 0 && attachments.length === 0;
+  const isEmpty = value.trim().length === 0 && attachments.length === 0 && !hasOtherEditText;
 
   // 与 App 一致：生成中有输入 → 发送（消息进入队列）；生成中无输入 → 停止
   const canStop = ready && Boolean(onStop) && isGenerating && isEmpty && !disabled;
   const canSend = ready && !disabled && !resolvingCli && !removingPart && !isEmpty && (!planUnavailable || isEditing);
-  const hasScriptMenu = !!scriptOwner?.tavernMode && !isCliSession;
+  const hasScriptMenu = !!scriptOwner?.tavernMode;
   const canUpload = ready && !disabled && !isGenerating && !uploading && !submitting && !(isCliSession && isEditing);
   const canSwitchModel = ready && !disabled && !isGenerating && !uploading && !submitting;
   const canUseQuickMessage = ready && !disabled && !uploading && !submitting && !polishing;
@@ -1337,7 +1339,7 @@ function ChatInputInner({
             </div>
           ) : null}
 
-          {scriptOwner && (scriptOwner.tavernMode || conversation?.id) && !isCliSession && (
+          {scriptOwner && (scriptOwner.tavernMode || conversation?.id) && (
             <TavernButtons
               tavernMode={scriptOwner.tavernMode === true}
               key={scriptOwner.id+":"+(conversation?.id??draftKey??"new")+":"+(conversation?.generation??0)}
@@ -1550,15 +1552,13 @@ function ChatInputInner({
                         }}
                       />
                     ) : null}
-                    {!isCliSession ? (
-                      <QubaguTile
-                        disabled={!canUpload}
-                        onOpenSettings={() => {
-                          setUploadMenuOpen(false);
-                          navigate("/settings/qubagu");
-                        }}
-                      />
-                    ) : null}
+                    <QubaguTile
+                      disabled={!canUpload}
+                      onOpenSettings={() => {
+                        setUploadMenuOpen(false);
+                        navigate("/settings/qubagu");
+                      }}
+                    />
                     <MoreTile
                       icon="tool/prompt"
                       label={t("chat.prompt_menu")}
@@ -1642,8 +1642,8 @@ function ChatInputInner({
                   navigate(`/settings/assistants/${assistantId}`);
                 }}
               />
-              {!isCliSession ? <SearchPickerButton codex={codex} disabled={!canSwitchModel} /> : null}
-              {!isCliSession ? <McpPickerButton disabled={!canSwitchModel} /> : null}
+              <SearchPickerButton codex={codex} disabled={!canSwitchModel} />
+              <McpPickerButton disabled={!canSwitchModel} />
               <ExtensionPickerButton
                 conversationId={conversation?.id ?? null}
                 assistantId={conversation?.assistantId}
@@ -1655,9 +1655,7 @@ function ChatInputInner({
                 disabled={!ready || disabled || uploading || submitting}
                 isGenerating={isGenerating}
               />
-              {!isCliSession ? (
-                <TavernPickerButton conversationId={conversation?.id ?? null} disabled={!canSwitchModel} />
-              ) : null}
+              <TavernPickerButton conversationId={conversation?.id ?? null} disabled={!canSwitchModel} />
               <WorkspacePickerButton
                 conversation={conversation}
                 disabled={!canSwitchModel}
@@ -1686,7 +1684,7 @@ function ChatInputInner({
               ) : null}
               {pureText && <span className="text-xs text-muted-foreground">{t("cli:pureTag")}</span>}
               <WorkspaceTerminalButton disabled={!ready || disabled} />
-              {!isCliSession && ((settings?.promptPolish?.enabled ?? true) || polishState.phase === "running") ? (
+              {((settings?.promptPolish?.enabled ?? true) || polishState.phase === "running") ? (
                 <Button
                   type="button"
                   data-testid="chat-polish-button"

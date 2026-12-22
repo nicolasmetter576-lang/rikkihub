@@ -18,7 +18,7 @@
     <string name="collab_status_failed">Aufgabe fehlgeschlagen. Bitte erneut versuchen.</string>
     <string name="collab_status_agy_unavailable">Antigravity startet nicht. CLI-Einstellungen prüfen.</string>
     <string name="collab_status_agy_options">Chat-Einstellungen (%1$s) konnten nicht angewendet werden. Nichts gesendet. Modell und Optionen prüfen.</string>
-    <string name="collab_status_agy_images">Diese Antigravity-Version nimmt keine Bilder an. Modell wechseln.</string>
+    <string name="collab_status_agy_images">Das aktuelle Antigravity-Modell oder die Laufzeitumgebung nimmt keine Bilder an. Wechsle das Modell.</string>
     <string name="collab_status_agy_limit">Antigravity-Limit überschritten. Material oder Vorgaben kürzen.</string>
     <string name="collab_status_revision_limit">Entwurf und Hinweise überschreiten das Antigravity-Limit.</string>
     <string name="collab_status_revision_options">Antigravity-Einstellungen fehlen. Modell und Optionen prüfen.</string>

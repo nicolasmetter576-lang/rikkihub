@@ -70,7 +70,6 @@ internal sealed interface CliInput {
             }
             val text = firstText(message.parts)?.text ?: return false
             val name = slashName(text) ?: return false
-            if (name !in agyTextCommands && name != "compact") return true
             return !isBareCompact(text) && message.parts.messageRecord(COMMAND_KEY) == JsonPrimitive(name)
         }
 
@@ -124,12 +123,15 @@ internal sealed interface CliInput {
             return blocks
         }
 
+        fun stripAgyCommand(parts: List<UIMessagePart>): List<UIMessagePart> =
+            parts.withoutMessageRecord(COMMAND_KEY)
+
         /** A hint for text ordering only. Never authorize an operation from message metadata. */
         fun markAgyCommand(original: List<UIMessagePart>, processed: List<UIMessagePart>): List<UIMessagePart> {
-            val clean = processed.withoutMessageRecord(COMMAND_KEY)
+            val clean = stripAgyCommand(processed)
             val text = firstText(original)?.text ?: return clean
             val name = slashName(text) ?: return clean
-            if (name !in agyTextCommands && (name != "compact" || isBareCompact(text))) return clean
+            if (name == "compact" && isBareCompact(text)) return clean
             val transformed = firstText(clean)?.text ?: return clean
             if (slashName(transformed) != name || name == "compact" && isBareCompact(transformed)) return clean
             return clean.withMessageRecord(COMMAND_KEY, JsonPrimitive(name))
@@ -157,7 +159,7 @@ internal sealed interface CliInput {
             }
             val name = (message.parts.messageRecord(COMMAND_KEY) as? JsonPrimitive)?.content ?: return unchanged
             val part = firstText(message.parts) ?: return unchanged
-            if (slashName(part.text) != name || name !in agyTextCommands && (name != "compact" || isBareCompact(part.text))) {
+            if (slashName(part.text) != name || name == "compact" && isBareCompact(part.text)) {
                 return unchanged
             }
             if (!hasPrefix && DiceRecord.of(message)?.let { DiceRecord.block(it, DicePosition.USER_TOP) } == null) {

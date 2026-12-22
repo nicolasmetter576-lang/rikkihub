@@ -278,7 +278,7 @@ test("working copy hides when inactive, shows pending/active badges, escapes con
 test("Antigravity explains the missing native command and keeps app summary independent", () => {
   const html = context(true, true, true);
   assert.match(html, /由 Antigravity 管理上下文/);
-  assert.match(html, /当前会话未提供手动压缩命令/);
+  assert.match(html, /当前会话未提供原生压缩命令，仍可使用 RikkiHub 摘要/);
   assert.match(html, /disabled=""[^>]*>Antigravity 原生压缩/);
   assert.match(html, /生成 RikkiHub 摘要/);
   assert.doesNotMatch(html, /disabled=""[^>]*>生成 RikkiHub 摘要|撤销本次整理/);

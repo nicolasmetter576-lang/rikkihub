@@ -133,17 +133,26 @@ internal class ChatDraft(scope: CoroutineScope, owner: Owner) {
         private set
 
     class HistoryEdit(
-        val nodeId: Uuid, val sessionId: String?, messageId: Uuid, text: String,
+        val nodeId: Uuid,
+        sessionId: String? = null,
+        messageId: Uuid,
+        text: String = "",
         fragments: List<String> = emptyList(),
         val originalSummary: String? = null,
+        parts: List<UIMessagePart>? = null,
     ) {
+        // Decoupled from acpSessionId: session changes must never invalidate an active edit draft.
+        val sessionId: String? = null
         val input = ChatInputState(
-            agyHistoryLabel = if (sessionId == null) R.string.history_edit_local else R.string.history_edit_body,
+            agyHistoryLabel = if (sessionId != null) R.string.history_edit_body else R.string.history_edit_local,
         ).apply {
             editingMessage = messageId
-            if (fragments.size > 1) {
-                historyFields = fragments.map { androidx.compose.foundation.text.input.TextFieldState(it) }
-            } else setContents(listOf(UIMessagePart.Text(text)))
+            val initialParts = when {
+                parts != null -> parts
+                fragments.size > 1 -> fragments.map { UIMessagePart.Text(it) }
+                else -> listOf(UIMessagePart.Text(text))
+            }
+            setContents(initialParts)
         }
     }
 
@@ -158,7 +167,7 @@ internal class ChatDraft(scope: CoroutineScope, owner: Owner) {
             val editing = active
             val history = history
             val edit = editing.editingMessage?.let {
-                Edit(it, editing.getContents(), history?.nodeId, history?.sessionId, history?.originalSummary,
+                Edit(it, editing.getContents(), history?.nodeId, null, history?.originalSummary,
                     editing.historyFields.map { field -> field.selection.run { start to end } }, editing.historyIndex,
                     editing.editingReasoning?.selection?.run { start to end })
             }
@@ -173,8 +182,12 @@ internal class ChatDraft(scope: CoroutineScope, owner: Owner) {
                 ordinaryEdit.editingMessage = edit.message
                 ordinaryEdit.setContents(edit.parts)
             } else {
-                val fragments = edit.parts.filterIsInstance<UIMessagePart.Text>().map { it.text }
-                editor = HistoryEdit(edit.node, edit.session, edit.message, fragments.firstOrNull().orEmpty(), fragments, edit.summary)
+                editor = HistoryEdit(
+                    nodeId = edit.node,
+                    messageId = edit.message,
+                    originalSummary = edit.summary,
+                    parts = edit.parts,
+                )
             }
             active.historyFields.zip(edit.selections).forEach { (field, range) ->
                 field.edit { selection = androidx.compose.ui.text.TextRange(range.first.coerceIn(0, length), range.second.coerceIn(0, length)) }

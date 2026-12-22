@@ -117,7 +117,11 @@ class AntigravityCliUsageTest {
             assertEquals("high", effort.obj("params")?.str("value"))
             agent.reply(effort.getValue("id"), options("large", "high"))
             assertEquals("high", selecting.await()?.currentValue)
-            assertTrue(runCatching { channel.selectCliModel("large", "low") }.isFailure)
+            val rejected = async(Dispatchers.IO) { runCatching { channel.selectCliModel("large", "low") } }
+            val unsupported = agent.next { it.str("method") == "session/set_config_option" }
+            assertEquals("low", unsupported.obj("params")?.str("value"))
+            agent.reply(unsupported.getValue("id"), options("large", "high"))
+            assertTrue(rejected.await().isFailure)
             assertTrue(agent.received.isEmpty())
         } finally {
             session.close()

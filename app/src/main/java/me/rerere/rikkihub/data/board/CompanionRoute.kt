@@ -250,7 +250,7 @@ internal class CompanionRoute(
             board?.settings == earlier.board?.settings && path.take(earlier.path.size) == earlier.path
 
     fun changesRole(last: StewardFeed.Flags?): Boolean =
-        last != null && mode != CollaborationMode.SOLO && (last.mode != mode || last.specialistId != specialistId)
+        last != null && (last.mode != mode || last.specialistId != specialistId)
 
     companion object {
         const val INBOX_PREVIEW_CHARS = 640

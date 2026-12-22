@@ -69,14 +69,14 @@ class AntigravityCliSettingsTest {
         val after = settings.copy(providers = listOf(updated)).reconcileCliEfforts(settings)
         assertEquals(model.id, after.findModelById(model.id)?.id)
         assertEquals("high", after.titleCliEffort)
-        assertEquals("思考档位已下架", updated.unavailableReason("native", after.titleCliEffort))
-        assertEquals("型号已下架", updated.unavailableReason("native-low", null))
+        assertNull(updated.unavailableReason("native", after.titleCliEffort))
+        assertNull(updated.unavailableReason("native-low", null))
         assertNotNull(after.findModelById(cli.models.last().id))
         val fixed = after.copy(titleCliEffort = updated.resetUnavailableEffort("native", after.titleCliEffort)).reconcileCliEfforts(after)
         assertNull(updated.unavailableReason("native", fixed.titleCliEffort))
         assertEquals("high", fixed.chatCliEffort)
         assertEquals("low", fixed.translateCliEffort)
-        assertNull(after.copy(chatModelId = cli.models.last().id).reconcileCliEfforts(after).chatCliEffort)
+        assertEquals("high", after.copy(chatModelId = cli.models.last().id).reconcileCliEfforts(after).chatCliEffort)
     }
 
     @Test fun backupKeepsUserSelectionsAndOrderButNoHostOrDiscovery() {
@@ -118,7 +118,7 @@ class AntigravityCliSettingsTest {
         assertEquals(model.id, TranslationHandler.resolveScreenshotVisionModel(hidden).first.id)
         assertEquals(model.id, TranslationHandler.resolveScreenshotVisionModel(hidden.copy(translateVisionModelId = model.id)).first.id)
         val noVision = cli.copy(catalog = mapOf("native" to high.copy(vision = CliVision.UNSUPPORTED)))
-        assertTrue(runCatching { TranslationHandler.resolveScreenshotVisionModel(settings.copy(providers = listOf(noVision))) }.isFailure)
+        assertEquals(model.id, TranslationHandler.resolveScreenshotVisionModel(settings.copy(providers = listOf(noVision))).first.id)
     }
 
     @Test fun ocrIdentitySeparatesEveryInputAndZeroWritesOnBlankOrFailure() = runTest {

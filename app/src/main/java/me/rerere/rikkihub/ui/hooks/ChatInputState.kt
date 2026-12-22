@@ -17,7 +17,7 @@ import kotlin.uuid.Uuid
 class ChatInputState(@StringRes internal val agyHistoryLabel: Int? = null) {
     internal val agyHistoryEditor get() = agyHistoryLabel != null
     internal var savingHistoryEdit by mutableStateOf(false)
-    internal var historyFields = listOf(TextFieldState())
+    internal var historyFields by mutableStateOf(listOf(TextFieldState()))
     internal var historyIndex by mutableStateOf(0)
     val textContent get() = historyFields[historyIndex]
     internal var importedArguments by mutableStateOf<Pair<List<Uri>, String?>?>(null)
@@ -106,6 +106,7 @@ class ChatInputState(@StringRes internal val agyHistoryLabel: Int? = null) {
     var editingReasoning by mutableStateOf<TextFieldState?>(null)
         private set
     private var editingParts: List<UIMessagePart>? = null
+    private var editedTextIndices: List<Int> = emptyList()
     private var editingAttachmentUrls: Set<String> = emptySet()
 
     fun clearInput() {
@@ -118,6 +119,7 @@ class ChatInputState(@StringRes internal val agyHistoryLabel: Int? = null) {
         editingMessage = null
         editingReasoning = null
         editingParts = null
+        editedTextIndices = emptyList()
         editingAttachmentUrls = emptySet()
         onDraftCleared?.invoke()
     }
@@ -173,38 +175,47 @@ class ChatInputState(@StringRes internal val agyHistoryLabel: Int? = null) {
     fun setContents(contents: List<UIMessagePart>) {
         quoteInserted = false
         materialTargets = emptyMap()
-        val lastTextIndex = contents.indexOfLast { it is UIMessagePart.Text }
-        val text = if (lastTextIndex >= 0) {
-            (contents[lastTextIndex] as UIMessagePart.Text).text
+        val boundary = contents.indexOfLast { it is UIMessagePart.Tool || it is UIMessagePart.ServerTool }
+            .let { if (it >= 0) it + 1 else 0 }
+        val textIndices = contents.indices.filter { it >= boundary && contents[it] is UIMessagePart.Text }
+        historyIndex = 0
+        if (textIndices.size > 1) {
+            historyFields = textIndices.map { TextFieldState((contents[it] as UIMessagePart.Text).text) }
         } else {
-            ""
+            if (historyFields.size > 1) historyFields = historyFields.take(1)
+            val text = textIndices.singleOrNull()?.let { (contents[it] as UIMessagePart.Text).text }.orEmpty()
+            textContent.setTextAndPlaceCursorAtEnd(text)
         }
-        textContent.setTextAndPlaceCursorAtEnd(text)
+        editedTextIndices = textIndices
         val reasoning = contents.editableReasoningOrNull()
         editingReasoning = reasoning?.let { TextFieldState(it.reasoning) }
-        messageContent = contents.filter {
-            it !is UIMessagePart.Text && (reasoning == null || it !is UIMessagePart.Reasoning)
+        messageContent = contents.filterIndexed { index, part ->
+            index >= boundary && part.attachmentUrlOrNull() != null
         }
         editingParts = contents
         editingAttachmentUrls = contents.mapNotNull { it.attachmentUrlOrNull() }.toSet()
     }
 
     fun getContents(): List<UIMessagePart> {
-        if (historyFields.size > 1) return historyFields.map { UIMessagePart.Text(it.text.toString()) }
-        val text = textContent.text.toString()
         val main = if (materialTargets.isEmpty()) messageContent else messageContent.filter { materialTarget(it) == null }
         if (isEditing()) {
             val originalParts = editingParts
             if (originalParts != null) {
-                val editedTextIndex = originalParts.indexOfLast { it is UIMessagePart.Text }
+                val boundary = originalParts.indexOfLast { it is UIMessagePart.Tool || it is UIMessagePart.ServerTool }
+                    .let { if (it >= 0) it + 1 else 0 }
+                val textSlotByIndex = editedTextIndices.withIndex().associate { (slot, index) -> index to slot }
                 val remainingAttachments = main.toMutableList()
                 val merged = mutableListOf<UIMessagePart>()
 
                 originalParts.forEachIndexed { index, part ->
+                    val slot = textSlotByIndex[index]
                     when {
-                        index == editedTextIndex -> {
-                            if (text.isNotBlank()) {
-                                merged.add(UIMessagePart.Text(text))
+                        index < boundary -> merged.add(part)
+
+                        slot != null -> {
+                            val edited = historyFields.getOrNull(slot)?.text?.toString().orEmpty()
+                            if (edited.isNotBlank() || editedTextIndices.size > 1) {
+                                merged.add(UIMessagePart.Text(edited))
                             }
                         }
 
@@ -221,22 +232,34 @@ class ChatInputState(@StringRes internal val agyHistoryLabel: Int? = null) {
                             }
                         }
 
-                        else -> {
+                        part.attachmentUrlOrNull() != null -> {
                             val currentIndex = remainingAttachments.indexOf(part)
                             if (currentIndex >= 0) {
                                 merged.add(remainingAttachments.removeAt(currentIndex))
                             }
                         }
+
+                        else -> merged.add(part)
                     }
                 }
-                if (editedTextIndex < 0 && text.isNotBlank()) {
-                    merged.add(0, UIMessagePart.Text(text))
+                if (editedTextIndices.isEmpty()) {
+                    val text = textContent.text.toString()
+                    if (text.isNotBlank()) {
+                        merged.add(boundary.coerceAtMost(merged.size), UIMessagePart.Text(text))
+                    }
                 }
                 // Newly added attachments are appended in insertion order.
                 merged.addAll(remainingAttachments)
                 return merged
             }
+            if (historyFields.size > 1) {
+                val texts = if (historyFields.any { it.text.isNotBlank() }) {
+                    historyFields.map { UIMessagePart.Text(it.text.toString()) }
+                } else emptyList()
+                return texts + main
+            }
         }
+        val text = textContent.text.toString()
         return if (text.isBlank()) main else listOf(UIMessagePart.Text(text)) + main
     }
 

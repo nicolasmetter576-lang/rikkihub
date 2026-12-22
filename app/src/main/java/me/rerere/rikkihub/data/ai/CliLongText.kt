@@ -5,7 +5,6 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import me.rerere.ai.provider.ProviderManager
@@ -252,7 +251,7 @@ internal class CliSegments(private val text: String) {
         var start = 0
         while (start < text.length) {
             val number = ends.size + 1
-            var hi = minOf(text.length, start + CliLongText.limit)
+            var hi = CliLongText.limit?.let { minOf(text.length.toLong(), start.toLong() + it).toInt() } ?: text.length
             var lo = start
             if (fits(segment(number, start, hi))) lo = hi else while (hi > lo + 1) {
                 val mid = (lo + hi) ushr 1
@@ -280,15 +279,16 @@ internal class CliLongText(
     private val stream: suspend (List<UIMessage>, suspend (String) -> Unit) -> String,
 ) {
     companion object {
-        val limit = CliAgent.BUILT_IN.first { it.id == CliAgent.AGY }.maxMessageBytes!!
+        val limit: Int? = CliAgent.BUILT_IN.first { it.id == CliAgent.AGY }.maxMessageBytes?.takeIf { it > 0 }
 
         fun fits(messages: List<UIMessage>, output: String, copies: Int = 1): Boolean {
+            val cap = limit ?: return true
             val bytes = try {
                 AntigravityCliInput.prepare(messages, "", emptyMap(), false).bytes
             } catch (_: CliInputTooLargeException) {
                 return false
             }
-            return bytes + maxOf(4096L, output.encodeToByteArray().size.toLong() * copies) <= limit
+            return bytes + maxOf(4096L, output.encodeToByteArray().size.toLong() * copies) <= cap
         }
 
         fun create(
@@ -330,8 +330,10 @@ internal class CliLongText(
         return plan
     }
 
-    suspend fun ask(messages: List<UIMessage>, preview: suspend (String) -> Unit = {}): String =
-        withTimeoutOrNull(timeoutMs) { stream(messages, preview) } ?: error("本段请求超时")
+    suspend fun ask(messages: List<UIMessage>, preview: suspend (String) -> Unit = {}): String {
+        currentCoroutineContext().ensureActive()
+        return stream(messages, preview)
+    }
 
     suspend fun background(before: String, selection: String, after: String, includeAfter: Boolean): Pair<String, String> {
         val visible = if (includeAfter) after else ""

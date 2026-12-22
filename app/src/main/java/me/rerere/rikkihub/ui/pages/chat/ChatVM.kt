@@ -76,6 +76,7 @@ import me.rerere.rikkihub.service.ChatService
 import me.rerere.rikkihub.service.affectedByEdit
 import me.rerere.rikkihub.service.agyRevisionText
 import me.rerere.rikkihub.service.agyBodyParts
+import me.rerere.rikkihub.service.canEditAgyMessage
 import me.rerere.rikkihub.service.isAgyLocalCommand
 import me.rerere.rikkihub.service.BUSY_REASON_COMPRESSING
 import me.rerere.rikkihub.service.CompressOrigin
@@ -456,41 +457,38 @@ class ChatVM internal constructor(
             editNormally()
             return
         }
-        val sid = cli.acpSessionId
-        openingHistory = viewModelScope.launch {
-            try {
-                val current = conversation.value
-                val node = current.getMessageNodeByMessageId(message.id)
-                if (node?.currentMessage != message || current.draftOwner != owner.owner ||
-                    current.cliSession?.agentId != CliAgent.AGY
-                ) {
-                    reportMessageChangeFailure(IllegalStateException(context.getString(R.string.history_edit_changed)))
-                    return@launch
-                }
-                if (current.isAgyLocalCommand(message.id)) {
-                    reportMessageChangeFailure(IllegalStateException(context.getString(R.string.history_edit_command)))
-                    return@launch
-                }
-                val text = if (message.isContextCheckpoint) message.toRawText().takeIf { it.isNotBlank() } else message.agyRevisionText()
-                if (text == null || CompanionRevision.of(message)?.complete == false) {
-                    reportMessageChangeFailure(IllegalStateException(context.getString(R.string.history_edit_text_only)))
-                    return@launch
-                }
-                if (currentDraft !== owner || current.draftOwner != owner.owner) return@launch
-                if (!chatService.canEditAgyHistory(current)) {
-                    reportMessageChangeFailure(IllegalStateException(context.getString(R.string.agy_revision_unavailable)))
-                    return@launch
-                }
-                if (currentDraft !== owner || source.draftOwner != owner.owner || conversation.value.draftOwner != owner.owner) return@launch
-                owner.editHistory(ChatDraft.HistoryEdit(node.id, sid, message.id, text,
-                    fragments = if (message.isContextCheckpoint) emptyList() else message.agyBodyParts(),
-                    originalSummary = text.takeIf { message.isContextCheckpoint }))
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                reportMessageChangeFailure(e)
-            }
+        val node = source.getMessageNodeByMessageId(message.id)
+        if (node?.currentMessage?.id != message.id || source.draftOwner != owner.owner) {
+            reportMessageChangeFailure(IllegalStateException(context.getString(R.string.history_edit_changed)))
+            return
         }
+        if (source.isAgyLocalCommand(message.id)) {
+            reportMessageChangeFailure(IllegalStateException(context.getString(R.string.history_edit_command)))
+            return
+        }
+        if (CompanionRevision.of(message)?.complete == false) {
+            reportMessageChangeFailure(IllegalStateException(context.getString(R.string.history_edit_text_only)))
+            return
+        }
+        val text = if (message.isContextCheckpoint) {
+            message.toRawText().takeIf { it.isNotBlank() }
+        } else if (message.canEditAgyMessage()) {
+            message.agyRevisionText().orEmpty()
+        } else null
+        if (text == null) {
+            reportMessageChangeFailure(IllegalStateException(context.getString(R.string.history_edit_text_only)))
+            return
+        }
+        owner.editHistory(
+            ChatDraft.HistoryEdit(
+                nodeId = node.id,
+                sessionId = source.cliSession.acpSessionId,
+                messageId = message.id,
+                text = text,
+                fragments = if (message.isContextCheckpoint) emptyList() else message.agyBodyParts(),
+                originalSummary = text.takeIf { message.isContextCheckpoint },
+            ),
+        )
     }
 
     fun handleMessageEdit(
@@ -505,20 +503,21 @@ class ChatVM internal constructor(
         if (input.savingHistoryEdit || input.editingMessage != messageId) return
         val source = conversation.value
         val edit = owner.historyEdit
-        if (source.draftOwner != owner.owner || edit != null &&
-            !chatService.usesAgyRevision(source)
-        ) {
+        if (source.draftOwner != owner.owner) {
             reportMessageChangeFailure(IllegalStateException(context.getString(R.string.history_edit_changed)))
             return
         }
         if (edit != null) {
             val node = source.getMessageNodeByMessageId(messageId)
             if (node?.id != edit.nodeId || node.currentMessage.id != messageId ||
-                edit.originalSummary != null && node.currentMessage.toRawText() != edit.originalSummary) {
+                edit.originalSummary != null && node.currentMessage.toRawText() != edit.originalSummary
+            ) {
                 reportMessageChangeFailure(IllegalStateException(context.getString(R.string.history_edit_changed)))
                 return
             }
-            if (parts.none { it is UIMessagePart.Text && it.text.isNotBlank() } || parts.any { it !is UIMessagePart.Text }) {
+            if (edit.originalSummary != null &&
+                (parts.none { it is UIMessagePart.Text && it.text.isNotBlank() } || parts.any { it !is UIMessagePart.Text })
+            ) {
                 reportMessageChangeFailure(IllegalStateException(context.getString(R.string.history_edit_text_only)))
                 return
             }
@@ -530,7 +529,7 @@ class ChatVM internal constructor(
             try {
                 chatService.editMessage(
                     _conversationId, messageId, parts, revokeAffectedCheckpoints,
-                    failIfMissing = true, expectedNodeId = edit?.nodeId, expectedAgySessionId = edit?.sessionId,
+                    failIfMissing = true, expectedNodeId = edit?.nodeId, expectedAgySessionId = null,
                     expectedAffectedCheckpoints = confirmedCheckpoints, expectedSummary = edit?.originalSummary,
                     expectedBranch = source.selectedBranch,
                 )

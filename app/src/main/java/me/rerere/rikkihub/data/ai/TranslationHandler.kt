@@ -48,8 +48,7 @@ internal fun Settings.translationModel(): Model? {
 
 fun Model.supportsScreenshotVision(provider: ProviderSetting): Boolean =
     type == ModelType.CHAT && Modality.TEXT in outputModalities && when (provider) {
-        is ProviderSetting.AntigravityCli ->
-            provider.catalog[modelId]?.vision != me.rerere.ai.provider.CliVision.UNSUPPORTED
+        is ProviderSetting.AntigravityCli -> true
         else -> Modality.IMAGE in inputModalities && !ModelRegistry.QWEN_MT.match(modelId)
     }
 

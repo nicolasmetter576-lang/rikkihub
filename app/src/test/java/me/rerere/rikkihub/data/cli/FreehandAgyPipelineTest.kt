@@ -40,7 +40,6 @@ import me.rerere.rikkihub.data.model.toMessageNode
 import me.rerere.rikkihub.data.model.withEntryAdded
 import me.rerere.rikkihub.data.model.withEntryEnabled
 import me.rerere.rikkihub.service.PendingCliOverride
-import me.rerere.rikkihub.service.agyResumeId
 import me.rerere.rikkihub.service.applyAgyBackgroundReceipt
 import me.rerere.rikkihub.service.applyMoveConversationToAssistant
 import me.rerere.rikkihub.service.cliPromptBlocks
@@ -555,15 +554,6 @@ class FreehandAgyPipelineTest {
             put("rawOutput", "truncated output: /root/.gemini/antigravity-cli/log/x")
         })
         assertEquals(JsonPrimitive(true), short.getTools().single().metadata!!.obj("acp")!!["previewOnly"])
-    }
-
-    @Test fun A11_noBusinessMcpAllowsColdResumeWithoutRelaxingLegacyGate() {
-        val none = JsonArray(emptyList())
-        val bridge = JsonArray(listOf(buildJsonObject { put("name", "rikkihub") }))
-        assertEquals("sid", agyResumeId("sid", true, none, "1.6.0"))
-        assertNull(agyResumeId("sid", true, bridge, "1.6.0"))
-        assertEquals("sid", agyResumeId("sid", true, bridge, "1.5.31"))
-        assertNull(agyResumeId(null, true, none, "1.6.0"))
     }
 
     @Test fun A11_disablingHistorySendsNoPriorMessagesOrNotes() {

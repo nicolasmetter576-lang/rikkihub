@@ -64,7 +64,9 @@ class AgySummaryTest {
         val sessions = linkedSetOf<String>()
         val result = runAgent(plan) { agent, prompt, id ->
             assertTrue("each stage gets a clean channel", sessions.add(id))
-            assertTrue("stage fits wire cap", prompt.toByteArray().size <= target.agent.maxMessageBytes!!)
+            target.agent.maxMessageBytes?.let { cap ->
+                assertTrue("stage fits wire cap", prompt.toByteArray().size <= cap)
+            }
             assertFalse("split must preserve code points", '\uFFFD' in prompt)
             if (sessions.size > 1) assertTrue("previous stage summary", "短摘要" in prompt)
             agent.update(id, "短摘要")

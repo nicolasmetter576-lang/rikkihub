@@ -9,6 +9,7 @@ import me.rerere.rikkihub.data.ai.tavern.PreparedTurn
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
 import kotlin.uuid.Uuid
+import okio.ByteString.Companion.decodeBase64
 
 @kotlinx.serialization.Serializable
 internal data class AgyPendingTurn(
@@ -29,6 +30,7 @@ internal data class AgyPendingTurn(
     val workAttempt: Int? = null,
     val workDelivery: Boolean = false,
     val resumedVersion: String? = null,
+    val awaiting: List<Uuid> = emptyList(),
 )
 
 @kotlinx.serialization.Serializable
@@ -57,16 +59,26 @@ internal data class AgyVariableChange(val before: JsonObject, val after: JsonObj
 
 /** Scoped to one revised turn. A failed pipe write is already ambiguous, even if flush never returns. */
 internal class AgyRevisionSend(
-    sessionId: String, val fresh: Boolean = false, val projection: ConversationCliSession? = null,
+    sessionId: String,
+    val fresh: Boolean = false,
+    val projection: ConversationCliSession? = null,
+    val reconnected: Boolean = false,
 ) : AbstractCoroutineContextElement(Key) {
     companion object Key : CoroutineContext.Key<AgyRevisionSend>
 
-    class Reopen(cause: Exception? = null) : IllegalStateException("AGY session cannot be resumed", cause)
+    class Reopen(
+        cause: Throwable? = null,
+        val keepSession: Boolean = false,
+    ) : IllegalStateException(
+        if (keepSession) "AGY session needs reconnect" else "AGY session cannot be resumed",
+        cause,
+    )
 
     var sessionId = sessionId
         private set
     var preparedTurn: PreparedTurn? = null
     var registered: ConversationCliSession? = null
+    var adoptedCli: ConversationCliSession? = null
     private var continuation = false
     var saveContinuation: (suspend (String) -> Unit)? = null
 
@@ -89,6 +101,10 @@ internal class AgyRevisionSend(
         private set
     @Volatile var exactPrompt: String? = null
         private set
+    @Volatile var sentPromptText: String? = null
+        private set
+    @Volatile var exactMedia: List<String> = emptyList()
+        private set
 
     @Volatile var verifyChoices: (() -> Unit)? = null
 
@@ -100,8 +116,24 @@ internal class AgyRevisionSend(
         continuation = false
         verifyChoices?.invoke()
         val prompt = params.arr("prompt")
-        if (prompt.isNotEmpty() && prompt.all { it is JsonObject && it.str("type") == "text" && it.str("text") != null }) {
-            exactPrompt = prompt.joinToString("") { (it as JsonObject).str("text").orEmpty() }
+        if (prompt.isNotEmpty() && prompt.all { it is JsonObject && it.str("type") == "text" }) {
+            exactPrompt = prompt.filterIsInstance<JsonObject>().joinToString("") { it.str("text").orEmpty() }
+        }
+        if (prompt.isNotEmpty()) {
+            val items = prompt.filterIsInstance<JsonObject>()
+            sentPromptText = buildString {
+                for (block in items) when (block.str("type")) {
+                    "text" -> append(block.str("text").orEmpty())
+                    "resource" -> block.obj("resource")?.let { resource ->
+                        if (isNotEmpty()) append('\n')
+                        append("Content of ").append(resource.str("uri")).append(":\n")
+                        append(resource.str("text")).append('\n')
+                    }
+                }
+            }
+            exactMedia = items
+                .filter { it.str("type") in setOf("image", "audio") }
+                .map { it.str("data")?.decodeBase64()?.sha256()?.hex().orEmpty() }
         }
         if (markAttempt) attempted = true
     }

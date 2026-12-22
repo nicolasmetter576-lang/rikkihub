@@ -15,6 +15,7 @@ internal class FreehandPrompt(
     private val current: suspend () -> Boolean,
     private val persistOrigin: suspend () -> Unit,
     earlyStart: Boolean = false,
+    private val requireProbe: Boolean = true,
 ) : AbstractCoroutineContextElement(Key) {
     companion object Key : CoroutineContext.Key<FreehandPrompt> {
         private const val MISSING_RECEIPT = "未收到本次 Antigravity 执行检查回执，请核对本轮结果。"
@@ -31,9 +32,16 @@ internal class FreehandPrompt(
     private var stopped = false
     @Volatile var observedAction = false
         private set
+    @Volatile var observedToolActivity = false
+        private set
 
     fun noteAction() {
         observedAction = true
+    }
+
+    fun noteToolActivity() {
+        observedAction = true
+        observedToolActivity = true
     }
 
     @Synchronized
@@ -48,7 +56,7 @@ internal class FreehandPrompt(
 
     @Synchronized
     fun activate(bound: () -> Boolean) {
-        check(probeReceived && !stopped && owner.isActive && active == null) { FREEHAND_CHECK_FAILED }
+        check((!requireProbe || probeReceived) && !stopped && owner.isActive && active == null) { FREEHAND_CHECK_FAILED }
         active = bound
     }
 
@@ -124,8 +132,9 @@ internal class FreehandPrompt(
             invoked
         }
         if (!confirmed) {
-            // The permit is already revoked. This failure only identifies a candidate for
-            // read-only transcript verification after process exit. It never grants execution.
+            // Pure-text turns with no observed action must not fail just because the optional
+            // PreInvocation hook receipt did not arrive. The permit is already revoked above,
+            // so execution rights are never granted without a verified hook invocation.
             check(sent && !observedAction && result?.hasExplicitStopReason == true &&
                 result.stopReason == "end_turn" && !result.parked && !result.handoffUncertain
             ) { MISSING_RECEIPT }
@@ -137,7 +146,6 @@ internal class FreehandPrompt(
                 false
             }
             check(live && owner.isActive && active?.invoke() == true && !observedAction) { MISSING_RECEIPT }
-            throw MissingReceipt(this)
         }
         if (!restored) persistOrigin()
     }

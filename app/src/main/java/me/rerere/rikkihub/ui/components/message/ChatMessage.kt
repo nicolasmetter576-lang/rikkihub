@@ -316,8 +316,12 @@ fun ChatMessage(
                 "restored" -> R.string.cli_history_status_restored
                 "partial" -> R.string.cli_history_status_partial
                 "disabled" -> R.string.cli_history_status_disabled
+                "lost" -> R.string.cli_history_status_lost
+                "lost_partial" -> R.string.cli_history_status_lost_partial
+                "lost_restored" -> R.string.cli_history_status_lost_restored
                 "uncertain" -> R.string.cli_history_status_uncertain
                 "compressed" -> R.string.cli_history_status_compressed
+                "input_partial" -> R.string.cli_history_status_input_partial
                 else -> null
             }
             if (historyLabel != null) {
@@ -456,7 +460,7 @@ fun ChatMessage(
             onToggleFavorite = onToggleFavorite,
             activationCount = activations?.total ?: 0,
             onShowActivations = { showActivations = true },
-            onQubagu = qubaguActions?.takeIf { !isCliSession && message.role == MessageRole.ASSISTANT }?.let { actions ->
+            onQubagu = qubaguActions?.takeIf { message.role == MessageRole.ASSISTANT }?.let { actions ->
                 {
                     if (qubaguRecords.isEmpty()) actions.scan(message)
                     showQubagu = true
@@ -505,7 +509,7 @@ fun ChatMessage(
     }
 
     if (showDice && diceResults != null) {
-        val reroll = diceActions?.takeIf { it.latestUserMessageId == message.id && !isCliSession }
+        val reroll = diceActions?.takeIf { it.latestUserMessageId == message.id }
         DiceResultSheet(
             results = diceResults,
             onReroll = reroll?.let { actions -> { showDice = false; actions.reroll(message.id) } },
@@ -894,7 +898,7 @@ internal fun MessagePartsBlock(
                             val end = accent.copy(alpha = accent.alpha * opacity)
                             paper?.bubbleGradient(start, end) ?: (start to end)
                         }
-                        val views = if (!loading && !isCliSession && role == MessageRole.ASSISTANT &&
+                        val views = if (!loading && role == MessageRole.ASSISTANT &&
                             LocalTavernViewEnabled.current && "```" in displayText
                         ) remember(displayText) { messageViews(displayText) } else emptyList()
                         val textContent = @Composable {

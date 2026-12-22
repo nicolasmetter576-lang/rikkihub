@@ -54,27 +54,37 @@ export function isUnsupportedWebCliInput(text: string): boolean {
   return parsed.kind === "local" && parsed.command !== "/restart";
 }
 
-export function isAgyLocalCommand(message: MessageDto, next?: MessageDto): boolean {
-  if (message.cliHistoryStatus === "action" || message.parts.length && message.parts.every(p =>
-    "metadata" in p && (p.type === "tool" ? parseAcpMetadata(p)?.local : p.type === "text" && parseAcpMetadata(p)?.localPair)
+export function isAgyLocalCommand(message: MessageDto & { literalInput?: boolean }, next?: MessageDto): boolean {
+  if (message.cliHistoryStatus === "action" || (message.parts.length > 0 && message.parts.every(p =>
+    p.type === "tool" && Boolean(parseAcpMetadata(p)?.local)
+  ))) return true;
+  if (message.role !== "USER" || message.literalInput) return false;
+  if (message.parts.length > 0 && message.parts.every(p =>
+    p.type === "text" && Boolean(parseAcpMetadata(p)?.localPair)
   )) return true;
-  if (message.role !== "USER" || next?.parts.length !== 1) return false;
+  if (next?.parts.length !== 1) return false;
   const card = next.parts[0];
   const acp = card.type === "tool" ? parseAcpMetadata(card) : null;
-  const text = message.parts.find(p => p.type === "text")?.text;
-  return !!(acp?.local && !acp.localPair && text?.startsWith("!") && (!acp.title || acp.title === text.slice(1)));
+  const text = message.parts.filter(p => p.type === "text").map(p => p.text).join("");
+  return !!(acp?.local && !acp.localPair && text.startsWith("!") && (!acp.title || acp.title === text.slice(1)));
 }
 
 export function agyEditableBody(message: MessageDto): string | null {
   if (message.isContextCheckpoint || message.isSynthetic || message.companionRevision?.complete === false ||
       (message.role !== "USER" && message.role !== "ASSISTANT")) return null;
   let body = "";
+  let hasAttachment = false;
   for (const part of message.parts) {
     if (part.type === "text") body += part.text;
+    else if (message.role === "USER" && (part.type === "image" || part.type === "video" || part.type === "audio" || part.type === "document")) {
+      hasAttachment = true;
+    }
     // Tool progress and output stay with the original operation. Only the final answer is editable.
-    if (message.role === "ASSISTANT" && (part.type === "tool" || part.type === "server_tool")) body = "";
+    if (message.role === "ASSISTANT" && (part.type === "tool" || part.type === "server_tool")) {
+      body = "";
+    }
   }
-  return body.trim() ? body : null;
+  return body.trim() ? body : hasAttachment ? "" : null;
 }
 
 export type CliPanelSection = "status" | "model" | "mode" | "effort";

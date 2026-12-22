@@ -708,18 +708,14 @@ sealed class ProviderSetting {
         override val customHeaders get() = emptyList<CustomHeader>()
         override val balanceOption get() = BalanceOption()
 
-        fun unavailableReason(modelId: String, effort: String?): String? {
-            if (hostId == null) return "请绑定本机 CLI 环境"
-            refreshError?.let { return it }
-            val info = catalog[modelId] ?: return "请刷新模型列表"
-            info.unavailableReason?.let { return it }
-            return if (effort != null && info.efforts.none { it.id == effort }) "思考档位已下架" else null
-        }
+        fun unavailableReason(modelId: String, effort: String?): String? =
+            if (hostId == null) "请绑定本机 CLI 环境" else null
 
         /** Called by a slot's explicit “use model default” action, never by a catalogue refresh. */
         fun resetUnavailableEffort(modelId: String, effort: String?): String? {
+            if (effort == null) return null
             val info = catalog[modelId] ?: return effort
-            return effort.takeUnless { unavailableReason(modelId, null) == null && info.efforts.none { option -> option.id == it } }
+            return effort.takeUnless { hostId != null && info.efforts.none { option -> option.id == it } }
         }
 
         // Only a local discovery can change the identity or capabilities of a CLI model.

@@ -791,7 +791,6 @@ internal object ContextJournal {
                 persistEntry(run.id, "reconstruction", label, body, origin, step == null || step.type == "API_ERROR", size)
             }
             fun missing(code: String) = save(null, input.snapshot(null, null, code).toString())
-            if (!AgyPromptTemplate.supports(input.version)) return@enqueue missing("AGY_VERSION")
             if (cursor == null || endDigest == null) return@enqueue missing("MISSING_TRANSCRIPT")
             try {
                 val range = db.rawQuery("""SELECT max(CASE WHEN kind='acp' AND origin='session/prompt' THEN seq END),

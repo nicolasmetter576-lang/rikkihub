@@ -88,7 +88,6 @@ data class ConversationCliSession(
     val historyLookup: Boolean = false,
     val lastPromptTokens: Long? = null,
     val lastPromptModel: String? = null,
-    val lastProtection: String? = null,
     val injectedWorldInfo: Map<String, String> = emptyMap(),
     val freehandWorkspaceId: String? = null,
     val agyVersion: String? = null,
@@ -99,6 +98,7 @@ data class ConversationCliSession(
     val agyHistoryCopies: Map<String, String> = emptyMap(),
     val agyQuestionByAnswer: Map<String, String> = emptyMap(),
     val agyCarried: Set<String> = emptySet(),
+    val agyCarriedByQuestion: Map<String, List<String>> = emptyMap(),
     val agyPartlyCarried: Set<String> = emptySet(),
     val agyOmitted: Set<String> = emptySet(),
     val agyPreviousSid: String? = null,
@@ -106,6 +106,7 @@ data class ConversationCliSession(
     val agyVariableChange: String? = null,
     val agyRestoreStamp: String? = null,
     val agyUnsettled: List<String> = emptyList(),
+    val agyForkFromSid: String? = null,
 ) {
     val isFreehandAgy: Boolean
         get() = agentId == CliAgent.AGY && (profileMode == AgyProfileMode.FREEHAND || !freehandWorkspaceId.isNullOrBlank())
@@ -131,7 +132,8 @@ data class ConversationCliSession(
     /** Only for checking reuse of a channel. Tasks and approvals retain the complete execution identity. */
     internal fun forChannelReuse(): ConversationCliSession = if (agentId == CliAgent.AGY) copy(
         modelId = null,
-        configValues = configValues - "model" - "thought_level",
+        modeId = null,
+        configValues = emptyMap(),
         inheritedThoughtLevel = false,
     ) else this
 
@@ -153,6 +155,7 @@ data class ConversationCliSession(
         agyHistoryCopies = emptyMap(),
         agyQuestionByAnswer = emptyMap(),
         agyCarried = emptySet(),
+        agyCarriedByQuestion = emptyMap(),
         agyPartlyCarried = emptySet(),
         agyOmitted = emptySet(),
         agyPreviousSid = null,
@@ -160,6 +163,7 @@ data class ConversationCliSession(
         agyVariableChange = null,
         agyRestoreStamp = null,
         agyUnsettled = emptyList(),
+        agyForkFromSid = null,
         systemPromptHash = null,
         agentProfileHash = null,
         hostKey = null,
@@ -168,7 +172,6 @@ data class ConversationCliSession(
         historyLookup = false,
         lastPromptTokens = null,
         lastPromptModel = null,
-        lastProtection = null,
         injectedWorldInfo = emptyMap(),
         needsHistorySeed = true,
         historyFingerprint = historyFingerprint.takeUnless { isFreehandAgy },
@@ -177,6 +180,111 @@ data class ConversationCliSession(
 }
 
 internal const val FREEHAND_AGY_UNAVAILABLE = "当前工作区不能继续使用这次 Antigravity 配置。"
+
+internal sealed interface AgyReuseAction {
+    data object ReuseLiveChannel : AgyReuseAction
+    data class ReconnectSameSession(val restartProcess: Boolean) : AgyReuseAction
+    data class RebuildNewSession(val reasons: List<String>) : AgyReuseAction
+}
+
+internal data class AgySessionReuseInput(
+    val cli: ConversationCliSession,
+    val effectiveMode: AgyProfileMode,
+    val resolvedWorkspaceAgentName: String?,
+    val replaceWorkspaceAgentBody: Boolean,
+    val usesSharedWorkspace: Boolean,
+    val workspaceId: String,
+    val sameOwner: Boolean,
+    val effectiveRuntimeGeneration: String?,
+    val canonicalHistoryFingerprint: String,
+    val processLaunchHash: String,
+    val isManagedAgy: Boolean,
+    val liveChannelSessionId: String? = null,
+    val liveProcessLaunchHash: String? = null,
+    val liveChannelSystemAppend: String? = null,
+    val desiredSystemAppend: String? = null,
+    val legacyProfileHashes: Set<String> = emptySet(),
+)
+
+internal data class AgySessionReuseDecision(
+    val action: AgyReuseAction,
+    val reasons: List<String>,
+    val hostKeyDiverged: Boolean,
+    val generationDiverged: Boolean,
+    val profileIdentityDiverged: Boolean,
+    val historyDiverged: Boolean,
+) {
+    val willRebuild: Boolean get() = action is AgyReuseAction.RebuildNewSession
+}
+
+internal fun resolveAgySessionReuse(input: AgySessionReuseInput): AgySessionReuseDecision {
+    val cli = input.cli
+    val hostKeyDiverged = !input.sameOwner || (cli.hostKey != null && cli.hostKey != input.workspaceId)
+    val generationDiverged = cli.runtimeGeneration != null &&
+        input.effectiveRuntimeGeneration != null &&
+        cli.runtimeGeneration != input.effectiveRuntimeGeneration
+    val profileIdentityDiverged = when {
+        cli.acpSessionId == null -> false
+        cli.profileMode != null && cli.profileMode != input.effectiveMode -> true
+        cli.usesSharedWorkspace != input.usesSharedWorkspace -> true
+        cli.isFreehandAgy != (input.effectiveMode == AgyProfileMode.FREEHAND) -> true
+        cli.isFreehandAgy && input.processLaunchHash.isNotEmpty() &&
+            cli.agentProfileHash != null &&
+            cli.agentProfileHash != input.processLaunchHash &&
+            cli.agentProfileHash !in input.legacyProfileHashes -> true
+        input.effectiveMode == AgyProfileMode.WORKSPACE_AGENT &&
+            ((cli.workspaceAgentName != null && cli.workspaceAgentName != input.resolvedWorkspaceAgentName) ||
+                cli.replaceWorkspaceAgentBody != input.replaceWorkspaceAgentBody) -> true
+        else -> false
+    }
+    val historyDiverged = cli.acpSessionId != null && cli.historyFingerprint != input.canonicalHistoryFingerprint
+
+    if (cli.acpSessionId == null) {
+        return AgySessionReuseDecision(
+            action = AgyReuseAction.RebuildNewSession(emptyList()),
+            reasons = emptyList(),
+            hostKeyDiverged = hostKeyDiverged,
+            generationDiverged = generationDiverged,
+            profileIdentityDiverged = false,
+            historyDiverged = false,
+        )
+    }
+
+    val reasons = buildList {
+        if (cli.needsHistorySeed) add("NEEDS_HISTORY_SEED")
+        if (profileIdentityDiverged) add("AGENT_PROFILE_CHANGED")
+        if (hostKeyDiverged) add("HOST_CHANGED")
+        if (generationDiverged) add("RUNTIME_GENERATION_CHANGED")
+        if (historyDiverged) add("HISTORY_CHANGED")
+    }
+    if (reasons.isNotEmpty()) {
+        return AgySessionReuseDecision(
+            action = AgyReuseAction.RebuildNewSession(reasons),
+            reasons = reasons,
+            hostKeyDiverged = hostKeyDiverged,
+            generationDiverged = generationDiverged,
+            profileIdentityDiverged = profileIdentityDiverged,
+            historyDiverged = historyDiverged,
+        )
+    }
+
+    val liveMatchesSession = input.liveChannelSessionId == cli.acpSessionId
+    val processMatches = !input.isManagedAgy || input.liveProcessLaunchHash == input.processLaunchHash
+    val appendMatches = input.isManagedAgy || input.liveChannelSystemAppend == input.desiredSystemAppend
+    val action = if (liveMatchesSession && processMatches && appendMatches) {
+        AgyReuseAction.ReuseLiveChannel
+    } else {
+        AgyReuseAction.ReconnectSameSession(restartProcess = !liveMatchesSession || !processMatches)
+    }
+    return AgySessionReuseDecision(
+        action = action,
+        reasons = emptyList(),
+        hostKeyDiverged = false,
+        generationDiverged = false,
+        profileIdentityDiverged = false,
+        historyDiverged = false,
+    )
+}
 
 internal fun Assistant.withCliDefault(cli: ConversationCliSession?, enabled: Boolean, global: CliPermissionMode): Assistant {
     if (cli?.isFreehandAgy == true) {
@@ -255,11 +363,8 @@ data class CliAgent(
                 installCommand = ENSURE_CURL + "curl -fsSL https://antigravity.google/cli/install.sh | bash",
                 apiKeyAuth = mapOf("GEMINI_API_KEY" to "gemini-api-key"),
                 builtIn = true,
-                // agy 1.5.24 counts UTF-8 bytes ÷ 3 as tokens. It keeps about 64,000 of one user message
-                // (≈ 192,000 bytes, its own wrapping included) and cuts the rest; with the system prompt
-                // appended, past about 242,700 (≈ 728,000 bytes) the turn fails ("maxMessageTokens must be positive").
-                maxMessageBytes = 190_000,
-                maxTurnBytes = 720_000,
+                maxMessageBytes = null,
+                maxTurnBytes = null,
                 logDir = "~/.gemini/antigravity-cli/log/",
                 internalErrorMarker = AGY_EXECUTOR_ERROR,
             ),

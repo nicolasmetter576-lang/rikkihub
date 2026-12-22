@@ -429,11 +429,17 @@ class ChatServiceAgyRevisionInstrumentedTest {
                 assertTrue(current.currentMessages[2].literalInput)
             }
             val node = current.messageNodes[2]
-            val conflict = runCatching {
+            // A stale expectedAgySessionId alone must not block editing the selected message.
+            chat.editMessage(source.id, node.currentMessage.id, listOf(UIMessagePart.Text("跨会话号编辑")),
+                expectedNodeId = node.id, expectedAgySessionId = Uuid.random().toString())
+            texts[2] = "跨会话号编辑"
+            current = read(source, texts)
+            // Editing an outdated message version (stale messageId) still raises MutationConflictException.
+            val staleConflict = runCatching {
                 chat.editMessage(source.id, node.currentMessage.id, listOf(UIMessagePart.Text("不能覆盖")),
-                    expectedNodeId = node.id, expectedAgySessionId = Uuid.random().toString())
+                    expectedNodeId = node.id)
             }.exceptionOrNull()
-            assertTrue(conflict is MutationConflictException)
+            assertTrue(staleConflict is MutationConflictException)
             read(source, texts)
         }
     }

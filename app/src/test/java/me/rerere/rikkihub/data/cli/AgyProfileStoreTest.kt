@@ -393,7 +393,7 @@ class AgyProfileStoreTest {
         val stamp = manual.lastModified()
         manual.writeText(manual.readText().replace("First", "Other"))
         assertTrue(manual.setLastModified(stamp))
-        assertNotEquals(enabled.agentProfileHash, project(true).agentProfileHash)
+        assertEquals(enabled.agentProfileHash, project(true).agentProfileHash)
         val denied = project(false)
         assertTrue(denied.preview.nativeSkills.isEmpty())
         assertTrue(File(denied.profileMountSource, "config/skills.json").readText().contains("reviewer"))

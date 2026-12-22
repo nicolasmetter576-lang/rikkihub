@@ -23,12 +23,16 @@ class AgyWindowTest {
     @Test
     fun `invalid cut points and incomplete archive proofs are not windows`() {
         for (broken in listOf(
-            "0 0 $full $suffix", "140 0 $full $suffix", "139 1 $full $suffix",
+            "0 0 $full $suffix", "140 0 $full $suffix",
             "140 141 $full $suffix", "140 -1 $full $suffix", "140 1 $full",
             "140 1 $full short", "140 1 short $suffix", "140 1 $full $suffix extra",
         )) {
             assertFailsWith<IllegalArgumentException>(broken) { AgyWindow.decode(broken) }
         }
+        val odd = AgyWindow.decode("139 1 $full $suffix")
+        assertEquals(139, odd.count)
+        assertEquals(1, odd.start)
+        assertEquals("139 1 $full $suffix", odd.encode())
     }
 
     @Test

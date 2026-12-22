@@ -9,7 +9,10 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.job
 import kotlin.uuid.Uuid
 
-class AntigravityCliQueue(private val capacity: Int = 2) {
+class AntigravityCliQueue(
+    private val foregroundCapacity: Int = 2,
+    private val backgroundCapacity: Int = 1,
+) {
     enum class Stage { WAITING, STARTING, RUNNING }
     @kotlinx.serialization.Serializable
     data class State(
@@ -26,11 +29,26 @@ class AntigravityCliQueue(private val capacity: Int = 2) {
 
     @Synchronized
     private fun dispatch() {
-        val free = capacity - tasks.count { it.ready.isCompleted }
-        tasks.filter { !it.ready.isCompleted && it.job.isActive }.sortedBy { it.state.background }.take(free).forEach {
-            it.state = it.state.copy(stage = Stage.STARTING, sinceNanos = System.nanoTime())
-            it.ready.complete(Unit)
+        fun dispatchLane(background: Boolean, capacity: Int) {
+            val limit = capacity.coerceAtLeast(1)
+            var free = limit - tasks.count { it.state.background == background && it.ready.isCompleted }
+            if (free <= 0) return
+            val activeOwners = tasks
+                .filter { it.state.background == background && it.ready.isCompleted }
+                .mapNotNullTo(mutableSetOf()) { it.state.owner }
+            for (task in tasks) {
+                if (free <= 0) break
+                if (task.state.background != background || task.ready.isCompleted || !task.job.isActive) continue
+                val owner = task.state.owner
+                if (owner != null && owner in activeOwners) continue
+                if (owner != null) activeOwners += owner
+                task.state = task.state.copy(stage = Stage.STARTING, sinceNanos = System.nanoTime())
+                task.ready.complete(Unit)
+                free--
+            }
         }
+        dispatchLane(background = false, capacity = foregroundCapacity)
+        dispatchLane(background = true, capacity = backgroundCapacity)
         current.value = tasks.map { it.state }
     }
 

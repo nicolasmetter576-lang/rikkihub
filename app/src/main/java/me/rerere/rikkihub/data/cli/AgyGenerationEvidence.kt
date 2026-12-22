@@ -106,4 +106,80 @@ internal object AgyGenerationEvidence {
         }
         return JsonArray(contents) to JsonArray(indices)
     }
+
+    data class PartialUserDelivery(
+        val stepIndex: Int,
+        val retainedText: String,
+        val retainedBytes: Long,
+        val totalBytes: Long,
+    )
+
+    private val genClip = Regex("""\n<truncated ([1-9][0-9]*) bytes>\z""")
+    internal val logClip = Regex(
+        """\n<truncated ([1-9][0-9]*) bytes>\n\nNOTE: The output was truncated because it was too long\. """ +
+            """Use a more targeted query or a smaller range to get the information you need\.\z""",
+    )
+
+    /** Extracts the raw model-sent user part text for [userStepIndex] from a verified gen_metadata row. */
+    fun extractUserInputText(sessionId: String, plannerStepIndex: Int, userStepIndex: Int, data: ByteArray): String? {
+        val row = AgyProto(data)
+        if (row.numbers(2).firstOrNull() != plannerStepIndex.toLong()) return null
+        val generation = row.message(1) ?: return null
+        val system = generation.text(1) ?: return null
+        val identity = system.lineSequence().filter { it.startsWith("Conversation ID: ") }.singleOrNull()
+        if (identity != "Conversation ID: $sessionId") return null
+        val config = row.message(3) ?: return null
+        val modelId = generation.number(3) ?: return null
+        if (config.number(1) != modelId) return null
+        val messages = generation.messages(2)
+        val response = messages.lastOrNull() ?: return null
+        if (response.number(18) != plannerStepIndex.toLong() || response.number(2) != 2L) return null
+        val user = messages.dropLast(1).singleOrNull { message ->
+            message.number(2) == 1L && (message.number(18) ?: 0L) == userStepIndex.toLong()
+        } ?: return null
+        return user.text(3)
+    }
+
+    /** Confirms native user-input truncation strictly by UTF-8 byte prefix and native marker. */
+    fun detectTruncatedUserInput(
+        generationUserText: String,
+        userStepIndex: Int,
+        savedUserText: String,
+    ): PartialUserDelivery? {
+        if (!generationUserText.startsWith("<USER_REQUEST>\n")) return null
+        val match = genClip.find(generationUserText) ?: return null
+        val retained = generationUserText.substring("<USER_REQUEST>\n".length, match.range.first)
+        val retainedBytes = retained.encodeToByteArray()
+        val savedBytes = savedUserText.encodeToByteArray()
+        if (isProperBytePrefix(retainedBytes, savedBytes)) {
+            return PartialUserDelivery(userStepIndex, retained, retainedBytes.size.toLong(), savedBytes.size.toLong())
+        }
+        val stripped = savedUserText.replace("\u200B", "").replace("\u2060", "")
+        if (stripped != savedUserText) {
+            val strippedBytes = stripped.encodeToByteArray()
+            if (isProperBytePrefix(retainedBytes, strippedBytes)) {
+                return PartialUserDelivery(userStepIndex, retained, retainedBytes.size.toLong(), strippedBytes.size.toLong())
+            }
+        }
+        return null
+    }
+
+    internal fun matchesClippedUserPrefix(loggedText: String, savedUserText: String): Boolean {
+        if (!loggedText.startsWith("<USER_REQUEST>\n")) return false
+        val match = logClip.find(loggedText) ?: return false
+        val retained = loggedText.substring("<USER_REQUEST>\n".length, match.range.first)
+        val retainedBytes = retained.encodeToByteArray()
+        val savedBytes = savedUserText.encodeToByteArray()
+        if (isProperBytePrefix(retainedBytes, savedBytes)) return true
+        val stripped = savedUserText.replace("\u200B", "").replace("\u2060", "")
+        return stripped != savedUserText && isProperBytePrefix(retainedBytes, stripped.encodeToByteArray())
+    }
+
+    private fun isProperBytePrefix(prefix: ByteArray, full: ByteArray): Boolean {
+        if (prefix.size >= full.size) return false
+        for (i in prefix.indices) {
+            if (full[i] != prefix[i]) return false
+        }
+        return true
+    }
 }

@@ -9,7 +9,6 @@ import android.graphics.BitmapFactory
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import me.rerere.ai.provider.CliVision
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.util.encodeBase64
 import me.rerere.rikkihub.data.datastore.Settings
@@ -97,9 +96,8 @@ object OcrTransformer : InputMessageTransformer, KoinComponent {
 
     private suspend fun convert(ctx: TransformerContext, messages: List<UIMessage>, recovery: OcrRecovery?): List<UIMessage> {
         val owner = ctx.model.findProvider(ctx.settings.providers)
-        val direct = if (owner is ProviderSetting.AntigravityCli) {
-            owner.catalog[ctx.model.modelId]?.vision != CliVision.UNSUPPORTED
-        } else Modality.IMAGE in ctx.model.inputModalities
+        val direct = if (owner is ProviderSetting.AntigravityCli) true
+            else Modality.IMAGE in ctx.model.inputModalities
         if (direct && recovery == null) return messages
         if (recovery == OcrRecovery.TextOnly) return messages.map { message ->
             message.copy(parts = message.parts.filterNot { it is UIMessagePart.Image })

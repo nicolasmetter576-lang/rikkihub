@@ -18,7 +18,7 @@
     <string name="collab_status_failed">失敗しました。再試行してください。</string>
     <string name="collab_status_agy_unavailable">Antigravity を起動できません。CLI 設定を確認してください。</string>
     <string name="collab_status_agy_options">メインのモデル設定（%1$s）を適用できず、送信していません。モデルとオプションを確認してください。</string>
-    <string name="collab_status_agy_images">この Antigravity は画像非対応です。モデルを切り替えてください。</string>
+    <string name="collab_status_agy_images">現在の Antigravity モデルまたは実行環境は画像に対応していません。画像対応モデルに切り替えてください。</string>
     <string name="collab_status_agy_limit">Antigravity の入力上限を超えました。資料か指示を短くしてください。</string>
     <string name="collab_status_revision_limit">原稿と指摘が Antigravity の入力上限を超えました。</string>
     <string name="collab_status_revision_options">元の Antigravity 設定を復元できません。モデルとオプションを確認してください。</string>

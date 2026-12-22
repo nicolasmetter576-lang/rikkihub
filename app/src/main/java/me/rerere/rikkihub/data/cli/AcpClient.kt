@@ -8,11 +8,13 @@ import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
@@ -44,6 +46,44 @@ class AcpException(val code: Int, message: String, val data: JsonElement? = null
 
 /** The agent's stdout ended (process exited, crashed, or sent an oversized frame). */
 class AcpClosedException(message: String, cause: Throwable? = null) : IOException(message, cause)
+
+/** A control or handshake ACP request exceeded its deadline without a response. */
+class AcpTimeoutException(val method: String, val timeoutMs: Long) :
+    IOException("ACP request '$method' timed out after ${timeoutMs}ms")
+
+internal enum class AcpErrorKind { AUTH_REQUIRED, SESSION_NOT_FOUND, TRANSIENT, PROTOCOL_REJECTED }
+
+private val AUTH_ERROR_PATTERN = Regex(
+    """(?i)\b(auth(?:entication)?\s+required|unauthenticated|unauthorized|not\s+logged\s+in|login\s+required|invalid\s+api\s+key|token\s+expired|oauth|401)\b"""
+)
+private val SESSION_NOT_FOUND_PATTERN = Regex(
+    """(?i)(not\s+found|no\s+such\s+session|does\s+not\s+exist|unknown\s+session|invalid\s+session|failed\s+to\s+read\s+session|session.*corrupt|trajectory.*not\s+found)"""
+)
+
+internal fun classifyAcpError(error: Throwable): AcpErrorKind = when (error) {
+    is AcpException -> {
+        val detail = buildString {
+            append(error.message.orEmpty())
+            if (error.data != null) {
+                append('\n')
+                append(error.data)
+            }
+        }
+        when {
+            error.code == AcpException.AUTH_REQUIRED || AUTH_ERROR_PATTERN.containsMatchIn(detail) ->
+                AcpErrorKind.AUTH_REQUIRED
+            error.code == AcpException.METHOD_NOT_FOUND ->
+                AcpErrorKind.PROTOCOL_REJECTED
+            SESSION_NOT_FOUND_PATTERN.containsMatchIn(detail) ->
+                AcpErrorKind.SESSION_NOT_FOUND
+            error.code == AcpException.INVALID_PARAMS ->
+                AcpErrorKind.PROTOCOL_REJECTED
+            else -> AcpErrorKind.TRANSIENT
+        }
+    }
+    is AcpClosedException, is AcpTimeoutException, is IOException -> AcpErrorKind.TRANSIENT
+    else -> AcpErrorKind.TRANSIENT
+}
 
 /**
  * JSON-RPC 2.0 over newline-delimited stdio, the ACP transport.
@@ -92,12 +132,18 @@ class AcpClient(
 
     suspend fun request(
         method: String,
-        params: JsonObject = JsonObject(emptyMap()),
+        params: JsonElement? = JsonObject(emptyMap()),
+        timeoutMs: Long? = null,
         beforeResume: ((JsonElement) -> Unit)? = null,
     ): JsonElement {
         val response = call(method, params, beforeResume = beforeResume)
         return try {
-            response.await()
+            if (timeoutMs != null) {
+                withTimeoutOrNull(timeoutMs) { response.await() }
+                    ?: throw AcpTimeoutException(method, timeoutMs)
+            } else {
+                response.await()
+            }
         } finally {
             if (!response.isCompleted) response.cancel()
         }
@@ -106,8 +152,9 @@ class AcpClient(
     /** Sends a request; the response can still be awaited after the caller was cancelled (prompt turns). */
     suspend fun call(
         method: String,
-        params: JsonObject = JsonObject(emptyMap()),
+        params: JsonElement? = JsonObject(emptyMap()),
         beforeOutput: (suspend () -> Unit)? = null,
+        timeoutMs: Long? = null,
         beforeResume: ((JsonElement) -> Unit)? = null,
     ): Deferred<JsonElement> {
         failure.get()?.let { throw it }
@@ -126,11 +173,20 @@ class AcpClient(
                 put("jsonrpc", "2.0")
                 put("id", id)
                 put("method", method)
-                put("params", params)
+                if (params != null) put("params", params)
             }, beforeOutput)
         } catch (error: Throwable) {
             response.completeExceptionally(error)
             throw error
+        }
+        if (timeoutMs != null) {
+            val timer = scope.launch {
+                delay(timeoutMs)
+                if (response.completeExceptionally(AcpTimeoutException(method, timeoutMs))) {
+                    pending.remove(id)
+                }
+            }
+            response.invokeOnCompletion { timer.cancel() }
         }
         return response
     }

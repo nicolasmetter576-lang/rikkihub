@@ -1759,6 +1759,17 @@ export function ContextManager({
                     {t("compress")}
                   </Button>
                 )}
+                {current && !managed && data?.cli && onAppSummary && (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={busy || pending}
+                    onClick={() => void run("memory", onAppSummary)}
+                  >
+                    <Shrink />
+                    {t("freehand.summary")}
+                  </Button>
+                )}
                 {current && onSend && (
                   <Button
                     size="sm"

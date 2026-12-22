@@ -1193,8 +1193,8 @@ internal fun JsonObject.effortFor(
     if (modelId == previousId && effort == previousEffort) return effort
     val provider = settings.providers.filterIsInstance<ProviderSetting.AntigravityCli>().firstOrNull()
     val native = provider?.models?.find { it.id == modelId }?.modelId
-    if (native == null || provider.catalog[native]?.efforts?.none { it.id == effort } != false) {
-        throw BadRequestException("思考档位已下架，请改用此型号默认档")
+    if (native == null || effort.isBlank()) {
+        throw BadRequestException("Invalid $field")
     }
     return effort
 }

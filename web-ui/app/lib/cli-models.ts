@@ -40,7 +40,7 @@ export function chatChoice(settings: Settings | null, assistant = settings?.assi
 }
 
 export function cliNeedsCatalog(provider: CliProvider) {
-  return !provider.refreshError && (!provider.models.length || provider.needsBinding || !provider.hostId);
+  return Boolean(provider.refreshError) || !provider.models.length || provider.needsBinding || !provider.hostId;
 }
 
 export function modelSections(
@@ -55,15 +55,8 @@ export function modelSections(
 }
 
 export type Capability = "vision" | "tools";
-export function cliIssue(provider: CliProvider, model: ProviderModel, effort?: string | null, need?: Capability) {
-  const info = provider.catalog[model.modelId];
-  if (provider.refreshError) return provider.refreshError;
+export function cliIssue(provider: CliProvider, _model: ProviderModel, _effort?: string | null, _need?: Capability) {
   if (!provider.hostId || provider.needsBinding) return "bind";
-  if (!info) return "recheck";
-  if (info.unavailableReason) return info.unavailableReason;
-  if (need === "vision" && info.vision === "UNSUPPORTED") return "textOnly";
-  if (need === "tools" && !info.toolHandoff) return "noHooks";
-  if (effort && !info.efforts.some(e => e.id === effort)) return "effortMissing";
   return null;
 }
 

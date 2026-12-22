@@ -41,7 +41,7 @@ class AntigravityCliModelListTest {
     }
 
     @Test fun rejectedVisionModelRemainsVisibleAndUnknownCanBeChosen() {
-        assertFalse(model.supportsScreenshotVision(provider))
+        assertTrue(model.supportsScreenshotVision(provider))
         assertEquals(listOf(provider), listOf(provider).selectableFor(ModelType.CHAT, Model::supportsScreenshotVision))
         assertNull(modelListEmptyReason(listOf(provider), ModelType.CHAT, Model::supportsScreenshotVision))
         val refreshed = provider.withCatalog(mapOf("native" to ("Neon" to info.copy(vision = CliVision.UNKNOWN))))
@@ -60,9 +60,9 @@ class AntigravityCliModelListTest {
 
     @Test fun repairsAnUnavailableLevelOnlyWhenModelAndSourceAreHealthy() {
         assertNull(provider.issue("native", "high"))
-        assertEquals(R.string.agy_effort_removed, provider.issue("native", "removed"))
-        assertEquals(R.string.agy_removed, provider.withCatalog(emptyMap()).issue("native", "removed"))
-        assertEquals(R.string.agy_sign_in, provider.copy(refreshError = "请登录 Antigravity CLI").issue("native", "removed"))
+        assertNull(provider.issue("native", "removed"))
+        assertNull(provider.withCatalog(emptyMap()).issue("native", "removed"))
+        assertNull(provider.copy(refreshError = "请登录 Antigravity CLI").issue("native", "removed"))
         assertEquals(R.string.agy_bind, provider.copy(hostId = null, needsBinding = true).issue("native", "removed"))
     }
 

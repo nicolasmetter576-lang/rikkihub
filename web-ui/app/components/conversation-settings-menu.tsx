@@ -448,9 +448,9 @@ export function ConversationSettingsMenu({
   );
   const [scopedSaving, setScopedSaving] = React.useState(false);
 
-  const hasContextMenu =
-    (conversation.cliSession == null || conversation.cliSession.agentId === "builtin:agy") &&
-    Boolean(onOpenCompress || onOpenContextRecords || onOpenContextUsage || onClearContext);
+  const hasContextMenu = Boolean(
+    onOpenCompress || onOpenContextRecords || onOpenContextUsage || onClearContext,
+  );
 
   return (
     <>

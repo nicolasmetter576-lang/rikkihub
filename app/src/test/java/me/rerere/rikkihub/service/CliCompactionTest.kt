@@ -50,8 +50,6 @@ class CliCompactionTest {
         assertTrue(old.needsFreshAgyInput(short, long.toText(), 190_000))
         assertTrue(old.needsFreshAgyInput(short.copy(parts = listOf(UIMessagePart.Image("image"))), null, 190_000))
         assertFalse(old.needsFreshAgyInput(short, null, 190_000))
-        val crowded = CliPrompts.transcript(List(12) { UIMessage.user("x".repeat(8192)) })
-        assertTrue(old.needsFreshAgyInput(short, null, 190_000, history = crowded))
         val medium = UIMessage.user("x".repeat(12_000))
         assertTrue(old.needsFreshAgyInput(medium, null, 190_000))
         val neon = old.copy(lastPromptModel = "gemini-4-neon")

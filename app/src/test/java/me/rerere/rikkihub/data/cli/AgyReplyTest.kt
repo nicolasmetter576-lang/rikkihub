@@ -82,13 +82,15 @@ class AgyReplyTest {
     }
 
     @Test fun executorFailuresIncludeConstructingAnExecutorThatStillEndsNormally() {
-        for (warning in listOf("\n⚠ agent executor error: cause", "正文\n⚠ failed to construct executor: missing tool")) {
+        for (warning in listOf("\n⚠ agent executor error: cause", "\n⚠ failed to construct executor: missing tool")) {
             val message = UIMessage.assistant(warning)
             assertEquals(AgyDelivery.INTERNAL_ERROR, message.agyDelivery(ended))
             assertNull(message.agyNotificationPreview())
             assertFalse(completedAgyTurn(ended, message))
         }
         assertEquals(AgyDelivery.ANSWER, UIMessage.assistant("⚠ 正常提醒").agyDelivery(ended))
+        assertEquals(AgyDelivery.ANSWER, UIMessage.assistant("正文\n⚠ failed to construct executor: missing tool").agyDelivery(ended))
+        assertEquals(AgyDelivery.ANSWER, UIMessage.assistant("举例 ⚠ agent executor error: 说明").agyDelivery(ended))
         assertEquals(AgyDelivery.ANSWER, UIMessage.assistant("举例 ⚠ failed to construct executor: 说明").agyDelivery(ended))
     }
 

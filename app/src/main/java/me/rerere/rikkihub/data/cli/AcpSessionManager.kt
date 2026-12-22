@@ -334,6 +334,8 @@ class AcpSessionManager internal constructor(
         restored: Boolean,
         binding: String,
         current: suspend () -> Boolean,
+        previousProfileHash: String? = null,
+        legacyProfileHashes: Collection<String> = emptyList(),
     ): FreehandPrompt? {
         val bridge = checkNotNull(process.bridge)
         val id = channel.sessionId
@@ -347,7 +349,9 @@ class AcpSessionManager internal constructor(
             process.mainChannel === channel && channel.isOpen && process.process.isAlive &&
                 process.token?.let { workspaceRepository.runtimeGate.isHandleFresh(it) } == true &&
                 store.freehandHookCurrent(profile, bridge) &&
-                (!restored || earlyStart || store.hasFreehandOrigin(launch.conversationId, id, binding, hash))
+                (!restored || earlyStart || store.hasOrMigrateFreehandOrigin(
+                    launch.conversationId, id, binding, hash, previousProfileHash, legacyProfileHashes,
+                ))
         }
         check(launch.freehandMountIsolation && launch.agent.id == CliAgent.AGY &&
             !launch.usesSharedWorkspace && ready()) { FREEHAND_CHECK_FAILED }
@@ -360,30 +364,7 @@ class AcpSessionManager internal constructor(
                     store.rememberFreehandOrigin(launch.conversationId, id, binding, hash)
                 }
             },
-        ) { challenge ->
-            // Run the installed forwarder with the same profile and Freehand mount policy, without user input.
-            withTimeoutOrNull(12_000L) {
-                withContext(Dispatchers.IO) {
-                    val proc = workspaceRepository.openSubprocess(
-                        launch.workspaceId,
-                        WorkspaceSubprocessRequest(
-                            command = listOf("/bin/sh", "${AgyProfileStore.GUEST_DIR}/config/hooks/guard.sh", "RikkiHubPreflight"),
-                            cwd = launch.cwd,
-                            extraBinds = listOf(WorkspaceBindMount(profile, AgyProfileStore.GUEST_DIR, required = true)),
-                            freehandMountIsolation = true,
-                        ),
-                        filesScope = launch.filesScope,
-                    )
-                    try {
-                        proc.stdin.use { it.write(challenge.toString().toByteArray()) }
-                        proc.awaitExit() == 0 && proc.stdout.bufferedReader().use { it.readLine() } == """{"verified":true}"""
-                    } finally {
-                        proc.close()
-                        withContext(NonCancellable) { proc.awaitClosed(CLOSE_AWAIT_MS) }
-                    }
-                }
-            } == true
-        }
+        )
     }
 
     /** An operation on a specific live history must never start a replacement process or switch sessions. */
@@ -693,6 +674,8 @@ class AcpSessionManager internal constructor(
         val activeSessionId: String?,
         val workspaceId: String,
         val injectedWorldInfoHashes: Map<String, String>,
+        val agyProfileHash: String? = null,
+        val systemAppend: String? = null,
     )
 
     /** Non-blocking read-only snapshot of the conversation's live process without starting or locking it. */
@@ -706,6 +689,8 @@ class AcpSessionManager internal constructor(
             activeSessionId = activeId,
             workspaceId = current.launch.workspaceId,
             injectedWorldInfoHashes = if (dedupSession != null) current.worldInfoInjectedSnapshot(dedupSession) else emptyMap(),
+            agyProfileHash = current.launch.agyProfileHash,
+            systemAppend = current.mainChannel?.systemAppend,
         )
     }
 
@@ -728,13 +713,11 @@ class AcpSessionManager internal constructor(
     internal suspend fun retireForRevision(conversationId: Uuid, id: String) {
         val victim = mutex.withLock {
             check(starting?.launch?.conversationId != conversationId)
+            check(!runningCommands(conversationId)) { "Background commands are still running for $conversationId" }
             live?.takeIf { it.launch.conversationId == conversationId }?.let {
                 // A rejected revision load leaves an idle authenticated process with no main channel.
-                check(!it.busy && (it.mainChannel?.sessionId ?: it.launch.agyRevisionSession) == id)
-                if (it.mainChannel?.runningCommands == true) {
-                    detachOrFinishLocked(it)
-                    throw AgyRevisionSend.Reopen()
-                }
+                check(!it.busy && ((it.mainChannel?.sessionId ?: it.launch.agyRevisionSession) == id ||
+                    it.mainChannel == null && !it.process.isAlive))
                 detachLiveLocked(it)
             }
         } ?: return
@@ -903,10 +886,6 @@ class AcpSessionManager internal constructor(
         }
         val modelRequest = launch.agyAgentName == AntigravityCliRuntime.AGENT && launch.usesSharedWorkspace &&
             !launch.mountConversationFolders && launch.explicitWorkspaceDir != null
-        // The model provider can still serve text with an empty native tool list and a fail-closed guard.
-        if (hasAgyProfile && !modelRequest && !checkCurlAvailable(launch.workspaceId)) {
-            throw CliHookDependencyMissingException(agent, CliAgent.INSTALL_CURL_COMMAND)
-        }
         val env = agent.envVars.filter { CliAgent.isAllowedEnvName(it.name) }
             .filterNot { modelRequest && it.name == "GEMINI_API_KEY" && it.value.isBlank() }
             .associate { it.name to it.value }
@@ -1060,6 +1039,7 @@ class AcpSessionManager internal constructor(
             started.session.initialize(
                 advertiseCompaction = launch.agent.id == CliAgent.AGY,
                 compactOverride = env[CliAgent.AGY_COMPACT_OVERRIDE],
+                isBuiltInAgy = launch.agent.id == CliAgent.AGY,
             )
             env.keys.firstNotNullOfOrNull { agent.apiKeyAuth[it] }
                 ?.takeIf { method -> started.session.agent.authMethods.any { it.id == method } }

@@ -259,9 +259,14 @@ class AntigravityCliHandoffTest {
                     else -> stop
                 }, 8)
             if (missing == "late") batch.hook("PreInvocation", obj("""{"invocationNum":2}"""), 9)
-            val failure = runCatching { batch.finish(end.copy(hasExplicitStopReason = missing != "end")) }.exceptionOrNull()
-            assertTrue(missing, failure is CliHandoffException)
-            assertEquals("工具调用未完整交接（未执行任何修改）", failure?.message)
+            val outcome = runCatching { batch.finish(end.copy(hasExplicitStopReason = missing != "end")) }
+            if (missing == "stop") {
+                assertEquals(listOf("t"), outcome.getOrThrow().map { it.id })
+            } else {
+                val failure = outcome.exceptionOrNull()
+                assertTrue(missing, failure is CliHandoffException)
+                assertEquals("工具调用未完整交接（未执行任何修改）", failure?.message)
+            }
             assertEquals(0, executions)
         }
     }
@@ -343,18 +348,21 @@ class AntigravityCliHandoffTest {
         runCurrent()
         val background = async { queue.run("later", true) { order += "later" } }
         val foreground = async { queue.run("screen", false) { order += "screen" } }
-        val removed = async { queue.run("cancelled", false) { fail("Cancelled task started") } }
+        val queuedSameChat = async { queue.run("chat", false) { order += "chat-next" } }
+        val removed = async { queue.run("chat", false) { fail("Cancelled task started") } }
         runCurrent()
         removed.cancelAndJoin()
-        assertTrue(order.isEmpty())
-        queue.preempt(queue.states.value.single { it.owner == "screen" }.id)
         foreground.await()
+        assertEquals(listOf("screen"), order)
+        queue.preempt(queue.states.value.single { it.owner == "chat" && it.stage == AntigravityCliQueue.Stage.WAITING }.id)
         background.await()
         assertTrue(victim.isCancelled)
         assertTrue(active.isActive)
         assertEquals(listOf("screen", "later"), order)
         release.complete(Unit)
         active.await()
+        queuedSameChat.await()
+        assertEquals(listOf("screen", "later", "chat-next"), order)
         assertTrue(queue.states.value.isEmpty())
     }
 }

@@ -50,13 +50,21 @@ internal class AntigravityCliHandoff(private val server: String, tools: List<Too
 
     private val entries = linkedMapOf<String, Entry>()
     private val order = linkedSetOf<String>()
+    private val failedCalls = linkedMapOf<String, String>()
     private val stopped = CompletableDeferred<Unit>()
     private var invocation = -1
     private var terminating: Long? = null
     private var problem: String? = null
     private var pending = 0
     private var sealed = false
-    val hasCalls: Boolean get() = synchronized(this) { entries.isNotEmpty() || order.isNotEmpty() || problem != null }
+    val hasCalls: Boolean
+        get() = synchronized(this) { entries.isNotEmpty() || order.isNotEmpty() || failedCalls.isNotEmpty() || problem != null }
+
+    private fun validEntries(): Map<String, Entry> = entries.filterKeys { it !in failedCalls }
+    private fun validOrder(): List<String> = order.filter { it !in failedCalls }
+    private fun failCall(id: String, reason: String) {
+        if (id !in failedCalls) failedCalls[id] = reason
+    }
 
     @Synchronized
     fun invalidate(reason: String) {
@@ -68,7 +76,9 @@ internal class AntigravityCliHandoff(private val server: String, tools: List<Too
         if (update.str("sessionUpdate") !in setOf("tool_call", "tool_call_update")) return
         val id = update.str("toolCallId") ?: return invalidate("ACP toolCallId missing")
         if (update.str("sessionUpdate") == "tool_call") order.add(id)
-        if (update.str("status") in setOf("failed", "cancelled")) invalidate("ACP tool failed")
+        if (update.str("status") in setOf("failed", "cancelled")) {
+            failCall(id, "ACP tool failed")
+        }
     }
 
     @Synchronized
@@ -89,18 +99,25 @@ internal class AntigravityCliHandoff(private val server: String, tools: List<Too
                 }
                 val args = if (direct != null) input else input?.obj("Arguments")
                 val tool = exposed[name]
-                if (sealed || invocation != 0 || terminating != null || stopped.isCompleted ||
-                    name == null || tool == null ||
-                    id.isNullOrBlank() || args == null || STAMP in args
-                ) {
+                if (sealed || invocation != 0 || terminating != null || stopped.isCompleted) {
                     invalidate("PreToolUse rejected")
+                    put("decision", "deny")
+                    return@buildJsonObject
+                }
+                if (name == null || tool == null || id.isNullOrBlank() || args == null || STAMP in args) {
+                    if (!id.isNullOrBlank()) failCall(id, "PreToolUse rejected")
+                    else invalidate("PreToolUse rejected")
+                    put("decision", "deny")
+                    return@buildJsonObject
+                }
+                if (id in failedCalls) {
                     put("decision", "deny")
                     return@buildJsonObject
                 }
                 val intent = Intent(id, tool.rawName, args)
                 val entry = entries.getOrPut(id) { Entry(intent, name, Uuid.random().toString()) }
                 if (entry.intent != intent || entry.wireName != name) {
-                    invalidate("PreToolUse identity conflict")
+                    failCall(id, "PreToolUse identity conflict")
                     put("decision", "deny")
                     return@buildJsonObject
                 }
@@ -110,17 +127,27 @@ internal class AntigravityCliHandoff(private val server: String, tools: List<Too
                 else putJsonObject("overwrite") { put("Arguments", stamped) }
             }
             "PostToolUse" -> {
-                val entry = entries[id]
-                if (entry?.request == null || failed) {
+                if (id.isNullOrBlank()) {
                     invalidate("PostToolUse failed or unmatched")
-                } else entry.posted = true
+                } else {
+                    val entry = entries[id]
+                    if (entry?.request == null || failed) {
+                        failCall(id, "PostToolUse failed or unmatched")
+                    } else if (id !in failedCalls) {
+                        entry.posted = true
+                    }
+                }
             }
             "PreInvocation" -> {
                 val number = (payload["invocationNum"] as? JsonPrimitive)?.intOrNull
                 if (number != invocation + 1 || terminating != null || stopped.isCompleted) invalidate("PreInvocation sequence")
                 invocation = number ?: -1
                 if (invocation != 0 || problem != null) {
-                    if (invocation != 1 || entries.isEmpty() || pending != 0 || entries.values.any { !it.posted }) {
+                    val valid = validEntries()
+                    if (invocation != 1 || pending != 0 ||
+                        (valid.isEmpty() && failedCalls.isEmpty()) ||
+                        valid.values.any { !it.posted }
+                    ) {
                         invalidate("PreInvocation before complete delivery")
                     }
                     terminating = arrival
@@ -128,7 +155,7 @@ internal class AntigravityCliHandoff(private val server: String, tools: List<Too
                 }
             }
             "Stop" -> {
-                if (entries.isNotEmpty() && (terminating?.let { arrival > it } != true || pending != 0 ||
+                if (validEntries().isNotEmpty() && (terminating?.let { arrival > it } != true || pending != 0 ||
                     payload.str("terminationReason") != "TERMINAL_CUSTOM_HOOK" ||
                     payload["fullyIdle"] != JsonPrimitive(true) || payload["continuationActive"] != JsonPrimitive(false) ||
                     failed)
@@ -146,12 +173,20 @@ internal class AntigravityCliHandoff(private val server: String, tools: List<Too
         val entry = entries.values.singleOrNull { it.stamp == stamp }
         val progress = meta?.get("progressToken")
         if (sealed || terminating != null || stopped.isCompleted || sessionId == null ||
-            meta?.str("antigravity.google/conversation_id") != sessionId || entry == null ||
-            params.str("name") != entry.wireName || args == null || args - STAMP != entry.intent.arguments ||
-            entry.request != null && (entry.request != request || entry.progress != progress) ||
-            entries.values.any { it !== entry && (it.request == request || progress != null && it.progress == progress) }
+            meta?.str("antigravity.google/conversation_id") != sessionId || entry == null
         ) {
             invalidate("MCP association conflict")
+            return false
+        }
+        if (entry.intent.id in failedCalls) return false
+        if (params.str("name") != entry.wireName || args == null || args - STAMP != entry.intent.arguments ||
+            entry.request != null && (entry.request != request || entry.progress != progress) ||
+            entries.values.any {
+                it !== entry && it.intent.id !in failedCalls &&
+                    (it.request == request || progress != null && it.progress == progress)
+            }
+        ) {
+            failCall(entry.intent.id, "MCP association conflict")
             return false
         }
         entry.request = request
@@ -164,23 +199,41 @@ internal class AntigravityCliHandoff(private val server: String, tools: List<Too
     fun acknowledged() { pending-- }
 
     suspend fun finish(result: AcpPromptResult): List<Intent> {
-        val needsStop = synchronized(this) { terminating != null && problem == null && entries.isNotEmpty() }
-        if (needsStop) withTimeoutOrNull(5_000) { stopped.await() }
+        val waitMs = synchronized(this) {
+            val valid = validEntries()
+            if (terminating == null || problem != null || valid.isEmpty() || stopped.isCompleted) 0L
+            else {
+                val settled = result.hasExplicitStopReason && result.stopReason == "end_turn" &&
+                    pending == 0 && valid.values.all { it.request != null && it.posted } &&
+                    valid.keys == validOrder().toSet()
+                if (settled) SETTLED_STOP_GRACE_MS else INFLIGHT_STOP_TIMEOUT_MS
+            }
+        }
+        if (waitMs > 0L) withTimeoutOrNull(waitMs) { stopped.await() }
         currentCoroutineContext().ensureActive()
         return synchronized(this) {
             if (sealed) throw CliHandoffException("Batch already issued")
             sealed = true
             problem?.let { throw CliHandoffException(it) }
-            if (entries.isEmpty() && order.isEmpty()) return@synchronized emptyList()
-            if (terminating == null || pending != 0 || !stopped.isCompleted || !result.hasExplicitStopReason ||
-                result.stopReason != "end_turn" || entries.keys != order || entries.values.any { !it.posted }
-            ) throw CliHandoffException("Missing Stop, end_turn or ACP order")
-            order.map { entries.getValue(it).intent }
+            val valid = validEntries()
+            val ordered = validOrder()
+            if (valid.isEmpty()) {
+                failedCalls.values.firstOrNull()?.let { throw CliHandoffException(it) }
+                if (order.isEmpty()) return@synchronized emptyList()
+                throw CliHandoffException("Missing Stop, end_turn or ACP order")
+            }
+            val settled = terminating != null && pending == 0 && result.hasExplicitStopReason &&
+                result.stopReason == "end_turn" && valid.keys == ordered.toSet() &&
+                valid.values.all { it.request != null && it.posted }
+            if (!settled) throw CliHandoffException("Missing Stop, end_turn or ACP order")
+            ordered.map { valid.getValue(it).intent }
         }
     }
 
     private companion object {
         const val STAMP = "_rk_handoff"
+        const val SETTLED_STOP_GRACE_MS = 250L
+        const val INFLIGHT_STOP_TIMEOUT_MS = 5_000L
         val WRAPPERS = setOf("call_mcp_tool", "mcp_tool", "run_mcp_tool")
     }
 }

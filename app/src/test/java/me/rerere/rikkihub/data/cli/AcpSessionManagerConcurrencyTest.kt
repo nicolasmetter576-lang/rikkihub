@@ -278,7 +278,7 @@ class AcpSessionManagerConcurrencyTest {
                     AntigravityCliProvider(runtime).generateText(oldCatalog, listOf(me.rerere.ai.ui.UIMessage.user("测试")),
                         me.rerere.ai.provider.TextGenerationParams(model, cliEffort = "retired"))
                 }.exceptionOrNull()
-                assertEquals("思考档位已下架，请改用此型号默认档", failed?.message)
+                assertEquals("ACP option not confirmed: thought_level", failed?.message)
                 suspend fun turn(sensitive: Boolean) = runtime.process(provider, agent, sensitive) { session, _, _ ->
                     open(null, JsonArray(emptyList()))
                     session
@@ -305,9 +305,9 @@ class AcpSessionManagerConcurrencyTest {
                 assertFalse(processes[0].wasClosed)
                 assertEquals(1, File(context.noBackupFilesDir, "antigravity-provider").listFiles()!!.size)
                 val latest = runtime.refresh()
-                assertTrue(processes[0].wasClosed)
-                assertFalse(latest.sourceRevision == provider.sourceRevision)
-                assertTrue(runCatching { turn(false) }.exceptionOrNull() is CliSourceException)
+                assertFalse(processes[0].wasClosed)
+                assertEquals(provider.sourceRevision, latest.sourceRevision)
+                assertTrue(turn(false) === a)
                 assertTrue(binary.delete())
                 assertTrue(runCatching { runtime.refresh() }.exceptionOrNull() is CliSourceException)
                 assertEquals("尚未安装 Antigravity CLI", store.settingsSnapshot().cliProvider().refreshError)

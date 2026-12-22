@@ -78,7 +78,11 @@ class AntigravityCliInputTest {
         assertTrue(runCatching { events.checkEnd(end.copy(hasExplicitStopReason = false), false) }.isFailure)
         update("message", "⚠ agent exec")
         update("message", "utor error: detail")
-        assertTrue(runCatching { events.checkEnd(end, false) }.isFailure)
+        events.checkEnd(end, false)
+        val bare = CliResponse {}
+        bare.update(Json.parseToJsonElement("""{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"⚠ agent exec"}}""").jsonObject)
+        bare.update(Json.parseToJsonElement("""{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"utor error: detail"}}""").jsonObject)
+        assertTrue(runCatching { bare.checkEnd(end, false) }.isFailure)
     }
 
     @Test fun singleInvalidImageNeverProducesAPartialPrompt() {
@@ -91,13 +95,17 @@ class AntigravityCliInputTest {
     @Test fun byteLimitIncludesEscapingAndOnlyExplicitRetrySlidesWholeTurns() {
         val messages = listOf(UIMessage.system("keep"), UIMessage.user("旧".repeat(64_000)), UIMessage.assistant("答"),
             UIMessage.user("near"), UIMessage.assistant("near reply"), UIMessage.user("new"))
-        val error = runCatching { input(messages) }.exceptionOrNull() as CliInputTooLargeException
-        assertTrue(error.actualBytes > 192000)
-        assertEquals(190000, error.limitBytes)
+        val expectedTexts = listOf("旧".repeat(64_000), "答", "near", "near reply", "new")
+        val prepared = input(messages)
+        assertTrue(prepared.bytes > 192000)
+        assertEquals("keep", prepared.system)
+        assertEquals(expectedTexts, prepared.material().map { it.arr("parts").single().jsonObject.str("text") })
         val retry = input(messages, true)
         assertEquals("keep", retry.system)
-        assertEquals(listOf("near","near reply","new"), retry.material().map { it.arr("parts").single().jsonObject.str("text") })
+        assertEquals(expectedTexts, retry.material().map { it.arr("parts").single().jsonObject.str("text") })
         assertEquals(6, messages.size)
-        assertTrue(runCatching { input(listOf(UIMessage.user("\"".repeat(60_000))), true) }.exceptionOrNull() is CliInputTooLargeException)
+        val escaped = input(listOf(UIMessage.user("\"".repeat(60_000))), true)
+        assertTrue(escaped.bytes > 120000)
+        assertEquals("\"".repeat(60_000), escaped.material().single().arr("parts").single().jsonObject.str("text"))
     }
 }

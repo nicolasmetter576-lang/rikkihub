@@ -122,8 +122,12 @@
     "cli_history_restored": "Included earlier messages in the new CLI session.",
     "cli_history_partial": "Only part of the earlier conversation was included. Quote any missing details in your next message.",
     "cli_history_disabled": "Earlier messages were left out of the new CLI session by your settings.",
+    "cli_history_lost": "Could not restore the original CLI session. The new session started without earlier messages.",
+    "cli_history_lost_partial": "Could not restore the original CLI session. The new session includes only part of the earlier conversation.",
+    "cli_history_lost_restored": "Could not restore the original CLI session. Earlier messages were included in a new session.",
     "cli_history_uncertain": "The result is unconfirmed. Check for changes before trying again.",
-    "cli_history_compressed": "The CLI summarized earlier messages. Some details may be missing."
+    "cli_history_compressed": "The CLI summarized earlier messages. Some details may be missing.",
+    "cli_history_input_partial": "Only part of this message reached the model. The original text is preserved."
   },
   "translation": {
     "translate": "Translate message",

@@ -124,6 +124,90 @@ internal object AgyArchive {
         }
     }
 
+    /** Read-only local check of the latest turn's gen_metadata vs full step_payload in a disposable copy. */
+    fun inspectLatestUserDelivery(
+        scratch: File,
+        filesDir: File,
+        dataDir: File,
+        sessionId: String,
+        afterStep: Int,
+    ): AgyGenerationEvidence.PartialUserDelivery? {
+        if (runCatching { Uuid.parse(sessionId).toString() == sessionId }.getOrDefault(false).not()) return null
+        if (dataDir.name != "antigravity-cli") return null
+        val app = filesDir.canonicalFile
+        val path = dataDir.absoluteFile
+        val local = if (path.startsWith(filesDir)) app.resolve(path.relativeTo(filesDir)) else path
+        if (!local.startsWith(app)) return null
+        val dir = File(local, "conversations")
+        if (!dir.isDirectory || dir.canonicalFile != dir) return null
+        val main = Source(dir, "$sessionId.db")
+        val wal = Source(dir, "$sessionId.db-wal")
+        if (main.size <= 0L || File(dir, "$sessionId.db-journal").exists()) return null
+        if (main.size > MAX_FILE_BYTES || wal.size > MAX_FILE_BYTES - main.size) return null
+        val copy = File(scratch, "archive.db")
+        if (!scratch.mkdir()) return null
+        return try {
+            val buffer = ByteArray(CHUNK)
+            val dbHash = main.copyOrVerify(copy, buffer)
+            val walHash = wal.copyOrVerify(File(scratch, "archive.db-wal"), buffer)
+            if (!dbHash.contentEquals(main.copyOrVerify(null, buffer)) ||
+                !walHash.contentEquals(wal.copyOrVerify(null, buffer)) ||
+                File(dir, "$sessionId.db-journal").exists()
+            ) return null
+            SQLiteDatabase.openDatabase(
+                copy.path, null,
+                SQLiteDatabase.OPEN_READONLY or SQLiteDatabase.NO_LOCALIZED_COLLATORS, { },
+            ).use { db ->
+                val okSession = db.rawQuery("SELECT cascade_id FROM trajectory_meta LIMIT 2", null).use {
+                    it.moveToFirst() && it.count == 1 && it.getString(0) == sessionId
+                }
+                if (!okSession) return@use null
+                var userIndex: Int? = null
+                var userSize = 0L
+                var plannerIndex: Int? = null
+                db.rawQuery(
+                    """SELECT idx,step_type,step_format,length(step_payload) FROM steps
+                       WHERE idx > ? AND step_type IN (14,15) ORDER BY idx""",
+                    arrayOf(afterStep.toString()),
+                ).use { rows ->
+                    while (rows.moveToNext()) {
+                        if (rows.getInt(2) != 0) continue
+                        val idx = rows.getInt(0)
+                        val type = rows.getInt(1)
+                        if (type == 14) {
+                            userIndex = idx
+                            userSize = rows.getLong(3)
+                        } else if (type == 15 && userIndex != null) {
+                            plannerIndex = idx
+                        }
+                    }
+                }
+                val uIdx = userIndex ?: return@use null
+                val pIdx = plannerIndex ?: return@use null
+                if (userSize !in 1L..MAX_PAYLOAD_BYTES.toLong()) return@use null
+                val stepBytes = db.readPayload("steps", "step_payload", uIdx, userSize.toInt())
+                val savedUserText = AgyProto(stepBytes).message(19)?.text(2).orEmpty()
+                if (savedUserText.isEmpty()) return@use null
+                db.rawQuery("SELECT idx,length(data) FROM gen_metadata ORDER BY idx DESC LIMIT 4", null).use { rows ->
+                    while (rows.moveToNext()) {
+                        val genIdx = rows.getInt(0)
+                        val genSize = rows.getLong(1)
+                        if (genSize !in 1L..MAX_PAYLOAD_BYTES.toLong()) continue
+                        val genBytes = db.readPayload("gen_metadata", "data", genIdx, genSize.toInt())
+                        val genUserText = AgyGenerationEvidence.extractUserInputText(sessionId, pIdx, uIdx, genBytes)
+                            ?: continue
+                        return@use AgyGenerationEvidence.detectTruncatedUserInput(genUserText, uIdx, savedUserText)
+                    }
+                    null
+                }
+            }
+        } catch (_: Exception) {
+            null
+        } finally {
+            scratch.deleteRecursively()
+        }
+    }
+
     private fun SQLiteDatabase.extract(
         sessionId: String,
         after: Int,
@@ -187,7 +271,8 @@ internal object AgyArchive {
                 }
                 val step = steps[index - after - 1]
                 require(((step["step_index"] ?: step["stepIndex"]) as? JsonPrimitive)?.intOrNull == index)
-                verifyStep(step, index, type, bytes, sessionId, trajectory)
+                val logClipped = verifyStep(step, index, type, bytes, sessionId, trajectory)
+                if (logClipped) gap = gap ?: "TRANSCRIPT_TRUNCATED"
                 if (type == 15) planner = index
                 if (type != 15 && type != 23 || !complete && type == 23) continue
                 val item = runCatching { AgyStepEvidence.extract(step, type, bytes, sessionId) }.getOrNull()
@@ -224,9 +309,10 @@ internal object AgyArchive {
         return Result(trajectory, previous, digest.takeIf { complete }, evidence, generation, planner, gap)
     }
 
+    /** Verifies a step against its SQLite payload. Returns true when transcript_full.jsonl clipped a valid USER_INPUT. */
     private fun verifyStep(
         step: JsonObject, index: Int, type: Int, bytes: ByteArray, sessionId: String, trajectory: String,
-    ) {
+    ): Boolean {
         val payload = AgyProto(bytes)
         require(payload.number(1) == type.toLong())
         val metadata = requireNotNull(payload.message(5))
@@ -248,8 +334,12 @@ internal object AgyArchive {
             val actual = text.substringBeforeLast("\n</USER_REQUEST>\n<ADDITIONAL_METADATA>").removePrefix("<USER_REQUEST>\n")
             val saved = requireNotNull(payload.message(19)).text(2).orEmpty()
             // agy omits these command-escaping characters in its transcript.
-            require(saved == actual || saved.replace("\u200B", "").replace("\u2060", "") == actual)
+            if (saved == actual || saved.replace("\u200B", "").replace("\u2060", "") == actual) return false
+            // Preserve valid step_payload and subsequent gen_metadata when agy clipped the transcript log.
+            require(AgyGenerationEvidence.matchesClippedUserPrefix(text, saved))
+            return true
         }
+        return false
     }
 
     // CursorWindow may be smaller than a single tool reply or prompt. Read each BLOB in bounded slices.

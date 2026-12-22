@@ -46,6 +46,8 @@ import kotlin.uuid.Uuid
 @Serializable
 private data class SpecialistCheckpoint(val binding: String, val messages: List<UIMessage>)
 
+private class SpecialistOptionsException(message: String) : IllegalStateException(message)
+
 /** Every worker has a new guarded session and a private bridge, even inside a steward's shared lease. */
 internal suspend fun runAgySpecialist(
     context: Context,
@@ -81,11 +83,7 @@ internal suspend fun runAgySpecialist(
     }
     val system = route.agyWorkspaceInstructions(policy.instructions(identity), tools)
     val assignment = run.prompt(request)
-    val lookup = work?.assignmentLookup(tools, preset.acceptContext) { material ->
-        me.rerere.rikkihub.service.cliPromptOverCap(
-            target.agent, system, listOf(me.rerere.rikkihub.service.cliTextBlock("$assignment\n\n$material")),
-        ) == null
-    }
+    val lookup = work?.assignmentLookup(tools, preset.acceptContext)
     val prompt = if (lookup == null) assignment else "$assignment\n\n$lookup"
     currentCoroutineContext()[ContextRun]?.let { record ->
         record.add("prompt", preset.name, system, run.runId)
@@ -211,7 +209,9 @@ internal suspend fun runAgySpecialist(
             try {
                 sessionBinding = owner?.let { target.binding(it, session.opened.sessionId) }
                 val failed = applyCliChoices(session.channel, target.cli.reset())
-                check(failed.isEmpty()) { context.getString(R.string.collab_status_agy_options, failed.joinToString()) }
+                if (failed.isNotEmpty()) {
+                    throw SpecialistOptionsException(context.getString(R.string.collab_status_agy_options, failed.joinToString()))
+                }
                 model = session.channel.runtime.value.effectiveModelId ?: model
                 run.requireCurrent()
                 val pending = async {
@@ -227,8 +227,13 @@ internal suspend fun runAgySpecialist(
                         }
                         val history = if (fresh && prior.isNotEmpty()) {
                             val entries = CliPrompts.transcript(prior)
+                            val maxHistoryBytes = if (target.agent.maxMessageBytes == null) {
+                                CliHistory.INLINE_HISTORY_MAX_BYTES
+                            } else {
+                                work.historyRoom(target.agent, session.channel.systemAppend.orEmpty())
+                            }
                             if (entries.isEmpty()) null else CliHistory.buildInlineHistory(
-                                entries, maxBytes = work.historyRoom(target.agent, session.channel.systemAppend.orEmpty()),
+                                entries, maxBytes = maxHistoryBytes,
                                 disabledTools = setOf("rk__history_read"),
                             ).blockText
                         } else null
@@ -314,6 +319,7 @@ internal suspend fun runAgySpecialist(
             }
         }
         if (steps.get() >= remaining) record("step_limit", "The specialist reached its step limit.")
+        else if (failure is SpecialistOptionsException) record("error", failure.message)
         else record("error", "The Antigravity specialist could not finish. Check the model and permissions, then retry.")
     }
     progress?.publishMetadata(result.toSubagentMetadata().toMetadata())

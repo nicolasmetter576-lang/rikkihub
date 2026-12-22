@@ -42,7 +42,7 @@ internal class AgyTurnRecord(private val run: ContextRun?) {
         val sessionId = channel.sessionId
         val reconstruction = AgyReconstruction(channel)
         me.rerere.rikkihub.service.ContextMaintenance.observed(reconstruction.version)
-        val archive = record.archiveEpoch != null && AgyPromptTemplate.supports(reconstruction.version)
+        val archive = record.archiveEpoch != null
         val cursor = withContext(Dispatchers.IO) {
             runCatching { dataDir?.let { AgyProfileStore.transcriptCursor(it, sessionId) } }.getOrNull()
         }

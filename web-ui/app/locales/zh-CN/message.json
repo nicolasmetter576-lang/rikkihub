@@ -122,8 +122,12 @@
     "cli_history_restored": "已在新 CLI 会话中附上前文。",
     "cli_history_partial": "本次只带了部分前文。遗漏的内容可在下一条消息里引用。",
     "cli_history_disabled": "按你的设置，新 CLI 会话未附上前文。",
+    "cli_history_lost": "原 CLI 会话未能恢复。新会话未附上前文。",
+    "cli_history_lost_partial": "原 CLI 会话未能恢复。新会话只附上了部分前文。",
+    "cli_history_lost_restored": "原 CLI 会话未能恢复。已在新会话中附上前文。",
     "cli_history_uncertain": "结果尚未确认，重试前请先核对已有操作。",
-    "cli_history_compressed": "CLI 已压缩前文，摘要可能遗漏细节。"
+    "cli_history_compressed": "CLI 已压缩前文，摘要可能遗漏细节。",
+    "cli_history_input_partial": "这次只有部分内容送达模型，原文已保留。"
   },
   "translation": {
     "translate": "翻译消息",

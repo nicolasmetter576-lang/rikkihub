@@ -120,7 +120,8 @@ class ChatServiceAgyRevisionTest {
             assertNull(old.agyRevisionProof)
             assertFalse(old.agyRevisionPending)
             for (diverged in listOf(true, false)) for (avoid in listOf(true, false)) {
-                assertEquals(if (diverged || avoid) null else sid, old.verifiedAgyResumeId(diverged, avoid))
+                val expected = if (diverged || (avoid && id != CliAgent.AGY)) null else sid
+                assertEquals(expected, old.verifiedAgyResumeId(diverged, avoid))
             }
         }
     }

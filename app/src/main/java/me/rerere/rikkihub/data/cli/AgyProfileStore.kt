@@ -94,6 +94,7 @@ data class PreparedAgyProfile(
     val isProjectionCurrent: (suspend () -> Boolean)? = null,
     internal val agentBody: String? = null,
     internal val subagentDescriptions: List<Pair<String, String>> = emptyList(),
+    internal val legacyProfileHashes: Set<String> = emptySet(),
 )
 
 /** One ordered segment of the context spliced for a `builtin:agy` turn. */
@@ -737,7 +738,9 @@ class AgyProfileStore(private val root: File) {
             guardConfig.excludedPlugins.map { it.trim() }.filter { it.isNotEmpty() }.distinct(),
         )
 
-        val hashInput = buildString {
+        // Layer-2 launch fingerprint: immutable process/disk-visible identity only.
+        // Runtime controls (permissions, model/mode/configValues, raw guardConfig, live workspace skills) stay outside.
+        val profileHash = sha256(buildString {
             appendLine("mode=${effectiveMode.name}")
             appendLine("agent=$resolvedAgentName")
             appendLine("replace=${cliSession.replaceWorkspaceAgentBody}")
@@ -753,10 +756,43 @@ class AgyProfileStore(private val root: File) {
             appendLine("source=${chosenWsAgent?.relativePath}")
             appendLine("role=${assistant.id}")
             appendLine("workspace=${workspace?.id}:$filesScope")
-            appendLine("permissions=${cliSession.permissionMode}:${workspace?.toolApprovals}")
-            appendLine("profile=${Json.encodeToString(guardConfig)}")
-            val fixed = cliSession.forChannelReuse()
-            appendLine("model=${fixed.modelId}:${fixed.modeId}:${Json.encodeToString<Map<String, String>>(fixed.configValues.toSortedMap())}")
+            if (!freehand || hasMcpTools) appendLine("catalogue=$catalogueIdentity:${Json.encodeToString(mcpTools)}")
+            if (!freehand) {
+                appendLine("assets=${skillDelivery?.via}:${Json.encodeToString(skillHashes)}")
+            }
+            appendLine("start=$sessionStartText")
+            if (projected.isNotEmpty()) appendLine("projection=$projectionFingerprint")
+            for ((k, md) in projectedMarkdownByKey) {
+                appendLine("sub:$k=$md")
+            }
+            appendLine("skills=$skillsJson")
+            appendLine("plugins=$pluginsJson")
+            appendLine("append=$postOverrideText")
+        })
+
+        // Legacy 2.147.1 fingerprint candidates for seamless APK upgrade and Freehand origin migration.
+        fun legacyFingerprint(config: AgyGuardConfig, permissionMode: CliPermissionMode) = sha256(buildString {
+            appendLine("mode=${effectiveMode.name}")
+            appendLine("agent=$resolvedAgentName")
+            appendLine("replace=${cliSession.replaceWorkspaceAgentBody}")
+            appendLine("shared=$usesSharedWorkspace")
+            if (freehand) {
+                appendLine("excludeDefaultComponents=true")
+                appendLine("devices=$freehandDeviceFingerprint")
+                appendLine("freehandWorkspaceId=${cliSession.freehandWorkspaceId}")
+                appendLine("hooks=$FREEHAND_HOOKS_JSON:$FREEHAND_ORIGINAL_GUARD_SH")
+            } else if (!allowNativeSubagents) appendLine("nativeSubagents=false")
+            appendLine("main=$generatedMainAgentMarkdown")
+            appendLine("source=${chosenWsAgent?.relativePath}")
+            appendLine("role=${assistant.id}")
+            appendLine("workspace=${workspace?.id}:$filesScope")
+            appendLine("permissions=$permissionMode:${workspace?.toolApprovals}")
+            appendLine("profile=${Json.encodeToString(config)}")
+            val legacyModelId = if (cliSession.agentId == CliAgent.AGY) null else cliSession.modelId
+            val legacyConfig = if (cliSession.agentId == CliAgent.AGY) {
+                cliSession.configValues - "model" - "thought_level"
+            } else cliSession.configValues
+            appendLine("model=$legacyModelId:${cliSession.modeId}:${Json.encodeToString<Map<String, String>>(legacyConfig.toSortedMap())}")
             if (!freehand || hasMcpTools) appendLine("catalogue=$catalogueIdentity:${Json.encodeToString(mcpTools)}")
             if (!freehand) {
                 appendLine("assets=${skillDelivery?.via}:${Json.encodeToString(skillHashes)}")
@@ -770,13 +806,19 @@ class AgyProfileStore(private val root: File) {
             appendLine("workspaceSkills=${Json.encodeToString(workspaceSkills)}")
             appendLine("plugins=$pluginsJson")
             appendLine("append=$postOverrideText")
+        })
+        val legacyProfileHashes = buildSet {
+            for (permissionMode in CliPermissionMode.entries) {
+                add(legacyFingerprint(guardConfig.copy(logDenied = true), permissionMode))
+                add(legacyFingerprint(guardConfig.copy(logDenied = false), permissionMode))
+            }
         }
-        val profileHash = sha256(hashInput)
 
         val mountSource = if (writeToDisk) {
             materializeProfileDir(
                 conversationId = conversationId,
                 profileHash = profileHash,
+                legacyProfileHashes = legacyProfileHashes,
                 resolvedAgentName = resolvedAgentName,
                 mainAgentMarkdown = generatedMainAgentMarkdown,
                 nativeSkills = nativeSkills,
@@ -868,7 +910,11 @@ class AgyProfileStore(private val root: File) {
                     current.toolEnablement != workspace.toolEnablement || current.toolApprovals != workspace.toolApprovals ||
                     current.subagentModelId != workspace.subagentModelId ||
                     current.subagentAllowContext != workspace.subagentAllowContext ||
-                    current.effectiveCodemodeMode != workspace.effectiveCodemodeMode || guardConfigStore.load(dir) != guardConfig
+                    current.effectiveCodemodeMode != workspace.effectiveCodemodeMode ||
+                    guardConfigStore.load(dir).copy(
+                        logDenied = guardConfig.logDenied,
+                        defaultMode = guardConfig.defaultMode,
+                    ) != guardConfig
                 ) return@check false
                 if (freehand && mountSource != null &&
                     !exactFile(mountSource, "config/agents/$resolvedAgentName.md", generatedMainAgentMarkdown)
@@ -901,6 +947,7 @@ class AgyProfileStore(private val root: File) {
                 workspaceSubagents.map { it.name to it.description } + projected.map { it.key to it.description }
             } else emptyList(),
             agentBody = if (freehand) agentBody else agentBody.trimEnd() + "\n",
+            legacyProfileHashes = legacyProfileHashes,
         )
     }
 
@@ -968,6 +1015,39 @@ class AgyProfileStore(private val root: File) {
         AgyRestoreOwnership.matches(file, sha256("$sessionId\u0000$binding\u0000$profile"))
     }
 
+    internal fun hasOrMigrateFreehandOrigin(
+        conversationId: Uuid,
+        sessionId: String,
+        binding: String,
+        currentProfileHash: String,
+        previousProfileHash: String? = null,
+        legacyCandidates: Collection<String> = emptyList(),
+    ): Boolean = synchronized(lock) {
+        val file = originFile(conversationId, sessionId) ?: return@synchronized false
+        val currentDigest = sha256("$sessionId\u0000$binding\u0000$currentProfileHash")
+        if (AgyRestoreOwnership.matches(file, currentDigest)) return@synchronized true
+        if (legacyCandidates.isEmpty()) return@synchronized false
+        val candidates = buildList {
+            if (!previousProfileHash.isNullOrBlank() &&
+                previousProfileHash != currentProfileHash &&
+                previousProfileHash in legacyCandidates
+            ) {
+                add(previousProfileHash)
+            }
+            for (candidate in legacyCandidates) {
+                if (candidate.isNotBlank() && candidate != currentProfileHash && candidate !in this) {
+                    add(candidate)
+                }
+            }
+        }
+        val matchedDigest = candidates
+            .map { sha256("$sessionId\u0000$binding\u0000$it") }
+            .firstOrNull { AgyRestoreOwnership.matches(file, it) }
+            ?: return@synchronized false
+        AgyRestoreOwnership.stage(file, matchedDigest, currentDigest)
+        true
+    }
+
     internal fun prepareRestoredFreehandOrigin(
         id: Uuid, sessionId: String, oldBinding: String, newBinding: String, profile: String,
     ) = synchronized(lock) {
@@ -1026,6 +1106,7 @@ class AgyProfileStore(private val root: File) {
     private fun materializeProfileDir(
         conversationId: Uuid,
         profileHash: String,
+        legacyProfileHashes: Set<String>,
         resolvedAgentName: String,
         mainAgentMarkdown: String,
         nativeSkills: List<Pair<CliSkills.Entry, List<SkillFileEntry>>>,
@@ -1038,18 +1119,21 @@ class AgyProfileStore(private val root: File) {
     ): File = synchronized(lock) {
         val owner = profileDir(conversationId.toString()).apply { mkdirs() }
         val dir = File(owner, "v-$profileHash")
+        val legacyHash = previous.agentProfileHash?.takeIf { it != profileHash && it in legacyProfileHashes }
         if (Files.isDirectory(dir.toPath(), LinkOption.NOFOLLOW_LINKS)) {
             if (freehand) {
                 val config = dir.resolve("config")
                 val script = config.resolve("hooks/guard.sh")
-                val migrating = exactFile(dir, "config/hooks/guard.sh", FREEHAND_ORIGINAL_GUARD_SH)
+                val migrating = exactFile(dir, "config/hooks/guard.sh", FREEHAND_ORIGINAL_GUARD_SH) ||
+                    exactFile(dir, "config/hooks/guard.sh", FREEHAND_CURL_GUARD_SH)
                 check(exactFile(dir, "config/hooks.json", FREEHAND_HOOKS_JSON) &&
                     (migrating || exactFile(dir, "config/hooks/guard.sh", FREEHAND_GUARD_SH)) &&
                     exactFile(dir, "config/agents/$resolvedAgentName.md", mainAgentMarkdown)
                 ) { "受管代理或执行检查文件已变化，请重新配置 Antigravity。" }
                 if (migrating) {
                     // The previous build required a real SessionStart before it could confirm a Freehand turn.
-                    if (previous.isFreehandAgy && previous.agentProfileHash == profileHash &&
+                    if (exactFile(dir, "config/hooks/guard.sh", FREEHAND_ORIGINAL_GUARD_SH) &&
+                        previous.isFreehandAgy && previous.agentProfileHash == profileHash &&
                         !previous.needsHistorySeed && !previous.historyFingerprint.isNullOrBlank() &&
                         previous.lastActiveAtMillis > 0 && !previous.localBinding.isNullOrBlank() &&
                         !previous.acpSessionId.isNullOrBlank()
@@ -1057,9 +1141,35 @@ class AgyProfileStore(private val root: File) {
                         rememberFreehandOrigin(conversationId, previous.acpSessionId, previous.localBinding, profileHash)
                     }
                     writeTextAtomically(script.toPath(), FREEHAND_GUARD_SH)
+                    script.setExecutable(true, false)
+                } else if (legacyHash != null && previous.isFreehandAgy &&
+                    !previous.localBinding.isNullOrBlank() && !previous.acpSessionId.isNullOrBlank()
+                ) {
+                    hasOrMigrateFreehandOrigin(
+                        conversationId = conversationId,
+                        sessionId = previous.acpSessionId,
+                        binding = previous.localBinding,
+                        currentProfileHash = profileHash,
+                        previousProfileHash = legacyHash,
+                        legacyCandidates = legacyProfileHashes,
+                    )
                 }
             }
             return@synchronized dir.canonicalFile
+        }
+
+        var legacyPreOrigin = false
+        if (freehand && legacyHash != null && previous.isFreehandAgy) {
+            val legacyDir = File(owner, "v-$legacyHash")
+            if (Files.isDirectory(legacyDir.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                val migratingOriginal = exactFile(legacyDir, "config/hooks/guard.sh", FREEHAND_ORIGINAL_GUARD_SH)
+                val migrating = migratingOriginal || exactFile(legacyDir, "config/hooks/guard.sh", FREEHAND_CURL_GUARD_SH)
+                check(exactFile(legacyDir, "config/hooks.json", FREEHAND_HOOKS_JSON) &&
+                    (migrating || exactFile(legacyDir, "config/hooks/guard.sh", FREEHAND_GUARD_SH)) &&
+                    exactFile(legacyDir, "config/agents/$resolvedAgentName.md", mainAgentMarkdown)
+                ) { "受管代理或执行检查文件已变化，请重新配置 Antigravity。" }
+                legacyPreOrigin = migratingOriginal
+            }
         }
 
         // Prepare an isolated version before publication. An older process can still be reading its mount.
@@ -1079,6 +1189,26 @@ class AgyProfileStore(private val root: File) {
                 check(CliSkills.fingerprint(copies) == skillHashes[entry.dir]) { "Skill changed: ${entry.skill.name}" }
             }
             moveAtomically(staging, dir.toPath())
+            if (freehand && legacyHash != null && previous.isFreehandAgy &&
+                !previous.localBinding.isNullOrBlank() && !previous.acpSessionId.isNullOrBlank()
+            ) {
+                if (legacyPreOrigin) {
+                    if (!previous.needsHistorySeed && !previous.historyFingerprint.isNullOrBlank() &&
+                        previous.lastActiveAtMillis > 0
+                    ) {
+                        rememberFreehandOrigin(conversationId, previous.acpSessionId, previous.localBinding, profileHash)
+                    }
+                } else {
+                    hasOrMigrateFreehandOrigin(
+                        conversationId = conversationId,
+                        sessionId = previous.acpSessionId,
+                        binding = previous.localBinding,
+                        currentProfileHash = profileHash,
+                        previousProfileHash = legacyHash,
+                        legacyCandidates = legacyProfileHashes,
+                    )
+                }
+            }
             dir.canonicalFile
         } finally {
             deleteTreeNoFollow(staging)
@@ -1286,7 +1416,8 @@ class AgyProfileStore(private val root: File) {
          * - Passes payload via temp file (`--data-binary @file`) to avoid `ARG_MAX` limits on large writes.
          * - Tool authorization fails closed. Failed session and stop hooks leave the agent unchanged.
          */
-        internal val GUARD_SH: String = buildString {
+        // Frozen legacy curl-only guard script; retained verbatim so existing Freehand profileHash never shifts on upgrade.
+        private val LEGACY_CURL_GUARD_SH: String = buildString {
             appendLine("#!/bin/sh")
             appendLine("set -eu")
             appendLine("HOOK_EVENT=\${1:-}")
@@ -1315,6 +1446,93 @@ class AgyProfileStore(private val root: File) {
             appendLine("esac")
         }
 
+        private fun buildGuardSh(maxTimeSec: Int, freehand: Boolean): String = buildString {
+            appendLine("#!/bin/sh")
+            appendLine("set -eu")
+            appendLine("PATH=\"/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:\${PATH:-}\"")
+            appendLine("export PATH")
+            appendLine("HOOK_EVENT=\${1:-}")
+            appendLine("ENV_FILE=\"$GUEST_DIR/$RUNTIME_ENV_FILE\"")
+            appendLine("umask 077")
+            appendLine("BODY_FILE=\"\$(mktemp /tmp/.rikki-hook-body.XXXXXX 2>/dev/null || echo \"/tmp/.rikki-hook-body-\$\$\")\"")
+            appendLine("CFG_FILE=\"\$(mktemp /tmp/.rikki-hook-cfg.XXXXXX 2>/dev/null || echo \"/tmp/.rikki-hook-cfg-\$\$\")\"")
+            appendLine("trap 'rm -f \"\$BODY_FILE\" \"\$CFG_FILE\"' EXIT HUP INT TERM")
+            appendLine("cat > \"\$BODY_FILE\"")
+            appendLine("fail_closed() {")
+            if (freehand) {
+                appendLine("  if [ \"\$HOOK_EVENT\" = PreInvocation ]; then printf '%s\\n' '{\"terminationBehavior\":\"terminate\"}'; exit 0; fi")
+            }
+            appendLine("  if [ \"\$HOOK_EVENT\" != PreToolUse ] && grep -Eq '\"(hookEventName|hook_event_name)\"[[:space:]]*:[[:space:]]*(\"SessionStart\"|\"Stop\"|\"PreInvocation\"|\"PostToolUse\")' \"\$BODY_FILE\" 2>/dev/null; then")
+            appendLine("    printf '{}\\n'")
+            appendLine("  else")
+            appendLine("    printf '{\"decision\":\"deny\",\"reason\":\"RikkiHub 守卫网关不可达，已暂停此工具调用，请确认本机回调通道可用后重试。\"}\\n'")
+            appendLine("  fi")
+            appendLine("  exit 0")
+            appendLine("}")
+            appendLine("no_transport() {")
+            appendLine("  if [ \"\$HOOK_EVENT\" != PreToolUse ] && ([ \"\$HOOK_EVENT\" = PreInvocation ] || [ \"\$HOOK_EVENT\" = SessionStart ] || [ \"\$HOOK_EVENT\" = Stop ] || [ \"\$HOOK_EVENT\" = PostToolUse ] || grep -Eq '\"(hookEventName|hook_event_name)\"[[:space:]]*:[[:space:]]*(\"SessionStart\"|\"Stop\"|\"PreInvocation\"|\"PostToolUse\")' \"\$BODY_FILE\" 2>/dev/null); then")
+            appendLine("    printf '{}\\n'")
+            appendLine("  else")
+            appendLine("    printf '{\"decision\":\"deny\",\"reason\":\"RikkiHub 守卫网关缺少可用本机传输程序（curl 或 bash），已暂停此工具调用。\"}\\n'")
+            appendLine("  fi")
+            appendLine("  exit 0")
+            appendLine("}")
+            appendLine("[ -r \"\$ENV_FILE\" ] || fail_closed")
+            appendLine(". \"\$ENV_FILE\"")
+            appendLine("[ -n \"\${RIKKI_BRIDGE_URL:-}\" ] && [ -n \"\${RIKKI_HOOK_TOKEN:-}\" ] || fail_closed")
+            appendLine("if command -v curl >/dev/null 2>&1; then")
+            appendLine("  printf 'header = \"Authorization: Bearer %s\"\\nheader = \"Content-Type: application/json\"\\n' \"\$RIKKI_HOOK_TOKEN\" > \"\$CFG_FILE\"")
+            appendLine("  RESP=\"\$(curl -fsS --noproxy '*' --connect-timeout 2 --max-time $maxTimeSec -K \"\$CFG_FILE\" --data-binary @\"\$BODY_FILE\" \"\$RIKKI_BRIDGE_URL\" 2>/dev/null)\" || fail_closed")
+            appendLine("elif BASH_BIN=\"\$(command -v bash 2>/dev/null || ([ -x /bin/bash ] && printf '%s' /bin/bash || true))\"; [ -n \"\$BASH_BIN\" ]; then")
+            appendLine("  RESP=\"\$(\"\$BASH_BIN\" -c '")
+            appendLine("    set -euo pipefail")
+            appendLine("    . \"\$1\"")
+            appendLine("    case \"\${RIKKI_BRIDGE_URL:-}\" in http://127.0.0.1:[0-9]*/*) ;; *) exit 1 ;; esac")
+            appendLine("    REST=\"\${RIKKI_BRIDGE_URL#http://127.0.0.1:}\"")
+            appendLine("    PORT=\"\${REST%%/*}\"")
+            appendLine("    PATH_PART=\"/\${REST#*/}\"")
+            appendLine("    case \"\$PORT\" in \"\"|*[!0-9]*) exit 1 ;; esac")
+            appendLine("    CLEN=\"\$(wc -c < \"\$2\" | tr -d \"[:space:]\")\"")
+            appendLine("    case \"\$CLEN\" in \"\"|*[!0-9]*) exit 1 ;; esac")
+            appendLine("    CR=\"\$(printf \"\\r\")\"")
+            appendLine("    exec 3<>\"/dev/tcp/127.0.0.1/\$PORT\"")
+            appendLine("    {")
+            appendLine("      printf \"POST %s HTTP/1.1\\r\\nHost: 127.0.0.1:%s\\r\\nAuthorization: Bearer %s\\r\\nContent-Type: application/json\\r\\nContent-Length: %s\\r\\nConnection: close\\r\\n\\r\\n\" \"\$PATH_PART\" \"\$PORT\" \"\$RIKKI_HOOK_TOKEN\" \"\$CLEN\"")
+            appendLine("      cat \"\$2\"")
+            appendLine("    } >&3")
+            appendLine("    IFS= read -r -t \"\$3\" STATUS <&3 || exit 1")
+            appendLine("    STATUS=\"\${STATUS%\"\$CR\"}\"")
+            appendLine("    case \"\$STATUS\" in \"HTTP/1.\"[01]\" 200\"*) ;; *) exit 1 ;; esac")
+            appendLine("    RESP_CLEN=\"\"")
+            appendLine("    while IFS= read -r -t \"\$3\" HDR <&3; do")
+            appendLine("      HDR=\"\${HDR%\"\$CR\"}\"")
+            appendLine("      [ -z \"\$HDR\" ] && break")
+            appendLine("      case \"\$HDR\" in")
+            appendLine("        [Cc][Oo][Nn][Tt][Ee][Nn][Tt]-[Ll][Ee][Nn][Gg][Tt][Hh]:*)")
+            appendLine("          RESP_CLEN=\"\${HDR#*:}\"")
+            appendLine("          RESP_CLEN=\"\$(printf \"%s\" \"\$RESP_CLEN\" | tr -d \"[:space:]\")\"")
+            appendLine("          ;;")
+            appendLine("      esac")
+            appendLine("    done")
+            appendLine("    if [ -n \"\$RESP_CLEN\" ]; then")
+            appendLine("      case \"\$RESP_CLEN\" in *[!0-9]*) exit 1 ;; esac")
+            appendLine("      [ \"\$RESP_CLEN\" -gt 0 ] && head -c \"\$RESP_CLEN\" <&3")
+            appendLine("    else")
+            appendLine("      cat <&3")
+            appendLine("    fi")
+            appendLine("    exec 3>&- 3<&-")
+            appendLine("  ' _ \"\$ENV_FILE\" \"\$BODY_FILE\" \"$maxTimeSec\" 2>/dev/null)\" || fail_closed")
+            appendLine("else")
+            appendLine("  no_transport")
+            appendLine("fi")
+            appendLine("case \"\$RESP\" in")
+            appendLine("  '{'*) printf '%s\\n' \"\$RESP\" ;;")
+            appendLine("  *) fail_closed ;;")
+            appendLine("esac")
+        }
+
+        internal val GUARD_SH: String = buildGuardSh(maxTimeSec = 8, freehand = false)
+
         /**
          * Generates concise post-override guidance appended after `agy`'s non-removable `<artifacts>`,
          * `<guidelines>`, and `<communication_style>` sections.
@@ -1331,14 +1549,15 @@ class AgyProfileStore(private val root: File) {
             ) "Available agents: ${allowedSubagents.sorted().joinToString(", ")}." else ""
         }
 
-        // PreToolUse can wait for a human. The bridge denies before curl and the hook time out.
+        // PreToolUse can wait for a human. The bridge denies before transport and the hook time out.
         private val FREEHAND_HOOKS_JSON = HOOKS_JSON.replaceFirst("\"timeout\": 10", "\"timeout\": 320")
-        internal val FREEHAND_ORIGINAL_GUARD_SH = GUARD_SH.replace("--max-time 8", "--max-time 310")
-        internal val FREEHAND_GUARD_SH = FREEHAND_ORIGINAL_GUARD_SH.replace(
+        internal val FREEHAND_ORIGINAL_GUARD_SH = LEGACY_CURL_GUARD_SH.replace("--max-time 8", "--max-time 310")
+        private val FREEHAND_CURL_GUARD_SH = FREEHAND_ORIGINAL_GUARD_SH.replace(
             "fail_closed() {\n",
             "fail_closed() {\n  if [ \"\$HOOK_EVENT\" = PreInvocation ]; then " +
                 "printf '%s\\n' '{\"terminationBehavior\":\"terminate\"}'; exit 0; fi\n",
         )
+        internal val FREEHAND_GUARD_SH = buildGuardSh(maxTimeSec = 310, freehand = true)
 
         /** Renders a YAML frontmatter + Markdown custom agent file conforming to `agy 1.5.24` rules. */
         internal fun renderAgentMarkdown(
@@ -2130,7 +2349,7 @@ class AgyProfileStore(private val root: File) {
             return keptReversed
         }
 
-        private fun extractTranscriptText(obj: JsonObject): String {
+        internal fun extractTranscriptText(obj: JsonObject): String {
             obj.str("text")?.takeIf { it.isNotBlank() }?.let { return it }
             obj.str("response")?.takeIf { it.isNotBlank() }?.let { return it }
             obj.str("content")?.takeIf { it.isNotBlank() }?.let { return it }

@@ -18,7 +18,7 @@
     <string name="collab_status_failed">작업에 실패했습니다. 다시 시도하세요.</string>
     <string name="collab_status_agy_unavailable">Antigravity를 시작할 수 없습니다. CLI 설정을 확인하세요.</string>
     <string name="collab_status_agy_options">기본 채팅 설정(%1$s)을 적용할 수 없어 전송하지 않았습니다. 모델과 옵션을 확인하세요.</string>
-    <string name="collab_status_agy_images">이 Antigravity 버전은 이미지를 받지 않습니다. 모델을 변경하세요.</string>
+    <string name="collab_status_agy_images">현재 Antigravity 모델 또는 실행 환경은 이미지를 받지 않습니다. 이미지를 지원하는 모델로 변경하세요.</string>
     <string name="collab_status_agy_limit">Antigravity 입력 제한을 초과했습니다. 자료나 지시를 줄이세요.</string>
     <string name="collab_status_revision_limit">초안과 검토 의견이 Antigravity 입력 제한을 초과했습니다.</string>
     <string name="collab_status_revision_options">Antigravity 설정을 복원할 수 없습니다. 모델과 옵션을 확인하세요.</string>

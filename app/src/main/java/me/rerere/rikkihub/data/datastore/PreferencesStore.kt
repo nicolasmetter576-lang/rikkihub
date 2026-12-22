@@ -1913,7 +1913,9 @@ internal fun Settings.reconcileCliEfforts(old: Settings): Settings {
         if (effort == null || model == previous) return effort
         val cli = providers.filterIsInstance<ProviderSetting.AntigravityCli>().firstOrNull() ?: return null
         val id = cli.models.find { it.id == model }?.modelId ?: return null
-        return effort.takeIf { cli.catalog[id]?.efforts?.any { it.id == effort } == true }
+        val info = cli.catalog[id]
+        if (cli.refreshError != null || info == null || info.efforts.isEmpty()) return effort
+        return effort.takeIf { info.efforts.any { option -> option.id == effort } }
     }
     val loginChanged = builtInCliEnvOverrides.firstOrNull { it.id == CliAgent.AGY } !=
         old.builtInCliEnvOverrides.firstOrNull { it.id == CliAgent.AGY }

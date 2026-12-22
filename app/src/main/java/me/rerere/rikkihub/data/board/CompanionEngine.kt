@@ -143,12 +143,8 @@ import me.rerere.rikkihub.data.cli.CliAgent
 import me.rerere.rikkihub.data.cli.CliHistory
 import me.rerere.rikkihub.data.cli.CliInput
 import me.rerere.rikkihub.data.cli.CliPrompts
-import me.rerere.rikkihub.data.cli.ConversationCliSession
-import me.rerere.rikkihub.service.agyCheckpointBudget
 import me.rerere.rikkihub.service.cliPromptBlocks
-import me.rerere.rikkihub.service.cliPromptBytes
 import me.rerere.rikkihub.service.cliContextBlock
-import me.rerere.rikkihub.service.cliPromptOverCap
 import me.rerere.rikkihub.service.cliTextBlock
 import me.rerere.rikkihub.service.ChunkCompressionPlanner
 import me.rerere.rikkihub.service.CompressErrorCodes
@@ -187,12 +183,10 @@ import me.rerere.rikkihub.service.projectTemporary
 import me.rerere.rikkihub.service.revokeCheckpointNodes
 import me.rerere.rikkihub.data.projects.withoutProjectHistory
 import me.rerere.rikkihub.service.serializeForChunkedCompression
-import me.rerere.rikkihub.service.shouldProtectHistory
 import me.rerere.rikkihub.service.toolSections
 import me.rerere.rikkihub.service.usagePercent
 import me.rerere.rikkihub.utils.JsonInstant
 import me.rerere.tavern.token.TokenCounter
-import okio.utf8Size
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
@@ -876,7 +870,7 @@ class CompanionEngine(
                 throw cancelled
             } catch (failure: Exception) {
                 Log.w(TAG, "Companion could not complete a turn ($id)", failure)
-                _problems.update { it + (id.toString() to (failure.message ?: collaborationStatus.failed)) }
+                if (!withdrawn.get()) _problems.update { it + (id.toString() to (failure.message ?: collaborationStatus.failed)) }
             }
         }
         register(id, lane, task, withdrawn)
@@ -920,9 +914,6 @@ class CompanionEngine(
         templateId: String,
         focus: String,
     ): AgySummary {
-        if (!settingsStore.settingsFlow.value.cliHistoryPrompt.enabled) {
-            throw CompressRejectedException(CompressErrorCodes.CLI_CONVERSATION, collaborationStatus.summaryHistoryOff)
-        }
         val target = agyTarget(conversation) ?: error(collaborationStatus.agyUnavailable)
         return AgySummary(target, range, previousSummary, config, templateId, focus, collaborationStatus)
     }
@@ -1103,8 +1094,15 @@ class CompanionEngine(
                     if (before == next?.identity) return@withContext
                     cancelLocked(lane)
                     lane.opLock.withLock {
-                        _problems.update { it - conversationId.toString() }
-                        next?.takeUnless { it.mode == CollaborationMode.SOLO }?.let { recordRoleChange(it) }
+                        val key = conversationId.toString()
+                        _problems.update { it - key }
+                        _modelWarnings.update { it - key }
+                        _soloTargets.update { it - key }
+                        _soloResults.update { it - key }
+                        if (next == null || next.mode == CollaborationMode.SOLO) {
+                            invalidateAgySessionLocked(key)
+                        }
+                        next?.let { recordRoleChange(it) }
                     }
                     if (inboxPreviews(conversationId.toString()).any { CompanionRoute.materialBudget(it)?.held != true }) {
                         enqueueLocked(conversationId, lane)
@@ -1202,7 +1200,7 @@ class CompanionEngine(
         val task = currentCoroutineContext()[Job]!!
         return coroutineScope {
             val owner = currentCoroutineContext()[Job]!!
-            val watcher = if (library != null) launch {
+            val watcher = launch {
                 val boardFlow = route.board?.let { board ->
                     boards.observeBoard(board.id).map { it?.let { entity -> entity.locked to entity.settings } }.distinctUntilChanged()
                 } ?: flowOf(null)
@@ -1210,14 +1208,14 @@ class CompanionEngine(
                     settingsStore.settingsFlow,
                     boards.observeEffectiveBoardId(key, route.assistant.id.toString()),
                     boardFlow,
-                    library.libraryFlow(),
+                    library?.libraryFlow() ?: flowOf(Unit),
                 ) { _, _, _, _ -> Unit }.collect {
                     if (currentRoute(conversationId)?.isContinuationOf(route) != true) {
                         withdrawn.set(true)
                         owner.cancel(CancellationException("协作设置已改变"))
                     }
                 }
-            } else null
+            }
             synchronized(lanes) {
                 lane.active = task
                 _activity.update { states ->
@@ -1231,6 +1229,12 @@ class CompanionEngine(
             try {
                 when (route.mode) {
                     CollaborationMode.SOLO -> {
+                        if (steward != null) {
+                            if (steward.cliSession.isNotBlank()) invalidateAgySessionLocked(key)
+                            recordRoleChange(route)
+                        } else {
+                            dropAgySession(key)
+                        }
                         if (route.board == null || route.board.locked) return@coroutineScope unavailable(collaborationStatus.boardUnavailable)
                         if (!route.maintenanceAllowed) return@coroutineScope unavailable(collaborationStatus.boardMaintainer)
                         if (chatAgy.isFailure && route.board.decodeSettings().writerModelId == null && route.maintainer?.modelId == null) {
@@ -1284,7 +1288,7 @@ class CompanionEngine(
                     }
                 }
             } finally {
-                watcher?.cancel()
+                watcher.cancel()
                 synchronized(lanes) {
                     lane.active = null
                     _activity.update { it - key }
@@ -1514,7 +1518,7 @@ class CompanionEngine(
             val replySeq = turnSeq + claimed.size
             val placeholder = UIMessage(role = MessageRole.ASSISTANT, parts = emptyList()).withCompanionName(route)
             claimed += replyRow(key, replySeq, turnSeq, STATUS_RUNNING, placeholder, now)
-            Prompt(rows, replySeq, commandCandidate, placeholder.id, group.any { it is StewardRow.Feed && it.intermediate })
+            Prompt(rows, replySeq, commandCandidate, placeholder.id)
         }
         val draft = if (board != null && !board.locked && route.mode == CollaborationMode.FUSION) {
             worker.prepareFusion(boardJob(route, inbox.joinToString("\n") { it.text }.ifBlank { question ?: "跟进主会话" }, chatAgy, turnWithdrawn))
@@ -1757,7 +1761,7 @@ class CompanionEngine(
                 ?: assemble(rows, Modality.IMAGE in apiModel.inputModalities, turnSeq)
             val assembled = if (work?.resuming == true) work.withResults(base) else base
             val last = assembled.lastOrNull()
-            val lookup = if (work?.target?.lookupVersion != null && (work.resuming || last?.role == MessageRole.USER) && !prompt.intermediate) {
+            val lookup = if (work?.target?.lookupVersion != null && (work.resuming || last?.role == MessageRole.USER)) {
                 val fits = me.rerere.rikkihub.service.WorkLookup.budget(
                     apiModel, stewardAssistant.maxTokens, system, assembled, stewardTools,
                 )
@@ -1839,7 +1843,6 @@ class CompanionEngine(
         val replySeq: Long,
         val commandCandidate: Boolean,
         val replyId: Uuid,
-        val intermediate: Boolean,
     ) {
         val messages by lazy(LazyThreadSafetyMode.NONE) { rows.mapNotNull { decode(it.message) } }
     }
@@ -1904,9 +1907,6 @@ class CompanionEngine(
                         val call = currentCoroutineContext()[AcpLocalBridge.McpCall]
                         val running = turn.async(call ?: EmptyCoroutineContext) {
                             tools.requireCurrent()
-                            if (synchronized(lock) { prompts[current].intermediate }) {
-                                return@async listOf(UIMessagePart.Text("资料还在分段发送，请等待最后一段再操作。"))
-                            }
                             val context = call?.execution ?: ToolExecutionContext(Uuid.random().toString()) {}
                             check(!tool.needsApproval(args)) { collaborationStatus.approval }
                             tool.executeWithContext?.invoke(args, context) ?: tool.execute(args)
@@ -1917,33 +1917,13 @@ class CompanionEngine(
                             withContext(NonCancellable) { running.cancelAndJoin() }
                         }
                     }
-                    val previous = dao.getSteward(key)?.let { BoardAgyHost.decodeSaved(it.cliSession) }
+                    val saved = dao.getSteward(key)?.let { BoardAgyHost.decodeSaved(it.cliSession) }
                         ?.takeIf {
                             target.localBinding != null && it.hostKey == target.hostKey && it.access == tools.access &&
                                 it.promptHash == BoardAgyHost.promptHash(instructions, it.serverName, exposed) &&
                                 it.binding == target.binding("$owner:${turnSeq - 1}", it.acpSessionId)
                         }
-                    val priorUsage = previous?.let {
-                        target.cli.copy(lastPromptTokens = it.lastPromptTokens, lastPromptModel = it.lastPromptModel)
-                    }
                     val historyEnabled = tools.route.settings.cliHistoryPrompt.enabled
-                    fun noRoom(): Nothing = throw IncompleteAgyReply(
-                        statusContext?.getString(me.rerere.rikkihub.R.string.cli_continuity_no_room) ?: collaborationStatus.agyLimit,
-                    )
-                    var checkpointHistory: List<CliPrompts.TranscriptEntry>? = null
-                    val avoidCheckpoint = priorUsage != null && needsFreshAgySession(
-                        priorUsage, prompts.map { it.messages },
-                        work?.takeIf { it.resuming }?.delivery?.utf8Size() ?: 0L,
-                        target.agent.maxMessageBytes ?: 190_000, lease.compactThreshold,
-                    ) {
-                        if (!historyEnabled || prompts.first().commandCandidate) 0L else {
-                            val entries = historyForAgy(key, turnSeq, tools.policy, toolScope)
-                            checkpointHistory = entries
-                            entries.sumOf { it.body.utf8Size() }
-                        }
-                    }
-                    if (avoidCheckpoint && !historyEnabled) noRoom()
-                    val saved = previous.takeUnless { avoidCheckpoint }
                     val kept = lease.keptSteward(key, saved)
                     val session = kept ?: lease.open(
                         saved = saved?.acpSessionId,
@@ -1961,7 +1941,6 @@ class CompanionEngine(
                         target.binding("$owner:${prompts.last().replySeq}", sessionId),
                     )
                     val fresh = kept == null && session.opened is AcpOpenResult.Created
-                    var protectedAt: String? = null
                     var retain = false
                     val saver = launch { finished.collect { (index, count) -> if (count > 0) saveRunning(index) } }
                     try {
@@ -1993,53 +1972,46 @@ class CompanionEngine(
                             val text = if (command != null) {
                                 val part = directMessage.parts.first() as UIMessagePart.Text
                                 StewardRow.requestText(directMessage.copy(parts = listOf(part.copy(text = CliInput.arguments(part.text)))))
-                            } else messages.joinToString("\n\n") { StewardRow.requestText(it) }
+                            } else buildString {
+                                messages.forEach { message ->
+                                    val first = message.parts.firstOrNull() as? UIMessagePart.Text
+                                    val continuation = first?.metadata?.get(CONTINUATION_KEY) == JsonPrimitive(true) && isNotEmpty()
+                                    if (continuation) append(first.text) else {
+                                        if (isNotEmpty()) append("\n\n")
+                                        append(StewardRow.requestText(message))
+                                    }
+                                }
+                            }
                             val delivery = work?.takeIf { it.resuming && index == prompts.lastIndex }
                             val core = listOfNotNull(command?.let { cliContextBlock("/$it") }, cliTextBlock(text))
                             val lookup = if (index == prompts.lastIndex && command == null) {
-                                work?.assignmentLookup(available, tools.route.specialist?.acceptContext != false) { material ->
-                                    cliPromptOverCap(target.agent, session.channel.systemAppend.orEmpty(), core + cliTextBlock(material)) == null
-                                }
+                                work?.assignmentLookup(available, tools.route.specialist?.acceptContext != false)
                             } else null
                             val required = if (lookup == null) core else core + cliTextBlock(lookup)
-                            val before = session.channel.runtime.value
-                            val threshold = session.channel.agent.compactThreshold(before.contextTokens)
-                            val protect = !fresh && index == 0 && command == null && delivery == null && historyEnabled &&
-                                priorUsage?.shouldProtectHistory(before.effectiveModelId, text.utf8Size(), threshold) == true
-                            val earlier = if (index == 0 && (fresh || protect)) {
-                                checkpointHistory ?: historyForAgy(key, turnSeq, tools.policy, toolScope)
+                            val earlier = if (index == 0 && fresh) {
+                                historyForAgy(key, turnSeq, tools.policy, toolScope)
                             } else emptyList()
                             val carried = if (historyEnabled && earlier.isNotEmpty()) {
                                 val systemText = session.channel.systemAppend.orEmpty()
-                                val room = delivery?.historyRoom(target.agent, systemText)
-                                    ?: CliHistory.historyBudget(target.agent, systemText, required)
+                                val room = if (target.agent.maxMessageBytes == null) {
+                                    CliHistory.INLINE_HISTORY_MAX_BYTES
+                                } else {
+                                    delivery?.historyRoom(target.agent, systemText)
+                                        ?: CliHistory.historyBudget(target.agent, systemText, required)
+                                }
                                 val file = BoardAgyHost.historyGuestPath(key)
                                 val guide = "此前的协作记录保存在 `$file`，需要其他段落时可用 read_file 查阅。"
                                 CliHistory.buildInlineHistory(
-                                    earlier, maxBytes = if (protect) minOf(room, 4096) else room,
+                                    earlier, maxBytes = room,
                                     fileGuide = guide, fileIndex = file,
                                 )
                             } else null
                             val history = carried?.blockText?.takeIf { it.isNotBlank() }
-                            if (fresh && carried != null && history == null && delivery == null) noRoom()
                             val images = messages.flatMap { it.parts.filterIsInstance<UIMessagePart.Image>() }
                             val incoming = delivery?.let { session.deliveryBlock(it, text, history) }
                             val blocks = when {
                                 incoming != null -> mutableListOf(incoming)
                                 history == null -> required.toMutableList()
-                                protect -> required.toMutableList().apply {
-                                    protectedAt = CliPrompts.hash(history)
-                                    if (protectedAt != saved?.lastProtection && session.channel.agent.embeddedContext) {
-                                        add(buildJsonObject {
-                                            put("type", "resource")
-                                            putJsonObject("resource") {
-                                                put("uri", "rikkihub://history/companion/$key")
-                                                put("mimeType", "text/plain")
-                                                put("text", history)
-                                            }
-                                        })
-                                    }
-                                }
                                 else -> required.toMutableList().apply { add(if (command == null) 0 else 1, cliContextBlock(history)) }
                             }
                             if (images.isNotEmpty()) {
@@ -2052,16 +2024,6 @@ class CompanionEngine(
                                 }
                                 check(encoded.count { it["type"] == JsonPrimitive("image") } == images.size) { collaborationStatus.imageRead }
                                 blocks.addAll(encoded)
-                            }
-                            // The previous group may have consumed more than the preflight estimate.
-                            val latest = if (index == 0) priorUsage.takeUnless { fresh }
-                                else target.cli.copy(lastPromptTokens = session.channel.lastPromptUsed, lastPromptModel = null)
-                            if (latest != null) {
-                                val bytes = if (images.isEmpty()) cliPromptBytes(if (protect) required else blocks)
-                                    else (target.agent.maxMessageBytes ?: 190_000).toLong()
-                                if (bytes >= agyCheckpointBudget(before.effectiveModelId, threshold) &&
-                                    latest.shouldProtectHistory(before.effectiveModelId, bytes, threshold)
-                                ) noRoom()
                             }
                             val finalText = StringBuilder()
                             tools.requireCurrent()
@@ -2084,11 +2046,10 @@ class CompanionEngine(
                             }
                             val runtime = session.channel.runtime.value
                             val currentModel = runtime.effectiveModelId ?: target.cli.modelId ?: target.cli.configValues["model"]
-                            if (session.channel.compacted) protectedAt = null
                             val savedAfterTurn = JsonInstant.encodeToString(record.copy(
                                 lastPromptTokens = session.channel.lastPromptUsed,
                                 lastPromptModel = currentModel,
-                                lastProtection = protectedAt,
+                                lastProtection = null,
                             ))
                             val historyStatus = when {
                                 session.channel.compacted -> "compressed"
@@ -2114,6 +2075,7 @@ class CompanionEngine(
                             if (result.stopReason == "cancelled") throw CancellationException(STOPPED_CALL)
                             work?.checkAgy(result)
                             if (result.parked) {
+                                tools.requireCurrent()
                                 update { AcpParts.finishTools(it, "[${result.stopReason}]") }
                                 check(index == prompts.lastIndex) { collaborationStatus.agyIncomplete }
                                 withContext(NonCancellable) { saveTerminal(index, STATUS_WAITING, savedAfterTurn) }
@@ -2127,7 +2089,7 @@ class CompanionEngine(
                                     if (!result.hasExplicitStopReason || result.stopReason != "end_turn") {
                                         throw IncompleteAgyReply(collaborationStatus.agyIncomplete)
                                     }
-                                    if (index != prompts.lastIndex || prompt.intermediate || prompt.commandCandidate ||
+                                    if (index != prompts.lastIndex || prompt.commandCandidate ||
                                         tail.isEmpty() || !snapshot.hasOnlyReadFailures(session.serverName, exposed, available)
                                     ) {
                                         val problem = if (snapshot.getTools().any { AcpParts.status(it) == "failed" }) {
@@ -3196,14 +3158,11 @@ class CompanionEngine(
                     if (summary.isBlank() || size >= range.sumOf { it.currentMessage.estimatedTokens() } +
                         TokenCounter.count(previousSummary.orEmpty())
                     ) throw CompressRejectedException(CompressErrorCodes.COMPRESS_FAILED, collaborationStatus.summaryNotSmaller)
-                    if (cliPromptOverCap(checkNotNull(target).agent, "", listOf(cliTextBlock(summary))) != null) {
-                        throw CompressRejectedException(CompressErrorCodes.SUMMARY_TRUNCATED, collaborationStatus.agyLimit)
-                    }
                 }
                 val latest = currentRoute(conversationId)
                 if (latest == null || !latest.isContinuationOf(route) || latest.path != route.path ||
                     latest.conversation.deletedAt != null || latest.conversation.generation != conversation.generation ||
-                    (agy && (!latest.settings.cliHistoryPrompt.enabled || agyTarget(latest.conversation) != target))
+                    (agy && agyTarget(latest.conversation) != target)
                 ) throw CompressRejectedException(CompressErrorCodes.CONVERSATION_CHANGED, collaborationStatus.accessChanged)
                 val meta = ContextCheckpointMetadata(
                     kind = ContextCheckpointKind.MANUAL,
@@ -3281,7 +3240,7 @@ class CompanionEngine(
         if (!dao.applyCheckpointChange(key, cursor, rows, append, revoke)) {
             throw CompressRejectedException(CompressErrorCodes.CONVERSATION_CHANGED, collaborationStatus.accessChanged)
         }
-        dropAgySession(key)
+        invalidateAgySessionLocked(key)
     }
 
     /** Appends a CLEAR checkpoint to the steward history; serialized on the lane. */
@@ -3914,7 +3873,6 @@ class CompanionEngine(
         class Feed(
             val chunk: String,
             private val roleChange: Boolean = false,
-            val intermediate: Boolean = false,
             val sources: Set<String> = emptySet(),
         ) : StewardRow {
             override fun entity(conversationId: String, seq: Long, turnSeq: Long, now: Long) = BoardStewardMessageEntity(
@@ -4194,35 +4152,10 @@ class CompanionEngine(
             return if (report.isEmpty()) "[$status]" else "[$status]\n$report"
         }
 
-        // A native checkpoint can truncate the current input even when the ACP message itself fits.
-        // Count all groups before opening: later groups share the same conversation and token budget.
-        internal inline fun needsFreshAgySession(
-            cli: ConversationCliSession,
-            groups: List<List<UIMessage>>,
-            deliveryBytes: Long,
-            imageBytes: Int,
-            compactThreshold: Int? = null,
-            priorBytes: () -> Long = { 0L },
-        ): Boolean {
-            if (cli.lastPromptTokens == null) return false
-            var bytes = deliveryBytes
-            for (group in groups) {
-                for ((index, message) in group.withIndex()) {
-                    if (index > 0) bytes += 2
-                    bytes += StewardRow.requestText(message).utf8Size()
-                    if (message.parts.any { it is UIMessagePart.Image }) bytes += imageBytes
-                }
-            }
-            val model = cli.modelId ?: cli.configValues["model"] ?: cli.lastPromptModel
-            if (!cli.shouldProtectHistory(model, bytes, compactThreshold)) return false
-            val budget = agyCheckpointBudget(model, compactThreshold)
-            return bytes >= budget || bytes + priorBytes() >= budget
-        }
-
         /**
-         * Splits an `agy` turn's feeds and inbox requests into sequential prompts:
-         * - multi-chunk feeds send intermediate chunks alone with the "reply 收到" suffix;
-         * - a direct text command gets its own prompt, preserving the source label and history guide.
+         * Groups an `agy` turn's feeds and inbox requests into prompts:
+         * - normal feeds and requests stay together in one prompt without artificial intermediate turns;
+         * - a direct text command gets its own prompt, preserving order.
          */
         internal fun buildAgyPromptGroups(
             feeds: List<StewardRow>,
@@ -4230,40 +4163,21 @@ class CompanionEngine(
         ): List<Pair<List<StewardRow>, Boolean>> {
             val out = mutableListOf<Pair<List<StewardRow>, Boolean>>()
             val pendingNormal = mutableListOf<StewardRow>()
-            if (feeds.size > 1) {
-                feeds.dropLast(1).forEachIndexed { index, row ->
-                    val feedRow = row as StewardRow.Feed
-                    out += listOf(StewardRow.Feed("${feedRow.chunk}\n\n（主会话更新第 ${index + 1}/${feeds.size} 段，后面还有。先只回复「收到」，不要调用工具）",
-                        intermediate = true, sources = feedRow.sources)) to false
-                }
-                pendingNormal += feeds.last()
-            } else {
-                pendingNormal += feeds
-            }
-            var bytes = pendingNormal.sumOf { (it as StewardRow.Feed).chunk.toByteArray().size }
-            fun sendPending(more: Boolean = false) {
+            pendingNormal += feeds
+            fun sendPending() {
                 if (pendingNormal.isEmpty()) return
-                if (more) pendingNormal += StewardRow.Feed("（后面还有材料。先只回复「收到」，不要调用工具。）", intermediate = true)
                 out += pendingNormal.toList() to false
                 pendingNormal.clear()
-                bytes = 0
             }
             requests.forEach { row ->
                 val request = row as StewardRow.Request
                 if (request.source == Source.STEWARD_VIEW && request.images.isEmpty() &&
-                    CliInput.slashName(request.text) in CliInput.agyTextCommands &&
-                    request.text.toByteArray().size <= StewardFeed.CHUNK_BYTES - 1024
+                    CliInput.slashName(request.text) in CliInput.agyTextCommands
                 ) {
                     sendPending()
                     out += listOf(row) to true
                 } else {
-                    request.parts(StewardFeed.CHUNK_BYTES - 1024).forEach { chunk ->
-                        // Account for the source label and separators, even in a batch of many short notes.
-                        val size = chunk.text.toByteArray().size + 128
-                        if (bytes + size > StewardFeed.CHUNK_BYTES) sendPending(more = true)
-                        pendingNormal += chunk
-                        bytes += size
-                    }
+                    pendingNormal += request.parts()
                 }
             }
             sendPending()

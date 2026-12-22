@@ -18,7 +18,7 @@
     <string name="collab_status_failed">Ошибка задачи. Повторите попытку.</string>
     <string name="collab_status_agy_unavailable">Не удалось запустить Antigravity. Проверьте настройки CLI.</string>
     <string name="collab_status_agy_options">Не удалось применить настройки чата (%1$s). Запрос не отправлен. Проверьте модель и параметры.</string>
-    <string name="collab_status_agy_images">Эта версия Antigravity не принимает изображения. Смените модель.</string>
+    <string name="collab_status_agy_images">Текущая модель или среда выполнения Antigravity не принимает изображения. Выберите модель с поддержкой изображений.</string>
     <string name="collab_status_agy_limit">Превышен лимит Antigravity. Сократите материалы или указания.</string>
     <string name="collab_status_revision_limit">Черновик и замечания превышают лимит Antigravity.</string>
     <string name="collab_status_revision_options">Не удалось вернуть настройки Antigravity. Проверьте модель и параметры.</string>

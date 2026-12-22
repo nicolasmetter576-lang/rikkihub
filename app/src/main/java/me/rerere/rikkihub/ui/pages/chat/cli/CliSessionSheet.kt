@@ -1150,7 +1150,6 @@ internal fun CliSessionSheet(
                             installed == null -> R.string.cli_status_checking
                             agy.executable !in installed.orEmpty() -> R.string.freehand_agy_missing
                             !guardConfig.enabled -> R.string.freehand_check_off
-                            curlAvailable == false -> R.string.freehand_curl_needed
                             else -> null
                         }
                         FreehandPicker(
@@ -1520,7 +1519,11 @@ internal fun CliSessionSheet(
                                 modifier = if (target == CliInput.Local.RESTART) {
                                     Modifier.bringIntoViewRequester(targetBringIntoView)
                                 } else Modifier,
-                                supportingContent = { Text(stringResource(R.string.cli_restart_desc)) },
+                                supportingContent = {
+                                    Text(stringResource(if (settings.cliHistoryPrompt.enabled) {
+                                        R.string.cli_restart_desc
+                                    } else R.string.cli_restart_no_history))
+                                },
                                 trailingContent = {
                                     CliCompactToolButton(
                                         label = stringResource(R.string.cli_restart_action),

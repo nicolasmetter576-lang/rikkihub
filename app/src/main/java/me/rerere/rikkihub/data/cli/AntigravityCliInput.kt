@@ -41,7 +41,7 @@ internal data class AntigravityCliInput(val system: String, val blocks: List<Jso
                 tools.entries.sumOf { (name, tool) -> tool.definition(name).toString().encodeToByteArray().size }
             val rest = messages.drop(leading.size)
             val current = rest.indexOfLast { it.role == MessageRole.USER }.coerceAtLeast(0)
-            val starts = if (recentOnly) listOf(0) + (1..current).filter { rest[it].role == MessageRole.USER } else listOf(0)
+            val limit = agent.maxMessageBytes?.takeIf { it > 0 }
 
             val documents = mutableMapOf<UIMessagePart.Document, String?>()
             fun mediaName(url: String) = url.substringBefore('?').substringBefore('#').substringAfterLast('/')
@@ -90,7 +90,7 @@ internal data class AntigravityCliInput(val system: String, val blocks: List<Jso
                             put("document", value.fileName)
                             if (value !in documents) {
                                 var unavailable = false
-                                val text = DocumentAsPromptTransformer.readDocumentContent(value, 32_000) { unavailable = true }
+                                val text = DocumentAsPromptTransformer.readDocumentContent(value, Int.MAX_VALUE) { unavailable = true }
                                 documents[value] = text.takeUnless { unavailable }
                             }
                             val text = documents[value]
@@ -119,7 +119,7 @@ internal data class AntigravityCliInput(val system: String, val blocks: List<Jso
                     }
                 }))
                 val bytes = cliPromptBytes(blocks) + systemBytes
-                val encoded = if (!measureOnly && bytes <= agent.maxMessageBytes!!) images.map { image ->
+                val encoded = if (!measureOnly && (limit == null || bytes <= limit)) images.map { image ->
                     if (!image.url.startsWith("file://") && !image.url.startsWith("data:image/")) throw CliImageException()
                     val data = image.encodeBase64(withPrefix = false, preserve = true).getOrNull() ?: throw CliImageException()
                     if (!data.mimeType.startsWith("image/") || data.base64.isBlank() ||
@@ -134,15 +134,20 @@ internal data class AntigravityCliInput(val system: String, val blocks: List<Jso
                 return AntigravityCliInput(system, blocks + encoded, images.size, bytes) to bytes
             }
 
-            val limit = agent.maxMessageBytes!!
-            var low = 0
-            var high = starts.lastIndex
-            while (low < high) {
-                val mid = (low + high) / 2
-                if (encode(starts[mid], measureOnly = true).second <= limit) high = mid else low = mid + 1
+            val input = if (limit == null) {
+                encode(0).first
+            } else {
+                val starts = if (recentOnly) listOf(0) + (1..current).filter { rest[it].role == MessageRole.USER } else listOf(0)
+                var low = 0
+                var high = starts.lastIndex
+                while (low < high) {
+                    val mid = (low + high) / 2
+                    if (encode(starts[mid], measureOnly = true).second <= limit) high = mid else low = mid + 1
+                }
+                val (prepared, bytes) = encode(starts[low])
+                if (bytes > limit) throw CliInputTooLargeException(bytes, limit)
+                prepared
             }
-            val (input, bytes) = encode(starts[low])
-            if (bytes > limit) throw CliInputTooLargeException(bytes, limit)
             if (input.blocks.count { it.str("type") == "image" } != input.images) throw CliImageException()
             return input
         }

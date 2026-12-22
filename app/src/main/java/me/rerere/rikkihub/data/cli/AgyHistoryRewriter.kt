@@ -24,6 +24,8 @@ internal object AgyHistoryRewriter {
         val originalTextParts: List<String> = emptyList(),
         val earlierChange: Entry? = null,
         val historyCopy: String? = null,
+        val deleted: Boolean = false,
+        val turnIndex: Int? = null,
     ) {
         val changed get() = before != after || earlier != null || interrupted != stoppedAfter
     }
@@ -50,8 +52,7 @@ internal object AgyHistoryRewriter {
         conversationId: Uuid? = null,
         keepTurns: Int? = null,
     ): Int {
-        require(history.isNotEmpty() && history.size % 2 == 0 && start in 0..history.size)
-        history.forEachIndexed { i, entry -> require(entry.assistant == (i % 2 == 1)) }
+        require((history.isNotEmpty() || keepTurns == 0) && start in 0..history.size)
         return withCopy(root, sessionId, SQLiteDatabase.OPEN_READWRITE) { copy ->
             val db = copy.db
             db.beginTransaction()
@@ -74,13 +75,19 @@ internal object AgyHistoryRewriter {
         }
     }
 
-    fun mixedReplay(root: File, sessionId: String, physical: Int? = null): List<Step> =
-        withCopy(root, sessionId, SQLiteDatabase.OPEN_READONLY) { it.steps(physical) }
+    fun mixedReplay(
+        root: File,
+        sessionId: String,
+        physical: Int? = null,
+        allowTrailingAppends: Boolean = false,
+    ): List<Step> =
+        withCopy(root, sessionId, SQLiteDatabase.OPEN_READONLY, allowTrailingAppends) { it.steps(physical) }
 
     internal fun <T> withCopy(
         root: File,
         sessionId: String,
         mode: Int,
+        allowTrailingAppends: Boolean = false,
         block: (WorkingCopy) -> T,
     ): T {
         require(Uuid.parse(sessionId).toString() == sessionId)
@@ -95,7 +102,7 @@ internal object AgyHistoryRewriter {
         }
         // Even a read-only SQLite handle can take locks or recreate the WAL index.
         return if (mode == SQLiteDatabase.OPEN_READONLY) {
-            AgyRevisionStore.withCommittedSnapshot(root, sessionId, ::read)
+            AgyRevisionStore.withCommittedSnapshot(root, sessionId, allowTrailingAppends, ::read)
         } else read(root)
     }
 

@@ -18,7 +18,7 @@
     <string name="collab_status_failed">Task failed. Please try again.</string>
     <string name="collab_status_agy_unavailable">Cannot start Antigravity. Check CLI settings.</string>
     <string name="collab_status_agy_options">Could not apply the main conversation settings (%1$s). Nothing was sent. Check the model and options.</string>
-    <string name="collab_status_agy_images">This Antigravity version cannot accept images. Switch models.</string>
+    <string name="collab_status_agy_images">The current Antigravity model or runtime cannot accept images. Switch models.</string>
     <string name="collab_status_agy_limit">Antigravity input limit exceeded. Shorten the material or instructions.</string>
     <string name="collab_status_revision_limit">The draft and feedback exceed the Antigravity input limit.</string>
     <string name="collab_status_revision_options">Cannot restore the Antigravity settings. Check the original model and options.</string>

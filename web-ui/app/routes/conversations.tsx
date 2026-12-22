@@ -320,20 +320,21 @@ function getLastTextPartIndex(parts: UIMessagePart[]): number | null {
   return null;
 }
 
+function editableBoundary(parts: UIMessagePart[]): number {
+  return parts.reduce(
+    (start, part, index) => (part.type === "tool" || part.type === "server_tool" ? index + 1 : start),
+    0,
+  );
+}
+
 function getDraftSourceIndex(part: UIMessagePart): number | null {
   const value = part.metadata?.[EDIT_DRAFT_SOURCE_INDEX];
   return typeof value === "number" ? value : null;
 }
 
-function toEditDraft(message: MessageDto): EditDraft | null {
-  const textPartIndex = getLastTextPartIndex(message.parts);
-  const text =
-    textPartIndex !== null && message.parts[textPartIndex]?.type === "text"
-      ? message.parts[textPartIndex].text
-      : "";
-
-  const attachments = message.parts.flatMap((part, index) => {
-    if (!isAttachmentPart(part)) return [];
+function toEditAttachments(parts: UIMessagePart[], startIndex = 0): UIMessagePart[] {
+  return parts.flatMap((part, index) => {
+    if (index < startIndex || !isAttachmentPart(part)) return [];
 
     return [
       {
@@ -346,6 +347,16 @@ function toEditDraft(message: MessageDto): EditDraft | null {
       },
     ];
   });
+}
+
+function toEditDraft(message: MessageDto): EditDraft | null {
+  const textPartIndex = getLastTextPartIndex(message.parts);
+  const text =
+    textPartIndex !== null && message.parts[textPartIndex]?.type === "text"
+      ? message.parts[textPartIndex].text
+      : "";
+
+  const attachments = toEditAttachments(message.parts);
 
   if (text.trim().length === 0 && attachments.length === 0) {
     return null;
@@ -452,6 +463,68 @@ function buildEditedParts(session: EditingSession, draftParts: UIMessagePart[]):
   return [...preservedParts, ...appendedAttachments];
 }
 
+function buildHistoryEditedParts(
+  session: EditingSession,
+  fragmentTexts: string[],
+  draftAttachments: UIMessagePart[],
+): UIMessagePart[] {
+  if (session.history?.originalSummary !== undefined) {
+    return [{ type: "text", text: fragmentTexts[0] ?? "" }];
+  }
+
+  const boundary = editableBoundary(session.sourceParts);
+  const retainedAttachmentIndexes = new Set<number>();
+  const appendedAttachments: UIMessagePart[] = [];
+
+  draftAttachments.forEach((part) => {
+    if (!isAttachmentPart(part)) return;
+
+    if (part.metadata?.[EDIT_DRAFT_ATTACHMENT_MARK] === true) {
+      const sourceIndex = getDraftSourceIndex(part);
+      if (sourceIndex !== null) retainedAttachmentIndexes.add(sourceIndex);
+      return;
+    }
+
+    appendedAttachments.push(part);
+  });
+
+  const preservedParts: UIMessagePart[] = [];
+  let textSlot = 0;
+
+  session.sourceParts.forEach((part, index) => {
+    if (index < boundary) {
+      preservedParts.push(part);
+      return;
+    }
+
+    if (part.type === "text") {
+      const nextText = fragmentTexts[textSlot++] ?? "";
+      if (nextText.trim().length > 0 || fragmentTexts.length > 1) {
+        preservedParts.push({ type: "text", text: nextText });
+      }
+      return;
+    }
+
+    if (isAttachmentPart(part)) {
+      if (draftAttachments.length === 0 || retainedAttachmentIndexes.has(index)) {
+        preservedParts.push(part);
+      }
+      return;
+    }
+
+    preservedParts.push(part);
+  });
+
+  if (textSlot === 0) {
+    const inserted = fragmentTexts[0] ?? "";
+    if (inserted.trim().length > 0) {
+      preservedParts.splice(boundary, 0, { type: "text", text: inserted });
+    }
+  }
+
+  return [...preservedParts, ...appendedAttachments];
+}
+
 function useConversationDetail(
   activeId: string | null,
   updateSummary: ConversationSummaryUpdater,
@@ -543,6 +616,7 @@ function useDraftInputController({
   mainKey,
   branch,
   editKey,
+  attachmentKey,
   setHomeDraftId,
   useConversationPromptInjection,
   folderId,
@@ -560,6 +634,7 @@ function useDraftInputController({
   mainKey?: string;
   branch?: string;
   editKey?: string;
+  attachmentKey?: string;
   setHomeDraftId: (key: string) => void;
   useConversationPromptInjection: boolean;
   /** 侧边栏当前选中的文件夹；新会话的首条消息归入它 */
@@ -569,8 +644,15 @@ function useDraftInputController({
 }) {
   const ready = useChatInputStore(state => state.draftsReady);
   const draftKey = ready ? editKey ?? mainKey ?? (!routeId && currentAssistantId ? homeDraftId : null) : null;
+  const attachmentDraftKey = ready ? attachmentKey ?? draftKey : null;
   const draft = useChatInputStore(
     React.useCallback((state) => (draftKey ? state.drafts[draftKey] : undefined), [draftKey]),
+  );
+  const attachmentDraft = useChatInputStore(
+    React.useCallback(
+      (state) => (attachmentDraftKey ? state.drafts[attachmentDraftKey] : undefined),
+      [attachmentDraftKey],
+    ),
   );
 
   // A re-opened editor can check an outstanding receipt without re-sending its content.
@@ -628,7 +710,7 @@ function useDraftInputController({
   }, [activeId, routeId, currentAssistantId, draftKey, folderId]);
 
   const inputText = draft?.text ?? "";
-  const inputAttachments = draft?.parts ?? EMPTY_INPUT_ATTACHMENTS;
+  const inputAttachments = attachmentDraft?.parts ?? EMPTY_INPUT_ATTACHMENTS;
 
   const handleInputTextChange = React.useCallback(
     (text: string) => {
@@ -640,25 +722,25 @@ function useDraftInputController({
 
   const handleAddInputParts = React.useCallback(
     (parts: UIMessagePart[]) => {
-      if (!draftKey || parts.length === 0) return false;
+      if (!attachmentDraftKey || parts.length === 0) return false;
       // A late upload still belongs to its original assistant, unless that draft was discarded.
       const store = useChatInputStore.getState();
-      if (editKey && !store.drafts[editKey]) return false;
+      if (editKey && !store.drafts[attachmentDraftKey]) return false;
       if (!activeId && currentAssistantId && (store.homeDraftKeys[currentAssistantId] ?? `home-${currentAssistantId}`) !== draftKey) return false;
-      addDraftParts(draftKey, parts);
+      addDraftParts(attachmentDraftKey, parts);
       return true;
     },
-    [activeId, addDraftParts, currentAssistantId, draftKey, editKey],
+    [activeId, addDraftParts, attachmentDraftKey, currentAssistantId, draftKey, editKey],
   );
 
   const handleRemoveInputPart = React.useCallback(
     (index: number, part: UIMessagePart) => {
-      if (!draftKey) return;
-      const parts = useChatInputStore.getState().drafts[draftKey]?.parts;
+      if (!attachmentDraftKey) return;
+      const parts = useChatInputStore.getState().drafts[attachmentDraftKey]?.parts;
       if (!parts) return;
-      removeDraftPart(draftKey, parts[index] === part ? index : parts.indexOf(part));
+      removeDraftPart(attachmentDraftKey, parts[index] === part ? index : parts.indexOf(part));
     },
-    [draftKey, removeDraftPart],
+    [attachmentDraftKey, removeDraftPart],
   );
 
   const handleSubmit = React.useCallback(
@@ -672,7 +754,7 @@ function useDraftInputController({
       if (parts.length === 0) return;
 
       let submitted = store.drafts[draftKey];
-      const track = !expectedCliAgentId && currentAssistantId &&
+      const track = currentAssistantId &&
         useSettingsStore.getState().settings?.assistants.some(item => item.id === currentAssistantId && item.tavernMode);
       const key = track ? JSON.stringify([currentAssistantId, parts, answer, previewToken, submitted.title,
         submitted.modeInjectionIds, submitted.lorebookIds, submitted.diceIds]) : "";
@@ -1074,9 +1156,6 @@ export function CliSessionBadge({
                 : t(permissionMode === "AUTO" ? "conversations.cli.permission_auto" : "conversations.cli.permission_ask")}
             </dd>
           </dl>
-          {interactive && isBuiltinAgy && cliSession.acpSessionId && snapshot?.canEditAgyHistory === false && !snapshot.agyHistoryCheckAvailable && !busy && (
-            <p className="text-xs text-muted-foreground">{t("conversations.cli.edit_unavailable")}</p>
-          )}
           {interactive && snapshot?.optionControl && (
             <div className="space-y-2 border-t pt-2" data-testid="cli-option-groups">
               <div className="flex flex-wrap items-center gap-1">
@@ -1411,7 +1490,6 @@ const ConversationTimeline = React.memo(
     replyMessageId,
     revisionBusy,
     isCliSession = false,
-    canEditAgyHistory = false,
     settings,
     conversationAssistantId,
     linkedTavernSources,
@@ -1442,7 +1520,6 @@ const ConversationTimeline = React.memo(
     replyMessageId?: string | null;
     revisionBusy: boolean;
     isCliSession?: boolean;
-    canEditAgyHistory?: boolean;
     settings: Settings | null;
     conversationAssistantId: string | null;
     linkedTavernSources?: string[];
@@ -1556,6 +1633,7 @@ const ConversationTimeline = React.memo(
             activeId &&
             selectedNodeMessages.map(({ node, message }, index) => {
               const model = message.modelId ? (modelById.get(message.modelId) ?? null) : null;
+              const isLocalCommand = isCliSession && isAgyLocalCommand(message, selectedNodeMessages[index + 1]?.message);
 
               return (
                 <div
@@ -1577,18 +1655,15 @@ const ConversationTimeline = React.memo(
                       codexGenerating={replyMessageId === message.id}
                       isLastMessage={index === selectedNodeMessages.length - 1}
                       isCliSession={isCliSession}
-                      canEditAgyHistory={canEditAgyHistory && !isGenerating && !revisionBusy && !awaitingApproval &&
-                        !isAgyLocalCommand(message, selectedNodeMessages[index + 1]?.message)}
                       assistant={assistant}
                       model={model}
                       translating={translatingIds.has(message.id)}
-                      onEdit={onEdit}
+                      onEdit={isLocalCommand || (isCliSession && (isGenerating || revisionBusy || awaitingApproval)) ? undefined : onEdit}
                       onDelete={onDelete}
                       skipDeleteConfirm={Boolean(message.isContextCheckpoint) || affectedMessageIds.has(message.id)}
                       onFork={onFork}
                       onOpenContextUsage={onOpenContextUsage}
-                      onRegenerate={isCliSession && isAgyLocalCommand(message, selectedNodeMessages[index + 1]?.message) ? undefined : onRegenerate}
-                      confirmRegeneration={canEditAgyHistory ? false : undefined}
+                      onRegenerate={isLocalCommand ? undefined : onRegenerate}
                       onRerollDice={
                         !isGenerating && message.id === latestUserMessageId ? onRerollDice : undefined
                       }
@@ -2109,12 +2184,6 @@ function ConversationsPageInner() {
   });
   const cliSnapshot = runtimeQuery.data?.conversationId === activeId &&
     (!runtimeQuery.data?.agentId || runtimeQuery.data.agentId === cliAgent) ? runtimeQuery.data : null;
-  const canEditAgyHistory = cliAgent === "builtin:agy";
-  const mayCheckAgyHistory = cliAgent === "builtin:agy" && cliSnapshot?.agentId === cliAgent &&
-    cliSnapshot.agyHistoryCheckAvailable === true && !runtimeQuery.isError;
-  const historyCheck = React.useRef(0);
-  React.useEffect(() => () => { historyCheck.current++; },
-    [activeId, detail?.assistantId, detail?.generation, detail?.cliSession?.acpSessionId, cliAgent]);
   const effectiveFreehand = isNewChat
     ? !!homeCliAgent && !!homeCli.data?.effectiveFreehand
     : isFreehandAgy(detail?.cliSession) || cliSnapshot?.effectiveProfileMode === "freehand";
@@ -2199,7 +2268,7 @@ function ConversationsPageInner() {
     (open: boolean) => setContextUsageFor(open ? activeId : null),
     [activeId],
   );
-  const contextAvailable = !isCliSession || cliAgent === "builtin:agy";
+  const contextAvailable = true;
   const canCompress = detail && !isCliSession && detail.messages.length >= 2 && !compressRunning;
   const canCompact = cliAgent === "builtin:agy" && cliSnapshot?.compactSupported && !compressRunning;
   const inspectReply = React.useCallback(
@@ -2305,8 +2374,8 @@ function ConversationsPageInner() {
     [detail?.messages],
   );
   const contextTokens = React.useMemo(
-    () => isCliSession ? null : lastContextTokens(detail?.messages ?? []),
-    [detail?.messages, isCliSession],
+    () => lastContextTokens(detail?.messages ?? []),
+    [detail?.messages],
   );
 
   const {
@@ -2337,12 +2406,27 @@ function ConversationsPageInner() {
     mainKey,
     branch,
     editKey: historyEditor?.history?.fragmentKeys?.[historyEditor.textPartIndex ?? 0] ?? editingSession?.key,
+    attachmentKey: editingSession?.key,
     setHomeDraftId,
     useConversationPromptInjection: currentAssistant?.allowConversationPromptInjection === true,
     folderId: selectedFolderId,
     navigate,
     refreshList,
   });
+
+  const activeEditFragmentKeys = historyEditor?.history?.fragmentKeys;
+  const activeEditFragmentIndex = historyEditor?.textPartIndex ?? 0;
+  const hasOtherEditText = useChatInputStore(
+    React.useCallback(
+      (state) => {
+        if (!activeEditFragmentKeys || activeEditFragmentKeys.length <= 1) return false;
+        return activeEditFragmentKeys.some(
+          (id, index) => index !== activeEditFragmentIndex && (state.drafts[id]?.text ?? "").trim().length > 0,
+        );
+      },
+      [activeEditFragmentIndex, activeEditFragmentKeys],
+    ),
+  );
 
   const activeConversation = conversations.find((item) => item.id === activeId);
   const chatSuggestions = detail?.chatSuggestions ?? EMPTY_SUGGESTIONS;
@@ -2544,20 +2628,6 @@ function ConversationsPageInner() {
     [activeId, compressRunning, detail?.cliSession?.agentId, t],
   );
 
-  const checkAgyHistory = React.useCallback(async (sessionId: string) => {
-    const check = ++historyCheck.current;
-    const verified = await api.post<CliRuntimeSnapshot>(
-      `conversations/${activeId}/cli/history-check`, { expectedAgySessionId: sessionId }, { retry: 0 },
-    ).catch(() => null);
-    if (check !== historyCheck.current || activeCli.current !== activeId) return null;
-    if (!verified || verified.conversationId !== activeId || verified.agentId !== "builtin:agy" ||
-        !verified.canEditAgyHistory) return false;
-    await queryClient.cancelQueries({ queryKey: runtimeKey, exact: true });
-    if (check !== historyCheck.current || activeCli.current !== activeId) return null;
-    queryClient.setQueryData(runtimeKey, verified);
-    return true;
-  }, [activeId, queryClient, runtimeKey]);
-
   const handleSelectBranch = React.useCallback(
     async (nodeId: string, selectIndex: number, expected?: { expectedCurrentId: string; expectedTargetId: string }) => {
       if (!activeId) return;
@@ -2569,17 +2639,11 @@ function ConversationsPageInner() {
       if (expected && detail?.id === activeId && detail.cliSession?.agentId === "builtin:agy") {
         const affected = affectedCheckpointsForMessage(detail.messages, expected.expectedCurrentId, true, expected.expectedTargetId);
         if (affected.length > 0) {
-          const sessionId = detail.cliSession.acpSessionId;
-          const supported = canEditAgyHistory || (mayCheckAgyHistory && sessionId
-            ? await checkAgyHistory(sessionId) : false);
-          if (supported === null) return;
-          if (supported) {
-            const ids = affected.map(item => item.messages[item.selectIndex].id);
-            const remove = await new Promise<boolean | null>(choose => setSummaryChoice({ count: ids.length, choose }));
-            setSummaryChoice(null);
-            if (remove === null) return;
-            revoke = { revokeAffectedCheckpoints: remove, expectedAffectedCheckpoints: ids };
-          }
+          const ids = affected.map(item => item.messages[item.selectIndex].id);
+          const remove = await new Promise<boolean | null>(choose => setSummaryChoice({ count: ids.length, choose }));
+          setSummaryChoice(null);
+          if (remove === null) return;
+          revoke = { revokeAffectedCheckpoints: remove, expectedAffectedCheckpoints: ids };
         }
       }
       const path = `conversations/${activeId}/nodes/${nodeId}/select`;
@@ -2593,7 +2657,7 @@ function ConversationsPageInner() {
         }, { retry: 0 });
       }
     },
-    [activeId, canEditAgyHistory, checkAgyHistory, detail, historyEditor, mayCheckAgyHistory, t],
+    [activeId, detail, historyEditor, t],
   );
 
   const deleteBlocked = Boolean(detail?.isGenerating);
@@ -2620,7 +2684,8 @@ function ConversationsPageInner() {
       const nodes = deletableNodes ?? [];
       const targetNode = nodes.find((node) => node.messages.some((msg) => msg.id === messageId));
       const targetMsg = targetNode?.messages.find((msg) => msg.id === messageId);
-      const intent = detail?.cliSession?.agentId === "builtin:agy" && targetNode
+      const isAgy = detail?.cliSession?.agentId === "builtin:agy";
+      const intent = targetNode
         ? `?intent=${targetNode.messages.length === 1 ? "message" : "version"}&selected=${targetNode.messages[targetNode.selectIndex].id}`
         : "";
       if (targetMsg?.isContextCheckpoint) {
@@ -2630,12 +2695,12 @@ function ConversationsPageInner() {
           return;
         }
       } else {
-        const affected = affectedCheckpointsForMessage(nodes, messageId, Boolean(intent),
+        const affected = affectedCheckpointsForMessage(nodes, messageId, isAgy,
           targetNode?.messages.filter(item => item.id !== messageId)[Math.min(targetNode.selectIndex, targetNode.messages.length - 2)]?.id);
         if (affected.length > 0) {
           setPendingStaleDelete({
             messageId,
-            intent: intent ? intent + "&checkpoints=" + affected.map(item => item.messages[item.selectIndex].id).join(",") : "",
+            intent: intent + (isAgy && intent ? "&checkpoints=" + affected.map(item => item.messages[item.selectIndex].id).join(",") : ""),
             affectedCount: affected.length,
           });
           return;
@@ -2644,9 +2709,8 @@ function ConversationsPageInner() {
       try {
         const result = await api.delete<{ status: string; undo?: string }>(`conversations/${activeId}/messages/${messageId}${intent}`);
         if (result?.undo) showDeleteUndo(activeId, result.undo);
-      } catch (error) {
-        toast.error(t(error instanceof ApiError && error.errorCode === "AGY_LAST_VERSION"
-          ? "conversations.cli.last_version" : "conversations.cli.delete_failed"));
+      } catch {
+        toast.error(t("conversations.cli.delete_failed"));
       }
     },
     [activeId, deleteBlocked, deletableNodes, detail?.cliSession?.agentId, showDeleteUndo, t],
@@ -2725,42 +2789,62 @@ function ConversationsPageInner() {
     async (message: MessageDto) => {
       if (!activeId || (message.role !== "USER" && message.role !== "ASSISTANT")) return;
 
-      if (isCliSession) {
+      if (detail?.cliSession?.agentId === "builtin:agy") {
         if (retained) {
           toast.info(t("conversations.cli.edit_finish_first"));
           return;
         }
-        const node = detail?.messages.find(node => node.messages[node.selectIndex]?.id === message.id);
-        const sessionId = detail?.cliSession?.acpSessionId ?? null;
+        const node = detail.messages.find(item => item.messages[item.selectIndex]?.id === message.id);
         const text = message.isContextCheckpoint ? message.parts.map(p => p.type === "text" ? p.text : "").join("\n") || null
           : agyEditableBody(message);
-        if (detail?.id !== activeId || !detail.cliSession || !node || text === null) {
+        if (detail.id !== activeId || !node || text === null) {
           toast.error(t("conversations.cli.edit_unavailable"));
           return;
         }
-        if (!canEditAgyHistory) {
-          if (!sessionId || !mayCheckAgyHistory) return;
-          const supported = await checkAgyHistory(sessionId);
-          if (supported === null) return;
-          if (!supported) {
-            toast.error(t("conversations.cli.edit_unavailable"));
-            return;
-          }
-        }
         const key = "edit-" + uuidv4();
-        const boundary = message.role === "ASSISTANT" ? message.parts.reduce((start, part, index) =>
-          part.type === "tool" || part.type === "server_tool" ? index + 1 : start, 0) : 0;
-        const fragments = message.isContextCheckpoint ? [{ text }] : message.parts.slice(boundary).filter(part => part.type === "text");
+        const store = useChatInputStore.getState();
+        if (message.isContextCheckpoint) {
+          store.setText(key, text);
+          setEditingSession({
+            key,
+            conversationId: activeId,
+            messageId: message.id,
+            history: {
+              nodeId: node.id,
+              assistantId: detail.assistantId,
+              generation: detail.generation ?? 0,
+              sessionId: null,
+              fragmentKeys: [key],
+              originalSummary: text,
+            },
+            sourceParts: [{ type: "text", text }],
+            textPartIndex: 0,
+          });
+          return;
+        }
+        const boundary = message.role === "ASSISTANT" ? editableBoundary(message.parts) : 0;
+        const textParts = message.parts.slice(boundary).filter(
+          (part): part is Extract<UIMessagePart, { type: "text" }> => part.type === "text",
+        );
+        const fragments = textParts.length > 0 ? textParts : [{ type: "text" as const, text: "" }];
         const fragmentKeys = fragments.map((part, index) => {
           const id = index ? `${key}-${index}` : key;
-          useChatInputStore.getState().setText(id, part.text);
+          store.setText(id, part.text);
           return id;
         });
         const session: EditingSession = {
-          key, conversationId: activeId, messageId: message.id,
-          history: { nodeId: node.id, assistantId: detail.assistantId, generation: detail.generation ?? 0, sessionId, fragmentKeys,
-            originalSummary: message.isContextCheckpoint ? text : undefined },
-          sourceParts: [{ type: "text", text }], textPartIndex: 0,
+          key,
+          conversationId: activeId,
+          messageId: message.id,
+          history: {
+            nodeId: node.id,
+            assistantId: detail.assistantId,
+            generation: detail.generation ?? 0,
+            sessionId: null,
+            fragmentKeys,
+          },
+          sourceParts: message.parts,
+          textPartIndex: 0,
         };
         setEditingSession(session);
         return;
@@ -2780,7 +2864,7 @@ function ConversationsPageInner() {
         textPartIndex: draft.textPartIndex,
       });
     },
-    [activeId, canEditAgyHistory, checkAgyHistory, detail, isCliSession, mayCheckAgyHistory, retained, setEditingSession, t],
+    [activeId, detail, retained, setEditingSession, t],
   );
 
   const handleCancelEdit = React.useCallback(() => {
@@ -2809,33 +2893,43 @@ function ConversationsPageInner() {
       if (target) {
         const node = detail?.messages.find(item => item.id === target.nodeId);
         const original = node?.messages[node.selectIndex];
-        if (!canEditAgyHistory || detail?.id !== activeId || detail.assistantId !== target.assistantId ||
+        if (detail?.id !== activeId || detail.assistantId !== target.assistantId ||
             (detail.generation ?? 0) !== target.generation || !detail.cliSession ||
-              target.sessionId === null && detail.cliSession.acpSessionId != null ||
           !original || original.id !== messageId || (!original.isContextCheckpoint && agyEditableBody(original) === null) ||
           target.originalSummary !== undefined &&
             original.parts.map(p => p.type === "text" ? p.text : "").join("\n") !== target.originalSummary) {
           throw new Error(t("conversations.cli.picker_changed"));
         }
-        const texts = strippedParts.filter(part => part.type === "text");
-        if (texts.length !== strippedParts.length || texts.length !== (target.fragmentKeys?.length ?? 1) ||
-            !texts.some(part => part.text.trim())) {
-          throw new Error(t("conversations.cli.edit_text_only"));
+        if (target.originalSummary !== undefined) {
+          if (strippedParts.length !== 1 || strippedParts[0].type !== "text" || !strippedParts[0].text.trim()) {
+            throw new Error(t("conversations.cli.edit_text_only"));
+          }
+        } else {
+          const hasContent = strippedParts.some(part =>
+            part.type === "text" ? part.text.trim().length > 0 : isAttachmentPart(part),
+          );
+          if (!hasContent) {
+            throw new Error(t("conversations.cli.edit_failed"));
+          }
         }
+        const boundary = original.role === "ASSISTANT" ? editableBoundary(original.parts) : 0;
+        const payloadParts = strippedParts.map((part, index) =>
+          part.type === "text" && index >= boundary ? { type: "text" as const, text: part.text } : part,
+        );
         const key = editingSession.key;
         if (savingHistory.current.has(key)) return;
         const keys = target.fragmentKeys ?? [key];
         const submitted = keys.map(id => useChatInputStore.getState().drafts[id]);
+        protectSubmittedUploads(payloadParts);
         savingHistory.current.add(key);
         try {
           const receipt = await api.post<{ status: string; branch?: string }>(
             `conversations/${activeId}/messages/${messageId}/edit`,
             {
               ...(editingSession.branch !== undefined && { expectedBranch: editingSession.branch }),
-              parts: texts.map(({ text }) => ({ type: "text", text })),
+              parts: payloadParts,
               revokeAffectedCheckpoints,
               expectedNodeId: target.nodeId,
-              expectedAgySessionId: target.sessionId,
               ...(target.originalSummary !== undefined ? { expectedSummary: target.originalSummary } : {}),
               ...(expectedAffectedCheckpoints ? { expectedAffectedCheckpoints } : {}),
             },
@@ -2856,7 +2950,6 @@ function ConversationsPageInner() {
         }
         return;
       }
-      if (isCliSession) throw new Error(t("conversations.cli.picker_changed"));
       protectSubmittedUploads(strippedParts);
       const receipt = await api.post<{ status: string; branch?: string }>(
         `conversations/${activeId}/messages/${messageId}/edit`,
@@ -2866,7 +2959,7 @@ function ConversationsPageInner() {
       followSavedBranch(receipt?.branch);
       setEditingSession(current => current === editingSession ? null : current);
     },
-    [activeId, canEditAgyHistory, closeHistoryEditor, detail, editingSession, isCliSession, setEditingSession, t],
+    [activeId, closeHistoryEditor, detail, editingSession, setEditingSession, t],
   );
 
   const handleSend = React.useCallback(async () => {
@@ -2877,13 +2970,23 @@ function ConversationsPageInner() {
 
     if (!activeId) return;
 
-    const draftParts = getCurrentSubmitParts();
     const keys = editingSession.history?.fragmentKeys;
-    if (draftParts.length === 0 && !keys) return;
+    let nextParts: UIMessagePart[];
+    if (keys) {
+      const drafts = useChatInputStore.getState().drafts;
+      const fragmentTexts = keys.map(id => drafts[id]?.text ?? "");
+      const draftAttachments = drafts[editingSession.key]?.parts ?? [];
+      nextParts = buildHistoryEditedParts(editingSession, fragmentTexts, draftAttachments);
+    } else {
+      const draftParts = getCurrentSubmitParts();
+      if (draftParts.length === 0) return;
+      nextParts = buildEditedParts(editingSession, draftParts);
+    }
+    if (
+      nextParts.length === 0 ||
+      nextParts.every(part => part.type === "text" && part.text.trim().length === 0)
+    ) return;
 
-    const nextParts = keys ? keys.map(id => ({
-      type: "text" as const, text: useChatInputStore.getState().drafts[id]?.text ?? "",
-    })) : buildEditedParts(editingSession, draftParts);
     const stripped = stripEditDraftMetadata(nextParts);
     const affected = affectedCheckpointsForMessage(detail?.messages ?? [], editingSession.messageId, Boolean(editingSession.history));
     if (affected.length > 0) {
@@ -3469,8 +3572,7 @@ function ConversationsPageInner() {
                 conversationAssistantId={detail?.assistantId ?? null}
                 linkedTavernSources={detail?.linkedTavernSources}
                 translatingIds={translatingIds}
-                canEditAgyHistory={canEditAgyHistory || mayCheckAgyHistory}
-                onEdit={!isCliSession || canEditAgyHistory || mayCheckAgyHistory ? handleStartEdit : undefined}
+                onEdit={handleStartEdit}
                 onQuote={handleQuote}
                 onDelete={handleDeleteMessage}
                 onFork={handleForkMessage}
@@ -3501,7 +3603,7 @@ function ConversationsPageInner() {
             <p className="text-lg text-muted-foreground">{t("conversations.welcome_prompt")}</p>
           </div>
         )}
-        {activeId && !isNewChat && !isCliSession && detail?.characterId && conversationAssistant && conversationAssistant.tavernMode !== true ? (
+        {activeId && !isNewChat && detail?.characterId && conversationAssistant && conversationAssistant.tavernMode !== true ? (
           // a character chat on an assistant with SillyTavern mode off: the card is not sent
           <div className="mx-auto mb-2 w-full max-w-3xl px-4" data-testid="tavern-off-notice">
             <div role="status" className="flex w-full flex-wrap items-center gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-sm">
@@ -3522,7 +3624,7 @@ function ConversationsPageInner() {
             isCliSession={isCliSession}
             cancelling={cancellingCompress !== null && cancellingCompress === compressOperation}
             onCancelCompression={() => void handleCancelCompression()}
-            onOpenCompress={() => setCompressDialogFor(activeId)}
+            onOpenCompress={openContextCompression}
             compressSuggestion={compressSuggestion}
             onDismissSuggestion={() => void api.delete(`conversations/${activeId}/compress/suggestion`).catch(() => undefined)}
             onDismissGenerationError={handleDismissGenerationError}
@@ -3637,6 +3739,7 @@ function ConversationsPageInner() {
           onAddParts={handleAddInputParts}
           suggestions={editingSession ? EMPTY_SUGGESTIONS : displaySuggestions}
           isEditing={Boolean(editingSession)}
+          hasOtherEditText={hasOtherEditText}
           onCancelEdit={editingSession ? handleCancelEdit : undefined}
           shouldDeleteFileOnRemove={shouldDeleteAttachmentFileOnRemove}
           onRemovePart={handleRemoveInputPart}
@@ -3676,14 +3779,14 @@ function ConversationsPageInner() {
             busy={contextBusy}
             freehandAgy={effectiveFreehand}
             compactSupported={cliSnapshot?.compactSupported === true}
-            onAppSummary={effectiveFreehand && cliSnapshot && detail.messages.length > 0
+            onAppSummary={cliAgent === "builtin:agy" && cliSnapshot && detail.messages.length > 0
               ? async () => { if (await compactCli(true, "", [], true)) setContextTarget(null); }
               : undefined}
             close={() => setContextTarget(null)}
             onSend={editingSession || isCliAction ? undefined : token => handleSubmit(true, token)}
             onCompress={canCompress || canCompact ? openContextCompression : undefined}
-            onCheckpoints={() => setContextRecordsOpen(true)}
-            onUsage={isCliSession ? undefined : () => setContextUsageOpen(true)}
+            onCheckpoints={() => { setContextTarget(null); setContextRecordsOpen(true); }}
+            onUsage={() => { setContextTarget(null); setContextUsageOpen(true); }}
             onJump={id => {
               if (!selectedNodeMessages.some(({ message }) => message.id === id)) {
                 toast.info(t("context.otherVersion"));
@@ -3731,7 +3834,7 @@ function ConversationsPageInner() {
             }}
           />
         ) : null}
-        {activeId && !isCliSession && contextUsageFor === activeId && detail?.id === activeId ? (
+        {activeId && contextAvailable && contextUsageFor === activeId && detail?.id === activeId ? (
           <ContextUsageDialog
             key={`context-usage/${activeId}`}
             conversationId={activeId}
@@ -3739,7 +3842,7 @@ function ConversationsPageInner() {
             onOpenChange={setContextUsageOpen}
             draftText={inputText}
             draftImageCount={inputAttachments.filter((part) => part.type === "image").length}
-            onOpenCompress={() => setCompressDialogFor(activeId)}
+            onOpenCompress={openContextCompression}
           />
         ) : null}
         <Dialog open={clearConfirmOpen} onOpenChange={setClearConfirmOpen}>

@@ -2987,7 +2987,7 @@ internal class AssistiveBallWindowController(
                             val runtime = cliRuntime()
                             val busy by runtime.refreshing.collectAsStateWithLifecycle()
                             LaunchedEffect(runtime) {
-                                if (cli.refreshError == null) runCatching { runtime.ensureCatalogIfNeeded() }
+                                runCatching { runtime.ensureCatalogIfNeeded() }
                             }
                             CliChoiceChip(stringResource(if (busy) R.string.agy_loading else R.string.agy_configure), false, {
                                 actions.open(AssistiveRouteRequest.Open(Screen.SettingProviderDetail(cli.id.toString())), this@AssistiveBallWindowController)

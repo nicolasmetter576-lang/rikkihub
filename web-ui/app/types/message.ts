@@ -8,7 +8,10 @@ export type MessageStopReason =
   | "step_limit"
   | "incomplete";
 
-export type CliHistoryStatus = "restored" | "partial" | "disabled" | "uncertain" | "compressed" | "stale" | "manual" | "action" | "unsent";
+export type CliHistoryStatus =
+  | "restored" | "partial" | "disabled"
+  | "lost" | "lost_partial" | "lost_restored"
+  | "uncertain" | "compressed" | "input_partial" | "stale" | "manual" | "action" | "unsent";
 
 /**
  * UI Message
@@ -36,6 +39,7 @@ export interface UIMessage {
   title?: string | null;
   isContextCheckpoint?: boolean;
   checkpointMeta?: ContextCheckpointMetadata | null;
+  literalInput?: boolean;
 }
 
 export type ContextCheckpointKind = "manual" | "auto" | "overflow_retry" | "clear";

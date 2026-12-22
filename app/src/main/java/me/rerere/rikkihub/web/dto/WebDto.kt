@@ -351,6 +351,7 @@ data class MessageDto(
     val hasCodexDetails: Boolean = false,
     val cliHistoryStatus: String? = null,
     val isSynthetic: Boolean = false,
+    val literalInput: Boolean = false,
 )
 
 @Serializable
@@ -529,6 +530,7 @@ fun Conversation.toDto(
         agyHistoryCopies = emptyMap(),
         agyQuestionByAnswer = emptyMap(),
         agyCarried = emptySet(),
+        agyCarriedByQuestion = emptyMap(),
         agyPartlyCarried = emptySet(),
         agyOmitted = emptySet(),
         agyPreviousSid = null,
@@ -536,12 +538,12 @@ fun Conversation.toDto(
         agyVariableChange = null,
         agyRestoreStamp = null,
         agyUnsettled = emptyList(),
+        agyForkFromSid = null,
         inheritedThoughtLevel = false,
         localBinding = null,
         historyLookup = false,
         lastPromptTokens = null,
         lastPromptModel = null,
-        lastProtection = null,
         injectedWorldInfo = emptyMap(),
     ),
     compression = compression,
@@ -619,5 +621,6 @@ fun UIMessage.toDto(): MessageDto {
         hasCodexDetails = codex != null,
         cliHistoryStatus = cliHistoryStatus,
         isSynthetic = isSynthetic,
+        literalInput = literalInput,
     )
 }

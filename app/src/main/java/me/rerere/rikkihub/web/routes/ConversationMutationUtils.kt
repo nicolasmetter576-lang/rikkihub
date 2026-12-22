@@ -33,7 +33,7 @@ internal data class NewChatDraft(
 }
 
 private val privateCliBindings = setOf(
-    "cliSession", "agyRevision", "agyRevisionProof", "agyRevisionPending", "agyRevisionActive", "agyPreviousSid", "agyFirstNode", "agyHistoryCopies", "agyQuestionByAnswer", "agyCarried", "agyPartlyCarried", "agyOmitted", "agyPendingTurn", "agyVariableChange", "agyRestoreStamp", "agyUnsettled",
+    "cliSession", "agyRevision", "agyRevisionProof", "agyRevisionPending", "agyRevisionActive", "agyPreviousSid", "agyFirstNode", "agyHistoryCopies", "agyQuestionByAnswer", "agyCarried", "agyCarriedByQuestion", "agyPartlyCarried", "agyOmitted", "agyPendingTurn", "agyVariableChange", "agyRestoreStamp", "agyUnsettled", "agyForkFromSid",
     "localBinding", "hostKey", "runtimeGeneration", "agyVersion",
 )
 

@@ -11,7 +11,7 @@ import java.security.MessageDigest
 
 /** Operates only on a verified, unpublished DB/WAL pair. No source WAL index is needed. */
 internal object AgyWal {
-    private const val LIMIT = 64L * 1024 * 1024
+    private const val LIMIT = 1024L * 1024 * 1024
     private const val HEADER = 32
     private const val FRAME = 24
 
@@ -19,6 +19,12 @@ internal object AgyWal {
         val wal = File(database.path + "-wal")
         val shm = File(database.path + "-shm")
         require(!Files.exists(shm.toPath(), LinkOption.NOFOLLOW_LINKS))
+        val hasWal = Files.exists(wal.toPath(), LinkOption.NOFOLLOW_LINKS)
+        if (!hasWal || wal.length() == 0L) {
+            verifyDatabase(database)
+            if (hasWal) Files.deleteIfExists(wal.toPath())
+            return
+        }
         val expected = committedDigest(database, wal)
         val mode = SQLiteDatabase.OPEN_READWRITE or SQLiteDatabase.NO_LOCALIZED_COLLATORS or
             SQLiteDatabase.ENABLE_WRITE_AHEAD_LOGGING
@@ -67,7 +73,8 @@ internal object AgyWal {
                 val checksum = Checksum(order)
                 checksum.add(header, 24)
                 checksum.verify(header, 24)
-                val offsets = LongArray((LIMIT / pageSize).toInt() + 1)
+                val maxPages = (LIMIT / pageSize).toInt()
+                var offsets = LongArray(basePages + 1)
                 val frame = ByteBuffer.allocate(FRAME)
                 var pages = basePages
                 var pending = 0
@@ -76,8 +83,11 @@ internal object AgyWal {
                     log.readFully(frame.array())
                     val number = frame.getInt(0)
                     val commit = frame.getInt(4)
-                    require(number in 1..offsets.lastIndex && commit in 0..offsets.lastIndex)
+                    require(number in 1..maxPages && commit in 0..maxPages)
                     require(frame.getLong(8) == header.getLong(16))
+                    if (number >= offsets.size) {
+                        offsets = offsets.copyOf(minOf(maxPages + 1, maxOf(number + 1, offsets.size * 2)))
+                    }
                     offsets[number] = log.filePointer
                     log.readFully(page.array())
                     checksum.add(frame, 8)
@@ -86,7 +96,10 @@ internal object AgyWal {
                     pending = maxOf(pending, number)
                     if (commit != 0) {
                         require(pending <= commit)
-                        if (commit < pages) offsets.fill(0L, commit + 1, pages + 1)
+                        if (commit < pages) {
+                            val to = minOf(pages + 1, offsets.size)
+                            if (commit + 1 < to) offsets.fill(0L, commit + 1, to)
+                        }
                         pages = commit
                         pending = 0
                     }
@@ -94,7 +107,7 @@ internal object AgyWal {
                 require(pending == 0)
                 val digest = MessageDigest.getInstance("SHA-256")
                 for (number in 1..pages) {
-                    val offset = offsets[number]
+                    val offset = if (number < offsets.size) offsets[number] else 0L
                     if (offset != 0L) {
                         log.seek(offset)
                         log.readFully(page.array())
@@ -111,13 +124,41 @@ internal object AgyWal {
         }
     }
 
-    private fun checkHeader(page: ByteBuffer, pages: Int) {
+    private fun verifyDatabase(database: File) {
+        require(database.length() in 512..LIMIT)
+        RandomAccessFile(database, "r").use { base ->
+            val header = ByteBuffer.allocate(100)
+            base.readFully(header.array())
+            val rawSize = header.getShort(16).toInt() and 0xffff
+            val pageSize = if (rawSize == 1) 65536 else rawSize
+            require(pageSize in 512..65536 && pageSize.countOneBits() == 1)
+            require(base.length() % pageSize == 0L)
+            checkHeader(header, (base.length() / pageSize).toInt(), pageSize, requireWal = false)
+        }
+    }
+
+    private fun checkHeader(
+        page: ByteBuffer,
+        pages: Int,
+        pageSize: Int = page.capacity(),
+        requireWal: Boolean = true,
+    ) {
         require(page.array().decodeToString(0, 16) == "SQLite format 3\u0000")
         val size = page.getShort(16).toInt() and 0xffff
-        require(page.capacity() == if (size == 1) 65536 else size)
-        require(page.get(18).toInt() == 2 && page.get(19).toInt() == 2)
+        require(pageSize == if (size == 1) 65536 else size)
+        val writeVersion = page.get(18).toInt()
+        val readVersion = page.get(19).toInt()
+        if (requireWal) {
+            require(writeVersion == 2 && readVersion == 2)
+        } else {
+            require((writeVersion == 1 && readVersion == 1) || (writeVersion == 2 && readVersion == 2))
+        }
         require(page.getInt(20) == 0x00402020)
-        require(page.getInt(24) == page.getInt(92) && page.getInt(28) == pages)
+        if (requireWal) {
+            require(page.getInt(24) == page.getInt(92) && page.getInt(28) == pages)
+        } else if (page.getInt(24) == page.getInt(92) && page.getInt(28) != 0) {
+            require(page.getInt(28) == pages)
+        }
     }
 
     // WAL checksum words wrap modulo 2^32. Only the input word order depends on the magic.

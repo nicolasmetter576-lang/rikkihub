@@ -66,6 +66,7 @@ internal object AgyEarlierHistory {
         question: Entry,
         conversationId: Uuid,
         changed: Map<Int, Entry>,
+        deleted: Set<Int> = emptySet(),
     ): ByteArray? {
         val saved = message.text(2) ?: return null
         val start = saved.indexOf(OPEN)
@@ -82,10 +83,14 @@ internal object AgyEarlierHistory {
         var result = block
         for ((index, item) in matches.withIndex().reversed()) {
             val number = item.groupValues[1].toIntOrNull() ?: continue
-            val entry = changed[number] ?: continue
-            if (entry.assistant != (item.groupValues[2] == "Assistant")) continue
             val from = item.range.last + 1
             val until = matches.getOrNull(index + 1)?.range?.first ?: block.length - CLOSE.length
+            if (number in deleted) {
+                result = result.removeRange(item.range.first, until)
+                continue
+            }
+            val entry = changed[number] ?: continue
+            if (entry.assistant != (item.groupValues[2] == "Assistant")) continue
             val body = block.substring(from, until)
             val cut = omission.find(body)
             if (cut != null) {
@@ -99,6 +104,13 @@ internal object AgyEarlierHistory {
                     result = result.removeRange(item.range.first, until)
                     continue
                 }
+            }
+            if (entry.before.isEmpty() && entry.after.isNotEmpty()) {
+                val trimmed = body.trimEnd('\n')
+                val suffix = body.substring(trimmed.length)
+                val next = if (trimmed.isEmpty()) "${entry.after}\n\n" else "$trimmed\n${entry.after}$suffix"
+                result = result.replaceRange(from, until, next)
+                continue
             }
             val at = body.lastIndexOf(entry.before)
             if (at < 0 || at > 0 && body[at - 1] != '\n') continue

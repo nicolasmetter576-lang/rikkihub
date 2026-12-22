@@ -56,7 +56,6 @@ import me.rerere.rikkihub.data.cli.str
 import me.rerere.rikkihub.data.db.dao.BoardStewardDAO
 import me.rerere.rikkihub.service.applyCliChoices
 import me.rerere.rikkihub.service.ContextRun
-import me.rerere.rikkihub.service.cliPromptOverCap
 import me.rerere.rikkihub.service.cliTextBlock
 import me.rerere.rikkihub.utils.JsonInstant
 import me.rerere.workspace.WorkspaceManager
@@ -245,7 +244,6 @@ class BoardAgyHost internal constructor(
         onPermission: () -> Unit = {},
         onUpdate: (JsonObject) -> Unit,
     ): Pair<AcpPromptResult, ModelSnapshot> {
-        check(cliPromptOverCap(target.agent, fullSystem(system, serverName, tools), blocks) == null) { limitError }
         return lease(target) { lease ->
             val session = lease.open(null, serverName, system, tools) { emptyList() }
             try {
@@ -353,8 +351,6 @@ class BoardAgyHost internal constructor(
 
     /** One lease of the board process. */
     inner class Lease internal constructor(private val current: Running, val target: Target) {
-        internal val compactThreshold get() = current.process.session.agent.compactThreshold()
-
         suspend fun keptSteward(conversationId: String, saved: SavedSession?): Session? {
             val kept = current.stewards[conversationId] ?: return null
             if (saved != null && kept.opened.sessionId == saved.acpSessionId &&
@@ -457,7 +453,6 @@ class BoardAgyHost internal constructor(
             // An idle, kept route must not leave a SupervisorJob attached to the completed prompt.
             val work = currentCoroutineContext()[WorkRun]
             val wire = if (directCommand != null) blocks else CliInput.neutralizeAgyContext(blocks)
-            check(cliPromptOverCap(target.agent, channel.systemAppend.orEmpty(), wire) == null) { limitError }
             route.context = route.context.copy(
                 guardContext = route.context.guardContext?.copy(readablePaths = readable + work?.documentPaths.orEmpty()),
                 owner = currentCoroutineContext()[Job],

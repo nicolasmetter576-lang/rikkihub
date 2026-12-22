@@ -148,10 +148,10 @@ class AcpSessionReplayTest {
     @Test fun resumeOfAnUnknownSessionFallsBackToANewOne() = runBlocking {
         withTimeout(TIMEOUT) {
             val frames = fixture("agy-resume")
-            // init, auth, resume(known) ok, resume(unknown) error … then the new session we expect.
-            val upToUnknownResume = frames.take(8)
+            // The fallback load returns an empty session before a new one is created.
+            val missingId = "00000000-0000-0000-0000-000000000001"
             val agent = FixtureAgent(
-                upToUnknownResume + listOf(
+                frames + listOf(
                     "send" to request(90, "session/new"),
                     "recv" to buildJsonObject {
                         put("jsonrpc", "2.0")
@@ -169,10 +169,10 @@ class AcpSessionReplayTest {
             )
             assertEquals(
                 AcpOpenResult.Created("fresh", previousLost = true),
-                session.open("00000000-0000-0000-0000-000000000000", "/workspace", null).result,
+                session.open(missingId, "/workspace", null).result,
             )
             assertEquals("fresh", session.channel("fresh")?.sessionId)
-            assertEquals("an unknown id gets no channel", null, session.channel("00000000-0000-0000-0000-000000000000"))
+            assertEquals("an unknown id gets no channel", null, session.channel(missingId))
             agent.assertClean()
         }
     }

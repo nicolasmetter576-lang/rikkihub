@@ -270,7 +270,7 @@ internal fun ChatInput(
     onUndoPolish: () -> Unit = {},
     onPolishTextChanged: (String) -> Unit = {},
     onOpenPolishSettings: () -> Unit = {},
-    // CLI chats supply their own model capsule and omit prompt polishing.
+    // CLI chats supply their own model capsule.
     cliCapsule: (@Composable () -> Unit)? = null,
     assistiveConversationId: Uuid? = null,
     codexDialog: CodexDialog? = null,
@@ -483,7 +483,7 @@ internal fun ChatInput(
             )
         },
         actions = {
-            if (cliCapsule == null && (settings.promptPolish.enabled || polishing)) PolishButton(
+            if (settings.promptPolish.enabled || polishing) PolishButton(
                 modifier = Modifier.weight(1f, fill = false),
                 state = polishState,
                 enabled = !state.textContent.text.isBlank() && !voiceState.isActive && !asrState.isRecording,

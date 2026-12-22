@@ -563,7 +563,7 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null, ch
                         },
                     ) {
                         ChatPageContent(
-                            onStartVoiceMode = startVoiceMode.takeIf { conversation.cliSession == null },
+                            onStartVoiceMode = startVoiceMode,
                             inputState = inputState,
                             loadingJob = loadingJob,
                             replyMessageId = replyMessageId,
@@ -713,7 +713,7 @@ private fun ChatPageContent(
     val isAgy = conversation.cliSession?.agentId == CliAgent.AGY
     val activeShowContextControls = if (stewardViewActive) {
         stewardBackend !is CompanionEngine.StewardBackend.Unavailable
-    } else conversation.cliSession == null || isAgy
+    } else true
     val activeContextConversation = if (stewardViewActive) {
         remember(conversation.id, conversation.assistantId, conversation.compression, stewardHistory) {
             Conversation(
@@ -844,7 +844,7 @@ private fun ChatPageContent(
     }
     var showClearContextConfirm by remember(conversation.id, stewardViewActive) { mutableStateOf(false) }
     var pendingStaleEdit by remember(inputState) { mutableStateOf<Triple<Uuid, List<UIMessagePart>, List<Uuid>>?>(null) }
-    var pendingStaleSelection by remember(conversation.draftOwner, conversation.cliSession?.acpSessionId, inputState) {
+    var pendingStaleSelection by remember(conversation.draftOwner, inputState) {
         mutableStateOf<Triple<MessageNode, MessageNode, List<Uuid>>?>(null)
     }
     var pendingStaleDelete by remember { mutableStateOf<Triple<UIMessage, MessageNode, List<Uuid>>?>(null) }
@@ -1095,8 +1095,12 @@ private fun ChatPageContent(
     } else null
     val searchModel = defaultSearchModel?.let { codexDialog?.modelFor(it) ?: it }
     val effectiveSearch = codexDialog?.search?.let { it == "local" } ?: enableWebSearch
-    val canToggleSearch = !stewardViewActive && conversation.cliSession == null
-    val searchMode = if (canToggleSearch) currentSearchMode(effectiveSearch, searchModel) else SearchMode.OFF
+    val canToggleSearch = !stewardViewActive
+    val searchMode = when {
+        !canToggleSearch -> SearchMode.OFF
+        conversation.cliSession != null -> if (enableWebSearch) SearchMode.LOCAL else SearchMode.OFF
+        else -> currentSearchMode(effectiveSearch, searchModel)
+    }
     val onUpdateSearchMode: (SearchMode) -> Unit = update@{ mode ->
         if (mode != SearchMode.OFF) lastSearchMode = mode.name
         if (codexSessions != null) {
@@ -1509,7 +1513,7 @@ private fun ChatPageContent(
             }
         }
     }
-    val handleUpdateMessage = remember(vm, board, conversation.draftOwner, conversation.cliSession?.acpSessionId, inputState) {
+    val handleUpdateMessage = remember(vm, board, conversation.draftOwner, inputState) {
         { original: MessageNode, updated: MessageNode ->
             if (board.canLeaveEditor()) vm.updateMessageNode(original, updated) { checkpoints ->
                 pendingStaleSelection = Triple(original, updated, checkpoints)
@@ -1602,7 +1606,7 @@ private fun ChatPageContent(
                 onUpdateSearchMode(nextSearchModeOnToggle(
                     current = searchMode,
                     lastMode = SearchMode.entries.find { it.name == lastSearchMode },
-                    builtInSupported = supportsBuiltInSearch(searchModel?.findProvider(setting.providers)),
+                    builtInSupported = conversation.cliSession == null && supportsBuiltInSearch(searchModel?.findProvider(setting.providers)),
                 ))
             } else navController.navigate(Screen.SettingSearch)
         },
@@ -1980,7 +1984,7 @@ private fun ChatPageContent(
                             }
                         }
                         if (inputState === draft.main) WithdrawnDrafts(draft) { vm.drafts.save(conversation, draft) }
-                        if (!cliEnabled) TavernScriptControls(assistant, conversation, inputState)
+                        TavernScriptControls(assistant, conversation, inputState)
                         ChatInput(
                             currentCliEffort = effort,
                             pureText = pureText,
@@ -1993,7 +1997,7 @@ private fun ChatPageContent(
                             materialRecipient = materialRecipient?.title,
                             materialBusy = routing,
                             placeholderText = cacheWarmPlaceholder,
-                            onStartVoiceMode = onStartVoiceMode.takeIf { !cliEnabled },
+                            onStartVoiceMode = onStartVoiceMode,
                             voiceState = voiceState,
                             onStopVoiceMode = vm.voiceSession::stop,
                             polishState = polishState,
@@ -2479,7 +2483,7 @@ private fun ChatPageContent(
                 vm = vm,
                 attachmentPickerActions = attachmentPickerActions,
                 onUpdateAssistant = onUpdateAssistant,
-                onStartVoiceMode = onStartVoiceMode.takeIf { !cliEnabled && !stewardViewActive },
+                onStartVoiceMode = onStartVoiceMode.takeIf { !stewardViewActive },
                 onOpenCompressDialog = { openCompress() },
                 onOpenContextBreakdown = {
                     inspectorRole = activeRole
@@ -3055,7 +3059,7 @@ private fun ChatFilesPickerSheet(
     onOpenContextRecords: (() -> Unit)? = null,
     onClearContext: (() -> Unit)? = null,
     canClearContext: Boolean = false,
-    showContextControls: Boolean = conversation.cliSession == null,
+    showContextControls: Boolean = true,
     contextConversation: Conversation = conversation,
     meter: ContextMeter,
     isStewardView: Boolean = false,
@@ -3132,7 +3136,6 @@ private fun ChatFilesPickerSheet(
             onSketch = attachmentPickerActions.onSketch,
             onStartVoiceMode = if (
                 onStartVoiceMode != null &&
-                conversation.cliSession == null &&
                 setting.getSelectedASRProvider()?.supportsServerVadVoiceMode == true &&
                 voiceState.phase == VoicePhase.Off
             ) {
