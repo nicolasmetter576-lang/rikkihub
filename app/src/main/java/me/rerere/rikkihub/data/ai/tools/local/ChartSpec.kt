@@ -133,7 +133,6 @@ private fun requireChartInputBudget(element: JsonElement) {
     visit(element, 0)
 }
 
-private fun JsonObject.only(vararg keys: String) { require(this.keys.all { it in keys }) }
 private fun JsonObject.text(key: String, limit: Int): String? {
     val value = this[key] ?: return null
     require(value is JsonPrimitive && value.isString && value.content.length <= limit)
@@ -152,7 +151,6 @@ private fun chartNumber(value: JsonElement): Double {
 private fun parseAxis(element: JsonElement?, category: Boolean, bar: Boolean): ChartAxis {
     if (element == null) return ChartAxis()
     require(element is JsonObject)
-    element.only("title", "data", "min", "max", "scale", "format")
     val scale = when (element.text("scale", 6)) {
         null, "linear" -> ChartScaleType.Linear
         "log" -> ChartScaleType.Log
@@ -178,7 +176,6 @@ private fun parseAxis(element: JsonElement?, category: Boolean, bar: Boolean): C
 
 private fun parseChart(element: JsonElement): ChartSpec {
     require(element is JsonObject)
-    element.only("style", "title", "x_axis", "y_axis", "series")
     val style = when (element.text("style", 7)) {
         "line" -> ChartStyle.Line
         "bar" -> ChartStyle.Bar
@@ -193,7 +190,7 @@ private fun parseChart(element: JsonElement): ChartSpec {
     var total = 0
     val series = items.map { item ->
         require(item is JsonObject)
-        item.only("name", "color", if (scatter) "points" else "values")
+        require((if (scatter) "values" else "points") !in item)
         val color = item.text("color", 7)
         require(color == null || chartColor.matches(color))
         val data = item[if (scatter) "points" else "values"]
@@ -202,7 +199,6 @@ private fun parseChart(element: JsonElement): ChartSpec {
         require(total <= CHART_MAX_TOTAL_POINTS)
         if (scatter) ChartSeries(item.text("name", 128), color, points = data.map { point ->
             require(point is JsonObject)
-            point.only("x", "y")
             ChartPoint(chartNumber(requireNotNull(point["x"])), chartNumber(requireNotNull(point["y"])))
         }) else ChartSeries(item.text("name", 128), color, values = data.map(::chartNumber))
     }

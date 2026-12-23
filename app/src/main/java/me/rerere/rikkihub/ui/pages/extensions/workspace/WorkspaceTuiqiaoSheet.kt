@@ -4,7 +4,6 @@ import me.rerere.rikkihub.ui.components.ai.ModelSelector
 import me.rerere.rikkihub.ui.components.ai.LongTextActions
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ModelType
-import me.rerere.ai.provider.ProviderSetting
 import me.rerere.rikkihub.data.datastore.getCurrentChatModel
 import me.rerere.rikkihub.data.datastore.chatEffort
 import me.rerere.rikkihub.ui.context.LocalSettings
@@ -57,7 +56,6 @@ import me.rerere.hugeicons.stroke.ArrowDown01
 import me.rerere.hugeicons.stroke.ArrowUp01
 import me.rerere.hugeicons.stroke.Settings03
 import me.rerere.rikkihub.R
-import me.rerere.rikkihub.data.ai.tuiqiao.Tuiqiao
 import me.rerere.rikkihub.data.ai.tuiqiao.TuiqiaoCandidate
 import me.rerere.rikkihub.data.ai.tuiqiao.TuiqiaoConfig
 import me.rerere.rikkihub.data.ai.tuiqiao.TuiqiaoException
@@ -82,10 +80,8 @@ private val TuiqiaoExplanation.labelRes: Int
 @Composable
 internal fun tuiqiaoErrorText(reason: TuiqiaoException.Reason?, message: String?): String = when (reason) {
     TuiqiaoException.Reason.EMPTY_SELECTION -> stringResource(R.string.tuiqiao_error_empty)
-    TuiqiaoException.Reason.SELECTION_TOO_LONG -> stringResource(R.string.tuiqiao_error_too_long, Tuiqiao.MAX_SELECTION_CHARS)
     TuiqiaoException.Reason.NO_MODEL -> stringResource(R.string.tuiqiao_error_no_model)
     TuiqiaoException.Reason.NO_CANDIDATES -> stringResource(R.string.tuiqiao_error_no_candidates)
-    TuiqiaoException.Reason.MARKUP_BROKEN -> stringResource(R.string.tuiqiao_error_markup)
     null -> message.orEmpty()
 }
 
@@ -101,7 +97,6 @@ internal fun WorkspaceTuiqiaoSheet(
     entry: WorkspaceTuiqiaoEntry,
     onSelectModel: (Model, String?) -> Unit,
     onResume: () -> Unit,
-    onRetryWithCli: (String, Model) -> Unit,
     status: WorkspaceTuiqiaoStatus,
     slotStatus: Map<String, WorkspaceTuiqiaoStatus>,
     items: List<WorkspaceTuiqiaoItem>,
@@ -124,11 +119,6 @@ internal fun WorkspaceTuiqiaoSheet(
         config.defaultModelId != null -> config.defaultCliEffort
         else -> settings.chatEffort()
     }
-    val cli = settings.providers.filterIsInstance<ProviderSetting.AntigravityCli>().firstOrNull()
-    val available = cli?.models.orEmpty().filter { cli?.unavailableReason(it.modelId, null) == null }
-    val fallback = available.find { it.id == id }
-        ?: available.find { model -> entry.prepared.slots.any { it.role?.modelId == model.id } }
-        ?: available.firstOrNull()
     var showSettings by rememberSaveable { mutableStateOf(false) }
     var originalExpanded by remember(session) { mutableStateOf(false) }
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
@@ -220,9 +210,6 @@ internal fun WorkspaceTuiqiaoSheet(
                                 onRetrySlot(slot.key)
                             }
                         }
-                        if (slotState.reason == TuiqiaoException.Reason.SELECTION_TOO_LONG && fallback != null) {
-                            CliChoiceChip(stringResource(R.string.agy_role_retry), false, { onRetryWithCli(slot.key, fallback) })
-                        }
                     }
                 }
             }
@@ -290,6 +277,10 @@ private fun TuiqiaoCandidateCard(
     ) {
         Column(Modifier.padding(start = 12.dp, top = 10.dp, end = 4.dp, bottom = 6.dp)) {
             WorkspaceDraftText(candidate.text, modifier = Modifier.padding(end = 8.dp))
+            if (candidate.markupChanged) {
+                Text(stringResource(R.string.tuiqiao_markup_changed), style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(top = 4.dp, end = 8.dp).testTag("tuiqiao-markup-changed"))
+            }
             Row(Modifier.fillMaxWidth().heightIn(min = 32.dp), horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically) {
                 if (roleName != null) {

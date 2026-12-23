@@ -155,19 +155,20 @@ class ScreenshotVisionParserTest {
     }
 
     @Test
-    fun `empty response, refusal, broken protocol, and content filter return ProtocolError without leaking raw text`() {
+    fun `only replies without a usable translation return ProtocolError`() {
         val blank = ScreenshotVisionParser.parseFinal("   ", finishReason = "stop")
         assertEquals(ScreenshotVisionParsed.ProtocolError(3), blank)
 
-        val refusalText = "I'm sorry, I cannot assist with reading PRIVATE_SECRET_123."
-        val refusal = ScreenshotVisionParser.parseFinal(refusalText, finishReason = "stop")
-        assertEquals(ScreenshotVisionParsed.ProtocolError(refusalText.length), refusal)
-        assertFalse(refusal.toString().contains("PRIVATE_SECRET_123"))
-
-        val zhRefusal = "抱歉，我无法查看这张图片内容。"
+        listOf("I'm sorry, I can't help you with that.", "抱歉，我无法查看这张图片内容。", "[菜单] 设置").forEach { text ->
+            assertEquals(
+                ScreenshotVisionParsed.Complete(sourceText = "", translatedText = text),
+                ScreenshotVisionParser.parseFinal(text, finishReason = "stop"),
+            )
+        }
+        val array = """[{"text":"a"}]"""
         assertEquals(
-            ScreenshotVisionParsed.ProtocolError(zhRefusal.length),
-            ScreenshotVisionParser.parseFinal(zhRefusal, finishReason = "stop"),
+            ScreenshotVisionParsed.ProtocolError(array.length),
+            ScreenshotVisionParser.parseFinal(array, finishReason = "stop"),
         )
 
         val brokenJson = "{\"empty\":false,\"source\":\"SECRET_PAYLOAD"
@@ -175,10 +176,27 @@ class ScreenshotVisionParserTest {
         assertEquals(ScreenshotVisionParsed.ProtocolError(brokenJson.length), brokenJsonParsed)
         assertFalse(brokenJsonParsed.toString().contains("SECRET_PAYLOAD"))
 
-        val unclosedTagStop = "<source>SECRET_A</source><translation>SECRET_B"
-        val unclosedTagParsed = ScreenshotVisionParser.parseFinal(unclosedTagStop, finishReason = "stop")
-        assertEquals(ScreenshotVisionParsed.ProtocolError(unclosedTagStop.length), unclosedTagParsed)
-        assertFalse(unclosedTagParsed.toString().contains("SECRET_A"))
+        assertEquals(
+            ScreenshotVisionParsed.Truncated("Hello", "你好"),
+            ScreenshotVisionParser.parseFinal("<source>Hello</source><translation>你好", finishReason = "stop"),
+        )
+        assertEquals(
+            ScreenshotVisionParsed.Truncated("Hello", "你好"),
+            ScreenshotVisionParser.parseFinal("""{"empty":false,"source":"Hello","translation":"你好""", finishReason = "stop"),
+        )
+        assertEquals(
+            ScreenshotVisionParsed.Truncated("Hello", "你好"),
+            ScreenshotVisionParser.parseFinal("{\"empty\":false,\"source\":\"Hello\",\"translation\":\"你好\"", finishReason = "stop"),
+        )
+        assertEquals(
+            ScreenshotVisionParsed.Complete("Hello", "你好"),
+            ScreenshotVisionParser.parseFinal("""{"empty":"no","source":"Hello","translation":"你好"} Done.""", finishReason = "stop"),
+        )
+        val sourceOnly = "<source>Hello</source>"
+        assertEquals(
+            ScreenshotVisionParsed.ProtocolError(sourceOnly.length),
+            ScreenshotVisionParser.parseFinal(sourceOnly, finishReason = "stop"),
+        )
 
         val unknownJson = "{\"error\":\"bad request\"}"
         assertEquals(
@@ -324,11 +342,19 @@ class ScreenshotVisionParserTest {
         assertEquals(ScreenshotVisionOutcome.EmptyScreen, emptyOutcome)
         assertTrue(recorded.isEmpty())
 
-        // Truncated throws ScreenshotVisionTruncatedException and skips history
+        // A partial translation is shown as incomplete and skips history
+        val partial = runnerFor(
+            ScreenshotVisionStreamEvent.Completed(ScreenshotVisionParsed.Truncated("Hello", "你"), visionModelId)
+        ).translateScreenshotImage(imageDataUri = "data:image/jpeg;base64,AA==", onStreamUpdate = {})
+        assertEquals("你", (partial as ScreenshotVisionOutcome.Translated).translatedText)
+        assertTrue(partial.incomplete)
+        assertTrue(recorded.isEmpty())
+
+        // Truncated without any translation throws ScreenshotVisionTruncatedException and skips history
         val truncatedErr = runCatching {
             runnerFor(
                 ScreenshotVisionStreamEvent.Completed(
-                    ScreenshotVisionParsed.Truncated("Hello", "你"),
+                    ScreenshotVisionParsed.Truncated("Hello", ""),
                     visionModelId,
                 )
             ).translateScreenshotImage(

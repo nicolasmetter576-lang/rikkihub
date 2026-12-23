@@ -132,14 +132,13 @@ class AntigravityCliLongTextRoutesTest {
         val request = ZaizaoHttpRequest(source = text, start = 0, end = text.length, type = "MODIFY", requirement = "简洁",
             avoid = listOf(text), modelId = localId)
         assertEquals(text, prepareZaizaoRequest(settings, request).original)
-        assertThrows(BadRequestException::class.java) { prepareZaizaoRequest(settings, request.copy(modelId = remoteId)) }
+        assertEquals(text, prepareZaizaoRequest(settings, request.copy(modelId = remoteId)).original)
         val body = TuiqiaoHttpRequest(source = text, start = 0, end = text.length, modelId = localId, cliEffort = "high")
         assertEquals("high", prepareTuiqiaoRequest(settings, body).cliEffort)
-        assertThrows(BadRequestException::class.java) { prepareTuiqiaoRequest(settings, body.copy(modelId = remoteId)) }
+        assertEquals(text, prepareTuiqiaoRequest(settings, body.copy(modelId = remoteId)).original)
         assertEquals(text, validateTranslatorText(text, settings.isCli(resolveTranslatorRequestModel(settings, localId))))
         assertThrows(BadRequestException::class.java) { validateTranslatorText(text) }
-        assertEquals(text, parsePromptPolishRequest(PromptPolishHttpRequest(text), true).first)
-        assertThrows(BadRequestException::class.java) { parsePromptPolishRequest(PromptPolishHttpRequest(text)) }
+        assertEquals(text, parsePromptPolishRequest(PromptPolishHttpRequest(text)).first)
         assertEquals(remote.id, settings.translateModeId)
     }
 

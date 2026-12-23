@@ -54,7 +54,6 @@ export class TuiqiaoEntry {
   /** Set once the original is known; the cache key. */
   original: string | null = null;
   private readonly tasks = new Set<string>();
-  private readonly overrides = new Map<string, Pick<TuiqiaoRequest, "slotModelId" | "slotCliEffort">>();
 
   discard() {
     this.abort();
@@ -111,13 +110,6 @@ export class TuiqiaoEntry {
   run(body: TuiqiaoRequest, onlySlot?: string) {
     if (onlySlot) {
       if (this.state.slotStatus[onlySlot]?.kind === "loading") return;
-      if (body.slotModelId) {
-        this.overrides.set(onlySlot, { slotModelId: body.slotModelId, slotCliEffort: body.slotCliEffort });
-      } else if (body.resumeFromTaskId) {
-        body = { ...body, ...this.overrides.get(onlySlot) };
-      } else {
-        this.overrides.delete(onlySlot);
-      }
       this.update({
         overall: { kind: "done" },
         progress: body.resumeFromTaskId ? this.state.progress : Object.fromEntries(Object.entries(this.state.progress ?? {}).filter(([, p]) => p.slot !== onlySlot)),
@@ -155,7 +147,9 @@ export class TuiqiaoEntry {
             }
             break;
           case "candidate":
-            this.update({ items: [...this.state.items, { slot: event.slot, candidate: { text: event.text, tone: event.tone, why: event.why } }] });
+            this.update({ items: [...this.state.items, { slot: event.slot, candidate: {
+              text: event.text, tone: event.tone, why: event.why, markupChanged: event.markupChanged,
+            } }] });
             break;
           case "slot_error":
             this.update({ slotStatus: { ...this.state.slotStatus, [event.slot]: { kind: "error", code: event.code, message: event.message } } });

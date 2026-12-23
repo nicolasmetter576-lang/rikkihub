@@ -22,6 +22,7 @@ import kotlinx.serialization.Serializable
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ModelType
 import me.rerere.rikkihub.data.ai.TranslationHandler
+import me.rerere.rikkihub.data.ai.prompts.MARKDOWN_TRANSLATION_RULE
 import me.rerere.rikkihub.data.ai.translationModel
 import me.rerere.rikkihub.data.ai.tuiqiao.Tuiqiao
 import me.rerere.rikkihub.data.ai.tuiqiao.TuiqiaoFormat
@@ -340,7 +341,9 @@ private suspend fun ServerSSESession.serveTranslatorStream(
     longTextStream(cli, request.taskId, request.resumeFromTaskId, signature, request.sourceVersion) { task, write ->
         runTranslatorStreamCollect(
             textFlow = translationHandler.translateText(
-                settings = settings,
+                settings = if (editorFormat == TuiqiaoFormat.MARKDOWN) {
+                    settings.copy(translatePrompt = MARKDOWN_TRANSLATION_RULE + settings.translatePrompt)
+                } else settings,
                 sourceText = sourceText,
                 targetLanguage = targetLocale,
                 sensitiveContent = editorFormat != null && !cli,

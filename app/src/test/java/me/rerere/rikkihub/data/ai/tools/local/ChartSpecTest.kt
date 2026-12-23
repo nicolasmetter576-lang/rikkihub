@@ -42,19 +42,24 @@ class ChartSpecTest {
         assertEquals(ChartScaleType.Log, spec.yAxis.scale)
     }
 
-    @Test fun `root shape missing wrong literal types nulls and unknown fields fail`() {
+    @Test fun `root shape missing wrong literal types and nulls fail`() {
         invalid("[]", "null", "{}", """{"style":"LINE","series":[{"values":[1]}]}""",
             line(",\"title\":null"), line(",\"title\":123"), line(",\"x_axis\":[]"),
-            line(",\"y_axis\":null"), line(",\"extra\":true"),
+            line(",\"y_axis\":null"),
             """{"style":true,"series":[{"values":[1]}]}""", """{"style":"line","series":{}}""")
     }
 
-    @Test fun `all or nothing rejects a bad series value point and unknown nested field`() {
+    @Test fun `all or nothing rejects a bad series value or point`() {
         invalid("""{"style":"line","series":[{"values":[1]},{"values":["2"]}]}""",
-            line(values = "[1,\"bad\",2]"), scatter(points = "[{\"x\":1,\"y\":2},{\"x\":3}]"),
+            line(values = "[1,\"bad\",2]"), scatter(points = "[{\"x\":1,\"y\":2},{\"x\":3}]"))
+    }
+
+    @Test fun `unknown fields are ignored`() {
+        listOf(line(",\"extra\":true"), line(",\"y_axis\":{\"unknown\":0}"),
             scatter(points = "[{\"x\":1,\"y\":2,\"z\":3}]"),
-            """{"style":"line","series":[{"values":[1],"unknown":0}]}""",
-            line(",\"y_axis\":{\"unknown\":0}"))
+            """{"style":"line","series":[{"values":[1],"unknown":0}]}""").forEach {
+            assertNotNull(it, ChartSpec.fromJson(Json.parseToJsonElement(it)))
+        }
     }
 
     @Test fun `styles forbid the other data shape even when empty`() {

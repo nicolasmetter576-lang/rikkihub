@@ -1159,7 +1159,6 @@ private fun ChatPageContent(
     val polishErrorMessages = mapOf(
         PromptPolishException.Reason.NO_MODEL to stringResource(R.string.chat_input_polish_error_no_model),
         PromptPolishException.Reason.EMPTY_RESULT to stringResource(R.string.chat_input_polish_error_empty),
-        PromptPolishException.Reason.INPUT_TOO_LONG to stringResource(R.string.chat_input_polish_error_too_long),
     )
     val polishFailed = stringResource(R.string.chat_input_polish_failed)
     LaunchedEffect(vm) {

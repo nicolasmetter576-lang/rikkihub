@@ -1425,7 +1425,6 @@
   <string name="agy_checkpoint">저장된 지점부터 계속 (%1$d/%2$d)</string>
   <string name="agy_segment_failed">%1$d번째 구간 실패: %2$s</string>
   <string name="agy_expand">%1$s · 눌러서 열기</string>
-  <string name="agy_role_retry">이번에만 이 역할에 CLI 모델 사용</string>
   <string name="agy_offline_translate">오프라인으로 인식 후 현재 모델로 번역</string>
   <string name="agy_vision_change">이미지 모델 변경</string>
   <string name="more_options">추가 옵션</string>
@@ -1925,6 +1924,7 @@
   <string name="screenshot_translate_busy">화면 캡처가 이미 진행 중입니다</string>
   <string name="screenshot_translate_vision_unsupported">현재 모델은 이미지 입력을 지원하지 않습니다. 설정 › 번역에서 비전 모델을 선택하거나 오프라인 OCR로 전환하세요.</string>
   <string name="screenshot_translate_vision_truncated">모델 출력이 잘렸습니다. 다시 시도하거나 오프라인 OCR로 전환하세요.</string>
+  <string name="screenshot_translate_vision_incomplete">번역이 불완전할 수 있습니다. 다시 시도해 보세요.</string>
   <string name="screenshot_translate_vision_protocol_error">모델 응답을 해석하지 못했습니다. 다시 시도하거나 다른 비전 모델을 선택하세요.</string>
   <string name="screenshot_translate_offline_missing_hint">오프라인 OCR 모델이 아직 없습니다. 약 22 MB 모델을 다운로드하거나 비전 모델로 전환하세요.</string>
   <string name="screenshot_translate_go_download">다운로드</string>
@@ -2762,6 +2762,7 @@
   <string name="qubagu_import_skip">건너뛰기</string>
   <string name="qubagu_import_done">규칙 묶음 %1$d개, 규칙 %2$d개를 가져왔습니다</string>
   <string name="qubagu_import_invalid_title">다음 규칙은 정규식이 잘못되어 꺼 두었습니다</string>
+  <string name="qubagu_import_skipped_title">다음 규칙은 형식에 맞지 않아 건너뛰었습니다</string>
   <string name="qubagu_import_error_not_json">JSON 파일이 아닙니다. %1$s</string>
   <string name="qubagu_import_error_wrong_type">상투어 제거 규칙 파일이 아닙니다. %1$s</string>
   <string name="qubagu_import_error_newer">규칙 파일 형식 버전 %1$s은(는) 이 앱이 지원하는 것보다 새롭습니다. 먼저 앱을 업데이트하세요.</string>
@@ -4094,7 +4095,7 @@
     <string name="workspace_translate_other">다른 언어</string>
     <string name="workspace_translate_search">언어 또는 태그 검색 (예: pt-BR)</string>
     <string name="workspace_translate_no_language">일치하는 언어가 없습니다. 언어 이름 또는 BCP 47 태그를 확인하세요.</string>
-    <string name="workspace_translate_markup">번역문에서 마크다운 서식이나 링크가 변경되었습니다. 복사하거나 다시 번역하세요.</string>
+    <string name="workspace_translate_markup">번역문에서 마크다운 서식이나 링크가 변경되었습니다. 바꾸기 전에 확인하세요.</string>
     <string name="workspace_translate_failed">번역이 완료되지 않았습니다. 다시 시도하거나 다른 모델을 선택하세요.</string>
     <string name="workspace_translate_apply_failed">번역문을 적용할 수 없습니다. 파일을 확인한 후 다시 시도하세요.</string>
     <string name="workspace_editor_unknown_baseline">복원된 초안에는 검증된 원본 파일 버전이 없습니다. 읽기 전용이며 안전하게 저장할 수 없습니다. 초안을 보관한 뒤 명시적으로 버리고 파일을 다시 불러오세요.</string>
@@ -4333,10 +4334,9 @@
     <string name="tuiqiao_pick_hint">탭하여 복사 · 길게 눌러 원문 바꾸기</string>
     <string name="tuiqiao_source_changed">원문이 바뀌어 바꾸지 않았습니다</string>
     <string name="tuiqiao_error_empty">선택한 내용이 없습니다</string>
-    <string name="tuiqiao_error_too_long">선택 범위가 너무 깁니다(최대 %1$d자)</string>
     <string name="tuiqiao_error_no_model">현재 어시스턴트에 사용할 수 있는 채팅 모델이 없습니다</string>
     <string name="tuiqiao_error_no_candidates">모델이 쓸 만한 후보를 내지 않았습니다</string>
-    <string name="tuiqiao_error_markup">모든 후보가 서식을 깨뜨렸습니다. 다시 시도하거나 소스 모드에서 수정하세요</string>
+    <string name="tuiqiao_markup_changed">서식이 원문과 다릅니다</string>
     <string name="setting_model_page_prompt_tuiqiao">퇴고 · %1$s</string>
     <string name="setting_model_page_tuiqiao_prompt_vars">변수: {count} 후보 수, {explanation} 설명 규칙. 문서 맥락과 출력 형식은 자동으로 붙습니다.</string>
     <string name="tuiqiao_settings_all">전체 퇴고 설정</string>
@@ -4378,7 +4378,6 @@
     <string name="chat_input_polish_failed">다듬기 실패</string>
     <string name="chat_input_polish_error_no_model">다듬기에 쓸 모델이 없습니다. 설정 → 프롬프트 다듬기에서 선택하세요</string>
     <string name="chat_input_polish_error_empty">모델이 내용을 반환하지 않았습니다</string>
-    <string name="chat_input_polish_error_too_long">입력이 너무 길어 다듬을 수 없습니다</string>
     <string name="chat_page_search_off">끔</string>
     <string name="prompt_polish_title">프롬프트 다듬기</string>
     <string name="prompt_polish_enabled">프롬프트 다듬기 사용</string>
@@ -5369,10 +5368,8 @@
     <string name="zaizao_status_planning">구상 중…</string>
     <string name="zaizao_status_writing">생성 중…</string>
     <string name="zaizao_status_stopped">중지됨</string>
-    <string name="zaizao_error_too_long">선택 영역이 너무 깁니다 (최대 %1$d자)</string>
     <string name="zaizao_error_empty_requirement">먼저 요구를 적어 주세요</string>
     <string name="zaizao_error_requirement_too_long">요구가 너무 깁니다 (최대 %1$d자)</string>
-    <string name="zaizao_error_too_many_rounds">이미 %1$d번 고쳤습니다. 바꾼 뒤 다시 선택해 재창작하세요</string>
     <string name="zaizao_error_no_model">쓸 수 있는 모델이 없습니다. 재창작 설정에서 지정하거나 현재 어시스턴트에 채팅 모델을 설정하세요</string>
     <string name="zaizao_error_empty_result">모델이 결과를 내지 않았습니다</string>
     <string name="workspace_editor_find">찾기</string>

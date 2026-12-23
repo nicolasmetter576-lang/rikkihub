@@ -1425,7 +1425,6 @@
   <string name="agy_checkpoint">保存済みの続きから再開（%1$d/%2$d）</string>
   <string name="agy_segment_failed">第 %1$d 区間で失敗：%2$s</string>
   <string name="agy_expand">%1$s · タップで開く</string>
-  <string name="agy_role_retry">今回だけこの役割を CLI で実行</string>
   <string name="agy_offline_translate">オフライン認識し現在のモデルで翻訳</string>
   <string name="agy_vision_change">画像モデルを変更</string>
   <string name="more_options">その他のオプション</string>
@@ -1925,6 +1924,7 @@
   <string name="screenshot_translate_busy">画面取得を実行中です</string>
   <string name="screenshot_translate_vision_unsupported">現在のモデルは画像入力に対応していません。設定 › 翻訳で画像認識モデルを選ぶかオフライン認識に切り替えてください。</string>
   <string name="screenshot_translate_vision_truncated">モデルの出力が途中で切れました。再試行するかオフライン認識に切り替えてください。</string>
+  <string name="screenshot_translate_vision_incomplete">訳文が途中で切れている可能性があります。再試行できます。</string>
   <string name="screenshot_translate_vision_protocol_error">モデルの応答を解析できませんでした。再試行するか別の画像認識モデルを選んでください。</string>
   <string name="screenshot_translate_offline_missing_hint">オフライン認識モデルが未取得です。約 22 MB のモデルをダウンロードするか画像認識モデルに切り替えてください。</string>
   <string name="screenshot_translate_go_download">ダウンロード</string>
@@ -2762,6 +2762,7 @@
   <string name="qubagu_import_skip">スキップ</string>
   <string name="qubagu_import_done">ルールパック %1$d 個、ルール %2$d 件を読み込みました</string>
   <string name="qubagu_import_invalid_title">次のルールは正規表現に誤りがあるため、オフにしました</string>
+  <string name="qubagu_import_skipped_title">次のルールは形式に合わないため、スキップしました</string>
   <string name="qubagu_import_error_not_json">JSON ファイルではありません。%1$s</string>
   <string name="qubagu_import_error_wrong_type">常套句除去のルールファイルではありません。%1$s</string>
   <string name="qubagu_import_error_newer">ルールファイルの形式バージョン %1$s はこのアプリより新しいため読み込めません。先にアプリを更新してください。</string>
@@ -4069,7 +4070,7 @@
     <string name="workspace_translate_other">その他の言語</string>
     <string name="workspace_translate_search">言語やタグで検索（例：pt-BR）</string>
     <string name="workspace_translate_no_language">該当なし。言語名または BCP 47 タグを確認してください。</string>
-    <string name="workspace_translate_markup">訳文で Markdown の書式やリンクが変わりました。コピーするか、もう一度翻訳してください。</string>
+    <string name="workspace_translate_markup">訳文で Markdown の書式やリンクが変わりました。置き換える前に確認してください。</string>
     <string name="workspace_translate_failed">翻訳が完了しませんでした。再試行するか、別のモデルを選んでください。</string>
     <string name="workspace_translate_apply_failed">訳文を反映できませんでした。ファイルを確認し、もう一度お試しください。</string>
     <string name="workspace_editor_unknown_baseline">復元した下書きには検証済みの元ファイルのリビジョンがありません。読み取り専用で安全に保存できません。下書きを保管してから、明示的に破棄してファイルを再読み込みしてください。</string>
@@ -4308,10 +4309,9 @@
     <string name="tuiqiao_pick_hint">タップでコピー · 長押しで原文を置き換え</string>
     <string name="tuiqiao_source_changed">原文が変わったため置き換えていません</string>
     <string name="tuiqiao_error_empty">何も選択されていません</string>
-    <string name="tuiqiao_error_too_long">選択範囲が長すぎます（最大 %1$d 文字）</string>
     <string name="tuiqiao_error_no_model">現在のアシスタントに使えるチャットモデルがありません</string>
     <string name="tuiqiao_error_no_candidates">モデルが使える候補を返しませんでした</string>
-    <string name="tuiqiao_error_markup">どの候補も書式を崩しました。再試行するかソースモードで編集してください</string>
+    <string name="tuiqiao_markup_changed">書式が原文と異なります</string>
     <string name="setting_model_page_prompt_tuiqiao">推敲 · %1$s</string>
     <string name="setting_model_page_tuiqiao_prompt_vars">変数：{count} 候補数、{explanation} 説明の指示。文書の前後関係と出力形式は自動で付加されます。</string>
     <string name="tuiqiao_settings_all">推敲の詳細設定</string>
@@ -4378,7 +4378,6 @@
     <string name="chat_input_polish_failed">整形に失敗しました</string>
     <string name="chat_input_polish_error_no_model">整形に使えるモデルがありません。「設定 → プロンプト整形」で選んでください</string>
     <string name="chat_input_polish_error_empty">モデルから応答がありません</string>
-    <string name="chat_input_polish_error_too_long">入力が長すぎて整形できません</string>
     <string name="chat_page_search_off">オフ</string>
     <string name="prompt_polish_title">プロンプト整形</string>
     <string name="prompt_polish_enabled">プロンプト整形を有効にする</string>
@@ -5369,10 +5368,8 @@
     <string name="zaizao_status_planning">構想中…</string>
     <string name="zaizao_status_writing">生成中…</string>
     <string name="zaizao_status_stopped">停止しました</string>
-    <string name="zaizao_error_too_long">選択範囲が長すぎます（上限 %1$d 文字）</string>
     <string name="zaizao_error_empty_requirement">先に要望を書いてください</string>
     <string name="zaizao_error_requirement_too_long">要望が長すぎます（上限 %1$d 文字）</string>
-    <string name="zaizao_error_too_many_rounds">すでに %1$d 回直しました。置き換えてから選択し直してください</string>
     <string name="zaizao_error_no_model">使えるモデルがありません。再構築の設定で指定するか、アシスタントにチャットモデルを設定してください</string>
     <string name="zaizao_error_empty_result">モデルが結果を返しませんでした</string>
     <string name="workspace_editor_find">検索</string>

@@ -55,7 +55,7 @@ data class ZaizaoConfig(
 
     companion object {
         const val MAX_RECENT = 10
-        const val MAX_REQUIREMENT_CHARS = 2000
+        const val MAX_REQUIREMENT_CHARS = 20_000
         const val MAX_PROMPT_CHARS = 4000
         const val MIN_TEMPERATURE = 0f
         const val MAX_TEMPERATURE = 2f

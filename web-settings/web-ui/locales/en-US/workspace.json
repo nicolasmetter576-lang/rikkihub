@@ -949,10 +949,11 @@
     "cancelled": "Cancelled",
     "empty": "No translation received. Try again.",
     "interrupted": "The translation is incomplete. Try again.",
-    "markup_changed": "Markdown formatting or links changed. Copy the preview or retry before applying.",
+    "markup_changed": "The translation changed Markdown formatting or links. Check it before replacing.",
     "partial": "Partial translation"
   },
   "tuiqiao": {
+    "markup_changed": "Formatting differs from the original",
     "title": "Refine",
     "hint": "Refine the selection: get a few rewrites, click to copy, long-press to replace",
     "description": "Rewrite options for the selected text",
@@ -982,10 +983,8 @@
     "changed": "The original text has changed; nothing was replaced.",
     "errors": {
       "EMPTY_SELECTION": "Nothing is selected",
-      "SELECTION_TOO_LONG": "The selection is too long (max 3000 characters)",
       "NO_MODEL": "The current assistant has no usable chat model",
       "NO_CANDIDATES": "The model returned no usable options",
-      "MARKUP_BROKEN": "Every option broke the formatting. Retry, or edit the source by hand",
       "TIMEOUT": "Refine timed out",
       "MODEL_ERROR": "Refine failed"
     },
@@ -1038,9 +1037,7 @@
       "NO_MODEL": "No model available: choose one in the Recast settings or give the current assistant a chat model",
       "TIMEOUT": "Recast timed out",
       "EMPTY_REQUIREMENT": "Write a requirement first",
-      "REQUIREMENT_TOO_LONG": "Requirement too long (max 2000 characters)",
-      "TOO_MANY_ROUNDS": "Already 20 rounds; replace the text and start a new recast",
-      "SELECTION_TOO_LONG": "Selection too long (max 5000 characters)",
+      "REQUIREMENT_TOO_LONG": "Requirement too long (max 20000 characters)",
       "EMPTY_SELECTION": "The selection is empty",
       "MODEL_ERROR": "Recast failed"
     }

@@ -340,12 +340,12 @@ test("the dialog says why there is nothing to compress, matching the server's tw
 
 test("the notify-only hint offers compress and dismiss, and hides while compressing", () => {
   const hint = renderNotices({ compressSuggestion: { percent: 83, exact: true } });
-  assert.match(hint, /Context at 83%/);
+  assert.match(hint, /Input budget 83%/);
   assert.match(hint, /compress-suggestion-open/);
-  assert.match(renderNotices({ compressSuggestion: { percent: 83, exact: false } }), /≈ Context at 83%/);
+  assert.match(renderNotices({ compressSuggestion: { percent: 83, exact: false } }), /≈ Input budget 83%/);
   assert.doesNotMatch(
     renderNotices({ compressSuggestion: { percent: 83, exact: true }, compressState: state("running") }),
-    /Context at/,
+    /Input budget/,
   );
 });
 

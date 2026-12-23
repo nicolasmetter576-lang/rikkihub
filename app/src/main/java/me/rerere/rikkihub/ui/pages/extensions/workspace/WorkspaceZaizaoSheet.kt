@@ -69,7 +69,6 @@ import me.rerere.hugeicons.stroke.Sent
 import me.rerere.hugeicons.stroke.Settings03
 import me.rerere.hugeicons.stroke.StopCircle
 import me.rerere.rikkihub.R
-import me.rerere.rikkihub.data.ai.zaizao.Zaizao
 import me.rerere.rikkihub.data.ai.zaizao.ZaizaoConfig
 import me.rerere.rikkihub.data.ai.zaizao.ZaizaoException
 import me.rerere.rikkihub.data.ai.zaizao.ZaizaoType
@@ -92,10 +91,8 @@ internal val ZaizaoType.descriptionRes: Int
 @Composable
 internal fun zaizaoErrorText(reason: ZaizaoException.Reason?, message: String?): String = when (reason) {
     ZaizaoException.Reason.EMPTY_SELECTION -> stringResource(R.string.tuiqiao_error_empty)
-    ZaizaoException.Reason.SELECTION_TOO_LONG -> stringResource(R.string.zaizao_error_too_long, Zaizao.MAX_SELECTION_CHARS)
     ZaizaoException.Reason.EMPTY_REQUIREMENT -> stringResource(R.string.zaizao_error_empty_requirement)
     ZaizaoException.Reason.REQUIREMENT_TOO_LONG -> stringResource(R.string.zaizao_error_requirement_too_long, ZaizaoConfig.MAX_REQUIREMENT_CHARS)
-    ZaizaoException.Reason.TOO_MANY_ROUNDS -> stringResource(R.string.zaizao_error_too_many_rounds, Zaizao.MAX_ROUNDS)
     ZaizaoException.Reason.NO_MODEL -> stringResource(R.string.zaizao_error_no_model)
     ZaizaoException.Reason.EMPTY_RESULT -> stringResource(R.string.zaizao_error_empty_result)
     null -> message.orEmpty()

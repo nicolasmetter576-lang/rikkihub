@@ -124,19 +124,17 @@ class ZaizaoTest {
     }
 
     @Test
-    fun rejectsBadSelectionsRequirementsAndTooManyRounds() {
+    fun rejectsBadSelectionsAndRequirementsButNotLongOnes() {
         assertEquals(ZaizaoException.Reason.EMPTY_SELECTION, reason { Zaizao.prepare(ZaizaoConfig(), request(start = 3, end = 5)) })
-        val long = "字".repeat(Zaizao.MAX_SELECTION_CHARS + 1)
-        assertEquals(ZaizaoException.Reason.SELECTION_TOO_LONG, reason {
-            Zaizao.prepare(ZaizaoConfig(), ZaizaoRequest("a.md", long, 0, long.length, true, emptyList(), ZaizaoRound(ZaizaoType.MODIFY, "x")))
-        })
+        val long = "字".repeat(50_000)
+        assertEquals(long, Zaizao.prepare(ZaizaoConfig(),
+            ZaizaoRequest("a.md", long, 0, long.length, true, emptyList(), ZaizaoRound(ZaizaoType.MODIFY, "x"))).original)
         assertEquals(ZaizaoException.Reason.EMPTY_REQUIREMENT, reason { Zaizao.prepare(ZaizaoConfig(), request(round = ZaizaoRound(ZaizaoType.MODIFY, " \n"))) })
         assertEquals(ZaizaoException.Reason.REQUIREMENT_TOO_LONG, reason {
             Zaizao.prepare(ZaizaoConfig(), request(round = ZaizaoRound(ZaizaoType.MODIFY, "x".repeat(ZaizaoConfig.MAX_REQUIREMENT_CHARS + 1))))
         })
         val turn = ZaizaoTurn(ZaizaoRound(ZaizaoType.MODIFY, "x"), "<result>y</result>")
-        Zaizao.prepare(ZaizaoConfig(), request(history = List(Zaizao.MAX_ROUNDS - 1) { turn }))
-        assertEquals(ZaizaoException.Reason.TOO_MANY_ROUNDS, reason { Zaizao.prepare(ZaizaoConfig(), request(history = List(Zaizao.MAX_ROUNDS) { turn })) })
+        assertEquals(61, Zaizao.prepare(ZaizaoConfig(), request(history = List(30) { turn })).messages.size)
     }
 
     @Test

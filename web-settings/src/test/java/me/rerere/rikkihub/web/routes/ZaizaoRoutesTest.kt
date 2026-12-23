@@ -98,8 +98,8 @@ class ZaizaoRoutesTest {
         badRequest { zaizaoRange(ZaizaoRangeHttpRequest("ch1.md", source, word, word + 2, "WORLD")) }
         badRequest { zaizaoRange(ZaizaoRangeHttpRequest("ch1.md", source, end, end + 2)) }
         badRequest { zaizaoRange(ZaizaoRangeHttpRequest("ch1.md", null, 0, 1)) }
-        val long = "字".repeat(5001)
-        badRequest { zaizaoRange(ZaizaoRangeHttpRequest("a.md", long, 0, long.length)) }
+        val long = "字".repeat(50_000)
+        assertEquals(long, zaizaoRange(ZaizaoRangeHttpRequest("a.md", long, 0, long.length)).original)
     }
 
     @Test
@@ -115,11 +115,10 @@ class ZaizaoRoutesTest {
         badRequest { prepareZaizaoRequest(settings, request(history = listOf(ZaizaoTurnDto("MODIFY", "x", null)))) }
         badRequest { prepareZaizaoRequest(settings, request(history = listOf(ZaizaoTurnDto("BAD", "x", "y")))) }
         badRequest { prepareZaizaoRequest(settings, request(history = listOf(ZaizaoTurnDto("MODIFY", " ", "y")))) }
-        badRequest { prepareZaizaoRequest(settings, request(history = List(20) { ZaizaoTurnDto("MODIFY", "x", "y") })) }
-        badRequest { prepareZaizaoRequest(settings, request(history = listOf(ZaizaoTurnDto("MODIFY", "x", "y".repeat(ZAIZAO_MAX_OUTPUT_CHARS + 1))))) }
+        assertEquals(61, prepareZaizaoRequest(settings, request(history = List(30) { ZaizaoTurnDto("MODIFY", "x", "y".repeat(5_000)) })).messages.size)
         badRequest { prepareZaizaoRequest(settings, request(avoid = List(11) { "x" })) }
-        val long = "字".repeat(5001)
-        badRequest { prepareZaizaoRequest(settings, ZaizaoHttpRequest("a.md", long, 0, long.length, type = "MODIFY", requirement = "x")) }
+        val long = "字".repeat(50_000)
+        assertEquals(long, prepareZaizaoRequest(settings, ZaizaoHttpRequest("a.md", long, 0, long.length, type = "MODIFY", requirement = "x")).original)
     }
 
     @Test

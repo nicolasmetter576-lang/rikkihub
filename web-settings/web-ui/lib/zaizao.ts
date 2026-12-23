@@ -10,12 +10,8 @@ import { streamWritingTask, type LongTask, type StreamTranslateOptions } from "@
 
 export type ZaizaoType = "MODIFY" | "INCREMENT" | "REWRITE";
 export const ZAIZAO_TYPES: readonly ZaizaoType[] = ["MODIFY", "INCREMENT", "REWRITE"];
-/** 与 Zaizao.MAX_SELECTION_CHARS 一致。 */
-export const ZAIZAO_MAX_SELECTION_CHARS = 5000;
 /** 与 ZaizaoConfig.MAX_REQUIREMENT_CHARS 一致。 */
-export const ZAIZAO_MAX_REQUIREMENT_CHARS = 2000;
-/** 与 Zaizao.MAX_ROUNDS 一致：从原文到底稿一条线上最多这么多轮。 */
-export const ZAIZAO_MAX_ROUNDS = 20;
+export const ZAIZAO_MAX_REQUIREMENT_CHARS = 20_000;
 export const ZAIZAO_REASONING_LEVELS = ["off", "auto", "low", "medium", "high", "xhigh", "max"] as const;
 export type ZaizaoReasoningLevel = (typeof ZAIZAO_REASONING_LEVELS)[number];
 
@@ -71,8 +67,6 @@ export interface ZaizaoConfig {
   extensions: string[];
   maxRequirementChars: number;
   maxPromptChars: number;
-  maxSelectionChars: number;
-  maxRounds: number;
   maxRecent: number;
 }
 
@@ -97,7 +91,7 @@ export function updateZaizaoConfig(patch: ZaizaoConfigPatch): Promise<ZaizaoConf
   return api.put<ZaizaoConfig>("zaizao/config", patch);
 }
 
-/** 第一轮之前：规整选区，[expand] 时扩到整句 / 整段（服务端规则）。选区空或太长时抛错。 */
+/** 第一轮之前：规整选区，[expand] 时扩到整句 / 整段（服务端规则）。选区为空时抛错。 */
 export function fetchZaizaoRange(body: {
   modelId?: string | null;
   fileName: string;

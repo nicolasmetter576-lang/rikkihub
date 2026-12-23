@@ -11,8 +11,6 @@ export type TuiqiaoMode = "WORD" | "SENTENCE" | "PARAGRAPH";
 export const TUIQIAO_MODES: readonly TuiqiaoMode[] = ["WORD", "SENTENCE", "PARAGRAPH"];
 export type TuiqiaoExplanation = "OFF" | "ONE_LINE" | "DETAILED";
 export const TUIQIAO_EXPLANATIONS: readonly TuiqiaoExplanation[] = ["OFF", "ONE_LINE", "DETAILED"];
-/** 与 Tuiqiao.MAX_SELECTION_CHARS 一致：超过就不发请求。 */
-export const TUIQIAO_MAX_SELECTION_CHARS = 3000;
 
 /** 与 TuiqiaoConfig.DEFAULT_EXTENSIONS 一致：设置里 extensions 为 null 时用它。 */
 export const TUIQIAO_DEFAULT_EXTENSIONS: readonly string[] = [
@@ -29,8 +27,6 @@ export interface TuiqiaoRequest extends LongTask {
   expand?: "SENTENCE" | "PARAGRAPH";
   /** Re-run only this slot. */
   slot?: string;
-  slotModelId?: string;
-  slotCliEffort?: string | null;
 }
 
 /** 一个候选位：推敲角色（出 1 条，卡片标签是角色名）或常规提示词（slot = "default"）。 */
@@ -54,6 +50,8 @@ export interface TuiqiaoCandidate {
   text: string;
   tone: string;
   why: string;
+  /** Markdown 标记和原文对不上，卡片上标注。 */
+  markupChanged?: boolean;
 }
 
 export type TuiqiaoEvent =
@@ -131,11 +129,10 @@ export function tuiqiaoRolesPatch(roles: TuiqiaoRole[]): NonNullable<TuiqiaoConf
   return roles.map(({ modelMissing: _missing, ...role }) => role);
 }
 
-/** 选区能否推敲：去掉两端空白后非空且不超长（与服务端规整一致）。 */
+/** 选区能否推敲：去掉两端空白后非空（与服务端规整一致）。 */
 export function tuiqiaoSelectionUsable(source: string, from: number, to: number): boolean {
   if (from < 0 || to > source.length || from >= to) return false;
-  const trimmed = source.slice(from, to).trim();
-  return trimmed.length > 0 && trimmed.length <= TUIQIAO_MAX_SELECTION_CHARS;
+  return source.slice(from, to).trim().length > 0;
 }
 
 /**
@@ -174,7 +171,8 @@ export function parseTuiqiaoEvent(event: string, data: string): TuiqiaoEvent | u
       }
       case "candidate":
         return typeof parsed.text === "string" && parsed.text
-          ? { type: "candidate", slot: str(parsed.slot) || "default", text: parsed.text, tone: str(parsed.tone), why: str(parsed.why) }
+          ? { type: "candidate", slot: str(parsed.slot) || "default", text: parsed.text, tone: str(parsed.tone), why: str(parsed.why),
+            ...(parsed.markupChanged === true && { markupChanged: true }) }
           : undefined;
       case "slot_error":
         return typeof parsed.slot === "string"

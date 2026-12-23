@@ -60,7 +60,6 @@
   "resume": "从这里重试",
   "discard": "丢弃",
   "expand": "点此展开",
-  "retrySlot": "本次改用 CLI 模型跑此角色",
   "changeCli": "长选区请先选择 Antigravity CLI。",
   "reconnecting": "网络中断，正在重连…",
   "checkpoint": "上次已完成 {{current}}/{{total}} 段 · 继续",

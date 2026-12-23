@@ -55,11 +55,10 @@ data class PromptPolishConfig(
 }
 
 class PromptPolishException(val reason: Reason, message: String? = null) : RuntimeException(message ?: reason.name) {
-    enum class Reason { EMPTY_INPUT, INPUT_TOO_LONG, NO_MODEL, EMPTY_RESULT }
+    enum class Reason { EMPTY_INPUT, NO_MODEL, EMPTY_RESULT }
 }
 
 object PromptPolish {
-    const val MAX_INPUT_CHARS = 32_000
     const val MAX_CONTEXT_MESSAGE_CHARS = 2000
 
     val DEFAULT_PROMPT = """
@@ -119,9 +118,8 @@ object PromptPolish {
         return FENCED.matchEntire(trimmed)?.groupValues?.get(1)?.trim() ?: trimmed
     }
 
-    fun validateInput(input: String, cli: Boolean = false) {
+    fun validateInput(input: String) {
         if (input.isBlank()) throw PromptPolishException(PromptPolishException.Reason.EMPTY_INPUT)
-        if (!cli && input.length > MAX_INPUT_CHARS) throw PromptPolishException(PromptPolishException.Reason.INPUT_TOO_LONG)
     }
 
     /** 指定的模型（被删了就退回）→ 当前助手的模型 → 全局对话模型。 */
@@ -148,7 +146,7 @@ class PromptPolishHandler(
             ?: throw PromptPolishException(PromptPolishException.Reason.NO_MODEL)
         val provider = model.findProvider(settings.providers)
             ?: throw PromptPolishException(PromptPolishException.Reason.NO_MODEL)
-        PromptPolish.validateInput(input, provider is ProviderSetting.AntigravityCli)
+        PromptPolish.validateInput(input)
         if (provider is ProviderSetting.AntigravityCli) {
             val params = backgroundTextGenerationParams(model, conversationId, ReasoningLevel.OFF).copy(
                 cliEffort = if (settings.promptPolish.modelId == model.id) settings.promptPolish.cliEffort else settings.chatEffort())

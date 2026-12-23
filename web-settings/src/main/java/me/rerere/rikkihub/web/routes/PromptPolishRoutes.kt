@@ -84,7 +84,6 @@ data class PromptPolishConfigDto(
     val minContextMessages: Int = PromptPolishConfig.MIN_CONTEXT_MESSAGES,
     val maxContextMessages: Int = PromptPolishConfig.MAX_CONTEXT_MESSAGES,
     val maxPromptChars: Int = PromptPolishConfig.MAX_PROMPT_CHARS,
-    val maxInputChars: Int = PromptPolish.MAX_INPUT_CHARS,
 )
 
 internal fun projectPromptPolishConfig(settings: Settings): PromptPolishConfigDto {
@@ -101,14 +100,12 @@ internal fun projectPromptPolishConfig(settings: Settings): PromptPolishConfigDt
 }
 
 /** 校验请求；任何问题都是 400。返回规整后的文本和会话 id。 */
-internal fun parsePromptPolishRequest(body: PromptPolishHttpRequest, cli: Boolean = false): Pair<String, Uuid?> {
+internal fun parsePromptPolishRequest(body: PromptPolishHttpRequest): Pair<String, Uuid?> {
     val text = body.text ?: throw BadRequestException("Missing 'text'")
     try {
-        PromptPolish.validateInput(text, cli)
-    } catch (e: PromptPolishException) {
-        throw BadRequestException(
-            if (e.reason == PromptPolishException.Reason.INPUT_TOO_LONG) "'text' is too long" else "'text' is empty"
-        )
+        PromptPolish.validateInput(text)
+    } catch (_: PromptPolishException) {
+        throw BadRequestException("'text' is empty")
     }
     val conversationId = body.conversationId?.takeIf { it.isNotBlank() }?.let { raw ->
         runCatching { Uuid.parse(raw) }.getOrNull() ?: throw BadRequestException("Invalid 'conversationId'")
@@ -190,7 +187,7 @@ fun Route.promptPolishRoutes(
             val settings = if (model == null && body.cliEffort == null) current else current.copy(
                 promptPolish = current.promptPolish.copy(modelId = model ?: PromptPolish.resolveModel(current)?.id, cliEffort = body.cliEffort))
             val cli = settings.isCli(PromptPolish.resolveModel(settings))
-            val (text, conversationId) = parsePromptPolishRequest(body, cli)
+            val (text, conversationId) = parsePromptPolishRequest(body)
             val context: List<UIMessage> = if (settings.promptPolish.includeContext && conversationId != null) {
                 conversationRepo.getConversationById(conversationId, seedBaseline = false)?.currentMessages.orEmpty()
             } else {

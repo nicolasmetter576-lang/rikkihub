@@ -59,12 +59,13 @@ data class QubaguImportRequest(val text: String? = null, val preview: Boolean = 
 @Serializable
 data class QubaguImportPackDto(val id: String, val name: String, val rules: Int, val conflict: Boolean)
 
-/** [invalid] 是正则写错、导入时被关掉的规则（「包名 › 规则名」）。保存后 [config] 是新设置。 */
+/** [invalid] 是正则写错、导入时被关掉的规则（「包名 › 规则名」），[skipped] 是不合格、没有导入的规则。保存后 [config] 是新设置。 */
 @Serializable
 data class QubaguImportResponse(
     val packs: List<QubaguImportPackDto>,
     val invalid: List<String>,
     val config: QubaguConfigResponse? = null,
+    val skipped: List<String> = emptyList(),
 )
 
 @Serializable
@@ -129,15 +130,14 @@ internal suspend fun mergeQubaguConfig(config: QubaguConfig, body: JsonObject, s
         config.refineModelId, config.refineCliEffort, "refineCliEffort"), refinePrompt = merged.refinePrompt?.takeIf { it.isNotBlank() && it != QubaguRefine.DEFAULT_PROMPT })
 }
 
-/** 解析规则文件并关掉写错正则的规则；文件不合格是 400 `QUBAGU_RULES_<原因>`。 */
+/** 解析规则文件，跳过不合格的规则，关掉写错正则的规则；文件不合格是 400 `QUBAGU_RULES_<原因>`。 */
 internal suspend fun readQubaguRules(text: String, engine: Qubagu): QubaguImport {
     if (text.length > QUBAGU_MAX_IMPORT_CHARS) throw BadRequestException("'text' is too long")
-    val packs = try {
-        QubaguRulesJson.decode(text)
+    return try {
+        QubaguRulesJson.import(text, engine)
     } catch (e: QubaguRulesException) {
         throw CodedApiException(HttpStatusCode.BadRequest, "QUBAGU_RULES_${e.reason.name}", e.detail.ifEmpty { e.reason.name })
     }
-    return QubaguRulesJson.checkRegex(packs, engine)
 }
 
 private suspend inline fun <reified T : Any> io.ktor.server.routing.RoutingCall.receiveBody(): T = try {
@@ -184,7 +184,7 @@ fun Route.qubaguRoutes(
             val existing = settingsStore.settingsFlow.value.qubagu.packs.mapTo(HashSet()) { it.id }
             val summary = imported.packs.map { QubaguImportPackDto(it.id, it.name, it.rules.size, it.id in existing) }
             if (body.preview) {
-                call.respond(HttpStatusCode.OK, QubaguImportResponse(summary, imported.invalid))
+                call.respond(HttpStatusCode.OK, QubaguImportResponse(summary, imported.invalid, skipped = imported.skipped))
                 return@post
             }
             val choose = { pack: QubaguRulePack -> body.choices[pack.id] ?: QubaguImportChoice.OVERWRITE }
@@ -194,7 +194,7 @@ fun Route.qubaguRoutes(
             settingsStore.update { settings ->
                 settings.copy(qubagu = settings.qubagu.copy(packs = QubaguRulesJson.merge(settings.qubagu.packs, imported.packs, choose))).also { result = it }
             }
-            call.respond(HttpStatusCode.OK, QubaguImportResponse(summary, imported.invalid, projectQubaguConfig(result ?: settingsStore.settingsFlow.value)))
+            call.respond(HttpStatusCode.OK, QubaguImportResponse(summary, imported.invalid, projectQubaguConfig(result ?: settingsStore.settingsFlow.value), imported.skipped))
         }
         get("/export") {
             val packs = settingsStore.settingsFlow.value.qubagu.packs

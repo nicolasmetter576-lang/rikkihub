@@ -60,7 +60,6 @@
   "resume": "Retry from here",
   "discard": "Discard",
   "expand": "Open",
-  "retrySlot": "Retry this role with CLI",
   "changeCli": "Choose Antigravity CLI for a long selection.",
   "reconnecting": "Connection lost. Reconnecting…",
   "checkpoint": "Resume previous task · {{current}}/{{total}} segments",

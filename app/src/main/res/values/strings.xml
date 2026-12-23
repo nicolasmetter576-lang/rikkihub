@@ -1427,7 +1427,6 @@
   <string name="agy_checkpoint">Resume saved progress (%1$d/%2$d)</string>
   <string name="agy_segment_failed">Segment %1$d failed: %2$s</string>
   <string name="agy_expand">%1$s · Tap to expand</string>
-  <string name="agy_role_retry">Use a CLI model for this role once</string>
   <string name="agy_offline_translate">Recognize offline and translate with current model</string>
   <string name="agy_vision_change">Switch vision model</string>
   <string name="more_options">More options</string>
@@ -1967,6 +1966,7 @@
   <string name="screenshot_translate_busy">Screen capture is already in progress</string>
   <string name="screenshot_translate_vision_unsupported">Current model does not support image input. Pick a vision model in Settings › Translation or switch to Offline OCR.</string>
   <string name="screenshot_translate_vision_truncated">Model output was truncated. Retry or switch to Offline OCR.</string>
+  <string name="screenshot_translate_vision_incomplete">This translation may be incomplete. Retry for a full one.</string>
   <string name="screenshot_translate_vision_protocol_error">Could not parse the model response. Retry or pick another vision model.</string>
   <string name="screenshot_translate_offline_missing_hint">Offline OCR model is not downloaded yet. Download the ~22 MB pack or switch to a vision model.</string>
   <string name="screenshot_translate_go_download">Download</string>
@@ -3031,6 +3031,7 @@
   <string name="qubagu_import_skip">Skip</string>
   <string name="qubagu_import_done">Imported %1$d rule packs, %2$d rules</string>
   <string name="qubagu_import_invalid_title">These rules have a broken regex and were switched off</string>
+  <string name="qubagu_import_skipped_title">These rules do not meet the format and were skipped</string>
   <string name="qubagu_import_error_not_json">This is not a JSON file. %1$s</string>
   <string name="qubagu_import_error_wrong_type">This is not a cliché cleanup rule file. %1$s</string>
   <string name="qubagu_import_error_newer">The rule file is format version %1$s, newer than this app supports. Update the app first.</string>
@@ -4094,7 +4095,7 @@
     <string name="workspace_translate_other">Other languages</string>
     <string name="workspace_translate_search">Language or tag (e.g. pt-BR)</string>
     <string name="workspace_translate_no_language">No match. Check the language name or BCP 47 tag.</string>
-    <string name="workspace_translate_markup">The translation changed Markdown formatting or links. You can copy it or retry.</string>
+    <string name="workspace_translate_markup">The translation changed Markdown formatting or links. Check it before replacing.</string>
     <string name="workspace_translate_failed">Translation did not finish. Retry or select another model.</string>
     <string name="workspace_translate_apply_failed">Could not apply the translation. Check the file and try again.</string>
     <string name="workspace_editor_unknown_baseline">This recovered draft has no verified original-file revision. It is read-only and cannot be saved safely. Preserve it before explicitly discarding it and reloading the file.</string>
@@ -4313,10 +4314,9 @@
     <string name="tuiqiao_pick_hint">Tap to copy · long press to replace the original</string>
     <string name="tuiqiao_source_changed">The original text has changed; nothing was replaced.</string>
     <string name="tuiqiao_error_empty">Nothing is selected.</string>
-    <string name="tuiqiao_error_too_long">The selection is too long (max %1$d characters).</string>
     <string name="tuiqiao_error_no_model">The current assistant has no usable chat model.</string>
     <string name="tuiqiao_error_no_candidates">The model returned no usable options.</string>
-    <string name="tuiqiao_error_markup">Every option broke the formatting. Retry, or edit in source mode.</string>
+    <string name="tuiqiao_markup_changed">Formatting differs from the original</string>
     <string name="setting_model_page_prompt_tuiqiao">Refine · %1$s</string>
     <string name="setting_model_page_tuiqiao_prompt_vars">Variables: {count} number of options, {explanation} explanation rule. The document context and the output format are attached automatically.</string>
     <string name="tuiqiao_settings_all">All refine settings</string>
@@ -4383,7 +4383,6 @@
     <string name="chat_input_polish_failed">Polish failed</string>
     <string name="chat_input_polish_error_no_model">No model to polish with. Choose one in Settings → Polish.</string>
     <string name="chat_input_polish_error_empty">The model returned nothing</string>
-    <string name="chat_input_polish_error_too_long">The input is too long to polish</string>
     <string name="chat_page_search_off">Off</string>
     <string name="prompt_polish_title">Polish</string>
     <string name="prompt_polish_enabled">Enable polish</string>
@@ -5374,10 +5373,8 @@
     <string name="zaizao_status_planning">Planning…</string>
     <string name="zaizao_status_writing">Writing…</string>
     <string name="zaizao_status_stopped">Stopped</string>
-    <string name="zaizao_error_too_long">Selection too long (max %1$d characters)</string>
     <string name="zaizao_error_empty_requirement">Write a requirement first</string>
     <string name="zaizao_error_requirement_too_long">Requirement too long (max %1$d characters)</string>
-    <string name="zaizao_error_too_many_rounds">Already %1$d rounds; replace the text and start a new recast</string>
     <string name="zaizao_error_no_model">No model available: choose one in the Recast settings or give the current assistant a chat model</string>
     <string name="zaizao_error_empty_result">The model gave no result</string>
     <string name="workspace_editor_find">Find</string>

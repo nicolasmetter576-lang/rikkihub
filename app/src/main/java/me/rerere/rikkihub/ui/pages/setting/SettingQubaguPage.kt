@@ -68,6 +68,7 @@ import me.rerere.rikkihub.R
 import me.rerere.rikkihub.Screen
 import me.rerere.rikkihub.data.ai.qubagu.Qubagu
 import me.rerere.rikkihub.data.ai.qubagu.QubaguConfig
+import me.rerere.rikkihub.data.ai.qubagu.QubaguImport
 import me.rerere.rikkihub.data.ai.qubagu.QubaguImportChoice
 import me.rerere.rikkihub.data.ai.qubagu.QubaguMode
 import me.rerere.rikkihub.data.ai.qubagu.QubaguRecord
@@ -105,7 +106,7 @@ internal val QubaguMode.labelRes: Int
 private data class RuleDraft(val packId: String, val rule: QubaguRule, val isNew: Boolean)
 
 /** 导入到一半、等用户决定冲突包怎么处理的规则文件。 */
-private class PendingImport(val packs: List<QubaguRulePack>, val invalid: List<String>, val conflicts: List<QubaguRulePack>)
+private class PendingImport(val checked: QubaguImport, val conflicts: List<QubaguRulePack>)
 
 private fun QubaguConfig.mapPack(id: String, transform: (QubaguRulePack) -> QubaguRulePack) =
     copy(packs = packs.map { if (it.id == id) transform(it) else it })
@@ -129,7 +130,7 @@ fun SettingQubaguPage(vm: SettingVM = koinViewModel()) {
     var editingPack by remember { mutableStateOf<QubaguRulePack?>(null) }
     var deletingPack by remember { mutableStateOf<QubaguRulePack?>(null) }
     var pendingImport by remember { mutableStateOf<PendingImport?>(null) }
-    var invalidRules by remember { mutableStateOf<List<String>>(emptyList()) }
+    var importReport by remember { mutableStateOf<QubaguImport?>(null) }
     var exporting by remember { mutableStateOf<List<QubaguRulePack>>(emptyList()) }
 
     val importDone = stringResource(R.string.qubagu_import_done)
@@ -143,15 +144,15 @@ fun SettingQubaguPage(vm: SettingVM = koinViewModel()) {
     val ioFailed = stringResource(R.string.qubagu_file_failed)
 
     fun finishImport(pending: PendingImport, choices: Map<String, QubaguImportChoice>) {
-        val merged = QubaguRulesJson.merge(vm.settings.value.qubagu.packs, pending.packs) { choices[it.id] ?: QubaguImportChoice.OVERWRITE }
+        val merged = QubaguRulesJson.merge(vm.settings.value.qubagu.packs, pending.checked.packs) { choices[it.id] ?: QubaguImportChoice.OVERWRITE }
         QubaguRulesJson.validate(merged)?.let {
             toaster.show(errorTexts.getValue(QubaguRulesException.Reason.INVALID).format(it))
             return
         }
-        vm.updateQubagu { latest -> latest.copy(packs = QubaguRulesJson.merge(latest.packs, pending.packs) { choices[it.id] ?: QubaguImportChoice.OVERWRITE }) }
-        val imported = pending.packs.filter { choices[it.id] != QubaguImportChoice.SKIP }
+        vm.updateQubagu { latest -> latest.copy(packs = QubaguRulesJson.merge(latest.packs, pending.checked.packs) { choices[it.id] ?: QubaguImportChoice.OVERWRITE }) }
+        val imported = pending.checked.packs.filter { choices[it.id] != QubaguImportChoice.SKIP }
         toaster.show(importDone.format(imported.size, imported.sumOf { it.rules.size }))
-        invalidRules = pending.invalid.takeIf { imported.isNotEmpty() }.orEmpty()
+        importReport = pending.checked.takeIf { imported.isNotEmpty() && (it.invalid.isNotEmpty() || it.skipped.isNotEmpty()) }
     }
 
     fun import(uri: Uri) = scope.launch {
@@ -159,10 +160,10 @@ fun SettingQubaguPage(vm: SettingVM = koinViewModel()) {
             val text = withContext(Dispatchers.IO) {
                 context.contentResolver.openInputStream(uri)?.use { it.readBytes().decodeToString() } ?: error("Cannot open the file")
             }
-            val checked = QubaguRulesJson.checkRegex(QubaguRulesJson.decode(text), engine)
+            val checked = QubaguRulesJson.import(text, engine)
             // the stored value, not this composition's: the page may not have recomposed since the picker returned
             val existing = vm.settings.value.qubagu.packs.mapTo(HashSet()) { it.id }
-            val pending = PendingImport(checked.packs, checked.invalid, checked.packs.filter { it.id in existing })
+            val pending = PendingImport(checked, checked.packs.filter { it.id in existing })
             if (pending.conflicts.isEmpty()) finishImport(pending, emptyMap()) else pendingImport = pending
         } catch (e: CancellationException) {
             throw e
@@ -409,12 +410,23 @@ fun SettingQubaguPage(vm: SettingVM = koinViewModel()) {
             onDismiss = { pendingImport = null },
         )
     }
-    if (invalidRules.isNotEmpty()) {
+    importReport?.let { report ->
+        val sections = listOf(
+            stringResource(R.string.qubagu_import_skipped_title) to report.skipped,
+            stringResource(R.string.qubagu_import_invalid_title) to report.invalid,
+        ).filter { it.second.isNotEmpty() }
         AlertDialog(
-            onDismissRequest = { invalidRules = emptyList() },
-            title = { Text(stringResource(R.string.qubagu_import_invalid_title)) },
-            text = { Text(invalidRules.joinToString("\n")) },
-            confirmButton = { TextButton(onClick = { invalidRules = emptyList() }) { Text(stringResource(R.string.common_confirm)) } },
+            onDismissRequest = { importReport = null },
+            title = { Text(sections.first().first) },
+            text = {
+                Text(
+                    sections.withIndex().joinToString("\n\n") { (index, section) ->
+                        (if (index == 0) section.second else listOf(section.first) + section.second).joinToString("\n")
+                    },
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                )
+            },
+            confirmButton = { TextButton(onClick = { importReport = null }) { Text(stringResource(R.string.common_confirm)) } },
         )
     }
 }

@@ -947,10 +947,11 @@
     "cancelled": "已取消",
     "empty": "没有收到译文，请重试",
     "interrupted": "译文不完整，请重试",
-    "markup_changed": "译文改变了 Markdown 标记或链接，仅可复制。可重试后再应用。",
+    "markup_changed": "译文改变了 Markdown 标记或链接，替换前可先检查。",
     "partial": "部分译文"
   },
   "tuiqiao": {
+    "markup_changed": "格式与原文不同",
     "title": "推敲",
     "hint": "选中文字后推敲：给出几种改写，点按复制，长按替换",
     "description": "选中文字的候选改写",
@@ -980,10 +981,8 @@
     "changed": "原文已变化，没有替换",
     "errors": {
       "EMPTY_SELECTION": "选区为空",
-      "SELECTION_TOO_LONG": "选区太长（上限 3000 字）",
       "NO_MODEL": "当前助手没有可用的对话模型",
       "NO_CANDIDATES": "模型没有给出可用的候选",
-      "MARKUP_BROKEN": "候选都破坏了格式，请重试或在源码里手动修改",
       "TIMEOUT": "推敲超时",
       "MODEL_ERROR": "推敲失败"
     },
@@ -1036,9 +1035,7 @@
       "NO_MODEL": "没有可用的模型：请在再造设置里指定，或给当前助手设置对话模型",
       "TIMEOUT": "再造超时",
       "EMPTY_REQUIREMENT": "请先写补充要求",
-      "REQUIREMENT_TOO_LONG": "要求太长（上限 2000 字）",
-      "TOO_MANY_ROUNDS": "已经改了 20 轮，请替换后重新框选再造",
-      "SELECTION_TOO_LONG": "选区太长（上限 5000 字）",
+      "REQUIREMENT_TOO_LONG": "要求太长（上限 20000 字）",
       "EMPTY_SELECTION": "选区为空",
       "MODEL_ERROR": "再造失败"
     }

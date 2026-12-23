@@ -102,6 +102,8 @@ export interface QubaguImportResult {
   packs: Array<{ id: string; name: string; rules: number; conflict: boolean }>;
   /** 正则写错、导入时被关掉的规则（「包名 › 规则名」）。 */
   invalid: string[];
+  /** 不合格、没有导入的规则。 */
+  skipped: string[];
   /** 保存后才有。 */
   config?: QubaguConfigResponse;
 }

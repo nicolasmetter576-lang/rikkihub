@@ -76,36 +76,18 @@ data class TuiqiaoPrepared(
 }
 
 class TuiqiaoException(val reason: Reason, message: String? = null) : RuntimeException(message ?: reason.name) {
-    enum class Reason { EMPTY_SELECTION, SELECTION_TOO_LONG, NO_MODEL, NO_CANDIDATES, MARKUP_BROKEN }
+    enum class Reason { EMPTY_SELECTION, NO_MODEL, NO_CANDIDATES }
 }
 
 object TuiqiaoPreparer {
     fun prepare(
         settings: Settings, request: TuiqiaoRequest, setting: String = "",
         modelId: Uuid? = null, cliEffort: String? = null,
-    ): TuiqiaoPrepared {
-        val prepared = prepareSlots(settings.tuiqiao, request, setting)
-        val effective = prepared.copy(modelId = modelId, cliEffort = cliEffort)
-        if (effective.original.length > Tuiqiao.MAX_SELECTION_CHARS && effective.slots.none {
-                TuiqiaoHandler.resolveModel(settings, it.role, modelId)?.findProvider(settings.providers) is ProviderSetting.AntigravityCli
-            }) throw TuiqiaoException(TuiqiaoException.Reason.SELECTION_TOO_LONG)
-        return effective
-    }
+    ): TuiqiaoPrepared = prepare(settings.tuiqiao, request, setting).copy(modelId = modelId, cliEffort = cliEffort)
 
     fun prepare(config: TuiqiaoConfig, request: TuiqiaoRequest, setting: String = ""): TuiqiaoPrepared {
         val range = Tuiqiao.normalizeRange(request.source, request.start, request.end)
             ?: throw TuiqiaoException(TuiqiaoException.Reason.EMPTY_SELECTION)
-        if (range.last + 1 - range.first > Tuiqiao.MAX_SELECTION_CHARS) {
-            throw TuiqiaoException(TuiqiaoException.Reason.SELECTION_TOO_LONG)
-        }
-        return prepareSlots(config, request, setting, range)
-    }
-
-    private fun prepareSlots(
-        config: TuiqiaoConfig, request: TuiqiaoRequest, setting: String,
-        range: IntRange = Tuiqiao.normalizeRange(request.source, request.start, request.end)
-            ?: throw TuiqiaoException(TuiqiaoException.Reason.EMPTY_SELECTION),
-    ): TuiqiaoPrepared {
         val context = Tuiqiao.context(request.source, range)
         val mode = request.mode ?: Tuiqiao.classify(context.selection)
         val format = TuiqiaoFormat.of(request.fileName)
@@ -164,11 +146,6 @@ class TuiqiaoHandler(
     private val providerManager: ProviderManager,
     private val usageRecorder: UsageRecorder? = null,
 ) {
-    fun retrySlotWithModel(
-        settings: Settings, prepared: TuiqiaoPrepared, slot: String, modelId: Uuid,
-        cliEffort: String? = null, task: LongTextTask = LongTextTask(),
-    ): Flow<TuiqiaoEvent> = events(settings, requireNotNull(prepared.only(slot)).copy(modelId = modelId, cliEffort = cliEffort), task)
-
     fun events(settings: Settings, prepared: TuiqiaoPrepared, task: LongTextTask = LongTextTask()): Flow<TuiqiaoEvent> = channelFlow {
         val mixed = prepared.slots.any {
             resolveModel(settings, it.role, prepared.modelId)?.findProvider(settings.providers) is ProviderSetting.AntigravityCli
@@ -202,9 +179,6 @@ class TuiqiaoHandler(
     ) {
         val model = resolveModel(settings, slot.role, prepared.modelId) ?: throw TuiqiaoException(TuiqiaoException.Reason.NO_MODEL)
         val provider = model.findProvider(settings.providers) ?: throw TuiqiaoException(TuiqiaoException.Reason.NO_MODEL)
-        if (prepared.original.length > Tuiqiao.MAX_SELECTION_CHARS && provider !is ProviderSetting.AntigravityCli) {
-            throw TuiqiaoException(TuiqiaoException.Reason.SELECTION_TOO_LONG)
-        }
         val parser = Tuiqiao.StreamParser()
         val collector = TuiqiaoCollector(prepared.original, slot.count, settings.tuiqiao.explanation, slot.markup,
             keepTone = slot.role == null)
@@ -304,7 +278,7 @@ class TuiqiaoHandler(
 }
 
 /**
- * Filters parsed candidates: drops ones equal to the original, duplicates and ones whose Markdown
+ * Filters parsed candidates: drops ones equal to the original and duplicates, flags ones whose Markdown
  * markup fails [markup], stops at [count], blanks `why` when explanations are off and `tone` for roles.
  */
 class TuiqiaoCollector(
@@ -315,29 +289,21 @@ class TuiqiaoCollector(
     private val keepTone: Boolean = true,
 ) {
     private val seen = mutableSetOf<String>()
-    private var markupRejected = 0
 
     fun offer(found: List<TuiqiaoCandidate>): List<TuiqiaoCandidate> = buildList {
         for (candidate in found) {
             if (seen.size >= count) break
-            when (Tuiqiao.reject(original, candidate, seen, markup)) {
-                null -> {
-                    seen += Tuiqiao.squash(candidate.text)
-                    add(candidate.copy(
-                        why = if (explanation == TuiqiaoExplanation.OFF) "" else candidate.why,
-                        tone = if (keepTone) candidate.tone else "",
-                    ))
-                }
-                Tuiqiao.Rejection.MARKUP -> markupRejected++
-                else -> Unit
-            }
+            if (Tuiqiao.reject(original, candidate, seen) != null) continue
+            seen += Tuiqiao.squash(candidate.text)
+            add(candidate.copy(
+                why = if (explanation == TuiqiaoExplanation.OFF) "" else candidate.why,
+                tone = if (keepTone) candidate.tone else "",
+                markupChanged = markup.changed(original, candidate.text),
+            ))
         }
     }
 
     /** Why nothing could be shown, once the output is complete; null when at least one was accepted. */
-    fun failure(): TuiqiaoException.Reason? = when {
-        seen.isNotEmpty() -> null
-        markupRejected > 0 -> TuiqiaoException.Reason.MARKUP_BROKEN
-        else -> TuiqiaoException.Reason.NO_CANDIDATES
-    }
+    fun failure(): TuiqiaoException.Reason? =
+        if (seen.isEmpty()) TuiqiaoException.Reason.NO_CANDIDATES else null
 }

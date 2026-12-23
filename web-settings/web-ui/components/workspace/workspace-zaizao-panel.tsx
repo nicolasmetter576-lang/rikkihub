@@ -2,7 +2,6 @@ import { Checkpoints, LongProgressView, ProgressLabel } from "./long-progress";
 import { chatChoice, isCliModel } from "~/lib/cli-models";
 import { ModelPicker } from "~/components/input/model-list";
 import type { ModelChoice } from "@overlay/types/settings";
-import { ZAIZAO_MAX_SELECTION_CHARS } from "@overlay/lib/zaizao";
 import * as React from "react";
 
 import { ChevronDown, ChevronUp, SendHorizontal, Settings2, Square, X } from "lucide-react";
@@ -125,10 +124,8 @@ export function WorkspaceZaizaoPanel({
   }, [state]);
 
   const errorText = (code: string, message: string) => {
-    const known = ["EMPTY_RESULT", "NO_MODEL", "TIMEOUT", "EMPTY_REQUIREMENT", "REQUIREMENT_TOO_LONG", "TOO_MANY_ROUNDS", "SELECTION_TOO_LONG", "EMPTY_SELECTION"];
+    const known = ["EMPTY_RESULT", "NO_MODEL", "TIMEOUT", "EMPTY_REQUIREMENT", "REQUIREMENT_TOO_LONG", "EMPTY_SELECTION"];
     if (known.includes(code)) return t(`zaizao.errors.${code}`);
-    if (code === "HTTP_400" && /selection is too long/i.test(message)) return t("zaizao.errors.SELECTION_TOO_LONG");
-    if (code === "HTTP_400" && /too many rounds/i.test(message)) return t("zaizao.errors.TOO_MANY_ROUNDS");
     return message || t("zaizao.errors.MODEL_ERROR");
   };
 
@@ -161,9 +158,8 @@ export function WorkspaceZaizaoPanel({
       zaizaoCache.remove(entry);
       if (!next.started) next.sourceVersion = request.sourceVersion;
       setEntry(next);
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      toast.error(/too long/i.test(message) ? t("zaizao.errors.SELECTION_TOO_LONG") : t("zaizao.errors.EMPTY_SELECTION"));
+    } catch {
+      toast.error(t("zaizao.errors.EMPTY_SELECTION"));
     } finally {
       setExpanding(false);
     }
@@ -192,7 +188,6 @@ export function WorkspaceZaizaoPanel({
   const base = state ? zaizaoBase(state) : null;
   const started = (state?.rounds.length ?? 0) > 0;
 
-  const tooLong = !cli && !!state && state.original.length > ZAIZAO_MAX_SELECTION_CHARS;
   const latest = state?.drafts.at(-1)?.progress;
   if (minimized && request) return <button type="button" className="w-full border-t py-2 text-sm text-primary" onClick={() => setMinimized(false)}>
     {t("zaizao.title")} {latest && <ProgressLabel progress={latest} />} · {t("cli:expand")}
@@ -213,7 +208,6 @@ export function WorkspaceZaizaoPanel({
           </SheetHeader>
           <SheetDescription className="sr-only">{t("zaizao.description")}</SheetDescription>
 
-          {tooLong && <p className="text-xs text-muted-foreground">{t("cli:changeCli")}</p>}
           {cli && !busy && state?.draftText.trim() && <Checkpoints kind="zaizao"
             onResume={id => entry && reportSend(entry.send(state.draftText, id))} />}
           {state?.drafts.some(d => d.taskId) && <button type="button" className="self-end text-xs text-muted-foreground" onClick={() => {
@@ -325,7 +319,7 @@ export function WorkspaceZaizaoPanel({
                     onKeyDown={event => {
                       if (!event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229 && event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
                         event.preventDefault();
-                        if (entry && !busy && !tooLong) reportSend(entry.send(entry.getState().draftText));
+                        if (entry && !busy) reportSend(entry.send(entry.getState().draftText));
                       }
                     }}
                   />
@@ -334,7 +328,7 @@ export function WorkspaceZaizaoPanel({
                       <Square className="size-4" />
                     </Button>
                   ) : (
-                    <Button size="icon" aria-label={t("zaizao.send")} data-testid="zaizao-send" disabled={tooLong || !state.draftText.trim()}
+                    <Button size="icon" aria-label={t("zaizao.send")} data-testid="zaizao-send" disabled={!state.draftText.trim()}
                       title={t("zaizao.send_hint")} onClick={() => entry && reportSend(entry.send(entry.getState().draftText))}>
                       <SendHorizontal className="size-4" />
                     </Button>

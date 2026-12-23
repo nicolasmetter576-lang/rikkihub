@@ -57,13 +57,13 @@ import kotlin.uuid.Uuid
  *
  *   POST /api/tuiqiao  {fileName, source, start, end, mode?, expand?, slot?} -> text/event-stream
  *     prepared {start, end, original, mode, format, slots[]}（规整后的实际替换区间；角色在前）
- *     → candidate {slot, text, tone, why} / slot_error {slot, code, message} …
+ *     → candidate {slot, text, tone, why, markupChanged} / slot_error {slot, code, message} …
  *     → done；全部候选位都失败时为 error {code, message}
  *     slot：只重跑这一个候选位（卡片上的「重试」）。
  *   GET  /api/tuiqiao/config -> TuiqiaoConfigDto
  *   PUT  /api/tuiqiao/config  merge-patch {candidateCount?, explanation?, roles?, extensions?, prompts?}
  *
- * 选区问题（空、太长、越界、未知候选位）在开流前返回 400；模型问题走 SSE 事件。
+ * 选区问题（空、越界、未知候选位）在开流前返回 400；模型问题走 SSE 事件。
  */
 internal const val TUIQIAO_MAX_SOURCE_CHARS = 1_048_576
 internal val TUIQIAO_STREAM_TIMEOUT = 180.seconds
@@ -105,7 +105,7 @@ data class TuiqiaoPreparedEvent(
 )
 
 @Serializable
-data class TuiqiaoCandidateEvent(val slot: String, val text: String, val tone: String, val why: String)
+data class TuiqiaoCandidateEvent(val slot: String, val text: String, val tone: String, val why: String, val markupChanged: Boolean = false)
 
 @Serializable
 data class TuiqiaoSlotErrorEvent(val slot: String, val code: String, val message: String)
@@ -208,13 +208,8 @@ internal fun prepareTuiqiaoRequest(settings: Settings, body: TuiqiaoHttpRequest)
             TuiqiaoRequest(fileName, source, range.first, range.last + 1, if (body.expand != null) null else mode),
             modelId = settings.panelModel(body.slotModelId ?: body.modelId),
             cliEffort = if (body.slotModelId != null) body.slotCliEffort else body.cliEffort)
-    } catch (e: TuiqiaoException) {
-        throw BadRequestException(
-            when (e.reason) {
-                TuiqiaoException.Reason.SELECTION_TOO_LONG -> "Selection is too long"
-                else -> "Selection is empty"
-            }
-        )
+    } catch (_: TuiqiaoException) {
+        throw BadRequestException("Selection is empty")
     }
     val slot = body.slot ?: return prepared
     return prepared.only(slot) ?: throw BadRequestException("Unknown 'slot'")
@@ -400,7 +395,7 @@ internal suspend fun runTuiqiaoStream(
             events.collect { event ->
                 val (name, data) = when (event) {
                     is TuiqiaoEvent.Candidate -> "candidate" to JsonInstant.encodeToString(
-                        TuiqiaoCandidateEvent(event.slot, event.candidate.text, event.candidate.tone, event.candidate.why))
+                        TuiqiaoCandidateEvent(event.slot, event.candidate.text, event.candidate.tone, event.candidate.why, event.candidate.markupChanged))
                     is TuiqiaoEvent.SlotFailed -> {
                         failures += event
                         val (code, message) = slotFailureCode(event)

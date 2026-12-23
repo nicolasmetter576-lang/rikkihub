@@ -1425,7 +1425,6 @@
   <string name="agy_checkpoint">Продолжить с места остановки (%1$d/%2$d)</string>
   <string name="agy_segment_failed">Ошибка в части %1$d: %2$s</string>
   <string name="agy_expand">%1$s · Нажмите, чтобы открыть</string>
-  <string name="agy_role_retry">В этот раз выполнить роль моделью CLI</string>
   <string name="agy_offline_translate">Распознать локально и перевести текущей моделью</string>
   <string name="agy_vision_change">Сменить модель распознавания</string>
   <string name="more_options">Дополнительные параметры</string>
@@ -1925,6 +1924,7 @@
   <string name="screenshot_translate_busy">Захват экрана уже выполняется</string>
   <string name="screenshot_translate_vision_unsupported">Текущая модель не поддерживает изображения. Выберите модель со зрением в «Настройки › Перевод» или перейдите на офлайн OCR.</string>
   <string name="screenshot_translate_vision_truncated">Ответ модели был обрезан. Повторите попытку или используйте офлайн OCR.</string>
+  <string name="screenshot_translate_vision_incomplete">Перевод может быть неполным. Можно повторить попытку.</string>
   <string name="screenshot_translate_vision_protocol_error">Не удалось разобрать ответ модели. Повторите попытку или выберите другую модель.</string>
   <string name="screenshot_translate_offline_missing_hint">Модель офлайн OCR ещё не загружена. Загрузите пакет около 22 МБ или переключитесь на модель со зрением.</string>
   <string name="screenshot_translate_go_download">Загрузить</string>
@@ -2762,6 +2762,7 @@
   <string name="qubagu_import_skip">Пропустить</string>
   <string name="qubagu_import_done">Импортировано наборов: %1$d, правил: %2$d</string>
   <string name="qubagu_import_invalid_title">В этих правилах ошибка в регулярном выражении, они выключены</string>
+  <string name="qubagu_import_skipped_title">Эти правила не соответствуют формату и пропущены</string>
   <string name="qubagu_import_error_not_json">Это не JSON-файл. %1$s</string>
   <string name="qubagu_import_error_wrong_type">Это не файл правил чистки штампов. %1$s</string>
   <string name="qubagu_import_error_newer">Версия формата файла правил (%1$s) новее, чем поддерживает приложение. Сначала обновите приложение.</string>
@@ -4094,7 +4095,7 @@
     <string name="workspace_translate_other">Другие языки</string>
     <string name="workspace_translate_search">Язык или тег (например, pt-BR)</string>
     <string name="workspace_translate_no_language">Совпадений нет. Проверьте название языка или тег BCP 47.</string>
-    <string name="workspace_translate_markup">В переводе изменились разметка Markdown или ссылки. Скопируйте текст или повторите перевод.</string>
+    <string name="workspace_translate_markup">В переводе изменились разметка Markdown или ссылки. Проверьте текст перед заменой.</string>
     <string name="workspace_translate_failed">Перевод не завершён. Повторите попытку или выберите другую модель.</string>
     <string name="workspace_translate_apply_failed">Не удалось применить перевод. Проверьте файл и попробуйте ещё раз.</string>
     <string name="workspace_editor_unknown_baseline">У восстановленного черновика нет проверенной исходной ревизии файла. Он доступен только для чтения и не может быть безопасно сохранён. Сохраните черновик отдельно, затем явно отбросьте его и перечитайте файл.</string>
@@ -4333,10 +4334,9 @@
     <string name="tuiqiao_pick_hint">Нажмите, чтобы скопировать · удерживайте, чтобы заменить оригинал</string>
     <string name="tuiqiao_source_changed">Исходный текст изменился, замена не выполнена</string>
     <string name="tuiqiao_error_empty">Ничего не выделено</string>
-    <string name="tuiqiao_error_too_long">Слишком длинное выделение (не более %1$d символов)</string>
     <string name="tuiqiao_error_no_model">У текущего ассистента нет доступной модели чата</string>
     <string name="tuiqiao_error_no_candidates">Модель не вернула подходящих вариантов</string>
-    <string name="tuiqiao_error_markup">Все варианты нарушили разметку. Повторите или правьте в режиме исходника</string>
+    <string name="tuiqiao_markup_changed">Разметка отличается от оригинала</string>
     <string name="setting_model_page_prompt_tuiqiao">Шлифовка · %1$s</string>
     <string name="setting_model_page_tuiqiao_prompt_vars">Переменные: {count} число вариантов, {explanation} правило пояснения. Контекст документа и формат вывода добавляются автоматически.</string>
     <string name="tuiqiao_settings_all">Все настройки шлифовки</string>
@@ -4378,7 +4378,6 @@
     <string name="chat_input_polish_failed">Не удалось улучшить</string>
     <string name="chat_input_polish_error_no_model">Нет модели для улучшения. Выберите её в «Настройки → Улучшение промпта»</string>
     <string name="chat_input_polish_error_empty">Модель ничего не вернула</string>
-    <string name="chat_input_polish_error_too_long">Текст слишком длинный</string>
     <string name="chat_page_search_off">Выкл.</string>
     <string name="prompt_polish_title">Улучшение промпта</string>
     <string name="prompt_polish_enabled">Включить улучшение промпта</string>
@@ -5369,10 +5368,8 @@
     <string name="zaizao_status_planning">Продумывает…</string>
     <string name="zaizao_status_writing">Пишет…</string>
     <string name="zaizao_status_stopped">Остановлено</string>
-    <string name="zaizao_error_too_long">Выделение слишком длинное (максимум %1$d символов)</string>
     <string name="zaizao_error_empty_requirement">Сначала напишите запрос</string>
     <string name="zaizao_error_requirement_too_long">Запрос слишком длинный (максимум %1$d символов)</string>
-    <string name="zaizao_error_too_many_rounds">Уже %1$d раундов; замените текст и начните новую переделку</string>
     <string name="zaizao_error_no_model">Нет доступной модели: выберите её в настройках переделки или задайте чат-модель ассистенту</string>
     <string name="zaizao_error_empty_result">Модель не дала результата</string>
     <string name="workspace_editor_find">Найти</string>

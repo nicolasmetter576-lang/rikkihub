@@ -21,7 +21,6 @@ export interface PromptPolishConfig {
   minContextMessages: number;
   maxContextMessages: number;
   maxPromptChars: number;
-  maxInputChars: number;
 }
 
 export interface PromptPolishConfigPatch {

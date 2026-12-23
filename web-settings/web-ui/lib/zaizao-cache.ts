@@ -11,7 +11,6 @@ import type { ModelChoice } from "@overlay/types/settings";
 import {
   streamZaizao,
   ZAIZAO_MAX_REQUIREMENT_CHARS,
-  ZAIZAO_MAX_ROUNDS,
   type StreamZaizaoOptions,
   type ZaizaoEvent,
   type ZaizaoRequest,
@@ -71,7 +70,7 @@ export interface ZaizaoEntryState {
   drafts: ZaizaoDraft[];
 }
 
-export type ZaizaoSendError = "EMPTY_REQUIREMENT" | "REQUIREMENT_TOO_LONG" | "TOO_MANY_ROUNDS";
+export type ZaizaoSendError = "EMPTY_REQUIREMENT" | "REQUIREMENT_TOO_LONG";
 
 type Stream = (request: ZaizaoRequest, onEvent: (event: ZaizaoEvent) => void, options?: StreamZaizaoOptions) => Promise<void>;
 
@@ -212,7 +211,6 @@ export class ZaizaoEntry {
     if (!text) return "EMPTY_REQUIREMENT";
     if (text.length > ZAIZAO_MAX_REQUIREMENT_CHARS) return "REQUIREMENT_TOO_LONG";
     const base = zaizaoBase(this.state);
-    if (zaizaoHistory(this.state, base?.id ?? null).length + 1 > ZAIZAO_MAX_ROUNDS) return "TOO_MANY_ROUNDS";
     const round: ZaizaoRound = { number: this.state.rounds.length + 1, type: this.state.type, requirement: text, baseId: base?.id ?? null, draftIds: [] };
     this.update({ rounds: [...this.state.rounds, round], draftText: "", pinnedBase: null });
     this.run(this.newDraft(round.number), [], true, resume);

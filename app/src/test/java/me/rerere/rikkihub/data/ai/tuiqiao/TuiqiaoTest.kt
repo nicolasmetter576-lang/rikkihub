@@ -156,11 +156,11 @@ class TuiqiaoTest {
     }
 
     @Test
-    fun rejectsSameDuplicateAndBrokenMarkup() {
+    fun rejectsSameAndDuplicateButNotChangedMarkup() {
         val seen = setOf("叩")
         assertEquals(Tuiqiao.Rejection.SAME_AS_ORIGINAL, Tuiqiao.reject("推", TuiqiaoCandidate(" 推 ", ""), seen))
         assertEquals(Tuiqiao.Rejection.DUPLICATE, Tuiqiao.reject("推", TuiqiaoCandidate("叩", ""), seen))
-        assertEquals(Tuiqiao.Rejection.MARKUP, Tuiqiao.reject("推", TuiqiaoCandidate("**敲**", ""), seen))
+        assertNull(Tuiqiao.reject("推", TuiqiaoCandidate("**敲**", ""), seen))
         assertNull(Tuiqiao.reject("推", TuiqiaoCandidate("敲", ""), seen))
     }
 
@@ -204,17 +204,17 @@ class TuiqiaoTest {
             TuiqiaoCandidate("**推**", "同"), TuiqiaoCandidate("**敲**", "脆", "因为"), TuiqiaoCandidate("敲", "丢标记"),
             TuiqiaoCandidate(" **敲** ", "重复"),
         ))
-        assertEquals(listOf(TuiqiaoCandidate("**敲**", "脆", "")), first)
+        assertEquals(listOf(TuiqiaoCandidate("**敲**", "脆", ""), TuiqiaoCandidate("敲", "丢标记", markupChanged = true)), first)
         val rest = collector.offer(listOf(TuiqiaoCandidate("**叩**", "a"), TuiqiaoCandidate("**扣**", "b"), TuiqiaoCandidate("**拍**", "c")))
-        assertEquals(listOf("**叩**", "**扣**"), rest.map { it.text })
+        assertEquals(listOf("**叩**"), rest.map { it.text })
         assertNull(collector.failure())
     }
 
     @Test
     fun collectorExplainsWhyNothingWasShown() {
-        val broken = TuiqiaoCollector("**推**", 3, TuiqiaoExplanation.ONE_LINE)
-        assertTrue(broken.offer(listOf(TuiqiaoCandidate("敲", ""))).isEmpty())
-        assertEquals(TuiqiaoException.Reason.MARKUP_BROKEN, broken.failure())
+        val changed = TuiqiaoCollector("**推**", 3, TuiqiaoExplanation.ONE_LINE)
+        assertEquals(listOf(true, false), changed.offer(listOf(TuiqiaoCandidate("敲", ""), TuiqiaoCandidate("**叩**", ""))).map { it.markupChanged })
+        assertNull(changed.failure())
         val empty = TuiqiaoCollector("推", 3, TuiqiaoExplanation.ONE_LINE)
         assertTrue(empty.offer(listOf(TuiqiaoCandidate("推", ""))).isEmpty())
         assertEquals(TuiqiaoException.Reason.NO_CANDIDATES, empty.failure())
@@ -233,9 +233,8 @@ class TuiqiaoTest {
         assertEquals(TuiqiaoMode.PARAGRAPH, TuiqiaoPreparer.prepare(TuiqiaoConfig(), TuiqiaoRequest("a.md", source, 1, 4, TuiqiaoMode.PARAGRAPH)).mode)
         val empty = runCatching { TuiqiaoPreparer.prepare(TuiqiaoConfig(), TuiqiaoRequest("a.md", source, 1, 2)) }.exceptionOrNull()
         assertEquals(TuiqiaoException.Reason.EMPTY_SELECTION, (empty as TuiqiaoException).reason)
-        val long = "长".repeat(Tuiqiao.MAX_SELECTION_CHARS + 1)
-        val tooLong = runCatching { TuiqiaoPreparer.prepare(TuiqiaoConfig(), TuiqiaoRequest("a.md", long, 0, long.length)) }.exceptionOrNull()
-        assertEquals(TuiqiaoException.Reason.SELECTION_TOO_LONG, (tooLong as TuiqiaoException).reason)
+        val long = "长".repeat(50_000)
+        assertEquals(long, TuiqiaoPreparer.prepare(TuiqiaoConfig(), TuiqiaoRequest("a.md", long, 0, long.length)).original)
     }
 
     // ---------- 文件格式 ----------
@@ -341,8 +340,8 @@ class TuiqiaoTest {
         assertEquals(listOf(TuiqiaoCandidate("推（*门：疼*）", "", "w")),
             collector.offer(listOf(TuiqiaoCandidate("推（*门：疼*）", "tone", "w"), TuiqiaoCandidate("敲", ""))))
         val broken = TuiqiaoCollector("**推**", 1, TuiqiaoExplanation.ONE_LINE, Tuiqiao.MarkupPolicy.LENIENT)
-        assertTrue(broken.offer(listOf(TuiqiaoCandidate("推", ""))).isEmpty())
-        assertEquals(TuiqiaoException.Reason.MARKUP_BROKEN, broken.failure())
+        assertTrue(broken.offer(listOf(TuiqiaoCandidate("敲", ""))).single().markupChanged)
+        assertNull(broken.failure())
     }
 
     @Test

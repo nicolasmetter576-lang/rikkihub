@@ -58,7 +58,7 @@ import kotlin.uuid.Uuid
  * 服务端不存会话：浏览器每次发会话开始时的全文与选区、从原文到底稿的各轮（要求和完整回复）和本轮。
  *
  *   POST /api/zaizao/range  {fileName, source, start, end, expand?} -> {start, end, original, format}
- *     第一轮之前用：规整（去两端空白）选区，expand（SENTENCE / PARAGRAPH）时先扩到整句 / 整段；空或太长 400。
+ *     第一轮之前用：规整（去两端空白）选区，expand（SENTENCE / PARAGRAPH）时先扩到整句 / 整段；空选区 400。
  *   POST /api/zaizao  {fileName, source, start, end, includeAfter?, history?: [{type, requirement, output}],
  *                      type, requirement, avoid?: [text], record?} -> text/event-stream
  *     prepared {start, end, original, format}（规整后的实际替换区间）
@@ -70,7 +70,6 @@ import kotlin.uuid.Uuid
  *
  * 选区、要求、历史的问题在开流前返回 400；模型问题走 SSE 事件。
  */
-internal const val ZAIZAO_MAX_OUTPUT_CHARS = 64_000
 internal val ZAIZAO_STREAM_TIMEOUT = 600.seconds
 internal val ZAIZAO_UPDATE_INTERVAL = 150.milliseconds
 private val ZAIZAO_HEARTBEAT_PERIOD = 15.seconds
@@ -146,8 +145,6 @@ data class ZaizaoConfigDto(
     val extensions: List<String> = emptyList(),
     val maxRequirementChars: Int = ZaizaoConfig.MAX_REQUIREMENT_CHARS,
     val maxPromptChars: Int = ZaizaoConfig.MAX_PROMPT_CHARS,
-    val maxSelectionChars: Int = Zaizao.MAX_SELECTION_CHARS,
-    val maxRounds: Int = Zaizao.MAX_ROUNDS,
     val maxRecent: Int = ZaizaoConfig.MAX_RECENT,
 )
 
@@ -194,12 +191,8 @@ private fun zaizaoSelection(fileName: String?, source: String?, start: Int?, end
     return ZaizaoSelection(fileName?.trim()?.take(255).orEmpty().ifEmpty { "untitled.md" }, text, from, to)
 }
 
-private fun selectionError(e: ZaizaoException): Nothing = throw BadRequestException(
-    if (e.reason == ZaizaoException.Reason.SELECTION_TOO_LONG) "Selection is too long" else "Selection is empty"
-)
-
-/** 第一轮之前的选区（可扩到整句 / 整段）；空或太长是 400。 */
-internal fun zaizaoRange(body: ZaizaoRangeHttpRequest, cli: Boolean = false): ZaizaoRangeDto {
+/** 第一轮之前的选区（可扩到整句 / 整段）；空选区是 400。 */
+internal fun zaizaoRange(body: ZaizaoRangeHttpRequest): ZaizaoRangeDto {
     val selection = zaizaoSelection(body.fileName, body.source, body.start, body.end)
     val format = TuiqiaoFormat.of(selection.fileName)
     val grown = when (body.expand) {
@@ -209,9 +202,9 @@ internal fun zaizaoRange(body: ZaizaoRangeHttpRequest, cli: Boolean = false): Za
         else -> throw BadRequestException("Invalid 'expand'")
     }
     val range = try {
-        Zaizao.range(selection.source, grown.first, grown.last + 1, cli)
-    } catch (e: ZaizaoException) {
-        selectionError(e)
+        Zaizao.range(selection.source, grown.first, grown.last + 1)
+    } catch (_: ZaizaoException) {
+        throw BadRequestException("Selection is empty")
     }
     return ZaizaoRangeDto(range.first, range.last + 1, selection.source.substring(range.first, range.last + 1), format.name)
 }
@@ -219,15 +212,12 @@ internal fun zaizaoRange(body: ZaizaoRangeHttpRequest, cli: Boolean = false): Za
 /** 校验请求、规整选区并拼好消息；任何问题都是 400。 */
 internal fun prepareZaizaoRequest(settings: Settings, body: ZaizaoHttpRequest): ZaizaoPrepared {
     val selection = zaizaoSelection(body.fileName, body.source, body.start, body.end)
-    val model = settings.panelModel(body.modelId)?.let { settings.findModelById(it) } ?: ZaizaoHandler.resolveModel(settings)
-    val cli = settings.isCli(model)
+    settings.panelModel(body.modelId)
     val history = body.history.mapIndexed { index, turn ->
         val output = turn.output ?: throw BadRequestException("Missing 'history[$index].output'")
-        if (!cli && output.length > ZAIZAO_MAX_OUTPUT_CHARS) throw BadRequestException("'history[$index].output' is too long")
         ZaizaoTurn(ZaizaoRound(parseType(turn.type, "history[$index].type"), turn.requirement.orEmpty()), output)
     }
     if (body.avoid.size > Zaizao.MAX_AVOID) throw BadRequestException("At most ${Zaizao.MAX_AVOID} 'avoid' drafts")
-    if (!cli && body.avoid.any { it.length > ZAIZAO_MAX_OUTPUT_CHARS }) throw BadRequestException("'avoid' draft is too long")
     val request = ZaizaoRequest(
         fileName = selection.fileName,
         source = selection.source,
@@ -239,14 +229,12 @@ internal fun prepareZaizaoRequest(settings: Settings, body: ZaizaoHttpRequest): 
         avoid = body.avoid,
     )
     return try {
-        Zaizao.prepare(settings.zaizao, request, cli)
+        Zaizao.prepare(settings.zaizao, request)
     } catch (e: ZaizaoException) {
         throw BadRequestException(
             when (e.reason) {
-                ZaizaoException.Reason.SELECTION_TOO_LONG -> "Selection is too long"
                 ZaizaoException.Reason.EMPTY_REQUIREMENT -> "'requirement' is empty"
                 ZaizaoException.Reason.REQUIREMENT_TOO_LONG -> "'requirement' is too long"
-                ZaizaoException.Reason.TOO_MANY_ROUNDS -> "Too many rounds"
                 else -> "Selection is empty"
             }
         )
@@ -353,9 +341,8 @@ fun Route.zaizaoRoutes(settingsStore: SettingsStore, handler: ZaizaoHandler) {
             } catch (_: Exception) {
                 throw BadRequestException("Invalid request body")
             }
-            val current = settingsStore.settingsFlow.value
-            val model = current.panelModel(body.modelId)?.let { current.findModelById(it) } ?: ZaizaoHandler.resolveModel(current)
-            call.respond(HttpStatusCode.OK, zaizaoRange(body, current.isCli(model)))
+            settingsStore.settingsFlow.value.panelModel(body.modelId)
+            call.respond(HttpStatusCode.OK, zaizaoRange(body))
         }
         post {
             val body = try {

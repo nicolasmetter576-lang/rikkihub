@@ -43,7 +43,7 @@ data class ZaizaoOutput(val plan: String, val result: String)
 
 class ZaizaoException(val reason: Reason, message: String? = null) : RuntimeException(message ?: reason.name) {
     enum class Reason {
-        EMPTY_SELECTION, SELECTION_TOO_LONG, EMPTY_REQUIREMENT, REQUIREMENT_TOO_LONG, TOO_MANY_ROUNDS, NO_MODEL, EMPTY_RESULT,
+        EMPTY_SELECTION, EMPTY_REQUIREMENT, REQUIREMENT_TOO_LONG, NO_MODEL, EMPTY_RESULT,
     }
 }
 
@@ -52,16 +52,11 @@ class ZaizaoException(val reason: Reason, message: String? = null) : RuntimeExce
  * 选区规整、扩句扩段、格式档复用推敲的 [Tuiqiao] / [TuiqiaoFormat]。
  */
 object Zaizao {
-    const val MAX_SELECTION_CHARS = 5000
-    const val MAX_ROUNDS = 20
     const val MAX_AVOID = 10
 
-    /** 去掉两端空白后的选区；空或超过 [MAX_SELECTION_CHARS] 时抛 [ZaizaoException]。 */
-    fun range(source: String, start: Int, end: Int, cli: Boolean = false): IntRange {
-        val range = Tuiqiao.normalizeRange(source, start, end) ?: throw ZaizaoException(ZaizaoException.Reason.EMPTY_SELECTION)
-        if (!cli && range.last + 1 - range.first > MAX_SELECTION_CHARS) throw ZaizaoException(ZaizaoException.Reason.SELECTION_TOO_LONG)
-        return range
-    }
+    /** 去掉两端空白后的选区；为空时抛 [ZaizaoException]。 */
+    fun range(source: String, start: Int, end: Int): IntRange =
+        Tuiqiao.normalizeRange(source, start, end) ?: throw ZaizaoException(ZaizaoException.Reason.EMPTY_SELECTION)
 
     fun context(source: String, range: IntRange, includeAfter: Boolean): ZaizaoContext {
         val end = range.last + 1
@@ -85,10 +80,9 @@ object Zaizao {
      * 拼出多轮消息：第一条 user 是文档 + 第一轮，之后每轮是「上一稿的完整回复（assistant）+ 本轮（user）」。
      * [ZaizaoRequest.avoid] 附在最后一条 user 消息里。
      */
-    fun prepare(config: ZaizaoConfig, request: ZaizaoRequest, cli: Boolean = false): ZaizaoPrepared {
-        val range = range(request.source, request.start, request.end, cli)
+    fun prepare(config: ZaizaoConfig, request: ZaizaoRequest): ZaizaoPrepared {
+        val range = range(request.source, request.start, request.end)
         val rounds = request.history.map { it.round } + request.round
-        if (rounds.size > MAX_ROUNDS) throw ZaizaoException(ZaizaoException.Reason.TOO_MANY_ROUNDS)
         rounds.forEach { checkRequirement(it.requirement) }
         val avoid = request.avoid.filter { it.isNotBlank() }.takeLast(MAX_AVOID)
         val format = TuiqiaoFormat.of(request.fileName)

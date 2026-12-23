@@ -134,7 +134,7 @@ class CliLongTextTest {
         assertTrue(events.any { it.current == 2 && it.completedText == "第一段" })
     }
 
-    @Test fun mixedSlotsRejectOnlyLegacyModelAndCanRetryUsingSameRole() = runBlocking {
+    @Test fun mixedSlotsSendLongSelectionsToEveryModel() = runBlocking {
         val local = testChatModel()
         val remote = testChatModel().copy(modelId = "remote")
         val role = TuiqiaoRole(name = "旁白", prompt = "角色提示", modelId = remote.id)
@@ -145,14 +145,17 @@ class CliLongTextTest {
             textStepScript("""{"text":"第一稿。","tone":"明快"}""", finishReason = "end_turn"),
             textStepScript("""{"text":"第二稿。"}""", finishReason = "end_turn"),
         )))
+        val api = ScriptedProvider(ArrayDeque(listOf(textStepScript("""{"text":"旁白稿。"}""", finishReason = "stop"))))
         val handler = TuiqiaoHandler(ProviderManager(OkHttpClient(), FakeContext(temp.newFolder())).apply {
             registerProvider("antigravity_cli", provider)
+            registerProvider("openai", api)
         })
         val prepared = TuiqiaoPreparer.prepare(setting, TuiqiaoRequest("a.txt", "长。".repeat(2000), 0, 4000))
         val output = handler.events(setting, prepared).toList()
-        assertEquals(TuiqiaoException.Reason.SELECTION_TOO_LONG, output.filterIsInstance<TuiqiaoEvent.SlotFailed>().single().reason)
-        assertEquals("第一稿。", output.filterIsInstance<TuiqiaoEvent.Candidate>().single().candidate.text)
-        val retry = handler.retrySlotWithModel(setting, prepared, role.id.toString(), local.id, "high").toList()
+        assertTrue(output.none { it is TuiqiaoEvent.SlotFailed })
+        assertEquals(setOf("第一稿。", "旁白稿。"), output.filterIsInstance<TuiqiaoEvent.Candidate>().map { it.candidate.text }.toSet())
+        assertTrue(api.streamMessages.single().single().toText().contains("长。".repeat(2000)))
+        val retry = handler.events(setting, prepared.only(role.id.toString())!!.copy(modelId = local.id, cliEffort = "high")).toList()
         assertEquals("第二稿。", (retry.single() as TuiqiaoEvent.Candidate).candidate.text)
         assertEquals("high", provider.streamParams.last().cliEffort)
         assertTrue(provider.streamMessages.last().single().toText().contains("角色提示"))

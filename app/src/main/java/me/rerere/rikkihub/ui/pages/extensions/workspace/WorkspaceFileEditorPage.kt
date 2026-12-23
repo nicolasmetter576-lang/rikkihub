@@ -100,10 +100,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.Screen
-import me.rerere.rikkihub.data.ai.tuiqiao.Tuiqiao
-import me.rerere.rikkihub.data.ai.zaizao.Zaizao
 import me.rerere.rikkihub.data.ai.tuiqiao.TuiqiaoCandidate
-import me.rerere.rikkihub.data.ai.tuiqiao.TuiqiaoException
 import me.rerere.rikkihub.data.ai.zaizao.ZaizaoException
 import me.rerere.rikkihub.data.datastore.SettingsStore
 import me.rerere.rikkihub.data.repository.WorkspaceRepository
@@ -519,14 +516,12 @@ internal fun WorkspaceFileEditorPane(
     val tuiqiaoChangedMessage = stringResource(R.string.tuiqiao_source_changed)
     val tuiqiaoCopiedMessage = stringResource(R.string.tuiqiao_copied)
     val tuiqiaoEmptyMessage = stringResource(R.string.tuiqiao_error_empty)
-    val tuiqiaoTooLongMessage = stringResource(R.string.tuiqiao_error_too_long, Tuiqiao.MAX_SELECTION_CHARS)
     val tuiqiaoVm: WorkspaceTuiqiaoViewModel = viewModel(key = "workspace-tuiqiao:$fileKey") {
         WorkspaceTuiqiaoViewModel(tuiqiaoCache, settingsStore, fileKey, tuiqiaoHandler, runtime)
     }
     val zaizaoVm: WorkspaceZaizaoViewModel = viewModel(key = "workspace-zaizao:$fileKey") {
         WorkspaceZaizaoViewModel(zaizaoCache, settingsStore, fileKey, zaizaoHandler)
     }
-    val zaizaoTooLongMessage = stringResource(R.string.zaizao_error_too_long, Zaizao.MAX_SELECTION_CHARS)
     // 推敲 replaces source text, so it needs what autosave needs; only file types enabled in its settings.
     val tuiqiaoConfig = LocalSettings.current.tuiqiao
     val canTuiqiao = editable && tuiqiaoConfig.enabledFor(fileName) && !loading && !loadError &&
@@ -543,7 +538,6 @@ internal fun WorkspaceFileEditorPane(
         tableFlush.flushNow()
         when (tuiqiaoVm.open(fileName, textState.text.toString(), start, end)) {
             null -> Unit
-            TuiqiaoException.Reason.SELECTION_TOO_LONG -> toaster.show(tuiqiaoTooLongMessage, type = ToastType.Info)
             else -> toaster.show(tuiqiaoEmptyMessage, type = ToastType.Info)
         }
     }
@@ -552,7 +546,6 @@ internal fun WorkspaceFileEditorPane(
         tableFlush.flushNow()
         when (zaizaoVm.open(fileName, textState.text.toString(), start, end)) {
             null -> Unit
-            ZaizaoException.Reason.SELECTION_TOO_LONG -> toaster.show(zaizaoTooLongMessage, type = ToastType.Info)
             else -> toaster.show(tuiqiaoEmptyMessage, type = ToastType.Info)
         }
     }
@@ -1083,13 +1076,12 @@ internal fun WorkspaceFileEditorPane(
             session = tuiqiaoSession,
             entry = tuiqiaoVm.entry!!,
             onResume = tuiqiaoVm::resume,
-            onRetryWithCli = tuiqiaoVm::retryWithCli,
             onSelectModel = { model, effort ->
                 val source = textState.text.toString()
                 if (tuiqiaoSession.end > source.length ||
                     source.substring(tuiqiaoSession.start, tuiqiaoSession.end) != tuiqiaoSession.original
                 ) toaster.show(tuiqiaoChangedMessage, type = ToastType.Error)
-                else if (tuiqiaoVm.select(source, model, effort) != null) toaster.show(tuiqiaoTooLongMessage)
+                else if (tuiqiaoVm.select(source, model, effort) != null) toaster.show(tuiqiaoEmptyMessage)
             },
             status = tuiqiaoVm.status,
             slotStatus = tuiqiaoVm.slotStatus,

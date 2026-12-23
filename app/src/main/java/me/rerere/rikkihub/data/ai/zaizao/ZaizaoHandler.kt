@@ -125,7 +125,6 @@ class ZaizaoHandler(
             emit(ZaizaoProgress("", plan, text, output, true))
             return@flow
         }
-        if (prepared.original.length > Zaizao.MAX_SELECTION_CHARS) throw ZaizaoException(ZaizaoException.Reason.SELECTION_TOO_LONG)
         val handler = usageRecorder.wrapOrSelf(providerManager.getProviderByType(provider), UsageTag(UsageSource.ZAIZAO))
         var messages = prepared.messages
         val chunks = StreamChunkHandler(model)

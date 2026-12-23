@@ -190,6 +190,7 @@ internal class FloatingTranslateSession(
         emptyScreenMessage: String,
         visionUnsupportedMessage: String,
         truncatedMessage: String,
+        incompleteMessage: String,
         protocolErrorMessage: String,
         localCli: Boolean = false,
     ) {
@@ -234,6 +235,7 @@ internal class FloatingTranslateSession(
                                         )
                                     }
                                     translatedText = finalOutcome.translatedText
+                                    if (finalOutcome.incomplete) errorMessage = incompleteMessage
                                     emptyResult = finalOutcome.translatedText.isBlank()
                                 }
                             }

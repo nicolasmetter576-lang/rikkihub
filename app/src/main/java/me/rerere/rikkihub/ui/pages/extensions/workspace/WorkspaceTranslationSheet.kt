@@ -64,6 +64,7 @@ import me.rerere.hugeicons.stroke.Cancel01
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.data.ai.TranslationHandler
 import me.rerere.rikkihub.data.ai.supportsTextTranslation
+import me.rerere.rikkihub.data.ai.prompts.MARKDOWN_TRANSLATION_RULE
 import me.rerere.rikkihub.data.ai.translationModel
 import me.rerere.rikkihub.data.ai.tuiqiao.Tuiqiao
 import me.rerere.rikkihub.ui.components.ai.ModelListSheet
@@ -164,8 +165,8 @@ internal fun WorkspaceTranslationSheet(
         !enabled -> null
         blocked != null -> blocked
         error != null -> stringResource(error)
-        markupChanged -> stringResource(R.string.workspace_translate_markup)
         failedApply -> stringResource(R.string.workspace_translate_apply_failed)
+        markupChanged -> stringResource(R.string.workspace_translate_markup)
         else -> null
     }
 
@@ -174,7 +175,9 @@ internal fun WorkspaceTranslationSheet(
     if (run != null && loading && !closing) LaunchedEffect(run) {
         try {
             handler.translateText(
-                settings = selected,
+                settings = if (markdown) {
+                    selected.copy(translatePrompt = MARKDOWN_TRANSLATION_RULE + selected.translatePrompt)
+                } else selected,
                 sourceText = session.original,
                 targetLanguage = language,
                 sensitiveContent = selected.providers.cliFor(modelId) == null,
@@ -305,7 +308,7 @@ internal fun WorkspaceTranslationSheet(
                         Text(stringResource(R.string.copy), Modifier.padding(start = 6.dp))
                     }
                     Button(
-                        enabled = enabled && blocked == null && !markupChanged && preview != null && preview != session.original,
+                        enabled = enabled && blocked == null && preview != null && preview != session.original,
                         onClick = {
                             if (preview != null && request === run && !applying && !closing) {
                                 applying = true

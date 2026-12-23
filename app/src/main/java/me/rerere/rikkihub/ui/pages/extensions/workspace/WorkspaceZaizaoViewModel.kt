@@ -35,7 +35,7 @@ internal class WorkspaceZaizaoViewModel(
     /** Shows 再造 for `source[start, end)`: the kept session for this text, else a new one. Returns why the selection is unusable. */
     fun open(fileName: String, source: String, start: Int, end: Int): ZaizaoException.Reason? {
         val range = try {
-            Zaizao.range(source, start, end, cli = true)
+            Zaizao.range(source, start, end)
         } catch (e: ZaizaoException) {
             return e.reason
         }
@@ -60,7 +60,7 @@ internal class WorkspaceZaizaoViewModel(
         if (current.started || !current.matches(source)) return null
         val grown = grow(current.liveStart, current.liveEnd, current.format)
         val range = try {
-            Zaizao.range(source, grown.first, grown.last + 1, cli = true)
+            Zaizao.range(source, grown.first, grown.last + 1)
         } catch (e: ZaizaoException) {
             return e.reason
         }

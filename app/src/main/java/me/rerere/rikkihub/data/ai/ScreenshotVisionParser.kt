@@ -1,10 +1,10 @@
 package me.rerere.rikkihub.data.ai
 
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.contentOrNull
 import me.rerere.ai.ui.MessageStopReason
 import me.rerere.ai.ui.classifyProviderFinishReason
 import java.util.Locale
@@ -33,44 +33,8 @@ object ScreenshotVisionParser {
         RegexOption.IGNORE_CASE,
     )
 
-    private val REFUSAL_PATTERNS = listOf(
-        "i'm sorry",
-        "i am sorry",
-        "sorry, i can't",
-        "sorry, i cannot",
-        "i cannot assist",
-        "i can't assist",
-        "i cannot fulfill",
-        "i can't fulfill",
-        "i cannot help",
-        "i can't help",
-        "i cannot view",
-        "i can't view",
-        "i cannot see the image",
-        "i can't see the image",
-        "i cannot read the image",
-        "i can't read the image",
-        "i cannot process",
-        "i can't process",
-        "i'm unable to",
-        "i am unable to",
-        "unable to process the image",
-        "unable to read the image",
-        "as an ai",
-        "no image provided",
-        "please provide an image",
-        "抱歉，我无法",
-        "抱歉,我无法",
-        "对不起，我无法",
-        "对不起,我无法",
-        "作为一个ai",
-        "作为人工智能",
-        "我无法查看",
-        "我无法处理",
-        "我无法识别",
-        "我无法协助",
-        "请提供图片",
-    )
+    /** 以 `[` 开头且像 JSON 数组；「[菜单] 设置」这类译文不算。 */
+    private val JSON_ARRAY_REGEX = Regex("""^\[\s*[\[{"\]]""")
 
     fun buildPrompt(targetLanguage: Locale): String {
         val displayName = targetLanguage.getDisplayName(Locale.ENGLISH).trim()
@@ -143,7 +107,7 @@ object ScreenshotVisionParser {
             return parseFinalJson(stripped, isTruncated, rawLength)
         }
 
-        if (stripped.startsWith("[")) {
+        if (JSON_ARRAY_REGEX.containsMatchIn(stripped)) {
             return if (isTruncated) {
                 ScreenshotVisionParsed.Truncated(partialSource = "", partialTranslation = "")
             } else {
@@ -155,11 +119,9 @@ object ScreenshotVisionParser {
             return parseFinalTags(stripped, isTruncated, rawLength)
         }
 
-        if (isTruncated) {
+        if (stripped.none { it.isLetterOrDigit() }) return ScreenshotVisionParsed.ProtocolError(rawLength)
+        if (isTruncated || hadUnclosedFence) {
             return ScreenshotVisionParsed.Truncated(partialSource = "", partialTranslation = stripped)
-        }
-        if (hadUnclosedFence || looksLikeRefusalOrGarbage(stripped)) {
-            return ScreenshotVisionParsed.ProtocolError(rawLength)
         }
 
         return ScreenshotVisionParsed.Complete(sourceText = "", translatedText = stripped)
@@ -170,45 +132,34 @@ object ScreenshotVisionParser {
         isTruncated: Boolean,
         rawLength: Int,
     ): ScreenshotVisionParsed {
-        val parsedObject = runCatching { Json.parseToJsonElement(stripped) as? JsonObject }.getOrNull()
+        // JSON 后面多出来的文字不影响取译文。
+        val parsedObject = listOfNotNull(
+            stripped,
+            if ('}' in stripped) stripped.substringBeforeLast('}') + "}" else null,
+        ).firstNotNullOfOrNull {
+            runCatching { Json.parseToJsonElement(it) as? JsonObject }.getOrNull()
+        }
         if (parsedObject == null) {
-            if (isTruncated) {
-                val partial = scanPartialJsonObject(stripped)
-                return ScreenshotVisionParsed.Truncated(
+            val partial = scanPartialJsonObject(stripped)
+            val translation = partial.translation.orEmpty().trim()
+            return if (isTruncated || translation.isNotEmpty()) {
+                ScreenshotVisionParsed.Truncated(
                     partialSource = partial.source.orEmpty().trim(),
-                    partialTranslation = partial.translation.orEmpty().trim(),
+                    partialTranslation = translation,
                 )
+            } else {
+                ScreenshotVisionParsed.ProtocolError(rawLength)
             }
-            return ScreenshotVisionParsed.ProtocolError(rawLength)
         }
 
         val hasKnownKey = "empty" in parsedObject || "source" in parsedObject || "translation" in parsedObject
         if (!hasKnownKey) return ScreenshotVisionParsed.ProtocolError(rawLength)
 
-        val emptyElem = parsedObject["empty"]
-        val emptyFlag = when (emptyElem) {
-            null, JsonNull -> null
-            is JsonPrimitive -> emptyElem.booleanOrNull ?: return ScreenshotVisionParsed.ProtocolError(rawLength)
-            else -> return ScreenshotVisionParsed.ProtocolError(rawLength)
-        }
-
-        val sourceElem = parsedObject["source"]
-        val source = when (sourceElem) {
-            null, JsonNull -> ""
-            is JsonPrimitive -> {
-                if (!sourceElem.isString) return ScreenshotVisionParsed.ProtocolError(rawLength)
-                sourceElem.content.trim()
-            }
-            else -> return ScreenshotVisionParsed.ProtocolError(rawLength)
-        }
-
-        val translationElem = parsedObject["translation"]
-        val translation = when (translationElem) {
-            null, JsonNull -> ""
-            is JsonPrimitive -> {
-                if (!translationElem.isString) return ScreenshotVisionParsed.ProtocolError(rawLength)
-                translationElem.content.trim()
-            }
+        val emptyFlag = (parsedObject["empty"] as? JsonPrimitive)?.booleanOrNull
+        val source = (parsedObject["source"] as? JsonPrimitive)?.contentOrNull.orEmpty().trim()
+        val translation = when (val element = parsedObject["translation"]) {
+            null -> ""
+            is JsonPrimitive -> element.contentOrNull.orEmpty().trim()
             else -> return ScreenshotVisionParsed.ProtocolError(rawLength)
         }
 
@@ -233,68 +184,17 @@ object ScreenshotVisionParser {
         isTruncated: Boolean,
         rawLength: Int,
     ): ScreenshotVisionParsed {
-        val srcOpen = SOURCE_OPEN_REGEX.find(stripped)
-        val dstOpen = TRANSLATION_OPEN_REGEX.find(stripped)
-
-        if (srcOpen != null && dstOpen != null && dstOpen.range.first >= srcOpen.range.last) {
-            val srcOpenEnd = srcOpen.range.last + 1
-            val dstOpenStart = dstOpen.range.first
-            val dstOpenEnd = dstOpen.range.last + 1
-
-            val srcClose = SOURCE_CLOSE_REGEX.findAll(stripped.substring(srcOpenEnd, dstOpenStart)).lastOrNull()
-            val dstClose = TRANSLATION_CLOSE_REGEX.findAll(stripped.substring(dstOpenEnd)).lastOrNull()
-
-            if (srcClose != null && dstClose != null) {
-                val src = stripped.substring(srcOpenEnd, srcOpenEnd + srcClose.range.first).trim()
-                val dst = stripped.substring(dstOpenEnd, dstOpenEnd + dstClose.range.first).trim()
-                return when {
-                    src.isEmpty() && dst.isEmpty() -> ScreenshotVisionParsed.EmptyScreen
-                    dst.isNotEmpty() -> ScreenshotVisionParsed.Complete(sourceText = src, translatedText = dst)
-                    isTruncated -> ScreenshotVisionParsed.Truncated(partialSource = src, partialTranslation = "")
-                    else -> ScreenshotVisionParsed.ProtocolError(rawLength)
-                }
-            }
-
-            val (partialSrc, partialDst) = extractStreamingTags(stripped)
-            return if (isTruncated) {
-                ScreenshotVisionParsed.Truncated(partialSource = partialSrc, partialTranslation = partialDst)
-            } else {
-                ScreenshotVisionParsed.ProtocolError(rawLength)
-            }
-        }
-
-        if (srcOpen == null && dstOpen != null) {
-            val dstOpenEnd = dstOpen.range.last + 1
-            val dstClose = TRANSLATION_CLOSE_REGEX.findAll(stripped.substring(dstOpenEnd)).lastOrNull()
-            if (dstClose != null) {
-                val dst = stripped.substring(dstOpenEnd, dstOpenEnd + dstClose.range.first).trim()
-                return if (dst.isEmpty()) {
-                    ScreenshotVisionParsed.EmptyScreen
-                } else {
-                    ScreenshotVisionParsed.Complete(sourceText = "", translatedText = dst)
-                }
-            }
-            val partialDst = stripTrailingPartialTag(stripped.substring(dstOpenEnd), "</translation>").trim()
-            return if (isTruncated) {
-                ScreenshotVisionParsed.Truncated(partialSource = "", partialTranslation = partialDst)
-            } else {
-                ScreenshotVisionParsed.ProtocolError(rawLength)
-            }
-        }
-
-        if (srcOpen != null) {
-            val (partialSrc, _) = extractStreamingTags(stripped)
-            return if (isTruncated) {
-                ScreenshotVisionParsed.Truncated(partialSource = partialSrc, partialTranslation = "")
-            } else {
-                ScreenshotVisionParsed.ProtocolError(rawLength)
-            }
-        }
-
-        return if (isTruncated) {
-            ScreenshotVisionParsed.Truncated(partialSource = "", partialTranslation = "")
-        } else {
-            ScreenshotVisionParsed.ProtocolError(rawLength)
+        val (source, translation) = extractStreamingTags(stripped)
+        val translationOpen = TRANSLATION_OPEN_REGEX.find(stripped)
+        val closed = translationOpen != null &&
+            TRANSLATION_CLOSE_REGEX.containsMatchIn(stripped.substring(translationOpen.range.last + 1))
+        return when {
+            translation.isNotEmpty() && closed ->
+                ScreenshotVisionParsed.Complete(sourceText = source, translatedText = translation)
+            translation.isNotEmpty() || isTruncated ->
+                ScreenshotVisionParsed.Truncated(partialSource = source, partialTranslation = translation)
+            closed && source.isEmpty() -> ScreenshotVisionParsed.EmptyScreen
+            else -> ScreenshotVisionParsed.ProtocolError(rawLength)
         }
     }
 
@@ -378,12 +278,6 @@ object ScreenshotVisionParser {
             afterOpen.trim()
         }
         return cleaned to true
-    }
-
-    private fun looksLikeRefusalOrGarbage(text: String): Boolean {
-        if (text.none { it.isLetterOrDigit() }) return true
-        val normalized = text.trim().lowercase(Locale.ROOT)
-        return REFUSAL_PATTERNS.any { pattern -> normalized.contains(pattern) }
     }
 
     private data class PartialJsonScan(

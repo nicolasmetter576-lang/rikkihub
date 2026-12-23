@@ -117,10 +117,9 @@ object QubaguRefine {
         }
     }
 
-    /** 改写能不能用：有内容、还是一句话、长度不离谱、没有保留被标出的套话。 */
+    /** 改写能不能用：有内容、和原句不同、没有保留被标出的套话。 */
     fun accepts(target: QubaguRefineTarget, rewrite: String): Boolean =
-        rewrite.isNotBlank() && '\n' !in rewrite && rewrite != target.sentence &&
-            rewrite.length <= target.sentence.length * 2 + 20 && target.phrases.none { it in rewrite }
+        rewrite.isNotBlank() && rewrite != target.sentence && target.phrases.none { it in rewrite }
 
     /**
      * 把能用的改写并进记录：每句成为一条覆盖整句的改动（已应用），句内原有的改动被它取代。

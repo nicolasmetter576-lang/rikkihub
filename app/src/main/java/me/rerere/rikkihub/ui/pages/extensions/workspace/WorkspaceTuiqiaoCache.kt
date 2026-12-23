@@ -4,7 +4,6 @@ import me.rerere.rikkihub.ui.components.ai.LongTextRun
 import me.rerere.rikkihub.data.ai.LongTextCheckpoint
 import me.rerere.rikkihub.data.ai.LongTextTask
 import me.rerere.rikkihub.data.cli.AntigravityCliRuntime
-import me.rerere.ai.provider.Model
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
@@ -30,7 +29,6 @@ internal class WorkspaceTuiqiaoEntry(val fileKey: String, prepared: TuiqiaoPrepa
     var work by mutableStateOf<LongTextRun?>(null)
     var pending by mutableStateOf<LongTextCheckpoint?>(null)
     internal var generate: ((TuiqiaoPrepared, LongTextTask) -> Flow<TuiqiaoEvent>)? = null
-    val overrides = mutableMapOf<String, Model>()
     val slotStatus = mutableStateMapOf<String, WorkspaceTuiqiaoStatus>()
     val items = mutableStateListOf<WorkspaceTuiqiaoItem>()
     internal var prepared: TuiqiaoPrepared = prepared
@@ -120,13 +118,11 @@ internal class WorkspaceTuiqiaoCache(
     }
 
     /** Re-runs one slot of [entry]; ignored while that slot is still loading. */
-    fun retrySlot(entry: WorkspaceTuiqiaoEntry, key: String, model: Model? = null) {
+    fun retrySlot(entry: WorkspaceTuiqiaoEntry, key: String) {
         val only = entry.prepared.only(key) ?: return
         if (entry.slotStatus[key] == WorkspaceTuiqiaoStatus.Loading) return
         entry.items.removeAll { it.slot == key }
-        if (model != null) entry.overrides[key] = model
-        val target = entry.overrides[key]?.let { only.copy(modelId = it.id, cliEffort = null) } ?: only
-        run(entry, target, retry = model == null)
+        run(entry, only, retry = true)
     }
 
     /** Drops [entry] (its text was replaced), cancelling what is still running. */

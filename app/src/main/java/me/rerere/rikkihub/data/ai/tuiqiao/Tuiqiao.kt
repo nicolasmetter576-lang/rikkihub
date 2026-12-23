@@ -8,8 +8,8 @@ import kotlinx.serialization.json.contentOrNull
 /** 发给模型的上下文：选区前的全部原文、选区、选区后最多几句。 */
 data class TuiqiaoContext(val before: String, val selection: String, val after: String)
 
-/** 一条候选改写。[why] 在解释关闭或模型没写时为空。 */
-data class TuiqiaoCandidate(val text: String, val tone: String, val why: String = "")
+/** 一条候选改写。[why] 在解释关闭或模型没写时为空；[markupChanged] 表示 Markdown 标记和原文对不上，界面会标注。 */
+data class TuiqiaoCandidate(val text: String, val tone: String, val why: String = "", val markupChanged: Boolean = false)
 
 /**
  * 推敲的纯函数部分（App 与 Web 共用）：档位判定、选区规整与扩展、上下文截取、
@@ -17,7 +17,6 @@ data class TuiqiaoCandidate(val text: String, val tone: String, val why: String 
  * 扩句/扩段按 [TuiqiaoFormat] 区分 Markdown 与纯文本。
  */
 object Tuiqiao {
-    const val MAX_SELECTION_CHARS = 3000
     const val AFTER_SENTENCES = 3
     const val AFTER_MAX_CHARS = 300
 
@@ -257,23 +256,28 @@ object Tuiqiao {
     private const val URL_INDEX = 7
 
     /** 候选的标记校验方式：常规候选完全一致，角色候选可新增，纯文本不校验。 */
-    enum class MarkupPolicy { STRICT, LENIENT, NONE }
+    enum class MarkupPolicy {
+        STRICT, LENIENT, NONE;
 
-    enum class Rejection { SAME_AS_ORIGINAL, DUPLICATE, MARKUP }
+        fun changed(original: String, candidate: String): Boolean = when (this) {
+            STRICT -> !keepsMarkup(original, candidate)
+            LENIENT -> !keepsMarkupLeniently(original, candidate)
+            NONE -> false
+        }
+    }
+
+    enum class Rejection { SAME_AS_ORIGINAL, DUPLICATE }
 
     /** 判断一条候选能否显示；[seen] 为已接受的候选文字（规整后）。 */
     fun reject(
         original: String,
         candidate: TuiqiaoCandidate,
         seen: Set<String>,
-        markup: MarkupPolicy = MarkupPolicy.STRICT,
     ): Rejection? {
         val key = squash(candidate.text)
         return when {
             key == squash(original) -> Rejection.SAME_AS_ORIGINAL
             key in seen -> Rejection.DUPLICATE
-            markup == MarkupPolicy.STRICT && !keepsMarkup(original, candidate.text) -> Rejection.MARKUP
-            markup == MarkupPolicy.LENIENT && !keepsMarkupLeniently(original, candidate.text) -> Rejection.MARKUP
             else -> null
         }
     }

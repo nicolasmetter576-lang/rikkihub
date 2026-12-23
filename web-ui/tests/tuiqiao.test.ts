@@ -9,7 +9,6 @@ import {
   tuiqiaoRolesPatch,
   tuiqiaoSelectionUsable,
   TUIQIAO_DEFAULT_EXTENSIONS,
-  TUIQIAO_MAX_SELECTION_CHARS,
   type TuiqiaoEvent,
 } from "../app/overlay/lib/tuiqiao";
 
@@ -71,14 +70,12 @@ test("roles patch drops the read-only modelMissing flag", () => {
   );
 });
 
-test("selection usable: trimmed, non-empty and within the limit", () => {
+test("selection usable: trimmed and non-empty, whatever its length", () => {
   assert.ok(tuiqiaoSelectionUsable("僧推月下门", 1, 2));
   assert.ok(!tuiqiaoSelectionUsable("a   b", 1, 4));
   assert.ok(!tuiqiaoSelectionUsable("abc", 2, 2));
   assert.ok(!tuiqiaoSelectionUsable("abc", 0, 4));
-  const long = "长".repeat(TUIQIAO_MAX_SELECTION_CHARS + 1);
-  assert.ok(!tuiqiaoSelectionUsable(long, 0, long.length));
-  assert.ok(tuiqiaoSelectionUsable(` ${long.slice(1)} `, 0, long.length + 1));
+  assert.ok(tuiqiaoSelectionUsable("长".repeat(50_000), 0, 50_000));
 });
 
 test("change: replaces only when the original is still there", () => {

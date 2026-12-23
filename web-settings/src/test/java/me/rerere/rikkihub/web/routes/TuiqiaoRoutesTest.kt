@@ -94,15 +94,15 @@ class TuiqiaoRoutesTest {
     }
 
     @Test
-    fun `prepare rejects missing, out of range, blank, too long and bad mode`() {
+    fun `prepare rejects missing, out of range, blank, oversized source and bad mode`() {
         badRequest { prepareTuiqiaoRequest(settings, TuiqiaoHttpRequest(source = null, start = 0, end = 1)) }
         badRequest { prepareTuiqiaoRequest(settings, TuiqiaoHttpRequest(source = "abc", start = null, end = 1)) }
         badRequest { prepareTuiqiaoRequest(settings, TuiqiaoHttpRequest(source = "abc", start = 2, end = 2)) }
         badRequest { prepareTuiqiaoRequest(settings, TuiqiaoHttpRequest(source = "abc", start = 0, end = 4)) }
         badRequest { prepareTuiqiaoRequest(settings, TuiqiaoHttpRequest(source = "a  b", start = 1, end = 3)) }
         badRequest { prepareTuiqiaoRequest(settings, TuiqiaoHttpRequest(source = "abc", start = 0, end = 1, mode = "LINE")) }
-        val long = "长".repeat(3001)
-        badRequest { prepareTuiqiaoRequest(settings, TuiqiaoHttpRequest(source = long, start = 0, end = long.length)) }
+        val long = "长".repeat(50_000)
+        assertEquals(long, prepareTuiqiaoRequest(settings, TuiqiaoHttpRequest(source = long, start = 0, end = long.length)).original)
         val huge = "a".repeat(TUIQIAO_MAX_SOURCE_CHARS + 1)
         badRequest { prepareTuiqiaoRequest(settings, TuiqiaoHttpRequest(source = huge, start = 0, end = 1)) }
     }
@@ -202,13 +202,13 @@ class TuiqiaoRoutesTest {
     @Test
     fun `stream sends prepared, candidates and done`() = runBlocking {
         val events = mutableListOf<Pair<String, String>>()
-        runTuiqiaoStream(prepared, candidates(TuiqiaoCandidate("敲", "清脆", "有声"), TuiqiaoCandidate("叩", "郑重"))) { name, data ->
+        runTuiqiaoStream(prepared, candidates(TuiqiaoCandidate("敲", "清脆", "有声"), TuiqiaoCandidate("叩", "郑重", markupChanged = true))) { name, data ->
             events += name to data
         }
         assertEquals(listOf("prepared", "candidate", "candidate", "done"), events.map { it.first })
         assertEquals("""{"start":3,"end":4,"original":"推","mode":"WORD","format":"MARKDOWN","slots":[{"slot":"default","kind":"default","roleId":null,"name":null}]}""", events[0].second)
-        assertEquals("""{"slot":"default","text":"敲","tone":"清脆","why":"有声"}""", events[1].second)
-        assertEquals("""{"slot":"default","text":"叩","tone":"郑重","why":""}""", events[2].second)
+        assertEquals("""{"slot":"default","text":"敲","tone":"清脆","why":"有声","markupChanged":false}""", events[1].second)
+        assertEquals("""{"slot":"default","text":"叩","tone":"郑重","why":"","markupChanged":true}""", events[2].second)
     }
 
     @Test
@@ -216,19 +216,19 @@ class TuiqiaoRoutesTest {
         val events = mutableListOf<Pair<String, String>>()
         val twoSlots = prepared.copy(slots = listOf(roleSlot, defaultSlot))
         runTuiqiaoStream(twoSlots, flowOf(
-            TuiqiaoEvent.SlotFailed("r1", TuiqiaoException.Reason.MARKUP_BROKEN, null),
+            TuiqiaoEvent.SlotFailed("r1", TuiqiaoException.Reason.NO_CANDIDATES, null),
             TuiqiaoEvent.Candidate(TuiqiaoSlot.DEFAULT_KEY, TuiqiaoCandidate("敲", "")),
         )) { n, d -> events += n to d }
         assertEquals(listOf("prepared", "slot_error", "candidate", "done"), events.map { it.first })
         assertTrue(events[0].second.contains("""{"slot":"r1","kind":"role","roleId":"00000000-0000-0000-0000-000000000001","name":"旁白"}"""))
-        assertEquals("""{"slot":"r1","code":"MARKUP_BROKEN","message":"MARKUP_BROKEN"}""", events[1].second)
+        assertEquals("""{"slot":"r1","code":"NO_CANDIDATES","message":"NO_CANDIDATES"}""", events[1].second)
     }
 
     @Test
     fun `stream reports tuiqiao and model errors with codes`() = runBlocking {
         val events = mutableListOf<Pair<String, String>>()
-        runTuiqiaoStream(prepared, flowOf(TuiqiaoEvent.SlotFailed(TuiqiaoSlot.DEFAULT_KEY, TuiqiaoException.Reason.MARKUP_BROKEN, null))) { n, d -> events += n to d }
-        assertEquals("error" to """{"code":"MARKUP_BROKEN","message":"MARKUP_BROKEN"}""", events.last())
+        runTuiqiaoStream(prepared, flowOf(TuiqiaoEvent.SlotFailed(TuiqiaoSlot.DEFAULT_KEY, TuiqiaoException.Reason.NO_CANDIDATES, null))) { n, d -> events += n to d }
+        assertEquals("error" to """{"code":"NO_CANDIDATES","message":"NO_CANDIDATES"}""", events.last())
         events.clear()
         runTuiqiaoStream(prepared, flowOf(TuiqiaoEvent.SlotFailed(TuiqiaoSlot.DEFAULT_KEY, null, "upstream 500 Authorization: Bearer sk-secretsecret"))) { n, d -> events += n to d }
         val (name, data) = events.last()

@@ -116,7 +116,7 @@ class PromptPolishTest {
     @Test
     fun `validation and model resolution`() {
         assertReason(PromptPolishException.Reason.EMPTY_INPUT) { PromptPolish.validateInput(" \n") }
-        assertReason(PromptPolishException.Reason.INPUT_TOO_LONG) { PromptPolish.validateInput("x".repeat(PromptPolish.MAX_INPUT_CHARS + 1)) }
+        PromptPolish.validateInput("x".repeat(200_000))
         val chat = Model(modelId = "chat")
         val polish = Model(modelId = "polish")
         val assistant = Assistant(chatModelId = chat.id)

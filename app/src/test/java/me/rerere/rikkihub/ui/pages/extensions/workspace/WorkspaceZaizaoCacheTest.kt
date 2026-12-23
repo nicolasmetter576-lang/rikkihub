@@ -161,13 +161,11 @@ class WorkspaceZaizaoCacheTest {
     }
 
     @Test
-    fun `the chain is capped`() {
+    fun `the chain has no cap`() {
         val cache = cache()
         val entry = cache.open()
-        repeat(Zaizao.MAX_ROUNDS) { assertNull(cache.send(entry, "第${it}轮")) }
-        assertEquals(ZaizaoException.Reason.TOO_MANY_ROUNDS, cache.send(entry, "再来"))
-        assertEquals(Zaizao.MAX_ROUNDS, entry.rounds.size)
-        // A base earlier on the chain leaves room again.
+        repeat(30) { assertNull(cache.send(entry, "第${it}轮")) }
+        assertEquals(30, entry.rounds.size)
         entry.pinnedBase = entry.rounds[0].drafts[0]
         assertNull(cache.send(entry, "从头"))
     }

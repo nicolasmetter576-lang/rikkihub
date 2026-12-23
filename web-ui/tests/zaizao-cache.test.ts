@@ -10,7 +10,7 @@ import {
   zaizaoRoundMark,
 } from "../app/overlay/lib/zaizao-cache";
 import { tuiqiaoNormalize } from "../app/overlay/lib/tuiqiao-cache";
-import { ZAIZAO_MAX_ROUNDS, type ZaizaoEvent, type ZaizaoRequest } from "../app/overlay/lib/zaizao";
+import { type ZaizaoEvent, type ZaizaoRequest } from "../app/overlay/lib/zaizao";
 
 /** A fake server: answers 稿N for request N, now or when [release] is called. */
 function fakeStream({ hold = false, fail = false } = {}) {
@@ -64,7 +64,7 @@ test("send needs a requirement, sends the first round and replays the chain late
   const cache = new ZaizaoCache(fake.stream);
   const entry = open(cache);
   assert.equal(entry.send("  "), "EMPTY_REQUIREMENT");
-  assert.equal(entry.send("x".repeat(2001)), "REQUIREMENT_TOO_LONG");
+  assert.equal(entry.send("x".repeat(20_001)), "REQUIREMENT_TOO_LONG");
   entry.setType("INCREMENT");
   entry.setDraftText(" 铲子上有三斤大便 ");
   assert.equal(entry.send(entry.state.draftText), null);
@@ -124,11 +124,10 @@ test("stop keeps what was written, retry writes the draft again, failures are no
   assert.equal(zaizaoBase({ ...other.state, drafts: other.state.drafts.map(d => ({ ...d, result: "" })) }), null);
 });
 
-test("the chain is capped and old sessions are evicted and aborted", () => {
+test("the chain has no cap and old sessions are evicted and aborted", () => {
   const cache = new ZaizaoCache(fakeStream().stream);
   const entry = open(cache);
-  for (let i = 0; i < ZAIZAO_MAX_ROUNDS; i++) assert.equal(entry.send(`第${i}轮`), null);
-  assert.equal(entry.send("再来"), "TOO_MANY_ROUNDS");
+  for (let i = 0; i < 30; i++) assert.equal(entry.send(`第${i}轮`), null);
   entry.continueFrom(0);
   assert.equal(entry.send("从头"), null);
 

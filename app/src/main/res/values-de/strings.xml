@@ -621,7 +621,6 @@
   <string name="chat_input_polish_cancel">Feinschliff abbrechen</string>
   <string name="chat_input_polish_error_empty">Das Modell hat nichts zurückgegeben</string>
   <string name="chat_input_polish_error_no_model">Kein Modell für den Feinschliff vorhanden. Wähle eines unter Einstellungen → Feinschliff.</string>
-  <string name="chat_input_polish_error_too_long">Die Eingabe ist zu lang für den Feinschliff</string>
   <string name="chat_input_polish_failed">Feinschliff fehlgeschlagen</string>
   <string name="chat_input_polish_undo">Feinschliff rückgängig machen</string>
   <string name="chat_input_reasoning_placeholder">Reasoning-Inhalt</string>
@@ -2649,7 +2648,6 @@
   <string name="agy_checkpoint">Fortsetzen (%1$d/%2$d)</string>
   <string name="agy_segment_failed">Abschnitt %1$d fehlgeschlagen: %2$s</string>
   <string name="agy_expand">%1$s · Zum Öffnen tippen</string>
-  <string name="agy_role_retry">Für diese Rolle einmalig CLI nutzen</string>
   <string name="agy_offline_translate">Offline erkennen und mit aktuellem Modell übersetzen</string>
   <string name="agy_vision_change">Bildmodell wechseln</string>
   <string name="more_options">Weitere Optionen</string>
@@ -3220,6 +3218,7 @@
   <string name="screenshot_translate_busy">Screenshot läuft bereits</string>
   <string name="screenshot_translate_vision_unsupported">Das aktuelle Modell unterstützt keine Bilder. Wähle unter Einstellungen › Übersetzung ein Vision-Modell oder wechsle zu Offline-OCR.</string>
   <string name="screenshot_translate_vision_truncated">Modellantwort wurde abgeschnitten. Versuche es erneut oder wechsle zu Offline-OCR.</string>
+  <string name="screenshot_translate_vision_incomplete">Die Übersetzung ist möglicherweise unvollständig. Du kannst es erneut versuchen.</string>
   <string name="screenshot_translate_vision_protocol_error">Antwort des Modells konnte nicht ausgewertet werden. Erneut versuchen oder anderes Modell wählen.</string>
   <string name="screenshot_translate_offline_missing_hint">Offline-OCR-Modell fehlt noch. Lade das Paket (ca. 22 MB) herunter oder wechsle zum Vision-Modell.</string>
   <string name="screenshot_translate_go_download">Herunterladen</string>
@@ -4439,6 +4438,7 @@
   <string name="qubagu_import_skip">Überspringen</string>
   <string name="qubagu_import_done">%1$d Regelpakete mit %2$d Regeln importiert</string>
   <string name="qubagu_import_invalid_title">Diese Regeln haben einen fehlerhaften regulären Ausdruck und wurden ausgeschaltet</string>
+  <string name="qubagu_import_skipped_title">Diese Regeln sind ungültig und wurden übersprungen</string>
   <string name="qubagu_import_error_not_json">Das ist keine JSON-Datei. %1$s</string>
   <string name="qubagu_import_error_wrong_type">Das ist keine Regeldatei für „Floskeln entfernen“. %1$s</string>
   <string name="qubagu_import_error_newer">Die Regeldatei hat Formatversion %1$s, neuer als diese App unterstützt. Bitte zuerst die App aktualisieren.</string>
@@ -4670,10 +4670,9 @@
   <string name="tuiqiao_config_section_roles">Verfeinern-Rollen</string>
   <string name="tuiqiao_copied">Kopiert</string>
   <string name="tuiqiao_error_empty">Es ist nichts ausgewählt.</string>
-  <string name="tuiqiao_error_markup">Jede Option hat die Formatierung zerstört. Versuche es erneut oder bearbeite im Quellmodus.</string>
+  <string name="tuiqiao_markup_changed">Formatierung weicht vom Original ab</string>
   <string name="tuiqiao_error_no_candidates">Das Modell hat keine brauchbaren Optionen zurückgegeben.</string>
   <string name="tuiqiao_error_no_model">Der aktuelle Assistent hat kein nutzbares Chatmodell.</string>
-  <string name="tuiqiao_error_too_long">Die Auswahl ist zu lang (max. %1$d Zeichen).</string>
   <string name="tuiqiao_expand_paragraph">Ganzer Absatz</string>
   <string name="tuiqiao_expand_sentence">Ganzer Satz</string>
   <string name="tuiqiao_explanation_detailed">Ausführlich</string>
@@ -5006,7 +5005,7 @@
   <string name="workspace_translate_other">Weitere Sprachen</string>
   <string name="workspace_translate_search">Sprache oder Kürzel (z. B. pt-BR)</string>
   <string name="workspace_translate_no_language">Kein Treffer. Prüfe den Namen oder das BCP-47-Sprachtag.</string>
-  <string name="workspace_translate_markup">Die Übersetzung hat Markdown oder Links geändert. Du kannst sie kopieren oder es erneut versuchen.</string>
+  <string name="workspace_translate_markup">Die Übersetzung hat Markdown oder Links geändert. Prüfe sie vor dem Ersetzen.</string>
   <string name="workspace_translate_failed">Übersetzung unvollständig. Versuche es erneut oder wähle ein anderes Modell.</string>
   <string name="workspace_translate_apply_failed">Die Übersetzung konnte nicht übernommen werden. Prüfe die Datei und versuche es erneut.</string>
   <string name="workspace_editor_revert">Zurücksetzen</string>
@@ -5378,8 +5377,6 @@
   <string name="zaizao_error_empty_result">Das Modell hat kein Ergebnis geliefert</string>
   <string name="zaizao_error_no_model">Kein Modell verfügbar: Wähle eines in den Umschreiben-Einstellungen oder gib dem aktuellen Assistenten ein Chatmodell</string>
   <string name="zaizao_error_requirement_too_long">Anforderung zu lang (max. %1$d Zeichen)</string>
-  <string name="zaizao_error_too_long">Auswahl zu lang (max. %1$d Zeichen)</string>
-  <string name="zaizao_error_too_many_rounds">Bereits %1$d Runden; ersetze den Text und beginne ein neues Umschreiben</string>
   <string name="zaizao_files_shared">Die Dateitypen werden mit Verfeinern geteilt; ändere sie in den Verfeinern-Einstellungen</string>
   <string name="zaizao_include_after">Text nach der Auswahl senden</string>
   <string name="zaizao_include_after_desc">Text nach der Auswahl für den Zusammenhang mitsenden.</string>

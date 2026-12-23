@@ -52,7 +52,7 @@ class WorkspaceLongTextTest {
         assertSame(draft, entry.base)
     }
 
-    @Test fun retryOfASingleRoleKeepsItsPromptAndTemporaryCliModel() {
+    @Test fun retryOfASingleRoleKeepsItsPromptAndResumesItsTask() {
         val role = TuiqiaoRole(name = "Editor", prompt = "Keep names")
         val prepared = TuiqiaoPreparer.prepare(TuiqiaoConfig(roles = listOf(role)),
             TuiqiaoRequest("a.md", "some paragraph", 0, 14, TuiqiaoMode.PARAGRAPH))
@@ -63,14 +63,12 @@ class WorkspaceLongTextTest {
         val item = cache.start("file", "a.md", prepared, work) { target, task ->
             requests += target to task
             flow {
-                emit(TuiqiaoEvent.SlotFailed(slot.key, TuiqiaoException.Reason.SELECTION_TOO_LONG, null))
+                emit(TuiqiaoEvent.SlotFailed(slot.key, TuiqiaoException.Reason.NO_CANDIDATES, null))
             }
         }
-        cache.retrySlot(item, slot.key, model)
         cache.retrySlot(item, slot.key)
-        assertEquals(3, requests.size)
+        assertEquals(2, requests.size)
         assertEquals(slot, requests.last().first.slots.single())
-        assertEquals(model.id, requests.last().first.modelId)
         assertEquals(work.task.taskId, requests.last().second.resumeFromTaskId)
         assertNull(item.prepared.modelId)
     }

@@ -1427,7 +1427,6 @@
   <string name="agy_checkpoint">从断点续做（%1$d/%2$d）</string>
   <string name="agy_segment_failed">第 %1$d 段失败：%2$s</string>
   <string name="agy_expand">%1$s · 点此展开</string>
-  <string name="agy_role_retry">本次改用 CLI 模型跑此角色</string>
   <string name="agy_offline_translate">改用离线识别和当前模型翻译</string>
   <string name="agy_vision_change">换识图模型</string>
   <string name="more_options">更多选项</string>
@@ -1962,6 +1961,7 @@
   <string name="screenshot_translate_busy">正在等待截图完成，请稍候</string>
   <string name="screenshot_translate_vision_unsupported">当前模型不支持识图。请在「设置 → 翻译」中指定截图识图模型，或改用离线识别。</string>
   <string name="screenshot_translate_vision_truncated">模型输出被截断，请重试或改用离线识别</string>
+  <string name="screenshot_translate_vision_incomplete">译文可能不完整，可重试</string>
   <string name="screenshot_translate_vision_protocol_error">模型返回格式无法解析，请重试或换用其他识图模型</string>
   <string name="screenshot_translate_offline_missing_hint">离线识别模型尚未下载，请先下载约 22 MB 模型包，或改用识图模型</string>
   <string name="screenshot_translate_go_download">去下载</string>
@@ -2806,6 +2806,7 @@
   <string name="qubagu_import_skip">跳过</string>
   <string name="qubagu_import_done">导入了 %1$d 个规则包，共 %2$d 条规则</string>
   <string name="qubagu_import_invalid_title">这些规则的正则有误，已关闭</string>
+  <string name="qubagu_import_skipped_title">这些规则不合格，已跳过</string>
   <string name="qubagu_import_error_not_json">不是 JSON 文件。%1$s</string>
   <string name="qubagu_import_error_wrong_type">这不是去八股规则文件。%1$s</string>
   <string name="qubagu_import_error_newer">规则文件的格式版本 %1$s 比当前 App 支持的新，请先升级 App。</string>
@@ -4091,7 +4092,7 @@
     <string name="workspace_translate_other">其他语言</string>
     <string name="workspace_translate_search">搜索语言或标签（如 pt-BR）</string>
     <string name="workspace_translate_no_language">未找到匹配项，请检查语言名称或 BCP 47 标签。</string>
-    <string name="workspace_translate_markup">译文改变了 Markdown 标记或链接，可复制或重新翻译。</string>
+    <string name="workspace_translate_markup">译文改变了 Markdown 标记或链接，替换前可先检查。</string>
     <string name="workspace_translate_failed">翻译未完成，请重试或更换模型。</string>
     <string name="workspace_translate_apply_failed">未能应用译文，请检查文件状态后重试。</string>
     <string name="workspace_editor_unknown_baseline">恢复的草稿没有经过验证的原文件版本，现为只读，无法安全保存。请先保留草稿，再明确放弃并重新读取文件。</string>
@@ -4310,10 +4311,9 @@
     <string name="tuiqiao_pick_hint">点按复制 · 长按替换原文</string>
     <string name="tuiqiao_source_changed">原文已变化，没有替换</string>
     <string name="tuiqiao_error_empty">选区为空</string>
-    <string name="tuiqiao_error_too_long">选区太长（上限 %1$d 字）</string>
     <string name="tuiqiao_error_no_model">当前助手没有可用的对话模型</string>
     <string name="tuiqiao_error_no_candidates">模型没有给出可用的候选</string>
-    <string name="tuiqiao_error_markup">候选都破坏了格式，请重试或在源码模式修改</string>
+    <string name="tuiqiao_markup_changed">格式与原文不同</string>
     <string name="setting_model_page_prompt_tuiqiao">推敲 · %1$s</string>
     <string name="setting_model_page_tuiqiao_prompt_vars">变量：{count} 候选数量，{explanation} 解释要求。文档上下文和输出格式会自动附加。</string>
     <string name="tuiqiao_settings_all">全部推敲设置</string>
@@ -4380,7 +4380,6 @@
     <string name="chat_input_polish_failed">润色失败</string>
     <string name="chat_input_polish_error_no_model">没有可用的润色模型，请在「设置 → 润色」里选择</string>
     <string name="chat_input_polish_error_empty">模型没有返回内容</string>
-    <string name="chat_input_polish_error_too_long">输入太长，无法润色</string>
     <string name="chat_page_search_off">关</string>
     <string name="prompt_polish_title">润色</string>
     <string name="prompt_polish_enabled">启用润色</string>
@@ -5371,10 +5370,8 @@
     <string name="zaizao_status_planning">构思中…</string>
     <string name="zaizao_status_writing">生成中…</string>
     <string name="zaizao_status_stopped">已停止</string>
-    <string name="zaizao_error_too_long">选区太长（上限 %1$d 字）</string>
     <string name="zaizao_error_empty_requirement">请先写补充要求</string>
     <string name="zaizao_error_requirement_too_long">要求太长（上限 %1$d 字）</string>
-    <string name="zaizao_error_too_many_rounds">已经改了 %1$d 轮，请替换后重新框选再造</string>
     <string name="zaizao_error_no_model">没有可用的模型：请在再造设置里指定，或给当前助手设置对话模型</string>
     <string name="zaizao_error_empty_result">模型没有给出结果</string>
     <string name="workspace_editor_find">查找</string>

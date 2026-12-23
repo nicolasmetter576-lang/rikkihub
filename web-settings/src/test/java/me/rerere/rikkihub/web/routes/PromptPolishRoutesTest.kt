@@ -48,7 +48,7 @@ class PromptPolishRoutesTest {
         assertEquals("文字" to null, parsePromptPolishRequest(PromptPolishHttpRequest("文字", "")))
         badRequest { parsePromptPolishRequest(PromptPolishHttpRequest(null)) }
         badRequest { parsePromptPolishRequest(PromptPolishHttpRequest("  ")) }
-        badRequest { parsePromptPolishRequest(PromptPolishHttpRequest("x".repeat(PromptPolish.MAX_INPUT_CHARS + 1))) }
+        assertEquals(200_000, parsePromptPolishRequest(PromptPolishHttpRequest("x".repeat(200_000))).first.length)
         badRequest { parsePromptPolishRequest(PromptPolishHttpRequest("文字", "not-a-uuid")) }
     }
 

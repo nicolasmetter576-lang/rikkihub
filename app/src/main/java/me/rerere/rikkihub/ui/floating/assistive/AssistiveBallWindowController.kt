@@ -1562,6 +1562,7 @@ internal class AssistiveBallWindowController(
                                 emptyScreenMessage = app.getString(R.string.screenshot_translate_empty_screen),
                                 visionUnsupportedMessage = app.getString(R.string.screenshot_translate_vision_unsupported),
                                 truncatedMessage = app.getString(R.string.screenshot_translate_vision_truncated),
+                                incompleteMessage = app.getString(R.string.screenshot_translate_vision_incomplete),
                                 protocolErrorMessage = app.getString(R.string.screenshot_translate_vision_protocol_error),
                                 localCli = localCli,
                             )

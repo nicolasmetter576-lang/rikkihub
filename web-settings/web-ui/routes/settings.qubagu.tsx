@@ -529,7 +529,7 @@ export default function SettingsQubaguPage() {
   const [editingPack, setEditingPack] = useSettingsDraft<{ pack: QubaguRulePack; isNew: boolean } | null>("qubagu-pack-editor", null);
   const [deletingPack, setDeletingPack] = React.useState<QubaguRulePack | null>(null);
   const [pendingImport, setPendingImport] = React.useState<{ text: string; preview: QubaguImportResult } | null>(null);
-  const [invalidRules, setInvalidRules] = React.useState<string[]>([]);
+  const [importReport, setImportReport] = React.useState<Pick<QubaguImportResult, "invalid" | "skipped"> | null>(null);
   const [promptDraft, setPromptDraft] = useSettingsDraft<string | undefined>("qubagu-prompt", undefined);
   const fileInput = React.useRef<HTMLInputElement>(null);
 
@@ -547,7 +547,7 @@ export default function SettingsQubaguPage() {
         if (result.config) setSource(result.config);
         const imported = result.packs.filter(pack => choices[pack.id] !== "SKIP");
         toast.success(t("qubagu.import_done", { packs: imported.length, rules: imported.reduce((sum, pack) => sum + pack.rules, 0) }));
-        if (imported.length > 0) setInvalidRules(result.invalid);
+        if (imported.length > 0 && result.invalid.length + result.skipped.length > 0) setImportReport(result);
       })
       .catch(error => toast.error(extractErrorMessage(error, t("qubagu.import_failed"))));
 
@@ -789,17 +789,27 @@ export default function SettingsQubaguPage() {
           onClose={() => setPendingImport(null)}
         />
       ) : null}
-      {invalidRules.length > 0 ? (
-        <Dialog open onOpenChange={open => { if (!open) setInvalidRules([]); }}>
-          <DialogContent>
+      {importReport ? (
+        <Dialog open onOpenChange={open => { if (!open) setImportReport(null); }}>
+          <DialogContent className="max-h-[85vh] overflow-y-auto">
             <DialogHeader>
-              <DialogTitle>{t("qubagu.import_invalid_title")}</DialogTitle>
+              <DialogTitle>{t(importReport.skipped.length > 0 ? "qubagu.import_skipped_title" : "qubagu.import_invalid_title")}</DialogTitle>
             </DialogHeader>
-            <ul className="space-y-1 text-sm">
-              {invalidRules.map(name => <li key={name}>{name}</li>)}
-            </ul>
+            {importReport.skipped.length > 0 ? (
+              <ul className="space-y-1 text-sm">
+                {importReport.skipped.map((name, index) => <li key={index}>{name}</li>)}
+              </ul>
+            ) : null}
+            {importReport.skipped.length > 0 && importReport.invalid.length > 0 ? (
+              <p className="font-medium">{t("qubagu.import_invalid_title")}</p>
+            ) : null}
+            {importReport.invalid.length > 0 ? (
+              <ul className="space-y-1 text-sm">
+                {importReport.invalid.map((name, index) => <li key={index}>{name}</li>)}
+              </ul>
+            ) : null}
             <DialogFooter>
-              <Button onClick={() => setInvalidRules([])}>{t("common.confirm")}</Button>
+              <Button onClick={() => setImportReport(null)}>{t("common.confirm")}</Button>
             </DialogFooter>
           </DialogContent>
         </Dialog>

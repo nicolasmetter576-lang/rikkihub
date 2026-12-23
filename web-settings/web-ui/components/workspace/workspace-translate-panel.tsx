@@ -298,7 +298,7 @@ export function WorkspaceTranslatePanel({ original, markdown, blocked, onApply, 
             {ready && (
               <div className={`flex gap-2 ${enter}`}>
                 <Button size="sm" variant="outline" data-testid="translate-copy" onClick={copy}><Copy />{t("translator:action.copy")}</Button>
-                <Button size="sm" disabled={applying || !!blocked || !result.keepsMarkup || preview === original} data-testid="translate-apply"
+                <Button size="sm" disabled={applying || !!blocked || preview === original} data-testid="translate-apply"
                   onClick={apply}>
                   {applying ? <><Loader2 className="motion-safe:animate-spin" />{t("translate.checking")}</> : <><Check />{t("translate.apply")}</>}
                 </Button>

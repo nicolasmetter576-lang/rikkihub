@@ -296,10 +296,10 @@ class QubaguRefineTest {
     fun acceptsOnlyUsableRewrites() {
         assertTrue(QubaguRefine.accepts(target, "他张了张嘴，没有说话。"))
         assertFalse("还留着套话", QubaguRefine.accepts(target, "他喉结滚动了一下，没说话。"))
-        assertFalse("换行", QubaguRefine.accepts(target, "他张了张嘴，\n没有说话。"))
+        assertTrue("换行", QubaguRefine.accepts(target, "他张了张嘴，\n没有说话。"))
         assertFalse("没改", QubaguRefine.accepts(target, "他喉结滚动，没有说话。"))
         assertFalse("空", QubaguRefine.accepts(target, "  "))
-        assertFalse("太长", QubaguRefine.accepts(target, "他" + "张了张嘴".repeat(12)))
+        assertTrue("较长", QubaguRefine.accepts(target, "他" + "张了张嘴".repeat(12)))
     }
 
     @Test

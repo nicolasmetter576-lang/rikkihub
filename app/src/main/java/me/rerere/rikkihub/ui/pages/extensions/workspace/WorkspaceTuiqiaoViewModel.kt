@@ -113,10 +113,6 @@ internal class WorkspaceTuiqiaoViewModel(
         entry?.let { cache.retrySlot(it, key) }
     }
 
-    fun retryWithCli(key: String, model: Model) {
-        entry?.let { cache.retrySlot(it, key, model) }
-    }
-
     fun resume() { entry?.let(cache::resume) }
     fun expandSheet() { visible = true }
 

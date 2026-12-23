@@ -154,7 +154,7 @@ test("a failed local rewrite keeps its partial result out of Apply and resumes f
   assert.notEqual(calls[1].taskId, calls[0].taskId);
 });
 
-test("an oversized mixed role retries only its slot, preserving other completed candidates", () => {
+test("a failed mixed role retries only its slot, preserving other completed candidates", () => {
   const requests: TuiqiaoRequest[] = [];
   const cache = new TuiqiaoCache(async (body, emit) => {
     requests.push(body);
@@ -162,13 +162,13 @@ test("an oversized mixed role retries only its slot, preserving other completed 
       emit({ type: "prepared", mode: "PARAGRAPH", format: "PLAIN", start: 0, end: 4000, original: body.source,
         slots: [{ kind: "role", slot: "r" }, { kind: "default", slot: "default" }] });
       emit({ type: "candidate", slot: "default", text: "keep", tone: "", why: "" });
-      emit({ type: "slot_error", slot: "r", code: "SELECTION_TOO_LONG", message: "" });
+      emit({ type: "slot_error", slot: "r", code: "NO_CANDIDATES", message: "" });
     } else emit({ type: "candidate", slot: body.slot, text: "role", tone: "", why: "" });
     emit({ type: "done" });
   });
   const request = { fileName: "a", source: "x".repeat(4000), start: 0, end: 4000 };
   const entry = cache.start("file", request);
-  cache.retrySlot(entry, { ...request, slotModelId: "local", slotCliEffort: "hi" }, "r");
+  cache.retrySlot(entry, request, "r");
   assert.equal(requests[1].slot, "r");
   assert.deepEqual(entry.state.items.map(i => i.candidate.text), ["keep", "role"]);
 });

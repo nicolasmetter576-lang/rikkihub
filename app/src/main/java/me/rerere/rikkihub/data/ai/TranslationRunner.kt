@@ -29,6 +29,7 @@ sealed interface ScreenshotVisionOutcome {
         val modelId: Uuid,
         val targetLanguage: Locale,
         val historySaveError: Throwable? = null,
+        val incomplete: Boolean = false,
     ) : ScreenshotVisionOutcome
 }
 
@@ -171,7 +172,16 @@ class TranslationRunner internal constructor(
         val finalEvent = completed ?: throw ScreenshotVisionProtocolException()
         val outcome: ScreenshotVisionOutcome = when (val parsed = finalEvent.parsed) {
             ScreenshotVisionParsed.EmptyScreen -> ScreenshotVisionOutcome.EmptyScreen
-            is ScreenshotVisionParsed.Truncated -> throw ScreenshotVisionTruncatedException()
+            is ScreenshotVisionParsed.Truncated -> {
+                if (parsed.partialTranslation.isBlank()) throw ScreenshotVisionTruncatedException()
+                ScreenshotVisionOutcome.Translated(
+                    sourceText = parsed.partialSource,
+                    translatedText = parsed.partialTranslation,
+                    modelId = finalEvent.modelId,
+                    targetLanguage = resolvedLanguage,
+                    incomplete = true,
+                )
+            }
             is ScreenshotVisionParsed.ProtocolError -> throw ScreenshotVisionProtocolException()
             is ScreenshotVisionParsed.Complete -> ScreenshotVisionOutcome.Translated(
                 sourceText = parsed.sourceText,
@@ -183,7 +193,7 @@ class TranslationRunner internal constructor(
 
         if (!beforeCommit(outcome)) return null
 
-        if (outcome is ScreenshotVisionOutcome.Translated &&
+        if (outcome is ScreenshotVisionOutcome.Translated && !outcome.incomplete &&
             outcome.sourceText.isNotBlank() &&
             outcome.translatedText.isNotBlank()
         ) {

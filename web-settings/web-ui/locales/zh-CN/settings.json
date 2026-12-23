@@ -975,6 +975,7 @@
     },
     "import_done": "导入了 {{packs}} 个规则包，共 {{rules}} 条规则",
     "import_failed": "导入失败",
+    "import_skipped_title": "这些规则不合格，已跳过",
     "import_invalid_title": "这些规则的正则有误，已关闭"
   },
   "prompt_polish": {

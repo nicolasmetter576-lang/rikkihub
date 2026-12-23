@@ -209,7 +209,7 @@ internal class WorkspaceZaizaoCache(
 
     /**
      * Sends [requirement] as a new round on the entry's current base. Returns why it was not sent: a draft is still
-     * being written (null reason, nothing happens), the requirement is empty or too long, or the chain is too long.
+     * being written (null reason, nothing happens), or the requirement is empty or too long.
      */
     fun send(entry: WorkspaceZaizaoEntry, requirement: String): ZaizaoException.Reason? {
         if (entry.busy) return null
@@ -219,7 +219,6 @@ internal class WorkspaceZaizaoCache(
             return e.reason
         }
         val base = entry.base
-        if (entry.history(base).size + 1 > Zaizao.MAX_ROUNDS) return ZaizaoException.Reason.TOO_MANY_ROUNDS
         val text = requirement.trim()
         val round = WorkspaceZaizaoRound(entry.rounds.size + 1, entry.type, text, base)
         entry.rounds += round
@@ -301,7 +300,7 @@ internal class WorkspaceZaizaoCache(
         draft.status = WorkspaceZaizaoStatus.Loading
         draft.job = scope.launch {
             try {
-                val prepared = Zaizao.prepare(current.zaizao, request, cli = cli != null)
+                val prepared = Zaizao.prepare(current.zaizao, request)
                 val stream = if (work == null) generate(current, prepared)
                     else entry.handler!!.generate(current, prepared, work.task)
                 stream.collect { progress ->

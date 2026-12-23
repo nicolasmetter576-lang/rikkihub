@@ -975,6 +975,7 @@
     },
     "import_done": "Imported {{packs}} rule packs, {{rules}} rules",
     "import_failed": "Import failed",
+    "import_skipped_title": "These rules do not meet the format and were skipped",
     "import_invalid_title": "These rules have a broken regex and were switched off"
   },
   "prompt_polish": {

@@ -2,6 +2,7 @@ package me.rerere.rikkihub.data.ai.qubagu
 
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
@@ -19,7 +20,7 @@ class QubaguRulesException(val reason: Reason, val detail: String = "") : Runtim
 enum class QubaguImportChoice { OVERWRITE, COPY, SKIP }
 
 /** 导入结果：[invalid] 是正则写错、已被关掉的规则（「包名 › 规则名」）。 */
-data class QubaguImport(val packs: List<QubaguRulePack>, val invalid: List<String>)
+data class QubaguImport(val packs: List<QubaguRulePack>, val invalid: List<String>, val skipped: List<String> = emptyList())
 
 /**
  * 去八股规则文件（JSON，格式 v1）：`{"type": "rikkihub.qubagu.rules", "version": 1, "packs": [...]}`。
@@ -35,12 +36,43 @@ object QubaguRulesJson {
     fun encode(packs: List<QubaguRulePack>): String = JsonInstantPretty.encodeToString(RulesFile(TYPE, VERSION, packs))
 
     /** 解析并校验规则文件；不合格抛 [QubaguRulesException]。 */
-    fun decode(text: String): List<QubaguRulePack> {
+    fun decode(text: String): List<QubaguRulePack> = decode(readFile(text))
+
+    /** 导入用：跳过不合格的规则（连同名字返回），其余照常导入；文件或规则包本身不合格仍抛 [QubaguRulesException]。 */
+    suspend fun import(text: String, engine: Qubagu): QubaguImport {
+        val file = readFile(text)
+        val skipped = mutableListOf<String>()
+        val packs = (file["packs"] as? JsonArray)?.map { pack ->
+            val rules = (pack as? JsonObject)?.get("rules") as? JsonArray ?: return@map pack
+            val packName = pack.label("name") ?: pack.label("id").orEmpty()
+            val ids = mutableSetOf<String>()
+            JsonObject(pack + ("rules" to JsonArray(rules.filterIndexed { index, element ->
+                val rule = runCatching { JsonInstant.decodeFromJsonElement<QubaguRule>(element) }.getOrNull()
+                val valid = rule != null && validate(rule) == null && rule.id.isNotBlank() && ids.add(rule.id)
+                if (!valid) {
+                    val name = (element as? JsonObject)?.let { it.label("name") ?: it.label("id") } ?: "#${index + 1}"
+                    skipped += "$packName › ${name.take(QubaguRule.MAX_NAME_CHARS)}"
+                }
+                valid
+            })))
+        }
+        val checked = checkRegex(decode(if (packs == null) file else JsonObject(file + ("packs" to JsonArray(packs)))), engine)
+        return checked.copy(skipped = skipped)
+    }
+
+    private fun JsonObject.label(key: String): String? =
+        (this[key] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
+
+    private fun readFile(text: String): JsonObject {
         val element = runCatching { JsonInstant.parseToJsonElement(text) }.getOrNull() as? JsonObject
             ?: throw QubaguRulesException(QubaguRulesException.Reason.NOT_JSON)
         if ((element["type"] as? JsonPrimitive)?.contentOrNull != TYPE) throw QubaguRulesException(QubaguRulesException.Reason.WRONG_TYPE)
         val version = (element["version"] as? JsonPrimitive)?.intOrNull ?: throw QubaguRulesException(QubaguRulesException.Reason.WRONG_TYPE)
         if (version > VERSION) throw QubaguRulesException(QubaguRulesException.Reason.NEWER_VERSION, version.toString())
+        return element
+    }
+
+    private fun decode(element: JsonObject): List<QubaguRulePack> {
         val packs = try {
             JsonInstant.decodeFromJsonElement<RulesFile>(element).packs
         } catch (e: SerializationException) {
