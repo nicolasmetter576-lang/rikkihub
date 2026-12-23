@@ -205,7 +205,7 @@ object SettingsCollectionInterpreter {
             Assistant.serializer(), assistantFields, op.patch, { Assistant(id = Uuid.parse(it)) },
             validate = { next, previous -> validateAssistant(next, previous, settings, authorizedImageUris) },
             encode = ::assistantView,
-            decode = { current, json -> assistantFrom(settings, current, json) },
+            decode = { current, json, _ -> assistantFrom(settings, current, json) },
             normalize = { LenientEnums.normalize(it, Assistant.serializer().descriptor).jsonObject }))
         "settings.assistantTags" -> settings.copy(assistantTags = patchList(settings.assistantTags,
             Tag.serializer(), setOf("name"), op.patch, { Tag(id = Uuid.parse(it), name = "") }) { tag, _ ->
@@ -217,7 +217,12 @@ object SettingsCollectionInterpreter {
             val provider = providerFor(settings, op.collectionId)
             if (provider is ProviderSetting.AntigravityCli) rejectForbidden("Refresh CLI models from the local environment")
             val models = patchList(provider.models, Model.serializer(), modelFields, op.patch,
-                { Model(id = Uuid.parse(it)) }, validate = ::validateModel)
+                { Model(id = Uuid.parse(it), codexManualContext = if (provider is ProviderSetting.Codex) false else null) },
+                decode = { _, json, fields ->
+                    val model = strictJson.decodeFromJsonElement(Model.serializer(), json)
+                    if (provider is ProviderSetting.Codex && "contextLength" in fields)
+                        model.copy(codexManualContext = true) else model
+                }, validate = ::validateModel)
             settings.copy(providers = settings.providers.map {
                 if (it.id == provider.id) it.copyProvider(models = models) else it
             }).also { checkRemovedModels(settings, it) }
@@ -256,7 +261,7 @@ object SettingsCollectionInterpreter {
         if (collection.singleton && patch !is CollectionPatch.PatchFields) rejectForbidden("${collection.label} cannot be created, deleted or reordered; patch them")
         val new = patchList(old, JsonObject.serializer(), allowed, patch,
             create = { id -> collection.create(settings, id) },
-            encode = { it }, decode = { _, json -> json }, normalize = { it })
+            encode = { it }, decode = { _, json, _ -> json }, normalize = { it })
         return collection.write(settings, new, old)
     }
 
@@ -480,7 +485,7 @@ object SettingsCollectionInterpreter {
         initial: List<T>, serializer: KSerializer<T>, allowed: Set<String>, patch: CollectionPatch,
         create: (String) -> T,
         encode: (T) -> JsonObject = { objectJson(serializer, it) },
-        decode: (T, JsonObject) -> T = { _, json -> strictJson.decodeFromJsonElement(serializer, json) },
+        decode: (T, JsonObject, Set<String>) -> T = { _, json, _ -> strictJson.decodeFromJsonElement(serializer, json) },
         normalize: (JsonObject) -> JsonObject = { LenientEnums.normalize(it, serializer.descriptor).jsonObject },
         validate: (T, T?) -> Unit = { _, _ -> },
     ): List<T> {
@@ -490,7 +495,7 @@ object SettingsCollectionInterpreter {
             if (unknown.isNotEmpty()) rejectForbidden("Field(s) $unknown cannot be set; writable fields: ${allowed.sorted()}")
             val json = normalize(JsonObject(encode(current) + fields))
             return try {
-                decode(current, json)
+                decode(current, json, fields.keys)
             } catch (e: kotlinx.serialization.SerializationException) {
                 rejectInvalid("Field value has the wrong shape: ${describeSerializationError(e)}")
             }

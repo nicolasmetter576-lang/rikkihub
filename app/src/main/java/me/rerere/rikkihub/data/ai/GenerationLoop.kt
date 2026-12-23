@@ -2120,6 +2120,7 @@ class GenerationLoop(
                 previousMs != null && previousMs <= Long.MAX_VALUE - elapsedMs
             ) previousMs + elapsedMs else null
             return copy(
+                contextLength = codexTask?.turn?.contextLength.takeIf { sameSource == true },
                 codex = current ?: previous,
                 codexTiming = UIMessage.CodexTiming(
                     totalMs, sameSource,

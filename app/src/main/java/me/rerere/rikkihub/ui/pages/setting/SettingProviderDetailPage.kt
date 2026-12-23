@@ -661,7 +661,10 @@ private fun ModelList(
 }
 
 private fun Model.withKnownCapabilities(): Model =
-    if (ModelRegistry.recognizes(modelId)) ModelRegistry.withDetectedCapabilities(this) else this
+    if (ModelRegistry.recognizes(modelId)) {
+        val detected = ModelRegistry.withDetectedCapabilities(this)
+        if (codexManualContext == true) detected.copy(contextLength = contextLength) else detected
+    } else this
 
 @Composable
 private fun ModelSettingsForm(
@@ -780,10 +783,21 @@ private fun ModelSettingsForm(
                                 }
                             )
 
+                            val codex = (model.providerOverwrite ?: parentProvider) is ProviderSetting.Codex
+                            if (codex) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text(stringResource(R.string.codex_follow_window), Modifier.weight(1f))
+                                    Switch(
+                                        checked = model.codexManualContext != true,
+                                        onCheckedChange = { onModelChange(model.copy(codexManualContext = !it)) },
+                                    )
+                                }
+                            }
                             ModelContextLengthSelector(
                                 contextLength = model.contextLength,
+                                following = codex && model.codexManualContext != true,
                                 onUpdateContextLength = {
-                                    onModelChange(model.copy(contextLength = it))
+                                    onModelChange(model.copy(contextLength = it, codexManualContext = if (codex) true else null))
                                 }
                             )
 
@@ -921,7 +935,7 @@ private fun AddModelButton(
             icon = HugeIcons.Add01,
             label = stringResource(R.string.setting_provider_page_add_new_model),
             collapsedLabel = stringResource(R.string.setting_provider_page_add_model),
-            onClick = { dialogState.open(Model()) },
+            onClick = { dialogState.open(if (parentProvider is ProviderSetting.Codex) Model(codexManualContext = false) else Model()) },
         )
     }
 
@@ -1351,6 +1365,7 @@ private val ContextLengthPresets = listOf(128_000, 200_000, 1_000_000)
 @Composable
 private fun ModelContextLengthSelector(
     contextLength: Int,
+    following: Boolean,
     onUpdateContextLength: (Int) -> Unit
 ) {
     var custom by remember { mutableStateOf(contextLength !in ContextLengthPresets) }
@@ -1373,7 +1388,7 @@ private fun ModelContextLengthSelector(
     SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
         options.forEachIndexed { index, preset ->
             SegmentedButton(
-                selected = if (preset == null) custom else !custom && contextLength == preset,
+                selected = if (preset == null) custom else !following && !custom && contextLength == preset,
                 onClick = {
                     custom = preset == null
                     if (preset != null) {

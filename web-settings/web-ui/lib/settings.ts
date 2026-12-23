@@ -249,7 +249,7 @@ export function applyModelCapabilities(model: ProviderModel, capabilities: Model
     inputModalities: capabilities.inputModalities,
     outputModalities: capabilities.outputModalities,
     abilities: capabilities.abilities,
-    ...(knownWindow ? { contextLength: window } : {}),
+    ...(knownWindow && !model.codexManualContext ? { contextLength: window } : {}),
   };
 }
 

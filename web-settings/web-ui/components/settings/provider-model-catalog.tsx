@@ -161,6 +161,7 @@ export function ProviderModelCatalog({
             abilities: model.abilities ?? [],
             tools: model.tools ?? [],
             ...(model.contextLength ? { contextLength: model.contextLength } : {}),
+            ...(provider.type === "codex" ? { codexManualContext: false } : {}),
           });
           if (session !== panelSession()) return;
           onImported(saved);

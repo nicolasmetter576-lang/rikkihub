@@ -402,7 +402,8 @@ private const val CARRY_HEADER_TOKENS = 16
  */
 internal fun compressionInputBudget(model: Model, maxOutputTokens: Int?): Int? {
     val window = model.contextLength
-    val known = window != DEFAULT_MODEL_CONTEXT_LENGTH || ModelRegistry.MODEL_CONTEXT_LENGTH.getData(model.modelId) != null
+    val known = model.codexManualContext == true || window != DEFAULT_MODEL_CONTEXT_LENGTH ||
+        ModelRegistry.MODEL_CONTEXT_LENGTH.getData(model.modelId) != null
     if (!known || window <= 0) return null
     val output = (maxOutputTokens ?: DEFAULT_OUTPUT_RESERVE).coerceIn(0, window / 2)
     return (window - output - ceil(window * 0.05).toInt()).takeIf { it > 0 }

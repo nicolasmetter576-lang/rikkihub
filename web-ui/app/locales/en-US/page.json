@@ -1034,7 +1034,7 @@
       "carry_increase": "Include one more original message",
       "carry_decrease": "Include one fewer original message",
       "review_toggle": "Review the summary before applying",
-      "suggestion": "Context at {{percent}}%. Consider compressing.",
+      "suggestion": "Input budget {{percent}}% used before sending. Consider compressing.",
       "suggestion_action": "Compress",
       "template": "Summary template",
       "estimate_title": "Estimate",

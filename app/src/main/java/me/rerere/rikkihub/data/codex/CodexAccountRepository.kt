@@ -156,7 +156,7 @@ class CodexAccountRepository internal constructor(
         val context = account.models.find { it.slug == model.modelId }?.context
         CodexTurn(
             runId, account.key, model.modelId, assigned != null, required.fast,
-            minOf(model.contextLength, context ?: model.contextLength), modelUuid = model.id.toString(),
+            model.codexWindow(context), modelUuid = model.id.toString(),
         )
     }
 

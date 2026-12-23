@@ -3811,6 +3811,10 @@
   <string name="codex_oauth_ports_unavailable">本機回呼連接埠已被占用，無法啟動 Codex 登入。請關閉占用連接埠的應用程式後重試。</string>
   <string name="codex_auto">自動輪詢</string>
   <string name="codex_pinned">指定帳號</string>
+  <string name="codex_follow_window">跟隨帳號視窗</string>
+  <string name="codex_use_window">使用已儲存的 %1$s</string>
+  <string name="codex_default_window">預設 %1$s</string>
+  <string name="codex_max_window">目錄上限 %1$s</string>
   <string name="codex_available">%1$d/%2$d 個帳號可用</string>
   <string name="codex_fast_hint">Fast 可能增加訂閱用量。只對本對話目前模型開啟。</string>
   <string name="codex_share_history">輪詢時對話與附件可能傳送至不同帳號。可在模型旁指定帳號。</string>
@@ -4440,7 +4444,7 @@
   <string name="chat_page_compress_review_apply">採用</string>
   <string name="chat_page_compress_review_discard">捨棄</string>
   <string name="chat_page_compress_review_toggle">生成後先給我看</string>
-  <string name="chat_page_compress_suggestion">上下文已用 %1$d%%，建議壓縮</string>
+  <string name="chat_page_compress_suggestion">傳送前輸入預算已用 %1$d%%，建議壓縮</string>
   <string name="chat_page_compress_now">壓縮</string>
   <string name="chat_page_compress_template">摘要範本</string>
   <string name="chat_page_compress_estimate_title">預估</string>

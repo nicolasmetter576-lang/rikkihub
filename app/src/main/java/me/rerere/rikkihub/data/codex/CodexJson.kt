@@ -101,6 +101,7 @@ internal fun parseCodexModels(root: JsonObject): List<CodexCapability> {
             original = flag("supports_image_detail_original") == true,
             search = flag("supports_web_search") ?: text("web_search_tool_type")?.let { it != "disabled" },
             listed = text("visibility") == "list",
+            maxContext = text("max_context_window")?.toIntOrNull()?.takeIf { it > 0 },
         )
     }.distinctBy { it.slug }
 }

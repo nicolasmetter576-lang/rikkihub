@@ -48,7 +48,12 @@ export function useCodexControls(conversationId?: string, disabled = false) {
   const fast = dialog.fast?.includes(currentModel.id);
   const missing = dialog.account && !accounts.data?.accounts?.some((a) => a.key === dialog.account);
   const windows = capabilities.flatMap((cap) => cap.context ? [cap.context] : []);
-  const limits = windows.length ? [...new Set([Math.min(...windows), Math.max(...windows)])].join("–") : "";
+  const maximums = capabilities.flatMap((cap) => cap.maxContext ? [cap.maxContext] : []);
+  const range = (values: number[]) => [...new Set([Math.min(...values), Math.max(...values)])].join("–");
+  const limits = [
+    windows.length ? t("codex.defaultWindow") + " " + range(windows) : "",
+    maximums.length ? t("codex.maxWindow") + " " + range(maximums) : "",
+  ].filter(Boolean).join(" · ");
   return {
     t, ready, entries, usable, fast, missing, dialog, limits, running: dialogQuery.data?.running ?? [],
     enabled: !!conversationId,

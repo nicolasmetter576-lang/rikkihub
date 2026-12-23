@@ -80,7 +80,9 @@ internal fun CodexModelControls(id: Uuid, model: Model, setting: ProviderSetting
     val usable = accounts.filter { it.isAvailable() && model.modelId !in it.deniedModels &&
         it.models.any { cap -> cap.slug == model.modelId } }
     val selected = usable.filter { dialog.account == null || it.key == dialog.account }
-    val windows = selected.mapNotNull { account -> account.models.find { it.slug == model.modelId }?.context }
+    val capabilities = selected.mapNotNull { account -> account.models.find { it.slug == model.modelId } }
+    val windows = capabilities.mapNotNull { it.context }
+    val maximums = capabilities.mapNotNull { it.maxContext }
     val fast = model.id.toString() in dialog.fast
     val supportsFast = selected.any { account -> account.models.any { it.slug == model.modelId && it.fast } }
     var confirmFast by remember { mutableStateOf(false) }
@@ -94,8 +96,10 @@ internal fun CodexModelControls(id: Uuid, model: Model, setting: ProviderSetting
         (provider.getProvider("codex") as CodexProvider).refreshCatalog(setting)
     }
     Column(Modifier.fillMaxWidth().padding(horizontal = 8.dp)) {
-        val range = listOfNotNull(windows.minOrNull(), windows.maxOrNull()).distinct().joinToString("–")
-        Text(listOf(stringResource(R.string.codex_available, usable.size, accounts.size), range)
+        fun range(values: List<Int>) = listOfNotNull(values.minOrNull(), values.maxOrNull()).distinct().joinToString("–")
+        Text(listOfNotNull(stringResource(R.string.codex_available, usable.size, accounts.size),
+            windows.takeIf { it.isNotEmpty() }?.let { stringResource(R.string.codex_default_window, range(it)) },
+            maximums.takeIf { it.isNotEmpty() }?.let { stringResource(R.string.codex_max_window, range(it)) })
             .filter(String::isNotBlank).joinToString(" · "), style = MaterialTheme.typography.labelMedium)
         if (missing) {
             Text(stringResource(R.string.codex_relink), color = MaterialTheme.colorScheme.error)

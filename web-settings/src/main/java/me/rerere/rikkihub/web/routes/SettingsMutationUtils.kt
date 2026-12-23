@@ -995,6 +995,7 @@ internal fun mergeModel(existing: Model, draft: ModelUpdateDraft): Model {
     return incoming.copy(
         id = existing.id,
         contextLength = if (draft.contextLengthPresent) incoming.contextLength else existing.contextLength,
+        codexManualContext = incoming.codexManualContext ?: existing.codexManualContext,
         pricing = if (draft.pricingPresent) incoming.pricing?.takeUnless { it.isEmpty } else existing.pricing,
         customHeaders = draft.customHeaders?.let { mergeHeaderDrafts(existing.customHeaders, it) }
             ?: existing.customHeaders,

@@ -3,6 +3,9 @@
   "siwcPlan": "Connect ChatGPT on your phone to use your plan in your own web chats. Credentials stay on your phone.",
   "siwcRefreshed": "ChatGPT models refreshed",
   "codex": {
+    "followWindow": "Follow account window",
+    "defaultWindow": "Default",
+    "maxWindow": "Catalog limit",
     "accounts": "Codex accounts",
     "device": "Device code",
     "phone": "Use phone",

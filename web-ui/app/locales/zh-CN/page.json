@@ -1034,7 +1034,7 @@
       "carry_increase": "增加携带的原话条数",
       "carry_decrease": "减少携带的原话条数",
       "review_toggle": "生成后先给我看",
-      "suggestion": "上下文已用 {{percent}}%，建议压缩",
+      "suggestion": "发送前输入预算已用 {{percent}}%，建议压缩",
       "suggestion_action": "压缩",
       "template": "摘要模板",
       "estimate_title": "预估",

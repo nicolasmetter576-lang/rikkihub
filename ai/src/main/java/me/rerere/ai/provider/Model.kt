@@ -22,6 +22,8 @@ data class Model(
     val contextLength: Int = DEFAULT_MODEL_CONTEXT_LENGTH,
     // 价格（每百万 token，货币由设置里的统计货币决定），只用于统计页估算花费
     val pricing: ModelPricing? = null,
+    // 旧版只保存了数字，无法区分手动选择与目录初值。
+    val codexManualContext: Boolean? = null,
 )
 
 /**

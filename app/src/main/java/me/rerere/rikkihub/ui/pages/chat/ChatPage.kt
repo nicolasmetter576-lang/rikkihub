@@ -150,6 +150,8 @@ import me.rerere.rikkihub.data.datastore.Settings
 import me.rerere.rikkihub.data.datastore.getAssistantById
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.rikkihub.data.codex.CodexSessions
+import me.rerere.rikkihub.data.codex.CodexAccountRepository
+import me.rerere.rikkihub.data.codex.previewModel
 import me.rerere.rikkihub.data.codex.CodexDialog
 import me.rerere.rikkihub.data.datastore.findProvider
 import me.rerere.rikkihub.data.datastore.getCurrentAssistant
@@ -1093,6 +1095,10 @@ private fun ChatPageContent(
                 .collectAsStateWithLifecycle(initialValue = CodexDialog()).value
         }
     } else null
+    val contextModel = if (codexDialog != null && defaultSearchModel != null && (showFilesSheet || showCompressDialog)) {
+        val accounts by koinInject<CodexAccountRepository>().accounts.collectAsStateWithLifecycle()
+        codexDialog.previewModel(defaultSearchModel, accounts, loadingJob?.isActive == true)
+    } else defaultSearchModel
     val searchModel = defaultSearchModel?.let { codexDialog?.modelFor(it) ?: it }
     val effectiveSearch = codexDialog?.search?.let { it == "local" } ?: enableWebSearch
     val canToggleSearch = !stewardViewActive
@@ -2458,9 +2464,9 @@ private fun ChatPageContent(
         if (showFilesSheet) {
             val revision by ContextJournal.changes.collectAsStateWithLifecycle()
             val activeRole = if (stewardViewActive) "companion" else "main"
-            val meter = remember(revision, activeRole, activeContextConversation, setting, currentChatModel, stewardBackend) {
+            val meter = remember(revision, activeRole, activeContextConversation, setting, contextModel, stewardBackend) {
                 contextMeter(activeContextConversation, setting, assistant,
-                    if (stewardViewActive) stewardApiModel else setting.findModelById(assistant.chatModelId ?: setting.chatModelId), activeRole,
+                    if (stewardViewActive) stewardApiModel else contextModel, activeRole,
                     if (stewardViewActive) stewardBackend is CompanionEngine.StewardBackend.Agy else isAgy)
             }
             ChatFilesPickerSheet(
@@ -2568,11 +2574,9 @@ private fun ChatPageContent(
                     },
                 )
             } else {
-                val chatModel = remember(setting.providers, assistant) {
-                    setting.findModelById(assistant.chatModelId ?: setting.chatModelId)
-                }
+                val chatModel = contextModel
                 val compressionModel = remember(setting.providers, chatModel, setting.compression.modelId) {
-                    setting.compression.modelId?.let { setting.findModelById(it) } ?: chatModel
+                    setting.compression.modelId?.takeUnless { it == chatModel?.id }?.let { setting.findModelById(it) } ?: chatModel
                 }
                 CompressContextDialog(
                     compressState = compressState,
@@ -3084,6 +3088,13 @@ private fun ChatFilesPickerSheet(
             onOpenReading = onOpenReading,
             conversation = conversation,
             chatModel = vm.currentChatModel.collectAsStateWithLifecycle().value,
+            onUseSavedWindow = { saved ->
+                vm.updateSettings { latest ->
+                    val model = latest.findModelById(saved.id)
+                    if (model == null || model.codexManualContext != null || model.contextLength != saved.contextLength) latest
+                    else latest.copy(providers = latest.providers.map { it.editModel(model.copy(codexManualContext = true)) })
+                }
+            },
             assistant = assistant,
             mcpManager = vm.mcpManager,
             onOpenCompressDialog = {

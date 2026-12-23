@@ -82,6 +82,7 @@ class CodexProvider internal constructor(
                     modelId = slug,
                     displayName = group.first().name,
                     inputModalities = if (group.any { it.image }) listOf(Modality.TEXT, Modality.IMAGE) else listOf(Modality.TEXT),
+                    codexManualContext = false,
                     contextLength = group.mapNotNull { it.context }.maxOrNull()
                         ?: me.rerere.ai.provider.DEFAULT_MODEL_CONTEXT_LENGTH,
                     abilities = buildList {
@@ -151,7 +152,13 @@ class CodexProvider internal constructor(
         val turn = try {
             repository.select(CodexRequirements(requested, fast, parts), previous?.id ?: runId,
                 previous?.key ?: dialog.account, task = false, approvedTrial = dialog.approvedTrial)
-                .copy(pinned = previous?.pinned ?: (dialog.account != null), search = if (previous == null) dialog.search else previous.search)
+                .let { selected ->
+                    selected.copy(
+                        pinned = previous?.pinned ?: (dialog.account != null),
+                        search = if (previous == null) dialog.search else previous.search,
+                        contextLength = if (resume && previous != null) previous.contextLength else selected.contextLength,
+                    )
+                }
         } catch (e: CodexSelectionError) {
             sessions?.edit(conversation) {
                 it.copy(conflict = e.reasons.joinToString(), turn = previous?.copy(paused = true), trial = e.trial)

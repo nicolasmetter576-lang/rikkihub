@@ -3809,6 +3809,10 @@
   <string name="codex_oauth_ports_unavailable">ローカルのコールバックポートが使用中のため、Codex のサインインを開始できません。ポートを使用しているアプリを終了して、もう一度お試しください。</string>
   <string name="codex_auto">自動切替</string>
   <string name="codex_pinned">アカウント指定</string>
+  <string name="codex_follow_window">アカウントの設定に従う</string>
+  <string name="codex_use_window">保存済みの %1$s を使用</string>
+  <string name="codex_default_window">既定 %1$s</string>
+  <string name="codex_max_window">カタログ上限 %1$s</string>
   <string name="codex_available">%1$d/%2$d 件利用可能</string>
   <string name="codex_fast_hint">Fast は利用量が増える場合があります。この会話のモデルで有効にしますか？</string>
   <string name="codex_share_history">自動切替で履歴や添付が複数のアカウントに送信されます。モデル選択で固定できます。</string>
@@ -4438,7 +4442,7 @@
   <string name="chat_page_compress_review_apply">適用</string>
   <string name="chat_page_compress_review_discard">破棄</string>
   <string name="chat_page_compress_review_toggle">適用前に要約を確認する</string>
-  <string name="chat_page_compress_suggestion">コンテキスト使用率 %1$d%%。圧縮をおすすめします</string>
+  <string name="chat_page_compress_suggestion">送信前の入力枠を %1$d%% 使用。圧縮をおすすめします</string>
   <string name="chat_page_compress_now">圧縮</string>
   <string name="chat_page_compress_template">要約テンプレート</string>
   <string name="chat_page_compress_estimate_title">見積もり</string>

@@ -12,7 +12,7 @@ type Account = {
   label: string;
   enabled: boolean;
   available: boolean;
-  models: { slug: string; fast?: boolean; audio?: boolean; original?: boolean; context?: number }[];
+  models: { slug: string; fast?: boolean; audio?: boolean; original?: boolean; context?: number; maxContext?: number }[];
   catalogAt: number;
   stale: boolean;
   status: string;

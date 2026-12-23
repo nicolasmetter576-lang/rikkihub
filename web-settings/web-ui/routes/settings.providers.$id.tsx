@@ -553,6 +553,7 @@ function ProviderDetail({ id }: { id?: string }) {
     if (!edit) return null;
     return (
       <ProviderModelEditor
+        codex={type === "codex"}
         row={row}
         model={model ?? edit.model}
         edit={edit}
@@ -565,7 +566,10 @@ function ProviderDetail({ id }: { id?: string }) {
           const submitted = { ...edit, saving: Symbol(), changed: true };
           setEditors(current => ({ ...current, rows: new Map(current.rows).set(row, submitted) }));
           try {
-            const payload = { ...edit.model, customHeaders, customBodies };
+            const payload = {
+              ...(type === "codex" && row === addRow ? { codexManualContext: false } : {}),
+              ...edit.model, customHeaders, customBodies,
+            };
             const path = `providers/${provider.id}/models`;
             const saved = row === addRow
               ? await api.post<ProviderModel>(path, payload)
@@ -969,8 +973,9 @@ function parseJsonList(text: string) {
 }
 
 function ProviderModelEditor({
-  row, model, edit, active, setEditors, onCancel, modelsDevPanel, updatedAt, onSave,
+  codex, row, model, edit, active, setEditors, onCancel, modelsDevPanel, updatedAt, onSave,
 }: {
+  codex: boolean;
   row: string;
   model: ProviderModel;
   edit: ModelEdit;
@@ -1182,6 +1187,13 @@ function ProviderModelEditor({
           label={t("providers.fields.context_length")}
           hint={t("providers.hints.context_length")}
         >
+          {codex && (
+            <label className="flex items-center gap-2">
+              <input type="checkbox" checked={modelDraft.codexManualContext !== true}
+                onChange={(event) => setModelDraft({ ...modelDraft, codexManualContext: !event.target.checked })} />
+              {t("codex.followWindow")}
+            </label>
+          )}
           {/* Uncontrolled so the field can be cleared while typing; only valid values reach the draft. */}
           <Input
             key={`${modelDraft.id}:${detectedVersion}`}
@@ -1194,7 +1206,7 @@ function ProviderModelEditor({
               update({ capabilitiesEdited: true });
               const value = Math.trunc(Number(event.target.value));
               if (Number.isFinite(value) && value >= 1 && value <= MAX_MODEL_CONTEXT_LENGTH) {
-                setModelDraft({ ...modelDraft, contextLength: value });
+                setModelDraft({ ...modelDraft, contextLength: value, ...(codex ? { codexManualContext: true } : {}) });
               }
             }}
           />

@@ -102,6 +102,7 @@ import kotlinx.coroutines.withContext
 import me.rerere.rikkihub.R
 import me.rerere.rikkihub.Screen
 import me.rerere.rikkihub.service.ContextMeter
+import me.rerere.rikkihub.utils.formatNumber
 import me.rerere.rikkihub.service.contextUsage
 import me.rerere.rikkihub.ui.context.LocalToaster
 import me.rerere.rikkihub.data.ai.mcp.McpManager
@@ -133,6 +134,7 @@ internal fun FilesPicker(
     conversation: Conversation,
     assistant: Assistant,
     chatModel: Model?,
+    onUseSavedWindow: (Model) -> Unit,
     mcpManager: McpManager,
     onOpenCompressDialog: () -> Unit,
     onUpdateAssistant: (Assistant) -> Unit,
@@ -261,6 +263,14 @@ internal fun FilesPicker(
                             ContextScale(displayed)
                             Text(displayed.thresholdText(), style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            if (!isStewardView && chatModel != null && chatModel.codexManualContext == null &&
+                                displayed.window != chatModel.contextLength &&
+                                provider is ProviderSetting.Codex
+                            ) {
+                                TextButton(onClick = { onUseSavedWindow(chatModel) }) {
+                                    Text(stringResource(R.string.codex_use_window, chatModel.contextLength.formatNumber()))
+                                }
+                            }
                         }
                     }
                 }

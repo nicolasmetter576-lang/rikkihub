@@ -1101,7 +1101,7 @@ export const ChatMessage = React.memo(
         <ChatMessageNerdLineRow
           message={message}
           alignRight={isUser}
-          contextLength={model?.contextLength ?? message.contextLength}
+          contextLength={message.contextLength ?? model?.contextLength}
           onOpenContextUsage={onOpenContextUsage}
         />
       </div>

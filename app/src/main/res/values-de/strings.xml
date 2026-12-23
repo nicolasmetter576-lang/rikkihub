@@ -1057,7 +1057,7 @@
   <string name="chat_page_compress_review_apply">Übernehmen</string>
   <string name="chat_page_compress_review_discard">Verwerfen</string>
   <string name="chat_page_compress_review_toggle">Zusammenfassung vor dem Übernehmen prüfen</string>
-  <string name="chat_page_compress_suggestion">Kontext bei %1$d%%. Komprimieren empfohlen.</string>
+  <string name="chat_page_compress_suggestion">Vor dem Senden sind %1$d%% des Eingabebudgets belegt. Komprimierung empfohlen.</string>
   <string name="chat_page_compress_now">Komprimieren</string>
   <string name="chat_page_compress_template">Zusammenfassungsvorlage</string>
   <string name="chat_page_compress_estimate_title">Schätzung</string>
@@ -1233,6 +1233,10 @@
   <string name="codex_oauth_ports_unavailable">Die Codex-Anmeldung kann nicht gestartet werden, weil die lokalen Callback-Ports belegt sind. Schließe die App, die sie verwendet, und versuche es erneut.</string>
   <string name="codex_auto">Automatisch</string>
   <string name="codex_pinned">Konto wählen</string>
+  <string name="codex_follow_window">Kontextfenster des Kontos verwenden</string>
+  <string name="codex_use_window">Gespeicherten Wert %1$s verwenden</string>
+  <string name="codex_default_window">Standard %1$s</string>
+  <string name="codex_max_window">Kataloglimit %1$s</string>
   <string name="codex_available">%1$d/%2$d Konten verfügbar</string>
   <string name="codex_fast_hint">Fast kann mehr Kontingent verbrauchen. Für dieses Modell im Chat aktivieren?</string>
   <string name="codex_share_history">Verlauf und Anhänge können an verschiedene Konten gehen. In der Modellwahl lässt sich ein Konto festlegen.</string>

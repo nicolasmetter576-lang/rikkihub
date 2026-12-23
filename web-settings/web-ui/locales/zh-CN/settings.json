@@ -3,6 +3,9 @@
   "siwcPlan": "在手机上登录 ChatGPT 并授权后，可在本人的网页聊天使用套餐。账号凭证保存在手机上。",
   "siwcRefreshed": "ChatGPT 模型列表已刷新",
   "codex": {
+    "followWindow": "跟随账号窗口",
+    "defaultWindow": "默认",
+    "maxWindow": "目录上限",
     "accounts": "Codex 账号",
     "device": "设备码登录",
     "phone": "在手机登录",

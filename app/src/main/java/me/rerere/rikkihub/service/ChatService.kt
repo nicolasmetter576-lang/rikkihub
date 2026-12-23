@@ -32,6 +32,7 @@ import me.rerere.rikkihub.data.ai.wrapOrSelf
 import me.rerere.rikkihub.data.ai.UsageTag
 import me.rerere.rikkihub.data.ai.UsageSource
 import me.rerere.rikkihub.data.codex.CodexProvider
+import me.rerere.rikkihub.data.codex.previewModel
 import me.rerere.rikkihub.data.codex.CodexDialog
 import me.rerere.rikkihub.data.codex.CodexSelectionError
 import me.rerere.rikkihub.data.ai.UsageRecorder
@@ -979,6 +980,17 @@ class ChatService(
                 }
                 if (new.findModelById(id)?.findProvider(new.providers) is ProviderSetting.AntigravityCli) {
                     session.cacheWarmer?.stop("local CLI model", blockGeneration = true)
+                }
+            }
+            if (session.autoCompressHistoryKey != null || session.compressSuggestion.value != null) {
+                val before = old.findModelById(session.modelOverrideId ?: oldAssistant?.chatModelId ?: old.chatModelId)
+                val after = new.findModelById(session.modelOverrideId ?: newAssistant?.chatModelId ?: new.chatModelId)
+                if (before?.id != after?.id || before?.contextLength != after?.contextLength ||
+                    before?.codexManualContext != after?.codexManualContext || oldAssistant?.maxTokens != newAssistant?.maxTokens ||
+                    old.compression != new.compression
+                ) synchronized(session) {
+                    session.compressSuggestion.value = null
+                    session.autoCompressHistoryKey = null
                 }
             }
             val oldWs = oldAssistant?.workspaceId
@@ -2366,6 +2378,13 @@ class ChatService(
     private val codex: CodexProvider?
         get() = runCatching { providerManager.getProvider("codex") as? CodexProvider }.getOrNull()
 
+    private suspend fun Model.forContextPreview(settings: Settings, conversationId: Uuid): Model {
+        if (findProvider(settings.providers) !is ProviderSetting.Codex) return this
+        val provider = codex ?: return this
+        val dialog = provider.sessions?.get(conversationId.toString()) ?: CodexDialog()
+        return dialog.previewModel(this, provider.repository.accounts.value, sessions[conversationId]?.isGenerating == true)
+    }
+
     private fun prepareCodexQueue(session: ConversationSession, next: QueuedMessage, preview: PreviewTicket?): Job? {
         if (!next.answer || next.siwcPermit != null || session.state.value.cliSession != null) return null
         val settings = settingsStore.settingsFlow.value
@@ -2374,7 +2393,13 @@ class ChatService(
             ?: return null
         val setting = model.findProvider(settings.providers) as? ProviderSetting.Codex ?: return null
         val provider = codex ?: return null
-        if (session.codexTurn?.let { it.id == next.runId.toString() && it.modelUuid == model.id.toString() } == true) return null
+        val prepared = session.codexTurn?.takeIf { it.id == next.runId.toString() && it.modelUuid == model.id.toString() }
+        if (prepared != null) {
+            if (model.codexManualContext == true && model.contextLength != prepared.contextLength) {
+                session.codexTurn = prepared.copy(contextLength = model.contextLength)
+            }
+            return null
+        }
 
         val job = startGenerationJob(session.id, keepAliveInBackground = false) {
             try {
@@ -8853,7 +8878,7 @@ class ChatService(
     }
 
     /** 压缩对话框的本地预估；会话未加载或没有可压缩的消息时为 null。 */
-    fun compressionEstimate(
+    suspend fun compressionEstimate(
         conversationId: Uuid,
         keepRecent: Int,
         fromOriginal: Boolean = false,
@@ -8869,8 +8894,9 @@ class ChatService(
         val settings = settingsStore.settingsFlow.value
         val config = settings.compression.resolvedFor(conversation.compression)
         val assistant = settings.getAssistantById(conversation.assistantId) ?: settings.getCurrentAssistant()
-        val chatModel = settings.findModelById(assistant.chatModelId ?: settings.chatModelId)
-        val compressionModel = config.modelId?.let { settings.findModelById(it) } ?: chatModel
+        val chatModel = settings.findModelById(sessions[conversationId]?.modelOverrideId ?: assistant.chatModelId ?: settings.chatModelId)
+            ?.forContextPreview(settings, conversationId)
+        val compressionModel = config.modelId?.takeUnless { it == chatModel?.id }?.let { settings.findModelById(it) } ?: chatModel
         val chatBudget = chatModel?.let { compressionInputBudget(it, assistant.maxTokens) }
         val compressionBudget = compressionModel?.let { compressionInputBudget(it, config.summaryTokens) }
         val resolvedTemplateId = templateId?.takeIf { config.templateExists(it) } ?: config.templateId
@@ -9966,10 +9992,10 @@ class ChatService(
         val conversationAssistant = settings.getAssistantById(snapshot.assistantId)
         val assistant = ContextJournal.policy(snapshot.id).assistant(conversationAssistant ?: settings.getCurrentAssistant().copy(workspaceId = null))
         val config = settings.compression.resolvedFor(snapshot.compression)
-        val chatModel = modelOverrideId?.let { requireOverrideModel(settings, it) }
-            ?: settings.findModelById(assistant.chatModelId ?: settings.chatModelId)
+        val chatModel = (modelOverrideId?.let { requireOverrideModel(settings, it) }
+            ?: settings.findModelById(assistant.chatModelId ?: settings.chatModelId))?.forContextPreview(settings, snapshot.id)
         // 另选的压缩模型不再和对话共用请求前缀（命中不了缓存），被删掉时回到对话模型
-        val model = config.modelId?.let { settings.findModelById(it) }
+        val model = config.modelId?.takeUnless { it == chatModel?.id }?.let { settings.findModelById(it) }
             ?: chatModel
             ?: throw IllegalStateException("No chat model selected")
         val separateModel = chatModel != null && model.id != chatModel.id
@@ -10441,6 +10467,7 @@ class ChatService(
         require(cli == null || cli.agentId == CliAgent.AGY)
         val override = sessions[conversationId]?.modelOverrideId.takeIf { cli == null }
         val model = cli?.let { cliVirtualModel(it) } ?: requireNotNull(settings.findModelById(override ?: assistant.chatModelId ?: settings.chatModelId))
+            .forContextPreview(settings, conversationId)
         val historyStamp = if (cli != null && !cli.isFreehandAgy && settings.cliHistoryPrompt.enabled) {
             withContext(Dispatchers.IO) { acpSessionManager?.history?.previewStamp(conversationId) }
         } else null
@@ -10800,6 +10827,7 @@ class ChatService(
         val assistant = policy.assistant(conversationAssistant ?: settings.getCurrentAssistant().copy(workspaceId = null))
         val override = sessions[conversationId]?.modelOverrideId.takeIf { base.cliSession == null }
         val model = settings.findModelById(override ?: assistant.chatModelId ?: settings.chatModelId)
+            ?.forContextPreview(settings, conversationId)
         val freehand = if (base.cliSession != null || model == null) null else freehandWorkspace(assistant)?.let {
             freehandExecutor(it, base, assistant, model)
         }

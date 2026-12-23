@@ -362,7 +362,7 @@ fun Route.providerRoutes(
                     providerManager.getProviderByType(provider).listModels(provider)
                 }.let { models ->
                     // 与 App 一致：按型号认出图片输入/输出、工具、推理和上下文长度，导入时不用逐个勾
-                    RemoteModelsResponse(models = if (provider is ProviderSetting.AntigravityCli) models else models.map(ModelRegistry::withDetectedCapabilities))
+                    RemoteModelsResponse(models = if (provider is ProviderSetting.AntigravityCli || provider is ProviderSetting.Codex) models else models.map(ModelRegistry::withDetectedCapabilities))
                 }
             } catch (error: TimeoutCancellationException) {
                 RemoteModelsResponse(error = "Timed out after ${REMOTE_MODELS_TIMEOUT_MS / 1000}s")
@@ -422,7 +422,11 @@ fun Route.providerRoutes(
                 val existingModel = requireModel(existingProvider, modelId)
                 val raw = call.receive<JsonObject>()
                 val draft = parseModelUpdate(raw)
-                val merged = mergeModel(existingModel, draft)
+                val merged = mergeModel(existingModel, draft).let { model ->
+                    if (existingProvider is ProviderSetting.Codex && draft.incoming.codexManualContext == null &&
+                        model.contextLength != existingModel.contextLength
+                    ) model.copy(codexManualContext = true) else model
+                }
                 if (existingProvider is ProviderSetting.Siwc) {
                     (providerManager.getProvider("siwc") as SiwcProvider).accounts.rememberCatalogDefaults(existingProvider.models)
                 }

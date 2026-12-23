@@ -3798,6 +3798,10 @@
   <string name="codex_oauth_ports_unavailable">本地回调端口已被占用，无法启动 Codex 登录。请关闭占用端口的应用后重试。</string>
   <string name="codex_auto">自动轮询</string>
   <string name="codex_pinned">指定账号</string>
+  <string name="codex_follow_window">跟随账号窗口</string>
+  <string name="codex_use_window">使用已保存的 %1$s</string>
+  <string name="codex_default_window">默认 %1$s</string>
+  <string name="codex_max_window">目录上限 %1$s</string>
   <string name="codex_available">%1$d/%2$d 个账号可用</string>
   <string name="codex_fast_hint">Fast 可能增加订阅用量。只对本对话的当前模型开启。</string>
   <string name="codex_share_history">轮询时，本对话的上下文和附件可能依次发送给不同账号。可在模型旁指定账号。</string>
@@ -4440,7 +4444,7 @@
   <string name="chat_page_compress_review_apply">采用</string>
   <string name="chat_page_compress_review_discard">丢弃</string>
   <string name="chat_page_compress_review_toggle">生成后先给我看</string>
-  <string name="chat_page_compress_suggestion">上下文已用 %1$d%%，建议压缩</string>
+  <string name="chat_page_compress_suggestion">发送前输入预算已用 %1$d%%，建议压缩</string>
   <string name="chat_page_compress_now">压缩</string>
   <string name="chat_page_compress_template">摘要模板</string>
   <string name="chat_page_compress_estimate_title">预估</string>

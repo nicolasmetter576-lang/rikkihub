@@ -3834,6 +3834,10 @@
   <string name="codex_oauth_ports_unavailable">로컬 콜백 포트가 사용 중이어서 Codex 로그인을 시작할 수 없습니다. 포트를 사용하는 앱을 종료한 후 다시 시도하세요.</string>
   <string name="codex_auto">자동 순환</string>
   <string name="codex_pinned">계정 지정</string>
+  <string name="codex_follow_window">계정의 컨텍스트 길이 사용</string>
+  <string name="codex_use_window">저장한 %1$s 사용</string>
+  <string name="codex_default_window">기본 %1$s</string>
+  <string name="codex_max_window">카탈로그 한도 %1$s</string>
   <string name="codex_available">%1$d/%2$d개 사용 가능</string>
   <string name="codex_fast_hint">Fast는 사용량이 늘어날 수 있습니다. 이 대화의 현재 모델에 사용할까요?</string>
   <string name="codex_share_history">자동 순환 시 대화와 첨부 파일이 다른 계정에 전송될 수 있습니다. 모델 선택에서 계정을 고정하세요.</string>
@@ -4438,7 +4442,7 @@
   <string name="chat_page_compress_review_apply">적용</string>
   <string name="chat_page_compress_review_discard">버리기</string>
   <string name="chat_page_compress_review_toggle">적용 전에 요약 확인</string>
-  <string name="chat_page_compress_suggestion">컨텍스트 사용량 %1$d%%. 압축을 권장합니다</string>
+  <string name="chat_page_compress_suggestion">전송 전 입력 한도의 %1$d%% 사용. 압축을 권장합니다</string>
   <string name="chat_page_compress_now">압축</string>
   <string name="chat_page_compress_template">요약 템플릿</string>
   <string name="chat_page_compress_estimate_title">예상</string>

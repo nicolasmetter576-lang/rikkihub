@@ -174,6 +174,7 @@ data class CodexCapability(
     val original: Boolean = false,
     val search: Boolean? = null,
     val listed: Boolean = true,
+    val maxContext: Int? = null,
 ) {
     fun effort(level: ReasoningLevel): String? {
         val desired = codexReasoningEffort(level) ?: return null
@@ -182,6 +183,22 @@ data class CodexCapability(
         val index = order.indexOf(desired)
         return order.filter { it in efforts }.minByOrNull { kotlin.math.abs(order.indexOf(it) - index) }
     }
+}
+
+internal fun Model.codexWindow(accountWindow: Int?): Int = when (codexManualContext) {
+    true -> contextLength
+    false -> accountWindow ?: contextLength
+    null -> minOf(contextLength, accountWindow ?: contextLength)
+}
+
+internal fun CodexDialog.previewModel(model: Model, accounts: List<CodexAccount>, running: Boolean): Model {
+    val active = turn?.takeIf { (running || it.awaitingApproval) && it.modelUuid == model.id.toString() }
+    if (active != null) return model.copy(contextLength = active.contextLength)
+    if (model.codexManualContext == true) return model
+    val required = CodexRequirements(modelFor(model), !normalOnce && model.id.toString() in fast, emptyList())
+    val windows = accounts.filter { (account == null || it.key == account) && required.conflicts(it, account != null).isEmpty() }
+        .map { candidate -> model.codexWindow(candidate.models.find { it.slug == model.modelId }?.context) }
+    return windows.minOrNull()?.let { model.copy(contextLength = it) } ?: model
 }
 
 internal data class CodexRequirements(

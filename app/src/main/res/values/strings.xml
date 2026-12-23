@@ -3799,6 +3799,10 @@
   <string name="codex_oauth_ports_unavailable">Codex sign-in cannot start because the local callback ports are in use. Close the app using them and try again.</string>
   <string name="codex_auto">Rotate</string>
   <string name="codex_pinned">Use account</string>
+  <string name="codex_follow_window">Follow account window</string>
+  <string name="codex_use_window">Use saved %1$s</string>
+  <string name="codex_default_window">Default %1$s</string>
+  <string name="codex_max_window">Catalog limit %1$s</string>
   <string name="codex_available">%1$d/%2$d accounts available</string>
   <string name="codex_fast_hint">Fast may use more of your plan. Enable it for this model in this chat?</string>
   <string name="codex_share_history">Rotation may send history and attachments to different accounts. Pin an account in the model picker.</string>
@@ -4443,7 +4447,7 @@
   <string name="chat_page_compress_review_apply">Apply</string>
   <string name="chat_page_compress_review_discard">Discard</string>
   <string name="chat_page_compress_review_toggle">Review the summary before applying</string>
-  <string name="chat_page_compress_suggestion">Context at %1$d%%. Consider compressing.</string>
+  <string name="chat_page_compress_suggestion">Input budget %1$d%% used before sending. Consider compressing.</string>
   <string name="chat_page_compress_now">Compress</string>
   <string name="chat_page_compress_template">Summary template</string>
   <string name="chat_page_compress_estimate_title">Estimate</string>

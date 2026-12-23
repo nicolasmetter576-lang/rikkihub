@@ -3834,6 +3834,10 @@
   <string name="codex_oauth_ports_unavailable">Не удалось запустить вход в Codex: локальные порты обратного вызова заняты. Закройте использующее их приложение и повторите попытку.</string>
   <string name="codex_auto">По очереди</string>
   <string name="codex_pinned">Выбрать аккаунт</string>
+  <string name="codex_follow_window">Использовать окно аккаунта</string>
+  <string name="codex_use_window">Применить сохранённое значение %1$s</string>
+  <string name="codex_default_window">По умолчанию %1$s</string>
+  <string name="codex_max_window">Предел каталога %1$s</string>
   <string name="codex_available">Доступно %1$d из %2$d</string>
   <string name="codex_fast_hint">Fast может увеличить расход. Включить для этой модели в чате?</string>
   <string name="codex_share_history">При чередовании история и файлы могут передаваться разным аккаунтам. Закрепите аккаунт при выборе модели.</string>
@@ -4438,7 +4442,7 @@
   <string name="chat_page_compress_review_apply">Применить</string>
   <string name="chat_page_compress_review_discard">Отбросить</string>
   <string name="chat_page_compress_review_toggle">Проверять сводку перед применением</string>
-  <string name="chat_page_compress_suggestion">Контекст заполнен на %1$d%%. Рекомендуется сжатие.</string>
+  <string name="chat_page_compress_suggestion">До отправки использовано %1$d%% бюджета ввода. Рекомендуется сжатие.</string>
   <string name="chat_page_compress_now">Сжать</string>
   <string name="chat_page_compress_template">Шаблон сводки</string>
   <string name="chat_page_compress_estimate_title">Оценка</string>

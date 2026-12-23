@@ -249,6 +249,7 @@ export interface ProviderModel {
   ccDisguise?: boolean;
   /** 上下文窗口大小（token），缺省 1,000,000 */
   contextLength?: number;
+  codexManualContext?: boolean | null;
   pricing?: ModelPricing | null;
   [key: string]: unknown;
 }
